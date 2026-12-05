@@ -1,17 +1,20 @@
 ///|
-/// Pure Sans-I/O WebTransport over HTTP/3 server state machine (RFC 9114, RFC 9220, RFC 9297,
-/// draft-ietf-webtrans-http3).
+/// Pure Sans-I/O WebTransport over HTTP/3 server state machine
+/// (RFC 9114, RFC 9204, RFC 9220, RFC 9297, draft-ietf-webtrans-http3-17 + legacy draft compat).
 ///
-/// Design invariants:
+/// Key invariants:
 /// - Zero panics / aborts on arbitrary malformed, truncated, or adversarial peer input.
-/// - Single unified `streams` table per connection; once a WT stream header (`0x54`/`0x41`) is
-///   classified, subsequent chunks bypass HTTP/3 framing and pass straight through as `BytesView`.
-/// - Emits `ReleaseStream(sid)` on stream completion/rejection so QUIC `MAX_STREAMS` credits
-///   replenish continuously without hitting the 128-stream ceiling.
-/// - Bounded buffering for out-of-order early streams (max 8 streams, 16 KiB total, 1s timeout).
+/// - Once `fail_conn` runs, `closed` becomes true and further inputs are ignored.
+/// - Advertises `SETTINGS_WT_ENABLED (0x20b8933b) = 1` (draft-17) alongside legacy Chrome draft
+///   settings, and accepts both `:protocol = "webtransport-h3"` and `:protocol = "webtransport"`.
+/// - Without WebTransport flow-control capsules enabled, `max_sessions` defaults to 1 (draft-17 §5.1),
+///   rejecting additional CONNECT streams with `H3_REQUEST_REJECTED`.
+/// - Enforces bounded memory on every pre-session surface: `early_streams` (8 streams / 16 KiB / 1s),
+///   `pending_connects` (default 4), `request_heads` (default 8), and bounded event/action queues.
+/// - Fast direct-indexed stream table (`fast_streams`, 64 slots) avoids `Map` hashing on hot WT streams.
 
 ///|
-/// HTTP/3 & WebTransport SETTINGS identifiers.
+/// HTTP/3 & WebTransport SETTINGS identifiers (RFC 9114 / RFC 9220 / draft-ietf-webtrans-http3-17).
 pub let setting_qpack_max_table_capacity : UInt64 = 0x01UL
 
 ///|
@@ -22,6 +25,18 @@ pub let setting_enable_connect_protocol : UInt64 = 0x08UL
 
 ///|
 pub let setting_h3_datagram : UInt64 = 0x33UL
+
+///|
+pub let setting_wt_enabled : UInt64 = 0x20b8933bUL
+
+///|
+pub let setting_wt_initial_max_data : UInt64 = 0x2b61UL
+
+///|
+pub let setting_wt_initial_max_streams_uni : UInt64 = 0x2b64UL
+
+///|
+pub let setting_wt_initial_max_streams_bidi : UInt64 = 0x2b65UL
 
 ///|
 pub let setting_enable_webtransport_draft02 : UInt64 = 0x2b603742UL
@@ -74,14 +89,14 @@ let h3_frame_goaway : UInt64 = 0x07UL
 let h3_frame_max_push_id : UInt64 = 0x0dUL
 
 ///|
-/// RFC 9297 / draft-ietf-webtrans-http3 Capsule types.
+/// RFC 9297 / draft-ietf-webtrans-http3-17 Capsule types.
 pub let capsule_close_wt_session : UInt64 = 0x2843UL
 
 ///|
 pub let capsule_drain_wt_session : UInt64 = 0x78aeUL
 
 ///|
-/// Standard HTTP/3 and WebTransport error codes.
+/// Standard HTTP/3, QPACK, and WebTransport error codes.
 pub let h3_stream_creation_error : UInt64 = 0x0103UL
 
 ///|
@@ -97,10 +112,16 @@ pub let h3_frame_error : UInt64 = 0x0106UL
 pub let h3_excessive_load : UInt64 = 0x0107UL
 
 ///|
+pub let h3_id_error : UInt64 = 0x0108UL
+
+///|
 pub let h3_settings_error : UInt64 = 0x0109UL
 
 ///|
 pub let h3_missing_settings : UInt64 = 0x010aUL
+
+///|
+pub let h3_request_rejected : UInt64 = 0x010bUL
 
 ///|
 pub let h3_message_error : UInt64 = 0x010eUL
@@ -109,18 +130,45 @@ pub let h3_message_error : UInt64 = 0x010eUL
 pub let h3_qpack_decompression_failed : UInt64 = 0x0200UL
 
 ///|
+pub let h3_qpack_encoder_stream_error : UInt64 = 0x0201UL
+
+///|
+pub let h3_qpack_decoder_stream_error : UInt64 = 0x0202UL
+
+///|
 pub let wt_buffered_stream_rejected : UInt64 = 0x3994bd84UL
 
 ///|
 pub let wt_session_gone : UInt64 = 0x170d7b68UL
 
 ///|
-/// Maximum legal `quarter_stream_id` (`session_id = qsid * 4` must fit in a 62-bit QUIC varint
-/// without 64-bit unsigned multiplication overflow).
+pub let wt_flow_control_error : UInt64 = 0x045d4487UL
+
+///|
+pub let wt_alpn_error : UInt64 = 0x0817b3ddUL
+
+///|
+pub let wt_requirements_not_met : UInt64 = 0x212c0d48UL
+
+///|
+const WT_APP_ERR_FIRST : UInt64 = 0x52e4a40fa8dbUL
+
+///|
+const WT_APP_ERR_LAST : UInt64 = 0x52e5ac983162UL
+
+///|
+const MAX_VARINT : UInt64 = 0x3FFF_FFFF_FFFF_FFFFUL
+
+///|
 const MAX_QUARTER_STREAM_ID : UInt64 = 0x0FFF_FFFF_FFFF_FFFFUL
 
 ///|
-/// Hard memory & timeout ceilings protecting each connection.
+const MAX_CLOSE_REASON_BYTES : Int32 = 1_024
+
+///|
+const FAST_STREAM_SLOTS : Int32 = 64
+
+///|
 let max_varint_pair_bytes : Int32 = 16
 
 ///|
@@ -139,7 +187,37 @@ let max_early_streams : Int32 = 8
 let max_early_bytes : Int32 = 16_384
 
 ///|
+let default_max_pending_connects : Int32 = 4
+
+///|
+let default_max_request_heads : Int32 = 8
+
+///|
+let default_max_queue : Int32 = 4_096
+
+///|
 pub let default_early_timeout_ms : Int64 = 1_000L
+
+///|
+/// Map a 32-bit WebTransport application error code into the HTTP/3 error space (draft-17 §4.4).
+pub fn wt_app_code_to_h3(code : UInt32) -> UInt64 {
+  let n = code.to_uint64()
+  WT_APP_ERR_FIRST + n + n / 0x1eUL
+}
+
+///|
+/// Map an HTTP/3 error code back to a 32-bit WebTransport application error code (draft-17 §4.4).
+/// Returns `None` if `h3_code` is outside the range or hits a reserved `0x1f * N + 0x21` codepoint.
+pub fn h3_code_to_wt_app(h3_code : UInt64) -> UInt32? {
+  if h3_code < WT_APP_ERR_FIRST || h3_code > WT_APP_ERR_LAST {
+    return None
+  }
+  if (h3_code - 0x21UL) % 0x1fUL == 0UL {
+    return None
+  }
+  let shifted = h3_code - WT_APP_ERR_FIRST
+  Some((shifted - shifted / 0x1fUL).to_uint())
+}
 
 ///|
 /// Decoded peer HTTP/3 + WebTransport settings.
@@ -147,6 +225,7 @@ pub let default_early_timeout_ms : Int64 = 1_000L
 pub(all) struct PeerH3Settings {
   enable_connect_protocol : Bool
   h3_datagram : Bool
+  wt_enabled : Bool
   wt_max_sessions : UInt64
   wt_draft02 : Bool
 }
@@ -156,6 +235,7 @@ pub(all) struct PeerH3Settings {
 #derive(Eq, Debug)
 pub(all) struct SessionRequest {
   session_id : UInt64
+  protocol : String
   path : String
   authority : String
   origin : String
@@ -165,8 +245,6 @@ pub(all) struct SessionRequest {
 
 ///|
 /// Outgoing transport commands emitted by `H3WebTransportServer`.
-/// `ReleaseStream(sid)` instructs the QUIC session (`sess.release(sid)`) to reclaim the stream
-/// slot and issue `MAX_STREAMS` credit to the peer.
 #derive(Eq, Debug)
 pub(all) enum WtAction {
   WriteStream(UInt64, Bytes, Bool)
@@ -178,8 +256,6 @@ pub(all) enum WtAction {
 
 ///|
 /// Application-visible WebTransport events emitted by `H3WebTransportServer`.
-/// Stream direction is already resolved by the state machine (`ClientUniData`, `ClientBidiData`,
-/// `ServerBidiData`), and payloads on `Datagram` / `*Data` carry zero-copy `BytesView` slices.
 #derive(Eq)
 pub(all) enum WtEvent {
   PeerSettings(PeerH3Settings)
@@ -220,6 +296,7 @@ priv struct PendingConnect {
   req : SessionRequest
   rest_bytes : Bytes
   fin : Bool
+  emitted : Bool
 }
 
 ///|
@@ -235,22 +312,37 @@ priv enum StreamState {
   HttpRequestHead(Bytes)
   WtConnectPending(UInt64)
   WtConnectActive(ConnectStreamState)
+  WtConnectClosedAfterCapsule
   EarlyBuffered
   Ignored
+}
+
+///|
+priv struct FastStreamSlot {
+  sid : UInt64
+  mut state : StreamState
 }
 
 ///|
 /// Single-connection WebTransport over HTTP/3 server state machine.
 pub struct H3WebTransportServer {
   max_sessions : UInt64
+  priv allowed_origins : Array[String]
+  priv require_origin : Bool
+  priv max_pending_connects : Int32
+  priv max_request_heads : Int32
+  priv mut closed : Bool
   priv mut peer_settings : PeerH3Settings?
   priv mut control_seen : Bool
   priv mut control_buf : Bytes
   priv mut control_got_settings : Bool
   priv mut qpack_enc_seen : Bool
   priv mut qpack_dec_seen : Bool
-  priv streams : Map[UInt64, StreamState]
+  priv fast_streams : FixedArray[FastStreamSlot?]
+  priv overflow_streams : Map[UInt64, StreamState]
+  priv mut request_head_count : Int32
   priv pending_connects : Map[UInt64, PendingConnect]
+  priv awaiting_settings_order : Array[UInt64]
   priv active_sessions : Map[UInt64, Bool]
   priv early_streams : Map[UInt64, BufferedEarlyStream]
   priv mut early_total_bytes : Int32
@@ -259,19 +351,47 @@ pub struct H3WebTransportServer {
 }
 
 ///|
+/// Create a WebTransport over HTTP/3 server state machine.
+/// - `max_sessions` defaults to `1` per draft-17 §5.1 (flow-control capsules not enabled).
+/// - `allowed_origins`: if non-empty, any request carrying an `Origin` header must match one entry
+///   (otherwise HTTP 403). If `require_origin` is true, requests lacking `Origin` also get 403.
 pub fn H3WebTransportServer::new(
-  max_sessions~ : UInt64 = 64UL,
+  max_sessions~ : UInt64 = 1UL,
+  allowed_origins~ : Array[String] = [],
+  require_origin~ : Bool = false,
+  max_pending_connects~ : Int32 = default_max_pending_connects,
+  max_request_heads~ : Int32 = default_max_request_heads,
 ) -> H3WebTransportServer {
   {
-    max_sessions,
+    max_sessions: if max_sessions == 0UL {
+      1UL
+    } else {
+      max_sessions
+    },
+    allowed_origins,
+    require_origin,
+    max_pending_connects: if max_pending_connects < 1 {
+      1
+    } else {
+      max_pending_connects
+    },
+    max_request_heads: if max_request_heads < 1 {
+      1
+    } else {
+      max_request_heads
+    },
+    closed: false,
     peer_settings: None,
     control_seen: false,
     control_buf: b"",
     control_got_settings: false,
     qpack_enc_seen: false,
     qpack_dec_seen: false,
-    streams: Map([]),
+    fast_streams: FixedArray::make(FAST_STREAM_SLOTS, None),
+    overflow_streams: Map([]),
+    request_head_count: 0,
     pending_connects: Map([]),
+    awaiting_settings_order: [],
     active_sessions: Map([]),
     early_streams: Map([]),
     early_total_bytes: 0,
@@ -281,8 +401,8 @@ pub fn H3WebTransportServer::new(
 }
 
 ///|
-/// Build the 3 initial HTTP/3 unidirectional streams the server must open after handshake:
-/// [0] Control stream (`0x00` + multi-gen WebTransport SETTINGS)
+/// Build the 3 initial HTTP/3 unidirectional streams the server opens after handshake:
+/// [0] Control stream (`0x00` + draft-17 & legacy browser-compatible SETTINGS)
 /// [1] QPACK encoder stream (`0x02`)
 /// [2] QPACK decoder stream (`0x03`)
 pub fn H3WebTransportServer::server_init_streams(
@@ -293,6 +413,7 @@ pub fn H3WebTransportServer::server_init_streams(
     (setting_qpack_blocked_streams, 0UL),
     (setting_enable_connect_protocol, 1UL),
     (setting_h3_datagram, 1UL),
+    (setting_wt_enabled, 1UL),
     (setting_enable_webtransport_draft02, 1UL),
     (setting_wt_max_sessions_draft07, self.max_sessions),
     (setting_wt_max_sessions_draft13, self.max_sessions),
@@ -302,6 +423,11 @@ pub fn H3WebTransportServer::server_init_streams(
     @quic.encode(uni_type_qpack_encoder),
     @quic.encode(uni_type_qpack_decoder),
   ]
+}
+
+///|
+pub fn H3WebTransportServer::is_closed(self : H3WebTransportServer) -> Bool {
+  self.closed
 }
 
 ///|
@@ -327,7 +453,13 @@ pub fn H3WebTransportServer::active_session_count(
 }
 
 ///|
-/// Move out queued events without `.copy()` cloning.
+pub fn H3WebTransportServer::pending_connect_count(
+  self : H3WebTransportServer,
+) -> Int32 {
+  self.pending_connects.length()
+}
+
+///|
 pub fn H3WebTransportServer::take_events(
   self : H3WebTransportServer,
 ) -> Array[WtEvent] {
@@ -340,7 +472,6 @@ pub fn H3WebTransportServer::take_events(
 }
 
 ///|
-/// Move out queued actions without `.copy()` cloning.
 pub fn H3WebTransportServer::take_actions(
   self : H3WebTransportServer,
 ) -> Array[WtAction] {
@@ -352,17 +483,141 @@ pub fn H3WebTransportServer::take_actions(
   out
 }
 
+// ---------------------------------------------------------------------------
+// Direct-indexed fast stream table (64 slots + Map overflow)
+// ---------------------------------------------------------------------------
+
 ///|
-fn safe_varint(v : UInt64) -> Bytes {
-  @quic.encode(v & 0x3FFF_FFFF_FFFF_FFFFUL)
+fn fast_slot_index(sid : UInt64) -> Int32 {
+  ((sid >> 2) & (FAST_STREAM_SLOTS - 1).to_uint64()).to_int()
+}
+
+///|
+fn H3WebTransportServer::stream_get(
+  self : H3WebTransportServer,
+  sid : UInt64,
+) -> StreamState? {
+  let idx = fast_slot_index(sid)
+  match self.fast_streams[idx] {
+    Some(slot) if slot.sid == sid => Some(slot.state)
+    _ => self.overflow_streams.get(sid)
+  }
+}
+
+///|
+fn H3WebTransportServer::stream_set(
+  self : H3WebTransportServer,
+  sid : UInt64,
+  st : StreamState,
+) -> Unit {
+  let prev_is_head = self.stream_get(sid) is Some(HttpRequestHead(_))
+  let next_is_head = st is HttpRequestHead(_)
+  if !prev_is_head && next_is_head {
+    self.request_head_count += 1
+  } else if prev_is_head && !next_is_head {
+    self.request_head_count -= 1
+  }
+  let idx = fast_slot_index(sid)
+  match self.fast_streams[idx] {
+    Some(slot) if slot.sid == sid => slot.state = st
+    None => self.fast_streams[idx] = Some({ sid, state: st, })
+    Some(_) => self.overflow_streams[sid] = st
+  }
+}
+
+///|
+fn H3WebTransportServer::stream_remove(
+  self : H3WebTransportServer,
+  sid : UInt64,
+) -> Unit {
+  let idx = fast_slot_index(sid)
+  match self.fast_streams[idx] {
+    Some(slot) if slot.sid == sid => {
+      if slot.state is HttpRequestHead(_) {
+        self.request_head_count -= 1
+      }
+      self.fast_streams[idx] = None
+      return
+    }
+    _ => ()
+  }
+  if self.overflow_streams.get(sid) is Some(prev) {
+    if prev is HttpRequestHead(_) {
+      self.request_head_count -= 1
+    }
+    self.overflow_streams.remove(sid)
+  }
+}
+
+///|
+fn H3WebTransportServer::collect_session_children(
+  self : H3WebTransportServer,
+  session_id : UInt64,
+) -> Array[(UInt64, Bool)] {
+  let out : Array[(UInt64, Bool)] = []
+  for i = 0; i < FAST_STREAM_SLOTS; i = i + 1 {
+    if self.fast_streams[i] is Some(slot) {
+      match slot.state {
+        WtClientUni(owner) if owner == session_id => out.push((slot.sid, false))
+        WtClientBidi(owner) | WtServerBidi(owner) if owner == session_id =>
+          out.push((slot.sid, true))
+        _ => ()
+      }
+    }
+  }
+  for sid, st in self.overflow_streams {
+    match st {
+      WtClientUni(owner) if owner == session_id => out.push((sid, false))
+      WtClientBidi(owner) | WtServerBidi(owner) if owner == session_id =>
+        out.push((sid, true))
+      _ => ()
+    }
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Wire encoding helpers (no silent clamping)
+// ---------------------------------------------------------------------------
+
+///|
+fn u64_to_hex(v : UInt64) -> String {
+  if v == 0UL {
+    return "0"
+  }
+  let digits = "0123456789abcdef"
+  let rev : Array[Char] = []
+  let mut x = v
+  while x > 0UL {
+    rev.push(
+      digits.code_unit_at((x & 0xFUL).to_int()).to_int().unsafe_to_char(),
+    )
+    x = x >> 4
+  }
+  let sb = StringBuilder(capacity=rev.length())
+  for i = rev.length() - 1; i >= 0; i = i - 1 {
+    sb.write_char(rev[i])
+  }
+  sb.to_string()
+}
+
+///|
+fn write_varint_checked(buf : Buffer, v : UInt64) -> Bool {
+  if v > MAX_VARINT {
+    return false
+  }
+  @quic.write(buf, v)
+  true
 }
 
 ///|
 /// Encode prefix for a server-initiated WebTransport unidirectional stream (`0x54` + `session_id`).
 pub fn encode_uni_stream_header(session_id : UInt64) -> Bytes {
   let buf = Buffer(capacity=10)
-  buf.write_bytesview(safe_varint(uni_type_webtransport)[:])
-  buf.write_bytesview(safe_varint(session_id)[:])
+  @quic.write(buf, uni_type_webtransport)
+  if !write_varint_checked(buf, session_id) {
+    abort("session_id exceeds 62-bit QUIC varint")
+  }
   buf.to_bytes()
 }
 
@@ -370,32 +625,142 @@ pub fn encode_uni_stream_header(session_id : UInt64) -> Bytes {
 /// Encode prefix for a server-initiated WebTransport bidirectional stream (`0x41` + `session_id`).
 pub fn encode_bidi_stream_header(session_id : UInt64) -> Bytes {
   let buf = Buffer(capacity=10)
-  buf.write_bytesview(safe_varint(bidi_frame_webtransport_stream)[:])
-  buf.write_bytesview(safe_varint(session_id)[:])
+  @quic.write(buf, bidi_frame_webtransport_stream)
+  if !write_varint_checked(buf, session_id) {
+    abort("session_id exceeds 62-bit QUIC varint")
+  }
   buf.to_bytes()
 }
 
 ///|
 /// Encode an HTTP/3 WebTransport datagram (`Varint(session_id / 4) + payload`).
 pub fn encode_datagram(session_id : UInt64, payload : BytesView) -> Bytes {
-  let qsid = safe_varint(session_id / 4UL)
-  let buf = Buffer(capacity=qsid.length() + payload.length())
-  buf.write_bytesview(qsid[:])
+  let qsid = session_id / 4UL
+  let buf = Buffer(capacity=8 + payload.length())
+  if !write_varint_checked(buf, qsid) {
+    abort("quarter_stream_id exceeds 62-bit QUIC varint")
+  }
   buf.write_bytesview(payload)
   buf.to_bytes()
 }
 
 ///|
-/// Encode a `CLOSE_WEBTRANSPORT_SESSION` (0x2843) Capsule wrapped inside an HTTP/3 DATA frame.
+/// Encode UTF-8 truncated cleanly on a Unicode scalar boundary to at most `max_bytes` (draft-17 §6).
+fn utf8_encode_bounded(s : String, max_bytes : Int32) -> Bytes {
+  let buf = Buffer(
+    capacity=if s.length() < max_bytes { s.length() } else { max_bytes },
+  )
+  for ch in s {
+    let cp = ch.to_int()
+    let need = if cp < 0x80 {
+      1
+    } else if cp < 0x800 {
+      2
+    } else if cp < 0x10000 {
+      3
+    } else {
+      4
+    }
+    if buf.length() + need > max_bytes {
+      break
+    }
+    if need == 1 {
+      buf.write_byte(cp.to_byte())
+    } else if need == 2 {
+      buf.write_byte((0xc0 | (cp >> 6)).to_byte())
+      buf.write_byte((0x80 | (cp & 0x3f)).to_byte())
+    } else if need == 3 {
+      buf.write_byte((0xe0 | (cp >> 12)).to_byte())
+      buf.write_byte((0x80 | ((cp >> 6) & 0x3f)).to_byte())
+      buf.write_byte((0x80 | (cp & 0x3f)).to_byte())
+    } else {
+      buf.write_byte((0xf0 | (cp >> 18)).to_byte())
+      buf.write_byte((0x80 | ((cp >> 12) & 0x3f)).to_byte())
+      buf.write_byte((0x80 | ((cp >> 6) & 0x3f)).to_byte())
+      buf.write_byte((0x80 | (cp & 0x3f)).to_byte())
+    }
+  }
+  buf.to_bytes()
+}
+
+///|
+/// Strict UTF-8 decoder (draft-17 §6 requires rejecting invalid UTF-8 in `WT_CLOSE_SESSION`).
+fn utf8_decode_strict(data : BytesView) -> String? {
+  let sb = StringBuilder(capacity=data.length())
+  let n = data.length()
+  let mut i = 0
+  while i < n {
+    let b0 = data[i].to_int()
+    if b0 < 0x80 {
+      sb.write_char(b0.unsafe_to_char())
+      i += 1
+    } else if (b0 & 0xe0) == 0xc0 {
+      if i + 1 >= n {
+        return None
+      }
+      let b1 = data[i + 1].to_int()
+      if (b1 & 0xc0) != 0x80 {
+        return None
+      }
+      let cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+      if cp < 0x80 {
+        return None
+      }
+      sb.write_char(cp.unsafe_to_char())
+      i += 2
+    } else if (b0 & 0xf0) == 0xe0 {
+      if i + 2 >= n {
+        return None
+      }
+      let b1 = data[i + 1].to_int()
+      let b2 = data[i + 2].to_int()
+      if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 {
+        return None
+      }
+      let cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+      if cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff) {
+        return None
+      }
+      sb.write_char(cp.unsafe_to_char())
+      i += 3
+    } else if (b0 & 0xf8) == 0xf0 {
+      if i + 3 >= n {
+        return None
+      }
+      let b1 = data[i + 1].to_int()
+      let b2 = data[i + 2].to_int()
+      let b3 = data[i + 3].to_int()
+      if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+        return None
+      }
+      let cp = ((b0 & 0x07) << 18) |
+        ((b1 & 0x3f) << 12) |
+        ((b2 & 0x3f) << 6) |
+        (b3 & 0x3f)
+      if cp < 0x10000 || cp > 0x10ffff {
+        return None
+      }
+      sb.write_char(cp.unsafe_to_char())
+      i += 4
+    } else {
+      return None
+    }
+  }
+  Some(sb.to_string())
+}
+
+///|
+/// Encode a `WT_CLOSE_SESSION` (0x2843) Capsule wrapped inside an HTTP/3 DATA frame.
+/// Truncates `reason` on a UTF-8 character boundary to at most 1024 bytes (draft-17 §6).
 pub fn encode_close_capsule_frame(
   error_code : UInt32,
   reason : String,
 ) -> Bytes {
-  let reason_bytes = utf8_encode(reason)
+  let reason_bytes = utf8_encode_bounded(reason, MAX_CLOSE_REASON_BYTES)
   let cap_len = (4 + reason_bytes.length()).to_uint64()
   let cap = Buffer(capacity=12 + reason_bytes.length())
-  cap.write_bytesview(@quic.encode(capsule_close_wt_session)[:])
-  cap.write_bytesview(@quic.encode(cap_len)[:])
+  @quic.write(cap, capsule_close_wt_session)
+  @quic.write(cap, cap_len)
   cap.write_byte(((error_code >> 24) & 0xffU).to_byte())
   cap.write_byte(((error_code >> 16) & 0xffU).to_byte())
   cap.write_byte(((error_code >> 8) & 0xffU).to_byte())
@@ -405,16 +770,15 @@ pub fn encode_close_capsule_frame(
 }
 
 ///|
-/// Encode a `DRAIN_WEBTRANSPORT_SESSION` (0x78ae) Capsule wrapped inside an HTTP/3 DATA frame.
+/// Encode a `WT_DRAIN_SESSION` (0x78ae) Capsule wrapped inside an HTTP/3 DATA frame.
 pub fn encode_drain_capsule_frame() -> Bytes {
   let cap = Buffer(capacity=8)
-  cap.write_bytesview(@quic.encode(capsule_drain_wt_session)[:])
-  cap.write_bytesview(@quic.encode(0UL)[:])
+  @quic.write(cap, capsule_drain_wt_session)
+  @quic.write(cap, 0UL)
   @http3.Frame::encode(@http3.Frame::Data(cap.to_bytes()))
 }
 
 ///|
-/// Shared helper decoding `(type_varint, length_varint, header_bytes_consumed)`.
 fn decode_varint_pair(view : BytesView) -> (UInt64, UInt64, Int32)? {
   let (first, len1) = match @quic.decode(view) {
     Some(v) => v
@@ -428,7 +792,6 @@ fn decode_varint_pair(view : BytesView) -> (UInt64, UInt64, Int32)? {
 }
 
 ///|
-/// RFC 9114 §7.2.8: HTTP/2 frame types reserved and forbidden on all HTTP/3 streams.
 fn is_reserved_h2_frame(ftype : UInt64) -> Bool {
   ftype == 0x02UL || ftype == 0x06UL || ftype == 0x08UL || ftype == 0x09UL
 }
@@ -441,6 +804,23 @@ fn is_forbidden_on_request_stream(ftype : UInt64) -> Bool {
   ftype == h3_frame_push_promise ||
   ftype == h3_frame_goaway ||
   ftype == h3_frame_max_push_id
+}
+
+///|
+fn is_valid_wt_session_id(session_id : UInt64) -> Bool {
+  // WebTransport session IDs are client-initiated bidirectional stream IDs (RFC 9000 §2.1).
+  (session_id & 3UL) == 0UL
+}
+
+///|
+fn has_uppercase_ascii(s : String) -> Bool {
+  for ch in s {
+    let c = ch.to_int()
+    if c >= 65 && c <= 90 {
+      return true
+    }
+  }
+  false
 }
 
 ///|
@@ -457,90 +837,33 @@ fn concat_bytes(a : Bytes, b : BytesView) -> Bytes {
   buf.to_bytes()
 }
 
+// ---------------------------------------------------------------------------
+// Unified state transition & teardown helpers
+// ---------------------------------------------------------------------------
+
 ///|
-fn utf8_encode(s : String) -> Bytes {
-  let buf = Buffer(capacity=s.length())
-  for ch in s {
-    let cp = ch.to_int()
-    if cp < 0x80 {
-      buf.write_byte(cp.to_byte())
-    } else if cp < 0x800 {
-      buf.write_byte((0xc0 | (cp >> 6)).to_byte())
-      buf.write_byte((0x80 | (cp & 0x3f)).to_byte())
-    } else if cp < 0x10000 {
-      buf.write_byte((0xe0 | (cp >> 12)).to_byte())
-      buf.write_byte((0x80 | ((cp >> 6) & 0x3f)).to_byte())
-      buf.write_byte((0x80 | (cp & 0x3f)).to_byte())
-    } else {
-      buf.write_byte((0xf0 | (cp >> 18)).to_byte())
-      buf.write_byte((0x80 | ((cp >> 12) & 0x3f)).to_byte())
-      buf.write_byte((0x80 | ((cp >> 6) & 0x3f)).to_byte())
-      buf.write_byte((0x80 | (cp & 0x3f)).to_byte())
-    }
+fn H3WebTransportServer::push_event(
+  self : H3WebTransportServer,
+  ev : WtEvent,
+) -> Unit {
+  if self.events.length() >= default_max_queue {
+    self.fail_conn(h3_excessive_load, "event queue limit exceeded")
+    return
   }
-  buf.to_bytes()
+  self.events.push(ev)
 }
 
 ///|
-fn utf8_decode_lossy(data : BytesView) -> String {
-  let sb = StringBuilder(capacity=data.length())
-  let n = data.length()
-  let mut i = 0
-  while i < n {
-    let b0 = data[i].to_int()
-    if b0 < 0x80 {
-      sb.write_char(b0.unsafe_to_char())
-      i += 1
-    } else if (b0 & 0xe0) == 0xc0 && i + 1 < n {
-      let b1 = data[i + 1].to_int()
-      if (b1 & 0xc0) == 0x80 {
-        let cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
-        sb.write_char(if cp >= 0x80 { cp.unsafe_to_char() } else { '\u{FFFD}' })
-        i += 2
-      } else {
-        sb.write_char('\u{FFFD}')
-        i += 1
-      }
-    } else if (b0 & 0xf0) == 0xe0 && i + 2 < n {
-      let b1 = data[i + 1].to_int()
-      let b2 = data[i + 2].to_int()
-      if (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 {
-        let cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
-        if cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff) {
-          sb.write_char(cp.unsafe_to_char())
-        } else {
-          sb.write_char('\u{FFFD}')
-        }
-        i += 3
-      } else {
-        sb.write_char('\u{FFFD}')
-        i += 1
-      }
-    } else if (b0 & 0xf8) == 0xf0 && i + 3 < n {
-      let b1 = data[i + 1].to_int()
-      let b2 = data[i + 2].to_int()
-      let b3 = data[i + 3].to_int()
-      if (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 {
-        let cp = ((b0 & 0x07) << 18) |
-          ((b1 & 0x3f) << 12) |
-          ((b2 & 0x3f) << 6) |
-          (b3 & 0x3f)
-        if cp >= 0x10000 && cp <= 0x10ffff {
-          sb.write_char(cp.unsafe_to_char())
-        } else {
-          sb.write_char('\u{FFFD}')
-        }
-        i += 4
-      } else {
-        sb.write_char('\u{FFFD}')
-        i += 1
-      }
-    } else {
-      sb.write_char('\u{FFFD}')
-      i += 1
-    }
+fn H3WebTransportServer::push_action(
+  self : H3WebTransportServer,
+  act : WtAction,
+) -> Unit {
+  if self.actions.length() >= default_max_queue &&
+    !(act is CloseConnection(_, _)) {
+    self.fail_conn(h3_excessive_load, "action queue limit exceeded")
+    return
   }
-  sb.to_string()
+  self.actions.push(act)
 }
 
 ///|
@@ -549,6 +872,10 @@ fn H3WebTransportServer::fail_conn(
   code : UInt64,
   detail : String,
 ) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
   self.events.push(ProtocolError(code, detail))
   self.actions.push(CloseConnection(code, detail))
 }
@@ -558,13 +885,64 @@ fn H3WebTransportServer::retire_stream(
   self : H3WebTransportServer,
   sid : UInt64,
 ) -> Unit {
-  self.streams.remove(sid)
-  self.actions.push(ReleaseStream(sid))
+  self.stream_remove(sid)
+  self.push_action(ReleaseStream(sid))
 }
 
 ///|
-/// Clean up all child streams (active passthrough & early buffered) belonging to `session_id`
-/// so no entries remain in `self.streams` or `self.early_streams` after session termination.
+fn H3WebTransportServer::reject_http_stream(
+  self : H3WebTransportServer,
+  sid : UInt64,
+  status : String,
+  fin : Bool,
+) -> Unit {
+  let resp = @http3.response(status, [], b"")
+  self.push_action(WriteStream(sid, resp, true))
+  if fin {
+    self.retire_stream(sid)
+  } else {
+    self.stream_set(sid, Ignored)
+  }
+}
+
+///|
+fn H3WebTransportServer::reset_bidi_stream(
+  self : H3WebTransportServer,
+  sid : UInt64,
+  code : UInt64,
+  fin : Bool,
+) -> Unit {
+  self.push_action(ResetStream(sid, code))
+  self.push_action(StopSending(sid, code))
+  if fin {
+    self.retire_stream(sid)
+  } else {
+    self.stream_set(sid, Ignored)
+  }
+}
+
+///|
+fn H3WebTransportServer::evict_early_entry(
+  self : H3WebTransportServer,
+  sid : UInt64,
+  err_code : UInt64,
+  force_retire : Bool,
+) -> Unit {
+  guard self.early_streams.get(sid) is Some(entry) else { return }
+  self.early_total_bytes -= entry.total_bytes
+  self.early_streams.remove(sid)
+  self.push_action(StopSending(sid, err_code))
+  if entry.is_bidi {
+    self.push_action(ResetStream(sid, err_code))
+  }
+  if force_retire || entry.fin {
+    self.retire_stream(sid)
+  } else {
+    self.stream_set(sid, Ignored)
+  }
+}
+
+///|
 fn H3WebTransportServer::teardown_session_children(
   self : H3WebTransportServer,
   session_id : UInt64,
@@ -576,41 +954,134 @@ fn H3WebTransportServer::teardown_session_children(
     }
   }
   for sid in dead_early {
-    if self.early_streams.get(sid) is Some(entry) {
-      self.early_total_bytes -= entry.total_bytes
-      self.early_streams.remove(sid)
-      self.streams.remove(sid)
-      self.actions.push(StopSending(sid, wt_session_gone))
-      if entry.is_bidi {
-        self.actions.push(ResetStream(sid, wt_session_gone))
-      }
-      self.actions.push(ReleaseStream(sid))
-    }
+    self.evict_early_entry(sid, wt_session_gone, true)
   }
-
-  let dead_active : Array[(UInt64, Bool)] = []
-  for sid, st in self.streams {
-    match st {
-      WtClientUni(owner) =>
-        if owner == session_id {
-          dead_active.push((sid, false))
-        }
-      WtClientBidi(owner) | WtServerBidi(owner) =>
-        if owner == session_id {
-          dead_active.push((sid, true))
-        }
-      _ => ()
-    }
-  }
-  for item in dead_active {
+  for item in self.collect_session_children(session_id) {
     let (sid, is_bidi) = item
-    self.streams.remove(sid)
-    self.actions.push(StopSending(sid, wt_session_gone))
+    self.stream_remove(sid)
+    self.push_action(StopSending(sid, wt_session_gone))
     if is_bidi {
-      self.actions.push(ResetStream(sid, wt_session_gone))
+      self.push_action(ResetStream(sid, wt_session_gone))
     }
-    self.actions.push(ReleaseStream(sid))
+    self.push_action(ReleaseStream(sid))
   }
+}
+
+///|
+/// Unified active-session teardown used by peer CLOSE, peer FIN, reset, and capsule errors.
+fn H3WebTransportServer::terminate_active_session(
+  self : H3WebTransportServer,
+  session_id : UInt64,
+  code : UInt32,
+  reason : String,
+  send_fin~ : Bool = false,
+  reset_code? : UInt64,
+  keep_closed_after_capsule~ : Bool = false,
+) -> Unit {
+  self.active_sessions.remove(session_id)
+  self.teardown_session_children(session_id)
+  match reset_code {
+    Some(rc) => {
+      self.push_action(ResetStream(session_id, rc))
+      self.push_action(StopSending(session_id, rc))
+      self.retire_stream(session_id)
+    }
+    None => {
+      if send_fin {
+        self.push_action(WriteStream(session_id, b"", true))
+      }
+      if keep_closed_after_capsule {
+        self.push_action(StopSending(session_id, wt_session_gone))
+        self.stream_set(session_id, WtConnectClosedAfterCapsule)
+      } else {
+        self.retire_stream(session_id)
+      }
+    }
+  }
+  self.push_event(SessionClosed(session_id, code, reason))
+}
+
+// ---------------------------------------------------------------------------
+// Control stream & SETTINGS (§3.1, §7.1, RFC 9114 §7.2.4)
+// ---------------------------------------------------------------------------
+
+///|
+fn decode_settings_strict(
+  payload : BytesView,
+) -> Result[Array[(UInt64, UInt64)], (UInt64, String)] {
+  let pairs : Array[(UInt64, UInt64)] = []
+  let seen : Map[UInt64, Bool] = Map([])
+  let mut off = 0
+  let n = payload.length()
+  while off < n {
+    let (k, v, hlen) = match decode_varint_pair(payload[off:]) {
+      Some(t) => t
+      None => return Err((h3_frame_error, "truncated SETTINGS payload"))
+    }
+    off += hlen
+    if seen.contains(k) {
+      return Err((h3_settings_error, "duplicate SETTINGS identifier"))
+    }
+    seen[k] = true
+    // RFC 9114 §7.2.4.1: HTTP/2 settings 0x02..0x05 are forbidden in HTTP/3.
+    if k == 0x02UL || k == 0x03UL || k == 0x04UL || k == 0x05UL {
+      return Err((h3_settings_error, "forbidden HTTP/2 setting in HTTP/3"))
+    }
+    if (
+        k == setting_enable_connect_protocol ||
+        k == setting_h3_datagram ||
+        k == setting_wt_enabled ||
+        k == setting_enable_webtransport_draft02
+      ) &&
+      v > 1UL {
+      return Err((h3_settings_error, "boolean HTTP/3 setting must be 0 or 1"))
+    }
+    pairs.push((k, v))
+  }
+  Ok(pairs)
+}
+
+///|
+fn H3WebTransportServer::dispatch_pending_connect(
+  self : H3WebTransportServer,
+  sid : UInt64,
+) -> Unit {
+  guard self.pending_connects.get(sid) is Some(pc) else { return }
+  if pc.emitted {
+    return
+  }
+  // draft-17 §3.1: require peer SETTINGS_H3_DATAGRAM == 1 for WebTransport sessions.
+  let dgram_ok = match self.peer_settings {
+    Some(ps) => ps.h3_datagram
+    None => false
+  }
+  if !dgram_ok {
+    self.pending_connects.remove(sid)
+    self.teardown_session_children(sid)
+    self.reset_bidi_stream(sid, h3_message_error, pc.fin)
+    return
+  }
+  if self.active_sessions.length().to_uint64() >= self.max_sessions {
+    self.pending_connects.remove(sid)
+    self.teardown_session_children(sid)
+    // draft-17 §5.1: reset excess CONNECT streams with H3_REQUEST_REJECTED.
+    self.reset_bidi_stream(sid, h3_request_rejected, pc.fin)
+    return
+  }
+  // Origin verification (draft-17 §3.2 MUST).
+  if (self.require_origin && pc.req.origin == "") ||
+    (
+      self.allowed_origins.length() > 0 &&
+      pc.req.origin != "" &&
+      !self.allowed_origins.contains(pc.req.origin)
+    ) {
+    self.pending_connects.remove(sid)
+    self.teardown_session_children(sid)
+    self.reject_http_stream(sid, "403", pc.fin)
+    return
+  }
+  self.pending_connects[sid] = { ..pc, emitted: true, }
+  self.push_event(SessionRequest(pc.req))
 }
 
 ///|
@@ -637,10 +1108,11 @@ fn H3WebTransportServer::feed_control_bytes(
     if is_reserved_h2_frame(ftype) ||
       ftype == h3_frame_data ||
       ftype == h3_frame_headers ||
-      ftype == h3_frame_push_promise {
+      ftype == h3_frame_push_promise ||
+      ftype == bidi_frame_webtransport_stream {
       self.fail_conn(
         h3_frame_unexpected,
-        "forbidden frame 0x\{ftype} on HTTP/3 control stream",
+        "forbidden frame 0x\{u64_to_hex(ftype)} on HTTP/3 control stream",
       )
       return
     }
@@ -652,7 +1124,7 @@ fn H3WebTransportServer::feed_control_bytes(
     if view.length() < total {
       break
     }
-    let payload = view[hlen:total].to_owned()
+    let payload_view = view[hlen:total]
     off += total
 
     if !self.control_got_settings {
@@ -662,14 +1134,16 @@ fn H3WebTransportServer::feed_control_bytes(
         )
         return
       }
-      let pairs = @http3.read_settings(payload) catch {
-        e => {
-          self.fail_conn(h3_settings_error, e.to_string())
+      let pairs = match decode_settings_strict(payload_view) {
+        Ok(p) => p
+        Err((code, msg)) => {
+          self.fail_conn(code, msg)
           return
         }
       }
       let mut ecp = false
       let mut dgram = false
+      let mut wt_en = false
       let mut wt_max = 0UL
       let mut draft02 = false
       for p in pairs {
@@ -678,6 +1152,8 @@ fn H3WebTransportServer::feed_control_bytes(
           ecp = v == 1UL
         } else if k == setting_h3_datagram {
           dgram = v == 1UL
+        } else if k == setting_wt_enabled {
+          wt_en = v == 1UL
         } else if k == setting_enable_webtransport_draft02 {
           if v == 1UL {
             draft02 = true
@@ -695,12 +1171,19 @@ fn H3WebTransportServer::feed_control_bytes(
       let ps : PeerH3Settings = {
         enable_connect_protocol: ecp,
         h3_datagram: dgram,
+        wt_enabled: wt_en,
         wt_max_sessions: wt_max,
         wt_draft02: draft02,
       }
       self.control_got_settings = true
       self.peer_settings = Some(ps)
-      self.events.push(PeerSettings(ps))
+      self.push_event(PeerSettings(ps))
+      // Release any CONNECT requests that arrived before client SETTINGS (draft-17 §7.1).
+      let queued = self.awaiting_settings_order.copy()
+      self.awaiting_settings_order.clear()
+      for csid in queued {
+        self.dispatch_pending_connect(csid)
+      }
     } else if ftype == h3_frame_settings {
       self.fail_conn(
         h3_frame_unexpected, "duplicate SETTINGS frame on HTTP/3 control stream",
@@ -719,6 +1202,34 @@ fn H3WebTransportServer::feed_control_bytes(
 }
 
 ///|
+/// RFC 9204 §4.3: we advertise QPACK_MAX_TABLE_CAPACITY = 0, so any dynamic-table insertion or
+/// non-zero capacity instruction on the QPACK encoder stream is a QPACK_ENCODER_STREAM_ERROR.
+fn H3WebTransportServer::feed_qpack_encoder_bytes(
+  self : H3WebTransportServer,
+  data : BytesView,
+  fin : Bool,
+) -> Unit {
+  for i = 0; i < data.length(); i = i + 1 {
+    // Only Set Dynamic Table Capacity = 0 (`0b0010_0000` == 0x20) is legal when capacity == 0.
+    if data[i] != b'\x20' {
+      self.fail_conn(
+        h3_qpack_encoder_stream_error, "QPACK dynamic table instruction with max_table_capacity=0",
+      )
+      return
+    }
+  }
+  if fin {
+    self.fail_conn(
+      h3_closed_critical_stream, "peer closed QPACK encoder critical stream",
+    )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Early stream buffering (bounded: 8 streams / 16 KiB / 1s)
+// ---------------------------------------------------------------------------
+
+///|
 fn H3WebTransportServer::buffer_early_stream(
   self : H3WebTransportServer,
   sid : UInt64,
@@ -730,9 +1241,9 @@ fn H3WebTransportServer::buffer_early_stream(
 ) -> Bool {
   if self.early_streams.length() >= max_early_streams ||
     self.early_total_bytes + initial_data.length() > max_early_bytes {
-    self.actions.push(StopSending(sid, wt_buffered_stream_rejected))
+    self.push_action(StopSending(sid, wt_buffered_stream_rejected))
     if is_bidi {
-      self.actions.push(ResetStream(sid, wt_buffered_stream_rejected))
+      self.push_action(ResetStream(sid, wt_buffered_stream_rejected))
     }
     return false
   }
@@ -761,17 +1272,7 @@ fn H3WebTransportServer::append_early_stream(
 ) -> Unit {
   guard self.early_streams.get(sid) is Some(entry) else { return }
   if self.early_total_bytes + data.length() > max_early_bytes {
-    self.early_total_bytes -= entry.total_bytes
-    self.early_streams.remove(sid)
-    self.actions.push(StopSending(sid, wt_buffered_stream_rejected))
-    if entry.is_bidi {
-      self.actions.push(ResetStream(sid, wt_buffered_stream_rejected))
-    }
-    if fin {
-      self.retire_stream(sid)
-    } else {
-      self.streams[sid] = Ignored
-    }
+    self.evict_early_entry(sid, wt_buffered_stream_rejected, fin)
     return
   }
   if data.length() > 0 {
@@ -785,13 +1286,14 @@ fn H3WebTransportServer::append_early_stream(
 }
 
 ///|
-/// Evict out-of-order early streams that have waited >= `timeout_ms` (default 1000ms)
-/// without a matching Extended CONNECT request. Returns count of evicted streams.
 pub fn H3WebTransportServer::expire_early_streams(
   self : H3WebTransportServer,
   now_ms : Int64,
   timeout_ms~ : Int64 = default_early_timeout_ms,
 ) -> Int32 {
+  if self.closed {
+    return 0
+  }
   let expired : Array[UInt64] = []
   for sid, entry in self.early_streams {
     if now_ms - entry.created_ms >= timeout_ms {
@@ -799,22 +1301,14 @@ pub fn H3WebTransportServer::expire_early_streams(
     }
   }
   for sid in expired {
-    if self.early_streams.get(sid) is Some(entry) {
-      self.early_total_bytes -= entry.total_bytes
-      self.early_streams.remove(sid)
-      self.actions.push(StopSending(sid, wt_buffered_stream_rejected))
-      if entry.is_bidi {
-        self.actions.push(ResetStream(sid, wt_buffered_stream_rejected))
-      }
-      if entry.fin {
-        self.retire_stream(sid)
-      } else {
-        self.streams[sid] = Ignored
-      }
-    }
+    self.evict_early_entry(sid, wt_buffered_stream_rejected, false)
   }
   expired.length()
 }
+
+// ---------------------------------------------------------------------------
+// Stream classification & Extended CONNECT parsing
+// ---------------------------------------------------------------------------
 
 ///|
 fn H3WebTransportServer::classify_uni_stream(
@@ -833,10 +1327,10 @@ fn H3WebTransportServer::classify_uni_stream(
         }
         self.retire_stream(sid)
       } else if view.length() > max_varint_pair_bytes {
-        self.streams[sid] = Ignored
-        self.actions.push(StopSending(sid, h3_frame_error))
+        self.stream_set(sid, Ignored)
+        self.push_action(StopSending(sid, h3_frame_error))
       } else {
-        self.streams[sid] = PendingUniHeader(view.to_owned())
+        self.stream_set(sid, PendingUniHeader(view.to_owned()))
       }
       return
     }
@@ -850,10 +1344,9 @@ fn H3WebTransportServer::classify_uni_stream(
       return
     }
     self.control_seen = true
-    self.streams[sid] = UniControl
+    self.stream_set(sid, UniControl)
     self.feed_control_bytes(view[tlen:], fin)
   } else if stype == uni_type_push {
-    // RFC 9114 §6.2.2: only servers may open push streams; client push stream is a protocol error.
     self.fail_conn(
       h3_stream_creation_error, "client opened forbidden HTTP/3 push stream",
     )
@@ -863,66 +1356,65 @@ fn H3WebTransportServer::classify_uni_stream(
       return
     }
     self.qpack_enc_seen = true
-    self.streams[sid] = UniQpackEncoder
-    if fin {
-      self.fail_conn(
-        h3_closed_critical_stream, "peer closed QPACK encoder stream",
-      )
-    }
+    self.stream_set(sid, UniQpackEncoder)
+    self.feed_qpack_encoder_bytes(view[tlen:], fin)
   } else if stype == uni_type_qpack_decoder {
     if self.qpack_dec_seen {
       self.fail_conn(h3_stream_creation_error, "duplicate QPACK decoder stream")
       return
     }
     self.qpack_dec_seen = true
-    self.streams[sid] = UniQpackDecoder
+    self.stream_set(sid, UniQpackDecoder)
     if fin {
       self.fail_conn(
         h3_closed_critical_stream, "peer closed QPACK decoder stream",
       )
     }
   } else if stype == uni_type_webtransport {
-    // Decode second varint (`session_id`) BEFORE inspecting payload length so first packets
-    // carrying >64B (e.g., 1200B media chunks!) are never falsely rejected!
     let (session_id, slen) = match @quic.decode(view[tlen:]) {
       Some(v) => v
       None => {
         if fin {
           self.retire_stream(sid)
         } else if view.length() > max_varint_pair_bytes {
-          self.streams[sid] = Ignored
-          self.actions.push(StopSending(sid, h3_frame_error))
+          self.stream_set(sid, Ignored)
+          self.push_action(StopSending(sid, h3_frame_error))
         } else {
-          self.streams[sid] = PendingUniHeader(view.to_owned())
+          self.stream_set(sid, PendingUniHeader(view.to_owned()))
         }
         return
       }
     }
+    if !is_valid_wt_session_id(session_id) {
+      self.fail_conn(
+        h3_id_error, "WebTransport uni stream references non-client-bidi session_id",
+      )
+      return
+    }
     let rest = view[tlen + slen:]
     if self.active_sessions.contains(session_id) {
-      self.events.push(UniStreamOpened(session_id, sid))
+      self.push_event(UniStreamOpened(session_id, sid))
       if rest.length() > 0 || fin {
-        self.events.push(ClientUniData(session_id, sid, rest, fin))
+        self.push_event(ClientUniData(session_id, sid, rest, fin))
       }
       if fin {
         self.retire_stream(sid)
       } else {
-        self.streams[sid] = WtClientUni(session_id)
+        self.stream_set(sid, WtClientUni(session_id))
       }
     } else if self.buffer_early_stream(
         sid, session_id, false, rest, fin, now_ms,
       ) {
-      self.streams[sid] = EarlyBuffered
+      self.stream_set(sid, EarlyBuffered)
     } else if fin {
       self.retire_stream(sid)
     } else {
-      self.streams[sid] = Ignored
+      self.stream_set(sid, Ignored)
     }
-    // Unknown or GREASE unidirectional stream (RFC 9114 §6.2.3): safely ignore & release on FIN.
   } else if fin {
     self.retire_stream(sid)
   } else {
-    self.streams[sid] = Ignored
+    self.stream_set(sid, Ignored)
   }
 }
 
@@ -945,10 +1437,9 @@ fn H3WebTransportServer::classify_bidi_stream(
         }
         self.retire_stream(sid)
       } else if view.length() > max_varint_pair_bytes {
-        self.streams[sid] = Ignored
-        self.actions.push(ResetStream(sid, h3_frame_error))
+        self.reset_bidi_stream(sid, h3_frame_error, false)
       } else {
-        self.streams[sid] = PendingBidiHeader(view.to_owned())
+        self.stream_set(sid, PendingBidiHeader(view.to_owned()))
       }
       return
     }
@@ -961,31 +1452,36 @@ fn H3WebTransportServer::classify_bidi_stream(
         if fin {
           self.retire_stream(sid)
         } else if view.length() > max_varint_pair_bytes {
-          self.streams[sid] = Ignored
-          self.actions.push(ResetStream(sid, h3_frame_error))
+          self.reset_bidi_stream(sid, h3_frame_error, false)
         } else {
-          self.streams[sid] = PendingBidiHeader(view.to_owned())
+          self.stream_set(sid, PendingBidiHeader(view.to_owned()))
         }
         return
       }
     }
+    if !is_valid_wt_session_id(session_id) {
+      self.fail_conn(
+        h3_id_error, "WebTransport bidi stream references non-client-bidi session_id",
+      )
+      return
+    }
     let rest = view[vlen + slen:]
     if self.active_sessions.contains(session_id) {
-      self.events.push(BidiStreamOpened(session_id, sid))
+      self.push_event(BidiStreamOpened(session_id, sid))
       if rest.length() > 0 || fin {
-        self.events.push(ClientBidiData(session_id, sid, rest, fin))
+        self.push_event(ClientBidiData(session_id, sid, rest, fin))
       }
       if fin {
         self.retire_stream(sid)
       } else {
-        self.streams[sid] = WtClientBidi(session_id)
+        self.stream_set(sid, WtClientBidi(session_id))
       }
     } else if self.buffer_early_stream(sid, session_id, true, rest, fin, now_ms) {
-      self.streams[sid] = EarlyBuffered
+      self.stream_set(sid, EarlyBuffered)
     } else if fin {
       self.retire_stream(sid)
     } else {
-      self.streams[sid] = Ignored
+      self.stream_set(sid, Ignored)
     }
   } else {
     self.parse_http_request_head(sid, view, fin)
@@ -1007,10 +1503,11 @@ fn H3WebTransportServer::parse_http_request_head(
       Some(v) => v
       None => break
     }
-    if is_forbidden_on_request_stream(ftype) {
+    if is_forbidden_on_request_stream(ftype) ||
+      ftype == bidi_frame_webtransport_stream {
       self.fail_conn(
         h3_frame_unexpected,
-        "forbidden frame 0x\{ftype} on HTTP/3 request stream",
+        "forbidden frame 0x\{u64_to_hex(ftype)} on HTTP/3 request stream",
       )
       return
     }
@@ -1021,103 +1518,151 @@ fn H3WebTransportServer::parse_http_request_head(
       return
     }
     if flen > max_header_section_bytes.to_uint64() {
-      let resp = @http3.response("431", [], b"")
-      self.actions.push(WriteStream(sid, resp, true))
-      if fin {
-        self.retire_stream(sid)
-      } else {
-        self.streams[sid] = Ignored
-      }
+      self.reject_http_stream(sid, "431", fin)
       return
     }
     let total = hlen + flen.to_int()
     if cur.length() < total {
       break
     }
-    let payload = cur[hlen:total].to_owned()
+    let payload_view = cur[hlen:total]
     off += total
 
     if ftype == h3_frame_headers {
-      let fields = @qpack.decode(payload) catch {
+      let fields = @qpack.decode(payload_view.to_owned()) catch {
         e => {
           self.fail_conn(h3_qpack_decompression_failed, e.detail())
           return
         }
       }
-      let mut meth = ""
-      let mut scheme = ""
-      let mut authority = ""
-      let mut path = ""
-      let mut protocol = ""
+      // Strict RFC 9114 §4.3 / RFC 9220 §3 pseudo-header & field-name validation.
+      let mut meth : String? = None
+      let mut scheme : String? = None
+      let mut authority : String? = None
+      let mut path : String? = None
+      let mut protocol : String? = None
       let mut origin = ""
       let mut draft02 = false
+      let mut saw_regular = false
       let regular : Array[@header.Header] = []
       for h in fields {
         let (name, value) = h.ascii()
-        match name {
-          ":method" => meth = value
-          ":scheme" => scheme = value
-          ":authority" => authority = value
-          ":path" => path = value
-          ":protocol" => protocol = value
-          _ => {
-            if name == "origin" {
-              origin = value
-            } else if name == "sec-webtransport-http3-draft02" {
-              draft02 = true
-            }
-            regular.push(h)
-          }
-        }
-      }
-      if meth == "CONNECT" && protocol == "webtransport" {
-        // RFC 9220 §3 & draft-ietf-webtrans-http3: `:scheme` ("https"), `:authority`, and `:path` are mandatory.
-        if scheme != "https" || authority == "" || path == "" {
-          let resp = @http3.response("400", [], b"")
-          self.actions.push(WriteStream(sid, resp, true))
-          if fin {
-            self.retire_stream(sid)
-          } else {
-            self.streams[sid] = Ignored
-          }
+        if name.length() == 0 || has_uppercase_ascii(name) {
+          self.reset_bidi_stream(sid, h3_message_error, fin)
           return
         }
-        // Enforce `max_sessions` limit advertised in SETTINGS.
-        if self.active_sessions.length().to_uint64() >= self.max_sessions {
-          let resp = @http3.response("429", [], b"")
-          self.actions.push(WriteStream(sid, resp, true))
-          if fin {
-            self.retire_stream(sid)
-          } else {
-            self.streams[sid] = Ignored
+        if name.has_prefix(":") {
+          if saw_regular {
+            self.reset_bidi_stream(sid, h3_message_error, fin)
+            return
           }
+          match name {
+            ":method" =>
+              if meth is Some(_) {
+                self.reset_bidi_stream(sid, h3_message_error, fin)
+                return
+              } else {
+                meth = Some(value)
+              }
+            ":scheme" =>
+              if scheme is Some(_) {
+                self.reset_bidi_stream(sid, h3_message_error, fin)
+                return
+              } else {
+                scheme = Some(value)
+              }
+            ":authority" =>
+              if authority is Some(_) {
+                self.reset_bidi_stream(sid, h3_message_error, fin)
+                return
+              } else {
+                authority = Some(value)
+              }
+            ":path" =>
+              if path is Some(_) {
+                self.reset_bidi_stream(sid, h3_message_error, fin)
+                return
+              } else {
+                path = Some(value)
+              }
+            ":protocol" =>
+              if protocol is Some(_) {
+                self.reset_bidi_stream(sid, h3_message_error, fin)
+                return
+              } else {
+                protocol = Some(value)
+              }
+            _ => {
+              // Unknown pseudo-header is malformed per RFC 9114 §4.3.
+              self.reset_bidi_stream(sid, h3_message_error, fin)
+              return
+            }
+          }
+        } else {
+          saw_regular = true
+          if name == "origin" {
+            origin = value
+          } else if name == "sec-webtransport-http3-draft02" {
+            draft02 = true
+          }
+          regular.push(h)
+        }
+      }
+      let m = match meth {
+        Some(v) => v
+        None => {
+          self.reset_bidi_stream(sid, h3_message_error, fin)
+          return
+        }
+      }
+      // RFC 9220 §3: `:protocol` is ONLY permitted on CONNECT requests.
+      if m != "CONNECT" && protocol is Some(_) {
+        self.reset_bidi_stream(sid, h3_message_error, fin)
+        return
+      }
+      let proto = protocol.unwrap_or("")
+      if m == "CONNECT" &&
+        (proto == "webtransport-h3" || proto == "webtransport") {
+        let sc = scheme.unwrap_or("")
+        let au = authority.unwrap_or("")
+        let pa = path.unwrap_or("")
+        if sc != "https" || au == "" || pa == "" {
+          self.reject_http_stream(sid, "400", fin)
+          return
+        }
+        if self.pending_connects.length() >= self.max_pending_connects {
+          self.reset_bidi_stream(sid, h3_request_rejected, fin)
           return
         }
         let req : SessionRequest = {
           session_id: sid,
-          path,
-          authority,
+          protocol: proto,
+          path: pa,
+          authority: au,
           origin,
           draft02,
           headers: regular,
         }
         let rest = if off < n { view[off:].to_owned() } else { b"" }
-        self.pending_connects[sid] = { req, rest_bytes: rest, fin, }
-        self.streams[sid] = WtConnectPending(sid)
-        self.events.push(SessionRequest(req))
-      } else {
-        // Non-WebTransport HTTP/3 requests receive a clean 405 Method Not Allowed without scope creep.
-        let resp = @http3.response("405", [], b"")
-        self.actions.push(WriteStream(sid, resp, true))
-        if fin {
-          self.retire_stream(sid)
-        } else {
-          self.streams[sid] = Ignored
+        self.pending_connects[sid] = {
+          req,
+          rest_bytes: rest,
+          fin,
+          emitted: false,
         }
+        self.stream_set(sid, WtConnectPending(sid))
+        if self.control_got_settings {
+          self.dispatch_pending_connect(sid)
+        } else {
+          // draft-17 §7.1: hold CONNECT until client SETTINGS arrive.
+          self.awaiting_settings_order.push(sid)
+        }
+      } else {
+        self.reject_http_stream(sid, "405", fin)
       }
       return
     }
-    // Unknown / GREASE frame before HEADERS: skip and continue.
+    // Unknown / GREASE frame before HEADERS: skip zero-copy without `to_owned()`.
   }
 
   let rem = view[off:]
@@ -1129,17 +1674,22 @@ fn H3WebTransportServer::parse_http_request_head(
     }
     self.retire_stream(sid)
   } else if rem.length() > max_header_section_bytes + max_varint_pair_bytes {
-    let resp = @http3.response("431", [], b"")
-    self.actions.push(WriteStream(sid, resp, true))
-    self.streams[sid] = Ignored
+    self.reject_http_stream(sid, "431", false)
   } else {
-    self.streams[sid] = HttpRequestHead(rem.to_owned())
+    let already_head = self.stream_get(sid) is Some(HttpRequestHead(_))
+    if !already_head && self.request_head_count >= self.max_request_heads {
+      self.reset_bidi_stream(sid, h3_request_rejected, false)
+      return
+    }
+    self.stream_set(sid, HttpRequestHead(rem.to_owned()))
   }
 }
 
+// ---------------------------------------------------------------------------
+// Active CONNECT Capsule stream (RFC 9297 + draft-17 §6)
+// ---------------------------------------------------------------------------
+
 ///|
-/// Parse HTTP/3 DATA frames on an active WebTransport CONNECT stream and extract RFC 9297 Capsules.
-/// `st.hdr_buf` only ever holds at most a partial 16-byte frame header; frame payloads stream directly!
 fn H3WebTransportServer::feed_connect_capsule_stream(
   self : H3WebTransportServer,
   st : ConnectStreamState,
@@ -1165,6 +1715,11 @@ fn H3WebTransportServer::feed_connect_capsule_stream(
       cursor = cursor[take:]
       st.data_remaining -= take.to_uint64()
       if !self.feed_capsule_bytes(st, chunk) {
+        // draft-17 §6: any additional data after WT_CLOSE_SESSION MUST reset with H3_MESSAGE_ERROR!
+        if cursor.length() > 0 &&
+          self.stream_get(st.session_id) is Some(WtConnectClosedAfterCapsule) {
+          self.reset_bidi_stream(st.session_id, h3_message_error, fin)
+        }
         return
       }
       continue
@@ -1184,7 +1739,6 @@ fn H3WebTransportServer::feed_connect_capsule_stream(
       continue
     }
 
-    // Need a frame header `(ftype, flen)`: combine tiny `st.hdr_buf` if present.
     if st.hdr_buf.length() == 0 {
       if cursor.length() == 0 {
         break
@@ -1192,10 +1746,11 @@ fn H3WebTransportServer::feed_connect_capsule_stream(
       match decode_varint_pair(cursor) {
         Some((ftype, flen, hlen)) => {
           cursor = cursor[hlen:]
-          if is_forbidden_on_request_stream(ftype) {
+          if is_forbidden_on_request_stream(ftype) ||
+            ftype == bidi_frame_webtransport_stream {
             self.fail_conn(
               h3_frame_unexpected,
-              "forbidden frame 0x\{ftype} on WebTransport CONNECT stream",
+              "forbidden frame 0x\{u64_to_hex(ftype)} on WebTransport CONNECT stream",
             )
             return
           }
@@ -1223,10 +1778,11 @@ fn H3WebTransportServer::feed_connect_capsule_stream(
         Some((ftype, flen, hlen)) => {
           st.hdr_buf = b""
           cursor = combined[hlen:]
-          if is_forbidden_on_request_stream(ftype) {
+          if is_forbidden_on_request_stream(ftype) ||
+            ftype == bidi_frame_webtransport_stream {
             self.fail_conn(
               h3_frame_unexpected,
-              "forbidden frame 0x\{ftype} on WebTransport CONNECT stream",
+              "forbidden frame 0x\{u64_to_hex(ftype)} on WebTransport CONNECT stream",
             )
             return
           }
@@ -1264,10 +1820,8 @@ fn H3WebTransportServer::feed_connect_capsule_stream(
       )
       return
     }
-    self.active_sessions.remove(st.session_id)
-    self.teardown_session_children(st.session_id)
-    self.retire_stream(st.session_id)
-    self.events.push(SessionClosed(st.session_id, 0U, ""))
+    // draft-17 §6: clean CONNECT FIN closes our send side too and emits code=0, reason="".
+    self.terminate_active_session(st.session_id, 0U, "", send_fin=true)
   }
 }
 
@@ -1280,12 +1834,11 @@ fn H3WebTransportServer::feed_capsule_bytes(
   chunk : BytesView,
 ) -> Bool {
   if st.capsule_buf.length() + chunk.length() > max_capsule_bytes * 2 {
-    self.active_sessions.remove(st.session_id)
-    self.teardown_session_children(st.session_id)
-    self.actions.push(ResetStream(st.session_id, h3_excessive_load))
-    self.retire_stream(st.session_id)
-    self.events.push(
-      SessionClosed(st.session_id, 0U, "capsule buffer exceeded"),
+    self.terminate_active_session(
+      st.session_id,
+      0U,
+      "capsule buffer exceeded",
+      reset_code=h3_excessive_load,
     )
     return false
   }
@@ -1299,11 +1852,12 @@ fn H3WebTransportServer::feed_capsule_bytes(
       None => break
     }
     if clen > max_capsule_bytes.to_uint64() {
-      self.active_sessions.remove(st.session_id)
-      self.teardown_session_children(st.session_id)
-      self.actions.push(ResetStream(st.session_id, h3_excessive_load))
-      self.retire_stream(st.session_id)
-      self.events.push(SessionClosed(st.session_id, 0U, "capsule too large"))
+      self.terminate_active_session(
+        st.session_id,
+        0U,
+        "capsule too large",
+        reset_code=h3_excessive_load,
+      )
       return false
     }
     let total = hlen + clen.to_int()
@@ -1314,26 +1868,61 @@ fn H3WebTransportServer::feed_capsule_bytes(
     off += total
 
     if ctype == capsule_close_wt_session {
-      // CLOSE_WEBTRANSPORT_SESSION MUST carry at least 4 bytes of `Application Error Code`.
       if payload.length() < 4 {
         self.active_sessions.remove(st.session_id)
         self.teardown_session_children(st.session_id)
         self.retire_stream(st.session_id)
         self.fail_conn(
-          h3_frame_error, "CLOSE_WEBTRANSPORT_SESSION capsule shorter than 4 bytes",
+          h3_frame_error, "WT_CLOSE_SESSION capsule shorter than 4 bytes",
         )
         return false
+      }
+      let reason_raw = payload[4:]
+      // draft-17 §6: reason > 1024B or invalid UTF-8 MUST reset CONNECT with H3_MESSAGE_ERROR.
+      if reason_raw.length() > MAX_CLOSE_REASON_BYTES {
+        self.terminate_active_session(
+          st.session_id,
+          0U,
+          "close reason exceeds 1024 bytes",
+          reset_code=h3_message_error,
+        )
+        return false
+      }
+      let msg = match utf8_decode_strict(reason_raw) {
+        Some(s) => s
+        None => {
+          self.terminate_active_session(
+            st.session_id,
+            0U,
+            "close reason invalid UTF-8",
+            reset_code=h3_message_error,
+          )
+          return false
+        }
       }
       let code = (payload[0].to_uint() << 24) |
         (payload[1].to_uint() << 16) |
         (payload[2].to_uint() << 8) |
         payload[3].to_uint()
-      let msg = utf8_decode_lossy(payload[4:])
+      let trailing = off < n
       st.capsule_buf = b""
-      self.active_sessions.remove(st.session_id)
-      self.teardown_session_children(st.session_id)
-      self.retire_stream(st.session_id)
-      self.events.push(SessionClosed(st.session_id, code, msg))
+      if trailing {
+        // draft-17 §6: extra bytes after WT_CLOSE_SESSION MUST reset with H3_MESSAGE_ERROR.
+        self.terminate_active_session(
+          st.session_id,
+          code,
+          msg,
+          reset_code=h3_message_error,
+        )
+      } else {
+        self.terminate_active_session(
+          st.session_id,
+          code,
+          msg,
+          send_fin=true,
+          keep_closed_after_capsule=true,
+        )
+      }
       return false
     } else if ctype == capsule_drain_wt_session {
       if payload.length() != 0 {
@@ -1341,12 +1930,13 @@ fn H3WebTransportServer::feed_capsule_bytes(
         self.teardown_session_children(st.session_id)
         self.retire_stream(st.session_id)
         self.fail_conn(
-          h3_frame_error, "DRAIN_WEBTRANSPORT_SESSION capsule must have empty payload",
+          h3_frame_error, "WT_DRAIN_SESSION capsule must have empty payload",
         )
         return false
       }
-      self.events.push(SessionDraining(st.session_id))
+      self.push_event(SessionDraining(st.session_id))
     }
+    // draft-17 §5.1: ignore unknown or flow-control capsules when flow control is not enabled.
   }
   if off > 0 {
     st.capsule_buf = st.capsule_buf[off:].to_owned()
@@ -1354,9 +1944,13 @@ fn H3WebTransportServer::feed_capsule_bytes(
   true
 }
 
+// ---------------------------------------------------------------------------
+// Public ingress & application control API
+// ---------------------------------------------------------------------------
+
 ///|
-/// Feed incoming QUIC stream data (`sid`, `data`, `fin`) with single-table lookup and zero-copy
-/// `BytesView` passthrough on established WebTransport media/control streams.
+/// Feed incoming QUIC stream data (`sid`, `data`, `fin`).
+/// Hot established WebTransport streams resolve in O(1) via `fast_streams` with zero-copy `BytesView`.
 pub fn H3WebTransportServer::on_stream_data(
   self : H3WebTransportServer,
   sid : UInt64,
@@ -1364,43 +1958,50 @@ pub fn H3WebTransportServer::on_stream_data(
   fin : Bool,
   now_ms~ : Int64 = 0L,
 ) -> Unit {
-  match self.streams.get(sid) {
-    // Hot path #1: client -> server WebTransport unidirectional stream
+  if self.closed {
+    return
+  }
+  match self.stream_get(sid) {
     Some(WtClientUni(session_id)) => {
       if self.active_sessions.contains(session_id) {
-        self.events.push(ClientUniData(session_id, sid, data[:], fin))
+        self.push_event(ClientUniData(session_id, sid, data[:], fin))
       }
       if fin {
         self.retire_stream(sid)
       }
     }
-    // Hot path #2: client-initiated WebTransport bidirectional stream
     Some(WtClientBidi(session_id)) => {
       if self.active_sessions.contains(session_id) {
-        self.events.push(ClientBidiData(session_id, sid, data[:], fin))
+        self.push_event(ClientBidiData(session_id, sid, data[:], fin))
       }
       if fin {
         self.retire_stream(sid)
       }
     }
-    // Hot path #3: peer reply on server-initiated WebTransport bidirectional stream
     Some(WtServerBidi(session_id)) => {
       if self.active_sessions.contains(session_id) {
-        self.events.push(ServerBidiData(session_id, sid, data[:], fin))
+        self.push_event(ServerBidiData(session_id, sid, data[:], fin))
       }
       if fin {
         self.retire_stream(sid)
       }
     }
     Some(UniControl) => self.feed_control_bytes(data[:], fin)
-    Some(UniQpackEncoder) | Some(UniQpackDecoder) =>
+    Some(UniQpackEncoder) => self.feed_qpack_encoder_bytes(data[:], fin)
+    Some(UniQpackDecoder) =>
       if fin {
         self.fail_conn(
-          h3_closed_critical_stream, "peer closed QPACK critical stream",
+          h3_closed_critical_stream, "peer closed QPACK decoder critical stream",
         )
       }
     Some(WtConnectActive(st)) =>
       self.feed_connect_capsule_stream(st, data[:], fin)
+    Some(WtConnectClosedAfterCapsule) =>
+      if data.length() > 0 {
+        self.reset_bidi_stream(sid, h3_message_error, fin)
+      } else if fin {
+        self.retire_stream(sid)
+      }
     Some(WtConnectPending(session_id)) =>
       if self.pending_connects.get(session_id) is Some(pc) {
         let combined = concat_bytes(pc.rest_bytes, data[:])
@@ -1409,7 +2010,7 @@ pub fn H3WebTransportServer::on_stream_data(
           return
         }
         self.pending_connects[session_id] = {
-          req: pc.req,
+          ..pc,
           rest_bytes: combined,
           fin: pc.fin || fin,
         }
@@ -1440,45 +2041,47 @@ pub fn H3WebTransportServer::on_stream_data(
 }
 
 ///|
-/// Register a server-initiated WebTransport bidirectional stream (`sid % 4 == 1`)
-/// so incoming bytes from the peer on `sid` emit `ServerBidiData`.
 pub fn H3WebTransportServer::register_server_bidi_stream(
   self : H3WebTransportServer,
   session_id : UInt64,
   sid : UInt64,
 ) -> Bool {
-  if !self.active_sessions.contains(session_id) || (sid & 3UL) != 1UL {
+  if self.closed ||
+    !self.active_sessions.contains(session_id) ||
+    (sid & 3UL) != 1UL {
     return false
   }
-  self.streams[sid] = WtServerBidi(session_id)
+  self.stream_set(sid, WtServerBidi(session_id))
   true
 }
 
 ///|
-/// Notify that peer sent `RESET_STREAM` on `sid`, reclaiming all state and QUIC stream quota.
 pub fn H3WebTransportServer::on_stream_reset(
   self : H3WebTransportServer,
   sid : UInt64,
   error_code : UInt64,
 ) -> Unit {
+  if self.closed {
+    return
+  }
   if self.early_streams.get(sid) is Some(entry) {
     self.early_total_bytes -= entry.total_bytes
     self.early_streams.remove(sid)
   }
-  match self.streams.get(sid) {
+  match self.stream_get(sid) {
     Some(UniControl) | Some(UniQpackEncoder) | Some(UniQpackDecoder) => {
-      self.streams.remove(sid)
+      self.stream_remove(sid)
       self.fail_conn(
         h3_closed_critical_stream, "peer reset HTTP/3 critical stream",
       )
     }
-    Some(WtConnectActive(st)) => {
-      let sess_id = st.session_id
-      self.active_sessions.remove(sess_id)
-      self.teardown_session_children(sess_id)
-      self.retire_stream(sid)
-      self.events.push(SessionClosed(sess_id, 0U, "connect reset"))
-    }
+    Some(WtConnectActive(st)) =>
+      self.terminate_active_session(
+        st.session_id,
+        0U,
+        "connect reset",
+        send_fin=true,
+      )
     Some(WtConnectPending(session_id)) => {
       self.pending_connects.remove(session_id)
       self.teardown_session_children(session_id)
@@ -1489,7 +2092,7 @@ pub fn H3WebTransportServer::on_stream_reset(
     | Some(WtServerBidi(session_id)) => {
       self.retire_stream(sid)
       if self.active_sessions.contains(session_id) {
-        self.events.push(StreamReset(session_id, sid, error_code))
+        self.push_event(StreamReset(session_id, sid, error_code))
       }
     }
     _ => self.retire_stream(sid)
@@ -1497,12 +2100,22 @@ pub fn H3WebTransportServer::on_stream_reset(
 }
 
 ///|
-/// Feed a received QUIC RFC 9221 datagram carrying an HTTP/3 WebTransport datagram.
-/// Guards against 62-bit varint multiplication overflow and yields a zero-copy `BytesView`.
+/// Feed a received QUIC datagram carrying an HTTP/3 WebTransport datagram.
+/// Requires peer `SETTINGS_H3_DATAGRAM == 1` (draft-17 §3.1).
 pub fn H3WebTransportServer::on_datagram(
   self : H3WebTransportServer,
   raw : Bytes,
 ) -> Unit {
+  if self.closed {
+    return
+  }
+  let dgram_ok = match self.peer_settings {
+    Some(ps) => ps.h3_datagram
+    None => false
+  }
+  if !dgram_ok {
+    return
+  }
   guard @quic.decode(raw[:]) is Some((quarter_stream_id, consumed)) else {
     return
   }
@@ -1511,21 +2124,28 @@ pub fn H3WebTransportServer::on_datagram(
   }
   let session_id = quarter_stream_id * 4UL
   if self.active_sessions.contains(session_id) {
-    self.events.push(Datagram(session_id, raw[consumed:]))
+    self.push_event(Datagram(session_id, raw[consumed:]))
   }
 }
 
 ///|
-/// Approve a pending WebTransport Extended CONNECT request, sending HTTP/3 200 OK
-/// (without FIN) and flushing any early streams buffered for this `session_id`.
 pub fn H3WebTransportServer::accept_session(
   self : H3WebTransportServer,
   session_id : UInt64,
   extra_headers~ : Array[@header.Header] = [],
 ) -> Bool {
+  if self.closed {
+    return false
+  }
   guard self.pending_connects.get(session_id) is Some(pc) else { return false }
+  if !pc.emitted {
+    return false
+  }
   if self.active_sessions.length().to_uint64() >= self.max_sessions {
-    return self.reject_session(session_id, status="429") && false
+    self.pending_connects.remove(session_id)
+    self.teardown_session_children(session_id)
+    self.reset_bidi_stream(session_id, h3_request_rejected, pc.fin)
+    return false
   }
   self.pending_connects.remove(session_id)
 
@@ -1539,11 +2159,9 @@ pub fn H3WebTransportServer::accept_session(
     resp_headers.push(h)
   }
   let resp = @http3.response("200", resp_headers, b"")
-  // Extended CONNECT 200 OK MUST NOT send FIN on the CONNECT stream!
-  self.actions.push(WriteStream(session_id, resp, false))
+  self.push_action(WriteStream(session_id, resp, false))
   self.active_sessions[session_id] = true
 
-  // Flush any out-of-order early streams that arrived before CONNECT was approved.
   let ready_sids : Array[UInt64] = []
   for sid, entry in self.early_streams {
     if entry.session_id == session_id {
@@ -1555,9 +2173,9 @@ pub fn H3WebTransportServer::accept_session(
       self.early_total_bytes -= entry.total_bytes
       self.early_streams.remove(sid)
       if entry.is_bidi {
-        self.events.push(BidiStreamOpened(session_id, sid))
+        self.push_event(BidiStreamOpened(session_id, sid))
       } else {
-        self.events.push(UniStreamOpened(session_id, sid))
+        self.push_event(UniStreamOpened(session_id, sid))
       }
       let mut emitted = false
       let last_idx = entry.chunks.length() - 1
@@ -1565,25 +2183,25 @@ pub fn H3WebTransportServer::accept_session(
         let is_fin = entry.fin && i == last_idx
         let chunk_view = entry.chunks[i][:]
         if entry.is_bidi {
-          self.events.push(ClientBidiData(session_id, sid, chunk_view, is_fin))
+          self.push_event(ClientBidiData(session_id, sid, chunk_view, is_fin))
         } else {
-          self.events.push(ClientUniData(session_id, sid, chunk_view, is_fin))
+          self.push_event(ClientUniData(session_id, sid, chunk_view, is_fin))
         }
         emitted = true
       }
       if entry.fin && !emitted {
         if entry.is_bidi {
-          self.events.push(ClientBidiData(session_id, sid, b""[:], true))
+          self.push_event(ClientBidiData(session_id, sid, b""[:], true))
         } else {
-          self.events.push(ClientUniData(session_id, sid, b""[:], true))
+          self.push_event(ClientUniData(session_id, sid, b""[:], true))
         }
       }
       if entry.fin {
         self.retire_stream(sid)
       } else if entry.is_bidi {
-        self.streams[sid] = WtClientBidi(session_id)
+        self.stream_set(sid, WtClientBidi(session_id))
       } else {
-        self.streams[sid] = WtClientUni(session_id)
+        self.stream_set(sid, WtClientUni(session_id))
       }
     }
   }
@@ -1595,7 +2213,7 @@ pub fn H3WebTransportServer::accept_session(
     skip_remaining: 0UL,
     capsule_buf: b"",
   }
-  self.streams[session_id] = WtConnectActive(st)
+  self.stream_set(session_id, WtConnectActive(st))
   if pc.rest_bytes.length() > 0 || pc.fin {
     self.feed_connect_capsule_stream(st, pc.rest_bytes[:], pc.fin)
   }
@@ -1603,51 +2221,51 @@ pub fn H3WebTransportServer::accept_session(
 }
 
 ///|
-/// Reject a pending WebTransport Extended CONNECT request with an HTTP status (e.g., "403", "404").
 pub fn H3WebTransportServer::reject_session(
   self : H3WebTransportServer,
   session_id : UInt64,
   status~ : String = "403",
 ) -> Bool {
+  if self.closed {
+    return false
+  }
   guard self.pending_connects.get(session_id) is Some(pc) else { return false }
   self.pending_connects.remove(session_id)
-  let resp = @http3.response(status, [], b"")
-  self.actions.push(WriteStream(session_id, resp, true))
-  if pc.fin {
-    self.retire_stream(session_id)
-  } else {
-    self.streams[session_id] = Ignored
-  }
+  self.reject_http_stream(session_id, status, pc.fin)
   self.teardown_session_children(session_id)
   true
 }
 
 ///|
-/// Close an active WebTransport session gracefully by sending `CLOSE_WEBTRANSPORT_SESSION` + FIN
-/// and tearing down all associated child streams.
 pub fn H3WebTransportServer::close_session(
   self : H3WebTransportServer,
   session_id : UInt64,
   error_code~ : UInt32 = 0U,
   reason~ : String = "",
 ) -> Bool {
+  if self.closed {
+    return false
+  }
   guard self.active_sessions.contains(session_id) else { return false }
   self.active_sessions.remove(session_id)
   self.teardown_session_children(session_id)
-  self.streams[session_id] = Ignored
+  self.stream_set(session_id, Ignored)
   let frame = encode_close_capsule_frame(error_code, reason)
-  self.actions.push(WriteStream(session_id, frame, true))
+  self.push_action(WriteStream(session_id, frame, true))
+  self.push_action(StopSending(session_id, wt_session_gone))
   true
 }
 
 ///|
-/// Notify peer that an active WebTransport session is draining (`DRAIN_WEBTRANSPORT_SESSION`).
 pub fn H3WebTransportServer::drain_session(
   self : H3WebTransportServer,
   session_id : UInt64,
 ) -> Bool {
+  if self.closed {
+    return false
+  }
   guard self.active_sessions.contains(session_id) else { return false }
   let frame = encode_drain_capsule_frame()
-  self.actions.push(WriteStream(session_id, frame, false))
+  self.push_action(WriteStream(session_id, frame, false))
   true
 }

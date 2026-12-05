@@ -27,17 +27,27 @@ pub fn encode_uni_stream_header(UInt64) -> Bytes
 
 pub let h3_closed_critical_stream : UInt64
 
+pub fn h3_code_to_wt_app(UInt64) -> UInt32?
+
 pub let h3_excessive_load : UInt64
 
 pub let h3_frame_error : UInt64
 
 pub let h3_frame_unexpected : UInt64
 
+pub let h3_id_error : UInt64
+
 pub let h3_message_error : UInt64
 
 pub let h3_missing_settings : UInt64
 
+pub let h3_qpack_decoder_stream_error : UInt64
+
 pub let h3_qpack_decompression_failed : UInt64
+
+pub let h3_qpack_encoder_stream_error : UInt64
+
+pub let h3_request_rejected : UInt64
 
 pub let h3_settings_error : UInt64
 
@@ -53,6 +63,14 @@ pub let setting_qpack_blocked_streams : UInt64
 
 pub let setting_qpack_max_table_capacity : UInt64
 
+pub let setting_wt_enabled : UInt64
+
+pub let setting_wt_initial_max_data : UInt64
+
+pub let setting_wt_initial_max_streams_bidi : UInt64
+
+pub let setting_wt_initial_max_streams_uni : UInt64
+
 pub let setting_wt_max_sessions_draft07 : UInt64
 
 pub let setting_wt_max_sessions_draft13 : UInt64
@@ -67,7 +85,15 @@ pub let uni_type_qpack_encoder : UInt64
 
 pub let uni_type_webtransport : UInt64
 
+pub let wt_alpn_error : UInt64
+
+pub fn wt_app_code_to_h3(UInt32) -> UInt64
+
 pub let wt_buffered_stream_rejected : UInt64
+
+pub let wt_flow_control_error : UInt64
+
+pub let wt_requirements_not_met : UInt64
 
 pub let wt_session_gone : UInt64
 
@@ -84,11 +110,13 @@ pub fn H3WebTransportServer::close_session(Self, UInt64, error_code? : UInt32, r
 pub fn H3WebTransportServer::drain_session(Self, UInt64) -> Bool
 pub fn H3WebTransportServer::expire_early_streams(Self, Int64, timeout_ms? : Int64) -> Int32
 pub fn H3WebTransportServer::has_session(Self, UInt64) -> Bool
-pub fn H3WebTransportServer::new(max_sessions? : UInt64) -> Self
+pub fn H3WebTransportServer::is_closed(Self) -> Bool
+pub fn H3WebTransportServer::new(max_sessions? : UInt64, allowed_origins? : Array[String], require_origin? : Bool, max_pending_connects? : Int32, max_request_heads? : Int32) -> Self
 pub fn H3WebTransportServer::on_datagram(Self, Bytes) -> Unit
 pub fn H3WebTransportServer::on_stream_data(Self, UInt64, Bytes, Bool, now_ms? : Int64) -> Unit
 pub fn H3WebTransportServer::on_stream_reset(Self, UInt64, UInt64) -> Unit
 pub fn H3WebTransportServer::peer_settings(Self) -> PeerH3Settings?
+pub fn H3WebTransportServer::pending_connect_count(Self) -> Int32
 pub fn H3WebTransportServer::register_server_bidi_stream(Self, UInt64, UInt64) -> Bool
 pub fn H3WebTransportServer::reject_session(Self, UInt64, status? : String) -> Bool
 pub fn H3WebTransportServer::server_init_streams(Self) -> Array[Bytes]
@@ -99,6 +127,7 @@ pub fn H3WebTransportServer::take_events(Self) -> Array[WtEvent]
 pub(all) struct PeerH3Settings {
   enable_connect_protocol : Bool
   h3_datagram : Bool
+  wt_enabled : Bool
   wt_max_sessions : UInt64
   wt_draft02 : Bool
 }
@@ -106,6 +135,7 @@ pub(all) struct PeerH3Settings {
 #derive(Eq, @debug.Debug)
 pub(all) struct SessionRequest {
   session_id : UInt64
+  protocol : String
   path : String
   authority : String
   origin : String

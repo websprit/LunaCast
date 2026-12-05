@@ -2,29 +2,43 @@
 /// LunaCast Phase 2 End-to-End WebTransport over HTTP/3 Echo & Verification Server.
 /// Runs:
 /// 1. Native QUIC/HTTP3 WebTransport server (`127.0.0.1:<udp_port>`, default 14433)
-///    with ephemeral ECDSA P-256 <=14d self-signed cert & ChaCha20-first TLS 1.3.
-/// 2. Lightweight local HTTP/1.1 test harness (`127.0.0.1:<http_port>`, default 18080)
-///    serving a self-running Chrome `new WebTransport(...)` E2E verification page
-///    (including 4 KiB >64B streams and 150-stream `MAX_STREAMS` replenishment stress).
+///    with ephemeral ECDSA P-256 <=14d self-signed cert, strict Origin checking, and
+///    bounded per-connection flow-control defaults (`QuicServerConfig::default`).
+/// 2. Local HTTP/1.1 test harness (`127.0.0.1:<http_port>`, default 18080) serving a
+///    self-running Chrome `new WebTransport(...)` E2E verification page.
 
 ///|
-let max_echo_stream_bytes : Int32 = 65_536
+let max_echo_stream_bytes : Int32 = 16_384
+
+///|
+priv struct OwnedBuf {
+  session_id : UInt64
+  buf : Buffer
+}
 
 ///|
 priv struct ConnCtx {
   wt : @webtransport_h3.H3WebTransportServer
   bidi_alloc : @driver.ServerBidiAlloc
+  uni_alloc : @driver.ServerStreamAlloc
   mut init_sent : Bool
   mut last_evict_ms : Int64
-  uni_accum : Map[UInt64, Buffer]
-  server_bidi_accum : Map[UInt64, Buffer]
+  uni_accum : Map[UInt64, OwnedBuf]
+  server_bidi_accum : Map[UInt64, OwnedBuf]
 }
 
 ///|
-fn ConnCtx::new() -> ConnCtx {
+fn ConnCtx::new(allowed_origins : Array[String]) -> ConnCtx {
   {
-    wt: @webtransport_h3.H3WebTransportServer::new(max_sessions=64UL),
-    bidi_alloc: @driver.ServerBidiAlloc::new(initial_max_streams=100UL),
+    wt: @webtransport_h3.H3WebTransportServer::new(
+      max_sessions=1UL,
+      allowed_origins~,
+    ),
+    bidi_alloc: @driver.ServerBidiAlloc::new(initial_max_streams=32UL),
+    uni_alloc: @driver.ServerStreamAlloc::new(
+      is_uni=true,
+      initial_max_streams=1024UL,
+    ),
     init_sent: false,
     last_evict_ms: 0L,
     uni_accum: Map([]),
@@ -33,7 +47,22 @@ fn ConnCtx::new() -> ConnCtx {
 }
 
 ///|
-/// Apply all pending `WtAction`s to `sess`. Returns `false` if connection was closed.
+fn clear_session_accum(
+  map : Map[UInt64, OwnedBuf],
+  session_id : UInt64,
+) -> Unit {
+  let dead : Array[UInt64] = []
+  for sid, entry in map {
+    if entry.session_id == session_id {
+      dead.push(sid)
+    }
+  }
+  for sid in dead {
+    map.remove(sid)
+  }
+}
+
+///|
 fn flush_wt_actions(
   sess : @conn.Session[@socket.Addr],
   wt : @webtransport_h3.H3WebTransportServer,
@@ -48,7 +77,7 @@ fn flush_wt_actions(
       @webtransport_h3.WtAction::ResetStream(sid, code) => sess.reset(sid, code)
       @webtransport_h3.WtAction::ReleaseStream(sid) => sess.release(sid)
       @webtransport_h3.WtAction::CloseConnection(code, reason) => {
-        println("[WT] Closing QUIC conn code=0x\{code} reason=\{reason}")
+        println("[WT] Closing QUIC conn code=\{code} reason=\{reason}")
         sess.close(code, b"", now_us)
         alive = false
       }
@@ -81,6 +110,192 @@ fn ensure_server_init(
     "[WT] Sent HTTP/3 server init streams (SETTINGS + QPACK enc/dec) suite=\{sess.suite_code()} alpn=\{alpn_str}",
   )
   true
+}
+
+///|
+fn handle_wt_event(
+  sess : @conn.Session[@socket.Addr],
+  ctx : ConnCtx,
+  wt_ev : @webtransport_h3.WtEvent,
+  now_us : Int64,
+) -> Bool {
+  match wt_ev {
+    @webtransport_h3.WtEvent::PeerSettings(ps) =>
+      println(
+        "[WT] Peer SETTINGS: connect=\{ps.enable_connect_protocol} dgram=\{ps.h3_datagram} wt_en=\{ps.wt_enabled} max_sess=\{ps.wt_max_sessions} draft02=\{ps.wt_draft02}",
+      )
+    @webtransport_h3.WtEvent::SessionRequest(req) => {
+      println(
+        "[WT] SessionRequest sid=\{req.session_id} proto=\{req.protocol} path=\{req.path} origin=\{req.origin}",
+      )
+      if ctx.wt.accept_session(req.session_id) {
+        if !flush_wt_actions(sess, ctx.wt, now_us) {
+          return false
+        }
+        if ctx.bidi_alloc.try_open_bidi() is Some(srv_bidi) {
+          ignore(ctx.wt.register_server_bidi_stream(req.session_id, srv_bidi))
+          ctx.server_bidi_accum[srv_bidi] = {
+            session_id: req.session_id,
+            buf: Buffer(capacity=64),
+          }
+          let prefix = @webtransport_h3.encode_bidi_stream_header(
+            req.session_id,
+          )
+          let msg = Buffer(capacity=prefix.length() + 17)
+          msg.write_bytesview(prefix[:])
+          msg.write_bytesview(b"SERVER_INIT_HELLO"[:])
+          sess.write(srv_bidi, msg.to_bytes(), fin=true)
+          println(
+            "[WT] Opened server-initiated bidi stream sid=\{srv_bidi} for session=\{req.session_id}",
+          )
+        }
+      }
+    }
+    @webtransport_h3.WtEvent::UniStreamOpened(session_id, sid) =>
+      ctx.uni_accum[sid] = { session_id, buf: Buffer(capacity=256), }
+    @webtransport_h3.WtEvent::ClientBidiData(_session_id, sid, data, fin) =>
+      sess.write(sid, data.to_owned(), fin~)
+    @webtransport_h3.WtEvent::ServerBidiData(session_id, sid, data, fin) => {
+      let entry = match ctx.server_bidi_accum.get(sid) {
+        Some(e) => e
+        None => {
+          let e : OwnedBuf = { session_id, buf: Buffer(capacity=64), }
+          ctx.server_bidi_accum[sid] = e
+          e
+        }
+      }
+      if entry.buf.length() + data.length() > max_echo_stream_bytes {
+        ctx.server_bidi_accum.remove(sid)
+        sess.stop(sid, @webtransport_h3.h3_excessive_load)
+      } else {
+        entry.buf.write_bytesview(data)
+        if fin {
+          let reply = entry.buf.to_bytes()
+          ctx.server_bidi_accum.remove(sid)
+          let ok = reply == b"CHROME_REPLY_OK"
+          println(
+            "[WT] Server-bidi sid=\{sid} got client reply len=\{reply.length()} ok=\{ok}",
+          )
+        }
+      }
+    }
+    @webtransport_h3.WtEvent::ClientUniData(session_id, sid, data, fin) => {
+      let entry = match ctx.uni_accum.get(sid) {
+        Some(e) => e
+        None => {
+          let e : OwnedBuf = { session_id, buf: Buffer(capacity=256), }
+          ctx.uni_accum[sid] = e
+          e
+        }
+      }
+      if entry.buf.length() + data.length() > max_echo_stream_bytes {
+        ctx.uni_accum.remove(sid)
+        sess.stop(sid, @webtransport_h3.h3_excessive_load)
+      } else {
+        entry.buf.write_bytesview(data)
+        if fin {
+          let payload = entry.buf.to_bytes()
+          ctx.uni_accum.remove(sid)
+          if ctx.uni_alloc.try_open() is Some(_) {
+            let out_sid = sess.open_uni()
+            let hdr = @webtransport_h3.encode_uni_stream_header(session_id)
+            let out = Buffer(capacity=hdr.length() + 9 + payload.length())
+            out.write_bytesview(hdr[:])
+            out.write_bytesview(b"UNI_ECHO:"[:])
+            out.write_bytesview(payload[:])
+            sess.write(out_sid, out.to_bytes(), fin=true)
+          }
+        }
+      }
+    }
+    @webtransport_h3.WtEvent::StreamReset(_session_id, sid, _code) => {
+      ctx.uni_accum.remove(sid)
+      ctx.server_bidi_accum.remove(sid)
+    }
+    @webtransport_h3.WtEvent::Datagram(session_id, payload) =>
+      ignore(
+        sess.send_datagram(
+          @webtransport_h3.encode_datagram(session_id, payload),
+        ),
+      )
+    @webtransport_h3.WtEvent::SessionDraining(session_id) =>
+      println("[WT] Session draining sid=\{session_id}")
+    @webtransport_h3.WtEvent::SessionClosed(session_id, code, reason) => {
+      clear_session_accum(ctx.uni_accum, session_id)
+      clear_session_accum(ctx.server_bidi_accum, session_id)
+      println(
+        "[WT] Session closed sid=\{session_id} code=\{code} reason=\{reason}",
+      )
+    }
+    @webtransport_h3.WtEvent::ProtocolError(code, detail) =>
+      println("[WT] Protocol error code=\{code} detail=\{detail}")
+    _ => ()
+  }
+  true
+}
+
+///|
+fn handle_quic_session(
+  sess : @conn.Session[@socket.Addr],
+  conns : Map[Bytes, ConnCtx],
+  allowed_origins : Array[String],
+  now_us : Int64,
+) -> Unit {
+  let now_ms = now_us / 1000L
+  let ctx = match conns.get(sess.cid) {
+    Some(c) => c
+    None => {
+      let c = ConnCtx::new(allowed_origins)
+      conns[sess.cid] = c
+      c
+    }
+  }
+  let mut closed = false
+  for ev in sess.take_events() {
+    match ev {
+      @conn.Event::Connected =>
+        if !ensure_server_init(sess, ctx, now_us) {
+          conns.remove(sess.cid)
+          return
+        }
+      @conn.Event::Readable(sid) => {
+        if !ensure_server_init(sess, ctx, now_us) {
+          conns.remove(sess.cid)
+          return
+        }
+        let data = sess.read(sid)
+        let fin = sess.finished(sid)
+        ctx.wt.on_stream_data(sid, data, fin, now_ms~)
+      }
+      @conn.Event::Reset(sid, code) => {
+        ctx.uni_accum.remove(sid)
+        ctx.server_bidi_accum.remove(sid)
+        ctx.wt.on_stream_reset(sid, code)
+      }
+      @conn.Event::Datagram =>
+        for dg in sess.take_datagrams() {
+          ctx.wt.on_datagram(dg)
+        }
+      @conn.Event::Closed(code) => {
+        println("[QUIC] Connection closed code=\{code}")
+        closed = true
+      }
+      _ => ()
+    }
+  }
+  if closed {
+    conns.remove(sess.cid)
+    return
+  }
+  for wt_ev in ctx.wt.take_events() {
+    if !handle_wt_event(sess, ctx, wt_ev, now_us) {
+      conns.remove(sess.cid)
+      return
+    }
+  }
+  if !flush_wt_actions(sess, ctx.wt, now_us) {
+    conns.remove(sess.cid)
+  }
 }
 
 ///|
@@ -138,7 +353,6 @@ fn build_test_html(udp_port : String, hash_js : String) -> String {
     $|    await wt.ready;
     $|    res.steps.handshake = 'OK';
     $|
-    $|    // 1. Client-initiated bidirectional stream with 4096-byte payload (>64B)
     $|    const payload4k = 'B'.repeat(4096);
     $|    const bidi = await wt.createBidirectionalStream();
     $|    const bw = bidi.writable.getWriter();
@@ -148,7 +362,6 @@ fn build_test_html(udp_port : String, hash_js : String) -> String {
     $|    if (bidiReply !== payload4k) throw new Error('bidi 4k mismatch len=' + bidiReply.length);
     $|    res.steps.client_bidi_4k_echo = 'OK (4096B)';
     $|
-    $|    // 2. Client uni stream with 4096-byte first chunk (>64B regression guard) -> Server uni push
     $|    const uniInReader = wt.incomingUnidirectionalStreams.getReader();
     $|    const uni4k = 'U'.repeat(4096);
     $|    const uniOut = await wt.createUnidirectionalStream();
@@ -161,9 +374,8 @@ fn build_test_html(udp_port : String, hash_js : String) -> String {
     $|    if (uniReply !== 'UNI_ECHO:' + uni4k) throw new Error('uni 4k mismatch len=' + uniReply.length);
     $|    res.steps.uni_4k_roundtrip = 'OK (4105B)';
     $|
-    $|    // 3. Open 150 unidirectional streams (> 128 initial limit) to verify MAX_STREAMS credit release!
     $|    let burstEchoed = 0;
-    $|    for (let i = 0; i < 150; i++) {
+    $|    for (let i = 0; i < 64; i++) {
     $|      const s = await wt.createUnidirectionalStream();
     $|      const w = s.getWriter();
     $|      const tag = 'seq-' + i;
@@ -175,10 +387,9 @@ fn build_test_html(udp_port : String, hash_js : String) -> String {
     $|      if (backText !== 'UNI_ECHO:' + tag) throw new Error('burst mismatch at ' + i + ': ' + backText);
     $|      burstEchoed++;
     $|    }
-    $|    res.steps.uni_burst_150_streams = 'OK (' + burstEchoed + ' streams > 128 quota)';
+    $|    res.steps.uni_burst_64_streams = 'OK (' + burstEchoed + ' streams > 32 quota)';
     $|    uniInReader.releaseLock();
     $|
-    $|    // 4. HTTP/3 Datagram echo
     $|    const dw = wt.datagrams.writable.getWriter();
     $|    const dr = wt.datagrams.readable.getReader();
     $|    await dw.write(enc.encode('hello-chrome-dgram'));
@@ -190,7 +401,6 @@ fn build_test_html(udp_port : String, hash_js : String) -> String {
     $|    dw.releaseLock();
     $|    dr.releaseLock();
     $|
-    $|    // 5. Server-initiated bidirectional stream (RFC 9000 sid=1 -> WT 0x41)
     $|    const srvBidiReader = wt.incomingBidirectionalStreams.getReader();
     $|    const { value: srvBidi, done: sbDone } = await srvBidiReader.read();
     $|    if (sbDone || !srvBidi) throw new Error('missing server-initiated bidi stream');
@@ -202,7 +412,6 @@ fn build_test_html(udp_port : String, hash_js : String) -> String {
     $|    res.steps.server_bidi_roundtrip = sbRecv + ' -> CHROME_REPLY_OK';
     $|    srvBidiReader.releaseLock();
     $|
-    $|    // 6. Graceful CLOSE_WEBTRANSPORT_SESSION capsule
     $|    wt.close({ closeCode: 7, reason: 'e2e-pass' });
     $|    await wt.closed;
     $|    res.steps.graceful_close = 'OK';
@@ -266,6 +475,10 @@ async fn main {
   let args = @env.args()
   let udp_port = if args.length() >= 2 { args[1] } else { "14433" }
   let http_port = if args.length() >= 3 { args[2] } else { "18080" }
+  let allowed_origins = [
+    "http://127.0.0.1:\{http_port}",
+    "http://localhost:\{http_port}",
+  ]
 
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=10)
   let hash_js = format_hash_js_array(cert.sha256_bytes)
@@ -313,179 +526,7 @@ async fn main {
         }
       },
       on_session=(sess, now_us) => {
-        let now_ms = now_us / 1000L
-        let ctx = match conns.get(sess.cid) {
-          Some(c) => c
-          None => {
-            let c = ConnCtx::new()
-            conns[sess.cid] = c
-            c
-          }
-        }
-        let mut closed = false
-        for ev in sess.take_events() {
-          match ev {
-            @conn.Event::Connected =>
-              if !ensure_server_init(sess, ctx, now_us) {
-                conns.remove(sess.cid)
-                return
-              }
-            @conn.Event::Readable(sid) => {
-              if !ensure_server_init(sess, ctx, now_us) {
-                conns.remove(sess.cid)
-                return
-              }
-              let data = sess.read(sid)
-              let fin = sess.finished(sid)
-              ctx.wt.on_stream_data(sid, data, fin, now_ms~)
-            }
-            @conn.Event::Reset(sid, code) => {
-              ctx.uni_accum.remove(sid)
-              ctx.server_bidi_accum.remove(sid)
-              ctx.wt.on_stream_reset(sid, code)
-            }
-            @conn.Event::Datagram =>
-              for dg in sess.take_datagrams() {
-                ctx.wt.on_datagram(dg)
-              }
-            @conn.Event::Closed(code) => {
-              println("[QUIC] Connection closed code=0x\{code}")
-              closed = true
-            }
-            _ => ()
-          }
-        }
-        if closed {
-          conns.remove(sess.cid)
-          return
-        }
-
-        for wt_ev in ctx.wt.take_events() {
-          match wt_ev {
-            @webtransport_h3.WtEvent::PeerSettings(ps) =>
-              println(
-                "[WT] Peer SETTINGS: connect=\{ps.enable_connect_protocol} dgram=\{ps.h3_datagram} max_sess=\{ps.wt_max_sessions} draft02=\{ps.wt_draft02}",
-              )
-            @webtransport_h3.WtEvent::SessionRequest(req) => {
-              println(
-                "[WT] SessionRequest sid=\{req.session_id} path=\{req.path} auth=\{req.authority} origin=\{req.origin} draft02=\{req.draft02}",
-              )
-              if ctx.wt.accept_session(req.session_id) {
-                if !flush_wt_actions(sess, ctx.wt, now_us) {
-                  conns.remove(sess.cid)
-                  return
-                }
-                if ctx.bidi_alloc.try_open_bidi() is Some(srv_bidi) {
-                  ignore(
-                    ctx.wt.register_server_bidi_stream(req.session_id, srv_bidi),
-                  )
-                  ctx.server_bidi_accum[srv_bidi] = Buffer(capacity=64)
-                  let prefix = @webtransport_h3.encode_bidi_stream_header(
-                    req.session_id,
-                  )
-                  let msg = Buffer(capacity=prefix.length() + 17)
-                  msg.write_bytesview(prefix[:])
-                  msg.write_bytesview(b"SERVER_INIT_HELLO"[:])
-                  sess.write(srv_bidi, msg.to_bytes(), fin=true)
-                  println(
-                    "[WT] Opened server-initiated bidi stream sid=\{srv_bidi} for session=\{req.session_id}",
-                  )
-                }
-              }
-            }
-            @webtransport_h3.WtEvent::UniStreamOpened(_session_id, sid) =>
-              ctx.uni_accum[sid] = Buffer(capacity=256)
-            @webtransport_h3.WtEvent::ClientBidiData(
-              _session_id,
-              sid,
-              data,
-              fin,
-            ) => sess.write(sid, data.to_owned(), fin~)
-            @webtransport_h3.WtEvent::ServerBidiData(
-              _session_id,
-              sid,
-              data,
-              fin,
-            ) => {
-              let buf = match ctx.server_bidi_accum.get(sid) {
-                Some(b) => b
-                None => {
-                  let b = Buffer(capacity=64)
-                  ctx.server_bidi_accum[sid] = b
-                  b
-                }
-              }
-              if buf.length() + data.length() > max_echo_stream_bytes {
-                ctx.server_bidi_accum.remove(sid)
-                sess.stop(sid, @webtransport_h3.h3_excessive_load)
-              } else {
-                buf.write_bytesview(data)
-                if fin {
-                  let reply = buf.to_bytes()
-                  ctx.server_bidi_accum.remove(sid)
-                  let ok = reply == b"CHROME_REPLY_OK"
-                  println(
-                    "[WT] Server-bidi sid=\{sid} got client reply len=\{reply.length()} ok=\{ok}",
-                  )
-                }
-              }
-            }
-            @webtransport_h3.WtEvent::ClientUniData(session_id, sid, data, fin) => {
-              let buf = match ctx.uni_accum.get(sid) {
-                Some(b) => b
-                None => {
-                  let b = Buffer(capacity=256)
-                  ctx.uni_accum[sid] = b
-                  b
-                }
-              }
-              if buf.length() + data.length() > max_echo_stream_bytes {
-                ctx.uni_accum.remove(sid)
-                sess.stop(sid, @webtransport_h3.h3_excessive_load)
-              } else {
-                buf.write_bytesview(data)
-                if fin {
-                  let payload = buf.to_bytes()
-                  ctx.uni_accum.remove(sid)
-                  let out_sid = sess.open_uni()
-                  let hdr = @webtransport_h3.encode_uni_stream_header(
-                    session_id,
-                  )
-                  let out = Buffer(capacity=hdr.length() + 9 + payload.length())
-                  out.write_bytesview(hdr[:])
-                  out.write_bytesview(b"UNI_ECHO:"[:])
-                  out.write_bytesview(payload[:])
-                  sess.write(out_sid, out.to_bytes(), fin=true)
-                }
-              }
-            }
-            @webtransport_h3.WtEvent::StreamReset(_session_id, sid, _code) => {
-              ctx.uni_accum.remove(sid)
-              ctx.server_bidi_accum.remove(sid)
-            }
-            @webtransport_h3.WtEvent::Datagram(session_id, payload) =>
-              ignore(
-                sess.send_datagram(
-                  @webtransport_h3.encode_datagram(session_id, payload),
-                ),
-              )
-            @webtransport_h3.WtEvent::SessionDraining(session_id) =>
-              println("[WT] Session draining sid=\{session_id}")
-            @webtransport_h3.WtEvent::SessionClosed(session_id, code, reason) => {
-              ctx.uni_accum.clear()
-              ctx.server_bidi_accum.clear()
-              println(
-                "[WT] Session closed sid=\{session_id} code=\{code} reason=\{reason}",
-              )
-            }
-            @webtransport_h3.WtEvent::ProtocolError(code, detail) =>
-              println("[WT] Protocol error code=0x\{code} detail=\{detail}")
-            _ => ()
-          }
-        }
-        if !flush_wt_actions(sess, ctx.wt, now_us) {
-          conns.remove(sess.cid)
-        }
+        handle_quic_session(sess, conns, allowed_origins, now_us)
       },
     )
   }

@@ -8,9 +8,7 @@ import {
 // Values
 pub let cid_len : Int32
 
-pub let cid_version : Byte
-
-pub fn compute_tag_12(UInt64, Byte, UInt16, Byte, UInt32) -> UInt32
+pub fn compute_check_5(UInt64, Byte, UInt16, Byte, UInt32) -> Byte
 
 pub fn decode_cid(BytesView, CidSecret) -> RouteTarget?
 
@@ -18,13 +16,18 @@ pub fn decode_cid_at(BytesView, Int32, CidSecret) -> RouteTarget?
 
 pub fn derive_mask_24(UInt64, UInt32) -> UInt32
 
-pub fn encode_cid(UInt16, Byte, CidSecret, BytesView) -> Bytes
-
 pub fn route_udp_packet(BytesView, CidSecret, prev_secret? : CidSecret, allow_routed_initial? : Bool) -> PacketRoute
+
+pub fn try_encode_cid(UInt16, Byte, CidSecret, BytesView) -> Bytes raise CidError
 
 pub let unrouted_config : Byte
 
 // Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror CidError {
+  InsufficientEntropy
+  CollisionExhausted
+}
 
 // Types and methods
 pub struct CidGenerator {
@@ -36,6 +39,7 @@ pub struct CidGenerator {
 pub fn CidGenerator::generate(Self, (Int32) -> Bytes) -> Bytes
 pub fn CidGenerator::new(node_id~ : UInt16, worker_slot~ : Byte, secret~ : CidSecret) -> Self
 pub fn CidGenerator::rotate(Self, CidSecret) -> Unit
+pub fn CidGenerator::try_generate(Self, (Int32) -> Bytes) -> Bytes raise CidError
 
 pub(all) struct CidSecret {
   config_rotation : Byte

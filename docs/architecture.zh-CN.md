@@ -23,7 +23,7 @@
 | **UDP 拷贝与循环热点** | Phase 1 探针使用 `Bytes::makei` 逐字节拷贝 + 单协程串行超时等待，吞吐从 671 Mbps 跌至 67 Mbps（双向 134 Mbps） | L0 驱动采用**读写协程解耦 + 块拷贝/零拷贝转 `Bytes`（`Bytes::from_array` / `unsafe_reinterpret_as_bytes`）+ 批排空 socket** |
 | **QUIC 流调度局限** | `moonquic/stream::Scheduler` 仅支持纯 Round-Robin | 严禁将大量视频塞入 QUIC 发送队列；Relay 维持单流 **`16~24 KiB` 低水位喂包** + LOC 两级精细裁剪 |
 | **进程与跨 Worker 开销** | 多一个常驻进程即多一份运行时内存与一跳 IPC；同机再跑一遍 QUIC/MOQT 编解码既耗 CPU 又拉长链路 | **单二进制架构**：取消独立 `agent` 进程（由 Worker 0 内置轻量控制协程）；同机跨 Worker 走 **`127.0.0.1` Loopback TCP + 32 字节定长直通帧**（零加密、零 Varint 重编解码，Linux/macOS/Windows 三端一致） |
-| **多核 UDP 路由与语言纯粹性** | 默认 `SO_REUSEPORT` 4-tuple 哈希在客户端切换网络或 Worker 变动时引发断流雪崩；同时 Linux eBPF 需要可选 C 字节码，不可破坏纯 MoonBit 构建 | 采用与 `moonquic` `cid_size = 8` 对齐的 **两级 QUIC-LB 8B CID（`NodeId + WorkerSlotId`）** 并提供双分流模式：**全平台（含 Linux）默认支持纯 MoonBit 模式（`--dispatch=pure`，零 C 编译依赖）**；Linux 高密生产可选开启 **`--dispatch=ebpf`** 内核零跳加速 |
+| **多核 UDP 路由与语言纯粹性** | 默认 `SO_REUSEPORT` 4-tuple 哈希在客户端切换网络或 Worker 变动时引发断流雪崩；同时 Linux eBPF 需要可选 C 字节码，不可破坏纯 MoonBit 构建 | 采用匹配 `moonquic` 固定 `cid_size = 8` 的**私有两级 8B 路由 CID（`NodeId + WorkerSlotId`，参考 QUIC-LB 首字节轮转位）**并提供双分流模式：**全平台（含 Linux）默认支持纯 MoonBit 模式（`--dispatch=pure`，零 C 编译依赖）**；Linux 高密生产可选开启 **`--dispatch=ebpf`** 内核零跳加速 |
 
 ---
 
@@ -111,9 +111,10 @@ flowchart LR
 | **音频轨道 GroupCache** | **`0 B`（默认不缓存）** | 实时互动语音绝不回放历史音频，纯直通转发，零缓存占用 |
 | **视频轨道 GroupCache** | **SFU 默认仅留当前 Group 关键帧 `Object 0`（上限 `256 KiB / track`）；直播模式可配至 `1 MiB`** | 仅保留秒开所需的最新关键帧与当前活跃帧指针；超过上限按整 Group 立刻释放引用 |
 | **单下游发送待发队列** | **硬上限 `128 KiB / conn`** | 2 Mbps 视频下 128 KiB 已代表 500ms 滞后；超过即触发 Level 1/2 裁剪，绝不堆积无意义旧帧 |
+| **QUIC 默认流控预算** | **单连接 `256 KiB` / 单流 `64 KiB` / 双向 `32` + 单向 `32`** | `QuicServerConfig::default` 紧缩传输层窗口确保多租户安全；`QuicServerConfig::high_throughput` 独立承载 16 MiB 压测窗口 |
 | **QUIC 层单流写入水位** | **`16~24 KiB / stream`** | 避免数据沉底进 `moonquic` 内部缓冲，既省内存又夺回流优先级控制权 |
 | **Worker 级全局缓存总闸** | **默认 `64 MiB / Worker`（可配）** | 所有 `TrackHub` 共享一个全局字节计数器，触顶时按 LRU 自动淘汰非活跃轨道的缓存关键帧，永不 OOM |
-| **WebTransport 抢发流暂存** | **每连接最多 `8` 条流 / `16 KiB` / `1s` 超时** | 防恶意客户端只发 `0x54`/`0x41` 流不发 `CONNECT` 耗尽内存（抗 DoS） |
+| **WebTransport 抢发流暂存** | **每连接最多 `8` 条流 / `16 KiB` / `1s`；挂起 CONNECT `4` / 请求头 `8` / 事件队列 `4096`** | 防恶意客户端在 `CONNECT` 前抢发 `0x54`/`0x41` 流、投递超大或挂起请求头、或泛洪控制帧耗尽内存 |
 | **MOQT 会话解析缓冲** | **`max_data_streams x (max_object_properties + 57 B)` + `256 KiB` 请求流重组 + 1 条控制消息（默认最坏约 0.6 MiB / conn）** | 载荷以零拷贝分片交付、从不重组；只复制跨数据块的对象头；请求流超出共享预算即以 `EXCESSIVE_LOAD` 重置该流 |
 
 ---
@@ -175,23 +176,23 @@ flowchart TD
 
 ---
 
-## 5. 两级 QUIC-LB CID 与三操作系统平台矩阵
+## 5. 私有两级 8B 路由 CID 与三操作系统平台矩阵
 
-### 5.1 8 字节两级集群 CID 编码（Day 1 统一单机与集群）
+### 5.1 8 字节私有两级集群 CID 编码（Day 1 统一单机与集群）
 
 ```text
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|Cfg|Ver=1|         Obfuscated NodeId (16 bits)     | ObfWorkId |
+|Rot|Chk5 |       Obfuscated NodeId (16 bits)       | ObfWorkId |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|         20-bit CSPRNG Nonce             |   12-bit SplitMix Tag |
+|                    32-bit OS CSPRNG Nonce                     |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- `NodeId`（16-bit，最高 65,535 节点）供外层 L4 网关精确投递至目标物理机/VM/Pod；启动时通过 `ClusterDirectory` 原子租用唯一编号防冲突。
-- `WorkerSlotId`（8-bit，单机最高 256 核）供节点内分流器精确投递至目标 Worker 进程；客户端 Wi-Fi/5G 迁移或相邻 Worker 崩溃重启均实现 **0 重路由、0 断流**。
-- `obfuscated_route = (NodeId || WorkerSlotId) ^ splitmix64_24(cluster_secret, nonce20)` 并附带 12-bit `splitmix64` 鉴别标签（$2^{-20}$ 防伪碰撞），严格匹配 `moonquic::Endpoint` 固定的 `cid_size = 8` 且可在 eBPF verifier 内以 $O(1)$ 无循环指令解码。
+- **协议边界声明**：`moonquic::Endpoint` 固定 `cid_size = 8`，无法承载 `draft-ietf-quic-load-balancers-22` 所需的 16 字节 AES-ECB 分组。LunaCast 因此采用参考 QUIC-LB 3-bit `Config Rotation` 前缀（`Rot`）的**私有两级 8B 路由格式**，首字节不保留常量版本指纹，由外层 L4 网关与 `cid_router` 直接解码。
+- `NodeId`（16-bit，最高 65,535 节点）与 `WorkerSlotId`（8-bit，单机最高 256 核）将每条 QUIC 连接固定到所属主机与 Worker，在 Wi-Fi/5G 迁移及相邻进程重启时保持 **0 重路由、0 断流**；QUIC v1 与 v2 的 `Initial` 及 `0-RTT` 长头包均走 Initial 路由路径，不误丢 `0-RTT`。
+- `obfuscated_route = (NodeId || WorkerSlotId) ^ splitmix64_24(cluster_secret, nonce32)` 使用完整 **32-bit OS CSPRNG Nonce** 并附带 4,096 槽本地防重环（`CidGenerator` 遇 CSPRNG 故障直接报错，绝不静默退回计数器或硬编码默认密钥）。5-bit `Chk5` 仅作快速噪声过滤（$1/32$ 误包过滤），不承担密码学认证；eBPF 可在 $O(1)$ 无循环指令内解码。
 
 ### 5.2 Linux / macOS / Windows 三端支持矩阵
 
@@ -207,11 +208,12 @@ flowchart TD
 ## 6. 核心协议层实现要点（对齐 2026 最新 IETF 标准）
 
 ### 6.1 `webtransport_h3`（浏览器接入，独立可拆包）
-- 构建在 `moonbitstack/moonhttp/http3` 之上，控制流 `SETTINGS` 同步宣告兼容全系浏览器的多代码值：
-  - `0x01 = 0`（QPACK 动态表容量置 0，省内存且无队头阻塞）、`0x07 = 0`；
-  - `0x08 = 1`（`ENABLE_CONNECT_PROTOCOL`）、`0x33 = 1`（`H3_DATAGRAM`）；
-  - `0x2b603742 = 1`（早期 draft 兼容）、`0xc671706a = 64`（draft-07~12）、`0x14e9cd29 = 64`（draft-13/14+）。
-- 流解复用：`0x54`（WT 单向流）与 `0x41`（WT 双向流）读取 `session_id` 后直接绑定至连接槽位，后续数据**跳过 HTTP/3 帧层直通 `moqt` 热路径**；Datagram 剥离 `quarter_stream_id` 后直通；`CONNECT` 双向流解析 `CLOSE_WEBTRANSPORT_SESSION (0x2843)` 与 `DRAIN_WEBTRANSPORT_SESSION (0x78ae)` Capsule。
+- 构建在 `moonbitstack/moonhttp/http3` 之上，对齐 **`draft-ietf-webtrans-http3-17`** 并向后兼容现网 Chrome 草案：
+  - 控制流宣告 `QPACK_MAX_TABLE_CAPACITY (0x01) = 0`、`QPACK_BLOCKED_STREAMS (0x07) = 0`、`ENABLE_CONNECT_PROTOCOL (0x08) = 1`、`H3_DATAGRAM (0x33) = 1`、**`SETTINGS_WT_ENABLED (0x20b8933b) = 1`**，并按 `max_sessions` 同步宣告旧草案设置（`0x2b603742 = 1`、`0xc671706a`、`0x14e9cd29`）；
+  - 同时接受 `:protocol = "webtransport-h3"`（draft-17）与 `"webtransport"`（Chrome 兼容），延迟处理 `CONNECT` 直至收到客户端 `SETTINGS`（§7.1），未协商 WT 流控时默认强制 **`max_sessions = 1`**（§5.1，超限以 `H3_REQUEST_REJECTED` 重置），支持 `Origin` 白名单校验（`403`），拒绝畸形/重复/错序伪头及非零 QPACK 编码流指令，并校验 `session_id % 4 == 0`；
+  - 实现 §4.4 错误码双向映射（`wt_app_code_to_h3` / `h3_code_to_wt_app`）、`CLOSE_WEBTRANSPORT_SESSION (0x2843)` 严格 UTF-8 / `<= 1024 B` / 关闭后追加数据校验、`DRAIN_WEBTRANSPORT_SESSION (0x78ae)`、连接错误终止隔离以及 64 槽直索引流快表。
+- 流解复用：`0x54`（WT 单向流）与 `0x41`（WT 双向流）读取 `session_id` 后直接绑定至连接槽位，后续数据**跳过 HTTP/3 帧层直通 `moqt` 热路径**；Datagram 剥离 `quarter_stream_id` 后直通。
+- **底层传输限制**：`moonquic` 尚未实现 draft-17 §4.4 要求的 QUIC `RESET_STREAM_AT` 传输参数与帧，流重置当前退回标准 QUIC `RESET_STREAM`。
 
 ### 6.2 `moqt`（`draft-ietf-moq-transport-23`，`supported_targets = "all"` 双端共享）
 - **四轨模型**：
@@ -265,8 +267,8 @@ LunaCast/
 │   ├── systemd/                      # Linux 实体机 / VM 模板与内核 UDP 调优脚本
 │   └── windows/                      # Windows Server 服务模板
 ├── src/
-│   ├── cid/                          # 已完成：两级 QUIC-LB 8B CID 编解码 (Native + Wasm，与 eBPF 同构)
-│   ├── webtransport_h3/              # 已完成：L2b WebTransport over HTTP/3 (Native + Wasm，零 panic)
+│   ├── cid/                          # 已完成：私有两级 8B 路由 CID 编解码（32-bit Nonce、v1/v2 0-RTT、Native + Wasm）
+│   ├── webtransport_h3/              # 已完成：L2b WebTransport over HTTP/3（draft-17 + Chrome 兼容、Native + Wasm）
 │   ├── moqt/                         # 已实现（待互操作）：L3 draft-23 Sans-I/O 核 (Native + Wasm)
 │   │   ├── wire/                     # 控制消息 / Message Parameters / Subgroup + Fetch 读取器 / Datagram
 │   │   └── session/                  # 控制流、请求流与数据流状态机、TrackAlias、有界缓冲
@@ -276,8 +278,10 @@ LunaCast/
 │   ├── cluster/                      # Seam 5: ClusterDirectory (etcd / redis / gossip / standalone)
 │   ├── cascade/                      # L2 32B 定长 Loopback TCP 直通 + L3 跨机 Raw QUIC mTLS 级联
 │   ├── sfu/                          # L5: Room / JwtAuthPolicy / ActiveSpeaker / SimulcastSwitcher
-│   ├── driver/                       # 已完成：L0 读写分离 UDP 驱动、微秒单调时钟、ECDSA P-256 短期证书
+│   ├── driver/                       # 已完成：L0 读写分离 UDP 驱动、严格 CSPRNG、安全默认流控、ECDSA P-256 短期证书
 │   └── wasm_sdk/                     # 浏览器端 Wasm 导出层 (复用 moqt + loc + msf)
+├── scripts/
+│   └── bench_phase2_udp.sh           # 可复现多轮 Phase 2 UDP 吞吐压测脚本
 ├── cmd/
 │   ├── phase1_probe/                 # 已完成：Phase 1 传输与加密基准探针
 │   ├── phase2_udp_bench/             # 已完成：Phase 2 单核/双进程 UDP 吞吐压测基准
@@ -296,7 +300,7 @@ LunaCast/
 | 阶段 | 核心交付 | 功能 + 极致性能/内存硬门禁 |
 | --- | --- | --- |
 | **Phase 1（已完成）** | 依赖审计 + `cmd/phase1_probe` | 纯 MoonBit `ChaCha20` **1.12 Gbps**，QUIC 全栈 **671 Mbps**，Datagram 与 `RESET_STREAM` 通过 ✅ |
-| **Phase 2（已完成）** | `src/driver`（读写分离 UDP）+ `src/cid` + `src/webtransport_h3` + `cmd/wt_echo` | 1. IPv6 安全 1280B MTU 下单核 UDP 下行达 **354.6 Mbps**（同进程双工总加密 **401.4 Mbps** / 单向 **200.7 Mbps**），跨越 $\ge 350$ Mbps 门禁 ✅；<br>2. **真实 Chrome `new WebTransport(...)`** 跑通握手（`ChaCha20`）、4 KiB Bidi/Uni Echo、**150 流 `MAX_STREAMS` 连续冲顶**、H3 Datagram、服务端 Bidi（`sid=1`）与 `CLOSE` Capsule ✅；<br>3. 单元测试与真实 Chrome 均实测通过服务端主动开 Bidi 流（`1, 5, 9...`）往返收发 ✅ |
+| **Phase 2（已加固，浏览器 CI 待补）** | `src/driver` + `src/cid` + `src/webtransport_h3`（`draft-17` + Chrome 兼容）+ `cmd/wt_echo` + `scripts/bench_phase2_udp.sh` | 1. 可复现 3 轮 `scripts/bench_phase2_udp.sh`（Apple M4 Pro、Darwin arm64、双进程 loopback、1280B MTU、ChaCha20、`high_throughput` 配置）：**最低 351.57 / 中位 358.22 / 最高 392.01 Mbps**，跨越 $\ge 350$ Mbps 门禁 ✅；<br>2. Native（42/42）与 Wasm-GC（38/38）在 `--deny-warn` 下全绿；50,000 组变异 CID 包与 20,000 组变异 WebTransport/H3 流 0 panic；严格 CSPRNG、安全默认窗口（`256 KiB` / `64 KiB`）、Origin 校验与 `draft-17` SETTINGS/CLOSE 规则全部生效 ✅；<br>3. 前期手工真实 Chrome `new WebTransport(...)` 联调通过握手、Bidi/Uni Echo、150 流突发、Datagram、服务端 Bidi（`sid=1`）与 `CLOSE` Capsule ✅；无头 Chrome 自动化 E2E 回归脚本与 `moonquic` `RESET_STREAM_AT` 支持尚待补齐 ⏳ |
 | **Phase 3（已实现，门禁部分达成）** | `src/moqt/{wire,session}` (`draft-23`) + `src/loc` + `src/msf` | 1. Native（macOS）与 Wasm-GC 构建和测试在 `--deny-warn` 下全绿 ✅；Linux / Windows CI ⏳；<br>2. 数据读取器交出零拷贝 `#valtype ObjectChunk`，不重组载荷、不按对象分配中间数组；每连接解析内存有硬上限 ✅；热路径零分配尚无基准测试佐证 ⏳；<br>3. 依据 draft-23 / LOC-05 / MSF-02 原文推导的字节向量；100,000 组变异线格式输入与 20,000 次会话操作 0 panic ✅；外部 MOQT 互操作 ⏳（随 Phase 4 Relay 联调） |
 | **Phase 4** | `src/relay`（SlotMap / 有界缓存 / 两级丢帧） | 1. 1 推 100 拉仿真：节点内 P99 转发延迟 **`< 1 ms`**，单连接常驻内存 **`< 64 KiB`**；<br>2. 20% 丢包慢端精确触发 Level 1（丢 `Discardable`）与 Level 2（`RESET_STREAM`），正常端 0 丢帧；<br>3. 持续 30 分钟推拉流 RSS 保持水平线且受全局 64 MiB 缓存上限约束 |
 | **Phase 5** | `src/cluster` + `src/cascade` + `cmd/lunacast` + 可选 `bpf/cid_reuseport.c` | 1. **纯 MoonBit 模式（Linux/macOS/Windows 全平台）**：`--dispatch=pure` 跑 4 Worker，32B 定长 Loopback TCP 级联单轨汇聚，客户端源端口迁移 0 断流；<br>2. **Linux 可选加速模式**：`--dispatch=ebpf` 实测内核零跳投递与强杀单 Worker 零雪崩；<br>3. 3 节点跨 VM / K8s Pod（`etcd`）跨机 Raw QUIC mTLS 级联，单节点 `SIGTERM` 触发 `GOAWAY` 无感热迁移 |

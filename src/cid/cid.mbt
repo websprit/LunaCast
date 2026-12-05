@@ -1,22 +1,22 @@
 ///|
-/// Two-level QUIC-LB style 8-byte Connection ID codec and zero-allocation UDP packet router.
-/// Matches `moonquic/conn.cid_size == 8` (saves 8 bytes of QUIC short-header overhead per packet).
+/// LunaCast 8-byte two-level routing Connection ID codec and zero-allocation UDP packet router.
 ///
-/// Authenticated 8-byte layout:
-///   Byte 0:      [ConfigRotation: 3 bits (0..6, 7=unrouted) | Version: 5 bits (0x01)]
-///   Bytes 1..2:  Obfuscated NodeId (16-bit big-endian, up to 65,535 nodes)
-///   Byte 3:      Obfuscated WorkerSlotId (8-bit, up to 256 workers/node)
-///   Bytes 4..7:  [Nonce20: 20-bit CSPRNG entropy | Tag12: 12-bit SplitMix64 authenticator]
-///
-/// Both the 24-bit route mask and the 12-bit authenticator tag are loop-free 64-bit XOR/shift/mul
-/// functions so `bpf/cid_reuseport.c` can reproduce bit-identical decoding inside the Linux eBPF
-/// verifier while rejecting random 8-byte client DCIDs with 2^-20 false-positive probability.
+/// Design & constraints:
+/// - `moonquic/conn.cid_size` is fixed at 8 bytes. Because QUIC-LB (draft-ietf-quic-load-balancers-22)
+///   requires AES-ECB over 5..19 bytes plus a first octet, this package implements a private
+///   QUIC-LB-inspired 8-byte layout (NOT interoperable with external QUIC-LB load balancers):
+///     Byte 0:     [ConfigRotation: 3 bits (0..6, 7=unrouted) | Check5: 5 bits (routing noise filter)]
+///     Bytes 1..3: Obfuscated route = ((node_id: 16 bits << 8) | worker_slot: 8 bits) ^ mask24(key, nonce32)
+///     Bytes 4..7: 32-bit CSPRNG Nonce (big-endian; meets the >= 32-bit minimum nonce width)
+/// - `Check5` is uniformly distributed (avoiding static version fingerprints in Byte 0) and rejects
+///   96.875% of random noise on short/handshake headers. It is a routing integrity check, NOT a
+///   cryptographic MAC.
+/// - Client `Initial` and `0-RTT` long-header packets carry client-chosen DCIDs (RFC 9000 §7.2 /
+///   §17.2.3) and are always classified as `Initial` when `allow_routed_initial == false`, preventing
+///   false routing or accidental drop of 0-RTT early data.
 
 ///|
 pub let cid_len : Int32 = 8
-
-///|
-pub let cid_version : Byte = b'\x01'
 
 ///|
 pub let unrouted_config : Byte = b'\x07'
@@ -28,7 +28,17 @@ const QUIC_V1 : UInt32 = 0x00000001U
 const QUIC_V2 : UInt32 = 0x6b3343cfU
 
 ///|
-/// Cluster-wide CID obfuscation key material (supports key rotation via config_rotation 0..6).
+const RECENT_NONCE_CAP : Int32 = 4096
+
+///|
+#derive(Eq, Debug)
+pub(all) suberror CidError {
+  InsufficientEntropy
+  CollisionExhausted
+}
+
+///|
+/// Cluster-wide CID obfuscation key material (supports key rotation via `config_rotation` 0..6).
 #valtype
 pub(all) struct CidSecret {
   config_rotation : Byte
@@ -36,8 +46,8 @@ pub(all) struct CidSecret {
 }
 
 ///|
-/// Construct a `CidSecret`. `config_rotation` must be in `0..=6` (`7` is reserved by RFC 9312 for
-/// unrouted CIDs and is clamped to `6` if passed).
+/// Construct a `CidSecret`. `config_rotation` must be in `0..=6` (`7` is reserved for unrouted CIDs
+/// and is clamped to `6` if passed).
 pub fn CidSecret::new(
   key : UInt64,
   config_rotation~ : Byte = b'\x00',
@@ -76,28 +86,28 @@ fn splitmix64(z0 : UInt64) -> UInt64 {
 }
 
 ///|
-/// Loop-free 24-bit PRF mask over the 20-bit per-CID nonce.
-/// Bit-identical to the Linux eBPF helper in `bpf/cid_reuseport.c`.
-pub fn derive_mask_24(key : UInt64, nonce20 : UInt32) -> UInt32 {
-  let h = splitmix64(key ^ (nonce20 & 0x000FFFFFU).to_uint64())
+/// Loop-free 24-bit obfuscation mask over the 32-bit per-CID nonce.
+/// Reproducible in `bpf/cid_reuseport.c` without loops.
+pub fn derive_mask_24(key : UInt64, nonce32 : UInt32) -> UInt32 {
+  let h = splitmix64(key ^ nonce32.to_uint64())
   (h & 0x00FFFFFFUL).to_uint()
 }
 
 ///|
-/// Loop-free 12-bit integrity tag binding `(rot, node_id, worker_slot, nonce20)` under `key`.
-pub fn compute_tag_12(
+/// Loop-free 5-bit routing noise filter binding `(rot, node_id, worker_slot, nonce32)` under `key`.
+pub fn compute_check_5(
   key : UInt64,
   rot : Byte,
   node_id : UInt16,
   worker_slot : Byte,
-  nonce20 : UInt32,
-) -> UInt32 {
+  nonce32 : UInt32,
+) -> Byte {
   let packed = ((rot.to_uint64() & 0x07UL) << 56) |
     (node_id.to_uint().to_uint64() << 40) |
     (worker_slot.to_uint().to_uint64() << 32) |
-    (nonce20 & 0x000FFFFFU).to_uint64()
+    nonce32.to_uint64()
   let h = splitmix64(key ^ packed ^ 0xA5A5_5A5A_C3C3_3C3CUL)
-  ((h >> 52) & 0x0FFFUL).to_uint()
+  ((h >> 59) & 0x1FUL).to_byte()
 }
 
 ///|
@@ -110,47 +120,45 @@ fn read_be_u32(buf : BytesView, off : Int32) -> UInt32 {
 }
 
 ///|
-/// Encode an 8-byte server CID using at least 3 bytes of caller-supplied `entropy` (20 bits used).
-pub fn encode_cid(
+/// Encode an 8-byte server CID using 4 bytes of caller-supplied `entropy` (32-bit nonce).
+pub fn try_encode_cid(
   node_id : UInt16,
   worker_slot : Byte,
   secret : CidSecret,
   entropy : BytesView,
-) -> Bytes {
+) -> Bytes raise CidError {
+  if entropy.length() < 4 {
+    raise InsufficientEntropy
+  }
   let rot_int = secret.config_rotation.to_int() & 0x07
   let rot_byte = (if rot_int >= 7 { 6 } else { rot_int }).to_byte()
-  let first = ((rot_byte.to_int() << 5) | (cid_version.to_int() & 0x1F)).to_byte()
-
-  let e0 = if entropy.length() > 0 { entropy[0].to_uint() } else { 0U }
-  let e1 = if entropy.length() > 1 { entropy[1].to_uint() } else { 0U }
-  let e2 = if entropy.length() > 2 { entropy[2].to_uint() } else { 0U }
-  let nonce20 = ((e0 << 12) | (e1 << 4) | (e2 >> 4)) & 0x000FFFFFU
-
-  let plain_24 = (node_id.to_uint() << 8) | worker_slot.to_uint()
-  let obf_24 = plain_24 ^ derive_mask_24(secret.key, nonce20)
-  let tag12 = compute_tag_12(
+  let nonce32 = read_be_u32(entropy, 0)
+  let check5 = compute_check_5(
     secret.key,
     rot_byte,
     node_id,
     worker_slot,
-    nonce20,
+    nonce32,
   )
-  let tail32 = (nonce20 << 12) | (tag12 & 0x0FFFU)
+  let first = ((rot_byte.to_int() << 5) | (check5.to_int() & 0x1F)).to_byte()
+
+  let plain_24 = (node_id.to_uint() << 8) | worker_slot.to_uint()
+  let obf_24 = plain_24 ^ derive_mask_24(secret.key, nonce32)
 
   Bytes::from_array([
     first,
     ((obf_24 >> 16) & 0xFFU).to_byte(),
     ((obf_24 >> 8) & 0xFFU).to_byte(),
     (obf_24 & 0xFFU).to_byte(),
-    ((tail32 >> 24) & 0xFFU).to_byte(),
-    ((tail32 >> 16) & 0xFFU).to_byte(),
-    ((tail32 >> 8) & 0xFFU).to_byte(),
-    (tail32 & 0xFFU).to_byte(),
+    ((nonce32 >> 24) & 0xFFU).to_byte(),
+    ((nonce32 >> 16) & 0xFFU).to_byte(),
+    ((nonce32 >> 8) & 0xFFU).to_byte(),
+    (nonce32 & 0xFFU).to_byte(),
   ])
 }
 
 ///|
-/// Decode and authenticate an 8-byte server CID slice starting at `off` in `buf`.
+/// Decode and validate an 8-byte server CID slice starting at `off` in `buf`.
 pub fn decode_cid_at(
   buf : BytesView,
   off : Int32,
@@ -160,32 +168,27 @@ pub fn decode_cid_at(
     return None
   }
   let first = buf[off].to_int()
-  let ver = (first & 0x1F).to_byte()
-  if ver != cid_version {
-    return None
-  }
   let rot = ((first >> 5) & 0x07).to_byte()
   if rot == unrouted_config || rot != secret.config_rotation {
     return None
   }
+  let got_check5 = (first & 0x1F).to_byte()
   let obf_24 = (buf[off + 1].to_uint() << 16) |
     (buf[off + 2].to_uint() << 8) |
     buf[off + 3].to_uint()
-  let tail32 = read_be_u32(buf, off + 4)
-  let nonce20 = (tail32 >> 12) & 0x000FFFFFU
-  let got_tag12 = tail32 & 0x0FFFU
+  let nonce32 = read_be_u32(buf, off + 4)
 
-  let plain_24 = obf_24 ^ derive_mask_24(secret.key, nonce20)
+  let plain_24 = obf_24 ^ derive_mask_24(secret.key, nonce32)
   let node_id = ((plain_24 >> 8) & 0xFFFFU).to_uint16()
   let worker_slot = (plain_24 & 0xFFU).to_byte()
-  let expected_tag12 = compute_tag_12(
+  let expected_check5 = compute_check_5(
     secret.key,
     rot,
     node_id,
     worker_slot,
-    nonce20,
+    nonce32,
   )
-  if got_tag12 != expected_tag12 {
+  if got_check5 != expected_check5 {
     return None
   }
   Some({ node_id, worker_slot, config_rotation: rot, })
@@ -221,10 +224,10 @@ pub fn decode_cid(cid : BytesView, secret : CidSecret) -> RouteTarget? {
 /// Classify an incoming raw UDP QUIC packet directly without heap allocation.
 /// - Supports QUIC v1 (RFC 9000) and QUIC v2 (RFC 9369), and handles unknown versions safely per
 ///   RFC 8999 §5.1 without inspecting version-specific type bits.
-/// - When `allow_routed_initial` is `false` (default when `Retry` is off), client `Initial`
-///   packets always return `Initial` so random 8B client DCIDs have 0% chance of misrouting.
-/// - Non-Initial v1/v2 long-header packets (`0-RTT` / `Handshake` / `Retry`) with unknown CIDs
-///   return `Invalid` instead of `Initial`.
+/// - Both `Initial` and `0-RTT` long-header packets carry client-chosen DCIDs (RFC 9000 §17.2.3).
+///   When `allow_routed_initial` is `false` (default when `Retry` is off), they always return
+///   `Initial` so random client DCIDs have 0% chance of misrouting and 0-RTT is never dropped.
+/// - `Handshake` and `Retry` packets for known versions MUST carry a valid server CID.
 pub fn route_udp_packet(
   pkt : BytesView,
   secret : CidSecret,
@@ -238,7 +241,6 @@ pub fn route_udp_packet(
   let first = pkt[0].to_int()
   let is_long = (first & 0x80) != 0
   if !is_long {
-    // 1-RTT Short Header: [first: 1B (fixed bit 0x40 check optional per greasing)][DCID: 8B]...
     if len < 1 + cid_len {
       return Invalid
     }
@@ -262,7 +264,6 @@ pub fn route_udp_packet(
     }
     if version != QUIC_V1 && version != QUIC_V2 {
       // Unknown QUIC version: cannot interpret `pkt_type` bits (RFC 8999 §5.1).
-      // Route if DCID authenticates; otherwise hand to an Initial worker for Version Negotiation.
       if dcid_len == cid_len {
         if decode_with_fallback(pkt, 6, secret, prev_secret) is Some(t) {
           return Routed(t)
@@ -271,12 +272,13 @@ pub fn route_udp_packet(
       return Initial
     }
     let pkt_type = (first >> 4) & 0x03
-    let is_initial = if version == QUIC_V2 {
-      pkt_type == 1
+    // QUIC v1: Initial=0, 0-RTT=1; QUIC v2 (RFC 9369): Initial=1, 0-RTT=2.
+    let is_initial_or_0rtt = if version == QUIC_V2 {
+      pkt_type == 1 || pkt_type == 2
     } else {
-      pkt_type == 0
+      pkt_type == 0 || pkt_type == 1
     }
-    if is_initial {
+    if is_initial_or_0rtt {
       if allow_routed_initial && dcid_len == cid_len {
         if decode_with_fallback(pkt, 6, secret, prev_secret) is Some(t) {
           return Routed(t)
@@ -284,7 +286,7 @@ pub fn route_udp_packet(
       }
       return Initial
     }
-    // Known version non-Initial long packet (0-RTT, Handshake, Retry): MUST carry a valid server CID.
+    // Known version Handshake / Retry long packet: MUST carry a valid server CID.
     if dcid_len == cid_len {
       if decode_with_fallback(pkt, 6, secret, prev_secret) is Some(t) {
         return Routed(t)
@@ -295,12 +297,16 @@ pub fn route_udp_packet(
 }
 
 ///|
-/// Stateful CID generator bound to one `(node_id, worker_slot)` for `moonquic::Endpoint::server(cid=...)`.
+/// Stateful CID generator bound to one `(node_id, worker_slot)` with a bounded 4096-entry
+/// recent-nonce ring deduplicator and strict CSPRNG requirement (never degrades to a counter).
 pub struct CidGenerator {
   node_id : UInt16
   worker_slot : Byte
   mut secret : CidSecret
-  priv mut fallback_seq : UInt32
+  priv ring : FixedArray[UInt32]
+  priv mut ring_len : Int32
+  priv mut ring_pos : Int32
+  priv seen : Map[UInt32, Bool]
 }
 
 ///|
@@ -309,7 +315,15 @@ pub fn CidGenerator::new(
   worker_slot~ : Byte,
   secret~ : CidSecret,
 ) -> CidGenerator {
-  { node_id, worker_slot, secret, fallback_seq: 1U, }
+  {
+    node_id,
+    worker_slot,
+    secret,
+    ring: FixedArray::make(RECENT_NONCE_CAP, 0U),
+    ring_len: 0,
+    ring_pos: 0,
+    seen: Map([]),
+  }
 }
 
 ///|
@@ -318,24 +332,56 @@ pub fn CidGenerator::rotate(
   next_secret : CidSecret,
 ) -> Unit {
   self.secret = next_secret
+  self.ring_len = 0
+  self.ring_pos = 0
+  self.seen.clear()
 }
 
 ///|
+fn CidGenerator::record_nonce(self : CidGenerator, nonce : UInt32) -> Unit {
+  if self.ring_len >= RECENT_NONCE_CAP {
+    let evicted = self.ring[self.ring_pos]
+    self.seen.remove(evicted)
+  } else {
+    self.ring_len += 1
+  }
+  self.ring[self.ring_pos] = nonce
+  self.seen[nonce] = true
+  self.ring_pos = (self.ring_pos + 1) % RECENT_NONCE_CAP
+}
+
+///|
+/// Generate a unique 8-byte server CID using 4 bytes from `rand`.
+/// Raises `InsufficientEntropy` if `rand(4)` returns fewer than 4 bytes, and retries up to 16 times
+/// if the drawn 32-bit nonce collides with a recently issued nonce.
+pub fn CidGenerator::try_generate(
+  self : CidGenerator,
+  rand : (Int32) -> Bytes,
+) -> Bytes raise CidError {
+  for _attempt = 0; _attempt < 16; _attempt = _attempt + 1 {
+    let raw = rand(4)
+    if raw.length() < 4 {
+      raise InsufficientEntropy
+    }
+    let nonce = read_be_u32(raw[:], 0)
+    if !self.seen.contains(nonce) {
+      self.record_nonce(nonce)
+      return try_encode_cid(self.node_id, self.worker_slot, self.secret, raw[:])
+    }
+  }
+  raise CollisionExhausted
+}
+
+///|
+/// Non-raising adapter for `moonquic::Endpoint::server(cid=...)`.
+/// Aborts instead of emitting predictable CIDs if the caller's CSPRNG fails.
 pub fn CidGenerator::generate(
   self : CidGenerator,
   rand : (Int32) -> Bytes,
 ) -> Bytes {
-  let raw = rand(3)
-  let entropy = if raw.length() >= 3 {
-    raw
-  } else {
-    let s = self.fallback_seq
-    self.fallback_seq = s + 1U
-    Bytes::from_array([
-      ((s >> 12) & 0xFFU).to_byte(),
-      ((s >> 4) & 0xFFU).to_byte(),
-      ((s << 4) & 0xF0U).to_byte(),
-    ])
+  self.try_generate(rand) catch {
+    InsufficientEntropy => abort("CSPRNG returned fewer than 4 bytes for CID")
+    CollisionExhausted =>
+      abort("CSPRNG produced 16 consecutive duplicate CID nonces")
   }
-  encode_cid(self.node_id, self.worker_slot, self.secret, entropy[:])
 }

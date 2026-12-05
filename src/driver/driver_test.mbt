@@ -1,6 +1,17 @@
 ///|
-test "bytes_to_hex exact vector and IP-literal SAN compliance" {
+test "bytes_to_hex, CSPRNG random_cid_secret, and IP-literal SAN compliance" {
   assert_eq(@driver.bytes_to_hex(b"\xde\xad\xbe\xef"[:]), "deadbeef")
+  let s1 = @driver.random_cid_secret()
+  let s2 = @driver.random_cid_secret()
+  assert_true(s1.key != s2.key)
+  assert_true(s1.key != 0x4C75_6E61_4361_7374UL)
+  let cfg = @driver.QuicServerConfig::default()
+  // Safe default flow-control caps prevent multi-MB per-connection DoS amplification
+  assert_eq(cfg.initial_max_data_bytes, 262_144UL)
+  assert_eq(cfg.initial_max_stream_data_bytes, 65_536UL)
+  assert_eq(cfg.streams_bidi, 32UL)
+  assert_eq(cfg.streams_uni, 32UL)
+
   let ip_cert = @driver.generate_ephemeral_cert(host="127.0.0.1", valid_days=10)
   assert_eq(ip_cert.sha256_bytes.length(), 32)
   assert_eq(ip_cert.sha256_hex.length(), 64)
@@ -9,7 +20,7 @@ test "bytes_to_hex exact vector and IP-literal SAN compliance" {
 }
 
 ///|
-test "ServerBidiAlloc enforces peer stream limit and updates quota" {
+test "ServerBidiAlloc and ServerStreamAlloc enforce peer stream limits" {
   let alloc = @driver.ServerBidiAlloc::new(initial_max_streams=2UL)
   assert_eq(alloc.try_open_bidi(), Some(1UL))
   assert_eq(alloc.try_open_bidi(), Some(5UL))
@@ -17,15 +28,17 @@ test "ServerBidiAlloc enforces peer stream limit and updates quota" {
   alloc.update_max_streams(3UL)
   assert_eq(alloc.try_open_bidi(), Some(9UL))
   assert_eq(alloc.try_open_bidi(), None)
+
+  let uni = @driver.ServerStreamAlloc::new(is_uni=true, initial_max_streams=2UL)
+  assert_eq(uni.try_open(), Some(3UL))
+  assert_eq(uni.try_open(), Some(7UL))
+  assert_eq(uni.try_open(), None)
 }
 
 ///|
-test "server-initiated bidi stream round-trip, 8B authenticated CID, and >128 stream release" {
+test "server-initiated bidi stream round-trip, 8B routing CID, and >16 stream release" {
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=10)
-  let secret = @cid.CidSecret::new(
-    0x1122_3344_5566_7788UL,
-    config_rotation=b'\x01',
-  )
+  let secret = @driver.random_cid_secret(config_rotation=b'\x01')
   let cfg : @driver.QuicServerConfig = {
     ..@driver.QuicServerConfig::default(
       node_id=321U.to_uint16(),
@@ -41,11 +54,11 @@ test "server-initiated bidi stream round-trip, 8B authenticated CID, and >128 st
   let dcid = b"\x83\x94\xc8\xf0\x3e\x51\x57\x08"
   let params = @conn.Limits::new(
     idle_timeout=30_000UL,
-    data=16_000_000UL,
-    stream_data_bidi_local=983_040UL,
-    stream_data_bidi_remote=983_040UL,
-    stream_data_uni=983_040UL,
-    streams_bidi=128UL,
+    data=262_144UL,
+    stream_data_bidi_local=65_536UL,
+    stream_data_bidi_remote=65_536UL,
+    stream_data_uni=65_536UL,
+    streams_bidi=32UL,
     streams_uni=16UL,
     datagram_frame=1200UL,
   ).params()
@@ -56,7 +69,7 @@ test "server-initiated bidi stream round-trip, 8B authenticated CID, and >128 st
   let wall_now = @async.now() / 1000L
   let quic_cfg : @conn.Config = {
     ..@conn.Config::default(),
-    streams_bidi: 128UL,
+    streams_bidi: 32UL,
     streams_uni: 16UL,
     max_datagram_frame_size: 1200UL,
   }
@@ -87,7 +100,6 @@ test "server-initiated bidi stream round-trip, 8B authenticated CID, and >128 st
   assert_true(client.is_connected())
   assert_eq(client.suite_code(), 4867)
 
-  // Verify authenticated 8B CID
   let srv_cid = client.server_cid()
   assert_eq(srv_cid.length(), 8)
   assert_eq(
@@ -103,7 +115,6 @@ test "server-initiated bidi stream round-trip, 8B authenticated CID, and >128 st
   ignore(sess.take_events())
   ignore(client.take_events())
 
-  // 1. Server-initiated bidirectional stream (1UL) round-trip
   let bidi_alloc = @driver.ServerBidiAlloc::new()
   let sid = bidi_alloc.try_open_bidi().unwrap()
   assert_eq(sid, 1UL)
@@ -125,7 +136,6 @@ test "server-initiated bidi stream round-trip, 8B authenticated CID, and >128 st
   assert_true(sess.finished(1UL))
   sess.release(1UL)
 
-  // 2. Verify `sess.release(sid)` replenishes `MAX_STREAMS` beyond initial `streams_uni = 16`!
   let mut completed_uni = 0
   for _n = 0; _n < 40; _n = _n + 1 {
     let u = client.open_uni()
@@ -170,6 +180,7 @@ async test "MonotonicClock and run_quic_udp_server clean external shutdown witho
   }
   let mut bound : @socket.Addr? = None
   let mut stop = false
+  let stats = @driver.DriverStats::new()
 
   @async.with_task_group() <| group => {
     group.spawn_bg() <| () => {
@@ -179,13 +190,14 @@ async test "MonotonicClock and run_quic_udp_server clean external shutdown witho
         on_ready=addr => bound = Some(addr),
         on_session=(_s, _us) => (),
         should_stop=() => stop,
+        stats~,
       )
     }
     while bound is None {
       @async.pause()
     }
-    // Flip `stop = true` WITHOUT sending any UDP packet: server MUST exit via timer wakeup!
     stop = true
   }
   assert_true(bound is Some(_))
+  assert_eq(stats.recv_errors, 0UL)
 }

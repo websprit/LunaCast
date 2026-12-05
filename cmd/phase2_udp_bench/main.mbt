@@ -1,5 +1,8 @@
 ///|
 /// Phase 2 High-Throughput UDP QUIC Driver Benchmark (real OS UDP 127.0.0.1).
+/// Uses `QuicServerConfig::high_throughput()` explicitly so production `QuicServerConfig::default()`
+/// retains its tight 256 KiB / 64 KiB anti-DoS flow-control bounds.
+///
 /// Modes:
 ///   (default)       In-process single-core benchmark (4 MiB Full-Echo + 16 MiB Server->Client Uni)
 ///   server <port>   Dedicated 1-core QUIC UDP server pushing 32 MiB uni media stream on connect
@@ -31,8 +34,8 @@ fn client_quic_cfg_from(srv_cfg : @driver.QuicServerConfig) -> @conn.Config {
 
 ///|
 fn make_client(cert_der : Bytes, quic_cfg : @conn.Config) -> @conn.Client raise {
-  let scid = @driver.system_rand(8)
-  let dcid = @driver.system_rand(8)
+  let scid = @driver.crypto_rand(8)
+  let dcid = @driver.crypto_rand(8)
   let params = @conn.Limits::new(
     idle_timeout=30_000UL,
     data=quic_cfg.initial_max_data,
@@ -61,7 +64,6 @@ fn make_client(cert_der : Bytes, quic_cfg : @conn.Config) -> @conn.Client raise 
 }
 
 ///|
-/// Shared serialized UDP client outbox flusher + background timer/pacing coroutine.
 fn start_client_tx_driver(
   group : @async.TaskGroup[Unit],
   client : @conn.Client,
@@ -113,9 +115,8 @@ fn start_client_tx_driver(
 }
 
 ///|
-/// Shared server-side stream feeder topping up `media_sid` up to `high_water` bytes.
-fn pump_server_uni_stream(
-  ep : @conn.Endpoint[@socket.Addr],
+fn feed_session_uni_stream(
+  sess : @conn.Session[@socket.Addr],
   media_sid : UInt64?,
   pushed : Ref[Int32],
   total_bytes : Int32,
@@ -123,18 +124,16 @@ fn pump_server_uni_stream(
   high_water : UInt64,
 ) -> Unit {
   guard media_sid is Some(sid) && pushed.val < total_bytes else { return }
-  for _, sess in ep.conns {
-    while pushed.val < total_bytes && sess.buffered(sid) < high_water {
-      let rem = total_bytes - pushed.val
-      let piece = if rem >= chunk.length() {
-        chunk
-      } else {
-        chunk[:rem].to_owned()
-      }
-      let fin = pushed.val + piece.length() >= total_bytes
-      sess.write(sid, piece, fin~)
-      pushed.val += piece.length()
+  while pushed.val < total_bytes && sess.buffered(sid) < high_water {
+    let rem = total_bytes - pushed.val
+    let piece = if rem >= chunk.length() {
+      chunk
+    } else {
+      chunk[:rem].to_owned()
     }
+    let fin = pushed.val + piece.length() >= total_bytes
+    sess.write(sid, piece, fin~)
+    pushed.val += piece.length()
   }
 }
 
@@ -144,7 +143,7 @@ async fn bench_inproc_echo(
   total_bytes : Int32,
 ) -> Unit {
   let cfg : @driver.QuicServerConfig = {
-    ..@driver.QuicServerConfig::default(bind_addr="127.0.0.1:0"),
+    ..@driver.QuicServerConfig::high_throughput(bind_addr="127.0.0.1:0"),
     alpn: ["moqt-23"],
   }
   let mut srv_addr : @socket.Addr? = None
@@ -183,7 +182,8 @@ async fn bench_inproc_echo(
     while srv_addr is None {
       @async.pause()
     }
-    let udp_cli = @socket.UdpClient(srv_addr.unwrap())
+    guard srv_addr is Some(bound_addr) else { return }
+    let udp_cli = @socket.UdpClient(bound_addr)
     defer udp_cli.close()
     let client = make_client(cert.cert_der, client_quic_cfg_from(cfg))
     let flush_cli = start_client_tx_driver(group, client, udp_cli, clock, () =>
@@ -241,7 +241,7 @@ async fn bench_inproc_uni_downlink(
   total_bytes : Int32,
 ) -> Unit {
   let cfg : @driver.QuicServerConfig = {
-    ..@driver.QuicServerConfig::default(bind_addr="127.0.0.1:0"),
+    ..@driver.QuicServerConfig::high_throughput(bind_addr="127.0.0.1:0"),
     alpn: ["moqt-23"],
   }
   let mut srv_addr : @socket.Addr? = None
@@ -253,7 +253,7 @@ async fn bench_inproc_uni_downlink(
 
   @async.with_task_group() <| group => {
     let mut media_sid : UInt64? = None
-    let pushed : Ref[Int32] = { val: 0, }
+    let pushed : Ref[Int32] = Ref(0)
     group.spawn_bg(no_wait=true) <| () => {
       @driver.run_quic_udp_server(
         cfg,
@@ -270,11 +270,16 @@ async fn bench_inproc_uni_downlink(
               _ => ()
             }
           }
+          feed_session_uni_stream(
+            sess, media_sid, pushed, total_bytes, chunk, 524_288UL,
+          )
         },
         on_drain=(ep, _us) => {
-          pump_server_uni_stream(
-            ep, media_sid, pushed, total_bytes, chunk, 524_288UL,
-          )
+          for _, sess in ep.conns {
+            feed_session_uni_stream(
+              sess, media_sid, pushed, total_bytes, chunk, 524_288UL,
+            )
+          }
         },
         should_stop=() => done,
       )
@@ -283,7 +288,8 @@ async fn bench_inproc_uni_downlink(
     while srv_addr is None {
       @async.pause()
     }
-    let udp_cli = @socket.UdpClient(srv_addr.unwrap())
+    guard srv_addr is Some(bound_addr) else { return }
+    let udp_cli = @socket.UdpClient(bound_addr)
     defer udp_cli.close()
     let client = make_client(cert.cert_der, client_quic_cfg_from(cfg))
     let flush_cli = start_client_tx_driver(group, client, udp_cli, clock, () =>
@@ -323,12 +329,12 @@ async fn bench_inproc_uni_downlink(
 async fn run_dedicated_server(port : String, total_bytes : Int32) -> Unit {
   let cert = bench_shared_p256_cert()
   let cfg : @driver.QuicServerConfig = {
-    ..@driver.QuicServerConfig::default(bind_addr="127.0.0.1:\{port}"),
+    ..@driver.QuicServerConfig::high_throughput(bind_addr="127.0.0.1:\{port}"),
     alpn: ["moqt-23"],
   }
   let chunk = Bytes::make(16_384, b'\xab')
   let mut media_sid : UInt64? = None
-  let pushed : Ref[Int32] = { val: 0, }
+  let pushed : Ref[Int32] = Ref(0)
   let mut done = false
   @driver.run_quic_udp_server(
     cfg,
@@ -350,11 +356,16 @@ async fn run_dedicated_server(port : String, total_bytes : Int32) -> Unit {
           _ => ()
         }
       }
+      feed_session_uni_stream(
+        sess, media_sid, pushed, total_bytes, chunk, 786_432UL,
+      )
     },
     on_drain=(ep, _us) => {
-      pump_server_uni_stream(
-        ep, media_sid, pushed, total_bytes, chunk, 786_432UL,
-      )
+      for _, sess in ep.conns {
+        feed_session_uni_stream(
+          sess, media_sid, pushed, total_bytes, chunk, 786_432UL,
+        )
+      }
     },
     should_stop=() => done,
   )
@@ -363,7 +374,7 @@ async fn run_dedicated_server(port : String, total_bytes : Int32) -> Unit {
 ///|
 async fn run_dedicated_client(port : String, total_bytes : Int32) -> Unit {
   let cert = bench_shared_p256_cert()
-  let srv_cfg = @driver.QuicServerConfig::default()
+  let srv_cfg = @driver.QuicServerConfig::high_throughput()
   let udp_cli = @socket.UdpClient(@socket.Addr::parse("127.0.0.1:\{port}"))
   defer udp_cli.close()
   let client = make_client(cert.cert_der, client_quic_cfg_from(srv_cfg))
@@ -407,6 +418,7 @@ async fn run_dedicated_client(port : String, total_bytes : Int32) -> Unit {
   let elapsed_us = clock.now_us() - t0_us
   let secs = elapsed_us.to_double() / 1_000_000.0
   let mbps = total_bytes.to_double() * 8.0 / (secs * 1_000_000.0)
+  println("BENCH_MBPS=\{mbps}")
   println(
     "  [2-Proc 1-Core Server -> Client 127.0.0.1] \{cli_rx}B in \{elapsed_us / 1000L}ms | \{mbps} Mbps",
   )

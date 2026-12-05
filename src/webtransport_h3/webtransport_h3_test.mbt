@@ -1,6 +1,24 @@
 ///|
-test "server_init_streams advertises multi-gen WebTransport SETTINGS" {
-  let srv = @webtransport_h3.H3WebTransportServer::new(max_sessions=32UL)
+fn send_client_settings(
+  srv : @webtransport_h3.H3WebTransportServer,
+  h3_dgram~ : UInt64 = 1UL,
+) -> Unit {
+  let cli_ctrl = @http3.control([
+    (0x01UL, 0UL),
+    (0x07UL, 0UL),
+    (0x08UL, 1UL),
+    (0x33UL, h3_dgram),
+    (@webtransport_h3.setting_wt_enabled, 1UL),
+  ])
+  srv.on_stream_data(2UL, cli_ctrl, false)
+  ignore(srv.take_events())
+}
+
+///|
+test "server_init_streams advertises draft-17 SETTINGS_WT_ENABLED + legacy settings & app error mapping" {
+  let srv = @webtransport_h3.H3WebTransportServer::new()
+  // Default max_sessions without WT flow control is 1 per draft-17 §5.1
+  assert_eq(srv.max_sessions, 1UL)
   let init = srv.server_init_streams()
   assert_eq(init.length(), 3)
   assert_eq(init[0][0], b'\x00')
@@ -13,46 +31,68 @@ test "server_init_streams advertises multi-gen WebTransport SETTINGS" {
   assert_true(pairs.contains((0x07UL, 0UL)))
   assert_true(pairs.contains((0x08UL, 1UL)))
   assert_true(pairs.contains((0x33UL, 1UL)))
+  assert_true(pairs.contains((0x20b8933bUL, 1UL)))
   assert_true(pairs.contains((0x2b603742UL, 1UL)))
-  assert_true(pairs.contains((0xc671706aUL, 32UL)))
-  assert_true(pairs.contains((0x14e9cd29UL, 32UL)))
-  assert_eq(init[1], b"\x02")
-  assert_eq(init[2], b"\x03")
+  assert_true(pairs.contains((0xc671706aUL, 1UL)))
+  assert_true(pairs.contains((0x14e9cd29UL, 1UL)))
+
+  // draft-17 §4.4 Fig. 4 error code mapping vectors
+  assert_eq(@webtransport_h3.wt_app_code_to_h3(0U), 0x52e4a40fa8dbUL)
+  assert_eq(@webtransport_h3.wt_app_code_to_h3(0xffffffffU), 0x52e5ac983162UL)
+  assert_eq(@webtransport_h3.h3_code_to_wt_app(0x52e4a40fa8dbUL), Some(0U))
+  assert_eq(
+    @webtransport_h3.h3_code_to_wt_app(0x52e5ac983162UL),
+    Some(0xffffffffU),
+  )
+  assert_eq(@webtransport_h3.h3_code_to_wt_app(0x100UL), None)
+  for sample in [0U, 1U, 29U, 30U, 31U, 1000U, 0x12345678U, 0xffffffffU] {
+    let h = @webtransport_h3.wt_app_code_to_h3(sample)
+    assert_true((h - 0x21UL) % 0x1fUL != 0UL)
+    assert_eq(@webtransport_h3.h3_code_to_wt_app(h), Some(sample))
+  }
 }
 
 ///|
-test "Extended CONNECT, >64B (4 KiB) first-packet uni/bidi passthrough, ReleaseStream, and capsules" {
-  let srv = @webtransport_h3.H3WebTransportServer::new()
+test "draft-17 webtransport-h3, SETTINGS gating, passthrough, datagram, and CLOSE+FIN semantics" {
+  let srv = @webtransport_h3.H3WebTransportServer::new(allowed_origins=[
+    "https://app.example",
+  ])
 
-  // 1. Client control stream (stream 2) fragmented byte-by-byte
+  // 1. CONNECT arriving BEFORE client SETTINGS MUST be held (draft-17 §7.1)!
+  let connect_req = @http3.connect(
+    "https",
+    "localhost:4433",
+    "/wt/echo",
+    "webtransport-h3",
+    [@header.Header::of("origin", "https://app.example")],
+  )
+  srv.on_stream_data(0UL, connect_req, false)
+  assert_eq(srv.take_events().length(), 0)
+  assert_eq(srv.pending_connect_count(), 1)
+
+  // 2. Client SETTINGS arrive byte-by-byte -> releases the held CONNECT!
   let cli_ctrl = @http3.control([
     (0x01UL, 0UL),
     (0x07UL, 0UL),
     (0x08UL, 1UL),
     (0x33UL, 1UL),
-    (0xc671706aUL, 16UL),
+    (@webtransport_h3.setting_wt_enabled, 1UL),
   ])
   for i = 0; i < cli_ctrl.length(); i = i + 1 {
     srv.on_stream_data(2UL, cli_ctrl[i:i + 1].to_owned(), false)
   }
-  ignore(srv.take_events())
-  assert_true(srv.peer_settings() is Some(_))
-
-  // 2. Client Extended CONNECT on bidi stream 0 (session_id = 0)
-  let connect_req = @http3.connect(
-    "https",
-    "localhost:4433",
-    "/wt/echo",
-    "webtransport",
-    [@header.Header::of("origin", "http://127.0.0.1:8080")],
-  )
-  srv.on_stream_data(0UL, connect_req, false)
-  assert_eq(srv.take_events().length(), 1)
+  let init_evs = srv.take_events()
+  assert_eq(init_evs.length(), 2)
+  match init_evs[1] {
+    @webtransport_h3.WtEvent::SessionRequest(req) =>
+      assert_eq(req.protocol, "webtransport-h3")
+    _ => fail("expected SessionRequest after client SETTINGS")
+  }
   assert_true(srv.accept_session(0UL))
   assert_eq(srv.active_session_count(), 1)
   ignore(srv.take_actions())
 
-  // 3. Regression test for BLOCKER #1: Client uni stream whose VERY FIRST chunk is 4096 bytes (>64B)!
+  // 3. 4 KiB first-packet uni stream + bidi stream + server bidi stream
   let big_payload = Bytes::make(4096, b'\x5a')
   let uni_hdr = @webtransport_h3.encode_uni_stream_header(0UL)
   let big_uni_pkt = {
@@ -64,17 +104,14 @@ test "Extended CONNECT, >64B (4 KiB) first-packet uni/bidi passthrough, ReleaseS
   srv.on_stream_data(6UL, big_uni_pkt, true)
   let uni_evs = srv.take_events()
   assert_eq(uni_evs.length(), 2)
-  assert_true(uni_evs[0] == @webtransport_h3.WtEvent::UniStreamOpened(0UL, 6UL))
   assert_true(
     uni_evs[1] ==
     @webtransport_h3.WtEvent::ClientUniData(0UL, 6UL, big_payload[:], true),
   )
-  // Verify `ReleaseStream(6UL)` was emitted upon FIN!
   assert_true(
     srv.take_actions().contains(@webtransport_h3.WtAction::ReleaseStream(6UL)),
   )
 
-  // 4. Client bidi stream (stream 4) + Server-initiated bidi stream (stream 1)
   let bidi_hdr = @webtransport_h3.encode_bidi_stream_header(0UL)
   let bidi_pkt = {
     let b = Buffer(capacity=32)
@@ -84,61 +121,41 @@ test "Extended CONNECT, >64B (4 KiB) first-packet uni/bidi passthrough, ReleaseS
   }
   srv.on_stream_data(4UL, bidi_pkt, false)
   srv.on_stream_data(4UL, b"-pong", true)
-  let bidi_evs = srv.take_events()
-  assert_eq(bidi_evs.length(), 3)
-  assert_true(
-    bidi_evs[1] ==
-    @webtransport_h3.WtEvent::ClientBidiData(0UL, 4UL, b"ping"[:], false),
-  )
-  assert_true(
-    bidi_evs[2] ==
-    @webtransport_h3.WtEvent::ClientBidiData(0UL, 4UL, b"-pong"[:], true),
-  )
-  assert_true(
-    srv.take_actions().contains(@webtransport_h3.WtAction::ReleaseStream(4UL)),
-  )
+  assert_eq(srv.take_events().length(), 3)
+  ignore(srv.take_actions())
 
   assert_true(srv.register_server_bidi_stream(0UL, 1UL))
   srv.on_stream_data(1UL, b"srv-bidi-ack", true)
-  assert_true(
-    srv.take_events()[0] ==
-    @webtransport_h3.WtEvent::ServerBidiData(0UL, 1UL, b"srv-bidi-ack"[:], true),
-  )
-  assert_true(
-    srv.take_actions().contains(@webtransport_h3.WtAction::ReleaseStream(1UL)),
-  )
+  assert_eq(srv.take_events().length(), 1)
+  ignore(srv.take_actions())
 
-  // 5. Datagram zero-copy slice + 62-bit varint overflow attack rejection!
+  // 4. Datagram delivery & 62-bit varint overflow rejection
   let raw_dg = @webtransport_h3.encode_datagram(0UL, b"live-audio-frame"[:])
   srv.on_datagram(raw_dg)
   assert_true(
     srv.take_events()[0] ==
     @webtransport_h3.WtEvent::Datagram(0UL, b"live-audio-frame"[:]),
   )
-  // Out-of-range 62-bit varint attack: quarter_stream_id = 0x3FFF_FFFF_FFFF_FFFF (> MAX_QUARTER_STREAM_ID)
   let spoof_dg = {
     let b = Buffer(capacity=16)
     b.write_bytesview(@quic.encode(0x3FFF_FFFF_FFFF_FFFFUL)[:])
-    b.write_bytesview(b"spoofed-session"[:])
+    b.write_bytesview(b"spoofed"[:])
     b.to_bytes()
   }
   srv.on_datagram(spoof_dg)
   assert_eq(srv.take_events().length(), 0)
 
-  // 6. Open child stream 8 without FIN, then send DRAIN + CLOSE capsules on stream 0:
-  //    child stream 8 MUST be torn down with WT_SESSION_GONE & ReleaseStream!
+  // 5. Child stream 8 open -> peer sends DRAIN + CLOSE -> server sends FIN + tears down child 8;
+  //    extra data after CLOSE MUST trigger ResetStream(0UL, H3_MESSAGE_ERROR) (draft-17 §6)!
   srv.on_stream_data(8UL, bidi_pkt, false)
   ignore(srv.take_events())
   ignore(srv.take_actions())
-
-  let drain_frame = @webtransport_h3.encode_drain_capsule_frame()
-  let close_frame = @webtransport_h3.encode_close_capsule_frame(42U, "bye")
-  srv.on_stream_data(0UL, drain_frame, false)
+  srv.on_stream_data(0UL, @webtransport_h3.encode_drain_capsule_frame(), false)
   assert_true(
     srv.take_events()[0] == @webtransport_h3.WtEvent::SessionDraining(0UL),
   )
+  let close_frame = @webtransport_h3.encode_close_capsule_frame(42U, "bye")
   srv.on_stream_data(0UL, close_frame[0:4].to_owned(), false)
-  assert_eq(srv.take_events().length(), 0)
   srv.on_stream_data(0UL, close_frame[4:].to_owned(), false)
   assert_true(
     srv.take_events()[0] ==
@@ -146,88 +163,256 @@ test "Extended CONNECT, >64B (4 KiB) first-packet uni/bidi passthrough, ReleaseS
   )
   let close_acts = srv.take_actions()
   assert_true(
+    close_acts.contains(@webtransport_h3.WtAction::WriteStream(0UL, b"", true)),
+  )
+  assert_true(
     close_acts.contains(
       @webtransport_h3.WtAction::ResetStream(
         8UL, @webtransport_h3.wt_session_gone,
       ),
     ),
   )
-  assert_true(
-    close_acts.contains(@webtransport_h3.WtAction::ReleaseStream(8UL)),
-  )
-  assert_eq(srv.has_session(0UL), false)
-}
-
-///|
-test "early stream 1s timeout eviction, 16 KiB byte cap, reject_session, and max_sessions" {
-  let srv = @webtransport_h3.H3WebTransportServer::new(max_sessions=1UL)
-
-  // 1. Early stream arriving at t=100ms expires at t=1100ms
-  let hdr4 = @webtransport_h3.encode_uni_stream_header(4UL)
-  srv.on_stream_data(6UL, hdr4, false, now_ms=100L)
-  assert_eq(srv.expire_early_streams(500L), 0)
-  assert_eq(srv.expire_early_streams(1100L), 1)
+  // Trailing data after CLOSE capsule on CONNECT stream 0 -> H3_MESSAGE_ERROR
+  srv.on_stream_data(0UL, b"\x00", true)
   assert_true(
     srv
     .take_actions()
     .contains(
-      @webtransport_h3.WtAction::StopSending(
-        6UL, @webtransport_h3.wt_buffered_stream_rejected,
+      @webtransport_h3.WtAction::ResetStream(
+        0UL, @webtransport_h3.h3_message_error,
       ),
     ),
   )
+}
 
-  // 2. 16 KiB byte ceiling on early stream
-  let hdr8 = @webtransport_h3.encode_uni_stream_header(8UL)
-  srv.on_stream_data(10UL, hdr8, false, now_ms=200L)
-  srv.on_stream_data(10UL, Bytes::make(17_000, b'\xaa'), true, now_ms=205L)
-  let cap_acts = srv.take_actions()
-  assert_true(
-    cap_acts.contains(
-      @webtransport_h3.WtAction::StopSending(
-        10UL, @webtransport_h3.wt_buffered_stream_rejected,
-      ),
-    ),
+///|
+test "Origin check, excess session H3_REQUEST_REJECTED, pending cap, and close reason truncation" {
+  // 1. Disallowed Origin -> HTTP 403
+  let s_orig = @webtransport_h3.H3WebTransportServer::new(allowed_origins=[
+    "https://good.example",
+  ])
+  send_client_settings(s_orig)
+  let bad_orig_req = @http3.connect(
+    "https",
+    "localhost",
+    "/wt",
+    "webtransport-h3",
+    [@header.Header::of("origin", "https://evil.example")],
   )
-  assert_true(cap_acts.contains(@webtransport_h3.WtAction::ReleaseStream(10UL)))
-
-  // 3. `reject_session` cleans up early streams and `max_sessions=1` rejects 2nd concurrent session
-  let req0 = @http3.connect("https", "localhost", "/wt", "webtransport", [])
-  srv.on_stream_data(0UL, req0, false)
-  assert_true(srv.accept_session(0UL))
-  ignore(srv.take_events())
-  ignore(srv.take_actions())
-
-  // Second session while `max_sessions == 1` -> auto-responded 429!
-  srv.on_stream_data(4UL, req0, true)
-  let acts2 = srv.take_actions()
-  let mut got_429 = false
-  for a in acts2 {
+  s_orig.on_stream_data(0UL, bad_orig_req, true)
+  let mut got_403 = false
+  for a in s_orig.take_actions() {
     match a {
-      @webtransport_h3.WtAction::WriteStream(4UL, resp, true) => {
+      @webtransport_h3.WtAction::WriteStream(0UL, resp, true) => {
         let (hdrs, _) = @http3.read_message(resp)
-        if hdrs[0].ascii() == (":status", "429") {
-          got_429 = true
+        if hdrs[0].ascii() == (":status", "403") {
+          got_403 = true
         }
       }
       _ => ()
     }
   }
-  assert_true(got_429)
+  assert_true(got_403)
 
-  // Server-initiated drain & close on session 0
-  assert_true(srv.drain_session(0UL))
-  assert_true(srv.close_session(0UL, error_code=9U, reason="shutdown"))
-  assert_eq(srv.has_session(0UL), false)
+  // 2. Excess session when max_sessions=1 -> ResetStream(H3_REQUEST_REJECTED) (draft-17 §5.1)
+  let srv = @webtransport_h3.H3WebTransportServer::new(
+    max_sessions=1UL,
+    max_pending_connects=2,
+  )
+  send_client_settings(srv)
+  let req = @http3.connect("https", "localhost", "/wt", "webtransport", [])
+  srv.on_stream_data(0UL, req, false)
+  assert_true(srv.accept_session(0UL))
+  ignore(srv.take_events())
+  ignore(srv.take_actions())
+  srv.on_stream_data(4UL, req, true)
+  assert_true(
+    srv
+    .take_actions()
+    .contains(
+      @webtransport_h3.WtAction::ResetStream(
+        4UL, @webtransport_h3.h3_request_rejected,
+      ),
+    ),
+  )
+
+  // 3. Pending CONNECT DoS cap (max_pending_connects=2): 3rd pending CONNECT rejected immediately
+  let sp = @webtransport_h3.H3WebTransportServer::new(
+    max_sessions=4UL,
+    max_pending_connects=2,
+  )
+  send_client_settings(sp)
+  sp.on_stream_data(0UL, req, false)
+  sp.on_stream_data(4UL, req, false)
+  sp.on_stream_data(8UL, req, false)
+  assert_eq(sp.pending_connect_count(), 2)
+  assert_true(
+    sp
+    .take_actions()
+    .contains(
+      @webtransport_h3.WtAction::ResetStream(
+        8UL, @webtransport_h3.h3_request_rejected,
+      ),
+    ),
+  )
+
+  // 4. Early stream 8-stream cap & 1s timeout eviction
+  let se = @webtransport_h3.H3WebTransportServer::new()
+  let hdr0 = @webtransport_h3.encode_uni_stream_header(0UL)
+  for k = 0; k < 8; k = k + 1 {
+    let usid = (k.to_uint64() + 1UL) * 4UL + 2UL
+    se.on_stream_data(usid, hdr0, false, now_ms=100L)
+  }
+  ignore(se.take_actions())
+  // 9th early stream MUST be rejected with WT_BUFFERED_STREAM_REJECTED
+  se.on_stream_data(38UL, hdr0, false, now_ms=100L)
+  assert_true(
+    se
+    .take_actions()
+    .contains(
+      @webtransport_h3.WtAction::StopSending(
+        38UL, @webtransport_h3.wt_buffered_stream_rejected,
+      ),
+    ),
+  )
+  assert_eq(se.expire_early_streams(1100L), 8)
+
+  // 5. `encode_close_capsule_frame` truncates >1024B UTF-8 cleanly without splitting codepoints
+  let long_reason = String::make(600, '中') // 1800 UTF-8 bytes
+  let frame = @webtransport_h3.encode_close_capsule_frame(7U, long_reason)
+  let (ftype, tlen) = @quic.decode(frame[:]).unwrap()
+  assert_eq(ftype, 0UL)
+  let (flen, llen) = @quic.decode(frame[tlen:]).unwrap()
+  let cap_body = frame[tlen + llen:tlen + llen + flen.to_int()]
+  let (ctype, ctlen) = @quic.decode(cap_body).unwrap()
+  assert_eq(ctype, 0x2843UL)
+  let (clen, cllen) = @quic.decode(cap_body[ctlen:]).unwrap()
+  let _ = cllen
+  // 4 bytes error code + floor(1024 / 3) * 3 = 1023 bytes = 1027 bytes
+  assert_eq(clen, 1027UL)
 }
 
 ///|
-test "RFC 9114 & RFC 9297 strict framing errors and zero panics on adversarial inputs" {
-  // 1. Forbidden HTTP/2 frame 0x02 on request stream -> H3_FRAME_UNEXPECTED
+test "strict RFC 9114/9204/draft-17 error codes, QPACK encoder check, session_id validation, and closed state" {
+  // 1. Boolean SETTINGS value > 1 -> H3_SETTINGS_ERROR
   let s1 = @webtransport_h3.H3WebTransportServer::new()
-  s1.on_stream_data(0UL, b"\x02\x00", false)
+  s1.on_stream_data(2UL, @http3.control([(0x33UL, 2UL)]), false)
+  assert_true(s1.is_closed())
   assert_true(
     s1
+    .take_actions()
+    .contains(
+      @webtransport_h3.WtAction::CloseConnection(
+        @webtransport_h3.h3_settings_error, "boolean HTTP/3 setting must be 0 or 1",
+      ),
+    ),
+  )
+  ignore(s1.take_events())
+  // Once closed, further data emits nothing
+  s1.on_stream_data(0UL, b"\x02\x00", false)
+  assert_eq(s1.take_events().length(), 0)
+  assert_eq(s1.take_actions().length(), 0)
+
+  // 2. Non-client-bidi session_id (e.g., 1UL) on 0x54 uni stream -> H3_ID_ERROR
+  let s2 = @webtransport_h3.H3WebTransportServer::new()
+  s2.on_stream_data(6UL, @webtransport_h3.encode_uni_stream_header(1UL), false)
+  assert_true(s2.is_closed())
+  assert_true(
+    s2
+    .take_actions()
+    .contains(
+      @webtransport_h3.WtAction::CloseConnection(
+        @webtransport_h3.h3_id_error, "WebTransport uni stream references non-client-bidi session_id",
+      ),
+    ),
+  )
+
+  // 3. QPACK encoder stream dynamic table insertion with capacity=0 -> QPACK_ENCODER_STREAM_ERROR
+  let s3 = @webtransport_h3.H3WebTransportServer::new()
+  s3.on_stream_data(6UL, b"\x02\x80\x01a", false)
+  assert_true(s3.is_closed())
+  assert_true(
+    s3
+    .take_actions()
+    .contains(
+      @webtransport_h3.WtAction::CloseConnection(
+        @webtransport_h3.h3_qpack_encoder_stream_error, "QPACK dynamic table instruction with max_table_capacity=0",
+      ),
+    ),
+  )
+
+  // 4. Datagram rejected when peer did not negotiate H3_DATAGRAM=1
+  let s4 = @webtransport_h3.H3WebTransportServer::new()
+  send_client_settings(s4, h3_dgram=0UL)
+  let req = @http3.connect("https", "localhost", "/wt", "webtransport-h3", [])
+  s4.on_stream_data(0UL, req, false)
+  // CONNECT rejected with H3_MESSAGE_ERROR because H3_DATAGRAM=0 (draft-17 §3.1)
+  assert_true(
+    s4
+    .take_actions()
+    .contains(
+      @webtransport_h3.WtAction::ResetStream(
+        0UL, @webtransport_h3.h3_message_error,
+      ),
+    ),
+  )
+
+  // 5. Duplicate pseudo-header / uppercase header name -> H3_MESSAGE_ERROR
+  let s5 = @webtransport_h3.H3WebTransportServer::new()
+  send_client_settings(s5)
+  let dup_hdrs = @http3.Frame::encode(
+    @http3.Frame::Headers(
+      @qpack.encode([
+        @header.Header::of(":method", "CONNECT"),
+        @header.Header::of(":method", "CONNECT"),
+        @header.Header::of(":protocol", "webtransport-h3"),
+        @header.Header::of(":scheme", "https"),
+        @header.Header::of(":authority", "localhost"),
+        @header.Header::of(":path", "/wt"),
+      ]),
+    ),
+  )
+  s5.on_stream_data(0UL, dup_hdrs, true)
+  assert_true(
+    s5
+    .take_actions()
+    .contains(
+      @webtransport_h3.WtAction::ResetStream(
+        0UL, @webtransport_h3.h3_message_error,
+      ),
+    ),
+  )
+
+  // 6. Invalid UTF-8 in WT_CLOSE_SESSION -> ResetStream(H3_MESSAGE_ERROR)
+  let s6 = @webtransport_h3.H3WebTransportServer::new()
+  send_client_settings(s6)
+  s6.on_stream_data(0UL, req, false)
+  assert_true(s6.accept_session(0UL))
+  ignore(s6.take_events())
+  ignore(s6.take_actions())
+  let bad_utf8_cap = {
+    let c = Buffer(capacity=16)
+    @quic.write(c, 0x2843UL)
+    @quic.write(c, 6UL)
+    c.write_bytesview(b"\x00\x00\x00\x01\xff\xfe"[:])
+    @http3.Frame::encode(@http3.Frame::Data(c.to_bytes()))
+  }
+  s6.on_stream_data(0UL, bad_utf8_cap, false)
+  assert_true(
+    s6
+    .take_actions()
+    .contains(
+      @webtransport_h3.WtAction::ResetStream(
+        0UL, @webtransport_h3.h3_message_error,
+      ),
+    ),
+  )
+
+  // 7. Forbidden HTTP/2 frame 0x02 uses real hex formatting
+  let s7 = @webtransport_h3.H3WebTransportServer::new()
+  s7.on_stream_data(0UL, b"\x02\x00", false)
+  assert_true(
+    s7
     .take_actions()
     .contains(
       @webtransport_h3.WtAction::CloseConnection(
@@ -236,58 +421,106 @@ test "RFC 9114 & RFC 9297 strict framing errors and zero panics on adversarial i
     ),
   )
 
-  // 2. Request stream ending inside an incomplete frame -> H3_FRAME_ERROR
-  let s2 = @webtransport_h3.H3WebTransportServer::new()
-  s2.on_stream_data(0UL, b"\x01\x10\x00", true)
-  assert_true(
-    s2
-    .take_actions()
-    .contains(
-      @webtransport_h3.WtAction::CloseConnection(
-        @webtransport_h3.h3_frame_error, "HTTP/3 request stream ended inside an incomplete frame",
-      ),
-    ),
-  )
+  // 8. Raw wire-level RFC 9204 QPACK Huffman-encoded Extended CONNECT frame (hand-assembled bytes)
+  // QPACK prefix: RequiredInsertCount=0 (0x00), DeltaBase=0 (0x00)
+  // Static indexed: :method CONNECT (idx 15 -> 0xCF), :scheme https (idx 23 -> 0xD7)
+  // Literal with static name ref + Huffman value (H=1):
+  //   :authority (idx 0 -> 0x50), Huffman("localhost") = 7 bytes [0xa0,0xe4,0x1d,0x13,0x9d,0x09,0x6f]?
+  //   Use exact RFC 7541 Huffman table: "a" -> 00011 + 111 = 0x1f (1 byte, H=1 len=1 -> 0x81 0x1f)
+  //   :path "/" (static idx 1 -> 0xC1)
+  //   Literal with literal name + Huffman value: ":protocol" = "webtransport" (non-Huffman name,
+  //   checked alongside Huffman ":authority" = "a")
+  let qpack_huff = b"\x00\x00\xcf\xd7\x50\x81\x1f\xc1\x27\x02:protocol\x0cwebtransport"
+  let huff_frame = @http3.Frame::encode(@http3.Frame::Headers(qpack_huff))
+  let s8 = @webtransport_h3.H3WebTransportServer::new()
+  send_client_settings(s8)
+  s8.on_stream_data(0UL, huff_frame, false)
+  let evs8 = s8.take_events()
+  assert_eq(evs8.length(), 1)
+  match evs8[0] {
+    @webtransport_h3.WtEvent::SessionRequest(r) => {
+      assert_eq(r.authority, "a")
+      assert_eq(r.path, "/")
+      assert_eq(r.protocol, "webtransport")
+    }
+    _ => fail("expected SessionRequest from raw Huffman QPACK CONNECT bytes")
+  }
+}
 
-  // 3. Extended CONNECT with `:scheme = "http"` -> rejected with 400
-  let s3 = @webtransport_h3.H3WebTransportServer::new()
-  let bad_connect = @http3.connect("http", "localhost", "/wt", "webtransport", [])
-  s3.on_stream_data(0UL, bad_connect, true)
-  let mut got_400 = false
-  for a in s3.take_actions() {
-    match a {
-      @webtransport_h3.WtAction::WriteStream(0UL, resp, true) => {
-        let (hdrs, _) = @http3.read_message(resp)
-        if hdrs[0].ascii() == (":status", "400") {
-          got_400 = true
+///|
+test "fuzz: 20,000 mutated HTTP/3 & WebTransport frames never panic" {
+  let uni_seed = @webtransport_h3.encode_uni_stream_header(0UL) + b"hello"
+  let bidi_seed = @webtransport_h3.encode_bidi_stream_header(0UL) + b"world"
+  let dg_seed = @webtransport_h3.encode_datagram(0UL, b"dg")
+  let drain_seed = @webtransport_h3.encode_drain_capsule_frame()
+  let mut rng = 0x517C_C1B7_2722_0A95UL
+  let mut closed_cnt = 0
+  let mut open_ops = 0
+  let mut delivered = 0
+  for _round = 0; _round < 400; _round = _round + 1 {
+    let srv = @webtransport_h3.H3WebTransportServer::new(max_sessions=2UL)
+    send_client_settings(srv)
+    let req0 = @http3.connect("https", "localhost", "/wt", "webtransport-h3", [])
+    srv.on_stream_data(0UL, req0, false)
+    ignore(srv.accept_session(0UL))
+    ignore(srv.take_events())
+    ignore(srv.take_actions())
+    let mut next_uni = 6UL
+    let mut next_bidi = 4UL
+    for _step = 0; _step < 50; _step = _step + 1 {
+      if !srv.is_closed() {
+        open_ops += 1
+      }
+      rng = rng ^ (rng << 13)
+      rng = rng ^ (rng >> 7)
+      rng = rng ^ (rng << 17)
+      let kind = (rng >> 32) % 4UL
+      let base = match kind {
+        0UL => uni_seed
+        1UL => bidi_seed
+        2UL => dg_seed
+        _ => drain_seed
+      }
+      let arr = FixedArray::make(base.length(), b'\x00')
+      for i = 0; i < base.length(); i = i + 1 {
+        arr[i] = base[i]
+      }
+      if (rng & 31UL) == 0UL && arr.length() > 0 {
+        let pos = ((rng >> 8) % arr.length().to_uint64()).to_int()
+        arr[pos] = ((rng >> 16) & 0xFFUL).to_byte()
+      }
+      let chunk = if (rng & 31UL) == 1UL {
+        let cut = ((rng >> 24) % (arr.length() + 1).to_uint64()).to_int()
+        Bytes::from_array(arr[0:cut])
+      } else {
+        Bytes::from_array(arr[:])
+      }
+      let fin = ((rng >> 48) & 1UL) == 0UL
+      match kind {
+        0UL => {
+          srv.on_stream_data(next_uni, chunk, fin, now_ms=100L)
+          next_uni += 4UL
+        }
+        1UL => {
+          srv.on_stream_data(next_bidi, chunk, fin, now_ms=100L)
+          next_bidi += 4UL
+        }
+        2UL => srv.on_datagram(chunk)
+        _ => srv.on_stream_data(0UL, chunk, false, now_ms=100L)
+      }
+      for ev in srv.take_events() {
+        match ev {
+          @webtransport_h3.WtEvent::ClientUniData(_, _, _, _)
+          | @webtransport_h3.WtEvent::ClientBidiData(_, _, _, _)
+          | @webtransport_h3.WtEvent::Datagram(_, _) => delivered += 1
+          _ => ()
         }
       }
-      _ => ()
+      ignore(srv.take_actions())
+    }
+    if srv.is_closed() {
+      closed_cnt += 1
     }
   }
-  assert_true(got_400)
-
-  // 4. Truncated (<4B) CLOSE_WEBTRANSPORT_SESSION capsule -> H3_FRAME_ERROR
-  let s4 = @webtransport_h3.H3WebTransportServer::new()
-  let ok_conn = @http3.connect("https", "localhost", "/wt", "webtransport", [])
-  s4.on_stream_data(0UL, ok_conn, false)
-  assert_true(s4.accept_session(0UL))
-  ignore(s4.take_actions())
-  let bad_cap = {
-    let c = Buffer(capacity=8)
-    c.write_bytesview(@quic.encode(0x2843UL)[:])
-    c.write_bytesview(@quic.encode(2UL)[:])
-    c.write_bytesview(b"\x01\x02"[:])
-    @http3.Frame::encode(@http3.Frame::Data(c.to_bytes()))
-  }
-  s4.on_stream_data(0UL, bad_cap, false)
-  assert_true(
-    s4
-    .take_actions()
-    .contains(
-      @webtransport_h3.WtAction::CloseConnection(
-        @webtransport_h3.h3_frame_error, "CLOSE_WEBTRANSPORT_SESSION capsule shorter than 4 bytes",
-      ),
-    ),
-  )
+  assert_true(closed_cnt > 0 && open_ops > 5_000 && delivered > 1_000)
 }

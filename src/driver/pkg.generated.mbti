@@ -4,6 +4,7 @@ package "websprit/lunacast/src/driver"
 import {
   "moonbitlang/async/socket",
   "moonbitlang/core/bench",
+  "moonbitlang/core/debug",
   "moonbitstack/mooncred/x509",
   "moonbitstack/moonquic/conn",
   "moonbitstack/moontls/tls",
@@ -17,7 +18,9 @@ pub fn build_tls_server(ServerCert, alpn? : Array[String]) -> @tls.Server raise
 
 pub fn bytes_to_hex(BytesView) -> String
 
-pub async fn drain_endpoint_out(@conn.Endpoint[@socket.Addr], @socket.UdpServer, MonotonicClock, max_burst? : Int32) -> Int32
+pub fn crypto_rand(Int32) -> Bytes raise
+
+pub async fn drain_endpoint_out(@conn.Endpoint[@socket.Addr], @socket.UdpServer, MonotonicClock, max_burst? : Int32, stats? : DriverStats) -> Int32
 
 pub fn[A] earliest_paced_us(@conn.Endpoint[A], Int64) -> Int64?
 
@@ -25,13 +28,25 @@ pub fn generate_deterministic_p256_cert(BytesView, host? : String, valid_days? :
 
 pub fn generate_ephemeral_cert(host? : String, valid_days? : Int32) -> ServerCert raise
 
-pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, on_ready~ : (@socket.Addr) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool) -> Unit
+pub fn random_cid_secret(config_rotation? : Byte) -> @cid.CidSecret raise
+
+pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, on_ready~ : (@socket.Addr) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
 
 pub fn system_rand(Int32) -> Bytes
 
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct DriverStats {
+  mut packets_in : UInt64
+  mut packets_out : UInt64
+  mut recv_errors : UInt64
+  mut sendto_errors : UInt64
+  mut poll_out_errors : UInt64
+}
+pub fn DriverStats::new() -> Self
+
 pub struct MonotonicClock {
   origin : @bench.Timestamp
 }
@@ -55,11 +70,11 @@ pub(all) struct QuicServerConfig {
   max_datagram_frame_size : UInt64
   tick_interval_ms : Int32
 }
-pub fn QuicServerConfig::default(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self
+pub fn QuicServerConfig::default(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise
+pub fn QuicServerConfig::high_throughput(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise
 
 pub struct ServerBidiAlloc {
-  mut next_seq : UInt64
-  mut max_streams : UInt64
+  inner : ServerStreamAlloc
 }
 pub fn ServerBidiAlloc::new(initial_max_streams? : UInt64) -> Self
 pub fn ServerBidiAlloc::try_open_bidi(Self) -> UInt64?
@@ -73,6 +88,15 @@ pub(all) struct ServerCert {
   not_before : Int64
   not_after : Int64
 }
+
+pub struct ServerStreamAlloc {
+  is_uni : Bool
+  mut next_seq : UInt64
+  mut max_streams : UInt64
+}
+pub fn ServerStreamAlloc::new(is_uni? : Bool, initial_max_streams? : UInt64) -> Self
+pub fn ServerStreamAlloc::try_open(Self) -> UInt64?
+pub fn ServerStreamAlloc::update_max_streams(Self, UInt64) -> Unit
 
 // Type aliases
 

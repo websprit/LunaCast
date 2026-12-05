@@ -1,6 +1,6 @@
 ///|
 /// Ephemeral ECDSA P-256 self-signed certificate (<= 14 days) compliant with W3C WebTransport
-/// `serverCertificateHashes`, plus TLS 1.3 Server configuration enforcing ChaCha20-Poly1305 first.
+/// `serverCertificateHashes`, strict OS CSPRNG wrappers, and ChaCha20-first TLS 1.3 config.
 
 ///|
 pub(all) struct ServerCert {
@@ -27,31 +27,37 @@ pub fn bytes_to_hex(data : BytesView) -> String {
 }
 
 ///|
-let fallback_rng_state : Ref[UInt64] = { val: 0x853C_49E6_748F_EA9BUL, }
+/// Strict OS CSPRNG byte generator. Raises on entropy source failure (never degrades to a PRNG).
+pub fn crypto_rand(n : Int32) -> Bytes raise {
+  if n <= 0 {
+    return b""
+  }
+  @moonseed.bytes(n, @system.source)
+}
 
 ///|
-/// Non-panicking random byte generator: prefers OS CSPRNG (`@system.source`), and falls back to
-/// monotonic/epoch-seeded SplitMix64 on transient OS entropy errors so runtime CID/nonce calls
-/// never abort a live worker process.
+/// Non-raising adapter for `@conn.Endpoint::server(rand=...)` and `@conn.Client::new(...)`.
+/// Fails closed (aborts) if the OS CSPRNG fails rather than issuing weak TLS keys or CIDs.
 pub fn system_rand(n : Int32) -> Bytes {
   if n <= 0 {
     return b""
   }
   @moonseed.bytes(n, @system.source) catch {
-    _ => {
-      let now_bits = @async.now().reinterpret_as_uint64()
-      let out = FixedArray::make(n, b'\x00')
-      for i = 0; i < n; i = i + 1 {
-        let mut z = (fallback_rng_state.val ^ now_bits) + 0x9E3779B97F4A7C15UL
-        fallback_rng_state.val = z
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL
-        z = z ^ (z >> 31)
-        out[i] = (z & 0xffUL).to_byte()
-      }
-      Bytes::from_array(out[:])
-    }
+    _ => abort("OS CSPRNG (@system.source) unavailable")
   }
+}
+
+///|
+/// Generate a fresh 64-bit random `CidSecret` directly from the OS CSPRNG.
+pub fn random_cid_secret(
+  config_rotation~ : Byte = b'\x00',
+) -> @cid.CidSecret raise {
+  let raw = crypto_rand(8)
+  let mut key = 0UL
+  for i = 0; i < 8; i = i + 1 {
+    key = (key << 8) | raw[i].to_uint64()
+  }
+  @cid.CidSecret::new(key, config_rotation~)
 }
 
 ///|
@@ -123,7 +129,7 @@ pub fn generate_ephemeral_cert(
   valid_days~ : Int32 = 10,
 ) -> ServerCert raise {
   let ec_key = @ecdsa.PrivateKey::generate(@system.source)
-  let serial = @moonseed.bytes(8, @system.source)
+  let serial = crypto_rand(8)
   build_ecdsa_self_signed(ec_key, serial, host, valid_days)
 }
 
