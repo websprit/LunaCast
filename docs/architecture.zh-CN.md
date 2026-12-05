@@ -57,7 +57,7 @@ flowchart LR
 2. **禁止每包分配中间 `Array`**：不构造 `Array[TransportEvent]`、`Array[TransportAction]`、`Array[ObjectProperty]`；收到流数据块后直接原地循环游标扫描并直推 `TrackHub::on_object_slice(...)`。
 3. **Wire Pass-Through（原字节透传，禁止“解码再重编码”）**：
    - 上游发来的 MOQT `ObjectProperties` 字节段与媒体 `Payload` 字节段均保持原样不可变；
-   - 解析器只做**只读扫描**，提取出 **24 字节 `#valtype struct LocFastMeta`**（内联保存 `flags`、`frame_marking`、`audio_level`、`timestamp`），**0 堆分配**；
+   - 解析器只做**只读扫描**，提取出 **24 字节 `#valtype struct LocFastMeta`**（`timescale`、`timestamp` 与打包的帧标记/音量位），**0 堆分配**；MOQT 读取器本身只交出零拷贝 `ObjectChunk` 视图，由 `src/loc` 按需解析属性；
    - 向 100 路下游扇出时，直接将原字节 `raw_props` + `payload` 切片按需拼入下游 Subgroup 流，**免去 100% 重复编解码开销**！
 4. **热路径零字符串 / 零 `Map[Bytes, ...]` 查找**：
    - `FullTrackName` 仅在控制面 `PUBLISH` / `SUBSCRIBE` 时查一次 `NamespaceTrie` 并分配密集句柄 **`TrackId(Int32)`**、**`SessionId(Int32)`**；
@@ -72,26 +72,30 @@ flowchart LR
      len : Int32
    }
 
-   ///| 零堆分配 LOC 快捷元数据（仅 24 字节，内联栈传递，覆盖 99% 媒体帧）
+   ///| LOC 快捷元数据（24 字节，只含标量，由 `src/loc` 按需解析）
    #valtype
    pub(all) struct LocFastMeta {
-     flags : UInt16          // bit0: has_marking, bit1: has_audio_lvl, bit2: has_ts, bit3: has_raw_props
-     frame_marking : UInt16  // Independent(I) / Discardable(D) / BaseSync(B) / TID / SID
-     audio_level : Byte      // V bit + 7-bit dBov (零解密活跃发言人)
-     pub_priority : Byte
+     timescale : UInt64
      timestamp : UInt64
+     packed : UInt64         // 存在位 + RFC 9626 帧标记字节 0..3 + RFC 6464 音量字节
    }
 
-   ///| 热路径直推帧引用（全值类型组合，转发一次 0 次额外小对象分配）
+   ///| 单个对象的零拷贝分片（`SubgroupReader` / `FetchReader` / Datagram）
    #valtype
-   pub(all) struct FastObjectRef {
-     track_id : Int32
+   pub(all) struct ObjectChunk {
+     delivery : Delivery     // Subgroup | Datagram | Fetch
+     track_alias : UInt64    // 由 `src/relay`（Phase 4）映射为 TrackId(Int32)
+     request_id : UInt64     // 仅 Fetch 流使用
      group_id : UInt64
      subgroup_id : UInt64
      object_id : UInt64
-     meta : LocFastMeta
-     raw_props : ByteSlice   // 原样透传给下游，不重建 Array[ObjectProperty]
-     payload : ByteSlice     // 零拷贝共享上游 Bytes 切片
+     priority : Byte
+     default_priority : Bool
+     status : UInt64
+     properties : BytesView  // 首个分片携带完整属性，原样透传
+     payload_len : Int32
+     offset : Int32
+     data : BytesView        // 指向收到数据块的零拷贝视图；载荷从不重组
    }
    ```
 
@@ -110,6 +114,7 @@ flowchart LR
 | **QUIC 层单流写入水位** | **`16~24 KiB / stream`** | 避免数据沉底进 `moonquic` 内部缓冲，既省内存又夺回流优先级控制权 |
 | **Worker 级全局缓存总闸** | **默认 `64 MiB / Worker`（可配）** | 所有 `TrackHub` 共享一个全局字节计数器，触顶时按 LRU 自动淘汰非活跃轨道的缓存关键帧，永不 OOM |
 | **WebTransport 抢发流暂存** | **每连接最多 `8` 条流 / `16 KiB` / `1s` 超时** | 防恶意客户端只发 `0x54`/`0x41` 流不发 `CONNECT` 耗尽内存（抗 DoS） |
+| **MOQT 会话解析缓冲** | **`max_data_streams x (max_object_properties + 57 B)` + `256 KiB` 请求流重组 + 1 条控制消息（默认最坏约 0.6 MiB / conn）** | 载荷以零拷贝分片交付、从不重组；只复制跨数据块的对象头；请求流超出共享预算即以 `EXCESSIVE_LOAD` 重置该流 |
 
 ---
 
@@ -210,22 +215,22 @@ flowchart TD
 
 ### 6.2 `moqt`（`draft-ietf-moq-transport-23`，`supported_targets = "all"` 双端共享）
 - **四轨模型**：
-  1. 双向各 1 条单向会话控制流：首消息 `SETUP (0x2F00)` + Setup Options，后续承载 `GOAWAY` / `MAX_REQUEST_ID`；
-  2. 每请求独立双向流：`SUBSCRIBE` / `PUBLISH` / `FETCH` / `PUBLISH_NAMESPACE (0x06)` / `SUBSCRIBE_NAMESPACE` / `TRACK_STATUS` 同流收发 `REQUEST_OK` / `REQUEST_ERROR` / `REQUEST_UPDATE`，关流即取消；
-  3. Subgroup / Fetch 单向数据流：严格校验 `SUBGROUP_HEADER` Type Flags（`0x01` Properties、`0x06` Subgroup Mode、`0x08` End of Group），**任何未定义保留位非零立即触发 `PROTOCOL_VIOLATION`**，零 `panic`；
-  4. Object Datagram：严格校验 Type Flags（保留 bit 4 必为 0）。
-- **流式增量解码**：单次 `StreamData` 内对象完整时直接零拷贝切出 `ByteSlice`，仅在跨 QUIC 包边界时才落入极小流级拼接缓冲。
+  1. 双向各 1 条单向会话控制流：首消息 `SETUP (0x2F00)` + Setup Options，之后只允许 `GOAWAY`（draft-23 已删除 `MAX_REQUEST_ID`，请求并发由 QUIC `MAX_STREAMS` 约束）；控制流 FIN 或重置即以 `CLOSED_CONTROL_STREAM` 关闭会话；
+  2. 每请求独立双向流：`SUBSCRIBE` / `PUBLISH` / `FETCH` / `TRACK_STATUS` / `PUBLISH_NAMESPACE` / `SUBSCRIBE_NAMESPACE (0x50)` / `SUBSCRIBE_TRACKS (0x51)` 各占一条；响应（`SUBSCRIBE_OK` / `REQUEST_OK` / `REQUEST_ERROR`）不带 Request ID，`REQUEST_UPDATE` 消耗新 Request ID，两个方向独立关闭（FIN 表示完成，重置表示取消）；
+  3. Subgroup / Fetch 单向数据流：`SUBGROUP_HEADER`（`0b0XX1XXXX`：`0x01` Properties、`0x06` Subgroup ID Mode、`0x08` End of Group、`0x20` Default Priority、`0x40` First Object）、带 Serialization Flags 的 `FETCH_HEADER (0x05)`、填充流 `0x132B3E28`；未知类型、模式 `0b11` 或取值 `>= 128` 以 `INVALID_STREAM_HEADER` 关闭；
+  4. Object Datagram：`0x01` Properties、`0x02` End of Group、`0x04` Zero Object ID、`0x08` Default Priority、`0x20` Status；bit 4 或未知位以 `INVALID_STREAM_HEADER` 关闭；填充 Datagram `0x132B3E29` 直接丢弃。
+- **流式增量解码**：直接从每个 `StreamData` 数据块交出零拷贝 `ObjectChunk` 分片；载荷从不重组，只复制跨数据块的对象头（每条流最多 `max_object_properties + 57` 字节）。
 
 ### 6.3 `loc` + `msf`（零解密媒体感知与标准会议目录）
-- **LOC Public Properties（`draft-ietf-moq-loc`）**：热路径只读扫描出 `LocFastMeta`，直接利用：
-  - `0x09` `Video Frame Marking`（`I`/`D`/`B`/`TID`/`SID`）驱动 **Level 1 轻度拥塞丢弃 `Discardable`/高 `TID` 帧** 与 **零黑屏关键帧切层**；
+- **LOC Public Properties（`draft-ietf-moq-loc-05`）**：热路径只读扫描出 `LocFastMeta`，直接利用：
+  - `0x09` `Video Frame Marking`（1..4 字节，RFC 9626 `I`/`D`/`B`/`TID`/`LID`/`TL0PICIDX`）驱动 **Level 1 轻度拥塞丢弃 `Discardable`/高 `TID` 帧** 与 **零黑屏关键帧切层**；
   - `0x0C` `Audio Level`（VAD + dBov）在 **不解密端到端加密（E2EE）载荷** 的前提下实现 Top-N 活跃发言人检测；
   - `0x08` Timescale、`0x0D`/`0x0F` Video/Audio Config、`0x10` Timestamp、`0x11` Codec String 原字节透传。
 - **两级拥塞裁剪（`TwoLevelPacer`）**：
   - **Level 0（正常）**：按 `(EffectivePriority, GroupId DESC, ObjectId ASC)` 以 `16~24 KiB` 低水位喂给 `moonquic`，音频绝对优先；
   - **Level 1（轻度拥塞 >150ms）**：跳过 `Discardable=1` / 高 `TID` 非参考帧，不断流、不花屏；
   - **Level 2（重度拥塞：新关键帧 Group 已至且旧 Group 滞后超限或队列达 `128 KiB`）**：立即对旧视频流发 `RESET_STREAM(DELIVERY_TIMEOUT)`，直接切至最新关键帧 Group `Object 0`。
-- **MSF Catalog（`draft-ietf-moq-msf`）**：房间聚合 `["lunacast", "v1", "room", room_id]` / `"catalog"` 轨道（JSON，`packaging: "loc"`，`renderGroup` 音画同步，`altGroup` 标识同一视频源的 Simulcast 清晰度轨道组，支持在 `Independent=1` 关键帧边界零黑屏切层）。
+- **MSF Catalog（`draft-ietf-moq-msf-02`）**：支持独立目录（`version: "draft-02"`）与 `deltaUpdate` 操作（`add` / `remove` / `clone` / `update`）；房间聚合 `["lunacast", "v1", "room", room_id]` / `"catalog"` 轨道（JSON，`packaging: "loc"`，`renderGroup` 音画同步，`altGroup` 标识同一视频源的 Simulcast 清晰度轨道组，支持在 `Independent=1` 关键帧边界零黑屏切层）。
 - **一码多端 Wasm SDK（`src/wasm_sdk`）**：直接复用 `src/moqt` + `src/loc` + `src/msf` 编译为 `wasm-gc`，通过 MoonBit `extern "js"` 薄绑定对接浏览器 `WebTransport` 与 `WebCodecs`，保持 SDK 源码全纯 `.mbt`。
 
 ---
@@ -262,11 +267,11 @@ LunaCast/
 ├── src/
 │   ├── cid/                          # 已完成：两级 QUIC-LB 8B CID 编解码 (Native + Wasm，与 eBPF 同构)
 │   ├── webtransport_h3/              # 已完成：L2b WebTransport over HTTP/3 (Native + Wasm，零 panic)
-│   ├── moqt/                         # L3: draft-23 Sans-I/O 核 (Native + Wasm, 零堆切片解析)
-│   │   ├── wire/                     # Varint / SETUP(0x2F00) / Type Flags / 增量 SubgroupReader
-│   │   └── session/                  # 四轨流状态机、配额、TrackAlias、零 panic 错误处理
-│   ├── loc/                          # L4.5: draft-ietf-moq-loc #valtype LocFastMeta (Native + Wasm)
-│   ├── msf/                          # L4.5: draft-ietf-moq-msf Catalog 聚合 (Native + Wasm)
+│   ├── moqt/                         # 已实现（待互操作）：L3 draft-23 Sans-I/O 核 (Native + Wasm)
+│   │   ├── wire/                     # 控制消息 / Message Parameters / Subgroup + Fetch 读取器 / Datagram
+│   │   └── session/                  # 控制流、请求流与数据流状态机、TrackAlias、有界缓冲
+│   ├── loc/                          # 已实现：L4.5 draft-ietf-moq-loc-05 #valtype LocFastMeta (Native + Wasm)
+│   ├── msf/                          # 已实现：L4.5 draft-ietf-moq-msf-02 目录与房间聚合 (Native + Wasm)
 │   ├── relay/                        # L4: Int32 SlotMap / TrackHub / 全局有界 Cache / TwoLevelPacer
 │   ├── cluster/                      # Seam 5: ClusterDirectory (etcd / redis / gossip / standalone)
 │   ├── cascade/                      # L2 32B 定长 Loopback TCP 直通 + L3 跨机 Raw QUIC mTLS 级联
@@ -292,7 +297,7 @@ LunaCast/
 | --- | --- | --- |
 | **Phase 1（已完成）** | 依赖审计 + `cmd/phase1_probe` | 纯 MoonBit `ChaCha20` **1.12 Gbps**，QUIC 全栈 **671 Mbps**，Datagram 与 `RESET_STREAM` 通过 ✅ |
 | **Phase 2（已完成）** | `src/driver`（读写分离 UDP）+ `src/cid` + `src/webtransport_h3` + `cmd/wt_echo` | 1. IPv6 安全 1280B MTU 下单核 UDP 下行达 **354.6 Mbps**（同进程双工总加密 **401.4 Mbps** / 单向 **200.7 Mbps**），跨越 $\ge 350$ Mbps 门禁 ✅；<br>2. **真实 Chrome `new WebTransport(...)`** 跑通握手（`ChaCha20`）、4 KiB Bidi/Uni Echo、**150 流 `MAX_STREAMS` 连续冲顶**、H3 Datagram、服务端 Bidi（`sid=1`）与 `CLOSE` Capsule ✅；<br>3. 单元测试与真实 Chrome 均实测通过服务端主动开 Bidi 流（`1, 5, 9...`）往返收发 ✅ |
-| **Phase 3** | `src/moqt` (`draft-23`) + `src/loc` + `src/msf` | 1. Native（Linux/macOS/Windows CI）与 Wasm 双目标全绿；<br>2. 热路径解析单 Object 产 `#valtype FastObjectRef` 实现 **0 额外中间数组堆分配**；<br>3. `quickcheck` 跑 100,000 组畸形/截断包 **0 panic**，并通过外部开源 MOQT 实现互操作 |
+| **Phase 3（已实现，门禁部分达成）** | `src/moqt/{wire,session}` (`draft-23`) + `src/loc` + `src/msf` | 1. Native（macOS）与 Wasm-GC 构建和测试在 `--deny-warn` 下全绿 ✅；Linux / Windows CI ⏳；<br>2. 数据读取器交出零拷贝 `#valtype ObjectChunk`，不重组载荷、不按对象分配中间数组；每连接解析内存有硬上限 ✅；热路径零分配尚无基准测试佐证 ⏳；<br>3. 依据 draft-23 / LOC-05 / MSF-02 原文推导的字节向量；100,000 组变异线格式输入与 20,000 次会话操作 0 panic ✅；外部 MOQT 互操作 ⏳（随 Phase 4 Relay 联调） |
 | **Phase 4** | `src/relay`（SlotMap / 有界缓存 / 两级丢帧） | 1. 1 推 100 拉仿真：节点内 P99 转发延迟 **`< 1 ms`**，单连接常驻内存 **`< 64 KiB`**；<br>2. 20% 丢包慢端精确触发 Level 1（丢 `Discardable`）与 Level 2（`RESET_STREAM`），正常端 0 丢帧；<br>3. 持续 30 分钟推拉流 RSS 保持水平线且受全局 64 MiB 缓存上限约束 |
 | **Phase 5** | `src/cluster` + `src/cascade` + `cmd/lunacast` + 可选 `bpf/cid_reuseport.c` | 1. **纯 MoonBit 模式（Linux/macOS/Windows 全平台）**：`--dispatch=pure` 跑 4 Worker，32B 定长 Loopback TCP 级联单轨汇聚，客户端源端口迁移 0 断流；<br>2. **Linux 可选加速模式**：`--dispatch=ebpf` 实测内核零跳投递与强杀单 Worker 零雪崩；<br>3. 3 节点跨 VM / K8s Pod（`etcd`）跨机 Raw QUIC mTLS 级联，单节点 `SIGTERM` 触发 `GOAWAY` 无感热迁移 |
 | **Phase 6** | `src/sfu` + `src/wasm_sdk` + `web/` + `deploy/` | 1. 多 Chrome 标签页纯走 `WebCodecs + WebTransport + lunacast_wasm` 完成 MSF + LOC 实时会议；<br>2. 验证 LOC `Audio Level` 零解密活跃发言人检测与 `altGroup` 零黑屏切层 |

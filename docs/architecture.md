@@ -57,7 +57,7 @@ flowchart LR
 2. **No Per-Packet Intermediate `Array` Allocations**: Do not allocate `Array[TransportEvent]`, `Array[TransportAction]`, or `Array[ObjectProperty]` per packet; scan stream chunks in place with a cursor and push directly into `TrackHub::on_object_slice(...)`.
 3. **Wire Pass-Through (No Decode-Then-Re-Encode)**:
    - Incoming MOQT `ObjectProperties` and media `Payload` byte spans remain untouched and immutable;
-   - The reader performs a **read-only scan** to populate a **24-byte `#valtype struct LocFastMeta`** (`flags`, `frame_marking`, `audio_level`, `timestamp`) with **0 heap allocations**;
+   - The reader performs a **read-only scan** to populate a **24-byte `#valtype struct LocFastMeta`** (`timescale`, `timestamp`, packed frame-marking/audio-level bits) with **0 heap allocations**; the MOQT readers themselves only expose zero-copy `ObjectChunk` views, and `src/loc` parses properties on demand;
    - When fanning out to 100 subscribers, Relay writes the original `raw_props` + `payload` byte slices straight into downstream subgroup streams, eliminating 100% of redundant property re-encoding.
 4. **Zero String or `Map[Bytes, ...]` Lookups on the Hot Path**:
    - `FullTrackName` is resolved once through `NamespaceTrie` during control-plane `PUBLISH` / `SUBSCRIBE` to assign dense integer handles **`TrackId(Int32)`** and **`SessionId(Int32)`**;
@@ -72,26 +72,30 @@ flowchart LR
      len : Int32
    }
 
-   ///| Zero-heap-allocation LOC fast metadata (24 bytes inline on stack, covers 99% of media frames)
+   ///| LOC fast metadata (24 bytes, scalars only; `src/loc` parses it on demand)
    #valtype
    pub(all) struct LocFastMeta {
-     flags : UInt16          // bit0: has_marking, bit1: has_audio_lvl, bit2: has_ts, bit3: has_raw_props
-     frame_marking : UInt16  // Independent(I) / Discardable(D) / BaseSync(B) / TID / SID
-     audio_level : Byte      // V bit + 7-bit dBov (zero-decryption active speaker)
-     pub_priority : Byte
+     timescale : UInt64
      timestamp : UInt64
+     packed : UInt64         // presence flags + RFC 9626 marking bytes 0..3 + RFC 6464 audio byte
    }
 
-   ///| Hot-path direct frame reference (pure value-type composition, 0 extra object allocations per forward)
+   ///| Zero-copy piece of one object (`SubgroupReader` / `FetchReader` / datagrams)
    #valtype
-   pub(all) struct FastObjectRef {
-     track_id : Int32
+   pub(all) struct ObjectChunk {
+     delivery : Delivery     // Subgroup | Datagram | Fetch
+     track_alias : UInt64    // `src/relay` maps it to TrackId(Int32) (Phase 4)
+     request_id : UInt64     // Fetch streams only
      group_id : UInt64
      subgroup_id : UInt64
      object_id : UInt64
-     meta : LocFastMeta
-     raw_props : ByteSlice   // Passed through verbatim without rebuilding Array[ObjectProperty]
-     payload : ByteSlice     // Zero-copy shared slice of upstream Bytes
+     priority : Byte
+     default_priority : Bool
+     status : UInt64
+     properties : BytesView  // complete on the first piece, passed through verbatim
+     payload_len : Int32
+     offset : Int32
+     data : BytesView        // zero-copy view into the received chunk; the reader never reassembles payloads
    }
    ```
 
@@ -110,6 +114,7 @@ Enforce three nested caps — per connection, per track, and per worker — so m
 | **QUIC Stream Write Watermark** | **`16~24 KiB / stream`** | Prevents payload buildup inside `moonquic` buffers, cutting memory while keeping priority control in Relay |
 | **Worker Global Cache Cap** | **Default `64 MiB / Worker` (configurable)** | All `TrackHub` instances share a global byte counter; hitting the cap triggers LRU eviction of idle track caches to prevent OOM |
 | **WebTransport Early-Stream Hold** | **Max `8` streams / `16 KiB` / `1s` timeout per conn** | Mitigates DoS from clients opening `0x54`/`0x41` streams without completing `CONNECT` |
+| **MOQT Session Parse Buffers** | **`max_data_streams x (max_object_properties + 57 B)` + `256 KiB` request reassembly + 1 control message (defaults: ~0.6 MiB worst case / conn)** | Readers deliver payloads as zero-copy chunks and never reassemble them; they copy only straddling object headers; the session resets any request stream that exceeds the shared budget with `EXCESSIVE_LOAD` |
 
 ---
 
@@ -210,22 +215,22 @@ flowchart TD
 
 ### 6.2 `moqt` (`draft-ietf-moq-transport-23`, `supported_targets = "all"` Shared Core)
 - **Four-Lane Stream Model**:
-  1. Unidirectional Session Control Streams (1 per peer): begins with `SETUP (0x2F00)` + Setup Options, followed by `GOAWAY` / `MAX_REQUEST_ID`;
-  2. Per-Request Bidirectional Streams: each `SUBSCRIBE`, `PUBLISH`, `FETCH`, `PUBLISH_NAMESPACE (0x06)`, `SUBSCRIBE_NAMESPACE`, or `TRACK_STATUS` owns an independent bidi stream carrying `REQUEST_OK` / `REQUEST_ERROR` / `REQUEST_UPDATE`; closing the stream terminates/cancels the request;
-  3. Subgroup / Fetch Unidirectional Data Streams: strictly validate `SUBGROUP_HEADER` Type Flags (`0x01` Properties, `0x06` Subgroup Mode, `0x08` End of Group); **any undefined bit set triggers `PROTOCOL_VIOLATION`** with zero `panic`;
-  4. Object Datagrams: strictly validate Type Flags (reserved bit 4 must be `0`).
-- **Incremental Streaming Decoder**: slices `ByteSlice` zero-copy whenever an object fits inside a single `StreamData` chunk, touching a small stream-level stitch buffer only on cross-packet boundaries.
+  1. Unidirectional Session Control Streams (1 per peer): begins with `SETUP (0x2F00)` + Setup Options, followed only by `GOAWAY` (draft-23 removed `MAX_REQUEST_ID`; QUIC `MAX_STREAMS` bounds request concurrency); FIN or reset closes the session with `CLOSED_CONTROL_STREAM`;
+  2. Per-Request Bidirectional Streams: each `SUBSCRIBE`, `PUBLISH`, `FETCH`, `TRACK_STATUS`, `PUBLISH_NAMESPACE`, `SUBSCRIBE_NAMESPACE (0x50)`, or `SUBSCRIBE_TRACKS (0x51)` owns a bidi stream; responses (`SUBSCRIBE_OK` / `REQUEST_OK` / `REQUEST_ERROR`) carry no Request ID, `REQUEST_UPDATE` consumes a new one, and each direction closes independently (FIN completes, reset cancels);
+  3. Subgroup / Fetch Unidirectional Data Streams: `SUBGROUP_HEADER` (`0b0XX1XXXX`: `0x01` Properties, `0x06` Subgroup ID Mode, `0x08` End of Group, `0x20` Default Priority, `0x40` First Object), `FETCH_HEADER (0x05)` with Serialization Flags, padding `0x132B3E28`; unknown types, mode `0b11`, or values `>= 128` close with `INVALID_STREAM_HEADER`;
+  4. Object Datagrams: `0x01` Properties, `0x02` End of Group, `0x04` Zero Object ID, `0x08` Default Priority, `0x20` Status; bit 4 or unknown bits close with `INVALID_STREAM_HEADER`; the session discards padding datagrams `0x132B3E29`.
+- **Incremental Streaming Decoder**: delivers zero-copy `ObjectChunk` pieces straight from each `StreamData` chunk; the decoder never reassembles payloads and copies only object headers that straddle chunks (at most `max_object_properties + 57` bytes per stream).
 
 ### 6.3 `loc` + `msf` (Zero-Decryption Media Awareness & Standard Room Catalog)
-- **LOC Public Properties (`draft-ietf-moq-loc`)**: read-only hot-path scan populates `LocFastMeta`:
-  - `0x09` `Video Frame Marking` (`I`/`D`/`B`/`TID`/`SID`) drives **Level 1 discardable/temporal-layer frame dropping** and **glitch-free keyframe switching**;
+- **LOC Public Properties (`draft-ietf-moq-loc-05`)**: read-only hot-path scan populates `LocFastMeta`:
+  - `0x09` `Video Frame Marking` (1..4 bytes, RFC 9626 `I`/`D`/`B`/`TID`/`LID`/`TL0PICIDX`) drives **Level 1 discardable/temporal-layer frame dropping** and **glitch-free keyframe switching**;
   - `0x0C` `Audio Level` (VAD + dBov) enables Top-N active speaker detection **without decrypting E2EE payloads**;
   - `0x08` Timescale, `0x0D`/`0x0F` Video/Audio Config, `0x10` Timestamp, and `0x11` Codec String pass through verbatim.
 - **Two-Level Congestion Shedding (`TwoLevelPacer`)**:
   - **Level 0 (Normal)**: feeds `moonquic` in `(EffectivePriority, GroupId DESC, ObjectId ASC)` order at a `16~24 KiB` low watermark, strictly prioritizing audio;
   - **Level 1 (Mild Congestion >150 ms)**: skips `Discardable=1` / higher `TID` non-reference frames without breaking streams or causing decoder artifacts;
   - **Level 2 (Severe Congestion: newer keyframe group arrived while stale video group lags beyond limit or queue hits `128 KiB`)**: issues `RESET_STREAM(DELIVERY_TIMEOUT)` on the stale stream and jumps straight to the newest group's `Object 0`.
-- **MSF Catalog (`draft-ietf-moq-msf`)**: aggregates room track `["lunacast", "v1", "room", room_id]` / `"catalog"` (JSON, `packaging: "loc"`, `renderGroup` for A/V sync, `altGroup` for simulcast renditions switched seamlessly on `Independent=1` group boundaries).
+- **MSF Catalog (`draft-ietf-moq-msf-02`)**: independent catalogs (`version: "draft-02"`) and `deltaUpdate` operations (`add` / `remove` / `clone` / `update`); aggregates room track `["lunacast", "v1", "room", room_id]` / `"catalog"` (JSON, `packaging: "loc"`, `renderGroup` for A/V sync, `altGroup` for simulcast renditions switched seamlessly on `Independent=1` group boundaries).
 - **Single-Core Browser Wasm SDK (`src/wasm_sdk`)**: compiles `src/moqt` + `src/loc` + `src/msf` directly to `wasm-gc` with thin MoonBit `extern "js"` bindings over browser `WebTransport` and `WebCodecs`, keeping SDK sources 100% `.mbt`.
 
 ---
@@ -262,11 +267,11 @@ LunaCast/
 ├── src/
 │   ├── cid/                          # Done: Two-level QUIC-LB 8B CID codec (Native + Wasm, isomorphic to eBPF)
 │   ├── webtransport_h3/              # Done: L2b WebTransport over HTTP/3 (Native + Wasm, zero-panic)
-│   ├── moqt/                         # L3: draft-23 Sans-I/O core (Native + Wasm, zero-heap slicing)
-│   │   ├── wire/                     # Varint / SETUP(0x2F00) / Type Flags / streaming SubgroupReader
-│   │   └── session/                  # Four-lane state machine, quotas, TrackAlias, zero-panic errors
-│   ├── loc/                          # L4.5: draft-ietf-moq-loc #valtype LocFastMeta (Native + Wasm)
-│   ├── msf/                          # L4.5: draft-ietf-moq-msf Catalog aggregation (Native + Wasm)
+│   ├── moqt/                         # Implemented (interop pending): L3 draft-23 Sans-I/O core (Native + Wasm)
+│   │   ├── wire/                     # Control messages / Message Parameters / Subgroup + Fetch readers / datagrams
+│   │   └── session/                  # Control, request and data stream state machine, TrackAlias, bounded buffers
+│   ├── loc/                          # Implemented: L4.5 draft-ietf-moq-loc-05 #valtype LocFastMeta (Native + Wasm)
+│   ├── msf/                          # Implemented: L4.5 draft-ietf-moq-msf-02 catalog + room aggregation (Native + Wasm)
 │   ├── relay/                        # L4: Int32 SlotMap / TrackHub / bounded global cache / TwoLevelPacer
 │   ├── cluster/                      # Seam 5: ClusterDirectory (etcd / redis / gossip / standalone)
 │   ├── cascade/                      # L2 32B fixed Loopback TCP + L3 inter-node Raw QUIC mTLS cascade
@@ -292,7 +297,7 @@ Every phase must pass both functional and hard performance/memory thresholds bef
 | --- | --- | --- |
 | **Phase 1 (Done)** | Dependency audit + `cmd/phase1_probe` | Pure MoonBit `ChaCha20` **1.12 Gbps**, full QUIC stack **671 Mbps**, Datagram & `RESET_STREAM` verified ✅ |
 | **Phase 2 (Done)** | `src/driver` (decoupled RX/TX UDP) + `src/cid` + `src/webtransport_h3` + `cmd/wt_echo` | 1. 1-core UDP downlink reached **354.6 Mbps** at IPv6-safe 1280B MTU (in-proc encrypted Echo **401.4 Mbps** total / **200.7 Mbps** 1-way), exceeding the $\ge 350$ Mbps gate ✅;<br>2. **Real Chrome `new WebTransport(...)`** passed handshake (`ChaCha20`), 4 KiB Bidi/Uni Echo, **150-stream `MAX_STREAMS` burst**, H3 Datagram, server Bidi (`sid=1`), and `CLOSE` Capsule ✅;<br>3. Server-initiated Bidi streams (`1, 5, 9...`) verified in both unit tests and live Chrome ✅ |
-| **Phase 3** | `src/moqt` (`draft-23`) + `src/loc` + `src/msf` | 1. Green CI on Native (Linux/macOS/Windows) and Wasm;<br>2. Hot-path object decoding produces `#valtype FastObjectRef` with **0 intermediate array heap allocations**;<br>3. `quickcheck` runs 100,000 malformed/truncated byte streams with **0 panics** + external MOQT interop pass |
+| **Phase 3 (Implemented, gate partially met)** | `src/moqt/{wire,session}` (`draft-23`) + `src/loc` + `src/msf` | 1. Native (macOS) and Wasm-GC builds and tests green with `--deny-warn` ✅; Linux / Windows CI ⏳;<br>2. Data readers deliver zero-copy `#valtype ObjectChunk` without payload reassembly or per-object intermediate arrays; per-connection parse memory has a hard bound ✅; no benchmark confirms an allocation-free hot path yet ⏳;<br>3. Byte vectors derived from draft-23 / LOC-05 / MSF-02 text; 100,000 mutated wire inputs and 20,000 session operations with 0 panics ✅; external MOQT interop ⏳ (with the Phase 4 Relay) |
 | **Phase 4** | `src/relay` (SlotMap / bounded cache / two-level shedding) | 1. 1-to-100 simulation: in-node P99 forwarding latency **`< 1 ms`**, resident memory **`< 64 KiB / conn`**;<br>2. Slow peer under 20% loss triggers Level 1 (`Discardable` drop) and Level 2 (`RESET_STREAM`) cleanly with 0 loss on healthy peers;<br>3. Flat RSS over 30-minute continuous streaming bounded by the 64 MiB global cap |
 | **Phase 5** | `src/cluster` + `src/cascade` + `cmd/lunacast` + optional `bpf/cid_reuseport.c` | 1. **Pure MoonBit mode (Linux/macOS/Windows)**: 4 workers under `--dispatch=pure`, deduplicated 32B Loopback TCP cascade, 0 disconnects on client source-port migration;<br>2. **Optional Linux eBPF mode**: `--dispatch=ebpf` zero-hop dispatch + zero cascade failure on single worker kill;<br>3. 3-node multi-VM / K8s Pod cluster (`etcd`) Raw QUIC mTLS cascade + zero-drop `SIGTERM -> GOAWAY` hot migration |
 | **Phase 6** | `src/sfu` + `src/wasm_sdk` + `web/` + `deploy/` | 1. Multi-tab Chrome conferencing over `WebCodecs + WebTransport + lunacast_wasm` using MSF + LOC;<br>2. Zero-decryption active speaker via LOC `Audio Level` + glitch-free `altGroup` simulcast switching |
