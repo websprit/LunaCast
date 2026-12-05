@@ -21,6 +21,8 @@
 
 ## 架构总览
 
+完整的 `v0.1.0` 工程架构蓝图（含冷热路径分离、`#valtype` 零堆分配转发、两级 QUIC-LB CID、全平台纯 MoonBit / Linux 可选 eBPF 双模式及分布式 `ClusterDirectory`）请见 [docs/architecture.md](./docs/architecture.md)。
+
 LunaCast 将操作系统 I/O 与纯协议/路由逻辑彻底解耦：
 
 ```text
@@ -73,7 +75,7 @@ LunaCast 将操作系统 I/O 与纯协议/路由逻辑彻底解耦：
 ## 开发路线图（Roadmap）
 
 - [x] **Phase 0 — 项目初始化**：仓库搭建、架构边界定义与中英文文档。
-- [ ] **Phase 1 — 传输层地基验证与压测**：审计并验证 `moonquic` + `moontls` 服务端握手、QUIC Datagram、异构第三方 QUIC 客户端互操作以及单核纯软件加密转发吞吐上限。
+- [x] **Phase 1 — 传输层地基验证与压测**：完成 `moonquic` + `moontls` + `moonhttp/http3` 源码与 API 审计、QUIC Datagram / `RESET_STREAM` 验证与单核实测（`ChaCha20-Poly1305` 1.12 Gbps 双工 / 671 Mbps 全栈，见 `cmd/phase1_probe`）。
 - [ ] **Phase 2 — WebTransport over HTTP/3**：基于 `moonhttp/http3` 实现服务端 WebTransport，跑通 Chrome 原生 `new WebTransport(...)` 直连收发流与数据报。
 - [ ] **Phase 3 — Sans-I/O MOQT 协议核**：实现控制消息、增量式 Subgroup/Datagram 编解码、会话状态机、`quickcheck` 模糊测试及外部 MoQ 实现互操作验证。
 - [ ] **Phase 4 — MoQ Relay 转发引擎**：实现订阅汇聚、零拷贝扇出、环形 Group 缓存与 `FETCH`、慢端隔离和按优先级丢帧。
@@ -92,4 +94,4 @@ LunaCast 将操作系统 I/O 与纯协议/路由逻辑彻底解耦：
 
 ## 开源协议
 
-待定（将在首次代码发布前确定）。
+本项目基于 [Apache License 2.0](./LICENSE) 开源。

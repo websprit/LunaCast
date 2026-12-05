@@ -1,0 +1,15 @@
+import {
+  "moonbitlang/async",
+  "moonbitlang/async/socket",
+  "moonbitstack/mooncrypt/sign/ed25519",
+  "moonbitstack/mooncred/x509",
+  "moonbitstack/moontls/record",
+  "moonbitstack/moontls/tls",
+  "moonbitstack/moonquic/conn",
+  "moonbitstack/moonquic/crypto",
+  "moonbitstack/moonquic/packet",
+}
+
+pkgtype(kind: "executable")
+
+supported_targets = "native"

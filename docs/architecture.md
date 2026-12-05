@@ -1,0 +1,295 @@
+# LunaCast 极致性能分布式工程架构蓝图（v0.1.0）
+
+> [!IMPORTANT]
+> 本蓝图确立三条不可妥协的最高工程铁律：**性能第一、内存尽可能少用、调用链路尽可能短**。
+> 在此铁律下，全系统围绕四项硬指标展开设计：
+> 1. **协议标准**：锁定 IETF **`draft-ietf-moq-transport-23`** + **MSF Catalog** + **LOC（Low Overhead Container）**；
+> 2. **冷热路径物理分离**：控制面保持清晰抽象与强类型校验；媒体转发热路径**零动态 Trait 虚派发、零中间事件数组分配、原字节切片直通**，单对象转发压缩至 **$\le 4$ 次直接调用**；
+> 3. **极致内存预算**：单连接常驻内存目标 **`< 64 KiB`**，音频轨道 `0 B` 缓存，单连接队列硬顶 `128 KiB`，全 Worker 级全局内存硬水位防 OOM；
+> 4. **分布式与全平台原生**：从首日面向 **多实体机、多 VM、Kubernetes** 与 **Linux / macOS / Windows** 统一设计，单二进制部署，消除多余进程与多余网络跳数。
+
+---
+
+## 1. 实测物理边界与性能铁律
+
+基于 **Phase 1 `--release` 实测数据**（`moonc v1.0.0-rc1`，Apple Silicon 单核）与运行时源码审计，确立 6 条硬件级约束：
+
+| 物理约束 | 实测 / 源码核查事实 | 强制性能优化决策 |
+| --- | --- | --- |
+| **单线程非原子 RC** | 运行时事件循环与引用计数均为无锁单线程实现，无原子指令开销，但高频短命堆对象会触发 `moonbit_malloc` 与 `moonbit_cycle` 扫描 | 热路径数据结构广泛采用 **`#valtype` 值类型**（栈上/平铺数组内联，**0 堆分配、0 RC 头**）；用密集 `Int32` SlotMap 下标替代热路径 `Map` 哈希查询 |
+| **纯软件加密极限** | 1-RTT 双工加解密：`ChaCha20-Poly1305` **1.12 Gbps**（全栈同核 **671 Mbps**）；`AES-128-GCM (ct64)` **379 Mbps** | TLS 1.3 服务端强制将 **`ChaCha20Poly1305` 置顶**（性能提升 2.96x）；保留 `moonquic` `@spec.Aead` 槽位供未来按需挂接硬件加速 |
+| **UDP 拷贝与循环热点** | Phase 1 探针使用 `Bytes::makei` 逐字节拷贝 + 单协程串行超时等待，吞吐从 671 Mbps 跌至 67 Mbps（双向 134 Mbps） | L0 驱动采用**读写协程解耦 + 块拷贝/零拷贝转 `Bytes`（`Bytes::from_array` / `unsafe_reinterpret_as_bytes`）+ 批排空 socket** |
+| **QUIC 流调度局限** | `moonquic/stream::Scheduler` 仅支持纯 Round-Robin | 严禁将大量视频塞入 QUIC 发送队列；Relay 维持单流 **`16~24 KiB` 低水位喂包** + LOC 两级精细裁剪 |
+| **进程与跨 Worker 开销** | 多一个常驻进程即多一份运行时内存与一跳 IPC；同机再跑一遍 QUIC/MOQT 编解码既耗 CPU 又拉长链路 | **单二进制架构**：取消独立 `agent` 进程（由 Worker 0 内置轻量控制协程）；同机跨 Worker 走 **`127.0.0.1` Loopback TCP + 32 字节定长直通帧**（零加密、零 Varint 重编解码，Linux/macOS/Windows 三端一致） |
+| **多核 UDP 路由与语言纯粹性** | 默认 `SO_REUSEPORT` 4-tuple 哈希在客户端切换网络或 Worker 变动时引发断流雪崩；同时 Linux eBPF 需要可选 C 字节码，不可破坏纯 MoonBit 构建 | 采用 **两级 QUIC-LB 16B CID（`NodeId + WorkerSlotId`）** 并提供双分流模式：**全平台（含 Linux）默认支持纯 MoonBit 模式（`--dispatch=pure`，零 C 编译依赖）**；Linux 高密生产可选开启 **`--dispatch=ebpf`** 内核零跳加速 |
+
+---
+
+## 2. 极短调用链路：冷热路径物理分离
+
+传统分层架构的通病是在热路径叠 6~7 层抽象和中间事件数组。LunaCast 严格切分**媒体热路径（Hot Path）**与**控制冷路径（Cold Path）**：
+
+```mermaid
+flowchart LR
+    subgraph HotPath["媒体热路径: 零虚表 / 零中间数组 / 原字节直通 (<= 4 步)"]
+        U1["1. UDP Recv / 批排空"] --> Q1["2. moonquic 解密"]
+        Q1 --> P1["3. 静态剥头 + Subgroup 切片解码 (产 #valtype FrameRef)"]
+        P1 --> R1["4. TrackHub Int32 直访扇出 -> 下游低水位 write + UDP Send"]
+    end
+
+    subgraph ColdPath["控制冷路径: 低频高内聚 (Seam 抽象 + 严格校验)"]
+        C1["TLS 握手 / WebTransport CONNECT / JWT 鉴权"]
+        C2["MOQT SETUP / SUBSCRIBE / PUBLISH_NAMESPACE / FETCH"]
+        C3["MSF Catalog 聚合 / 活跃发言人计算 / Simulcast 切层"]
+        C4["ClusterDirectory (etcd / Redis / Gossip) / GOAWAY 排空"]
+    end
+
+    P1 -.->|"仅控制流或首包注册"| C2
+    C2 -.->|"绑定 TrackId(Int32) 与直通路由表"| R1
+    C3 -.->|"更新订阅状态与优先级"| R1
+```
+
+### 热路径 5 条性能禁令（写代码前即锁定）
+
+1. **禁止热路径动态 Trait 对象（`&Trait`）**：传输层直通调用使用紧凑静态枚举 `enum FastLink { Raw(QuicSession) | Wt(WtConn) | LocalTcp(LoopLink) }`，编译器直接内联消除间接跳转；Seam Trait 仅用于冷路径（`AuthPolicy`、`ClusterDirectory`）与测试替身。
+2. **禁止每包分配中间 `Array`**：不构造 `Array[TransportEvent]`、`Array[TransportAction]`、`Array[ObjectProperty]`；收到流数据块后直接原地循环游标扫描并直推 `TrackHub::on_object_slice(...)`。
+3. **Wire Pass-Through（原字节透传，禁止“解码再重编码”）**：
+   - 上游发来的 MOQT `ObjectProperties` 字节段与媒体 `Payload` 字节段均保持原样不可变；
+   - 解析器只做**只读扫描**，提取出 **24 字节 `#valtype struct LocFastMeta`**（内联保存 `flags`、`frame_marking`、`audio_level`、`timestamp`），**0 堆分配**；
+   - 向 100 路下游扇出时，直接将原字节 `raw_props` + `payload` 切片按需拼入下游 Subgroup 流，**免去 100% 重复编解码开销**！
+4. **热路径零字符串 / 零 `Map[Bytes, ...]` 查找**：
+   - `FullTrackName` 仅在控制面 `PUBLISH` / `SUBSCRIBE` 时查一次 `NamespaceTrie` 并分配密集句柄 **`TrackId(Int32)`**、**`SessionId(Int32)`**；
+   - 媒体流建立后，会话的 `track_alias -> TrackId(Int32)` 与 `TrackHub` 内的下游列表全部为**扁平密集数组直访（SlotMap / FreeList）**，$O(1)$ 无哈希碰撞、极高 CPU Cache 命中率。
+5. **共享只读 `Bytes` + `#valtype` 切片视图**：
+   ```moonbit
+   ///| 零堆分配切片描述符（栈上传递，仅共享底层只读 Bytes 的单线程 RC）
+   #valtype
+   pub(all) struct ByteSlice {
+     buf : Bytes
+     off : Int32
+     len : Int32
+   }
+
+   ///| 零堆分配 LOC 快捷元数据（仅 24 字节，内联栈传递，覆盖 99% 媒体帧）
+   #valtype
+   pub(all) struct LocFastMeta {
+     flags : UInt16          // bit0: has_marking, bit1: has_audio_lvl, bit2: has_ts, bit3: has_raw_props
+     frame_marking : UInt16  // Independent(I) / Discardable(D) / BaseSync(B) / TID / SID
+     audio_level : Byte      // V bit + 7-bit dBov (零解密活跃发言人)
+     pub_priority : Byte
+     timestamp : UInt64
+   }
+
+   ///| 热路径直推帧引用（全值类型组合，转发一次 0 次额外小对象分配）
+   #valtype
+   pub(all) struct FastObjectRef {
+     track_id : Int32
+     group_id : UInt64
+     subgroup_id : UInt64
+     object_id : UInt64
+     meta : LocFastMeta
+     raw_props : ByteSlice   // 原样透传给下游，不重建 Array[ObjectProperty]
+     payload : ByteSlice     // 零拷贝共享上游 Bytes 切片
+   }
+   ```
+
+---
+
+## 3. 极致内存控制预算（拒绝 Bufferbloat 与 OOM）
+
+严格按**单连接预算 + 单轨道预算 + 全 Worker 全局硬天花板**三层限流，确保内存随并发线性且极低增长：
+
+| 资源项 | 预算硬指标 | 省内存工程机制 |
+| --- | --- | --- |
+| **单活跃连接常驻内存** | **`< 64 KiB / conn`**（1,000 并发约 ~64 MiB） | 预分配连接槽位池；禁用 HTTP/3 QPACK 动态表（`table_capacity = 0`，立省每连接数十 KiB 动态表内存）；收发复用固定 64 KiB 共享 scratch 缓冲池 |
+| **音频轨道 GroupCache** | **`0 B`（默认不缓存）** | 实时互动语音绝不回放历史音频，纯直通转发，零缓存占用 |
+| **视频轨道 GroupCache** | **SFU 默认仅留当前 Group 关键帧 `Object 0`（上限 `256 KiB / track`）；直播模式可配至 `1 MiB`** | 仅保留秒开所需的最新关键帧与当前活跃帧指针；超过上限按整 Group 立刻释放引用 |
+| **单下游发送待发队列** | **硬上限 `128 KiB / conn`** | 2 Mbps 视频下 128 KiB 已代表 500ms 滞后；超过即触发 Level 1/2 裁剪，绝不堆积无意义旧帧 |
+| **QUIC 层单流写入水位** | **`16~24 KiB / stream`** | 避免数据沉底进 `moonquic` 内部缓冲，既省内存又夺回流优先级控制权 |
+| **Worker 级全局缓存总闸** | **默认 `64 MiB / Worker`（可配）** | 所有 `TrackHub` 共享一个全局字节计数器，触顶时按 LRU 自动淘汰非活跃轨道的缓存关键帧，永不 OOM |
+| **WebTransport 抢发流暂存** | **每连接最多 `8` 条流 / `16 KiB` / `1s` 超时** | 防恶意客户端只发 `0x54`/`0x41` 流不发 `CONNECT` 耗尽内存（抗 DoS） |
+
+---
+
+## 4. 分布式拓扑与极短跨机/跨核路径
+
+```mermaid
+flowchart TD
+    subgraph Clients["接入客户端"]
+        Browser["浏览器 (WebTransport + WebCodecs + lunacast_wasm)"]
+        Native["Native 端 (Raw QUIC)"]
+    end
+
+    subgraph Ingress["集群入口 (可选 Anycast / XDP / 云 QUIC LB)"]
+        L4["L4 入口: 读 16B CID.NodeId 直达目标节点 (0 状态)"]
+    end
+
+    subgraph Control["分布式目录 (Seam 5: ClusterDirectory)"]
+        Dir["etcd v3 (moonetcd) / Redis / SWIM Gossip / Standalone"]
+    end
+
+    subgraph NodeA["单二进制节点 A (物理机 / VM / K8s Pod, NodeId=1)"]
+        DispA["分流模式: --dispatch=pure (三端纯 MoonBit cid_router) | --dispatch=ebpf (Linux 可选内核零跳)"]
+        WA0["Worker 0 (媒体核 + 内置轻控制协程, 省掉独立 Agent 进程)"]
+        WA1["Worker 1 (纯媒体核)"]
+    end
+
+    subgraph NodeB["单二进制节点 B (NodeId=2)"]
+        DispB["分流模式: pure (纯 MoonBit) | ebpf (Linux 可选)"]
+        WB0["Worker 0 (媒体核 + 内置轻控制协程)"]
+    end
+
+    Browser --> L4
+    Native --> L4
+    L4 -->|"CID.NodeId=1"| DispA
+    L4 -->|"CID.NodeId=2"| DispB
+    DispA -->|"CID.WorkerSlotId"| WA0
+    DispA -->|"CID.WorkerSlotId"| WA1
+    DispB -->|"CID.WorkerSlotId"| WB0
+
+    WA0 <-->|"租约 / Watch (仅 1 条控制连接/节点)"| Dir
+    WB0 <-->|"租约 / Watch (仅 1 条控制连接/节点)"| Dir
+    WA0 <-->|"L2 同机级联: Loopback TCP 32B 定长直通帧 (免加密/免重编码)"| WA1
+    WA0 <-->|"L3 跨机级联: Raw QUIC MOQT (mTLS + ChaCha20, 单轨单次汇聚)"| WB0
+```
+
+### 4.1 削减跳数的四项关键设计
+1. **单二进制、零多余进程**：取消独立的 `lunacast-agent` 常驻进程。每个节点由 **`Worker 0` 内部的一个极轻控制协程**维护与 `ClusterDirectory`（etcd / Redis / Gossip）的 1 条连接，并将极小的路由增量推送给同机其他 Worker；`workers = 1` 时单进程直绑 UDP 端口，**全程 0 IPC 跳数**。
+2. **房间亲和优先（95% 流量零跨核）**：常规互动会议（1~50 人）通过接入 URL / 信令将同房成员优先定向到同一 Worker 进程，**直接走 Level 1 进程内零拷贝直通（0 网络跳、0 序列化）**；仅在大房间跨核或客户端随机落入不同 Worker 时才触发级联。
+3. **Level 2 同机跨 Worker：32 字节定长直通帧（砍掉二次协议栈！）**：
+   - 同机 Worker 均为同版本可信进程，基于全平台统一的 `127.0.0.1` Loopback TCP（`TCP_NODELAY` + 启动随机 256-bit HMAC 握手），使用**定长 32 字节二进制帧头 + 原始 `raw_props` + `payload` 直通**：
+     ```text
+     [Magic+Op: 2B][Flags: 2B][TrackHash/Id: 4B][GroupId: 8B][SubgroupId: 4B][ObjectId: 4B][LocMetaPacked: 4B][PropsLen: 2B][PayloadLen: 2B]
+     ```
+   - 相比在同机再走一遍 QUIC/MOQT：**免二次加密、免 Varint 编解码、免流状态机重建**，三操作系统（Linux / macOS / Windows）零代码分叉且吞吐轻松突破 10 Gbps。
+4. **Level 3 跨机 / 跨 VM / 跨 K8s Pod：标准 Raw QUIC MOQT 单次汇聚**：
+   - 节点 B 无论有多少 Worker、多少观众订阅节点 A 的 Track `T`，节点 B 按一致性映射选定 1 个汇聚类 Worker 向节点 A 发起 **1 次 Raw QUIC MOQT `SUBSCRIBE`**（mTLS + `ChaCha20-Poly1305` 优先），拉回后在本机走 Level 2 极速扇出，将跨机带宽与加密 CPU 压至 $O(1)$；
+   - 携带 `OriginNodeId` 与 `HopLimit`（默认 4）严格防环路。
+
+---
+
+## 5. 两级 QUIC-LB CID 与三操作系统平台矩阵
+
+### 5.1 16 字节两级集群 CID 编码（Day 1 统一单机与集群）
+
+```text
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|Cfg|Ver=1|         Obfuscated NodeId (16 bits)     | ObfWorkId |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|         4 Bytes Masking Nonce (Entropy 0..3)                  |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|         8 Bytes CSPRNG Entropy (Entropy 4..11)                |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+```
+
+- `NodeId`（16-bit，最高 65,535 节点）供外层 L4 网关精确投递至目标物理机/VM/Pod；启动时通过 `ClusterDirectory` 原子租用唯一编号防冲突。
+- `WorkerSlotId`（8-bit，单机最高 256 核）供节点内分流器精确投递至目标 Worker 进程；客户端 Wi-Fi/5G 迁移或相邻 Worker 崩溃重启均实现 **0 重路由、0 断流**。
+- `obfuscated_route = (NodeId || WorkerSlotId) ^ mask(cluster_secret, bytes[4..7])`，在 eBPF verifier 内以 $O(1)$ 无循环指令解码。
+
+### 5.2 Linux / macOS / Windows 三端支持矩阵
+
+| 维度 | Linux（主力生产：实体机 / VM / K8s） | macOS（开发 / 边缘轻节点） | Windows（企业私有化 / Windows Server） |
+| --- | --- | --- | --- |
+| **构建链 / I/O 引擎** | `moonc native` + GCC/Clang / `epoll` | `moonc native` + Apple Clang / `kqueue` | `moonc native` + **MSVC** / `IOCP` |
+| **单端口多核 UDP 分流** | **双模式显式切换**：<br>1. `--dispatch=pure`（**纯 MoonBit 模式**，零 C 依赖、无需特权，走纯 MoonBit `cid_router`，与 macOS/Windows 100% 一致）；<br>2. `--dispatch=ebpf`（可选内核零跳加速，挂载 `bpf/cid_reuseport.c` 至 `SO_REUSEPORT`，加载失败可配置严格报错或回退 `pure`） | `--dispatch=pure`（纯 MoonBit 用户态前置 `cid_router`，同构 CID 解码） | `--dispatch=pure`（复用同一套纯 MoonBit `cid_router`） |
+| **单核极简部署** | `workers = 1` 单进程直绑 UDP（0 路由跳） | `workers = 1` 单进程直绑 UDP（0 路由跳） | `workers = 1` 单进程直绑 UDP（0 路由跳） |
+| **同机跨 Worker 通道** | `127.0.0.1` Loopback TCP（32B 定长直通） | `127.0.0.1` Loopback TCP（32B 定长直通） | `127.0.0.1` Loopback TCP（32B 定长直通） |
+
+---
+
+## 6. 核心协议层实现要点（对齐 2026 最新 IETF 标准）
+
+### 6.1 `webtransport_h3`（浏览器接入，独立可拆包）
+- 构建在 `moonbitstack/moonhttp/http3` 之上，控制流 `SETTINGS` 同步宣告兼容全系浏览器的多代码值：
+  - `0x01 = 0`（QPACK 动态表容量置 0，省内存且无队头阻塞）、`0x07 = 0`；
+  - `0x08 = 1`（`ENABLE_CONNECT_PROTOCOL`）、`0x33 = 1`（`H3_DATAGRAM`）；
+  - `0x2b603742 = 1`（早期 draft 兼容）、`0xc671706a = 64`（draft-07~12）、`0x14e9cd29 = 64`（draft-13/14+）。
+- 流解复用：`0x54`（WT 单向流）与 `0x41`（WT 双向流）读取 `session_id` 后直接绑定至连接槽位，后续数据**跳过 HTTP/3 帧层直通 `moqt` 热路径**；Datagram 剥离 `quarter_stream_id` 后直通；`CONNECT` 双向流解析 `CLOSE_WEBTRANSPORT_SESSION (0x2843)` 与 `DRAIN_WEBTRANSPORT_SESSION (0x78ae)` Capsule。
+
+### 6.2 `moqt`（`draft-ietf-moq-transport-23`，`supported_targets = "all"` 双端共享）
+- **四轨模型**：
+  1. 双向各 1 条单向会话控制流：首消息 `SETUP (0x2F00)` + Setup Options，后续承载 `GOAWAY` / `MAX_REQUEST_ID`；
+  2. 每请求独立双向流：`SUBSCRIBE` / `PUBLISH` / `FETCH` / `PUBLISH_NAMESPACE (0x06)` / `SUBSCRIBE_NAMESPACE` / `TRACK_STATUS` 同流收发 `REQUEST_OK` / `REQUEST_ERROR` / `REQUEST_UPDATE`，关流即取消；
+  3. Subgroup / Fetch 单向数据流：严格校验 `SUBGROUP_HEADER` Type Flags（`0x01` Properties、`0x06` Subgroup Mode、`0x08` End of Group），**任何未定义保留位非零立即触发 `PROTOCOL_VIOLATION`**，零 `panic`；
+  4. Object Datagram：严格校验 Type Flags（保留 bit 4 必为 0）。
+- **流式增量解码**：单次 `StreamData` 内对象完整时直接零拷贝切出 `ByteSlice`，仅在跨 QUIC 包边界时才落入极小流级拼接缓冲。
+
+### 6.3 `loc` + `msf`（零解密媒体感知与标准会议目录）
+- **LOC Public Properties（`draft-ietf-moq-loc`）**：热路径只读扫描出 `LocFastMeta`，直接利用：
+  - `0x09` `Video Frame Marking`（`I`/`D`/`B`/`TID`/`SID`）驱动 **Level 1 轻度拥塞丢弃 `Discardable`/高 `TID` 帧** 与 **零黑屏关键帧切层**；
+  - `0x0C` `Audio Level`（VAD + dBov）在 **不解密端到端加密（E2EE）载荷** 的前提下实现 Top-N 活跃发言人检测；
+  - `0x08` Timescale、`0x0D`/`0x0F` Video/Audio Config、`0x10` Timestamp、`0x11` Codec String 原字节透传。
+- **两级拥塞裁剪（`TwoLevelPacer`）**：
+  - **Level 0（正常）**：按 `(EffectivePriority, GroupId DESC, ObjectId ASC)` 以 `16~24 KiB` 低水位喂给 `moonquic`，音频绝对优先；
+  - **Level 1（轻度拥塞 >150ms）**：跳过 `Discardable=1` / 高 `TID` 非参考帧，不断流、不花屏；
+  - **Level 2（重度拥塞：新关键帧 Group 已至且旧 Group 滞后超限或队列达 `128 KiB`）**：立即对旧视频流发 `RESET_STREAM(DELIVERY_TIMEOUT)`，直接切至最新关键帧 Group `Object 0`。
+- **MSF Catalog（`draft-ietf-moq-msf`）**：房间聚合 `["lunacast", "v1", "room", room_id]` / `"catalog"` 轨道（JSON，`packaging: "loc"`，`renderGroup` 音画同步，`altGroup` 标识同一视频源的 Simulcast 清晰度轨道组，支持在 `Independent=1` 关键帧边界零黑屏切层）。
+- **一码多端 Wasm SDK（`src/wasm_sdk`）**：直接复用 `src/moqt` + `src/loc` + `src/msf` 编译为 `wasm-gc`，通过 MoonBit `extern "js"` 薄绑定对接浏览器 `WebTransport` 与 `WebCodecs`，保持 SDK 源码全纯 `.mbt`。
+
+---
+
+## 7. 多实体机、多 VM 与 Kubernetes（K8s）生产规范
+
+1. **Kubernetes 零 Conntrack 与零 CFS 限流红线**：
+   - 首选 `DaemonSet` / 反亲和 `StatefulSet` + **`hostNetwork: true`** + `dnsPolicy: ClusterFirstWithHostNet`（或 Cilium eBPF 无 `kube-proxy` + `externalTrafficPolicy: Local`），彻底绕开 iptables/IPVS UDP conntrack 瓶颈；
+   - **禁止设置易触发 Linux CFS 调度冻结的 CPU `limits`**，使用 `requests.cpu` 配合独占核/Static CPU Manager 保障确定性低抖动。
+2. **零中断滚动升级（Make-Before-Break Graceful Drain）**：
+   - K8s 配置 `PodDisruptionBudget` 与充足 `terminationGracePeriodSeconds`；
+   - 收到 `SIGTERM` → Worker 0 立刻通过 `ClusterDirectory` 将节点标为 `Draining`（拒接新 Initial）→ 所有 Worker 向在线连接下发 MOQT **`GOAWAY(new_session_uri)`** + WebTransport **`DRAIN_WEBTRANSPORT_SESSION (0x78ae)`** → 客户端 SDK 先与健康节点建链并对齐新关键帧 Group，再关闭旧连接。
+3. **多实体机 / 多 VM 混合组网**：
+   - 双地址分离：`advertise_public_udp`（外部客户端直连，支持静态/STUN 探测）与 `advertise_mesh_quic`（内网高速跨机级联）；
+   - `ClusterDirectory`（Seam 5）提供四种可插拔 Adapter：`EtcdDirectory`（基于 `moonbitstack/moonetcd@0.2.1`，生产首选）、`RedisDirectory`（基于 `oboard/redis@0.3.0`）、`StaticGossipDirectory`（零中间件多机）、`StandaloneDirectory`（单机）。
+
+---
+
+## 8. 精简仓库目录结构
+
+```text
+LunaCast/
+├── moon.mod                          # websprit/lunacast (Apache-2.0)
+├── docs/
+│   └── architecture.md               # 本架构蓝图
+├── bpf/                              # [可选加速模块] 仅 Linux --dispatch=ebpf 模式需要，pure 模式零依赖
+│   ├── cid_reuseport.c               # Linux SO_ATTACH_REUSEPORT_EBPF 两级 CID 路由 (~40 行 C)
+│   └── Makefile
+├── deploy/
+│   ├── k8s/                          # hostNetwork + PDB + Graceful Drain 清单
+│   ├── systemd/                      # Linux 实体机 / VM 模板与内核 UDP 调优脚本
+│   └── windows/                      # Windows Server 服务模板
+├── src/
+│   ├── cid/                          # 两级 QUIC-LB 16B CID 编解码 (与 eBPF 同构)
+│   ├── webtransport_h3/              # L2b: WebTransport over HTTP/3 (可独立发包)
+│   ├── moqt/                         # L3: draft-23 Sans-I/O 核 (Native + Wasm, 零堆切片解析)
+│   │   ├── wire/                     # Varint / SETUP(0x2F00) / Type Flags / 增量 SubgroupReader
+│   │   └── session/                  # 四轨流状态机、配额、TrackAlias、零 panic 错误处理
+│   ├── loc/                          # L4.5: draft-ietf-moq-loc #valtype LocFastMeta (Native + Wasm)
+│   ├── msf/                          # L4.5: draft-ietf-moq-msf Catalog 聚合 (Native + Wasm)
+│   ├── relay/                        # L4: Int32 SlotMap / TrackHub / 全局有界 Cache / TwoLevelPacer
+│   ├── cluster/                      # Seam 5: ClusterDirectory (etcd / redis / gossip / standalone)
+│   ├── cascade/                      # L2 32B 定长 Loopback TCP 直通 + L3 跨机 Raw QUIC mTLS 级联
+│   ├── sfu/                          # L5: Room / JwtAuthPolicy / ActiveSpeaker / SimulcastSwitcher
+│   ├── driver/                       # L0: 读写分离批排空 UDP 驱动、时间轮、证书、单二进制启动器
+│   └── wasm_sdk/                     # 浏览器端 Wasm 导出层 (复用 moqt + loc + msf)
+├── cmd/
+│   ├── phase1_probe/                 # 已完成：Phase 1 传输与加密基准探针
+│   ├── lunacast/                     # 统一单二进制入口 (--role=worker|router|standalone)
+│   └── lunacast_bench/               # 多连接推拉流与内存/延迟压测 Bot
+└── web/                              # Chrome WebTransport + WebCodecs + lunacast_wasm 会议 Demo
+```
+
+---
+
+## 9. 量化性能与交付验收门禁（Go / No-Go 红线）
+
+每个阶段除功能验收外，**必须通过量化性能与内存红线**，否则禁止进入下一阶段：
+
+| 阶段 | 核心交付 | 功能 + 极致性能/内存硬门禁 |
+| --- | --- | --- |
+| **Phase 1（已完成）** | 依赖审计 + `cmd/phase1_probe` | 纯 MoonBit `ChaCha20` **1.12 Gbps**，QUIC 全栈 **671 Mbps**，Datagram 与 `RESET_STREAM` 通过 ✅ |
+| **Phase 2** | `src/driver`（高吞吐 UDP 重构）+ `src/cid` + `src/webtransport_h3` | 1. 单核 UDP Loopback 吞吐从 Phase 1（67 Mbps）拉升至 **$\ge 350$ Mbps**；<br>2. **真实 Chrome `new WebTransport(...)`** 稳定双向收发 Stream/Datagram 10 分钟零错；<br>3. 实测验证 `moonquic` 服务端主动开 Bidi 流（`1, 5, 9...`）往返收发 |
+| **Phase 3** | `src/moqt` (`draft-23`) + `src/loc` + `src/msf` | 1. Native（Linux/macOS/Windows CI）与 Wasm 双目标全绿；<br>2. 热路径解析单 Object 产 `#valtype FastObjectRef` 实现 **0 额外中间数组堆分配**；<br>3. `quickcheck` 跑 100,000 组畸形/截断包 **0 panic**，并通过外部开源 MOQT 实现互操作 |
+| **Phase 4** | `src/relay`（SlotMap / 有界缓存 / 两级丢帧） | 1. 1 推 100 拉仿真：节点内 P99 转发延迟 **`< 1 ms`**，单连接常驻内存 **`< 64 KiB`**；<br>2. 20% 丢包慢端精确触发 Level 1（丢 `Discardable`）与 Level 2（`RESET_STREAM`），正常端 0 丢帧；<br>3. 持续 30 分钟推拉流 RSS 保持水平线且受全局 64 MiB 缓存上限约束 |
+| **Phase 5** | `src/cluster` + `src/cascade` + `cmd/lunacast` + 可选 `bpf/cid_reuseport.c` | 1. **纯 MoonBit 模式（Linux/macOS/Windows 全平台）**：`--dispatch=pure` 跑 4 Worker，32B 定长 Loopback TCP 级联单轨汇聚，客户端源端口迁移 0 断流；<br>2. **Linux 可选加速模式**：`--dispatch=ebpf` 实测内核零跳投递与强杀单 Worker 零雪崩；<br>3. 3 节点跨 VM / K8s Pod（`etcd`）跨机 Raw QUIC mTLS 级联，单节点 `SIGTERM` 触发 `GOAWAY` 无感热迁移 |
+| **Phase 6** | `src/sfu` + `src/wasm_sdk` + `web/` + `deploy/` | 1. 多 Chrome 标签页纯走 `WebCodecs + WebTransport + lunacast_wasm` 完成 MSF + LOC 实时会议；<br>2. 验证 LOC `Audio Level` 零解密活跃发言人检测与 `altGroup` 零黑屏切层 |

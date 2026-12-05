@@ -21,6 +21,8 @@ English | [简体中文](./README.zh-CN.md)
 
 ## Architecture Overview
 
+See [docs/architecture.md](./docs/architecture.md) for the full `v0.1.0` engineering architecture blueprint (hot/cold path separation, `#valtype` zero-allocation forwarding, two-level QUIC-LB CID, multi-OS pure MoonBit / optional Linux eBPF dispatch, and distributed `ClusterDirectory`).
+
 LunaCast separates OS-level I/O from pure protocol and routing logic:
 
 ```text
@@ -73,7 +75,7 @@ Building a real-time media server in a young language requires facing runtime co
 ## Roadmap
 
 - [x] **Phase 0 — Bootstrap**: Repository setup, architectural framing, and bilingual documentation.
-- [ ] **Phase 1 — Transport & Throughput Spike**: Audit and benchmark `moonquic` + `moontls` server handshake, QUIC Datagrams, interop with third-party QUIC clients, and single-core encrypted throughput.
+- [x] **Phase 1 — Transport & Throughput Spike**: Audit and benchmark `moonquic` + `moontls` server handshake, QUIC Datagrams, `RESET_STREAM`, single-core encrypted throughput (`ChaCha20-Poly1305` 1.12 Gbps duplex / 671 Mbps full stack), and UDP loopback (`cmd/phase1_probe`).
 - [ ] **Phase 2 — WebTransport over HTTP/3**: Implement server-side WebTransport over `moonhttp/http3` and validate direct connections from Chrome `new WebTransport(...)`.
 - [ ] **Phase 3 — Sans-I/O MOQT Core**: Implement control messages, streaming Subgroup/Datagram codecs, session state machine, `quickcheck` fuzzing, and cross-implementation interop tests.
 - [ ] **Phase 4 — MoQ Relay Engine**: Subscription deduplication, zero-copy fan-out, late-join Group cache / `FETCH`, and congestion-aware group dropping.
@@ -92,4 +94,4 @@ See the [MoonBit Download Guide](https://www.moonbitlang.com/download/) to insta
 
 ## License
 
-TBD (to be decided before the first code release).
+Licensed under the [Apache License 2.0](./LICENSE).
