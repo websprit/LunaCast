@@ -25,7 +25,7 @@ pub fn encode_control_msg(ControlMsg, max_body? : Int32) -> Bytes raise WireErro
 
 pub fn encode_datagram_raw(@buffer.Buffer, UInt64, UInt64, UInt64, Bool, Byte, Bool, Bool, UInt64, BytesView, BytesView) -> Unit raise WireError
 
-pub fn encode_fetch_header(@buffer.Buffer, UInt64) -> Unit raise WireError
+pub fn encode_fetch_header(@buffer.Buffer, UInt64) -> Unit
 
 pub fn encode_kvps(@buffer.Buffer, Array[KeyValuePair]) -> Unit raise WireError
 
@@ -33,7 +33,7 @@ pub fn encode_object_datagram(@buffer.Buffer, DatagramObject) -> Unit raise Wire
 
 pub fn encode_params(@buffer.Buffer, UInt64, Array[MessageParam]) -> Unit raise WireError
 
-pub fn encode_subgroup_header(@buffer.Buffer, SubgroupHeader) -> Unit raise WireError
+pub fn encode_subgroup_header(@buffer.Buffer, SubgroupHeader) -> Unit
 
 pub let err_closed_control_stream : UInt64
 
@@ -247,6 +247,8 @@ pub let pub_done_unauthorized : UInt64
 
 pub let pub_done_update_failed : UInt64
 
+pub fn put_varint_into(FixedArray[Byte], Int32, UInt64) -> Int32
+
 pub let req_err_conflicting_filters : UInt64
 
 pub let req_err_does_not_exist : UInt64
@@ -323,7 +325,7 @@ pub let stream_type_padding : UInt64
 
 pub fn varint_size(UInt64) -> Int32
 
-pub fn write_varint(@buffer.Buffer, UInt64) -> Unit raise WireError
+pub fn write_varint(@buffer.Buffer, UInt64) -> Unit
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -496,7 +498,7 @@ pub struct SubgroupWriter {
   // private fields
 }
 pub fn SubgroupWriter::new(SubgroupHeader) -> Self
-pub fn SubgroupWriter::write_header(Self, @buffer.Buffer) -> Unit raise WireError
+pub fn SubgroupWriter::write_header(Self, @buffer.Buffer) -> Unit
 pub fn SubgroupWriter::write_object(Self, @buffer.Buffer, UInt64, BytesView, BytesView, status? : UInt64) -> Unit raise WireError
 pub fn SubgroupWriter::write_object_prefix(Self, @buffer.Buffer, UInt64, BytesView, Int32, status? : UInt64) -> Unit raise WireError
 

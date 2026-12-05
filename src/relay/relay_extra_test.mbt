@@ -59,7 +59,7 @@ test "relay integrates end-to-end with MoqtSession publisher and subscriber incl
   relay.on_subgroup_header(pub_p, sh)
   let up = Buffer(capacity=256)
   let w = @wire.SubgroupWriter::new(sh)
-  try! w.write_header(up)
+  w.write_header(up)
   try! w.write_object(up, 0UL, loc_p[:], b"idr-12")
   try! w.write_object(up, 1UL, b""[:], b"delta-12")
   let up_bytes = up.to_bytes()

@@ -27,8 +27,8 @@ fn hex(s : String) -> Bytes {
 
 ///|
 test "LOC-05 property bytes: frame marking and timestamp" {
-  // VIDEO_FRAME_MARKING (0x09, 1 byte S|E|I = 0xE0), TIMESTAMP (0x10 = 1000 as 43 E8).
-  let props = hex("09 01 E0 07 43E8")
+  // VIDEO_FRAME_MARKING (0x09, 1 byte S|E|I = 0xE0), TIMESTAMP (0x10 = 1000 as 83 E8 in vi64).
+  let props = hex("09 01 E0 07 83E8")
   let m = @loc.parse_loc_properties(props[:])
   assert_true(m.is_independent())
   assert_false(m.is_discardable())
@@ -84,8 +84,8 @@ test "LOC scalable marking, audio level, configs and unknown properties" {
   assert_eq(cfg.video_config, b"\x01\x64"[:])
   assert_eq(cfg.codec_string, b"avc1.64001f"[:])
   assert_eq(cfg.audio_config.length(), 0)
-  // Unknown odd property 0x7B (two-byte varint 40 7B) is skipped.
-  let m2 = @loc.parse_loc_properties(hex("407B 02 AAAA")[:]) catch {
+  // Unknown odd property 0x7B (non-minimal two-byte vi64 80 7B) is skipped.
+  let m2 = @loc.parse_loc_properties(hex("807B 02 AAAA")[:]) catch {
     _ => fail("unknown property must be skipped")
   }
   assert_false(m2.has_audio_level())
@@ -105,20 +105,20 @@ test "LOC rejects malformed and duplicate properties" {
   assert_true(bad("09 05 0102030405"))
   // Duplicate TIMESTAMP (delta 0).
   assert_true(bad("10 01 00 02"))
-  // AUDIO_LEVEL above 8 bits.
-  assert_true(bad("0C 4100"))
+  // AUDIO_LEVEL above 8 bits (256 = 81 00 in vi64).
+  assert_true(bad("0C 8100"))
   // Truncated value.
   assert_true(bad("09 03 01"))
   // Type overflow is rejected.
-  // Five even deltas of 2^62-2 exceed 2^64-1 on the fifth type.
+  // Five even deltas of 2^62-2 (9-byte vi64 FF 3FFFFFFFFFFFFFFE) exceed 2^64-1 on the fifth type.
   assert_true(
     bad(
-      "FFFFFFFFFFFFFFFE 00 FFFFFFFFFFFFFFFE 00 FFFFFFFFFFFFFFFE 00 FFFFFFFFFFFFFFFE 00 FFFFFFFFFFFFFFFE 00",
+      "FF3FFFFFFFFFFFFFFE 00 FF3FFFFFFFFFFFFFFE 00 FF3FFFFFFFFFFFFFFE 00 FF3FFFFFFFFFFFFFFE 00 FF3FFFFFFFFFFFFFFE 00",
     ),
   )
   assert_false(
     bad(
-      "FFFFFFFFFFFFFFFE 00 FFFFFFFFFFFFFFFE 00 FFFFFFFFFFFFFFFE 00 FFFFFFFFFFFFFFFE 00",
+      "FF3FFFFFFFFFFFFFFE 00 FF3FFFFFFFFFFFFFFE 00 FF3FFFFFFFFFFFFFFE 00 FF3FFFFFFFFFFFFFFE 00",
     ),
   )
 }

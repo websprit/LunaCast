@@ -59,8 +59,8 @@ pub let max_object_payload_bytes : Int32 = 0x7FFF_FFFF
 /// Upper bound on the bytes a data reader buffers for one straddling object header.
 pub fn object_header_limit(max_properties : Int32) -> Int32 {
   // flags/delta + group delta + subgroup + object delta + priority + props length + payload
-  // length + status: at most 7 varints (8 bytes each) plus one priority byte.
-  max_properties + 57
+  // length + status: at most 7 `vi64`s (9 bytes each) plus one priority byte.
+  max_properties + 64
 }
 
 ///|
@@ -238,10 +238,7 @@ pub fn parse_uni_stream_header(
 
 ///|
 /// Encode a `SUBGROUP_HEADER`.
-pub fn encode_subgroup_header(
-  buf : Buffer,
-  hdr : SubgroupHeader,
-) -> Unit raise WireError {
+pub fn encode_subgroup_header(buf : Buffer, hdr : SubgroupHeader) -> Unit {
   let mode_bits = match hdr.subgroup_id_mode {
     Zero => 0UL
     FirstObjectId => 1UL
@@ -273,10 +270,7 @@ pub fn encode_subgroup_header(
 
 ///|
 /// Encode a `FETCH_HEADER`.
-pub fn encode_fetch_header(
-  buf : Buffer,
-  request_id : UInt64,
-) -> Unit raise WireError {
+pub fn encode_fetch_header(buf : Buffer, request_id : UInt64) -> Unit {
   write_varint(buf, stream_type_fetch_header)
   write_varint(buf, request_id)
 }
@@ -1132,7 +1126,7 @@ pub fn SubgroupWriter::new(hdr : SubgroupHeader) -> SubgroupWriter {
 pub fn SubgroupWriter::write_header(
   self : SubgroupWriter,
   buf : Buffer,
-) -> Unit raise WireError {
+) -> Unit {
   encode_subgroup_header(buf, self.hdr)
 }
 

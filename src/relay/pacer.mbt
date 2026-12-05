@@ -443,32 +443,10 @@ priv struct OutStreamState {
 }
 
 ///|
-/// Write a QUIC variable-length integer directly into `dst` at `off`, returning new offset.
+/// Write a `draft-23` §8.1 `vi64` variable-length integer directly into `dst` at `off` via the
+/// shared `@wire.put_varint_into` primitive (zero heap allocations).
 fn put_varint(dst : FixedArray[Byte], off : Int32, v : UInt64) -> Int32 {
-  if v <= 63UL {
-    dst[off] = v.to_byte()
-    off + 1
-  } else if v <= 16_383UL {
-    dst[off] = (0x40UL | (v >> 8)).to_byte()
-    dst[off + 1] = (v & 0xFFUL).to_byte()
-    off + 2
-  } else if v <= 1_073_741_823UL {
-    dst[off] = (0x80UL | (v >> 24)).to_byte()
-    dst[off + 1] = ((v >> 16) & 0xFFUL).to_byte()
-    dst[off + 2] = ((v >> 8) & 0xFFUL).to_byte()
-    dst[off + 3] = (v & 0xFFUL).to_byte()
-    off + 4
-  } else {
-    dst[off] = (0xC0UL | (v >> 56)).to_byte()
-    dst[off + 1] = ((v >> 48) & 0xFFUL).to_byte()
-    dst[off + 2] = ((v >> 40) & 0xFFUL).to_byte()
-    dst[off + 3] = ((v >> 32) & 0xFFUL).to_byte()
-    dst[off + 4] = ((v >> 24) & 0xFFUL).to_byte()
-    dst[off + 5] = ((v >> 16) & 0xFFUL).to_byte()
-    dst[off + 6] = ((v >> 8) & 0xFFUL).to_byte()
-    dst[off + 7] = (v & 0xFFUL).to_byte()
-    off + 8
-  }
+  @wire.put_varint_into(dst, off, v)
 }
 
 ///|
@@ -1441,7 +1419,7 @@ fn PeerPacer::encode_subgroup_prefix_in_place(
   st : OutStreamState,
   item : QueuedChunk,
 ) -> BytesView {
-  let max_hdr = 64 + item.raw_props.length()
+  let max_hdr = 96 + item.raw_props.length()
   self.ensure_scratch(max_hdr)
   let mut off = 0
   if !st.header_sent {

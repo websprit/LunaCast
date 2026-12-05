@@ -62,9 +62,9 @@ fn track(ns : Array[Bytes], name : Bytes) -> @wire.FullTrackName {
 
 ///|
 test "control messages match draft-23 byte layouts" {
-  // SETUP (§9.1): type 0x2F00 = 6F 00; options are delta-coded KVPs bounded by Length.
+  // SETUP (§9.1): type 0x2F00 = AF 00 in draft-23 §8.1 vi64; options are delta-coded KVPs.
   let setup = enc(Setup([IntPair(@wire.setup_opt_max_request_updates, 8UL)]))
-  assert_eq(setup, hex("6F00 02 08 08"))
+  assert_eq(setup, hex("AF00 02 08 08"))
   assert_eq(dec(setup), Setup([IntPair(0x08UL, 8UL)]))
 
   // SUBSCRIBE (§9.6) with SUBSCRIBER_PRIORITY (uint8) and GROUP_ORDER (uint8) parameters.
@@ -93,13 +93,13 @@ test "control messages match draft-23 byte layouts" {
       IntPair(0x0EUL, 128UL),
     ]),
   )
-  assert_eq(sok, hex("04 05 07 00 0E 4080"))
+  assert_eq(sok, hex("04 05 07 00 0E 8080"))
 
-  // SUBSCRIBE_NAMESPACE is 0x50 (two-byte varint 40 50).
+  // SUBSCRIBE_NAMESPACE is 0x50 (single-byte vi64 50 in draft-23 §8.1).
   let sn = enc(
     SubscribeNamespace(request_id=2UL, prefix={ parts: [b"x"], }, params=[]),
   )
-  assert_eq(sn, hex("4050 05 02 01 01 78 00"))
+  assert_eq(sn, hex("50 05 02 01 01 78 00"))
 
   // REQUEST_ERROR (§9.4): code, retry interval, reason phrase, details.
   let re = enc(
@@ -212,17 +212,39 @@ test "control message validation errors carry draft-23 codes" {
     }),
     @wire.err_field_length_exceeded,
   )
-  // Values above 2^62-1 are rejected, never clamped.
-  assert_eq(
-    err_code(fn() raise @wire.WireError {
-      enc(Goaway(new_session_uri=b"", timeout_ms=0x4000_0000_0000_0000UL))
-    }),
-    @wire.err_internal_error,
+  // Full 64-bit values up to 2^64-1 round-trip cleanly via 9-byte draft-23 §8.1 vi64,
+  // and Table 4 canonical + non-minimal vectors decode to exact values.
+  let max_ga = enc(
+    Goaway(new_session_uri=b"", timeout_ms=0xFFFF_FFFF_FFFF_FFFFUL),
   )
-  // Declared body above MAX_CONTROL_MESSAGE_SIZE fails before the body arrives.
+  assert_eq(
+    dec(max_ga),
+    Goaway(new_session_uri=b"", timeout_ms=0xFFFF_FFFF_FFFF_FFFFUL),
+  )
+  assert_eq(@wire.decode_varint(hex("25")[:]), Some((37UL, 1)))
+  assert_eq(@wire.decode_varint(hex("8025")[:]), Some((37UL, 2)))
+  assert_eq(@wire.decode_varint(hex("BBBD")[:]), Some((15293UL, 2)))
+  assert_eq(@wire.decode_varint(hex("ED7F3E7D")[:]), Some((226442877UL, 4)))
+  assert_eq(
+    @wire.decode_varint(hex("FAA1A0E403D8")[:]),
+    Some((2893212287960UL, 6)),
+  )
+  assert_eq(
+    @wire.decode_varint(hex("FC8998ABC66BC0")[:]),
+    Some((151288809941952UL, 7)),
+  )
+  assert_eq(
+    @wire.decode_varint(hex("FEFA318FA8E3CA11")[:]),
+    Some((70423237261249041UL, 8)),
+  )
+  assert_eq(
+    @wire.decode_varint(hex("FFFFFFFFFFFFFFFFFF")[:]),
+    Some((0xFFFF_FFFF_FFFF_FFFFUL, 9)),
+  )
+  // Declared body above MAX_CONTROL_MESSAGE_SIZE (65536 = C1 00 00) fails before the body arrives.
   assert_eq(
     err_code(fn() raise @wire.WireError {
-      @wire.decode_control_msg(hex("03 80 01 00 00")[:])
+      @wire.decode_control_msg(hex("03 C1 00 00")[:])
     }),
     @wire.err_field_length_exceeded,
   )
@@ -301,15 +323,15 @@ test "OBJECT_DATAGRAM uses ZERO_OBJECT_ID and DEFAULT_PRIORITY per §11.2.1" {
     Some(o) => assert_eq(o.status, @wire.obj_status_end_of_track)
     None => fail("expected status object")
   }
-  // Padding datagram 0x132B3E29 is discarded.
-  assert_eq(@wire.parse_object_datagram(hex("932B3E29 0000")[:]), None)
+  // Padding datagram 0x132B3E29 (5-byte vi64 F0 132B3E29) is discarded.
+  assert_eq(@wire.parse_object_datagram(hex("F0 132B3E29 0000")[:]), None)
   let pe = fn(h : String) {
     err_code(fn() raise @wire.WireError {
       @wire.parse_object_datagram(hex(h)[:])
     })
   }
   assert_eq(pe("10 01 02 05 80"), @wire.err_invalid_stream_header)
-  assert_eq(pe("40 40 01 02 05 80"), @wire.err_invalid_stream_header)
+  assert_eq(pe("40 01 02 05 80"), @wire.err_invalid_stream_header)
   assert_eq(pe("22 01 02 05 80 03"), @wire.err_invalid_stream_header)
   assert_eq(pe("0D 01 02 00"), @wire.err_malformed_object)
   assert_eq(pe("2C 01 02 07"), @wire.err_invalid_object_status)
@@ -330,8 +352,8 @@ test "unidirectional stream types per §6.4.1" {
     }
     _ => fail("expected subgroup header")
   }
-  // FIRST_OBJECT (0x40) is a defined bit in draft-23.
-  match @wire.parse_uni_stream_header(hex("4074 07 01 09")[:]) {
+  // FIRST_OBJECT (0x40) is a defined bit in draft-23 (0x74 fits in 1-byte vi64).
+  match @wire.parse_uni_stream_header(hex("74 07 01 09")[:]) {
     Some((Subgroup(h), _)) => {
       assert_eq(h.first_object, true)
       assert_eq(h.default_priority, true)
@@ -345,14 +367,14 @@ test "unidirectional stream types per §6.4.1" {
     Some((FetchStream(12UL), 2)),
   )
   assert_eq(
-    @wire.parse_uni_stream_header(hex("6F00 02")[:]),
+    @wire.parse_uni_stream_header(hex("AF00 02")[:]),
     Some((ControlStream, 0)),
   )
   assert_eq(
-    @wire.parse_uni_stream_header(hex("932B3E28")[:]),
-    Some((PaddingStream, 4)),
+    @wire.parse_uni_stream_header(hex("F0 132B3E28")[:]),
+    Some((PaddingStream, 5)),
   )
-  assert_eq(@wire.parse_uni_stream_header(hex("6F")[:]), None)
+  assert_eq(@wire.parse_uni_stream_header(hex("AF")[:]), None)
   let he = fn(h : String) {
     err_code(fn() raise @wire.WireError {
       @wire.parse_uni_stream_header(hex(h)[:])
@@ -360,7 +382,7 @@ test "unidirectional stream types per §6.4.1" {
   }
   assert_eq(he("16 07 01"), @wire.err_invalid_stream_header)
   assert_eq(he("20 07 01"), @wire.err_invalid_stream_header)
-  assert_eq(he("4080 07 01"), @wire.err_invalid_stream_header)
+  assert_eq(he("8080 07 01"), @wire.err_invalid_stream_header)
 }
 
 ///|
@@ -445,26 +467,26 @@ test "subgroup objects decode identically for any chunking" {
 test "subgroup reader memory stays bounded regardless of declared payload size" {
   let hdr = subgroup_hdr(1UL, false)
   let r = @wire.SubgroupReader::new(hdr)
-  // Object header declaring a 16 MiB payload followed by 3 payload bytes.
+  // Object header declaring a 16 MiB payload (4-byte vi64 E1 00 00 00) followed by 3 payload bytes.
   let mut delivered = 0
-  r.feed(hex("00 81000000 414243")[:], false, fn(c) {
+  r.feed(hex("00 E1000000 414243")[:], false, fn(c) {
     delivered += c.data.length()
   })
   assert_eq(delivered, 3)
   assert_eq(r.buffered(), 0)
   // A straddling header buffers only header bytes.
   let r2 = @wire.SubgroupReader::new(subgroup_hdr(1UL, true))
-  r2.feed(hex("00 4800")[:], false, fn(_c) { () })
+  r2.feed(hex("00 8800")[:], false, fn(_c) { () })
   assert_eq(
     r2.buffered() <=
     @wire.object_header_limit(@wire.default_max_object_properties),
     true,
   )
-  // Declared properties above the local limit (4097 > 4096) fail immediately.
+  // Declared properties above the local limit (4097 = 90 01 > 4096) fail immediately.
   let r3 = @wire.SubgroupReader::new(subgroup_hdr(1UL, true))
   assert_eq(
     err_code(fn() raise @wire.WireError {
-      r3.feed(hex("00 5001")[:], false, fn(_c) { () })
+      r3.feed(hex("00 9001")[:], false, fn(_c) { () })
     }),
     @wire.err_field_length_exceeded,
   )
@@ -487,9 +509,9 @@ test "subgroup reader errors: truncation, object status, Object ID overflow" {
     }),
     @wire.err_invalid_object_status,
   )
-  // IDs: 2^62-1, 2^63-1, 2^63+2^62-1, 2^64-1, then overflow.
+  // IDs: 2^62-1, 2^63-1, 2^63+2^62-1, 2^64-1, then overflow (9-byte vi64 FF 3FFFFFFFFFFFFFFF).
   let r3 = @wire.SubgroupReader::new(hdr)
-  let m = "FFFFFFFFFFFFFFFF 01 61"
+  let m = "FF3FFFFFFFFFFFFFFF 01 61"
   let ids : Array[UInt64] = []
   r3.feed(hex(m + m + m + m)[:], false, fn(c) { ids.push(c.object_id) })
   assert_eq(ids, [
@@ -523,7 +545,7 @@ test "fetch stream Serialization Flags follow §11.4.1" {
   // End of Group = 0x80.
   assert_eq(
     b.to_bytes(),
-    hex("1C 03 07 40 01 78  00 01 79  0E 01 00 01 7A  05 02 01 77  4080"),
+    hex("1C 03 07 40 01 78  00 01 79  0E 01 00 01 7A  05 02 01 77  8080"),
   )
   let r = @wire.FetchReader::new(9UL)
   let seen : Array[(UInt64, UInt64, UInt64, UInt64)] = []
@@ -554,7 +576,7 @@ test "fetch stream Serialization Flags follow §11.4.1" {
   let r3 = @wire.FetchReader::new(1UL)
   assert_eq(
     err_code(fn() raise @wire.WireError {
-      r3.feed(hex("4082")[:], false, fn(_c) { () })
+      r3.feed(hex("8082")[:], false, fn(_c) { () })
     }),
     @wire.err_malformed_object,
   )
@@ -570,7 +592,7 @@ test "fetch stream Serialization Flags follow §11.4.1" {
   // End of Non-Existent Range as first entry: absolute IDs.
   let rr = @wire.FetchReader::new(1UL)
   let marks : Array[(UInt64, UInt64, UInt64)] = []
-  rr.feed(hex("408C 02 05")[:], true, fn(c) {
+  rr.feed(hex("808C 02 05")[:], true, fn(c) {
     marks.push((c.group_id, c.object_id, c.status))
   })
   assert_eq(marks, [(2UL, 5UL, @wire.fetch_end_of_nonexistent_range)])
@@ -600,16 +622,16 @@ let known_codes : Array[UInt64] = [
 test "fuzz: mutated valid inputs never panic and fail with defined codes" {
   let seeds : Array[Bytes] = [
     hex("03 0B 00 01 01 61 01 76 02 20 80 02 01"),
-    hex("04 05 07 00 0E 4080"),
+    hex("04 05 07 00 0E 8080"),
     hex("16 0B 04 01 01 61 01 76 01 21 02 05 00"),
-    hex("6F00 02 08 08"),
+    hex("AF00 02 08 08"),
     hex("05 03 06 00 00"),
     hex("1D 08 00 01 01 61 01 76 07 00"),
   ]
   let data_seeds : Array[Bytes] = [
     hex("18 07 01 80 00 02 6162 00 01 63 03 00 03"),
     hex("19 07 01 80 00 02 0C05 02 6162 00 00 01 63"),
-    hex("05 09 1C 03 07 40 01 78 00 01 79 0E 01 00 01 7A 4080"),
+    hex("05 09 1C 03 07 40 01 78 00 01 79 0E 01 00 01 7A 8080"),
     hex("0C 01 02 6869"),
     hex("02 01 02 05 80 6869"),
   ]

@@ -232,10 +232,13 @@ pub fn RelayEngine::add_peer(Self, is_server_side? : Bool) -> PeerId?
 pub fn RelayEngine::config(Self) -> RelayConfig
 pub fn RelayEngine::drain_peer(Self, PeerId, UInt64, Int32, (PacerOp) -> Unit) -> Int32
 pub fn RelayEngine::find_track(Self, @wire.FullTrackName) -> TrackId?
+pub fn RelayEngine::for_each_cached_keyframe(Self, @wire.FullTrackName, now_ms? : UInt64, (FastObjectRef) -> Unit) -> Int32
 pub fn RelayEngine::handle_fetch(Self, PeerId, UInt64, @wire.FullTrackName, @wire.LocationFilter, descending? : Bool, @buffer.Buffer) -> FetchResult
+pub fn RelayEngine::has_active_subs(Self, @wire.FullTrackName) -> Bool
+pub fn RelayEngine::is_publisher_bound(Self, @wire.FullTrackName) -> Bool
 pub fn RelayEngine::new(config? : RelayConfig) -> Self
 pub fn RelayEngine::on_fast_object(Self, FastObjectRef, UInt64) -> Int32
-pub fn RelayEngine::on_object_chunk(Self, PeerId, @wire.ObjectChunk, UInt64) -> Int32
+pub fn RelayEngine::on_object_chunk(Self, PeerId, @wire.ObjectChunk, UInt64, on_ingested? : (@wire.FullTrackName, FastObjectRef) -> Unit) -> Int32
 pub fn RelayEngine::on_peer_stream_acked(Self, PeerId, UInt64, Int32) -> Unit
 pub fn RelayEngine::on_subgroup_finished(Self, PeerId, UInt64, UInt64, Bool, subgroup_id? : UInt64, now_ms? : UInt64) -> Unit
 pub fn RelayEngine::on_subgroup_header(Self, PeerId, @wire.SubgroupHeader) -> Unit
@@ -243,6 +246,7 @@ pub fn RelayEngine::on_upstream_stream_reset(Self, PeerId, UInt64, UInt64, UInt6
 pub fn RelayEngine::peer_stats(Self, PeerId) -> PacerStats?
 pub fn RelayEngine::poll_peer_next(Self, PeerId, UInt64) -> PacerOp
 pub fn RelayEngine::publish_namespace(Self, PeerId, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool
+pub fn RelayEngine::record_upstream_largest(Self, TrackId, UInt64, UInt64) -> Unit
 pub fn RelayEngine::register_publisher(Self, PeerId, @wire.FullTrackName, UInt64, kind? : TrackKind, default_priority? : Byte, default_group_order? : GroupOrder, cache_mode? : CacheMode, cache_cap_bytes? : Int32, now_ms? : UInt64, on_downstream? : (DownstreamControl) -> Unit) -> TrackId?
 pub fn RelayEngine::remove_peer(Self, PeerId, on_upstream? : (UpstreamAction) -> Unit, on_notify? : (NamespaceNotify) -> Unit, on_downstream? : (DownstreamControl) -> Unit) -> Bool
 pub fn RelayEngine::stats(Self) -> RelayStats

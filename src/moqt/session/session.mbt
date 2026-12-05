@@ -58,6 +58,8 @@ pub(all) enum SessionEvent {
   StreamMessage(stream_id~ : UInt64, msg~ : @wire.ControlMsg)
   /// Request stream state released. `complete` is false for rejected, failed or reset requests.
   RequestClosed(stream_id~ : UInt64, complete~ : Bool)
+  /// Subgroup header decoded on an incoming data stream (§11.3.1).
+  SubgroupHeaderReceived(stream_id~ : UInt64, hdr~ : @wire.SubgroupHeader)
   /// Subgroup stream ended with FIN. `end_of_group` repeats the header bit: when true,
   /// `last_object_id` is the last Object of the Group (§11.3.1).
   SubgroupFinished(
@@ -217,6 +219,9 @@ pub struct MoqtSession {
   priv max_pending : Int32
   priv implementation : Bytes
   priv reject_after_goaway : Bool
+  priv buffer_before_setup : Bool
+  priv pre_setup_bidi : Array[(UInt64, Bytes, Bool)]
+  priv mut pre_setup_bytes : Int32
   // control streams
   priv mut peer_control_sid : UInt64?
   priv peer_control : @wire.ControlReader
@@ -264,6 +269,7 @@ pub fn MoqtSession::new(
   max_pending~ : Int32 = 4_096,
   implementation~ : Bytes = b"LunaCast/0.1.0",
   reject_after_goaway~ : Bool = true,
+  buffer_before_setup~ : Bool = true,
 ) -> MoqtSession {
   {
     role,
@@ -277,6 +283,9 @@ pub fn MoqtSession::new(
     max_pending,
     implementation,
     reject_after_goaway,
+    buffer_before_setup,
+    pre_setup_bidi: [],
+    pre_setup_bytes: 0,
     peer_control_sid: None,
     peer_control: @wire.ControlReader::new(),
     peer_goaway: false,
@@ -400,10 +409,57 @@ pub fn MoqtSession::take_actions(self : MoqtSession) -> Array[SessionAction] {
 // ---------------------------------------------------------------------------
 
 ///|
+fn MoqtSession::drop_pre_setup_stream(self : MoqtSession, sid : UInt64) -> Unit {
+  if self.pre_setup_bidi.is_empty() {
+    return
+  }
+  let mut i = 0
+  while i < self.pre_setup_bidi.length() {
+    if self.pre_setup_bidi[i].0 == sid {
+      self.pre_setup_bytes -= self.pre_setup_bidi[i].1.length()
+      ignore(self.pre_setup_bidi.remove(i))
+    } else {
+      i += 1
+    }
+  }
+  if self.pre_setup_bytes < 0 {
+    self.pre_setup_bytes = 0
+  }
+}
+
+///|
+fn MoqtSession::distinct_pre_setup_streams(
+  self : MoqtSession,
+  candidate_sid : UInt64,
+) -> (Int32, Bool) {
+  let seen : Array[UInt64] = []
+  let mut has_cand = false
+  for item in self.pre_setup_bidi {
+    let s = item.0
+    if s == candidate_sid {
+      has_cand = true
+    }
+    let mut dup = false
+    for x in seen {
+      if x == s {
+        dup = true
+        break
+      }
+    }
+    if !dup {
+      seen.push(s)
+    }
+  }
+  (seen.length(), has_cand)
+}
+
+///|
 fn MoqtSession::fail(self : MoqtSession, code : UInt64, why : String) -> Unit {
   if self.state is Closed(_) {
     return
   }
+  self.pre_setup_bidi.clear()
+  self.pre_setup_bytes = 0
   self.state = Closed(code)
   self.actions.push(CloseSession(code, why))
 }
@@ -638,6 +694,18 @@ fn MoqtSession::on_control_msg(
       self.apply_peer_setup(opts)
       self.state = Established
       self.emit(SetupComplete(opts))
+      if !self.pre_setup_bidi.is_empty() {
+        let queued = self.pre_setup_bidi.copy()
+        self.pre_setup_bidi.clear()
+        self.pre_setup_bytes = 0
+        for item in queued {
+          if self.state is Closed(_) {
+            break
+          }
+          let (qsid, qbytes, qfin) = item
+          self.bidi_data(qsid, qbytes[:], qfin)
+        }
+      }
     }
     _ if self.state == AwaitingSetup =>
       raise @wire.WireError(
@@ -715,11 +783,12 @@ pub fn MoqtSession::on_uni_stream_data(
   chunk : BytesView,
   fin : Bool,
   on_object : (@wire.ObjectChunk) -> Unit,
+  on_subgroup_header~ : (@wire.SubgroupHeader) -> Unit = _ => (),
 ) -> Unit {
   if self.state is Closed(_) {
     return
   }
-  self.uni_data(sid, chunk, fin, on_object) catch {
+  self.uni_data(sid, chunk, fin, on_object, on_subgroup_header) catch {
     WireError(code, why) => self.fail(code, why)
   }
 }
@@ -731,6 +800,7 @@ fn MoqtSession::uni_data(
   chunk : BytesView,
   fin : Bool,
   on_object : (@wire.ObjectChunk) -> Unit,
+  on_subgroup_header : (@wire.SubgroupHeader) -> Unit,
 ) -> Unit raise @wire.WireError {
   if !is_uni(sid) || !self.peer_initiated(sid) {
     raise @wire.WireError(
@@ -749,7 +819,7 @@ fn MoqtSession::uni_data(
     return
   }
   match self.uni_get(sid) {
-    None => self.classify_uni(sid, chunk, fin, on_object)
+    None => self.classify_uni(sid, chunk, fin, on_object, on_subgroup_header)
     Some(slot) =>
       match slot.lane {
         PendingHeader(prev) => {
@@ -757,7 +827,13 @@ fn MoqtSession::uni_data(
           joined.write_bytesview(prev[:])
           joined.write_bytesview(chunk)
           self.uni_remove(sid)
-          self.classify_uni(sid, joined.to_bytes()[:], fin, on_object)
+          self.classify_uni(
+            sid,
+            joined.to_bytes()[:],
+            fin,
+            on_object,
+            on_subgroup_header,
+          )
         }
         SubgroupData(r) => {
           r.feed(chunk, fin, on_object)
@@ -826,6 +902,7 @@ fn MoqtSession::classify_uni(
   view : BytesView,
   fin : Bool,
   on_object : (@wire.ObjectChunk) -> Unit,
+  on_subgroup_header : (@wire.SubgroupHeader) -> Unit,
 ) -> Unit raise @wire.WireError {
   match @wire.parse_uni_stream_header(view) {
     None =>
@@ -877,6 +954,8 @@ fn MoqtSession::classify_uni(
         )
         self.uni_put(sid, SubgroupData(r))
         self.data_count += 1
+        on_subgroup_header(h)
+        self.emit(SubgroupHeaderReceived(stream_id=sid, hdr=h))
         r.feed(view[used:], fin, on_object)
         if fin {
           self.finish_subgroup(sid, r)
@@ -1158,6 +1237,35 @@ fn MoqtSession::bidi_data(
     raise @wire.WireError(
       @wire.err_protocol_violation, "unidirectional stream on the bidirectional path",
     )
+  }
+  if self.state == AwaitingSetup && self.buffer_before_setup {
+    if !self.peer_initiated(sid) {
+      return
+    }
+    // Never buffer for a stream that was already aborted before SETUP.
+    if self.lanes.get(sid) is Some(existing) && existing.aborted {
+      if fin {
+        existing.peer_fin = true
+        self.maybe_cleanup(existing)
+      }
+      return
+    }
+    let byte_cap = if self.max_request_buffer_bytes < 16_384 {
+      self.max_request_buffer_bytes
+    } else {
+      16_384
+    }
+    let (distinct_cnt, already_queued) = self.distinct_pre_setup_streams(sid)
+    let stream_ok = already_queued || distinct_cnt < 8
+    let bytes_ok = chunk.length() <= byte_cap - self.pre_setup_bytes &&
+      self.pre_setup_bidi.length() < 64
+    if stream_ok && bytes_ok {
+      self.pre_setup_bidi.push((sid, chunk.to_owned(), fin))
+      self.pre_setup_bytes += chunk.length()
+      return
+    }
+    // Overflow: discard any previously buffered chunks for `sid` before rejecting it!
+    self.drop_pre_setup_stream(sid)
   }
   let lane = match self.lanes.get(sid) {
     Some(l) => l
@@ -1500,6 +1608,7 @@ pub fn MoqtSession::on_stream_reset(self : MoqtSession, sid : UInt64) -> Unit {
         self.act(ReleaseStream(sid))
       }
     } else {
+      self.drop_pre_setup_stream(sid)
       match self.lanes.get(sid) {
         Some(lane) => {
           lane.complete = false
@@ -1524,6 +1633,7 @@ pub fn MoqtSession::on_stop_sending(self : MoqtSession, sid : UInt64) -> Unit {
   if self.state is Closed(_) {
     return
   }
+  self.drop_pre_setup_stream(sid)
   match self.lanes.get(sid) {
     Some(lane) if !lane.local_fin => {
       self.actions.push(ResetStream(sid, @wire.reset_cancelled))

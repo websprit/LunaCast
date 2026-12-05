@@ -1,0 +1,26 @@
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/http",
+  "moonbitlang/async/io",
+  "moonbitlang/async/process",
+  "moonbitlang/async/socket",
+  "moonbitstack/moonhttp/header",
+  "moonbitstack/moonquic/conn",
+  "websprit/lunacast/src/cascade",
+  "websprit/lunacast/src/cid",
+  "websprit/lunacast/src/cluster",
+  "websprit/lunacast/src/driver",
+  "websprit/lunacast/src/moqt/session",
+  "websprit/lunacast/src/moqt/wire",
+  "websprit/lunacast/src/relay",
+  "websprit/lunacast/src/webtransport_h3",
+}
+
+import {
+  "websprit/lunacast/src/loc",
+} for "test"
+
+supported_targets = "native"

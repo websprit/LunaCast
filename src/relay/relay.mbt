@@ -200,6 +200,7 @@ priv struct TrackHub {
   mut publisher_peer : PeerId
   mut publisher_bound : Bool
   mut upstream_subscribed : Bool
+  mut upstream_largest : (UInt64, UInt64)?
   subs : Array[SubBinding]
   mut objects_in : UInt64
   mut bytes_in : UInt64
@@ -611,6 +612,7 @@ fn RelayEngine::get_or_create_track(
         publisher_peer: PeerId::invalid(),
         publisher_bound: false,
         upstream_subscribed: false,
+        upstream_largest: None,
         subs: [],
         objects_in: 0UL,
         bytes_in: 0UL,
@@ -1287,21 +1289,23 @@ pub fn RelayEngine::subscribe(
   }
 
   let existing_tid = self.find_track(track)
-  let mut matched_upstream = PeerId::invalid()
-  if existing_tid is None {
-    matched_upstream = self.find_upstream_publisher(track.track_ns, peer)
-    if !matched_upstream.is_valid() {
-      return Rejected(
-        code=@wire.req_err_does_not_exist,
-        reason="no publisher for track namespace",
-      )
-    }
-  }
-
   let pre_largest = match existing_tid {
     Some(id) =>
       match self.tracks.get(id.key) {
-        Some(h) => h.cache.largest_obj()
+        Some(h) => {
+          let c_loc = h.cache.largest_obj()
+          match h.upstream_largest {
+            Some((ug, uo)) =>
+              if !c_loc.present ||
+                ug > c_loc.group ||
+                (ug == c_loc.group && uo > c_loc.object) {
+                ObjLocation::some(ug, uo)
+              } else {
+                c_loc
+              }
+            None => c_loc
+          }
+        }
         None => ObjLocation::none()
       }
     None => ObjLocation::none()
@@ -1315,6 +1319,8 @@ pub fn RelayEngine::subscribe(
     None => Descending
   }
 
+  // §9.19: Always validate parameters BEFORE checking track existence so invalid parameters
+  // or invalid location ranges fail immediately instead of hanging under `RENDEZVOUS_TIMEOUT`!
   let parsed = match
     validate_and_parse_params(
       params,
@@ -1330,6 +1336,17 @@ pub fn RelayEngine::subscribe(
       } else {
         ProtocolError(code~, reason="invalid SUBSCRIBE parameter")
       }
+  }
+
+  let mut matched_upstream = PeerId::invalid()
+  if existing_tid is None {
+    matched_upstream = self.find_upstream_publisher(track.track_ns, peer)
+    if !matched_upstream.is_valid() {
+      return Rejected(
+        code=@wire.req_err_does_not_exist,
+        reason="no publisher for track namespace",
+      )
+    }
   }
 
   let tid = match existing_tid {
@@ -1484,13 +1501,112 @@ pub fn RelayEngine::subscribe(
     }
   }
 
+  let eff_largest = match (hub.cache.largest_location(), hub.upstream_largest) {
+    (Some((cg, co)), Some((ug, uo))) =>
+      if ug > cg || (ug == cg && uo > co) {
+        Some((ug, uo))
+      } else {
+        Some((cg, co))
+      }
+    (Some(c), None) => Some(c)
+    (None, Some(u)) => Some(u)
+    (None, None) => None
+  }
   Ok(
     track_id=tid,
     tx_alias~,
-    largest=hub.cache.largest_location(),
+    largest=eff_largest,
     late_join_objects=late_join,
     upstream_deduped~,
   )
+}
+
+///|
+/// Persist `LARGEST_OBJECT` learned from an upstream `SUBSCRIBE_OK` (§7.5) so subsequent
+/// downstream subscribers observe an accurate largest location before new media arrives.
+pub fn RelayEngine::record_upstream_largest(
+  self : RelayEngine,
+  tid : TrackId,
+  group_id : UInt64,
+  object_id : UInt64,
+) -> Unit {
+  guard self.tracks.get(tid.key) is Some(hub) else { return }
+  match hub.upstream_largest {
+    Some((g, o)) if g > group_id || (g == group_id && o >= object_id) => ()
+    _ => hub.upstream_largest = Some((group_id, object_id))
+  }
+}
+
+///|
+/// Return `true` when `track` already has a confirmed, live upstream publisher (`publisher_bound`).
+pub fn RelayEngine::is_publisher_bound(
+  self : RelayEngine,
+  track : @wire.FullTrackName,
+) -> Bool {
+  guard self.find_track(track) is Some(tid) else { return false }
+  match self.tracks.get(tid.key) {
+    Some(hub) => hub.publisher_bound
+    None => false
+  }
+}
+
+///|
+/// Return `true` when at least one active downstream subscription remains on `track`.
+pub fn RelayEngine::has_active_subs(
+  self : RelayEngine,
+  track : @wire.FullTrackName,
+) -> Bool {
+  guard self.find_track(track) is Some(tid) else { return false }
+  match self.tracks.get(tid.key) {
+    Some(hub) => !hub.subs.is_empty()
+    None => false
+  }
+}
+
+///|
+/// Read-only zero-decode iteration over the latest cached keyframe group of `track`
+/// (replaces creating a temporary peer + re-encoding/re-decoding MOQT streams for L2 cascade).
+pub fn RelayEngine::for_each_cached_keyframe(
+  self : RelayEngine,
+  track : @wire.FullTrackName,
+  now_ms~ : UInt64 = 0UL,
+  f : (FastObjectRef) -> Unit,
+) -> Int32 {
+  guard self.find_track(track) is Some(tid) else { return 0 }
+  guard self.tracks.get(tid.key) is Some(hub) else { return 0 }
+  if !hub.cache.has_keyframe() {
+    return 0
+  }
+  let mut count = 0
+  ignore(
+    hub.cache.each_latest_keyframe_group(fn(cached) {
+      count += 1
+      let fast_obj : FastObjectRef = {
+        track_id: tid,
+        delivery: if cached.is_datagram {
+          @wire.Datagram
+        } else {
+          @wire.Subgroup
+        },
+        group_id: cached.group_id,
+        subgroup_id: cached.subgroup_id,
+        object_id: cached.object_id,
+        priority: cached.priority,
+        default_priority: false,
+        status: @wire.obj_status_normal,
+        subgroup_first_object: cached.subgroup_first_object,
+        subgroup_end_of_group: false,
+        meta: cached.meta,
+        raw_props: cached.raw_props[:],
+        payload_len: cached.payload.length(),
+        offset: 0,
+        payload: cached.payload[:],
+        arrival_ms: now_ms,
+      }
+      f(fast_obj)
+    }),
+  )
+  count
 }
 
 ///|
@@ -1809,6 +1925,7 @@ pub fn RelayEngine::on_object_chunk(
   pub_peer : PeerId,
   chunk : @wire.ObjectChunk,
   now_ms : UInt64,
+  on_ingested~ : (@wire.FullTrackName, FastObjectRef) -> Unit = (_, _) => (),
 ) -> Int32 {
   guard self.peers.get(pub_peer.key) is Some(peer_state) else { return 0 }
   let tid = peer_state.lookup_rx_track(chunk.track_alias)
@@ -1881,6 +1998,7 @@ pub fn RelayEngine::on_object_chunk(
     payload: chunk.data,
     arrival_ms: now_ms,
   }
+  on_ingested(hub.full_name, obj)
   self.dispatch_object_piece(tid, hub, obj, now_ms)
 }
 

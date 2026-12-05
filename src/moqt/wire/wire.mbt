@@ -393,8 +393,8 @@ pub let group_order_ascending : Byte = b'\x01'
 pub let group_order_descending : Byte = b'\x02'
 
 ///|
-/// Structural limits defined by draft-23.
-pub let max_varint : UInt64 = 0x3FFF_FFFF_FFFF_FFFFUL
+/// Structural limits defined by draft-23 (§8.1 `vi64` spans the full 64-bit unsigned range).
+pub let max_varint : UInt64 = 0xFFFF_FFFF_FFFF_FFFFUL
 
 ///|
 pub let max_namespace_fields : Int32 = 32
@@ -612,31 +612,204 @@ pub fn ControlMsg::request_id(self : ControlMsg) -> UInt64? {
 // ---------------------------------------------------------------------------
 
 ///|
-/// Write `v` as a QUIC varint. Raises instead of truncating values above 2^62 - 1.
-pub fn write_varint(buf : Buffer, v : UInt64) -> Unit raise WireError {
-  if v > max_varint {
-    raise WireError(err_internal_error, "value exceeds 2^62-1")
-  }
-  @quic.write(buf, v)
-}
-
-///|
-pub fn decode_varint(view : BytesView) -> (UInt64, Int32)? {
-  @quic.decode(view)
-}
-
-///|
-/// Encoded size of a varint (1, 2, 4 or 8 bytes); 0 for values above 2^62 - 1.
-pub fn varint_size(v : UInt64) -> Int32 {
-  if v > max_varint {
-    0
+/// Write `v` using MOQT `draft-23` §8.1 `vi64` variable-length integer encoding directly into
+/// `dst` at `off`, returning the updated offset with zero heap allocations.
+pub fn put_varint_into(
+  dst : FixedArray[Byte],
+  off : Int32,
+  v : UInt64,
+) -> Int32 {
+  if v <= 0x7FUL {
+    dst[off] = v.to_byte()
+    off + 1
+  } else if v <= 0x3FFFUL {
+    dst[off] = (0x80UL | (v >> 8)).to_byte()
+    dst[off + 1] = v.to_byte()
+    off + 2
+  } else if v <= 0x1F_FFFFUL {
+    dst[off] = (0xC0UL | (v >> 16)).to_byte()
+    dst[off + 1] = (v >> 8).to_byte()
+    dst[off + 2] = v.to_byte()
+    off + 3
+  } else if v <= 0x0FFF_FFFFUL {
+    dst[off] = (0xE0UL | (v >> 24)).to_byte()
+    dst[off + 1] = (v >> 16).to_byte()
+    dst[off + 2] = (v >> 8).to_byte()
+    dst[off + 3] = v.to_byte()
+    off + 4
+  } else if v <= 0x07_FFFF_FFFFUL {
+    dst[off] = (0xF0UL | (v >> 32)).to_byte()
+    dst[off + 1] = (v >> 24).to_byte()
+    dst[off + 2] = (v >> 16).to_byte()
+    dst[off + 3] = (v >> 8).to_byte()
+    dst[off + 4] = v.to_byte()
+    off + 5
+  } else if v <= 0x03FF_FFFF_FFFFUL {
+    dst[off] = (0xF8UL | (v >> 40)).to_byte()
+    dst[off + 1] = (v >> 32).to_byte()
+    dst[off + 2] = (v >> 24).to_byte()
+    dst[off + 3] = (v >> 16).to_byte()
+    dst[off + 4] = (v >> 8).to_byte()
+    dst[off + 5] = v.to_byte()
+    off + 6
+  } else if v <= 0x01_FFFF_FFFF_FFFFUL {
+    dst[off] = (0xFCUL | (v >> 48)).to_byte()
+    dst[off + 1] = (v >> 40).to_byte()
+    dst[off + 2] = (v >> 32).to_byte()
+    dst[off + 3] = (v >> 24).to_byte()
+    dst[off + 4] = (v >> 16).to_byte()
+    dst[off + 5] = (v >> 8).to_byte()
+    dst[off + 6] = v.to_byte()
+    off + 7
+  } else if v <= 0x00FF_FFFF_FFFF_FFFFUL {
+    dst[off] = b'\xFE'
+    dst[off + 1] = (v >> 48).to_byte()
+    dst[off + 2] = (v >> 40).to_byte()
+    dst[off + 3] = (v >> 32).to_byte()
+    dst[off + 4] = (v >> 24).to_byte()
+    dst[off + 5] = (v >> 16).to_byte()
+    dst[off + 6] = (v >> 8).to_byte()
+    dst[off + 7] = v.to_byte()
+    off + 8
   } else {
-    @quic.size(v)
+    dst[off] = b'\xFF'
+    dst[off + 1] = (v >> 56).to_byte()
+    dst[off + 2] = (v >> 48).to_byte()
+    dst[off + 3] = (v >> 40).to_byte()
+    dst[off + 4] = (v >> 32).to_byte()
+    dst[off + 5] = (v >> 24).to_byte()
+    dst[off + 6] = (v >> 16).to_byte()
+    dst[off + 7] = (v >> 8).to_byte()
+    dst[off + 8] = v.to_byte()
+    off + 9
   }
 }
 
 ///|
-fn write_len_bytes(buf : Buffer, b : BytesView) -> Unit raise WireError {
+/// Write `v` using MOQT `draft-23` §8.1 `vi64` variable-length integer encoding (1..9 bytes,
+/// leading-ones unary length prefix, full 64-bit unsigned range `0..2^64-1`).
+pub fn write_varint(buf : Buffer, v : UInt64) -> Unit {
+  if v <= 0x7FUL {
+    buf.write_byte(v.to_byte())
+  } else if v <= 0x3FFFUL {
+    buf.write_byte((0x80UL | (v >> 8)).to_byte())
+    buf.write_byte(v.to_byte())
+  } else if v <= 0x1F_FFFFUL {
+    buf.write_byte((0xC0UL | (v >> 16)).to_byte())
+    buf.write_byte((v >> 8).to_byte())
+    buf.write_byte(v.to_byte())
+  } else if v <= 0x0FFF_FFFFUL {
+    buf.write_byte((0xE0UL | (v >> 24)).to_byte())
+    buf.write_byte((v >> 16).to_byte())
+    buf.write_byte((v >> 8).to_byte())
+    buf.write_byte(v.to_byte())
+  } else if v <= 0x07_FFFF_FFFFUL {
+    buf.write_byte((0xF0UL | (v >> 32)).to_byte())
+    buf.write_byte((v >> 24).to_byte())
+    buf.write_byte((v >> 16).to_byte())
+    buf.write_byte((v >> 8).to_byte())
+    buf.write_byte(v.to_byte())
+  } else if v <= 0x03FF_FFFF_FFFFUL {
+    buf.write_byte((0xF8UL | (v >> 40)).to_byte())
+    buf.write_byte((v >> 32).to_byte())
+    buf.write_byte((v >> 24).to_byte())
+    buf.write_byte((v >> 16).to_byte())
+    buf.write_byte((v >> 8).to_byte())
+    buf.write_byte(v.to_byte())
+  } else if v <= 0x01_FFFF_FFFF_FFFFUL {
+    buf.write_byte((0xFCUL | (v >> 48)).to_byte())
+    buf.write_byte((v >> 40).to_byte())
+    buf.write_byte((v >> 32).to_byte())
+    buf.write_byte((v >> 24).to_byte())
+    buf.write_byte((v >> 16).to_byte())
+    buf.write_byte((v >> 8).to_byte())
+    buf.write_byte(v.to_byte())
+  } else if v <= 0x00FF_FFFF_FFFF_FFFFUL {
+    buf.write_byte(b'\xFE')
+    buf.write_byte((v >> 48).to_byte())
+    buf.write_byte((v >> 40).to_byte())
+    buf.write_byte((v >> 32).to_byte())
+    buf.write_byte((v >> 24).to_byte())
+    buf.write_byte((v >> 16).to_byte())
+    buf.write_byte((v >> 8).to_byte())
+    buf.write_byte(v.to_byte())
+  } else {
+    buf.write_byte(b'\xFF')
+    buf.write_byte((v >> 56).to_byte())
+    buf.write_byte((v >> 48).to_byte())
+    buf.write_byte((v >> 40).to_byte())
+    buf.write_byte((v >> 32).to_byte())
+    buf.write_byte((v >> 24).to_byte())
+    buf.write_byte((v >> 16).to_byte())
+    buf.write_byte((v >> 8).to_byte())
+    buf.write_byte(v.to_byte())
+  }
+}
+
+///|
+/// Decode one MOQT `draft-23` §8.1 `vi64` variable-length integer (including valid non-minimal
+/// encodings such as `0x8000` or `0xc00000` for `0`). Returns `None` if `view` is truncated.
+pub fn decode_varint(view : BytesView) -> (UInt64, Int32)? {
+  if view.length() == 0 {
+    return None
+  }
+  let b0 = view.unsafe_get(0).to_int()
+  if (b0 & 0x80) == 0 {
+    return Some((b0.to_uint64(), 1))
+  }
+  let (total_len, mask) = if (b0 & 0xC0) == 0x80 {
+    (2, 0x3F)
+  } else if (b0 & 0xE0) == 0xC0 {
+    (3, 0x1F)
+  } else if (b0 & 0xF0) == 0xE0 {
+    (4, 0x0F)
+  } else if (b0 & 0xF8) == 0xF0 {
+    (5, 0x07)
+  } else if (b0 & 0xFC) == 0xF8 {
+    (6, 0x03)
+  } else if (b0 & 0xFE) == 0xFC {
+    (7, 0x01)
+  } else if b0 == 0xFE {
+    (8, 0x00)
+  } else {
+    (9, 0x00)
+  }
+  if view.length() < total_len {
+    return None
+  }
+  let mut acc = (b0 & mask).to_uint64()
+  for i = 1; i < total_len; i = i + 1 {
+    acc = (acc << 8) | view.unsafe_get(i).to_uint64()
+  }
+  Some((acc, total_len))
+}
+
+///|
+/// Minimal encoded byte length of a `draft-23` §8.1 `vi64` (1..9 bytes).
+pub fn varint_size(v : UInt64) -> Int32 {
+  if v <= 0x7FUL {
+    1
+  } else if v <= 0x3FFFUL {
+    2
+  } else if v <= 0x1F_FFFFUL {
+    3
+  } else if v <= 0x0FFF_FFFFUL {
+    4
+  } else if v <= 0x07_FFFF_FFFFUL {
+    5
+  } else if v <= 0x03FF_FFFF_FFFFUL {
+    6
+  } else if v <= 0x01_FFFF_FFFF_FFFFUL {
+    7
+  } else if v <= 0x00FF_FFFF_FFFF_FFFFUL {
+    8
+  } else {
+    9
+  }
+}
+
+///|
+fn write_len_bytes(buf : Buffer, b : BytesView) -> Unit {
   write_varint(buf, b.length().to_uint64())
   buf.write_bytesview(b)
 }
@@ -827,10 +1000,10 @@ pub fn encode_kvps(
   let sorted : Array[KeyValuePair] = Array(capacity=kvps.length())
   for kv in kvps {
     match kv {
-      IntPair(k, v) =>
-        if (k & 1UL) != 0UL || v > max_varint {
+      IntPair(k, _) =>
+        if (k & 1UL) != 0UL {
           raise WireError(
-            err_malformed_key_value, "IntPair requires an even type and a 62-bit value",
+            err_malformed_key_value, "IntPair requires an even type",
           )
         }
       BytesPair(k, b) =>
@@ -1537,8 +1710,8 @@ pub fn ControlReader::feed(
       self.carry.write_bytesview(data[off:])
     }
   }
-  // Header + maximum body is the hard ceiling for buffered bytes.
-  if self.carry.length() > self.max_body + 16 {
+  // Header (up to two 9-byte `vi64`s) + maximum body is the hard ceiling for buffered bytes.
+  if self.carry.length() > self.max_body + 18 {
     raise WireError(
       err_field_length_exceeded, "control message exceeds MAX_CONTROL_MESSAGE_SIZE",
     )

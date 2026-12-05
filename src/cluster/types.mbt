@@ -1,0 +1,649 @@
+///|
+/// Seam 5 (`ClusterDirectory`) core domain models, anti-loop invariants, HRW Rendezvous Hashing,
+/// RFC 4648 Base64 codec, and authenticated binary wire codec for cluster state exchange.
+
+///|
+pub let default_max_hops : Byte = b'\x04'
+
+///|
+pub let default_lease_ttl_ms : UInt64 = 10_000UL
+
+///|
+pub let default_max_nodes : Int32 = 1024
+
+///|
+pub let default_max_routes : Int32 = 16_384
+
+///|
+let record_magic_node : UInt16 = 0x4C4E // "LN"
+
+///|
+let record_magic_route : UInt16 = 0x4C52 // "LR"
+
+///|
+let max_uri_bytes : Int32 = 1024
+
+///|
+#derive(Eq, Debug)
+pub(all) suberror ClusterError {
+  InvalidConfig(String)
+  CapacityExceeded(String)
+  WireMalformed(String)
+  AuthFailed(String)
+  IoFailure(String)
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) enum NodeStatus {
+  Healthy
+  Draining
+  Dead
+}
+
+///|
+pub fn NodeStatus::to_byte(self : NodeStatus) -> Byte {
+  match self {
+    Healthy => b'\x01'
+    Draining => b'\x02'
+    Dead => b'\x03'
+  }
+}
+
+///|
+pub fn NodeStatus::from_byte(b : Byte) -> NodeStatus? {
+  match b {
+    b'\x01' => Some(Healthy)
+    b'\x02' => Some(Draining)
+    b'\x03' => Some(Dead)
+    _ => None
+  }
+}
+
+///|
+/// Cluster-wide node descriptor advertising both client-facing ingress (`public_uri`, used in
+/// `GOAWAY(new_session_uri)`) and inter-node Raw QUIC mTLS mesh endpoint (`mesh_addr`).
+#derive(Eq, Debug)
+pub(all) struct NodeRecord {
+  node_id : UInt16
+  public_uri : String
+  mesh_addr : String
+  worker_count : Byte
+  status : NodeStatus
+  revision : UInt64
+  lease_until_ms : UInt64
+}
+
+///|
+/// Origin announcement for an active MOQT namespace prefix published on `origin_node`.
+#derive(Eq, Debug)
+pub(all) struct RouteOrigin {
+  namespace_prefix : @wire.TrackNamespace
+  origin_node : UInt16
+  hop_count : Byte
+  revision : UInt64
+  lease_until_ms : UInt64
+}
+
+///|
+/// Compact incremental change pushed from Worker 0's control coroutine to sibling workers.
+#derive(Eq, Debug)
+pub(all) enum ClusterDelta {
+  NodeChanged(NodeRecord)
+  NodeExpired(UInt16)
+  RoutePublished(RouteOrigin)
+  RouteWithdrawn(
+    namespace_prefix~ : @wire.TrackNamespace,
+    origin_node~ : UInt16,
+  )
+}
+
+///|
+/// Constant-time byte comparison mitigating timing side channels on HMAC tags.
+pub fn ct_bytes_eq(a : BytesView, b : BytesView) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut diff : UInt32 = 0U
+  for i = 0; i < a.length(); i = i + 1 {
+    diff = diff | (a.unsafe_get(i).to_uint() ^ b.unsafe_get(i).to_uint())
+  }
+  diff == 0U
+}
+
+///|
+/// Compute 32-byte `HMAC-SHA256(key, data)`.
+pub fn hmac_sha256(key : BytesView, data : BytesView) -> Bytes {
+  @hmac.mac(key, data, fn() { @sha2.Hasher::new(kind=Sha256) })
+}
+
+///|
+/// Derive a 32-byte domain-separated subkey using `HMAC-SHA256(master, domain)`.
+pub fn derive_subkey(master : BytesView, domain : BytesView) -> Bytes {
+  hmac_sha256(master, domain)
+}
+
+///|
+fn splitmix64(x0 : UInt64) -> UInt64 {
+  let mut z = x0 + 0x9E37_79B9_7F4A_7C15UL
+  z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9UL
+  z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBUL
+  z ^ (z >> 31)
+}
+
+///|
+fn hash_bytes64(seed : UInt64, v : BytesView) -> UInt64 {
+  let mut h = seed ^ 0xCBF2_9CE4_8422_2325UL
+  for i = 0; i < v.length(); i = i + 1 {
+    h = (h ^ v.unsafe_get(i).to_uint64()) * 0x0000_0100_0000_01B3UL
+  }
+  splitmix64(h)
+}
+
+///|
+/// Compute a deterministic 64-bit hash of a `TrackNamespace`.
+pub fn hash_namespace(ns : @wire.TrackNamespace) -> UInt64 {
+  let mut h = 0x517C_C1B7_2722_0A95UL
+  for i = 0; i < ns.parts.length(); i = i + 1 {
+    h = hash_bytes64(h, ns.parts[i][:])
+    h = splitmix64(h ^ 0xFFUL)
+  }
+  h
+}
+
+///|
+/// Compute a deterministic 64-bit hash of a `FullTrackName`.
+pub fn hash_full_track(track : @wire.FullTrackName) -> UInt64 {
+  let h0 = hash_namespace(track.track_ns)
+  hash_bytes64(h0, track.name[:])
+}
+
+///|
+/// Select the single rendezvous worker (`0 .. worker_count - 1`) responsible for pulling `track`
+/// across nodes via Highest Random Weight (HRW) Rendezvous Hashing (§4.1.4).
+pub fn select_rendezvous_worker(
+  track : @wire.FullTrackName,
+  worker_count : Byte,
+) -> Byte {
+  let n = worker_count.to_int()
+  if n <= 1 {
+    return b'\x00'
+  }
+  let base = hash_full_track(track)
+  let mut best_slot = 0
+  let mut best_score = 0UL
+  for w = 0; w < n; w = w + 1 {
+    let score = splitmix64(base ^ (w.to_uint64() * 0x9E37_79B9_7F4A_7C15UL))
+    if w == 0 || score > best_score {
+      best_score = score
+      best_slot = w
+    }
+  }
+  best_slot.to_byte()
+}
+
+///|
+/// Pick a healthy replacement node's `public_uri` via HRW Rendezvous Hashing when `draining_node`
+/// initiates `GOAWAY` graceful drain (§7.2), spreading migrating clients evenly across survivors.
+pub fn select_migration_target(
+  nodes : ArrayView[NodeRecord],
+  draining_node : UInt16,
+  session_seed : UInt64,
+  now_ms : UInt64,
+) -> String? {
+  let mut best_uri : String? = None
+  let mut best_score = 0UL
+  for i = 0; i < nodes.length(); i = i + 1 {
+    let nd = nodes[i]
+    if nd.node_id == draining_node ||
+      nd.status != Healthy ||
+      nd.public_uri.is_empty() ||
+      (nd.lease_until_ms > 0UL && nd.lease_until_ms <= now_ms) {
+      continue
+    }
+    let score = splitmix64(session_seed ^ nd.node_id.to_uint64())
+    if best_uri is None || score > best_score {
+      best_score = score
+      best_uri = Some(nd.public_uri)
+    }
+  }
+  best_uri
+}
+
+///|
+/// Enforce inter-node loop prevention (`OriginNodeId != local_node` and `hop_count < max_hops`).
+pub fn can_accept_cascade_route(
+  local_node : UInt16,
+  origin_node : UInt16,
+  hop_count : Byte,
+  max_hops~ : Byte = default_max_hops,
+) -> Bool {
+  if origin_node == 0 || origin_node == local_node {
+    return false
+  }
+  hop_count.to_int() < max_hops.to_int()
+}
+
+///|
+/// Check whether `prefix` is a tuple-level prefix of `target_ns`.
+pub fn namespace_is_prefix(
+  prefix : @wire.TrackNamespace,
+  target_ns : @wire.TrackNamespace,
+) -> Bool {
+  if prefix.parts.length() > target_ns.parts.length() {
+    return false
+  }
+  for i = 0; i < prefix.parts.length(); i = i + 1 {
+    if prefix.parts[i] != target_ns.parts[i] {
+      return false
+    }
+  }
+  true
+}
+
+// ---------------------------------------------------------------------------
+// Standard RFC 4648 Base64 codec (used by etcd v3 HTTP JSON gRPC-Gateway)
+// ---------------------------------------------------------------------------
+
+///|
+let b64_alphabet : Bytes = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+///|
+pub fn base64_encode(src : BytesView) -> String {
+  let n = src.length()
+  if n == 0 {
+    return ""
+  }
+  let sb = StringBuilder::StringBuilder(capacity=(n + 2) / 3 * 4)
+  let mut i = 0
+  while i + 3 <= n {
+    let b0 = src.unsafe_get(i).to_int()
+    let b1 = src.unsafe_get(i + 1).to_int()
+    let b2 = src.unsafe_get(i + 2).to_int()
+    let triple = (b0 << 16) | (b1 << 8) | b2
+    sb.write_char(
+      b64_alphabet.unsafe_get((triple >> 18) & 0x3F).to_int().unsafe_to_char(),
+    )
+    sb.write_char(
+      b64_alphabet.unsafe_get((triple >> 12) & 0x3F).to_int().unsafe_to_char(),
+    )
+    sb.write_char(
+      b64_alphabet.unsafe_get((triple >> 6) & 0x3F).to_int().unsafe_to_char(),
+    )
+    sb.write_char(
+      b64_alphabet.unsafe_get(triple & 0x3F).to_int().unsafe_to_char(),
+    )
+    i += 3
+  }
+  let rem = n - i
+  if rem == 1 {
+    let b0 = src.unsafe_get(i).to_int()
+    sb.write_char(
+      b64_alphabet.unsafe_get((b0 >> 2) & 0x3F).to_int().unsafe_to_char(),
+    )
+    sb.write_char(
+      b64_alphabet.unsafe_get((b0 & 0x03) << 4).to_int().unsafe_to_char(),
+    )
+    sb.write_char('=')
+    sb.write_char('=')
+  } else if rem == 2 {
+    let b0 = src.unsafe_get(i).to_int()
+    let b1 = src.unsafe_get(i + 1).to_int()
+    let pair = (b0 << 8) | b1
+    sb.write_char(
+      b64_alphabet.unsafe_get((pair >> 10) & 0x3F).to_int().unsafe_to_char(),
+    )
+    sb.write_char(
+      b64_alphabet.unsafe_get((pair >> 4) & 0x3F).to_int().unsafe_to_char(),
+    )
+    sb.write_char(
+      b64_alphabet.unsafe_get((pair & 0x0F) << 2).to_int().unsafe_to_char(),
+    )
+    sb.write_char('=')
+  }
+  sb.to_string()
+}
+
+///|
+fn b64_val(c : Int32) -> Int32 {
+  if c >= 65 && c <= 90 {
+    c - 65
+  } else if c >= 97 && c <= 122 {
+    c - 71
+  } else if c >= 48 && c <= 57 {
+    c + 4
+  } else if c == 43 {
+    62
+  } else if c == 47 {
+    63
+  } else {
+    -1
+  }
+}
+
+///|
+pub fn base64_decode(s : StringView) -> Bytes raise ClusterError {
+  if s.length() == 0 {
+    return b""
+  }
+  let clean : Array[Int32] = Array(capacity=s.length())
+  for ch in s {
+    let code = ch.to_int()
+    if code == 32 || code == 10 || code == 13 || code == 9 {
+      continue
+    }
+    clean.push(code)
+  }
+  let n = clean.length()
+  if n == 0 {
+    return b""
+  }
+  if n % 4 != 0 {
+    raise WireMalformed("base64 length is not a multiple of 4")
+  }
+  let buf = Buffer(capacity=n / 4 * 3)
+  let mut i = 0
+  while i < n {
+    let c0 = clean[i]
+    let c1 = clean[i + 1]
+    let c2 = clean[i + 2]
+    let c3 = clean[i + 3]
+    let v0 = b64_val(c0)
+    let v1 = b64_val(c1)
+    if v0 < 0 || v1 < 0 {
+      raise WireMalformed("invalid base64 character")
+    }
+    if c2 == 61 {
+      if c3 != 61 || i + 4 != n {
+        raise WireMalformed("invalid base64 '=' padding")
+      }
+      buf.write_byte(((v0 << 2) | (v1 >> 4)).to_byte())
+    } else if c3 == 61 {
+      if i + 4 != n {
+        raise WireMalformed("invalid base64 '=' padding")
+      }
+      let v2 = b64_val(c2)
+      if v2 < 0 {
+        raise WireMalformed("invalid base64 character")
+      }
+      buf.write_byte(((v0 << 2) | (v1 >> 4)).to_byte())
+      buf.write_byte((((v1 & 0x0F) << 4) | (v2 >> 2)).to_byte())
+    } else {
+      let v2 = b64_val(c2)
+      let v3 = b64_val(c3)
+      if v2 < 0 || v3 < 0 {
+        raise WireMalformed("invalid base64 character")
+      }
+      buf.write_byte(((v0 << 2) | (v1 >> 4)).to_byte())
+      buf.write_byte((((v1 & 0x0F) << 4) | (v2 >> 2)).to_byte())
+      buf.write_byte((((v2 & 0x03) << 6) | v3).to_byte())
+    }
+    i += 4
+  }
+  buf.to_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Compact binary serialization for NodeRecord and RouteOrigin
+// ---------------------------------------------------------------------------
+
+///|
+fn write_u16_be(buf : Buffer, v : UInt16) -> Unit {
+  let u = v.to_uint()
+  buf.write_byte(((u >> 8) & 0xFFU).to_byte())
+  buf.write_byte((u & 0xFFU).to_byte())
+}
+
+///|
+fn write_u64_be(buf : Buffer, v : UInt64) -> Unit {
+  for shift = 56; shift >= 0; shift = shift - 8 {
+    buf.write_byte(((v >> shift) & 0xFFUL).to_byte())
+  }
+}
+
+///|
+fn read_u16_be(v : BytesView, off : Int32) -> UInt16 raise ClusterError {
+  if off < 0 || v.length() - off < 2 {
+    raise WireMalformed("truncated u16")
+  }
+  let hi = v.unsafe_get(off).to_uint()
+  let lo = v.unsafe_get(off + 1).to_uint()
+  ((hi << 8) | lo).to_uint16()
+}
+
+///|
+fn read_u64_be(v : BytesView, off : Int32) -> UInt64 raise ClusterError {
+  if off < 0 || v.length() - off < 8 {
+    raise WireMalformed("truncated u64")
+  }
+  let mut acc = 0UL
+  for i = 0; i < 8; i = i + 1 {
+    acc = (acc << 8) | v.unsafe_get(off + i).to_uint64()
+  }
+  acc
+}
+
+///|
+pub fn string_to_utf8_bytes(s : String) -> Bytes {
+  let buf = Buffer(capacity=s.length())
+  buf.write_string_utf8(s[:])
+  buf.to_bytes()
+}
+
+///|
+/// Strict RFC 3629 UTF-8 decoder rejecting overlong encodings, UTF-16 surrogates,
+/// and code points above `U+10FFFF`.
+pub fn decode_utf8_strict(v : BytesView) -> String raise ClusterError {
+  let sb = StringBuilder::StringBuilder(capacity=v.length())
+  let n = v.length()
+  let mut i = 0
+  while i < n {
+    let b0 = v.unsafe_get(i).to_int()
+    if b0 < 0x80 {
+      sb.write_char(b0.unsafe_to_char())
+      i += 1
+    } else if (b0 & 0xE0) == 0xC0 {
+      if i + 1 >= n {
+        raise WireMalformed("truncated utf-8 sequence")
+      }
+      let b1 = v.unsafe_get(i + 1).to_int()
+      if (b1 & 0xC0) != 0x80 {
+        raise WireMalformed("invalid utf-8 continuation")
+      }
+      let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      if cp < 0x80 {
+        raise WireMalformed("overlong 2-byte utf-8 sequence")
+      }
+      sb.write_char(cp.unsafe_to_char())
+      i += 2
+    } else if (b0 & 0xF0) == 0xE0 {
+      if i + 2 >= n {
+        raise WireMalformed("truncated utf-8 sequence")
+      }
+      let b1 = v.unsafe_get(i + 1).to_int()
+      let b2 = v.unsafe_get(i + 2).to_int()
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+        raise WireMalformed("invalid utf-8 continuation")
+      }
+      let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if cp < 0x800 {
+        raise WireMalformed("overlong 3-byte utf-8 sequence")
+      }
+      if cp >= 0xD800 && cp <= 0xDFFF {
+        raise WireMalformed("utf-8 surrogate code point forbidden")
+      }
+      sb.write_char(cp.unsafe_to_char())
+      i += 3
+    } else if (b0 & 0xF8) == 0xF0 {
+      if i + 3 >= n {
+        raise WireMalformed("truncated utf-8 sequence")
+      }
+      let b1 = v.unsafe_get(i + 1).to_int()
+      let b2 = v.unsafe_get(i + 2).to_int()
+      let b3 = v.unsafe_get(i + 3).to_int()
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+        raise WireMalformed("invalid utf-8 continuation")
+      }
+      let cp = ((b0 & 0x07) << 18) |
+        ((b1 & 0x3F) << 12) |
+        ((b2 & 0x3F) << 6) |
+        (b3 & 0x3F)
+      if cp < 0x10000 || cp > 0x10FFFF {
+        raise WireMalformed("invalid 4-byte utf-8 code point")
+      }
+      sb.write_char(cp.unsafe_to_char())
+      i += 4
+    } else {
+      raise WireMalformed("invalid utf-8 lead byte")
+    }
+  }
+  sb.to_string()
+}
+
+///|
+pub fn encode_node_record(rec : NodeRecord) -> Bytes raise ClusterError {
+  let pub_b = string_to_utf8_bytes(rec.public_uri)
+  let mesh_b = string_to_utf8_bytes(rec.mesh_addr)
+  if pub_b.length() > max_uri_bytes || mesh_b.length() > max_uri_bytes {
+    raise InvalidConfig("node URI or mesh address exceeds 1024 bytes")
+  }
+  let buf = Buffer(capacity=26 + pub_b.length() + mesh_b.length())
+  write_u16_be(buf, record_magic_node)
+  write_u16_be(buf, rec.node_id)
+  buf.write_byte(rec.worker_count)
+  buf.write_byte(rec.status.to_byte())
+  write_u64_be(buf, rec.revision)
+  write_u64_be(buf, rec.lease_until_ms)
+  write_u16_be(buf, pub_b.length().to_uint16())
+  buf.write_bytesview(pub_b[:])
+  write_u16_be(buf, mesh_b.length().to_uint16())
+  buf.write_bytesview(mesh_b[:])
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_node_record(raw : BytesView) -> NodeRecord raise ClusterError {
+  if raw.length() < 26 {
+    raise WireMalformed("NodeRecord shorter than 26 bytes")
+  }
+  if read_u16_be(raw, 0) != record_magic_node {
+    raise WireMalformed("NodeRecord magic mismatch")
+  }
+  let node_id = read_u16_be(raw, 2)
+  let worker_count = raw.unsafe_get(4)
+  guard NodeStatus::from_byte(raw.unsafe_get(5)) is Some(status) else {
+    raise WireMalformed("invalid NodeStatus byte")
+  }
+  let revision = read_u64_be(raw, 6)
+  let lease_until_ms = read_u64_be(raw, 14)
+  let pub_len = read_u16_be(raw, 22).to_int()
+  if pub_len > max_uri_bytes || 24 + pub_len + 2 > raw.length() {
+    raise WireMalformed("NodeRecord public_uri length out of bounds")
+  }
+  let public_uri = decode_utf8_strict(raw[24:24 + pub_len])
+  let mesh_off = 24 + pub_len
+  let mesh_len = read_u16_be(raw, mesh_off).to_int()
+  if mesh_len > max_uri_bytes || mesh_off + 2 + mesh_len != raw.length() {
+    raise WireMalformed("NodeRecord mesh_addr length out of bounds")
+  }
+  let mesh_addr = decode_utf8_strict(raw[mesh_off + 2:mesh_off + 2 + mesh_len])
+  {
+    node_id,
+    public_uri,
+    mesh_addr,
+    worker_count,
+    status,
+    revision,
+    lease_until_ms,
+  }
+}
+
+///|
+pub fn encode_route_origin(rt : RouteOrigin) -> Bytes raise ClusterError {
+  if rt.namespace_prefix.parts.length() > 32 {
+    raise InvalidConfig("TrackNamespace exceeds 32 parts")
+  }
+  let buf = Buffer(capacity=64)
+  write_u16_be(buf, record_magic_route)
+  write_u16_be(buf, rt.origin_node)
+  buf.write_byte(rt.hop_count)
+  buf.write_byte(rt.namespace_prefix.parts.length().to_byte())
+  write_u64_be(buf, rt.revision)
+  write_u64_be(buf, rt.lease_until_ms)
+  let mut total_ns = 0
+  for i = 0; i < rt.namespace_prefix.parts.length(); i = i + 1 {
+    let p = rt.namespace_prefix.parts[i]
+    if p.is_empty() || total_ns + p.length() > 4096 {
+      raise InvalidConfig("invalid TrackNamespace tuple length")
+    }
+    total_ns += p.length()
+    write_u16_be(buf, p.length().to_uint16())
+    buf.write_bytesview(p[:])
+  }
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_route_origin(raw : BytesView) -> RouteOrigin raise ClusterError {
+  if raw.length() < 22 {
+    raise WireMalformed("RouteOrigin shorter than 22 bytes")
+  }
+  if read_u16_be(raw, 0) != record_magic_route {
+    raise WireMalformed("RouteOrigin magic mismatch")
+  }
+  let origin_node = read_u16_be(raw, 2)
+  let hop_count = raw.unsafe_get(4)
+  let part_cnt = raw.unsafe_get(5).to_int()
+  if part_cnt > 32 {
+    raise WireMalformed("RouteOrigin namespace exceeds 32 tuples")
+  }
+  let revision = read_u64_be(raw, 6)
+  let lease_until_ms = read_u64_be(raw, 14)
+  let parts : Array[Bytes] = Array(capacity=part_cnt)
+  let mut off = 22
+  let mut total_ns = 0
+  for i = 0; i < part_cnt; i = i + 1 {
+    let plen = read_u16_be(raw, off).to_int()
+    off += 2
+    if plen <= 0 || total_ns + plen > 4096 || off + plen > raw.length() {
+      raise WireMalformed("RouteOrigin tuple out of bounds")
+    }
+    total_ns += plen
+    parts.push(raw[off:off + plen].to_owned())
+    off += plen
+  }
+  if off != raw.length() {
+    raise WireMalformed("RouteOrigin trailing garbage bytes")
+  }
+  {
+    namespace_prefix: { parts, },
+    origin_node,
+    hop_count,
+    revision,
+    lease_until_ms,
+  }
+}
+
+///|
+/// Build a canonical ASCII key string for `(namespace_prefix, origin_node)` inside KV stores.
+pub fn route_kv_suffix(
+  ns : @wire.TrackNamespace,
+  origin_node : UInt16,
+) -> String {
+  let hex_chars = b"0123456789abcdef"
+  let sb = StringBuilder::StringBuilder(capacity=32)
+  for i = 0; i < ns.parts.length(); i = i + 1 {
+    if i > 0 {
+      sb.write_char('.')
+    }
+    let p = ns.parts[i]
+    for j = 0; j < p.length(); j = j + 1 {
+      let b = p.unsafe_get(j).to_int()
+      sb.write_char(hex_chars.unsafe_get(b >> 4).to_int().unsafe_to_char())
+      sb.write_char(hex_chars.unsafe_get(b & 0x0F).to_int().unsafe_to_char())
+    }
+  }
+  sb.write_char('@')
+  sb.write_string(origin_node.to_string())
+  sb.to_string()
+}

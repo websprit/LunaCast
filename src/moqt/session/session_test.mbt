@@ -121,6 +121,17 @@ test "subscribe, data, update, PUBLISH_DONE and bidirectional close" {
   cli.on_uni_stream_data(7UL, b""[:], true, noop)
   assert_eq(got, [b"idr", b"p"])
   assert_eq(cli.take_events(), [
+    SubgroupHeaderReceived(stream_id=7UL, hdr={
+      has_properties: false,
+      subgroup_id_mode: Zero,
+      end_of_group: true,
+      default_priority: false,
+      first_object: true,
+      track_alias: 7UL,
+      group_id: 1UL,
+      subgroup_id: 0UL,
+      priority: b'\x80',
+    }),
     SubgroupFinished(
       stream_id=7UL,
       track_alias=7UL,
@@ -241,12 +252,12 @@ test "unknown Track Alias data is dropped, not fatal (§3.1.3.1)" {
   ignore(cli.take_events())
   ignore(srv.take_events())
   let bytes = subgroup_bytes(99UL, [b"x"])
-  // Header: type 0x58 (2-byte varint), alias 99 (2 bytes), group, priority = 6 bytes.
-  cli.on_uni_stream_data(7UL, bytes[0:5], false, noop)
+  // Header in draft-23 vi64: type 0x58 (1B), alias 99 (1B), group 0 (1B), priority (1B) = 4 bytes.
+  cli.on_uni_stream_data(7UL, bytes[0:3], false, noop)
   assert_eq(cli.take_actions(), [])
-  cli.on_uni_stream_data(7UL, bytes[5:6], false, noop)
+  cli.on_uni_stream_data(7UL, bytes[3:4], false, noop)
   assert_eq(cli.take_actions(), [StopSending(7UL, @wire.reset_cancelled)])
-  cli.on_uni_stream_data(7UL, bytes[6:], false, noop)
+  cli.on_uni_stream_data(7UL, bytes[4:], false, noop)
   cli.on_uni_stream_data(7UL, b""[:], true, noop)
   assert_eq(cli.take_actions(), [ReleaseStream(7UL)])
   assert_eq(cli.dropped_streams(), 1UL)
@@ -365,8 +376,66 @@ test "control and request stream message placement" {
     false,
   )
   assert_eq(s5.state(), Closed(@wire.err_unexpected_message))
-  // Request before SETUP: the stream is reset, the session survives.
-  let s6 = @session.MoqtSession::new(Server)
+  // Request before SETUP (§6.3): buffered by default and replayed once SETUP arrives;
+  // when `buffer_before_setup=false`, the stream is reset while the session survives.
+  let s6_buf = @session.MoqtSession::new(Server)
+  s6_buf.on_bidi_stream_data(
+    0UL,
+    @wire.encode_control_msg(
+      Subscribe(request_id=0UL, track=track(b"v"), params=[]),
+    )[:],
+    false,
+  )
+  assert_eq(s6_buf.take_actions(), [])
+  assert_eq(s6_buf.state(), AwaitingSetup)
+  s6_buf.on_uni_stream_data(
+    2UL,
+    @session.MoqtSession::new(Client).build_setup()[:],
+    false,
+    noop,
+  )
+  assert_eq(s6_buf.state(), Established)
+  assert_eq(s6_buf.take_events().length(), 2) // SetupComplete + RequestReceived
+
+  // Resetting a pre-SETUP buffered stream MUST purge its queued chunks so SETUP never replays it!
+  let s6_rst = @session.MoqtSession::new(Server)
+  s6_rst.on_bidi_stream_data(
+    0UL,
+    @wire.encode_control_msg(
+      Subscribe(request_id=0UL, track=track(b"v"), params=[]),
+    )[:],
+    false,
+  )
+  s6_rst.on_stream_reset(0UL)
+  s6_rst.on_uni_stream_data(
+    2UL,
+    @session.MoqtSession::new(Client).build_setup()[:],
+    false,
+    noop,
+  )
+  assert_eq(s6_rst.state(), Established)
+  assert_eq(s6_rst.take_events().length(), 1) // Only SetupComplete, no ghost RequestReceived!
+
+  // Overflowing pre-SETUP budget on an already-buffered stream MUST purge prior chunks of that stream!
+  let s6_ovf = @session.MoqtSession::new(Server, max_request_buffer_bytes=32)
+  let big_sub = @wire.encode_control_msg(
+    Subscribe(request_id=0UL, track=track(b"v"), params=[]),
+  )
+  s6_ovf.on_bidi_stream_data(0UL, big_sub[:4], false)
+  s6_ovf.on_bidi_stream_data(0UL, Bytes::make(40, b'\x00')[:], true)
+  assert_true(
+    s6_ovf.take_actions().contains(ResetStream(0UL, @wire.reset_excessive_load)),
+  )
+  s6_ovf.on_uni_stream_data(
+    2UL,
+    @session.MoqtSession::new(Client).build_setup()[:],
+    false,
+    noop,
+  )
+  assert_eq(s6_ovf.state(), Established)
+  assert_eq(s6_ovf.take_events().length(), 1) // Only SetupComplete!
+
+  let s6 = @session.MoqtSession::new(Server, buffer_before_setup=false)
   s6.on_bidi_stream_data(
     0UL,
     @wire.encode_control_msg(
@@ -386,21 +455,21 @@ test "request reassembly budget resets the offending stream" {
   let srv = @session.MoqtSession::new(Server, max_request_buffer_bytes=1000)
   handshake(@session.MoqtSession::new(Client), srv)
   ignore(srv.take_actions())
-  // SUBSCRIBE declaring a 60000-byte body, 400 body bytes so far (405 bytes buffered).
+  // SUBSCRIBE declaring a 60000-byte body (3-byte vi64 C0 EA 60), 400 body bytes so far (404B).
   let partial = Buffer()
-  partial.write_bytesview(b"\x03\x80\x00\xEA\x60"[:])
+  partial.write_bytesview(b"\x03\xC0\xEA\x60"[:])
   partial.write_bytesview(Bytes::make(400, b'\x00')[:])
   let p = partial.to_bytes()
   srv.on_bidi_stream_data(0UL, p[:], false)
   srv.on_bidi_stream_data(4UL, p[:], false)
-  assert_eq(srv.request_buffered_bytes(), 810)
+  assert_eq(srv.request_buffered_bytes(), 808)
   srv.on_bidi_stream_data(8UL, p[:], false)
   assert_eq(srv.take_actions(), [
     ResetStream(8UL, @wire.reset_excessive_load),
     StopSending(8UL, @wire.reset_excessive_load),
     ReleaseStream(8UL),
   ])
-  assert_eq(srv.request_buffered_bytes(), 810)
+  assert_eq(srv.request_buffered_bytes(), 808)
   assert_eq(srv.state(), Established)
 }
 

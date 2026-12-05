@@ -1,0 +1,569 @@
+///|
+/// Seam 5: `ClusterDirectory` trait, bounded `ClusterStateStore` delta engine, and zero-hop
+/// `StandaloneDirectory` implementation.
+
+///|
+pub(open) trait ClusterDirectory {
+  async fn register_or_renew_node(
+    Self,
+    NodeRecord,
+    ttl_ms~ : UInt64,
+    now_ms~ : UInt64,
+  ) -> Unit
+  async fn mark_node_draining(Self, UInt16, now_ms~ : UInt64) -> NodeRecord?
+  async fn remove_node(Self, UInt16) -> Unit
+  async fn publish_route(Self, RouteOrigin, ttl_ms~ : UInt64, now_ms~ : UInt64) -> Bool
+  async fn withdraw_route(Self, @wire.TrackNamespace, UInt16) -> Unit
+  async fn sync(Self, now_ms~ : UInt64) -> Array[ClusterDelta]
+  fn healthy_nodes(Self, now_ms~ : UInt64) -> Array[NodeRecord]
+  fn get_node(Self, UInt16, now_ms~ : UInt64) -> NodeRecord?
+  fn lookup_route_origins(
+    Self,
+    @wire.TrackNamespace,
+    exclude_node~ : UInt16,
+    now_ms~ : UInt64,
+  ) -> Array[RouteOrigin]
+  fn pick_goaway_uri(
+    Self,
+    draining_node~ : UInt16,
+    session_seed~ : UInt64,
+    now_ms~ : UInt64,
+  ) -> String?
+}
+
+///|
+/// Bounded local state mirror shared by all four `ClusterDirectory` adapters.
+/// Enforces `max_nodes` and `max_routes`, tracks monotonic revisions, and computes exact
+/// `ClusterDelta` diffs across snapshots or gossip updates.
+pub struct ClusterStateStore {
+  local_node : UInt16
+  max_nodes : Int32
+  max_routes : Int32
+  max_hops : Byte
+  max_pending_deltas : Int32
+  nodes : Array[NodeRecord]
+  routes : Array[RouteOrigin]
+  pending_deltas : Array[ClusterDelta]
+  mut deltas_dropped : UInt64
+  mut next_local_rev : UInt64
+}
+
+///|
+pub fn ClusterStateStore::new(
+  local_node~ : UInt16,
+  max_nodes~ : Int32 = default_max_nodes,
+  max_routes~ : Int32 = default_max_routes,
+  max_hops~ : Byte = default_max_hops,
+  max_pending_deltas~ : Int32 = 4_096,
+) -> ClusterStateStore {
+  {
+    local_node,
+    max_nodes: if max_nodes < 1 {
+      1
+    } else {
+      max_nodes
+    },
+    max_routes: if max_routes < 1 {
+      1
+    } else {
+      max_routes
+    },
+    max_hops,
+    max_pending_deltas: if max_pending_deltas < 16 {
+      16
+    } else {
+      max_pending_deltas
+    },
+    nodes: [],
+    routes: [],
+    pending_deltas: [],
+    deltas_dropped: 0UL,
+    next_local_rev: 1UL,
+  }
+}
+
+///|
+fn ClusterStateStore::push_delta(
+  self : ClusterStateStore,
+  d : ClusterDelta,
+) -> Unit {
+  if self.pending_deltas.length() >= self.max_pending_deltas {
+    self.deltas_dropped += 1UL
+    return
+  }
+  self.pending_deltas.push(d)
+}
+
+///|
+/// Monotonic revision allocator seeded by wall-clock millisecond epoch when `now_ms > 0` so
+/// restarting a node produces strictly greater revisions than prior incarnations!
+pub fn ClusterStateStore::alloc_revision(
+  self : ClusterStateStore,
+  now_ms~ : UInt64 = 0UL,
+) -> UInt64 {
+  if now_ms > 0UL {
+    let epoch_floor = now_ms << 16
+    if self.next_local_rev < epoch_floor {
+      self.next_local_rev = epoch_floor
+    }
+  }
+  let r = self.next_local_rev
+  self.next_local_rev += 1UL
+  r
+}
+
+///|
+pub fn ClusterStateStore::upsert_node(
+  self : ClusterStateStore,
+  rec : NodeRecord,
+) -> Bool raise ClusterError {
+  if rec.node_id == 0 {
+    raise InvalidConfig("node_id 0 is reserved")
+  }
+  for i = 0; i < self.nodes.length(); i = i + 1 {
+    let cur = self.nodes[i]
+    if cur.node_id == rec.node_id {
+      if rec.revision < cur.revision {
+        return false
+      }
+      let changed = cur.status != rec.status ||
+        cur.public_uri != rec.public_uri ||
+        cur.mesh_addr != rec.mesh_addr ||
+        cur.worker_count != rec.worker_count
+      self.nodes[i] = rec
+      if changed {
+        self.push_delta(NodeChanged(rec))
+      }
+      return changed
+    }
+  }
+  if self.nodes.length() >= self.max_nodes {
+    raise CapacityExceeded("ClusterStateStore max_nodes limit reached")
+  }
+  self.nodes.push(rec)
+  self.push_delta(NodeChanged(rec))
+  true
+}
+
+///|
+pub fn ClusterStateStore::delete_node(
+  self : ClusterStateStore,
+  node_id : UInt16,
+  min_revision~ : UInt64 = 0UL,
+) -> Bool {
+  for i = 0; i < self.nodes.length(); i = i + 1 {
+    if self.nodes[i].node_id == node_id {
+      if min_revision > 0UL && min_revision < self.nodes[i].revision {
+        return false
+      }
+      ignore(self.nodes.remove(i))
+      self.push_delta(NodeExpired(node_id))
+      // Also purge routes originated by the dead node.
+      let mut r = 0
+      while r < self.routes.length() {
+        if self.routes[r].origin_node == node_id {
+          let removed = self.routes.remove(r)
+          self.push_delta(
+            RouteWithdrawn(
+              namespace_prefix=removed.namespace_prefix,
+              origin_node=node_id,
+            ),
+          )
+        } else {
+          r += 1
+        }
+      }
+      return true
+    }
+  }
+  false
+}
+
+///|
+pub fn ClusterStateStore::upsert_route(
+  self : ClusterStateStore,
+  rt : RouteOrigin,
+) -> Bool raise ClusterError {
+  if rt.origin_node == 0 {
+    raise InvalidConfig("origin_node 0 is reserved")
+  }
+  if @wire.is_reserved_dot_namespace(rt.namespace_prefix) {
+    return false
+  }
+  if rt.origin_node != self.local_node &&
+    !can_accept_cascade_route(
+      self.local_node,
+      rt.origin_node,
+      rt.hop_count,
+      max_hops=self.max_hops,
+    ) {
+    return false
+  }
+  for i = 0; i < self.routes.length(); i = i + 1 {
+    let cur = self.routes[i]
+    if cur.origin_node == rt.origin_node &&
+      cur.namespace_prefix == rt.namespace_prefix {
+      if rt.revision < cur.revision {
+        return false
+      }
+      let changed = cur.hop_count != rt.hop_count
+      self.routes[i] = rt
+      if changed {
+        self.push_delta(RoutePublished(rt))
+      }
+      return true
+    }
+  }
+  if self.routes.length() >= self.max_routes {
+    raise CapacityExceeded("ClusterStateStore max_routes limit reached")
+  }
+  self.routes.push(rt)
+  self.push_delta(RoutePublished(rt))
+  true
+}
+
+///|
+pub fn ClusterStateStore::delete_route(
+  self : ClusterStateStore,
+  ns : @wire.TrackNamespace,
+  origin_node : UInt16,
+  min_revision~ : UInt64 = 0UL,
+) -> Bool {
+  for i = 0; i < self.routes.length(); i = i + 1 {
+    let r = self.routes[i]
+    if r.origin_node == origin_node && r.namespace_prefix == ns {
+      if min_revision > 0UL && min_revision < r.revision {
+        return false
+      }
+      ignore(self.routes.remove(i))
+      self.push_delta(RouteWithdrawn(namespace_prefix=ns, origin_node~))
+      return true
+    }
+  }
+  false
+}
+
+///|
+pub fn ClusterStateStore::expire_stale(
+  self : ClusterStateStore,
+  now_ms : UInt64,
+) -> Unit {
+  let mut i = 0
+  while i < self.routes.length() {
+    let rt = self.routes[i]
+    if rt.lease_until_ms > 0UL && rt.lease_until_ms <= now_ms {
+      ignore(self.routes.remove(i))
+      self.push_delta(
+        RouteWithdrawn(
+          namespace_prefix=rt.namespace_prefix,
+          origin_node=rt.origin_node,
+        ),
+      )
+    } else {
+      i += 1
+    }
+  }
+  let expired_nodes : Array[UInt16] = []
+  for j = 0; j < self.nodes.length(); j = j + 1 {
+    let nd = self.nodes[j]
+    if nd.lease_until_ms > 0UL && nd.lease_until_ms <= now_ms {
+      expired_nodes.push(nd.node_id)
+    }
+  }
+  for j = 0; j < expired_nodes.length(); j = j + 1 {
+    ignore(self.delete_node(expired_nodes[j]))
+  }
+}
+
+///|
+/// Additive merge for incomplete/truncated scans (never deletes unseen live nodes or routes!).
+pub fn ClusterStateStore::merge_partial_snapshot(
+  self : ClusterStateStore,
+  remote_nodes : Array[NodeRecord],
+  remote_routes : Array[RouteOrigin],
+  now_ms : UInt64,
+) -> Unit raise ClusterError {
+  for i = 0; i < remote_nodes.length(); i = i + 1 {
+    let nd = remote_nodes[i]
+    if nd.lease_until_ms == 0UL || nd.lease_until_ms > now_ms {
+      ignore(self.upsert_node(nd))
+    }
+  }
+  for i = 0; i < remote_routes.length(); i = i + 1 {
+    let rt = remote_routes[i]
+    if rt.lease_until_ms == 0UL || rt.lease_until_ms > now_ms {
+      ignore(self.upsert_route(rt))
+    }
+  }
+}
+
+///|
+/// Reconcile full authoritative KV snapshot in $O(N)$ using hash sets, pruning missing entries
+/// BEFORE upserting replacements so churn near `max_nodes`/`max_routes` never triggers false
+/// `CapacityExceeded`.
+pub fn ClusterStateStore::reconcile_snapshot(
+  self : ClusterStateStore,
+  remote_nodes : Array[NodeRecord],
+  remote_routes : Array[RouteOrigin],
+  now_ms : UInt64,
+) -> Unit raise ClusterError {
+  let seen_nodes : Map[UInt16, Bool] = Map([], capacity=remote_nodes.length())
+  for i = 0; i < remote_nodes.length(); i = i + 1 {
+    let nd = remote_nodes[i]
+    if nd.lease_until_ms == 0UL || nd.lease_until_ms > now_ms {
+      seen_nodes[nd.node_id] = true
+    }
+  }
+  let missing_nodes : Array[UInt16] = []
+  for i = 0; i < self.nodes.length(); i = i + 1 {
+    let nid = self.nodes[i].node_id
+    if !seen_nodes.contains(nid) {
+      missing_nodes.push(nid)
+    }
+  }
+  for i = 0; i < missing_nodes.length(); i = i + 1 {
+    ignore(self.delete_node(missing_nodes[i]))
+  }
+  for i = 0; i < remote_nodes.length(); i = i + 1 {
+    let nd = remote_nodes[i]
+    if nd.lease_until_ms == 0UL || nd.lease_until_ms > now_ms {
+      ignore(self.upsert_node(nd))
+    }
+  }
+
+  let seen_routes : Map[String, Bool] = Map([], capacity=remote_routes.length())
+  for i = 0; i < remote_routes.length(); i = i + 1 {
+    let rt = remote_routes[i]
+    if rt.lease_until_ms == 0UL || rt.lease_until_ms > now_ms {
+      seen_routes[route_kv_suffix(rt.namespace_prefix, rt.origin_node)] = true
+    }
+  }
+  let missing_routes : Array[(@wire.TrackNamespace, UInt16)] = []
+  for i = 0; i < self.routes.length(); i = i + 1 {
+    let cur = self.routes[i]
+    let k = route_kv_suffix(cur.namespace_prefix, cur.origin_node)
+    if !seen_routes.contains(k) {
+      missing_routes.push((cur.namespace_prefix, cur.origin_node))
+    }
+  }
+  for i = 0; i < missing_routes.length(); i = i + 1 {
+    let (ns, orig) = missing_routes[i]
+    ignore(self.delete_route(ns, orig))
+  }
+  for i = 0; i < remote_routes.length(); i = i + 1 {
+    let rt = remote_routes[i]
+    if rt.lease_until_ms == 0UL || rt.lease_until_ms > now_ms {
+      ignore(self.upsert_route(rt))
+    }
+  }
+}
+
+///|
+pub fn ClusterStateStore::take_deltas(
+  self : ClusterStateStore,
+) -> Array[ClusterDelta] {
+  if self.pending_deltas.is_empty() {
+    return []
+  }
+  let out : Array[ClusterDelta] = Array(capacity=self.pending_deltas.length())
+  for i = 0; i < self.pending_deltas.length(); i = i + 1 {
+    out.push(self.pending_deltas[i])
+  }
+  self.pending_deltas.clear()
+  out
+}
+
+///|
+pub fn ClusterStateStore::healthy_nodes(
+  self : ClusterStateStore,
+  now_ms : UInt64,
+) -> Array[NodeRecord] {
+  let out : Array[NodeRecord] = []
+  for i = 0; i < self.nodes.length(); i = i + 1 {
+    let nd = self.nodes[i]
+    if nd.status == Healthy &&
+      (nd.lease_until_ms == 0UL || nd.lease_until_ms > now_ms) {
+      out.push(nd)
+    }
+  }
+  out
+}
+
+///|
+pub fn ClusterStateStore::get_node(
+  self : ClusterStateStore,
+  node_id : UInt16,
+  now_ms : UInt64,
+) -> NodeRecord? {
+  for i = 0; i < self.nodes.length(); i = i + 1 {
+    let nd = self.nodes[i]
+    if nd.node_id == node_id &&
+      (nd.lease_until_ms == 0UL || nd.lease_until_ms > now_ms) {
+      return Some(nd)
+    }
+  }
+  None
+}
+
+///|
+pub fn ClusterStateStore::lookup_route_origins(
+  self : ClusterStateStore,
+  target_ns : @wire.TrackNamespace,
+  exclude_node : UInt16,
+  now_ms : UInt64,
+) -> Array[RouteOrigin] {
+  let out : Array[RouteOrigin] = []
+  for i = 0; i < self.routes.length(); i = i + 1 {
+    let rt = self.routes[i]
+    if rt.origin_node == exclude_node {
+      continue
+    }
+    if rt.lease_until_ms > 0UL && rt.lease_until_ms <= now_ms {
+      continue
+    }
+    // Only route to nodes that are not Dead.
+    let mut node_dead = false
+    for j = 0; j < self.nodes.length(); j = j + 1 {
+      if self.nodes[j].node_id == rt.origin_node && self.nodes[j].status == Dead {
+        node_dead = true
+        break
+      }
+    }
+    if node_dead {
+      continue
+    }
+    if namespace_is_prefix(rt.namespace_prefix, target_ns) {
+      out.push(rt)
+    }
+  }
+  out
+}
+
+// ===========================================================================
+// Adapter 1: StandaloneDirectory (Zero-Network Single-Node Adapter)
+// ===========================================================================
+
+///|
+pub struct StandaloneDirectory {
+  store : ClusterStateStore
+}
+
+///|
+pub fn StandaloneDirectory::new(
+  local_node~ : UInt16 = 1,
+) -> StandaloneDirectory {
+  { store: ClusterStateStore::new(local_node~), }
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn register_or_renew_node(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision()
+  } else {
+    rec.revision
+  }
+  let exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  ignore(self.store.upsert_node({ ..rec, revision: rev, lease_until_ms: exp, }))
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn mark_node_draining(
+  self,
+  node_id,
+  now_ms~,
+) {
+  guard self.store.get_node(node_id, now_ms) is Some(cur) else { return None }
+  let updated : NodeRecord = {
+    ..cur,
+    status: Draining,
+    revision: self.store.alloc_revision(),
+  }
+  ignore(self.store.upsert_node(updated))
+  Some(updated)
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn remove_node(
+  self,
+  node_id,
+) {
+  ignore(self.store.delete_node(node_id))
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn publish_route(
+  self,
+  rt,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rt.revision == 0UL {
+    self.store.alloc_revision()
+  } else {
+    rt.revision
+  }
+  let exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  self.store.upsert_route({ ..rt, revision: rev, lease_until_ms: exp, })
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn withdraw_route(
+  self,
+  ns,
+  origin_node,
+) {
+  ignore(self.store.delete_route(ns, origin_node))
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn sync(self, now_ms~) {
+  self.store.expire_stale(now_ms)
+  self.store.take_deltas()
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn healthy_nodes(
+  self,
+  now_ms~,
+) {
+  self.store.healthy_nodes(now_ms)
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn get_node(
+  self,
+  node_id,
+  now_ms~,
+) {
+  self.store.get_node(node_id, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn lookup_route_origins(
+  self,
+  ns,
+  exclude_node~,
+  now_ms~,
+) {
+  self.store.lookup_route_origins(ns, exclude_node, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn pick_goaway_uri(
+  self,
+  draining_node~,
+  session_seed~,
+  now_ms~,
+) {
+  select_migration_target(
+    self.store.nodes[:],
+    draining_node,
+    session_seed,
+    now_ms,
+  )
+}

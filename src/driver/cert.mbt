@@ -66,6 +66,9 @@ fn build_ecdsa_self_signed(
   serial_seed : Bytes,
   host : String,
   valid_days : Int32,
+  allow_client_auth~ : Bool = false,
+  extra_dns~ : Array[String] = [],
+  extra_ips~ : Array[Bytes] = [],
 ) -> ServerCert raise {
   let clamped_days = if valid_days < 1 {
     1
@@ -89,18 +92,29 @@ fn build_ecdsa_self_signed(
     serial_arr[0] = b'\x01'
   }
 
-  // RFC 5280 §4.2.1.6: dNSName MUST NOT hold an IPv4 literal; IP literals belong in iPAddress.
+  // RFC 5280 §4.2.1.6: dNSName MUST NOT hold an IP literal; IP literals belong in iPAddress.
   let san : Array[@x509.GeneralName] = []
   if host != "" && host != "127.0.0.1" && host != "::1" {
     san.push(@x509.GeneralName::Dns(host))
   }
-  san.push(@x509.GeneralName::Ip(b"\x7f\x00\x00\x01"))
-
-  let exts : @x509.Exts = {
-    ..@x509.Exts::empty(),
-    san,
-    eku: Some([@x509.eku_server_auth]),
+  for d in extra_dns {
+    if d != "" && d != host {
+      san.push(@x509.GeneralName::Dns(d))
+    }
   }
+  san.push(@x509.GeneralName::Ip(b"\x7f\x00\x00\x01"))
+  for ip in extra_ips {
+    if ip.length() == 4 || ip.length() == 16 {
+      san.push(@x509.GeneralName::Ip(ip))
+    }
+  }
+
+  let eku_list : Array[String] = if allow_client_auth {
+    [@x509.eku_server_auth, @x509.eku_client_auth]
+  } else {
+    [@x509.eku_server_auth]
+  }
+  let exts : @x509.Exts = { ..@x509.Exts::empty(), san, eku: Some(eku_list), }
   let cn = if host == "" { "localhost" } else { host }
   let cert_der = @x509.self_signed(
     key=priv_key,
@@ -153,6 +167,128 @@ pub fn build_tls_server(
   alpn~ : Array[String] = ["h3", "moqt-23"],
 ) -> @tls.Server raise {
   @tls.Server::new([cert.cert_der], cert.priv_key, alpn~, suites=[
+    @record.Suite::ChaCha20Poly1305,
+    @record.Suite::Aes128Gcm,
+    @record.Suite::Aes256Gcm,
+  ])
+}
+
+///|
+/// Build a dual-EKU (`serverAuth` + `clientAuth`) P-256 node certificate from a local private
+/// scalar (kept strictly local to the owning node; only `.cert_der` public cert is shared).
+pub fn generate_mesh_mtls_cert(
+  secret32 : BytesView,
+  host~ : String = "localhost",
+  extra_dns~ : Array[String] = [],
+  extra_ips~ : Array[Bytes] = [],
+  valid_days~ : Int32 = 10,
+) -> ServerCert raise {
+  let ec_key = @ecdsa.PrivateKey::new(secret32)
+  let serial = @sha2.hash(secret32, kind=@sha2.Kind::Sha256)[0:8].to_owned()
+  build_ecdsa_self_signed(
+    ec_key,
+    serial,
+    host,
+    valid_days,
+    allow_client_auth=true,
+    extra_dns~,
+    extra_ips~,
+  )
+}
+
+///|
+/// Generate a fresh OS-CSPRNG dual-EKU node certificate for inter-node mTLS (no shared private key).
+pub fn generate_ephemeral_mesh_cert(
+  host~ : String = "localhost",
+  extra_dns~ : Array[String] = [],
+  extra_ips~ : Array[Bytes] = [],
+  valid_days~ : Int32 = 10,
+) -> ServerCert raise {
+  let ec_key = @ecdsa.PrivateKey::generate(@system.source)
+  let serial = crypto_rand(8)
+  build_ecdsa_self_signed(
+    ec_key,
+    serial,
+    host,
+    valid_days,
+    allow_client_auth=true,
+    extra_dns~,
+    extra_ips~,
+  )
+}
+
+///|
+/// Parse one or more X.509 public certificates from PEM (`-----BEGIN CERTIFICATE-----`) or raw DER.
+pub fn parse_trusted_certs(raw : BytesView) -> Array[Bytes] raise {
+  if raw.length() == 0 {
+    return []
+  }
+  // Check for PEM ASCII header "-----BEGIN "
+  let is_pem = raw.length() >= 11 &&
+    raw[0] == b'-' &&
+    raw[1] == b'-' &&
+    raw[2] == b'-' &&
+    raw[3] == b'-' &&
+    raw[4] == b'-'
+  if is_pem {
+    let sb = StringBuilder(capacity=raw.length())
+    for i = 0; i < raw.length(); i = i + 1 {
+      sb.write_char(raw[i].to_int().unsafe_to_char())
+    }
+    let certs = @x509.pems(sb.to_string(), label="CERTIFICATE")
+    for c in certs {
+      ignore(@x509.parse(c[:]))
+    }
+    certs
+  } else {
+    let der = raw.to_owned()
+    ignore(@x509.parse(der[:]))
+    [der]
+  }
+}
+
+///|
+/// Build a standard one-way `@tls.Client` verifying server certificates against `trusted_certs`
+/// without generating an unused client ECDSA keypair.
+pub fn build_tls_client(
+  trusted_certs : ArrayView[Bytes],
+  alpn~ : Array[String] = ["moqt-23"],
+) -> @tls.Client raise {
+  let roots = @x509.Roots::new(certs=trusted_certs)
+  @tls.Client::new(roots, alpn~, suites=[
+    @record.Suite::ChaCha20Poly1305,
+    @record.Suite::Aes128Gcm,
+    @record.Suite::Aes256Gcm,
+  ])
+}
+
+///|
+/// Build a mutual-TLS (`Ask::Required`) `@tls.Server` verifying client certificates against
+/// `trusted_peer_certs` with ChaCha20-Poly1305 prioritized first.
+pub fn build_mtls_server(
+  cert : ServerCert,
+  trusted_peer_certs : ArrayView[Bytes],
+  alpn~ : Array[String] = ["moqt-23"],
+) -> @tls.Server raise {
+  let roots = @x509.Roots::new(certs=trusted_peer_certs)
+  let client_auth = @tls.ClientAuth::new(mode=Required, roots~)
+  @tls.Server::new([cert.cert_der], cert.priv_key, alpn~, client_auth~, suites=[
+    @record.Suite::ChaCha20Poly1305,
+    @record.Suite::Aes128Gcm,
+    @record.Suite::Aes256Gcm,
+  ])
+}
+
+///|
+/// Build a mutual-TLS `@tls.Client` presenting `cert` and verifying server certificates against
+/// `trusted_peer_certs` with ChaCha20-Poly1305 prioritized first.
+pub fn build_mtls_client(
+  cert : ServerCert,
+  trusted_peer_certs : ArrayView[Bytes],
+  alpn~ : Array[String] = ["moqt-23"],
+) -> @tls.Client raise {
+  let roots = @x509.Roots::new(certs=trusted_peer_certs)
+  @tls.Client::new(roots, alpn~, cert=[cert.cert_der], cert_key=cert.priv_key, suites=[
     @record.Suite::ChaCha20Poly1305,
     @record.Suite::Aes128Gcm,
     @record.Suite::Aes256Gcm,

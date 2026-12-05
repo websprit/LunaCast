@@ -12,7 +12,15 @@ import {
 }
 
 // Values
+pub fn addr_eq(@socket.Addr, @socket.Addr) -> Bool
+
+pub fn build_mtls_client(ServerCert, ArrayView[Bytes], alpn? : Array[String]) -> @tls.Client raise
+
+pub fn build_mtls_server(ServerCert, ArrayView[Bytes], alpn? : Array[String]) -> @tls.Server raise
+
 pub fn[A] build_quic_endpoint(QuicServerConfig, ServerCert, rand? : (Int32) -> Bytes) -> @conn.Endpoint[A] raise
+
+pub fn build_tls_client(ArrayView[Bytes], alpn? : Array[String]) -> @tls.Client raise
 
 pub fn build_tls_server(ServerCert, alpn? : Array[String]) -> @tls.Server raise
 
@@ -20,17 +28,25 @@ pub fn bytes_to_hex(BytesView) -> String
 
 pub fn crypto_rand(Int32) -> Bytes raise
 
-pub async fn drain_endpoint_out(@conn.Endpoint[@socket.Addr], @socket.UdpServer, MonotonicClock, max_burst? : Int32, stats? : DriverStats) -> Int32
+pub fn decode_udp_proxy_envelope(BytesView, auth_key? : BytesView) -> (@socket.Addr, Bytes)?
 
 pub fn[A] earliest_paced_us(@conn.Endpoint[A], Int64) -> Int64?
+
+pub fn encode_udp_proxy_envelope(@socket.Addr, BytesView, auth_key? : BytesView) -> Bytes
 
 pub fn generate_deterministic_p256_cert(BytesView, host? : String, valid_days? : Int32) -> ServerCert raise
 
 pub fn generate_ephemeral_cert(host? : String, valid_days? : Int32) -> ServerCert raise
 
+pub fn generate_ephemeral_mesh_cert(host? : String, extra_dns? : Array[String], extra_ips? : Array[Bytes], valid_days? : Int32) -> ServerCert raise
+
+pub fn generate_mesh_mtls_cert(BytesView, host? : String, extra_dns? : Array[String], extra_ips? : Array[Bytes], valid_days? : Int32) -> ServerCert raise
+
+pub fn parse_trusted_certs(BytesView) -> Array[Bytes] raise
+
 pub fn random_cid_secret(config_rotation? : Byte) -> @cid.CidSecret raise
 
-pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, on_ready~ : (@socket.Addr) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
+pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, on_ready~ : (@socket.Addr) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, on_shutdown? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
 
 pub fn system_rand(Int32) -> Bytes
 
@@ -69,6 +85,9 @@ pub(all) struct QuicServerConfig {
   streams_uni : UInt64
   max_datagram_frame_size : UInt64
   tick_interval_ms : Int32
+  proxy_return_addr : @socket.Addr?
+  proxy_auth_key : Bytes
+  custom_tls_server : @tls.Server?
 }
 pub fn QuicServerConfig::default(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise
 pub fn QuicServerConfig::high_throughput(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise

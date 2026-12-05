@@ -1,0 +1,11 @@
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/async/signal",
+  "moonbitlang/async/socket",
+  "websprit/lunacast/src/cascade",
+  "websprit/lunacast/src/server",
+}
+
+pkgtype(kind: "executable")
+
+supported_targets = "native"

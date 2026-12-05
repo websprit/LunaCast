@@ -1,0 +1,109 @@
+///|
+/// Unified single-binary entrypoint for LunaCast (`--role=standalone|worker|router`).
+/// Supports:
+/// - Single-core zero-hop mode (`--role=standalone --workers=1`)
+/// - Multi-core pure-MoonBit mode (`--role=standalone --workers=N --dispatch=pure`)
+/// - Dedicated worker/router roles (`--role=worker`, `--role=router --worker-addrs=...`)
+/// - Raw QUIC (`ALPN="moqt-23"`) + Browser WebTransport over HTTP/3 (`ALPN="h3"`)
+/// - L2 32B Loopback TCP intra-node cascade + L3 Raw QUIC mTLS inter-node cascade
+/// - Graceful `SIGTERM` / authenticated `POST /drain` -> MOQT `GOAWAY(new_session_uri)` migration
+
+///|
+fn format_pids(pids : ArrayView[Int32]) -> String {
+  let sb = StringBuilder(capacity=pids.length() * 8)
+  for i = 0; i < pids.length(); i = i + 1 {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string(pids[i].to_string())
+  }
+  sb.to_string()
+}
+
+///|
+async fn main {
+  @signal.set_global_cancellation_signals([SIGINT, SIGTERM])
+  let raw_args = @env.args()
+  let exe_path = if raw_args.length() > 0 { raw_args[0] } else { "lunacast" }
+
+  match @server.parse_cli_args(raw_args[:]) {
+    Err(msg) => {
+      println("[LunaCast] CLI error: \{msg}")
+      abort(msg)
+    }
+    Ok(cfg) =>
+      match cfg.role {
+        Standalone =>
+          if cfg.workers <= 1 {
+            let worker = @server.WorkerRuntime::new(cfg)
+            worker.run(on_ready=info => {
+              let mesh_s = match info.mesh_addr {
+                Some(a) => a.to_string()
+                None => "off"
+              }
+              let admin_s = match info.admin_addr {
+                Some(a) => a.to_string()
+                None => "off"
+              }
+              println(
+                "LUNACAST_READY mode=single node=\{info.node_id} listen=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s} admin=\{admin_s} cert_sha256=\{info.cert_sha256_hex}",
+              )
+            })
+          } else {
+            let cert = @server.derive_public_cert(cfg)
+            let sha_hex = cert.sha256_hex
+            @server.run_multiprocess_cluster(exe_path, cfg, on_cluster_ready=(
+              pub_addr,
+              pids,
+            ) => {
+              println(
+                "LUNACAST_READY mode=multiprocess node=\{cfg.node_id} workers=\{cfg.workers} listen=\{pub_addr} worker_pids=\{format_pids(pids[:])} cert_sha256=\{sha_hex}",
+              )
+            })
+          }
+        Worker => {
+          let worker = @server.WorkerRuntime::new(cfg)
+          worker.run(on_ready=info => {
+            let mesh_s = match info.mesh_addr {
+              Some(a) => a.to_string()
+              None => "off"
+            }
+            println(
+              "LUNACAST_WORKER_READY node=\{info.node_id} slot=\{info.worker_slot} quic=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s}",
+            )
+          })
+        }
+        Router => {
+          if cfg.worker_addrs.is_empty() {
+            let msg = "--role=router requires --worker-addrs=<ip:port,...>"
+            println("[LunaCast] CLI error: \{msg}")
+            abort(msg)
+          }
+          let parsed_workers : Array[@socket.Addr] = Array(
+            capacity=cfg.worker_addrs.length(),
+          )
+          for wa in cfg.worker_addrs {
+            parsed_workers.push(@socket.Addr::parse(wa[:]))
+          }
+          let secret = @server.cid_secret_from_cluster_secret(
+            cfg.cluster_secret[:],
+          )
+          let proxy_auth_key = @server.proxy_auth_key_from_cluster_secret(
+            cfg.cluster_secret[:],
+          )
+          let router = @cascade.PureCidRouter::new(
+            local_node=cfg.node_id,
+            secret~,
+            worker_addrs=parsed_workers,
+            proxy_auth_key~,
+          )
+          defer router.set_draining(true)
+          router.run(public_bind_addr=cfg.listen_udp, on_ready=(pub_a, ret_a) => {
+            println(
+              "LUNACAST_ROUTER_READY node=\{cfg.node_id} listen=\{pub_a} return=\{ret_a} workers=\{parsed_workers.length()}",
+            )
+          })
+        }
+      }
+  }
+}
