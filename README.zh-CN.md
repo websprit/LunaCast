@@ -21,7 +21,7 @@
 
 ## 架构总览
 
-完整的 `v0.1.0` 工程架构蓝图（含冷热路径分离、`#valtype` 零堆分配转发、两级 QUIC-LB CID、全平台纯 MoonBit / Linux 可选 eBPF 双模式及分布式 `ClusterDirectory`）请见 [docs/architecture.md](./docs/architecture.md)。
+完整的 `v0.1.0` 工程架构蓝图（含冷热路径分离、`#valtype` 零堆分配转发、两级 QUIC-LB CID、全平台纯 MoonBit / Linux 可选 eBPF 双模式及分布式 `ClusterDirectory`）请见 [docs/architecture.zh-CN.md](./docs/architecture.zh-CN.md)。
 
 LunaCast 将操作系统 I/O 与纯协议/路由逻辑彻底解耦：
 
