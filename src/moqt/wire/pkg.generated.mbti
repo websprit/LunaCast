@@ -23,6 +23,8 @@ pub fn each_kvp(BytesView, UInt64, (UInt64, UInt64, BytesView) -> Unit raise Wir
 
 pub fn encode_control_msg(ControlMsg, max_body? : Int32) -> Bytes raise WireError
 
+pub fn encode_datagram_raw(@buffer.Buffer, UInt64, UInt64, UInt64, Bool, Byte, Bool, Bool, UInt64, BytesView, BytesView) -> Unit raise WireError
+
 pub fn encode_fetch_header(@buffer.Buffer, UInt64) -> Unit raise WireError
 
 pub fn encode_kvps(@buffer.Buffer, Array[KeyValuePair]) -> Unit raise WireError
@@ -102,6 +104,24 @@ pub let fetch_end_of_track : UInt64
 pub let fetch_end_of_unknown_range : UInt64
 
 pub fn find_param(Array[MessageParam], UInt64) -> ParamValue?
+
+pub let group_order_ascending : Byte
+
+pub let group_order_descending : Byte
+
+pub fn is_reserved_dot_namespace(TrackNamespace) -> Bool
+
+pub let loc_filter_absolute_group_end : UInt64
+
+pub let loc_filter_absolute_range : UInt64
+
+pub let loc_filter_absolute_start : UInt64
+
+pub let loc_filter_next_object : UInt64
+
+pub let loc_filter_none : UInt64
+
+pub let loc_filter_relative_start : UInt64
 
 pub let max_full_track_name_bytes : Int32
 
@@ -207,13 +227,47 @@ pub fn parse_object_datagram(BytesView) -> ObjectChunk? raise WireError
 
 pub fn parse_uni_stream_header(BytesView) -> (UniStreamHeader, Int32)? raise WireError
 
+pub let pub_done_excessive_load : UInt64
+
+pub let pub_done_expired : UInt64
+
+pub let pub_done_expired_auth_token : UInt64
+
+pub let pub_done_going_away : UInt64
+
+pub let pub_done_internal_error : UInt64
+
+pub let pub_done_malformed_track : UInt64
+
+pub let pub_done_too_far_behind : UInt64
+
+pub let pub_done_track_ended : UInt64
+
+pub let pub_done_unauthorized : UInt64
+
+pub let pub_done_update_failed : UInt64
+
+pub let req_err_conflicting_filters : UInt64
+
 pub let req_err_does_not_exist : UInt64
 
 pub let req_err_excessive_load : UInt64
 
+pub let req_err_expired_auth_token : UInt64
+
 pub let req_err_going_away : UInt64
 
 pub let req_err_internal_error : UInt64
+
+pub let req_err_invalid_filter : UInt64
+
+pub let req_err_invalid_range : UInt64
+
+pub let req_err_malformed_auth_token : UInt64
+
+pub let req_err_malformed_track : UInt64
+
+pub let req_err_namespace_too_large : UInt64
 
 pub let req_err_not_supported : UInt64
 
@@ -223,13 +277,29 @@ pub let req_err_timeout : UInt64
 
 pub let req_err_unauthorized : UInt64
 
+pub let req_err_unavailable : UInt64
+
+pub let req_err_uninterested : UInt64
+
+pub let req_err_unsupported_extension : UInt64
+
 pub let reset_cancelled : UInt64
 
+pub let reset_delivery_timeout : UInt64
+
 pub let reset_excessive_load : UInt64
+
+pub let reset_expired_auth_token : UInt64
 
 pub let reset_going_away : UInt64
 
 pub let reset_internal_error : UInt64
+
+pub let reset_malformed_track : UInt64
+
+pub let reset_session_closed : UInt64
+
+pub let reset_too_far_behind : UInt64
 
 pub let setup_opt_authority : UInt64
 
@@ -325,6 +395,7 @@ pub struct FetchWriter {
 }
 pub fn FetchWriter::new(descending? : Bool) -> Self
 pub fn FetchWriter::write_end(Self, @buffer.Buffer, Bool) -> Unit raise WireError
+pub fn FetchWriter::write_end_of_range(Self, @buffer.Buffer, UInt64, UInt64, UInt64) -> Unit raise WireError
 pub fn FetchWriter::write_object(Self, @buffer.Buffer, UInt64, UInt64?, UInt64, Byte, BytesView, BytesView) -> Unit raise WireError
 
 #derive(Eq, @debug.Debug)
@@ -427,6 +498,7 @@ pub struct SubgroupWriter {
 pub fn SubgroupWriter::new(SubgroupHeader) -> Self
 pub fn SubgroupWriter::write_header(Self, @buffer.Buffer) -> Unit raise WireError
 pub fn SubgroupWriter::write_object(Self, @buffer.Buffer, UInt64, BytesView, BytesView, status? : UInt64) -> Unit raise WireError
+pub fn SubgroupWriter::write_object_prefix(Self, @buffer.Buffer, UInt64, BytesView, Int32, status? : UInt64) -> Unit raise WireError
 
 #derive(Eq, @debug.Debug)
 pub(all) struct TrackNamespace {

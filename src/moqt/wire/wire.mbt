@@ -243,7 +243,7 @@ pub let param_include_properties : UInt64 = 0x35UL
 pub let param_subscribe_tracks_id : UInt64 = 0x36UL
 
 ///|
-/// REQUEST_ERROR codes (§16.12.2).
+/// REQUEST_ERROR codes (§16.12.2, Table 21).
 pub let req_err_internal_error : UInt64 = 0x0UL
 
 ///|
@@ -256,29 +256,141 @@ pub let req_err_timeout : UInt64 = 0x2UL
 pub let req_err_not_supported : UInt64 = 0x3UL
 
 ///|
+pub let req_err_malformed_auth_token : UInt64 = 0x4UL
+
+///|
+pub let req_err_expired_auth_token : UInt64 = 0x5UL
+
+///|
 pub let req_err_going_away : UInt64 = 0x6UL
 
 ///|
 pub let req_err_excessive_load : UInt64 = 0x9UL
 
 ///|
+pub let req_err_unavailable : UInt64 = 0xAUL
+
+///|
 pub let req_err_does_not_exist : UInt64 = 0x10UL
+
+///|
+pub let req_err_invalid_range : UInt64 = 0x11UL
+
+///|
+pub let req_err_malformed_track : UInt64 = 0x12UL
+
+///|
+pub let req_err_uninterested : UInt64 = 0x20UL
+
+///|
+pub let req_err_namespace_too_large : UInt64 = 0x31UL
+
+///|
+pub let req_err_unsupported_extension : UInt64 = 0x33UL
 
 ///|
 pub let req_err_redirect : UInt64 = 0x34UL
 
 ///|
-/// Stream reset error codes (§16.12.4).
+pub let req_err_conflicting_filters : UInt64 = 0x35UL
+
+///|
+pub let req_err_invalid_filter : UInt64 = 0x36UL
+
+///|
+/// PUBLISH_DONE status codes (§16.12.3, Table 22).
+pub let pub_done_internal_error : UInt64 = 0x0UL
+
+///|
+pub let pub_done_unauthorized : UInt64 = 0x1UL
+
+///|
+pub let pub_done_track_ended : UInt64 = 0x2UL
+
+///|
+pub let pub_done_going_away : UInt64 = 0x4UL
+
+///|
+pub let pub_done_too_far_behind : UInt64 = 0x5UL
+
+///|
+pub let pub_done_expired : UInt64 = 0x6UL
+
+///|
+pub let pub_done_expired_auth_token : UInt64 = 0x7UL
+
+///|
+pub let pub_done_update_failed : UInt64 = 0x8UL
+
+///|
+pub let pub_done_excessive_load : UInt64 = 0x9UL
+
+///|
+pub let pub_done_malformed_track : UInt64 = 0x12UL
+
+///|
+/// Return `true` when `ns` uses the forbidden single-period first tuple `[b"."]` (§2.4.3).
+pub fn is_reserved_dot_namespace(ns : TrackNamespace) -> Bool {
+  if ns.parts.is_empty() {
+    return false
+  }
+  let first = ns.parts[0]
+  first.length() == 1 && first[0] == b'.'
+}
+
+///|
+/// Stream reset error codes (§16.12.4, Table 23).
 pub let reset_internal_error : UInt64 = 0x0UL
 
 ///|
 pub let reset_cancelled : UInt64 = 0x1UL
 
 ///|
+pub let reset_delivery_timeout : UInt64 = 0x2UL
+
+///|
+pub let reset_session_closed : UInt64 = 0x3UL
+
+///|
 pub let reset_going_away : UInt64 = 0x4UL
 
 ///|
+pub let reset_too_far_behind : UInt64 = 0x5UL
+
+///|
+pub let reset_expired_auth_token : UInt64 = 0x7UL
+
+///|
 pub let reset_excessive_load : UInt64 = 0x9UL
+
+///|
+pub let reset_malformed_track : UInt64 = 0x12UL
+
+///|
+/// Location Filter types (§9.19.9, Table 6).
+pub let loc_filter_none : UInt64 = 0x0UL
+
+///|
+pub let loc_filter_relative_start : UInt64 = 0x1UL
+
+///|
+pub let loc_filter_absolute_start : UInt64 = 0x2UL
+
+///|
+pub let loc_filter_absolute_group_end : UInt64 = 0x3UL
+
+///|
+pub let loc_filter_absolute_range : UInt64 = 0x4UL
+
+///|
+pub let loc_filter_next_object : UInt64 = 0x5UL
+
+///|
+/// Group Order parameter values (§9.19.8).
+pub let group_order_ascending : Byte = b'\x01'
+
+///|
+pub let group_order_descending : Byte = b'\x02'
 
 ///|
 /// Structural limits defined by draft-23.

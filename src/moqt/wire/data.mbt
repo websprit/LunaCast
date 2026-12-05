@@ -659,9 +659,9 @@ fn FetchReader::parse_entry(
           err_malformed_object, "End of Group/Track without prior object",
         )
       }
-      if flags == fetch_end_of_track {
-        self.prior_object = 0xFFFF_FFFF_FFFF_FFFFUL
-      }
+      // §11.4.2.2: For both 0x80 (End of Group) and 0x81 (End of Track),
+      // the prior Object ID becomes 2^64 - 1.
+      self.prior_object = 0xFFFF_FFFF_FFFF_FFFFUL
     } else if flags == fetch_end_of_nonexistent_range ||
       flags == fetch_end_of_unknown_range ||
       flags == fetch_end_of_timed_out_range ||
@@ -1023,56 +1023,92 @@ pub(all) struct DatagramObject {
 }
 
 ///|
+/// Zero-boxing `OBJECT_DATAGRAM` encoder taking scalar flags directly.
+pub fn encode_datagram_raw(
+  buf : Buffer,
+  track_alias : UInt64,
+  group_id : UInt64,
+  object_id : UInt64,
+  default_priority : Bool,
+  priority : Byte,
+  end_of_group : Bool,
+  has_status : Bool,
+  status : UInt64,
+  properties : BytesView,
+  payload : BytesView,
+) -> Unit raise WireError {
+  let mut t = 0UL
+  if properties.length() > 0 {
+    t = t | 0x01UL
+  }
+  if end_of_group {
+    t = t | 0x02UL
+  }
+  if object_id == 0UL {
+    t = t | 0x04UL
+  }
+  if default_priority {
+    t = t | 0x08UL
+  }
+  if has_status {
+    if end_of_group {
+      raise WireError(
+        err_internal_error, "STATUS datagram cannot set END_OF_GROUP",
+      )
+    }
+    if payload.length() > 0 {
+      raise WireError(
+        err_internal_error, "STATUS datagram cannot carry payload",
+      )
+    }
+    validate_status(status, properties.length())
+    t = t | 0x20UL
+  }
+  write_varint(buf, t)
+  write_varint(buf, track_alias)
+  write_varint(buf, group_id)
+  if object_id != 0UL {
+    write_varint(buf, object_id)
+  }
+  if !default_priority {
+    buf.write_byte(priority)
+  }
+  if properties.length() > 0 {
+    write_len_bytes(buf, properties)
+  }
+  if has_status {
+    write_varint(buf, status)
+  } else {
+    buf.write_bytesview(payload)
+  }
+}
+
+///|
 pub fn encode_object_datagram(
   buf : Buffer,
   d : DatagramObject,
 ) -> Unit raise WireError {
-  let mut t = 0UL
-  if d.properties.length() > 0 {
-    t = t | 0x01UL
+  let (default_prio, prio) = match d.priority {
+    None => (true, b'\x00')
+    Some(p) => (false, p)
   }
-  if d.end_of_group {
-    t = t | 0x02UL
+  let (has_st, st) = match d.status {
+    None => (false, obj_status_normal)
+    Some(s) => (true, s)
   }
-  if d.object_id == 0UL {
-    t = t | 0x04UL
-  }
-  if d.priority is None {
-    t = t | 0x08UL
-  }
-  match d.status {
-    Some(st) => {
-      if d.end_of_group {
-        raise WireError(
-          err_internal_error, "STATUS datagram cannot set END_OF_GROUP",
-        )
-      }
-      if d.payload.length() > 0 {
-        raise WireError(
-          err_internal_error, "STATUS datagram cannot carry payload",
-        )
-      }
-      validate_status(st, d.properties.length())
-      t = t | 0x20UL
-    }
-    None => ()
-  }
-  write_varint(buf, t)
-  write_varint(buf, d.track_alias)
-  write_varint(buf, d.group_id)
-  if d.object_id != 0UL {
-    write_varint(buf, d.object_id)
-  }
-  if d.priority is Some(p) {
-    buf.write_byte(p)
-  }
-  if d.properties.length() > 0 {
-    write_len_bytes(buf, d.properties)
-  }
-  match d.status {
-    Some(st) => write_varint(buf, st)
-    None => buf.write_bytesview(d.payload)
-  }
+  encode_datagram_raw(
+    buf,
+    d.track_alias,
+    d.group_id,
+    d.object_id,
+    default_prio,
+    prio,
+    d.end_of_group,
+    has_st,
+    st,
+    d.properties,
+    d.payload,
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,15 +1137,20 @@ pub fn SubgroupWriter::write_header(
 }
 
 ///|
-/// Write one object. Object IDs must strictly increase; `status` applies only to empty payloads.
-pub fn SubgroupWriter::write_object(
+/// Write the delta/properties/length prefix of one object without copying `payload`.
+/// For non-empty payloads (`payload_len > 0`), the caller streams `payload_len` bytes
+/// immediately after the written prefix. For empty payloads, `status` is encoded inline.
+pub fn SubgroupWriter::write_object_prefix(
   self : SubgroupWriter,
   buf : Buffer,
   object_id : UInt64,
   properties : BytesView,
-  payload : BytesView,
+  payload_len : Int32,
   status~ : UInt64 = obj_status_normal,
 ) -> Unit raise WireError {
+  if payload_len < 0 {
+    raise WireError(err_internal_error, "negative payload length")
+  }
   let delta = if self.has_prev {
     if object_id <= self.prev_object_id {
       raise WireError(
@@ -1125,7 +1166,7 @@ pub fn SubgroupWriter::write_object(
       err_internal_error, "properties require the PROPERTIES header bit",
     )
   }
-  if payload.length() > 0 && status != obj_status_normal {
+  if payload_len > 0 && status != obj_status_normal {
     raise WireError(
       err_internal_error, "non-normal status requires an empty payload",
     )
@@ -1135,14 +1176,34 @@ pub fn SubgroupWriter::write_object(
   if self.hdr.has_properties {
     write_len_bytes(buf, properties)
   }
-  write_varint(buf, payload.length().to_uint64())
-  if payload.length() == 0 {
+  write_varint(buf, payload_len.to_uint64())
+  if payload_len == 0 {
     write_varint(buf, status)
-  } else {
-    buf.write_bytesview(payload)
   }
   self.has_prev = true
   self.prev_object_id = object_id
+}
+
+///|
+/// Write one object. Object IDs must strictly increase; `status` applies only to empty payloads.
+pub fn SubgroupWriter::write_object(
+  self : SubgroupWriter,
+  buf : Buffer,
+  object_id : UInt64,
+  properties : BytesView,
+  payload : BytesView,
+  status~ : UInt64 = obj_status_normal,
+) -> Unit raise WireError {
+  self.write_object_prefix(
+    buf,
+    object_id,
+    properties,
+    payload.length(),
+    status~,
+  )
+  if payload.length() > 0 {
+    buf.write_bytesview(payload)
+  }
 }
 
 ///|
@@ -1296,8 +1357,59 @@ pub fn FetchWriter::write_end(
   }
   if end_of_track {
     write_varint(buf, fetch_end_of_track)
-    self.prior_object = 0xFFFF_FFFF_FFFF_FFFFUL
   } else {
     write_varint(buf, fetch_end_of_group)
   }
+  // §11.4.2.2: The prior Object ID becomes 2^64 - 1 after End of Group or Track.
+  self.prior_object = 0xFFFF_FFFF_FFFF_FFFFUL
+}
+
+///|
+/// Write an End of Range indicator (`0x8C`, `0x10C`, `0x20C`, or `0x40C`, §11.4.2).
+pub fn FetchWriter::write_end_of_range(
+  self : FetchWriter,
+  buf : Buffer,
+  indicator : UInt64,
+  group_id : UInt64,
+  object_id : UInt64,
+) -> Unit raise WireError {
+  if indicator != fetch_end_of_nonexistent_range &&
+    indicator != fetch_end_of_unknown_range &&
+    indicator != fetch_end_of_timed_out_range &&
+    indicator != fetch_end_of_gone_range {
+    raise WireError(err_internal_error, "invalid End of Range indicator")
+  }
+  let (gd, od) = if !self.has_entry {
+    (group_id, object_id)
+  } else if group_id == self.prior_group {
+    if object_id <= self.prior_object {
+      raise WireError(
+        err_internal_error, "End of Range Object ID must advance in same group",
+      )
+    }
+    (0UL, object_id - self.prior_object - 1UL)
+  } else {
+    let step = if self.descending {
+      if group_id >= self.prior_group {
+        raise WireError(
+          err_internal_error, "descending End of Range requires decreasing group",
+        )
+      }
+      self.prior_group - group_id
+    } else {
+      if group_id <= self.prior_group {
+        raise WireError(
+          err_internal_error, "ascending End of Range requires increasing group",
+        )
+      }
+      group_id - self.prior_group
+    }
+    (step, object_id)
+  }
+  write_varint(buf, indicator)
+  write_varint(buf, gd)
+  write_varint(buf, od)
+  self.has_entry = true
+  self.prior_group = group_id
+  self.prior_object = object_id
 }

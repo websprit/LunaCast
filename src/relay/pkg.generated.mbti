@@ -1,0 +1,390 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "websprit/lunacast/src/relay"
+
+import {
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/debug",
+  "websprit/lunacast/src/loc",
+  "websprit/lunacast/src/moqt/wire",
+}
+
+// Values
+pub let cached_object_overhead_bytes : Int32
+
+pub fn checked_accounted_bytes(Int32, Int32, Int32) -> Int64
+
+pub fn compare_location(UInt64, UInt64, UInt64, UInt64) -> Int32
+
+pub fn encode_track_key(@wire.FullTrackName) -> Bytes
+
+pub let invalid_slot : Int32
+
+pub fn is_keyframe_object(@loc.LocFastMeta, UInt64, UInt64) -> Bool
+
+pub fn namespace_has_prefix(@wire.TrackNamespace, @wire.TrackNamespace) -> Bool
+
+pub fn resolve_location_filter(@wire.LocationFilter, ObjLocation) -> ResolvedRange?
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum CacheMode {
+  Disabled
+  KeyframeOnly
+  Windowed
+}
+
+pub(all) struct CachedObject {
+  group_id : UInt64
+  subgroup_id : UInt64
+  object_id : UInt64
+  subgroup_first_object : Bool
+  priority : Byte
+  is_datagram : Bool
+  meta : @loc.LocFastMeta
+  raw_props : Bytes
+  payload : Bytes
+  arrival_ms : UInt64
+  accounted_bytes : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DownstreamControl {
+  PublishDone(peer~ : PeerId, req_id~ : UInt64, status_code~ : UInt64, stream_count~ : UInt64, reason~ : Bytes)
+  InitiatePublish(peer~ : PeerId, subscribe_tracks_req_id~ : UInt64, sub_req_id~ : UInt64, track~ : @wire.FullTrackName, tx_alias~ : UInt64, largest~ : (UInt64, UInt64)?)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum EnqueueOutcome {
+  Enqueued
+  DroppedLevel1
+  DroppedLevel2
+  DroppedStaleGroup
+  DroppedOverCap
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FastObjectRef {
+  track_id : TrackId
+  delivery : @wire.Delivery
+  group_id : UInt64
+  subgroup_id : UInt64
+  object_id : UInt64
+  priority : Byte
+  default_priority : Bool
+  status : UInt64
+  subgroup_first_object : Bool
+  subgroup_end_of_group : Bool
+  meta : @loc.LocFastMeta
+  raw_props : BytesView
+  payload_len : Int32
+  offset : Int32
+  payload : BytesView
+  arrival_ms : UInt64
+}
+pub fn FastObjectRef::is_first_piece(Self) -> Bool
+pub fn FastObjectRef::is_last_piece(Self) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) enum FetchResult {
+  ServedFromCache(track_id~ : TrackId, objects_written~ : Int32)
+  CacheMiss(track_id~ : TrackId, upstream_peer~ : PeerId)
+  Error(code~ : UInt64, reason~ : String)
+}
+
+pub struct GlobalCacheBudget {
+  // private fields
+}
+pub fn GlobalCacheBudget::cap_bytes(Self) -> Int64
+pub fn GlobalCacheBudget::evicted_groups(Self) -> UInt64
+pub fn GlobalCacheBudget::evicted_objects(Self) -> UInt64
+pub fn GlobalCacheBudget::new(Int64) -> Self
+pub fn GlobalCacheBudget::oversize_skipped(Self) -> UInt64
+pub fn GlobalCacheBudget::registered_tracks(Self) -> Int32
+pub fn GlobalCacheBudget::total_bytes(Self) -> Int64
+
+#derive(Eq, @debug.Debug)
+pub(all) enum GroupOrder {
+  Ascending
+  Descending
+}
+pub fn GroupOrder::from_byte(Byte) -> Self?
+pub fn GroupOrder::to_byte(Self) -> Byte
+
+#derive(Eq, @debug.Debug)
+pub(all) enum NamespaceNotify {
+  Announced(peer~ : PeerId, request_id~ : UInt64, suffix~ : @wire.TrackNamespace)
+  Done(peer~ : PeerId, request_id~ : UInt64, suffix~ : @wire.TrackNamespace)
+}
+
+pub struct NamespaceTrie {
+  // private fields
+}
+pub fn NamespaceTrie::each_published_under(Self, @wire.TrackNamespace, (@wire.TrackNamespace, PeerId) -> Unit) -> Unit
+pub fn NamespaceTrie::match_publishers(Self, @wire.TrackNamespace) -> Array[PeerId]
+pub fn NamespaceTrie::match_subscribers(Self, @wire.TrackNamespace, (NsSubscriber, @wire.TrackNamespace) -> Unit) -> Unit
+pub fn NamespaceTrie::new(max_entries? : Int32) -> Self
+pub fn NamespaceTrie::publisher_count(Self) -> Int32
+pub fn NamespaceTrie::register_publisher(Self, @wire.TrackNamespace, PeerId) -> Bool
+pub fn NamespaceTrie::register_subscriber(Self, @wire.TrackNamespace, PeerId, UInt64, is_subscribe_tracks? : Bool) -> Bool
+pub fn NamespaceTrie::remove_peer(Self, PeerId, (@wire.TrackNamespace) -> Unit) -> Unit
+pub fn NamespaceTrie::subscriber_count(Self) -> Int32
+pub fn NamespaceTrie::unregister_publisher(Self, @wire.TrackNamespace, PeerId) -> Bool
+pub fn NamespaceTrie::unregister_subscriber(Self, @wire.TrackNamespace, PeerId, UInt64) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) struct NsSubscriber {
+  peer : PeerId
+  request_id : UInt64
+  is_subscribe_tracks : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ObjLocation {
+  present : Bool
+  group : UInt64
+  object : UInt64
+}
+pub fn ObjLocation::none() -> Self
+pub fn ObjLocation::some(UInt64, UInt64) -> Self
+pub fn ObjLocation::to_tuple(Self) -> (UInt64, UInt64)?
+
+#derive(Eq, @debug.Debug)
+pub(all) enum PacerOp {
+  Idle
+  SendSubgroupObject(stream_id~ : UInt64, prefix~ : BytesView, payload~ : BytesView, fin~ : Bool)
+  SendDatagram(BytesView)
+  ResetStream(stream_id~ : UInt64, code~ : UInt64)
+}
+
+pub(all) struct PacerStats {
+  enqueued : UInt64
+  sent_objects : UInt64
+  sent_bytes : UInt64
+  l1_dropped : UInt64
+  l2_resets : UInt64
+  l2_dropped : UInt64
+  stale_dropped : UInt64
+  overcap_dropped : UInt64
+  queued_bytes : Int32
+  queued_objects : Int32
+  active_streams : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PeerId {
+  key : SlotKey
+}
+pub fn PeerId::index(Self) -> Int32
+pub fn PeerId::invalid() -> Self
+pub fn PeerId::is_valid(Self) -> Bool
+
+pub struct PeerPacer {
+  // private fields
+}
+pub fn PeerPacer::abort_subgroup(Self, SubKey, UInt64, UInt64, UInt64) -> Unit
+pub fn PeerPacer::clear_subscription(Self, SubKey, code? : UInt64) -> UInt64
+pub fn PeerPacer::clear_track(Self, Int32, code? : UInt64) -> Unit
+pub fn PeerPacer::drain(Self, UInt64, Int32, (PacerOp) -> Unit) -> Int32
+pub fn PeerPacer::enqueue(Self, FastObjectRef, UInt64, TrackKind, Byte, Byte, GroupOrder, UInt64) -> EnqueueOutcome
+pub fn PeerPacer::enqueue_routed(Self, FastObjectRef, SubRoute, UInt64) -> EnqueueOutcome
+pub fn PeerPacer::finish_subgroup(Self, SubKey, UInt64, UInt64, UInt64) -> Unit
+pub fn PeerPacer::new(config? : RelayConfig, is_server_side? : Bool) -> Self
+pub fn PeerPacer::notify_subgroup_gap(Self, SubKey, UInt64, UInt64) -> Unit
+pub fn PeerPacer::on_stream_acked(Self, UInt64, Int32) -> Unit
+pub fn PeerPacer::pending_reset_count(Self) -> Int32
+pub fn PeerPacer::poll_next(Self, UInt64) -> PacerOp
+pub fn PeerPacer::queued_bytes(Self) -> Int32
+pub fn PeerPacer::queued_objects(Self) -> Int32
+pub fn PeerPacer::reset_track_watermarks(Self, TrackId) -> Unit
+pub fn PeerPacer::stats(Self) -> PacerStats
+pub fn PeerPacer::stream_in_flight_by_id(Self, UInt64) -> Int32
+pub fn PeerPacer::subscription_stream_count(Self, SubKey) -> UInt64
+pub fn PeerPacer::update_subscription_priority(Self, SubKey, Byte, UInt64) -> Unit
+
+pub(all) struct RelayConfig {
+  global_cache_cap_bytes : Int64
+  video_track_cache_cap_bytes : Int32
+  broadcast_track_cache_cap_bytes : Int32
+  audio_cache_enabled : Bool
+  max_pending_bytes_per_peer : Int32
+  max_queued_chunks_per_peer : Int32
+  stream_write_watermark_bytes : Int32
+  level1_lag_ms : UInt64
+  level2_lag_ms : UInt64
+  level1_drop_min_tid : Byte
+  max_tracks : Int32
+  max_peers : Int32
+  max_subs_per_peer : Int32
+  max_published_tracks_per_peer : Int32
+  max_namespaces_per_peer : Int32
+  max_trie_entries : Int32
+  max_active_streams_per_peer : Int32
+  max_objects_per_group : Int32
+}
+pub fn RelayConfig::default() -> Self
+
+pub struct RelayEngine {
+  // private fields
+}
+pub fn RelayEngine::add_peer(Self, is_server_side? : Bool) -> PeerId?
+pub fn RelayEngine::config(Self) -> RelayConfig
+pub fn RelayEngine::drain_peer(Self, PeerId, UInt64, Int32, (PacerOp) -> Unit) -> Int32
+pub fn RelayEngine::find_track(Self, @wire.FullTrackName) -> TrackId?
+pub fn RelayEngine::handle_fetch(Self, PeerId, UInt64, @wire.FullTrackName, @wire.LocationFilter, descending? : Bool, @buffer.Buffer) -> FetchResult
+pub fn RelayEngine::new(config? : RelayConfig) -> Self
+pub fn RelayEngine::on_fast_object(Self, FastObjectRef, UInt64) -> Int32
+pub fn RelayEngine::on_object_chunk(Self, PeerId, @wire.ObjectChunk, UInt64) -> Int32
+pub fn RelayEngine::on_peer_stream_acked(Self, PeerId, UInt64, Int32) -> Unit
+pub fn RelayEngine::on_subgroup_finished(Self, PeerId, UInt64, UInt64, Bool, subgroup_id? : UInt64, now_ms? : UInt64) -> Unit
+pub fn RelayEngine::on_subgroup_header(Self, PeerId, @wire.SubgroupHeader) -> Unit
+pub fn RelayEngine::on_upstream_stream_reset(Self, PeerId, UInt64, UInt64, UInt64, code? : UInt64) -> Unit
+pub fn RelayEngine::peer_stats(Self, PeerId) -> PacerStats?
+pub fn RelayEngine::poll_peer_next(Self, PeerId, UInt64) -> PacerOp
+pub fn RelayEngine::publish_namespace(Self, PeerId, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool
+pub fn RelayEngine::register_publisher(Self, PeerId, @wire.FullTrackName, UInt64, kind? : TrackKind, default_priority? : Byte, default_group_order? : GroupOrder, cache_mode? : CacheMode, cache_cap_bytes? : Int32, now_ms? : UInt64, on_downstream? : (DownstreamControl) -> Unit) -> TrackId?
+pub fn RelayEngine::remove_peer(Self, PeerId, on_upstream? : (UpstreamAction) -> Unit, on_notify? : (NamespaceNotify) -> Unit, on_downstream? : (DownstreamControl) -> Unit) -> Bool
+pub fn RelayEngine::stats(Self) -> RelayStats
+pub fn RelayEngine::subscribe(Self, PeerId, UInt64, @wire.FullTrackName, params? : Array[@wire.MessageParam], now_ms? : UInt64, kind_hint? : TrackKind, on_upstream? : (UpstreamAction) -> Unit) -> SubscribeResult
+pub fn RelayEngine::subscribe_namespace(Self, PeerId, UInt64, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool
+pub fn RelayEngine::subscribe_tracks(Self, PeerId, UInt64, @wire.TrackNamespace, params? : Array[@wire.MessageParam], now_ms? : UInt64, on_downstream? : (DownstreamControl) -> Unit) -> SubscribeResult
+pub fn RelayEngine::track_cache_bytes(Self, TrackId) -> Int64?
+pub fn RelayEngine::track_stats(Self, TrackId) -> TrackStats?
+pub fn RelayEngine::track_subscriber_count(Self, TrackId) -> Int32
+pub fn RelayEngine::unpublish_namespace(Self, PeerId, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool
+pub fn RelayEngine::unregister_publisher(Self, PeerId, UInt64, status_code? : UInt64, reason? : Bytes, on_downstream? : (DownstreamControl) -> Unit) -> Unit
+pub fn RelayEngine::unsubscribe(Self, PeerId, UInt64, on_upstream? : (UpstreamAction) -> Unit) -> Bool
+pub fn RelayEngine::unsubscribe_namespace(Self, PeerId, UInt64, @wire.TrackNamespace) -> Bool
+pub fn RelayEngine::unsubscribe_tracks(Self, PeerId, UInt64) -> Bool
+pub fn RelayEngine::update_subscription(Self, PeerId, UInt64, Array[@wire.MessageParam], on_upstream? : (UpstreamAction) -> Unit) -> Bool
+
+pub(all) struct RelayStats {
+  active_peers : Int32
+  active_tracks : Int32
+  total_objects_in : UInt64
+  total_bytes_in : UInt64
+  total_objects_fanned_out : UInt64
+  upstream_dedup_hits : UInt64
+  late_join_replays : UInt64
+  cache_bytes_used : Int64
+  cache_cap_bytes : Int64
+  cache_evicted_groups : UInt64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ResolvedRange {
+  has_start : Bool
+  start_group : UInt64
+  start_object : UInt64
+  has_end : Bool
+  end_group : UInt64
+  end_object : UInt64
+  end_full_group : Bool
+}
+pub fn ResolvedRange::all() -> Self
+pub fn ResolvedRange::matches(Self, UInt64, UInt64) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SlotKey {
+  idx : Int32
+  gen : UInt32
+}
+pub fn SlotKey::invalid() -> Self
+pub fn SlotKey::is_valid(Self) -> Bool
+
+pub struct SlotMap[T] {
+  // private fields
+}
+pub fn[T] SlotMap::capacity_used(Self[T]) -> Int32
+pub fn[T] SlotMap::contains(Self[T], SlotKey) -> Bool
+pub fn[T] SlotMap::each(Self[T], (SlotKey, T) -> Unit) -> Unit
+pub fn[T] SlotMap::get(Self[T], SlotKey) -> T?
+pub fn[T] SlotMap::insert(Self[T], T) -> SlotKey?
+pub fn[T] SlotMap::insert_with(Self[T], (SlotKey) -> T) -> SlotKey?
+pub fn[T] SlotMap::is_empty(Self[T]) -> Bool
+pub fn[T] SlotMap::length(Self[T]) -> Int32
+pub fn[T] SlotMap::new(capacity? : Int32, max_slots? : Int32) -> Self[T]
+pub fn[T] SlotMap::remove(Self[T], SlotKey) -> T?
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SubKey {
+  req_id : UInt64
+  track : TrackId
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SubRoute {
+  sub : SubKey
+  tx_alias : UInt64
+  kind : TrackKind
+  sub_priority : Byte
+  pub_priority : Byte
+  group_order : GroupOrder
+  delivery_timeout_ms : UInt64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SubscribeResult {
+  Ok(track_id~ : TrackId, tx_alias~ : UInt64, largest~ : (UInt64, UInt64)?, late_join_objects~ : Int32, upstream_deduped~ : Bool)
+  Rejected(code~ : UInt64, reason~ : String)
+  ProtocolError(code~ : UInt64, reason~ : String)
+}
+
+pub struct TrackCache {
+  // private fields
+}
+pub fn TrackCache::abort_subgroup(Self, UInt64, UInt64) -> Unit
+pub fn TrackCache::bytes_used(Self) -> Int64
+pub fn TrackCache::clear(Self) -> Unit
+pub fn TrackCache::clear_and_unregister(Self) -> Unit
+pub fn TrackCache::each_latest_keyframe_group(Self, (CachedObject) -> Unit) -> Int32
+pub fn TrackCache::encode_fetch_stream(Self, UInt64, @wire.LocationFilter, Bool, @buffer.Buffer) -> Int32 raise @wire.WireError
+pub fn TrackCache::group_count(Self) -> Int32
+pub fn TrackCache::has_keyframe(Self) -> Bool
+pub fn TrackCache::insert(Self, FastObjectRef) -> Bool
+pub fn TrackCache::largest_location(Self) -> (UInt64, UInt64)?
+pub fn TrackCache::largest_obj(Self) -> ObjLocation
+pub fn TrackCache::latest_keyframe_group(Self) -> UInt64?
+pub fn TrackCache::mark_group_complete(Self, UInt64, ended_track? : Bool) -> Unit
+pub fn TrackCache::mode(Self) -> CacheMode
+pub fn TrackCache::new(TrackId, CacheMode, Int32, Int32, GlobalCacheBudget) -> Self
+pub fn TrackCache::query_range(Self, ResolvedRange, Bool, (CachedObject) -> Unit) -> Int32
+pub fn TrackCache::track_id(Self) -> TrackId
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TrackId {
+  key : SlotKey
+}
+pub fn TrackId::index(Self) -> Int32
+pub fn TrackId::invalid() -> Self
+pub fn TrackId::is_valid(Self) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TrackKind {
+  Audio
+  Video
+  Data
+}
+
+pub(all) struct TrackStats {
+  kind : TrackKind
+  subscribers : Int32
+  objects_in : UInt64
+  bytes_in : UInt64
+  objects_fanned_out : UInt64
+  cache_bytes_used : Int64
+  cache_groups : Int32
+  has_publisher : Bool
+  upstream_subscribed : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UpstreamAction {
+  SubscribeUpstream(peer~ : PeerId, track_id~ : TrackId, track~ : @wire.FullTrackName, filter~ : @wire.LocationFilter)
+  UnsubscribeUpstream(peer~ : PeerId, track_id~ : TrackId, track~ : @wire.FullTrackName)
+}
+
+// Type aliases
+
+// Traits
