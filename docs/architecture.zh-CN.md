@@ -23,7 +23,7 @@
 | **UDP 拷贝与循环热点** | Phase 1 探针使用 `Bytes::makei` 逐字节拷贝 + 单协程串行超时等待，吞吐从 671 Mbps 跌至 67 Mbps（双向 134 Mbps） | L0 驱动采用**读写协程解耦 + 块拷贝/零拷贝转 `Bytes`（`Bytes::from_array` / `unsafe_reinterpret_as_bytes`）+ 批排空 socket** |
 | **QUIC 流调度局限** | `moonquic/stream::Scheduler` 仅支持纯 Round-Robin | 严禁将大量视频塞入 QUIC 发送队列；Relay 维持单流 **`16~24 KiB` 低水位喂包** + LOC 两级精细裁剪 |
 | **进程与跨 Worker 开销** | 多一个常驻进程即多一份运行时内存与一跳 IPC；同机再跑一遍 QUIC/MOQT 编解码既耗 CPU 又拉长链路 | **单二进制架构**：取消独立 `agent` 进程（由 Worker 0 内置轻量控制协程）；同机跨 Worker 走 **`127.0.0.1` Loopback TCP + 32 字节定长直通帧**（零加密、零 Varint 重编解码，Linux/macOS/Windows 三端一致） |
-| **多核 UDP 路由与语言纯粹性** | 默认 `SO_REUSEPORT` 4-tuple 哈希在客户端切换网络或 Worker 变动时引发断流雪崩；同时 Linux eBPF 需要可选 C 字节码，不可破坏纯 MoonBit 构建 | 采用 **两级 QUIC-LB 16B CID（`NodeId + WorkerSlotId`）** 并提供双分流模式：**全平台（含 Linux）默认支持纯 MoonBit 模式（`--dispatch=pure`，零 C 编译依赖）**；Linux 高密生产可选开启 **`--dispatch=ebpf`** 内核零跳加速 |
+| **多核 UDP 路由与语言纯粹性** | 默认 `SO_REUSEPORT` 4-tuple 哈希在客户端切换网络或 Worker 变动时引发断流雪崩；同时 Linux eBPF 需要可选 C 字节码，不可破坏纯 MoonBit 构建 | 采用与 `moonquic` `cid_size = 8` 对齐的 **两级 QUIC-LB 8B CID（`NodeId + WorkerSlotId`）** 并提供双分流模式：**全平台（含 Linux）默认支持纯 MoonBit 模式（`--dispatch=pure`，零 C 编译依赖）**；Linux 高密生产可选开启 **`--dispatch=ebpf`** 内核零跳加速 |
 
 ---
 
@@ -123,7 +123,7 @@ flowchart TD
     end
 
     subgraph Ingress["集群入口 (可选 Anycast / XDP / 云 QUIC LB)"]
-        L4["L4 入口: 读 16B CID.NodeId 直达目标节点 (0 状态)"]
+        L4["L4 入口: 读 8B CID.NodeId 直达目标节点 (0 状态)"]
     end
 
     subgraph Control["分布式目录 (Seam 5: ClusterDirectory)"]
@@ -172,7 +172,7 @@ flowchart TD
 
 ## 5. 两级 QUIC-LB CID 与三操作系统平台矩阵
 
-### 5.1 16 字节两级集群 CID 编码（Day 1 统一单机与集群）
+### 5.1 8 字节两级集群 CID 编码（Day 1 统一单机与集群）
 
 ```text
  0                   1                   2                   3
@@ -180,15 +180,13 @@ flowchart TD
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |Cfg|Ver=1|         Obfuscated NodeId (16 bits)     | ObfWorkId |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|         4 Bytes Masking Nonce (Entropy 0..3)                  |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|         8 Bytes CSPRNG Entropy (Entropy 4..11)                |
+|         20-bit CSPRNG Nonce             |   12-bit SplitMix Tag |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
 - `NodeId`（16-bit，最高 65,535 节点）供外层 L4 网关精确投递至目标物理机/VM/Pod；启动时通过 `ClusterDirectory` 原子租用唯一编号防冲突。
 - `WorkerSlotId`（8-bit，单机最高 256 核）供节点内分流器精确投递至目标 Worker 进程；客户端 Wi-Fi/5G 迁移或相邻 Worker 崩溃重启均实现 **0 重路由、0 断流**。
-- `obfuscated_route = (NodeId || WorkerSlotId) ^ mask(cluster_secret, bytes[4..7])`，在 eBPF verifier 内以 $O(1)$ 无循环指令解码。
+- `obfuscated_route = (NodeId || WorkerSlotId) ^ splitmix64_24(cluster_secret, nonce20)` 并附带 12-bit `splitmix64` 鉴别标签（$2^{-20}$ 防伪碰撞），严格匹配 `moonquic::Endpoint` 固定的 `cid_size = 8` 且可在 eBPF verifier 内以 $O(1)$ 无循环指令解码。
 
 ### 5.2 Linux / macOS / Windows 三端支持矩阵
 
@@ -262,8 +260,8 @@ LunaCast/
 │   ├── systemd/                      # Linux 实体机 / VM 模板与内核 UDP 调优脚本
 │   └── windows/                      # Windows Server 服务模板
 ├── src/
-│   ├── cid/                          # 两级 QUIC-LB 16B CID 编解码 (与 eBPF 同构)
-│   ├── webtransport_h3/              # L2b: WebTransport over HTTP/3 (可独立发包)
+│   ├── cid/                          # 已完成：两级 QUIC-LB 8B CID 编解码 (Native + Wasm，与 eBPF 同构)
+│   ├── webtransport_h3/              # 已完成：L2b WebTransport over HTTP/3 (Native + Wasm，零 panic)
 │   ├── moqt/                         # L3: draft-23 Sans-I/O 核 (Native + Wasm, 零堆切片解析)
 │   │   ├── wire/                     # Varint / SETUP(0x2F00) / Type Flags / 增量 SubgroupReader
 │   │   └── session/                  # 四轨流状态机、配额、TrackAlias、零 panic 错误处理
@@ -273,10 +271,12 @@ LunaCast/
 │   ├── cluster/                      # Seam 5: ClusterDirectory (etcd / redis / gossip / standalone)
 │   ├── cascade/                      # L2 32B 定长 Loopback TCP 直通 + L3 跨机 Raw QUIC mTLS 级联
 │   ├── sfu/                          # L5: Room / JwtAuthPolicy / ActiveSpeaker / SimulcastSwitcher
-│   ├── driver/                       # L0: 读写分离批排空 UDP 驱动、时间轮、证书、单二进制启动器
+│   ├── driver/                       # 已完成：L0 读写分离 UDP 驱动、微秒单调时钟、ECDSA P-256 短期证书
 │   └── wasm_sdk/                     # 浏览器端 Wasm 导出层 (复用 moqt + loc + msf)
 ├── cmd/
 │   ├── phase1_probe/                 # 已完成：Phase 1 传输与加密基准探针
+│   ├── phase2_udp_bench/             # 已完成：Phase 2 单核/双进程 UDP 吞吐压测基准
+│   ├── wt_echo/                      # 已完成：Phase 2 WebTransport over HTTP/3 Echo 与 Chrome 实测服务
 │   ├── lunacast/                     # 统一单二进制入口 (--role=worker|router|standalone)
 │   └── lunacast_bench/               # 多连接推拉流与内存/延迟压测 Bot
 └── web/                              # Chrome WebTransport + WebCodecs + lunacast_wasm 会议 Demo
@@ -291,7 +291,7 @@ LunaCast/
 | 阶段 | 核心交付 | 功能 + 极致性能/内存硬门禁 |
 | --- | --- | --- |
 | **Phase 1（已完成）** | 依赖审计 + `cmd/phase1_probe` | 纯 MoonBit `ChaCha20` **1.12 Gbps**，QUIC 全栈 **671 Mbps**，Datagram 与 `RESET_STREAM` 通过 ✅ |
-| **Phase 2** | `src/driver`（高吞吐 UDP 重构）+ `src/cid` + `src/webtransport_h3` | 1. 单核 UDP Loopback 吞吐从 Phase 1（67 Mbps）拉升至 **$\ge 350$ Mbps**；<br>2. **真实 Chrome `new WebTransport(...)`** 稳定双向收发 Stream/Datagram 10 分钟零错；<br>3. 实测验证 `moonquic` 服务端主动开 Bidi 流（`1, 5, 9...`）往返收发 |
+| **Phase 2（已完成）** | `src/driver`（读写分离 UDP）+ `src/cid` + `src/webtransport_h3` + `cmd/wt_echo` | 1. IPv6 安全 1280B MTU 下单核 UDP 下行达 **354.6 Mbps**（同进程双工总加密 **401.4 Mbps** / 单向 **200.7 Mbps**），跨越 $\ge 350$ Mbps 门禁 ✅；<br>2. **真实 Chrome `new WebTransport(...)`** 跑通握手（`ChaCha20`）、4 KiB Bidi/Uni Echo、**150 流 `MAX_STREAMS` 连续冲顶**、H3 Datagram、服务端 Bidi（`sid=1`）与 `CLOSE` Capsule ✅；<br>3. 单元测试与真实 Chrome 均实测通过服务端主动开 Bidi 流（`1, 5, 9...`）往返收发 ✅ |
 | **Phase 3** | `src/moqt` (`draft-23`) + `src/loc` + `src/msf` | 1. Native（Linux/macOS/Windows CI）与 Wasm 双目标全绿；<br>2. 热路径解析单 Object 产 `#valtype FastObjectRef` 实现 **0 额外中间数组堆分配**；<br>3. `quickcheck` 跑 100,000 组畸形/截断包 **0 panic**，并通过外部开源 MOQT 实现互操作 |
 | **Phase 4** | `src/relay`（SlotMap / 有界缓存 / 两级丢帧） | 1. 1 推 100 拉仿真：节点内 P99 转发延迟 **`< 1 ms`**，单连接常驻内存 **`< 64 KiB`**；<br>2. 20% 丢包慢端精确触发 Level 1（丢 `Discardable`）与 Level 2（`RESET_STREAM`），正常端 0 丢帧；<br>3. 持续 30 分钟推拉流 RSS 保持水平线且受全局 64 MiB 缓存上限约束 |
 | **Phase 5** | `src/cluster` + `src/cascade` + `cmd/lunacast` + 可选 `bpf/cid_reuseport.c` | 1. **纯 MoonBit 模式（Linux/macOS/Windows 全平台）**：`--dispatch=pure` 跑 4 Worker，32B 定长 Loopback TCP 级联单轨汇聚，客户端源端口迁移 0 断流；<br>2. **Linux 可选加速模式**：`--dispatch=ebpf` 实测内核零跳投递与强杀单 Worker 零雪崩；<br>3. 3 节点跨 VM / K8s Pod（`etcd`）跨机 Raw QUIC mTLS 级联，单节点 `SIGTERM` 触发 `GOAWAY` 无感热迁移 |

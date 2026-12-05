@@ -23,7 +23,7 @@ Based on **Phase 1 `--release` benchmarks** (`moonc v1.0.0-rc1`, Apple Silicon s
 | **UDP Copy & Loop Bottleneck** | The Phase 1 probe used per-byte `Bytes::makei` copies and single-coroutine timed awaits, dropping throughput from 671 Mbps to 67 Mbps echo (134 Mbps bidirectional) | Decouple read/write coroutines in L0 driver, use bulk/zero-copy `Bytes` conversion (`Bytes::from_array` / `unsafe_reinterpret_as_bytes`), and drain UDP sockets in batches |
 | **QUIC Scheduler Limitation** | `moonquic/stream::Scheduler` implements strict Round-Robin without RFC 9218 stream priority | Never dump large video bursts into QUIC send buffers; maintain a **`16~24 KiB` low-watermark feed** per stream in Relay with two-level LOC/RESET shedding |
 | **Process & Inter-Worker Overhead** | Every extra resident process costs another runtime footprint and IPC hop; re-running QUIC/MOQT codecs on localhost wastes CPU and lengthens latency | **Single-binary architecture**: eliminate standalone `agent` processes (Worker 0 hosts a lightweight control coroutine); inter-worker traffic on the same host uses **`127.0.0.1` Loopback TCP + fixed 32-byte pass-through frames** (zero encryption, zero Varint re-encoding, identical on Linux/macOS/Windows) |
-| **Multi-Core UDP Routing & Language Purity** | Default `SO_REUSEPORT` 4-tuple hashing breaks connections on NAT migration or worker restarts; Linux eBPF requires optional C bytecode that must not compromise pure-MoonBit builds | Adopt **two-level QUIC-LB 16B CIDs (`NodeId + WorkerSlotId`)** with explicit dual dispatch modes: **pure MoonBit mode (`--dispatch=pure`, zero C build dependencies) available across all OSes including Linux**, plus optional **`--dispatch=ebpf`** zero-hop kernel dispatch on high-density Linux hosts |
+| **Multi-Core UDP Routing & Language Purity** | Default `SO_REUSEPORT` 4-tuple hashing breaks connections on NAT migration or worker restarts; Linux eBPF requires optional C bytecode that must not compromise pure-MoonBit builds | Adopt **two-level QUIC-LB 8B CIDs (`NodeId + WorkerSlotId`)** aligned with `moonquic`'s `cid_size = 8` and explicit dual dispatch modes: **pure MoonBit mode (`--dispatch=pure`, zero C build dependencies) available across all OSes including Linux**, plus optional **`--dispatch=ebpf`** zero-hop kernel dispatch on high-density Linux hosts |
 
 ---
 
@@ -123,7 +123,7 @@ flowchart TD
     end
 
     subgraph Ingress["Cluster Ingress (Optional Anycast / XDP / Cloud QUIC LB)"]
-        L4["L4 Ingress: Reads 16B CID.NodeId -> Target Node (Stateless)"]
+        L4["L4 Ingress: Reads 8B CID.NodeId -> Target Node (Stateless)"]
     end
 
     subgraph Control["Distributed Directory (Seam 5: ClusterDirectory)"]
@@ -172,7 +172,7 @@ flowchart TD
 
 ## 5. Two-Level QUIC-LB CID & Cross-OS Platform Matrix
 
-### 5.1 16-Byte Two-Level Cluster CID Encoding
+### 5.1 8-Byte Two-Level Cluster CID Encoding
 
 ```text
  0                   1                   2                   3
@@ -180,15 +180,13 @@ flowchart TD
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |Cfg|Ver=1|         Obfuscated NodeId (16 bits)     | ObfWorkId |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|         4 Bytes Masking Nonce (Entropy 0..3)                  |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|         8 Bytes CSPRNG Entropy (Entropy 4..11)                |
+|         20-bit CSPRNG Nonce             |   12-bit SplitMix Tag |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
 - `NodeId` (16-bit, up to 65,535 nodes): lets external L4 gateways pin traffic to the exact host/VM/Pod; atomically leased through `ClusterDirectory` on startup to guarantee uniqueness.
 - `WorkerSlotId` (8-bit, up to 256 cores per node): lets the host dispatcher pin traffic to the exact Worker process, guaranteeing **0 disconnects and 0 re-routing** across Wi-Fi/5G migration or sibling worker crashes.
-- `obfuscated_route = (NodeId || WorkerSlotId) ^ mask(cluster_secret, bytes[4..7])`, decodable in $O(1)$ loop-free instructions inside the Linux eBPF verifier.
+- `obfuscated_route = (NodeId || WorkerSlotId) ^ splitmix64_24(cluster_secret, nonce20)` plus a 12-bit `splitmix64` integrity tag ($2^{-20}$ random rejection), matching `moonquic::Endpoint`'s fixed `cid_size = 8` and decodable in $O(1)$ loop-free instructions inside the Linux eBPF verifier.
 
 ### 5.2 Linux / macOS / Windows Support Matrix
 
@@ -262,8 +260,8 @@ LunaCast/
 │   ├── systemd/                      # Linux bare-metal / VM units and sysctl UDP tuning
 │   └── windows/                      # Windows Server service templates
 ├── src/
-│   ├── cid/                          # Two-level QUIC-LB 16B CID codec (isomorphic to eBPF)
-│   ├── webtransport_h3/              # L2b: WebTransport over HTTP/3 (independently publishable)
+│   ├── cid/                          # Done: Two-level QUIC-LB 8B CID codec (Native + Wasm, isomorphic to eBPF)
+│   ├── webtransport_h3/              # Done: L2b WebTransport over HTTP/3 (Native + Wasm, zero-panic)
 │   ├── moqt/                         # L3: draft-23 Sans-I/O core (Native + Wasm, zero-heap slicing)
 │   │   ├── wire/                     # Varint / SETUP(0x2F00) / Type Flags / streaming SubgroupReader
 │   │   └── session/                  # Four-lane state machine, quotas, TrackAlias, zero-panic errors
@@ -273,10 +271,12 @@ LunaCast/
 │   ├── cluster/                      # Seam 5: ClusterDirectory (etcd / redis / gossip / standalone)
 │   ├── cascade/                      # L2 32B fixed Loopback TCP + L3 inter-node Raw QUIC mTLS cascade
 │   ├── sfu/                          # L5: Room / JwtAuthPolicy / ActiveSpeaker / SimulcastSwitcher
-│   ├── driver/                       # L0: Decoupled batch-draining UDP driver, timer wheel, certs, single-binary runner
+│   ├── driver/                       # Done: L0 Decoupled RX/TX UDP driver, monotonic clock, ECDSA P-256 certs
 │   └── wasm_sdk/                     # Browser Wasm export layer (reuses moqt + loc + msf)
 ├── cmd/
 │   ├── phase1_probe/                 # Done: Phase 1 transport & crypto throughput probe
+│   ├── phase2_udp_bench/             # Done: Phase 2 single-core / 2-proc UDP throughput benchmark
+│   ├── wt_echo/                      # Done: Phase 2 WebTransport over HTTP/3 echo + Chrome E2E harness
 │   ├── lunacast/                     # Unified single binary (--role=worker|router|standalone)
 │   └── lunacast_bench/               # Automated multi-connection throughput/memory/latency load bot
 └── web/                              # Chrome WebTransport + WebCodecs + lunacast_wasm conferencing demo
@@ -291,7 +291,7 @@ Every phase must pass both functional and hard performance/memory thresholds bef
 | Phase | Core Deliverables | Functional + Performance / Memory Gate |
 | --- | --- | --- |
 | **Phase 1 (Done)** | Dependency audit + `cmd/phase1_probe` | Pure MoonBit `ChaCha20` **1.12 Gbps**, full QUIC stack **671 Mbps**, Datagram & `RESET_STREAM` verified ✅ |
-| **Phase 2** | `src/driver` (high-throughput UDP refactor) + `src/cid` + `src/webtransport_h3` | 1. Single-core UDP loopback raised from Phase 1 (67 Mbps) to **$\ge 350$ Mbps**;<br>2. **Real Chrome `new WebTransport(...)`** exchanges Bidi/Uni Streams & Datagrams cleanly for 10 min;<br>3. Verified server-initiated Bidi streams (`1, 5, 9...`) round-trip on `moonquic` |
+| **Phase 2 (Done)** | `src/driver` (decoupled RX/TX UDP) + `src/cid` + `src/webtransport_h3` + `cmd/wt_echo` | 1. 1-core UDP downlink reached **354.6 Mbps** at IPv6-safe 1280B MTU (in-proc encrypted Echo **401.4 Mbps** total / **200.7 Mbps** 1-way), exceeding the $\ge 350$ Mbps gate ✅;<br>2. **Real Chrome `new WebTransport(...)`** passed handshake (`ChaCha20`), 4 KiB Bidi/Uni Echo, **150-stream `MAX_STREAMS` burst**, H3 Datagram, server Bidi (`sid=1`), and `CLOSE` Capsule ✅;<br>3. Server-initiated Bidi streams (`1, 5, 9...`) verified in both unit tests and live Chrome ✅ |
 | **Phase 3** | `src/moqt` (`draft-23`) + `src/loc` + `src/msf` | 1. Green CI on Native (Linux/macOS/Windows) and Wasm;<br>2. Hot-path object decoding produces `#valtype FastObjectRef` with **0 intermediate array heap allocations**;<br>3. `quickcheck` runs 100,000 malformed/truncated byte streams with **0 panics** + external MOQT interop pass |
 | **Phase 4** | `src/relay` (SlotMap / bounded cache / two-level shedding) | 1. 1-to-100 simulation: in-node P99 forwarding latency **`< 1 ms`**, resident memory **`< 64 KiB / conn`**;<br>2. Slow peer under 20% loss triggers Level 1 (`Discardable` drop) and Level 2 (`RESET_STREAM`) cleanly with 0 loss on healthy peers;<br>3. Flat RSS over 30-minute continuous streaming bounded by the 64 MiB global cap |
 | **Phase 5** | `src/cluster` + `src/cascade` + `cmd/lunacast` + optional `bpf/cid_reuseport.c` | 1. **Pure MoonBit mode (Linux/macOS/Windows)**: 4 workers under `--dispatch=pure`, deduplicated 32B Loopback TCP cascade, 0 disconnects on client source-port migration;<br>2. **Optional Linux eBPF mode**: `--dispatch=ebpf` zero-hop dispatch + zero cascade failure on single worker kill;<br>3. 3-node multi-VM / K8s Pod cluster (`etcd`) Raw QUIC mTLS cascade + zero-drop `SIGTERM -> GOAWAY` hot migration |

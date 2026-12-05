@@ -1,0 +1,12 @@
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/async",
+  "moonbitlang/async/socket",
+  "moonbitstack/moonquic/conn",
+  "websprit/lunacast/src/driver",
+  "websprit/lunacast/src/webtransport_h3",
+}
+
+pkgtype(kind: "executable")
+
+supported_targets = "native"
