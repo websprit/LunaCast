@@ -233,8 +233,28 @@ async fn WorkerRuntime::run_directory_sync_loop(
       let deltas = ctx.dir.sync(now_ms~) catch {
         e => if @async.is_being_cancelled() { raise e } else { [] }
       }
-      if self.cfg.worker_slot == b'\x00' && self.cfg.workers > 1 {
-        for d in deltas {
+      let sync_now_us = ctx.clock.now_us()
+      for d in deltas {
+        match d {
+          RoutePublished(rt) =>
+            if rt.origin_node != self.cfg.node_id &&
+              !self.has_any_sibling_ns(rt.namespace_prefix) {
+              self.fanout_external_ns_event(
+                ctx,
+                rt.namespace_prefix,
+                true,
+                sync_now_us,
+              )
+            }
+          RouteWithdrawn(namespace_prefix~, origin_node~) =>
+            if origin_node != self.cfg.node_id {
+              self.fanout_external_ns_event(
+                ctx, namespace_prefix, false, sync_now_us,
+              )
+            }
+          _ => ()
+        }
+        if self.cfg.worker_slot == b'\x00' && self.cfg.workers > 1 {
           self.broadcast_dir_delta_to_siblings(d)
         }
       }
@@ -321,6 +341,9 @@ async fn WorkerRuntime::run_l3_mesh_server(
         on_object_ingested=(tr, fobj) => self.push_to_sibling_sinks(tr, fobj),
         find_conn_by_peer=find_conn,
         find_inflight_pull_by_track=find_pull,
+        query_external_ns_suffixes=(pfx, ms) => {
+          self.query_external_ns_suffixes(ctx, pfx, ms)
+        },
       )
     },
   )

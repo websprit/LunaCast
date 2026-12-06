@@ -3,6 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 RUNS="${RUNS:-3}"
+SOAK_SECONDS="${SOAK_SECONDS:-3}"
 
 echo "=== LunaCast Phase 4 Reproducible Relay Benchmark ==="
 echo "Host: $(uname -s) $(uname -r) $(uname -m)"
@@ -57,3 +58,7 @@ trap 'rm -f "$TMP_SOAK"' EXIT
 SOAK_KB=$(measure_rss_kb soak "$TMP_SOAK")
 cat "$TMP_SOAK"
 echo "Soak Max OS RSS: ${SOAK_KB} KiB ($(awk -v k="$SOAK_KB" 'BEGIN { printf "%.2f", k / 1024.0 }') MiB)"
+
+echo ""
+echo "--- 4. Wall-Clock Churn, Congestion Shedding & Zero-Leak Teardown Soak (SOAK_SECONDS=${SOAK_SECONDS}s) ---"
+"$BIN" soak-wallclock "$SOAK_SECONDS"

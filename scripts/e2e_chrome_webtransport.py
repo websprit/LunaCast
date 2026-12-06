@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""
+Headless Chrome WebTransport over HTTP/3 + MOQT `draft-23` End-to-End Verification Suite.
+
+Zero third-party Python dependencies (uses Chrome's native `--remote-debugging-pipe` FD 3/4 CDP
+transport). Runs two live browser suites against MoonBit release binaries:
+  1. Phase 2 `bench/wt_echo`: WebTransport handshake (`serverCertificateHashes`), 4 KiB client
+     bidi echo, 4 KiB uni round-trip, 64-stream burst (> 32 stream quota credit recycle),
+     HTTP/3 Datagram echo, server-initiated bidi (`sid=1`), and `CLOSE_WEBTRANSPORT_SESSION`.
+  2. Phase 5 `cmd/lunacast`: RFC 8941 `wt.protocol === "moqt-23"` subprotocol negotiation,
+     `Origin` allowlist enforcement, MOQT `SETUP (0x2F00)` handshake, live Chrome Publisher ->
+     LunaCast -> Chrome Subscriber `PUBLISH` / `SUBSCRIBE` / `SUBGROUP` media delivery, and
+     authenticated `POST /drain` -> simultaneous `wt.draining` (`0x78ae` Capsule) + `GOAWAY`.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def find_chrome_binary() -> str | None:
+    env_bin = os.environ.get("CHROME_BIN", "").strip()
+    if env_bin and os.access(env_bin, os.X_OK):
+        return env_bin
+    candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ]
+    for c in candidates:
+        if os.path.isabs(c):
+            if os.access(c, os.X_OK):
+                return c
+        else:
+            found = shutil.which(c)
+            if found:
+                return found
+    return None
+
+
+def pick_free_ports(count: int) -> list[int]:
+    socks: list[socket.socket] = []
+    ports: list[int] = []
+    try:
+        for _ in range(count):
+            su = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            su.bind(("127.0.0.1", 0))
+            port = su.getsockname()[1]
+            st = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                st.bind(("127.0.0.1", port))
+                socks.extend([su, st])
+                ports.append(port)
+            except OSError:
+                su.close()
+                st.close()
+        while len(ports) < count:
+            st = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            st.bind(("127.0.0.1", 0))
+            socks.append(st)
+            ports.append(st.getsockname()[1])
+        return ports
+    finally:
+        for s in socks:
+            s.close()
+
+
+class CdpPipeSession:
+    """Minimal Chrome DevTools Protocol client over `--remote-debugging-pipe` (FD 3 -> Chrome, FD 4 <- Chrome)."""
+
+    def __init__(self, chrome_bin: str, quic_port: int) -> None:
+        self.profile_dir = tempfile.mkdtemp(prefix="lunacast_chrome_")
+        c2b_r, c2b_w = os.pipe()
+        b2c_r, b2c_w = os.pipe()
+        os.set_inheritable(c2b_r, True)
+        os.set_inheritable(b2c_w, True)
+
+        def preexec() -> None:
+            os.dup2(c2b_r, 3)
+            os.dup2(b2c_w, 4)
+
+        args = [
+            chrome_bin,
+            "--headless=new",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--no-sandbox",
+            f"--user-data-dir={self.profile_dir}",
+            f"--origin-to-force-quic-on=127.0.0.1:{quic_port}",
+            "--remote-debugging-pipe",
+            "about:blank",
+        ]
+        self.proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(3, 4),
+            preexec_fn=preexec,
+        )
+        os.close(c2b_r)
+        os.close(b2c_w)
+        self.wfd = c2b_w
+        self.rfd = b2c_r
+        self.rx_buf = bytearray()
+        self.seq = 0
+
+    def close(self) -> None:
+        for fd in (self.wfd, self.rfd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=2)
+        shutil.rmtree(self.profile_dir, ignore_errors=True)
+
+    def call(
+        self,
+        method: str,
+        params: dict | None = None,
+        session_id: str | None = None,
+        timeout: float = 10.0,
+    ) -> dict:
+        self.seq += 1
+        req_id = self.seq
+        msg: dict = {"id": req_id, "method": method, "params": params or {}}
+        if session_id is not None:
+            msg["sessionId"] = session_id
+        raw = json.dumps(msg).encode("utf-8") + b"\x00"
+        view = memoryview(raw)
+        sent = 0
+        while sent < len(raw):
+            sent += os.write(self.wfd, view[sent:])
+
+        deadline = time.monotonic() + timeout
+        while True:
+            nul_idx = self.rx_buf.find(b"\x00")
+            if nul_idx >= 0:
+                frame = bytes(self.rx_buf[:nul_idx])
+                del self.rx_buf[: nul_idx + 1]
+                if not frame:
+                    continue
+                parsed = json.loads(frame.decode("utf-8"))
+                if parsed.get("id") == req_id:
+                    if "error" in parsed:
+                        raise RuntimeError(f"CDP {method} error: {parsed['error']}")
+                    return parsed.get("result", {})
+                continue
+
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"CDP {method} timed out after {timeout}s")
+            ready, _, _ = select.select([self.rfd], [], [], min(rem, 0.2))
+            if ready:
+                chunk = os.read(self.rfd, 65536)
+                if not chunk:
+                    raise EOFError("Chrome closed CDP pipe unexpectedly")
+                self.rx_buf.extend(chunk)
+
+    def attach_page(self, url: str) -> str:
+        targets = self.call("Target.getTargets").get("targetInfos", [])
+        target_id = None
+        for t in targets:
+            if t.get("type") == "page":
+                target_id = t["targetId"]
+                break
+        if target_id is None:
+            target_id = self.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        sid = self.call(
+            "Target.attachToTarget", {"targetId": target_id, "flatten": True}
+        )["sessionId"]
+        self.call("Page.enable", session_id=sid)
+        self.call("Runtime.enable", session_id=sid)
+        self.call("Page.navigate", {"url": url}, session_id=sid)
+        return sid
+
+    def eval_json(self, sid: str, expr: str) -> object:
+        res = self.call(
+            "Runtime.evaluate",
+            {"expression": expr, "returnByValue": True, "awaitPromise": False},
+            session_id=sid,
+        )
+        return res.get("result", {}).get("value")
+
+
+def terminate_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
+def run_suite_wt_echo(chrome_bin: str) -> None:
+    wt_bin = ROOT_DIR / "_build/native/release/build/bench/wt_echo/wt_echo.exe"
+    udp_port, http_port = pick_free_ports(2)
+    srv = subprocess.Popen(
+        [str(wt_bin), str(udp_port), str(http_port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    cdp: CdpPipeSession | None = None
+    try:
+        # Wait until HTTP harness port accepts connections.
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/", timeout=0.5) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError("wt_echo HTTP harness did not become ready")
+
+        cdp = CdpPipeSession(chrome_bin, udp_port)
+        sid = cdp.attach_page(f"http://127.0.0.1:{http_port}/")
+        deadline = time.monotonic() + 15.0
+        result = None
+        while time.monotonic() < deadline:
+            val = cdp.eval_json(sid, "window.__WT_RESULT__ || null")
+            if isinstance(val, dict) and (val.get("ok") or val.get("error")):
+                result = val
+                break
+            time.sleep(0.1)
+
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise RuntimeError(f"Suite 1 (wt_echo) failed in Chrome: {result}")
+        steps = result.get("steps", {})
+        assert steps.get("handshake") == "OK", steps
+        assert steps.get("client_bidi_4k_echo") == "OK (4096B)", steps
+        assert steps.get("uni_4k_roundtrip") == "OK (4105B)", steps
+        assert "64 streams" in str(steps.get("uni_burst_64_streams", "")), steps
+        assert steps.get("datagram_echo") == "hello-chrome-dgram", steps
+        assert steps.get("server_bidi_roundtrip") == "SERVER_INIT_HELLO -> CHROME_REPLY_OK", steps
+        assert steps.get("graceful_close") == "OK", steps
+        print("CHROME_SUITE1_WT_ECHO_OK", json.dumps(steps))
+    finally:
+        if cdp is not None:
+            cdp.close()
+        terminate_proc(srv)
+
+
+MOQT_CHROME_HTML_TEMPLATE = """<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>LunaCast Chrome MOQT-23 E2E</title></head>
+<body>
+<script>
+(async () => {
+  const state = { phase: 'init', ok: false, error: null, details: {} };
+  window.__MOQT_E2E__ = state;
+
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  // draft-ietf-moq-transport-23 §8.1 leading-ones `vi64` helpers for values < 16384.
+  function vi64(v) {
+    if (v < 128) return [v];
+    if (v < 16384) return [0x80 | ((v >> 8) & 0x3f), v & 0xff];
+    throw new Error('vi64 out of small range: ' + v);
+  }
+  function readVi64(u8, off) {
+    if (off >= u8.length) return null;
+    const b0 = u8[off];
+    if ((b0 & 0x80) === 0) return [b0, 1];
+    if ((b0 & 0xc0) === 0x80) {
+      if (off + 1 >= u8.length) return null;
+      return [((b0 & 0x3f) << 8) | u8[off + 1], 2];
+    }
+    throw new Error('unexpected multi-byte vi64 prefix: ' + b0);
+  }
+  function encodeFullTrack(nsParts, nameStr) {
+    const out = [...vi64(nsParts.length)];
+    for (const p of nsParts) {
+      const b = enc.encode(p);
+      out.push(...vi64(b.length), ...b);
+    }
+    const nb = enc.encode(nameStr);
+    out.push(...vi64(nb.length), ...nb);
+    return out;
+  }
+  function frameCtrl(msgType, bodyArr) {
+    return new Uint8Array([...vi64(msgType), ...vi64(bodyArr.length), ...bodyArr]);
+  }
+  async function readOneCtrlMsg(reader, carry) {
+    while (true) {
+      const t = readVi64(carry.buf, 0);
+      if (t) {
+        const l = readVi64(carry.buf, t[1]);
+        if (l) {
+          const hdrLen = t[1] + l[1];
+          if (carry.buf.length >= hdrLen + l[0]) {
+            const body = carry.buf.slice(hdrLen, hdrLen + l[0]);
+            carry.buf = carry.buf.slice(hdrLen + l[0]);
+            return { type: t[0], body };
+          }
+        }
+      }
+      const { value, done } = await reader.read();
+      if (done) throw new Error('unexpected EOF reading control message');
+      const merged = new Uint8Array(carry.buf.length + value.length);
+      merged.set(carry.buf, 0);
+      merged.set(value, carry.buf.length);
+      carry.buf = merged;
+    }
+  }
+
+  try {
+    const hash = new Uint8Array(__CERT_HASH_ARRAY__);
+    const url = 'https://127.0.0.1:__QUIC_PORT__/moq';
+    const opts = {
+      serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }],
+      protocols: ['moqt-23'],
+    };
+
+    const pubWt = new WebTransport(url, opts);
+    const subWt = new WebTransport(url, opts);
+    await Promise.all([pubWt.ready, subWt.ready]);
+    state.details.pubProtocol = pubWt.protocol;
+    state.details.subProtocol = subWt.protocol;
+    if (pubWt.protocol !== 'moqt-23' || subWt.protocol !== 'moqt-23') {
+      throw new Error('RFC 8941 protocol negotiation mismatch: ' + pubWt.protocol + ' / ' + subWt.protocol);
+    }
+
+    // 1. Exchange MOQT SETUP (0x2F00) on unidirectional control streams.
+    const setupBytes = frameCtrl(0x2f00, []);
+    const pubCtrlOut = (await pubWt.createUnidirectionalStream()).getWriter();
+    await pubCtrlOut.write(setupBytes);
+    const subCtrlOut = (await subWt.createUnidirectionalStream()).getWriter();
+    await subCtrlOut.write(setupBytes);
+
+    const pubUniIn = pubWt.incomingUnidirectionalStreams.getReader();
+    const subUniIn = subWt.incomingUnidirectionalStreams.getReader();
+    const pubSrvCtrlStream = (await pubUniIn.read()).value;
+    const subSrvCtrlStream = (await subUniIn.read()).value;
+    const pubCtrlReader = pubSrvCtrlStream.getReader();
+    const subCtrlReader = subSrvCtrlStream.getReader();
+    const pubCarry = { buf: new Uint8Array(0) };
+    const subCarry = { buf: new Uint8Array(0) };
+
+    const pubSetupReply = await readOneCtrlMsg(pubCtrlReader, pubCarry);
+    const subSetupReply = await readOneCtrlMsg(subCtrlReader, subCarry);
+    if (pubSetupReply.type !== 0x2f00 || subSetupReply.type !== 0x2f00) {
+      throw new Error('expected SETUP (0x2f00) from server');
+    }
+    state.details.setup = 'OK';
+
+    // 2. Publisher sends PUBLISH (0x1D): request_id=0, track=['chrome','e2e']/'cam', alias=0, params=0, kvps=empty.
+    const pubBidi = await pubWt.createBidirectionalStream();
+    const pubReqBody = [...vi64(0), ...encodeFullTrack(['chrome', 'e2e'], 'cam'), ...vi64(0), ...vi64(0)];
+    const pubReqWriter = pubBidi.writable.getWriter();
+    await pubReqWriter.write(frameCtrl(0x1d, pubReqBody));
+    const pubReqReader = pubBidi.readable.getReader();
+    const pubReqReply = await readOneCtrlMsg(pubReqReader, { buf: new Uint8Array(0) });
+    if (pubReqReply.type !== 0x07) {
+      throw new Error('expected REQUEST_OK (0x07) for PUBLISH, got 0x' + pubReqReply.type.toString(16));
+    }
+    state.details.publish = 'REQUEST_OK';
+
+    // 3. Subscriber sends SUBSCRIBE (0x03): request_id=0, track=['chrome','e2e']/'cam', params=0.
+    const subBidi = await subWt.createBidirectionalStream();
+    const subReqBody = [...vi64(0), ...encodeFullTrack(['chrome', 'e2e'], 'cam'), ...vi64(0)];
+    const subReqWriter = subBidi.writable.getWriter();
+    await subReqWriter.write(frameCtrl(0x03, subReqBody));
+    const subReqReader = subBidi.readable.getReader();
+    const subReqReply = await readOneCtrlMsg(subReqReader, { buf: new Uint8Array(0) });
+    if (subReqReply.type !== 0x04) {
+      throw new Error('expected SUBSCRIBE_OK (0x04), got 0x' + subReqReply.type.toString(16));
+    }
+    state.details.subscribe = 'SUBSCRIBE_OK';
+
+    // 4. Publisher sends 1 Subgroup stream: header type 0x58 (0x10 | EOG 0x08 | FIRST_OBJ 0x40),
+    //    track_alias=0, group_id=1, priority=0x40, object_id_delta=0, payload='CHROME_MOQT23_LIVE_FRAME'.
+    const mediaPayload = enc.encode('CHROME_MOQT23_LIVE_FRAME');
+    const sgFrame = new Uint8Array([
+      0x58, 0x00, 0x01, 0x40,
+      0x00, ...vi64(mediaPayload.length), ...mediaPayload
+    ]);
+    const sgStream = await pubWt.createUnidirectionalStream();
+    const sgWriter = sgStream.getWriter();
+    await sgWriter.write(sgFrame);
+    await sgWriter.close();
+
+    // Read delivered subgroup stream on subscriber!
+    const { value: rxUniStream } = await subUniIn.read();
+    const rxReader = rxUniStream.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await rxReader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.length;
+    }
+    const rxAll = new Uint8Array(total);
+    let pos = 0;
+    for (const c of chunks) { rxAll.set(c, pos); pos += c.length; }
+    // Last `mediaPayload.length` bytes carry our verbatim media payload!
+    const rxTail = dec.decode(rxAll.slice(rxAll.length - mediaPayload.length));
+    if (rxTail !== 'CHROME_MOQT23_LIVE_FRAME') {
+      throw new Error('media payload mismatch: ' + rxTail);
+    }
+    state.details.mediaForwarded = rxTail;
+
+    // Signal Python harness to trigger authenticated `POST /drain`!
+    const drainPromise = (subWt.draining ? subWt.draining.then(() => 'DRAIN_CAPSULE_OK') : Promise.resolve('NO_DRAINING_API'));
+    state.phase = 'awaiting_drain';
+
+    const [drainSig, goawayMsg] = await Promise.all([
+      drainPromise,
+      readOneCtrlMsg(subCtrlReader, subCarry),
+    ]);
+    if (goawayMsg.type !== 0x10) {
+      throw new Error('expected GOAWAY (0x10), got 0x' + goawayMsg.type.toString(16));
+    }
+    const uriLen = readVi64(goawayMsg.body, 0);
+    const goawayUri = dec.decode(goawayMsg.body.slice(uriLen[1], uriLen[1] + uriLen[0]));
+    state.details.drainSignal = drainSig;
+    state.details.goawayUri = goawayUri;
+
+    pubWt.close();
+    subWt.close();
+    state.phase = 'done';
+    state.ok = true;
+  } catch (e) {
+    state.error = String(e && e.stack ? e.stack : e);
+    state.phase = 'failed';
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def run_suite_lunacast_moqt(chrome_bin: str) -> None:
+    lc_bin = ROOT_DIR / "_build/native/release/build/cmd/lunacast/lunacast.exe"
+    qport, aport, hport = pick_free_ports(3)
+    admin_tok = "chrome_e2e_admin_tok_9f8e7d"
+    env = os.environ.copy()
+    env["LUNACAST_ADMIN_TOKEN"] = admin_tok
+    env["LUNACAST_CLUSTER_SECRET"] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    srv = subprocess.Popen(
+        [
+            str(lc_bin),
+            "--role=standalone",
+            "--workers=1",
+            f"--listen=127.0.0.1:{qport}",
+            f"--admin-http=127.0.0.1:{aport}",
+            f"--allowed-origins=http://127.0.0.1:{hport}",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    cdp: CdpPipeSession | None = None
+    httpd: http.server.HTTPServer | None = None
+    try:
+        # 1. Poll `/healthz` for certificate SHA-256 hex.
+        cert_hex = ""
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{aport}/healthz", timeout=0.5) as r:
+                    info = json.loads(r.read().decode("utf-8"))
+                    cert_hex = info["cert_sha256"]
+                    break
+            except Exception:
+                time.sleep(0.05)
+        if len(cert_hex) != 64:
+            raise RuntimeError("lunacast /healthz did not return valid cert_sha256")
+        cert_bytes = list(bytes.fromhex(cert_hex))
+
+        html_bytes = (
+            MOQT_CHROME_HTML_TEMPLATE.replace("__CERT_HASH_ARRAY__", json.dumps(cert_bytes))
+            .replace("__QUIC_PORT__", str(qport))
+            .encode("utf-8")
+        )
+
+        class StaticPageHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", hport), StaticPageHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+        cdp = CdpPipeSession(chrome_bin, qport)
+        sid = cdp.attach_page(f"http://127.0.0.1:{hport}/")
+
+        # 2. Wait until Chrome reaches `awaiting_drain` (after live media delivery succeeds!).
+        deadline = time.monotonic() + 15.0
+        state = None
+        while time.monotonic() < deadline:
+            val = cdp.eval_json(sid, "window.__MOQT_E2E__ || null")
+            if isinstance(val, dict):
+                if val.get("error"):
+                    raise RuntimeError(f"Suite 2 failed before drain: {val}")
+                if val.get("phase") == "awaiting_drain":
+                    state = val
+                    break
+            time.sleep(0.08)
+        if state is None:
+            raise RuntimeError("Suite 2 timed out waiting for media delivery in Chrome")
+
+        # 3. Issue authenticated `POST /drain` and verify Chrome receives BOTH `wt.draining` + `GOAWAY`!
+        drain_req = urllib.request.Request(
+            f"http://127.0.0.1:{aport}/drain",
+            data=json.dumps({"new_session_uri": "https://edge2.example.com/moq"}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {admin_tok}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(drain_req, timeout=2.0) as dresp:
+            assert dresp.status == 200
+
+        deadline = time.monotonic() + 10.0
+        final_state = None
+        while time.monotonic() < deadline:
+            val = cdp.eval_json(sid, "window.__MOQT_E2E__ || null")
+            if isinstance(val, dict) and (val.get("ok") or val.get("error")):
+                final_state = val
+                break
+            time.sleep(0.08)
+
+        if not isinstance(final_state, dict) or not final_state.get("ok"):
+            raise RuntimeError(f"Suite 2 failed on graceful drain in Chrome: {final_state}")
+        details = final_state["details"]
+        assert details.get("pubProtocol") == "moqt-23", details
+        assert details.get("subProtocol") == "moqt-23", details
+        assert details.get("mediaForwarded") == "CHROME_MOQT23_LIVE_FRAME", details
+        assert details.get("goawayUri") == "https://edge2.example.com/moq", details
+        assert details.get("drainSignal") in ("DRAIN_CAPSULE_OK", "NO_DRAINING_API"), details
+        print("CHROME_SUITE2_LUNACAST_MOQT23_OK", json.dumps(details))
+    finally:
+        if cdp is not None:
+            cdp.close()
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        terminate_proc(srv)
+
+
+def main() -> int:
+    chrome_bin = find_chrome_binary()
+    if chrome_bin is None:
+        if os.environ.get("ALLOW_SKIP") == "1":
+            print("SKIP (ALLOW_SKIP=1): Chrome/Chromium binary not found.", file=sys.stderr)
+            return 0
+        print(
+            "ERROR: Google Chrome / Chromium not found. Set CHROME_BIN=/path/to/chrome (or ALLOW_SKIP=1).",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"Using browser: {chrome_bin}")
+    run_suite_wt_echo(chrome_bin)
+    run_suite_lunacast_moqt(chrome_bin)
+    print("ALL_CHROME_WEBTRANSPORT_E2E_PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

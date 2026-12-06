@@ -319,6 +319,9 @@ fn ActivePeerConn::dispatch_moqt_events(
     @conn.Session[@socket.Addr],
   )?,
   find_inflight_pull_by_track : (@relay.TrackId) -> (ActivePeerConn, UInt64)?,
+  query_external_ns_suffixes~ : (@wire.TrackNamespace, UInt64) -> Array[
+    @wire.TrackNamespace,
+  ] = (_, _) => [],
 ) -> Unit {
   let deliver_ns_notify = fn(note : @relay.NamespaceNotify) -> Unit {
     deliver_ns_notify_to_peer(note, now_us, find_conn_by_peer)
@@ -504,8 +507,19 @@ fn ActivePeerConn::dispatch_moqt_events(
             }
           }
           @wire.ControlMsg::TrackStatus(track~, ..) =>
-            match relay.find_track(track) {
-              Some(_) => ignore(self.moqt.respond_ok(stream_id, fin=true))
+            match relay.query_track_status(track) {
+              Some(Some((lg, lo))) => {
+                let st_params : Array[@wire.MessageParam] = [
+                  {
+                    ptype: @wire.param_largest_object,
+                    value: @wire.Loc({ group: lg, object: lo, }),
+                  },
+                ]
+                ignore(
+                  self.moqt.respond_ok(stream_id, params=st_params, fin=true),
+                )
+              }
+              Some(None) => ignore(self.moqt.respond_ok(stream_id, fin=true))
               None =>
                 ignore(
                   self.moqt.respond_error(
@@ -524,24 +538,51 @@ fn ActivePeerConn::dispatch_moqt_events(
                   reason=b"request stream limit reached",
                 ),
               )
-            } else if relay.subscribe_namespace(
-                self.peer_id,
-                request_id,
-                prefix,
-                deliver_ns_notify,
-              ) {
-              self.req_streams.push(
-                (stream_id, SubNamespace(request_id, prefix)),
-              )
-              ignore(self.moqt.respond_ok(stream_id))
             } else {
-              ignore(
-                self.moqt.respond_error(
-                  stream_id,
-                  @wire.req_err_does_not_exist,
-                  reason=b"namespace rejected",
-                ),
-              )
+              let initial_notes : Array[@relay.NamespaceNotify] = []
+              if relay.subscribe_namespace(self.peer_id, request_id, prefix, n => {
+                  initial_notes.push(n)
+                }) {
+                self.req_streams.push(
+                  (stream_id, SubNamespace(request_id, prefix)),
+                )
+                ignore(self.moqt.respond_ok(stream_id))
+                for n in initial_notes {
+                  if n is @relay.Announced(suffix~, ..) {
+                    ignore(
+                      self.moqt.send_namespace_msg(
+                        stream_id,
+                        @wire.ControlMsg::Namespace(suffix~, params=[]),
+                      ),
+                    )
+                  }
+                }
+                for ext_sfx in query_external_ns_suffixes(prefix, now_ms) {
+                  let mut already_emitted = false
+                  for n in initial_notes {
+                    if n is @relay.Announced(suffix~, ..) && suffix == ext_sfx {
+                      already_emitted = true
+                      break
+                    }
+                  }
+                  if !already_emitted {
+                    ignore(
+                      self.moqt.send_namespace_msg(
+                        stream_id,
+                        @wire.ControlMsg::Namespace(suffix=ext_sfx, params=[]),
+                      ),
+                    )
+                  }
+                }
+              } else {
+                ignore(
+                  self.moqt.respond_error(
+                    stream_id,
+                    @wire.req_err_does_not_exist,
+                    reason=b"namespace rejected",
+                  ),
+                )
+              }
             }
           @wire.ControlMsg::SubscribeTracks(request_id~, prefix~, params~) =>
             if self.req_streams.length() >= max_req_streams_per_conn {

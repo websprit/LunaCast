@@ -123,7 +123,8 @@ static __attribute__((always_inline)) int lc_try_decode_cfg(
 // - Short header: never rejects RFC 9287 `grease_quic_bit` (`0x40 == 0`); requires valid 8B CID.
 // - Long header: rejects `version == 0` (Version Negotiation) and truncated headers;
 //   QUIC v1/v2 Initial & 0-RTT always route as `LC_ACT_INITIAL` (0% chance of 1/256 ODCID misdrop);
-//   known-version Handshake/Retry require valid 8B server CID; unknown versions follow RFC 8999 §5.1.
+//   known-version Handshake requires valid 8B server CID; inbound Retry is dropped;
+//   unknown versions follow RFC 8999 §5.1.
 static __attribute__((always_inline)) int lc_classify_quic_hdr(
     const uint8_t hdr[14],
     uint32_t quic_len,

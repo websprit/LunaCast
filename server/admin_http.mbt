@@ -100,6 +100,91 @@ async fn drain_bounded_body(reader : &@io.Reader) -> Unit {
 }
 
 ///|
+/// Render worker telemetry in Prometheus Text Exposition Format (`0.0.4`).
+fn render_prometheus_metrics(rt : WorkerRuntime) -> String {
+  let st = rt.relay.stats()
+  let nid = rt.cfg.node_id
+  let slot = rt.cfg.worker_slot.to_int()
+  let labels = "node_id=\"\{nid}\",worker_slot=\"\{slot}\""
+  let drain_val = if rt.draining { 1 } else { 0 }
+  let pulls = rt.active_cascade_pull_count()
+  let sb = StringBuilder(capacity=1536)
+  sb.write_string(
+    "# HELP lunacast_node_draining Whether this worker is draining (1) or healthy (0).\n",
+  )
+  sb.write_string("# TYPE lunacast_node_draining gauge\n")
+  sb.write_string("lunacast_node_draining{\{labels}} \{drain_val}\n")
+  sb.write_string(
+    "# HELP lunacast_active_peers Current connected MOQT peer sessions on this worker.\n",
+  )
+  sb.write_string("# TYPE lunacast_active_peers gauge\n")
+  sb.write_string("lunacast_active_peers{\{labels}} \{st.active_peers}\n")
+  sb.write_string(
+    "# HELP lunacast_active_tracks Current active published/pulled tracks on this worker.\n",
+  )
+  sb.write_string("# TYPE lunacast_active_tracks gauge\n")
+  sb.write_string("lunacast_active_tracks{\{labels}} \{st.active_tracks}\n")
+  sb.write_string(
+    "# HELP lunacast_cascade_active_pulls Active outbound L2 loopback + L3 mesh pulls.\n",
+  )
+  sb.write_string("# TYPE lunacast_cascade_active_pulls gauge\n")
+  sb.write_string("lunacast_cascade_active_pulls{\{labels}} \{pulls}\n")
+  sb.write_string(
+    "# HELP lunacast_cache_bytes_used Current group cache memory used in bytes.\n",
+  )
+  sb.write_string("# TYPE lunacast_cache_bytes_used gauge\n")
+  sb.write_string(
+    "lunacast_cache_bytes_used{\{labels}} \{st.cache_bytes_used}\n",
+  )
+  sb.write_string(
+    "# HELP lunacast_cache_cap_bytes Configured worker global cache budget in bytes.\n",
+  )
+  sb.write_string("# TYPE lunacast_cache_cap_bytes gauge\n")
+  sb.write_string("lunacast_cache_cap_bytes{\{labels}} \{st.cache_cap_bytes}\n")
+  sb.write_string(
+    "# HELP lunacast_objects_in_total Total MOQT media objects ingested.\n",
+  )
+  sb.write_string("# TYPE lunacast_objects_in_total counter\n")
+  sb.write_string(
+    "lunacast_objects_in_total{\{labels}} \{st.total_objects_in}\n",
+  )
+  sb.write_string(
+    "# HELP lunacast_bytes_in_total Total MOQT media payload bytes ingested.\n",
+  )
+  sb.write_string("# TYPE lunacast_bytes_in_total counter\n")
+  sb.write_string("lunacast_bytes_in_total{\{labels}} \{st.total_bytes_in}\n")
+  sb.write_string(
+    "# HELP lunacast_objects_fanned_out_total Total MOQT media object deliveries fanned out.\n",
+  )
+  sb.write_string("# TYPE lunacast_objects_fanned_out_total counter\n")
+  sb.write_string(
+    "lunacast_objects_fanned_out_total{\{labels}} \{st.total_objects_fanned_out}\n",
+  )
+  sb.write_string(
+    "# HELP lunacast_upstream_dedup_hits_total Downstream subscriptions served via deduplicated upstream pull.\n",
+  )
+  sb.write_string("# TYPE lunacast_upstream_dedup_hits_total counter\n")
+  sb.write_string(
+    "lunacast_upstream_dedup_hits_total{\{labels}} \{st.upstream_dedup_hits}\n",
+  )
+  sb.write_string(
+    "# HELP lunacast_late_join_replays_total Cached objects replayed on late-join subscriptions.\n",
+  )
+  sb.write_string("# TYPE lunacast_late_join_replays_total counter\n")
+  sb.write_string(
+    "lunacast_late_join_replays_total{\{labels}} \{st.late_join_replays}\n",
+  )
+  sb.write_string(
+    "# HELP lunacast_cache_evicted_groups_total Groups evicted from TrackCache by per-track or global LRU caps.\n",
+  )
+  sb.write_string("# TYPE lunacast_cache_evicted_groups_total counter\n")
+  sb.write_string(
+    "lunacast_cache_evicted_groups_total{\{labels}} \{st.cache_evicted_groups}\n",
+  )
+  sb.to_string()
+}
+
+///|
 async fn handle_admin_request(
   rt : WorkerRuntime,
   dir : &@cluster.ClusterDirectory,
@@ -112,7 +197,7 @@ async fn handle_admin_request(
   let hdrs : Map[@http.CaseInsensitiveString, String] = Map([
     (@http.CaseInsensitiveString("content-type"), "application/json"),
   ])
-  if req.path == "/healthz" || req.path == "/metrics" {
+  if req.path == "/healthz" {
     if req.meth != Get && req.meth != Head {
       drain_bounded_body(body_reader)
       conn.send_response(405, "Method Not Allowed", extra_headers=hdrs)
@@ -138,6 +223,29 @@ async fn handle_admin_request(
     }
     conn.send_response(200, "OK", extra_headers=hdrs)
     conn.write(body)
+    conn.end_response()
+    return
+  }
+
+  if req.path == "/metrics" {
+    if req.meth != Get && req.meth != Head {
+      drain_bounded_body(body_reader)
+      conn.send_response(405, "Method Not Allowed", extra_headers=hdrs)
+      conn.write(json_err("GET required"))
+      conn.end_response()
+      return
+    }
+    drain_bounded_body(body_reader)
+    let prom_hdrs : Map[@http.CaseInsensitiveString, String] = Map([
+      (
+        @http.CaseInsensitiveString("content-type"),
+        "text/plain; version=0.0.4; charset=utf-8",
+      ),
+    ])
+    conn.send_response(200, "OK", extra_headers=prom_hdrs)
+    if req.meth == Get {
+      conn.write(render_prometheus_metrics(rt))
+    }
     conn.end_response()
     return
   }

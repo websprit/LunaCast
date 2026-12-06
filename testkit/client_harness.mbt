@@ -27,6 +27,9 @@ pub struct MoqtNetClient {
   priv mut pub_ok_count : Int32
   priv mut req_ok_count : Int32
   priv mut last_req_error : UInt64?
+  priv mut last_ok_largest : @wire.Location?
+  priv ns_announced : Array[@wire.TrackNamespace]
+  priv ns_done : Array[@wire.TrackNamespace]
   priv mut goaway_uri : String?
   priv mut closed : Bool
 }
@@ -98,6 +101,9 @@ pub async fn MoqtNetClient::connect(
     pub_ok_count: 0,
     req_ok_count: 0,
     last_req_error: None,
+    last_ok_largest: None,
+    ns_announced: [],
+    ns_done: [],
     goaway_uri: None,
     closed: false,
   }
@@ -263,6 +269,60 @@ pub fn MoqtNetClient::publish_namespace(
   } else {
     None
   }
+}
+
+///|
+pub fn MoqtNetClient::subscribe_namespace(
+  self : MoqtNetClient,
+  prefix : @wire.TrackNamespace,
+) -> UInt64? {
+  guard self.alloc_bidi_sid() is Some(bsid) else { return None }
+  let req_id = self.moqt.next_request_id()
+  let ok = self.moqt.send_request(
+    bsid,
+    @wire.ControlMsg::SubscribeNamespace(request_id=req_id, prefix~, params=[]),
+  )
+  self.flush_moqt()
+  if ok {
+    Some(bsid)
+  } else {
+    None
+  }
+}
+
+///|
+pub fn MoqtNetClient::send_track_status(
+  self : MoqtNetClient,
+  track : @wire.FullTrackName,
+) -> Bool {
+  guard self.alloc_bidi_sid() is Some(bsid) else { return false }
+  let req_id = self.moqt.next_request_id()
+  let ok = self.moqt.send_request(
+    bsid,
+    @wire.ControlMsg::TrackStatus(request_id=req_id, track~, params=[]),
+    fin=true,
+  )
+  self.flush_moqt()
+  ok
+}
+
+///|
+pub fn MoqtNetClient::last_ok_largest(self : MoqtNetClient) -> @wire.Location? {
+  self.last_ok_largest
+}
+
+///|
+pub fn MoqtNetClient::ns_announced(
+  self : MoqtNetClient,
+) -> Array[@wire.TrackNamespace] {
+  self.ns_announced.copy()
+}
+
+///|
+pub fn MoqtNetClient::ns_done(
+  self : MoqtNetClient,
+) -> Array[@wire.TrackNamespace] {
+  self.ns_done.copy()
 }
 
 ///|
@@ -446,12 +506,25 @@ pub async fn MoqtNetClient::pump_once(
       @session.ResponseReceived(msg~, ..) =>
         match msg {
           @wire.ControlMsg::SubscribeOk(..) => self.sub_ok_count += 1
-          @wire.ControlMsg::RequestOk(..) => {
+          @wire.ControlMsg::RequestOk(params~, ..) => {
             self.pub_ok_count += 1
             self.req_ok_count += 1
+            for p in params {
+              if p.ptype == @wire.param_largest_object &&
+                p.value is @wire.Loc(loc) {
+                self.last_ok_largest = Some(loc)
+              }
+            }
           }
           @wire.ControlMsg::RequestError(error_code~, ..) =>
             self.last_req_error = Some(error_code)
+          _ => ()
+        }
+      @session.StreamMessage(msg~, ..) =>
+        match msg {
+          @wire.ControlMsg::Namespace(suffix~, ..) =>
+            self.ns_announced.push(suffix)
+          @wire.ControlMsg::NamespaceDone(suffix~) => self.ns_done.push(suffix)
           _ => ()
         }
       @session.GoawayReceived(new_session_uri~, ..) => {

@@ -256,7 +256,11 @@ async fn WorkerRuntime::handle_l2_loop_conn(
   let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
   if hdr.op == @cascade.loop_op_pub_ns {
     if decode_ns_body(body[:]) is Some(ns) {
+      let had_before = self.has_any_sibling_ns(ns)
       self.record_sibling_ns(ns, peer_slot)
+      if !had_before {
+        self.fanout_external_ns_event(ctx, ns, true, ctx.clock.now_us())
+      }
       if self.cfg.worker_slot == b'\x00' &&
         self.cfg.workers > 1 &&
         self.cfg.cluster_kind != StandaloneDir {
@@ -265,7 +269,11 @@ async fn WorkerRuntime::handle_l2_loop_conn(
     }
   } else if hdr.op == @cascade.loop_op_unpub_ns {
     if decode_ns_body(body[:]) is Some(ns) {
+      let had_before = self.has_any_sibling_ns(ns)
       self.remove_sibling_ns(ns, peer_slot)
+      if had_before && !self.has_any_sibling_ns(ns) {
+        self.fanout_external_ns_event(ctx, ns, false, ctx.clock.now_us())
+      }
       if self.cfg.worker_slot == b'\x00' &&
         self.cfg.workers > 1 &&
         self.cfg.cluster_kind != StandaloneDir &&
@@ -297,15 +305,21 @@ async fn WorkerRuntime::handle_l2_loop_conn(
     if self.cfg.worker_slot != b'\x00' &&
       (Some(@cluster.decode_route_origin(body[:])) catch { _ => None })
       is Some(rt) {
-      ignore(
-        ctx.dir.publish_route(
-          rt,
-          ttl_ms=@cluster.default_lease_ttl_ms * 2UL,
-          now_ms~,
-        ) catch {
-          e => if @async.is_being_cancelled() { raise e } else { false }
-        },
-      )
+      let added = ctx.dir.publish_route(
+        rt,
+        ttl_ms=@cluster.default_lease_ttl_ms * 2UL,
+        now_ms~,
+      ) catch {
+        e => if @async.is_being_cancelled() { raise e } else { false }
+      }
+      if added {
+        self.fanout_external_ns_event(
+          ctx,
+          rt.namespace_prefix,
+          true,
+          ctx.clock.now_us(),
+        )
+      }
     }
   } else if hdr.op == @cascade.loop_op_dir_route_withdraw {
     if self.cfg.worker_slot != b'\x00' && decode_ns_body(body[:]) is Some(ns) {
@@ -313,6 +327,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
       ctx.dir.withdraw_route(ns, orig) catch {
         e => if @async.is_being_cancelled() { raise e } else { () }
       }
+      self.fanout_external_ns_event(ctx, ns, false, ctx.clock.now_us())
     }
   } else if hdr.op == @cascade.loop_op_unsub_track {
     for sink in self.sibling_sinks {

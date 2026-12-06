@@ -19,9 +19,12 @@ pub fn MoqtNetClient::close_request_stream(Self, UInt64) -> Bool
 pub async fn MoqtNetClient::connect(String, Bytes, high_throughput? : Bool) -> Self
 pub fn MoqtNetClient::goaway_uri(Self) -> String?
 pub fn MoqtNetClient::is_established(Self) -> Bool
+pub fn MoqtNetClient::last_ok_largest(Self) -> @wire.Location?
 pub fn MoqtNetClient::last_req_error(Self) -> UInt64?
 pub fn MoqtNetClient::local_port(Self) -> Int32
 pub async fn MoqtNetClient::migrate_udp_socket(Self) -> Int32
+pub fn MoqtNetClient::ns_announced(Self) -> Array[@wire.TrackNamespace]
+pub fn MoqtNetClient::ns_done(Self) -> Array[@wire.TrackNamespace]
 pub fn MoqtNetClient::pub_ok_count(Self) -> Int32
 pub fn MoqtNetClient::publish_namespace(Self, @wire.TrackNamespace) -> UInt64?
 pub fn MoqtNetClient::publish_track(Self, @wire.FullTrackName, UInt64) -> Bool
@@ -29,7 +32,9 @@ pub async fn MoqtNetClient::pump_once(Self, wait_ms? : Int32) -> Unit
 pub fn MoqtNetClient::req_ok_count(Self) -> Int32
 pub fn MoqtNetClient::send_request_update(Self, UInt64, Array[@wire.MessageParam]) -> Bool
 pub fn MoqtNetClient::send_subgroup_object(Self, UInt64, UInt64, UInt64, BytesView, BytesView) -> Unit
+pub fn MoqtNetClient::send_track_status(Self, @wire.FullTrackName) -> Bool
 pub fn MoqtNetClient::sub_ok_count(Self) -> Int32
+pub fn MoqtNetClient::subscribe_namespace(Self, @wire.TrackNamespace) -> UInt64?
 pub fn MoqtNetClient::subscribe_track(Self, @wire.FullTrackName, rendezvous_timeout_ms? : UInt64) -> Bool
 pub fn MoqtNetClient::subscribe_track_with_params(Self, @wire.FullTrackName, Array[@wire.MessageParam]) -> UInt64?
 pub fn MoqtNetClient::take_received_objects(Self) -> Array[(UInt64, UInt64, Bytes)]

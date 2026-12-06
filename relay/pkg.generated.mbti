@@ -246,6 +246,7 @@ pub fn RelayEngine::on_upstream_stream_reset(Self, PeerId, UInt64, UInt64, UInt6
 pub fn RelayEngine::peer_stats(Self, PeerId) -> PacerStats?
 pub fn RelayEngine::poll_peer_next(Self, PeerId, UInt64) -> PacerOp
 pub fn RelayEngine::publish_namespace(Self, PeerId, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool
+pub fn RelayEngine::query_track_status(Self, @wire.FullTrackName) -> (UInt64, UInt64)??
 pub fn RelayEngine::record_upstream_largest(Self, TrackId, UInt64, UInt64) -> Unit
 pub fn RelayEngine::register_publisher(Self, PeerId, @wire.FullTrackName, UInt64, kind? : TrackKind, default_priority? : Byte, default_group_order? : GroupOrder, cache_mode? : CacheMode, cache_cap_bytes? : Int32, now_ms? : UInt64, on_downstream? : (DownstreamControl) -> Unit) -> TrackId?
 pub fn RelayEngine::remove_peer(Self, PeerId, on_upstream? : (UpstreamAction) -> Unit, on_notify? : (NamespaceNotify) -> Unit, on_downstream? : (DownstreamControl) -> Unit) -> Bool

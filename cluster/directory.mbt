@@ -23,6 +23,12 @@ pub(open) trait ClusterDirectory {
     exclude_node~ : UInt16,
     now_ms~ : UInt64,
   ) -> Array[RouteOrigin]
+  fn lookup_sub_namespaces(
+    Self,
+    @wire.TrackNamespace,
+    exclude_node~ : UInt16,
+    now_ms~ : UInt64,
+  ) -> Array[@wire.TrackNamespace]
   fn pick_goaway_uri(
     Self,
     draining_node~ : UInt16,
@@ -449,6 +455,54 @@ pub fn ClusterStateStore::lookup_route_origins(
   out
 }
 
+///|
+/// Return distinct live remote `namespace_prefix` entries matching `SUBSCRIBE_NAMESPACE(sub_prefix)`
+/// (`namespace_is_prefix(sub_prefix, rt.namespace_prefix)`), excluding `exclude_node` and expired origins.
+pub fn ClusterStateStore::lookup_sub_namespaces(
+  self : ClusterStateStore,
+  sub_prefix : @wire.TrackNamespace,
+  exclude_node : UInt16,
+  now_ms : UInt64,
+) -> Array[@wire.TrackNamespace] {
+  let out : Array[@wire.TrackNamespace] = []
+  for i = 0; i < self.routes.length(); i = i + 1 {
+    let rt = self.routes[i]
+    if rt.origin_node == exclude_node {
+      continue
+    }
+    if rt.lease_until_ms > 0UL && rt.lease_until_ms <= now_ms {
+      continue
+    }
+    let mut node_unusable = false
+    for j = 0; j < self.nodes.length(); j = j + 1 {
+      let nd = self.nodes[j]
+      if nd.node_id == rt.origin_node {
+        if nd.status == Dead ||
+          (nd.lease_until_ms > 0UL && nd.lease_until_ms <= now_ms) {
+          node_unusable = true
+        }
+        break
+      }
+    }
+    if node_unusable {
+      continue
+    }
+    if namespace_is_prefix(sub_prefix, rt.namespace_prefix) {
+      let mut dup = false
+      for k = 0; k < out.length(); k = k + 1 {
+        if out[k] == rt.namespace_prefix {
+          dup = true
+          break
+        }
+      }
+      if !dup {
+        out.push(rt.namespace_prefix)
+      }
+    }
+  }
+  out
+}
+
 // ===========================================================================
 // Adapter 1: StandaloneDirectory (Zero-Network Single-Node Adapter)
 // ===========================================================================
@@ -561,6 +615,16 @@ pub impl ClusterDirectory for StandaloneDirectory with fn lookup_route_origins(
   now_ms~,
 ) {
   self.store.lookup_route_origins(ns, exclude_node, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn lookup_sub_namespaces(
+  self,
+  sub_prefix,
+  exclude_node~,
+  now_ms~,
+) {
+  self.store.lookup_sub_namespaces(sub_prefix, exclude_node, now_ms)
 }
 
 ///|

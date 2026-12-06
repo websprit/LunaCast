@@ -562,6 +562,34 @@ pub fn RelayEngine::find_track(
 }
 
 ///|
+/// Query `TRACK_STATUS` (`draft-23` §9.10) for `track`.
+/// Returns `None` if the track does not exist, `Some(None)` if active without objects yet,
+/// or `Some(Some((group, object)))` carrying the `LARGEST_OBJECT` coordinate.
+pub fn RelayEngine::query_track_status(
+  self : RelayEngine,
+  track : @wire.FullTrackName,
+) -> (UInt64, UInt64)?? {
+  guard self.find_track(track) is Some(tid) else { return None }
+  guard self.tracks.get(tid.key) is Some(hub) else { return None }
+  let cache_loc = hub.cache.largest_location()
+  if !hub.publisher_bound && !hub.upstream_subscribed && cache_loc is None {
+    return None
+  }
+  let best = match (cache_loc, hub.upstream_largest) {
+    (Some((cg, co)), Some((ug, uo))) =>
+      if ug > cg || (ug == cg && uo > co) {
+        Some((ug, uo))
+      } else {
+        Some((cg, co))
+      }
+    (Some(c), None) => Some(c)
+    (None, Some(u)) => Some(u)
+    (None, None) => None
+  }
+  Some(best)
+}
+
+///|
 /// Shared helper finding the longest-prefix live upstream publisher other than `exclude_peer`.
 fn RelayEngine::find_upstream_publisher(
   self : RelayEngine,

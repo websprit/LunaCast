@@ -7,5 +7,6 @@ target
 .repos/
 bpf/*.o
 bpf/cid_selftest
+bpf/ebpf_attach_check
 *.key
 *.pem

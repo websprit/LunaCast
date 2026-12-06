@@ -4,7 +4,7 @@
 CLANG ?= clang
 CFLAGS ?= -O2 -Wall -Wextra
 
-.PHONY: all selftest clean
+.PHONY: all selftest linux-attach-check clean
 
 all: cid_reuseport.bpf.o
 
@@ -14,5 +14,17 @@ cid_reuseport.bpf.o: cid_reuseport.c
 selftest: cid_reuseport.c
 	$(CLANG) $(CFLAGS) -DLUNACAST_BPF_SELFTEST $< -o cid_selftest && ./cid_selftest && rm -f cid_selftest
 
+linux-attach-check: ebpf_attach_check.c
+	@if [ "$$(uname -s)" = "Linux" ]; then \
+		$(MAKE) cid_reuseport.bpf.o && \
+		$(CLANG) $(CFLAGS) ebpf_attach_check.c -lbpf -lelf -lz -o ebpf_attach_check && \
+		./ebpf_attach_check cid_reuseport.bpf.o && \
+		rm -f ebpf_attach_check; \
+	else \
+		$(CLANG) $(CFLAGS) ebpf_attach_check.c -o ebpf_attach_check && \
+		./ebpf_attach_check && \
+		rm -f ebpf_attach_check; \
+	fi
+
 clean:
-	rm -f cid_reuseport.bpf.o cid_selftest
+	rm -f cid_reuseport.bpf.o cid_selftest ebpf_attach_check

@@ -329,6 +329,9 @@ pub async fn WorkerRuntime::run(
           },
           find_conn_by_peer=find_conn,
           find_inflight_pull_by_track=find_pull,
+          query_external_ns_suffixes=(pfx, ms) => {
+            self.query_external_ns_suffixes(ctx, pfx, ms)
+          },
         )
       },
     )

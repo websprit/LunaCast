@@ -49,6 +49,7 @@ moon check --target native --deny-warn
 moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay
 moon test --target native
 moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay
+./scripts/interop_phase2_chrome.sh
 ```
 
 Enable the local pre-commit hook via:

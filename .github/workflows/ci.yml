@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux eBPF build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev linux-libc-dev
+          sudo ln -sf /usr/include/$(uname -m)-linux-gnu/asm /usr/include/asm || true
+
+      - name: Install MoonBit toolchain
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          "$HOME/.moon/bin/moon" version
+
+      - name: Install Mooncakes dependencies
+        run: moon update && moon install
+
+      - name: Check package boundaries, file sizes, and bilingual doc parity
+        run: |
+          python3 scripts/check_package_boundaries.py
+          en_lines=$(wc -l < docs/architecture.md | tr -d ' ')
+          zh_lines=$(wc -l < docs/architecture.zh-CN.md | tr -d ' ')
+          test "$en_lines" = "$zh_lines"
+          python3 -c '
+          import glob
+          bad = [(sum(1 for _ in open(p, "rb")), p) for p in glob.glob("**/*.mbt", recursive=True)
+                 if not p.startswith((".mooncakes/", "_build/", "target/")) and not p.endswith(("_test.mbt", "_wbtest.mbt"))
+                 and sum(1 for _ in open(p, "rb")) > 1000]
+          assert not bad, f"Production .mbt files > 1000 lines: {bad}"
+          '
+
+      - name: Verify formatting, generated .mbti interfaces, and dual-target checks
+        run: |
+          moon fmt --check
+          moon check --target native --deny-warn
+          moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay
+          moon info --target native
+          git diff --exit-code -- '*.mbti'
+
+      - name: Build and verify eBPF CID router
+        run: |
+          make -C bpf selftest
+          make -C bpf linux-attach-check
+          make -C bpf clean
+
+      - name: Run Native & Wasm-GC unit test suites
+        run: |
+          moon test --target native
+          moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay
+
+      - name: Run Headless Chrome WebTransport + MOQT draft-23 E2E
+        run: ./scripts/interop_phase2_chrome.sh
+
+      - name: Run Phase 4 Relay latency, RSS, and wall-clock zero-leak soak
+        env:
+          RUNS: "1"
+          SOAK_SECONDS: "3"
+        run: ./scripts/bench_phase4_relay.sh
+
+      - name: Run Phase 5 4-Worker SIGKILL survival & live QUIC RSS verification
+        run: ./scripts/bench_phase5_cluster.sh

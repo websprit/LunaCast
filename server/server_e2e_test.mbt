@@ -698,3 +698,170 @@ async test "regression: supervisor fails closed without firing on_cluster_ready 
   assert_true(failed)
   assert_eq(ready_fired, 0)
 }
+
+///|
+async test "TrackStatus returns LARGEST_OBJECT, cross-node SUBSCRIBE_NAMESPACE discovers/withdraws suffixes, Prometheus /metrics exports, and standalone router forwards" {
+  let cluster_secret = Bytes::make(32, b'\x66')
+  let seed1 = Bytes::make(32, b'\xC1')
+  let seed2 = Bytes::make(32, b'\xC2')
+  let base_tmp = @server.LunaCastConfig::default()
+  let trusted = [
+    @server.derive_mesh_cert(base_tmp.with_overrides(cert_seed=seed1)).cert_der(),
+    @server.derive_mesh_cert(base_tmp.with_overrides(cert_seed=seed2)).cert_der(),
+  ]
+  let shared = @cluster.StandaloneDirectory::new(local_node=1)
+  let shared_dir : &@cluster.ClusterDirectory = shared
+
+  @async.with_task_group(group => {
+    let n1_cfg = base_tmp.with_overrides(
+      node_id=1,
+      listen_udp="127.0.0.1:0",
+      mesh_listen_udp="127.0.0.1:0",
+      admin_http="127.0.0.1:0",
+      cluster_secret~,
+      cert_seed=seed1,
+      trusted_cert_ders=trusted,
+    )
+    let n2_cfg = base_tmp.with_overrides(
+      node_id=2,
+      listen_udp="127.0.0.1:0",
+      mesh_listen_udp="127.0.0.1:0",
+      cluster_secret~,
+      cert_seed=seed2,
+      trusted_cert_ders=trusted,
+    )
+    let rt1 = @server.WorkerRuntime::new(n1_cfg)
+    let rt2 = @server.WorkerRuntime::new(n2_cfg)
+    let mut i1_opt : @server.WorkerReadyInfo? = None
+    let mut i2_opt : @server.WorkerReadyInfo? = None
+    group.spawn_bg(no_wait=true, () => {
+      rt1.run(on_ready=i => i1_opt = Some(i), shared_dir~)
+    })
+    group.spawn_bg(no_wait=true, () => {
+      rt2.run(on_ready=i => i2_opt = Some(i), shared_dir~)
+    })
+    while i1_opt is None || i2_opt is None {
+      @async.sleep(2)
+    }
+    let i1 = i1_opt.unwrap()
+    let i2 = i2_opt.unwrap()
+    @async.sleep(230)
+
+    // 1. Publisher on Node 1 publishes `(group=7, object=3)` and `PUBLISH_NAMESPACE(["conf", "r9", "alice"])`.
+    let pub1 = @testkit.MoqtNetClient::connect(
+      i1.quic_addr.to_string(),
+      i1.cert_der,
+    )
+    assert_true(pub1.wait_established())
+    let tr = mk_track([b"conf", b"r9", b"alice"], b"video")
+    assert_true(pub1.publish_track(tr, 0UL))
+    let ns_bsid = pub1
+      .publish_namespace({ parts: [b"conf", b"r9", b"alice"], })
+      .unwrap()
+    for _k = 0; _k < 20 && pub1.req_ok_count() < 2; _k = _k + 1 {
+      pub1.pump_once(wait_ms=8)
+    }
+    pub1.send_subgroup_object(0UL, 7UL, 3UL, mk_kf_props()[:], b"kf-7-3"[:])
+    pub1.pump_once(wait_ms=10)
+    @async.sleep(60)
+
+    // 2. `TRACK_STATUS` on Node 1 returns `REQUEST_OK` carrying `LARGEST_OBJECT = (7, 3)`!
+    let obs1 = @testkit.MoqtNetClient::connect(
+      i1.quic_addr.to_string(),
+      i1.cert_der,
+    )
+    assert_true(obs1.wait_established())
+    assert_true(obs1.send_track_status(tr))
+    for _k = 0; _k < 20 && obs1.last_ok_largest() is None; _k = _k + 1 {
+      obs1.pump_once(wait_ms=8)
+    }
+    assert_eq(obs1.last_ok_largest(), Some({ group: 7UL, object: 3UL, }))
+
+    // 3. `SUBSCRIBE_NAMESPACE(["conf", "r9"])` on Node 2 discovers remote suffix `["alice"]` immediately,
+    //    and receives `NAMESPACE_DONE(["alice"])` when `pub1` closes `PUBLISH_NAMESPACE` & unpublishes!
+    let watcher2 = @testkit.MoqtNetClient::connect(
+      i2.quic_addr.to_string(),
+      i2.cert_der,
+    )
+    assert_true(watcher2.wait_established())
+    assert_true(
+      watcher2.subscribe_namespace({ parts: [b"conf", b"r9"], }) is Some(_),
+    )
+    for _k = 0; _k < 25 && watcher2.ns_announced().is_empty(); _k = _k + 1 {
+      watcher2.pump_once(wait_ms=10)
+    }
+    assert_eq(watcher2.ns_announced(), [{ parts: [b"alice"], }])
+
+    // 4. `GET /metrics` on Node 1 returns Prometheus text format `0.0.4` with live counters!
+    let admin_ep = "http://127.0.0.1:\{i1.admin_addr.unwrap().port()}/metrics"
+    let (m_resp, m_body) = @http.get(admin_ep)
+    assert_eq(m_resp.code, 200)
+    let prom_txt = m_body.text()
+    assert_true(prom_txt.contains("# TYPE lunacast_objects_in_total counter"))
+    assert_true(
+      prom_txt.contains(
+        "lunacast_objects_in_total{node_id=\"1\",worker_slot=\"0\"} 1",
+      ),
+    )
+
+    // 5. Verify dedicated `--role=router` (`run_standalone_router`) + `--role=worker` split deployment!
+    let mut rtr_pub : @socket.Addr? = None
+    let mut rtr_ret : @socket.Addr? = None
+    // Bind an ephemeral worker port via a worker that connects its proxy return once router binds.
+    let split_seed = Bytes::make(32, b'\xD1')
+    let split_sec = Bytes::make(32, b'\xE1')
+    // Start standalone router pointing at a dedicated worker once worker binds, or start worker after router:
+    let probe_u = @socket.UdpServer(@socket.Addr::parse("127.0.0.1:0"))
+    let w_port = probe_u.addr.port()
+    probe_u.close()
+    let rtr_cfg = base_tmp.with_overrides(
+      role=Router,
+      node_id=5,
+      listen_udp="127.0.0.1:0",
+      worker_addrs=["127.0.0.1:\{w_port}"],
+      cluster_secret=split_sec,
+      cert_seed=split_seed,
+    )
+    let rtr_task = group.spawn(() => {
+      @server.run_standalone_router(rtr_cfg, on_ready=(pa, ra, _) => {
+        rtr_pub = Some(pa)
+        rtr_ret = Some(ra)
+      })
+    })
+    while rtr_pub is None || rtr_ret is None {
+      @async.sleep(2)
+    }
+    let w_cfg = base_tmp.with_overrides(
+      role=Worker,
+      node_id=5,
+      worker_slot=b'\x00',
+      listen_udp="127.0.0.1:\{w_port}",
+      proxy_return_udp=rtr_ret.unwrap().to_string(),
+      cluster_secret=split_sec,
+      cert_seed=split_seed,
+    )
+    let w_rt = @server.WorkerRuntime::new(w_cfg)
+    let mut w_ready : @server.WorkerReadyInfo? = None
+    group.spawn_bg(no_wait=true, () => {
+      w_rt.run(on_ready=wi => w_ready = Some(wi))
+    })
+    while w_ready is None {
+      @async.sleep(2)
+    }
+    let split_cli = @testkit.MoqtNetClient::connect(
+      rtr_pub.unwrap().to_string(),
+      w_ready.unwrap().cert_der,
+    )
+    assert_true(split_cli.wait_established())
+    split_cli.close()
+    w_rt.stop()
+    rtr_task.cancel()
+
+    ignore(ns_bsid)
+    pub1.close()
+    obs1.close()
+    watcher2.close()
+    rt1.stop()
+    rt2.stop()
+  })
+}

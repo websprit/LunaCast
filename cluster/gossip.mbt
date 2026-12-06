@@ -620,6 +620,16 @@ pub impl ClusterDirectory for StaticGossipDirectory with fn lookup_route_origins
 }
 
 ///|
+pub impl ClusterDirectory for StaticGossipDirectory with fn lookup_sub_namespaces(
+  self,
+  sub_prefix,
+  exclude_node~,
+  now_ms~,
+) {
+  self.store.lookup_sub_namespaces(sub_prefix, exclude_node, now_ms)
+}
+
+///|
 pub impl ClusterDirectory for StaticGossipDirectory with fn pick_goaway_uri(
   self,
   draining_node~,

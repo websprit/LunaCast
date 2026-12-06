@@ -385,6 +385,164 @@ fn run_soak_30min() -> Unit {
 }
 
 ///|
+fn parse_pos_int(s : String, fallback : Int32) -> Int32 {
+  let mut acc = 0
+  if s.is_empty() {
+    return fallback
+  }
+  for ch in s {
+    let c = ch.to_int()
+    if c < 48 || c > 57 {
+      return fallback
+    }
+    acc = acc * 10 + (c - 48)
+  }
+  if acc <= 0 {
+    fallback
+  } else {
+    acc
+  }
+}
+
+///|
+/// Wall-clock churn + congestion shedding + zero-leak soak benchmark:
+/// Continuously streams 4 KiB video keyframes/deltas across 80 windowed tracks while churning
+/// short-lived publishers & subscribers and throttling a slow peer (triggering Level 1/2 resets),
+/// then tears down every peer at the end to assert 0 residual peers, 0 residual tracks, and
+/// `cache_bytes_used == 0`!
+fn run_soak_wallclock(duration_sec : Int32) -> Unit {
+  let engine = @relay.RelayEngine::new()
+  let pub_p = engine.add_peer().unwrap()
+  let fast_sub = engine.add_peer().unwrap()
+  let slow_sub = engine.add_peer().unwrap()
+  let num_tracks = 80
+  for t = 0; t < num_tracks; t = t + 1 {
+    let tr : @wire.FullTrackName = {
+      track_ns: { parts: [b"wallsoak", b"live"], },
+      name: b"track-\{t}",
+    }
+    ignore(
+      engine.register_publisher(
+        pub_p,
+        tr,
+        t.to_uint64(),
+        kind=Video,
+        cache_mode=Windowed,
+      ),
+    )
+    ignore(engine.subscribe(fast_sub, t.to_uint64() * 2UL, tr))
+    if t == 0 {
+      ignore(engine.subscribe(slow_sub, 0UL, tr))
+    }
+  }
+
+  let kf_props = mk_loc_props(0UL, true, false)
+  let discard_props = mk_loc_props(0UL, false, true)
+  let payload = Bytes::make(4096, b'\x5A')
+  let target_us = duration_sec.to_double() * 1_000_000.0
+  let t0 = @bench.monotonic_clock_start()
+  let mut iter = 0
+  let mut max_cache = 0L
+  let mut churned_peers = 0UL
+  let mut resets_seen = 0UL
+
+  while @bench.monotonic_clock_end(t0) < target_us {
+    for step = 0; step < 256; step = step + 1 {
+      let f = iter * 256 + step
+      let alias_id = (f % num_tracks).to_uint64()
+      let g = (f / (num_tracks * 4)).to_uint64()
+      let obj_id = (f / num_tracks % 4).to_uint64()
+      let now_ms = (f * 10).to_uint64()
+      let props = if obj_id == 0UL { kf_props[:] } else { discard_props[:] }
+      let ch : @wire.ObjectChunk = {
+        delivery: @wire.Subgroup,
+        track_alias: alias_id,
+        request_id: 0UL,
+        group_id: g,
+        subgroup_id: 0UL,
+        object_id: obj_id,
+        priority: b'\x80',
+        default_priority: false,
+        end_of_group: obj_id == 3UL,
+        status: @wire.obj_status_normal,
+        properties: props,
+        payload_len: 4096,
+        offset: 0,
+        data: payload[:],
+      }
+      ignore(engine.on_object_chunk(pub_p, ch, now_ms))
+      while true {
+        match engine.poll_peer_next(fast_sub, now_ms) {
+          Idle => break
+          SendSubgroupObject(stream_id~, prefix~, payload=pay, ..) =>
+            engine.on_peer_stream_acked(
+              fast_sub,
+              stream_id,
+              prefix.length() + pay.length(),
+            )
+          _ => ()
+        }
+      }
+      // Slow subscriber drains only every 16th step so Level 1/2 shedding continuously exercises reset paths!
+      if (step & 15) == 0 {
+        while true {
+          match engine.poll_peer_next(slow_sub, now_ms) {
+            Idle => break
+            ResetStream(..) => resets_seen += 1UL
+            SendSubgroupObject(stream_id~, prefix~, payload=pay, ..) =>
+              engine.on_peer_stream_acked(
+                slow_sub,
+                stream_id,
+                prefix.length() + pay.length(),
+              )
+            _ => ()
+          }
+        }
+      }
+    }
+    // Churn ephemeral publisher + subscriber slots every batch to verify zero ABA / zero slot leaks.
+    if engine.add_peer() is Some(ep_pub) && engine.add_peer() is Some(ep_sub) {
+      let ctr : @wire.FullTrackName = {
+        track_ns: { parts: [b"ephemeral", b"churn"], },
+        name: b"t-\{iter & 15}",
+      }
+      ignore(engine.register_publisher(ep_pub, ctr, 0UL, kind=Video))
+      ignore(engine.subscribe(ep_sub, 0UL, ctr))
+      ignore(engine.remove_peer(ep_sub))
+      ignore(engine.remove_peer(ep_pub))
+      churned_peers += 2UL
+    }
+    let cur = engine.stats().cache_bytes_used
+    if cur > max_cache {
+      max_cache = cur
+    }
+    iter += 1
+  }
+
+  let elapsed_ms = @bench.monotonic_clock_end(t0) / 1000.0
+  let before_teardown = engine.stats()
+  if max_cache > before_teardown.cache_cap_bytes {
+    abort("GlobalCacheBudget exceeded during wall-clock soak")
+  }
+
+  // Complete teardown: all peers removed -> 0 active peers, 0 active tracks, 0 cached bytes!
+  ignore(engine.remove_peer(fast_sub))
+  ignore(engine.remove_peer(slow_sub))
+  ignore(engine.remove_peer(pub_p))
+  let after = engine.stats()
+  if after.active_peers != 0 ||
+    after.active_tracks != 0 ||
+    after.cache_bytes_used != 0L {
+    abort(
+      "Memory/slot leak after teardown: peers=\{after.active_peers} tracks=\{after.active_tracks} cache=\{after.cache_bytes_used}",
+    )
+  }
+  println(
+    "SOAK_WALLCLOCK_OK duration_s=\{duration_sec} elapsed_ms=\{elapsed_ms} frames=\{iter * 256} churned_peers=\{churned_peers} resets=\{resets_seen} max_cache_bytes=\{max_cache} post_teardown_bytes=\{after.cache_bytes_used}",
+  )
+}
+
+///|
 fn main {
   let args = @env.args()
   let mode = if args.length() >= 2 { args[1] } else { "latency" }
@@ -396,6 +554,9 @@ fn main {
     run_rss_probe(1000, true)
   } else if mode == "soak" {
     run_soak_30min()
+  } else if mode == "soak-wallclock" {
+    let secs = if args.length() >= 3 { parse_pos_int(args[2], 3) } else { 3 }
+    run_soak_wallclock(secs)
   } else {
     run_latency_bench(3000, 100, 4096)
   }

@@ -291,6 +291,124 @@ fn WorkerRuntime::has_any_sibling_ns(
 }
 
 ///|
+fn extract_ns_suffix(
+  sub_prefix : @wire.TrackNamespace,
+  full_ns : @wire.TrackNamespace,
+) -> @wire.TrackNamespace? {
+  if !@cluster.namespace_is_prefix(sub_prefix, full_ns) {
+    return None
+  }
+  let p_len = sub_prefix.parts.length()
+  let suffix_parts : Array[Bytes] = Array(
+    capacity=full_ns.parts.length() - p_len,
+  )
+  for i = p_len; i < full_ns.parts.length(); i = i + 1 {
+    suffix_parts.push(full_ns.parts[i])
+  }
+  Some({ parts: suffix_parts, })
+}
+
+///|
+/// Return deduplicated namespace suffixes matching `sub_prefix` published on sibling workers
+/// or remote cluster nodes (used to hydrate initial `SUBSCRIBE_NAMESPACE` snapshots across L2/L3).
+fn WorkerRuntime::query_external_ns_suffixes(
+  self : WorkerRuntime,
+  ctx : WorkerRunCtx,
+  sub_prefix : @wire.TrackNamespace,
+  now_ms : UInt64,
+) -> Array[@wire.TrackNamespace] {
+  let out : Array[@wire.TrackNamespace] = []
+  let push_unique = fn(sfx : @wire.TrackNamespace) -> Unit {
+    for existing in out {
+      if existing == sfx {
+        return
+      }
+    }
+    out.push(sfx)
+  }
+  for entry in self.sibling_ns_owners {
+    if extract_ns_suffix(sub_prefix, entry.0) is Some(sfx) {
+      push_unique(sfx)
+    }
+  }
+  for
+    rns in ctx.dir.lookup_sub_namespaces(
+      sub_prefix,
+      exclude_node=self.cfg.node_id,
+      now_ms~,
+    ) {
+    if extract_ns_suffix(sub_prefix, rns) is Some(sfx) {
+      push_unique(sfx)
+    }
+  }
+  out
+}
+
+///|
+/// Fan out a live L2 sibling or L3 remote namespace `Announce` / `Done` transition to all
+/// connected `SUBSCRIBE_NAMESPACE` peers on this worker.
+fn WorkerRuntime::fanout_external_ns_event(
+  self : WorkerRuntime,
+  ctx : WorkerRunCtx,
+  ns : @wire.TrackNamespace,
+  is_announce : Bool,
+  now_us : Int64,
+) -> Unit {
+  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  // Never emit `NAMESPACE_DONE` if any local, sibling, or remote source still publishes `ns`!
+  if !is_announce {
+    if self.has_remaining_local_ns(ns) || self.has_any_sibling_ns(ns) {
+      return
+    }
+    let rem = ctx.dir.lookup_sub_namespaces(
+      ns,
+      exclude_node=self.cfg.node_id,
+      now_ms~,
+    )
+    for rns in rem {
+      if rns == ns {
+        return
+      }
+    }
+  } else if self.has_remaining_local_ns(ns) {
+    // Already announced by local publisher.
+    return
+  }
+
+  let emit_on_map = fn(
+    conn_map : Map[Bytes, ActivePeerConn],
+    sess_map : Map[Bytes, @conn.Session[@socket.Addr]],
+  ) -> Unit {
+    for cid, pc in conn_map {
+      if pc.closed {
+        continue
+      }
+      let mut sent_any = false
+      for entry in pc.req_streams {
+        if entry.1 is SubNamespace(_, sub_prefix) &&
+          extract_ns_suffix(sub_prefix, ns) is Some(sfx) {
+          let msg = if is_announce {
+            @wire.ControlMsg::Namespace(suffix=sfx, params=[])
+          } else {
+            @wire.ControlMsg::NamespaceDone(suffix=sfx)
+          }
+          if pc.moqt.send_namespace_msg(entry.0, msg) {
+            sent_any = true
+          }
+        }
+      }
+      if sent_any {
+        if sess_map.get(cid) is Some(s) {
+          pc.flush_moqt(s, now_us)
+        }
+      }
+    }
+  }
+  emit_on_map(self.conns, self.sess_refs)
+  emit_on_map(self.mesh_conns, self.mesh_sess_refs)
+}
+
+///|
 fn WorkerRuntime::find_sibling_owner(
   self : WorkerRuntime,
   target_ns : @wire.TrackNamespace,

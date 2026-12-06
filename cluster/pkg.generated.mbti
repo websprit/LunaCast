@@ -82,6 +82,7 @@ pub fn ClusterStateStore::expire_stale(Self, UInt64) -> Unit
 pub fn ClusterStateStore::get_node(Self, UInt16, UInt64) -> NodeRecord?
 pub fn ClusterStateStore::healthy_nodes(Self, UInt64) -> Array[NodeRecord]
 pub fn ClusterStateStore::lookup_route_origins(Self, @wire.TrackNamespace, UInt16, UInt64) -> Array[RouteOrigin]
+pub fn ClusterStateStore::lookup_sub_namespaces(Self, @wire.TrackNamespace, UInt16, UInt64) -> Array[@wire.TrackNamespace]
 pub fn ClusterStateStore::merge_partial_snapshot(Self, Array[NodeRecord], Array[RouteOrigin], UInt64) -> Unit raise ClusterError
 pub fn ClusterStateStore::new(local_node~ : UInt16, max_nodes? : Int32, max_routes? : Int32, max_hops? : Byte, max_pending_deltas? : Int32) -> Self
 pub fn ClusterStateStore::reconcile_snapshot(Self, Array[NodeRecord], Array[RouteOrigin], UInt64) -> Unit raise ClusterError
@@ -162,5 +163,6 @@ pub(open) trait ClusterDirectory {
   fn healthy_nodes(Self, now_ms~ : UInt64) -> Array[NodeRecord]
   fn get_node(Self, UInt16, now_ms~ : UInt64) -> NodeRecord?
   fn lookup_route_origins(Self, @wire.TrackNamespace, exclude_node~ : UInt16, now_ms~ : UInt64) -> Array[RouteOrigin]
+  fn lookup_sub_namespaces(Self, @wire.TrackNamespace, exclude_node~ : UInt16, now_ms~ : UInt64) -> Array[@wire.TrackNamespace]
   fn pick_goaway_uri(Self, draining_node~ : UInt16, session_seed~ : UInt64, now_ms~ : UInt64) -> String?
 }

@@ -704,6 +704,9 @@ fn ActivePeerConn::on_quic_session_wake(
   find_inflight_pull_by_track~ : (@relay.TrackId) -> (ActivePeerConn, UInt64)? = _ => {
     None
   },
+  query_external_ns_suffixes~ : (@wire.TrackNamespace, UInt64) -> Array[
+    @wire.TrackNamespace,
+  ] = (_, _) => [],
 ) -> Unit {
   if self.closed {
     return
@@ -880,9 +883,20 @@ fn ActivePeerConn::on_quic_session_wake(
   }
 
   self.dispatch_moqt_events(
-    sess, local_node, relay, now_us, now_ms, on_local_track_published, on_local_track_unpublished,
-    on_local_ns_published, on_local_ns_unpublished, on_local_sub_miss, on_subgroup_finished,
-    find_conn_by_peer, find_inflight_pull_by_track,
+    sess,
+    local_node,
+    relay,
+    now_us,
+    now_ms,
+    on_local_track_published,
+    on_local_track_unpublished,
+    on_local_ns_published,
+    on_local_ns_unpublished,
+    on_local_sub_miss,
+    on_subgroup_finished,
+    find_conn_by_peer,
+    find_inflight_pull_by_track,
+    query_external_ns_suffixes~,
   )
   if self.closed {
     return
