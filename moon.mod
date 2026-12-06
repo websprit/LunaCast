@@ -23,4 +23,5 @@ import {
   "moonbitstack/moontls@0.10.4",
   "moonbitstack/moonquic@0.4.1",
   "moonbitstack/moonhttp@0.16.1",
+  "moonbitstack/moonzip@0.4.1",
 }

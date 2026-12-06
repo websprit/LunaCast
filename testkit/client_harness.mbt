@@ -28,6 +28,12 @@ pub struct MoqtNetClient {
   priv mut req_ok_count : Int32
   priv mut last_req_error : UInt64?
   priv mut last_ok_largest : @wire.Location?
+  priv mut last_track_props : Array[@wire.KeyValuePair]
+  priv mut pub_done_count : Int32
+  priv mut fetch_finished_count : Int32
+  priv mut fetch_responder : ((@wire.FullTrackName, UInt64) -> Array[
+    (UInt64, UInt64, Bytes),
+  ])?
   priv ns_announced : Array[@wire.TrackNamespace]
   priv ns_done : Array[@wire.TrackNamespace]
   priv mut goaway_uri : String?
@@ -102,6 +108,10 @@ pub async fn MoqtNetClient::connect(
     req_ok_count: 0,
     last_req_error: None,
     last_ok_largest: None,
+    last_track_props: [],
+    pub_done_count: 0,
+    fetch_finished_count: 0,
+    fetch_responder: None,
     ns_announced: [],
     ns_done: [],
     goaway_uri: None,
@@ -231,12 +241,14 @@ fn MoqtNetClient::alloc_bidi_sid(self : MoqtNetClient) -> UInt64? {
 }
 
 ///|
-pub fn MoqtNetClient::publish_track(
+pub fn MoqtNetClient::publish_track_with_props(
   self : MoqtNetClient,
   track : @wire.FullTrackName,
   track_alias : UInt64,
-) -> Bool {
-  guard self.alloc_bidi_sid() is Some(bsid) else { return false }
+  track_properties : Array[@wire.KeyValuePair],
+  params~ : Array[@wire.MessageParam] = [],
+) -> UInt64? {
+  guard self.alloc_bidi_sid() is Some(bsid) else { return None }
   let req_id = self.moqt.next_request_id()
   let ok = self.moqt.send_request(
     bsid,
@@ -244,10 +256,80 @@ pub fn MoqtNetClient::publish_track(
       request_id=req_id,
       track~,
       track_alias~,
-      params=[],
-      track_properties=[],
+      params~,
+      track_properties~,
     ),
   )
+  self.flush_moqt()
+  if ok {
+    Some(bsid)
+  } else {
+    None
+  }
+}
+
+///|
+pub fn MoqtNetClient::publish_track(
+  self : MoqtNetClient,
+  track : @wire.FullTrackName,
+  track_alias : UInt64,
+) -> Bool {
+  self.publish_track_with_props(track, track_alias, []) is Some(_)
+}
+
+///|
+pub fn MoqtNetClient::send_fetch(
+  self : MoqtNetClient,
+  track : @wire.FullTrackName,
+  params : Array[@wire.MessageParam],
+) -> UInt64? {
+  guard self.alloc_bidi_sid() is Some(bsid) else { return None }
+  let req_id = self.moqt.next_request_id()
+  let ok = self.moqt.send_request(
+    bsid,
+    @wire.ControlMsg::Fetch(request_id=req_id, track~, params~),
+    fin=true,
+  )
+  self.flush_moqt()
+  if ok {
+    Some(bsid)
+  } else {
+    None
+  }
+}
+
+///|
+pub fn MoqtNetClient::set_fetch_responder(
+  self : MoqtNetClient,
+  f : (@wire.FullTrackName, UInt64) -> Array[(UInt64, UInt64, Bytes)],
+) -> Unit {
+  self.fetch_responder = Some(f)
+}
+
+///|
+pub fn MoqtNetClient::last_track_properties(
+  self : MoqtNetClient,
+) -> Array[@wire.KeyValuePair] {
+  self.last_track_props.copy()
+}
+
+///|
+pub fn MoqtNetClient::publish_done_count(self : MoqtNetClient) -> Int32 {
+  self.pub_done_count
+}
+
+///|
+pub fn MoqtNetClient::fetch_finished_count(self : MoqtNetClient) -> Int32 {
+  self.fetch_finished_count
+}
+
+///|
+pub fn MoqtNetClient::send_publish_done(
+  self : MoqtNetClient,
+  bsid : UInt64,
+  status_code~ : UInt64 = @wire.pub_done_track_ended,
+) -> Bool {
+  let ok = self.moqt.send_publish_done(bsid, status_code, 0UL)
   self.flush_moqt()
   ok
 }
@@ -474,7 +556,8 @@ pub async fn MoqtNetClient::pump_once(
         if d.length() > 0 || fin {
           if (sid & 0x2UL) != 0UL {
             self.moqt.on_uni_stream_data(sid, d[:], fin, ch => {
-              if self.received_objects.length() < max_client_received_objects {
+              if ch.status == @wire.obj_status_normal &&
+                self.received_objects.length() < max_client_received_objects {
                 self.received_objects.push(
                   (ch.group_id, ch.object_id, ch.data.to_owned()),
                 )
@@ -488,7 +571,8 @@ pub async fn MoqtNetClient::pump_once(
       @conn.Event::Datagram =>
         for dg in self.quic.take_datagrams() {
           self.moqt.on_datagram(dg[:], ch => {
-            if self.received_objects.length() < max_client_received_objects {
+            if ch.status == @wire.obj_status_normal &&
+              self.received_objects.length() < max_client_received_objects {
               self.received_objects.push(
                 (ch.group_id, ch.object_id, ch.data.to_owned()),
               )
@@ -503,12 +587,55 @@ pub async fn MoqtNetClient::pump_once(
   for mev in self.moqt.take_events() {
     match mev {
       @session.SetupComplete(_) => self.established = true
+      @session.RequestReceived(stream_id~, msg~) =>
+        if msg is @wire.ControlMsg::Fetch(request_id~, track~, ..) &&
+          self.fetch_responder is Some(resp_fn) {
+          let objs = resp_fn(track, request_id)
+          if objs.is_empty() {
+            ignore(
+              self.moqt.respond_error(
+                stream_id,
+                @wire.req_err_invalid_range,
+                reason=b"no upstream objects",
+              ),
+            )
+          } else {
+            ignore(self.moqt.respond_ok(stream_id, fin=true))
+            let usid = self.quic.open_uni()
+            let fbuf = Buffer(capacity=256)
+            @wire.encode_fetch_header(fbuf, request_id)
+            let fw = @wire.FetchWriter::new()
+            for item in objs {
+              let (g, o, pay) = item
+              ignore(
+                Some(
+                  fw.write_object(
+                    fbuf,
+                    g,
+                    Some(0UL),
+                    o,
+                    b'\x80',
+                    b""[:],
+                    pay[:],
+                  ),
+                ) catch {
+                  _ => None
+                },
+              )
+            }
+            self.quic.write(usid, fbuf.to_bytes(), fin=true)
+          }
+        }
       @session.ResponseReceived(msg~, ..) =>
         match msg {
-          @wire.ControlMsg::SubscribeOk(..) => self.sub_ok_count += 1
-          @wire.ControlMsg::RequestOk(params~, ..) => {
+          @wire.ControlMsg::SubscribeOk(track_properties~, ..) => {
+            self.sub_ok_count += 1
+            self.last_track_props = track_properties
+          }
+          @wire.ControlMsg::RequestOk(params~, track_properties~) => {
             self.pub_ok_count += 1
             self.req_ok_count += 1
+            self.last_track_props = track_properties
             for p in params {
               if p.ptype == @wire.param_largest_object &&
                 p.value is @wire.Loc(loc) {
@@ -525,8 +652,10 @@ pub async fn MoqtNetClient::pump_once(
           @wire.ControlMsg::Namespace(suffix~, ..) =>
             self.ns_announced.push(suffix)
           @wire.ControlMsg::NamespaceDone(suffix~) => self.ns_done.push(suffix)
+          @wire.ControlMsg::PublishDone(..) => self.pub_done_count += 1
           _ => ()
         }
+      @session.FetchFinished(..) => self.fetch_finished_count += 1
       @session.GoawayReceived(new_session_uri~, ..) => {
         let uri = @cluster.decode_utf8_strict(new_session_uri[:]) catch {
           _ => ""

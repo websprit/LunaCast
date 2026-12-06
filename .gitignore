@@ -8,5 +8,6 @@ target
 bpf/*.o
 bpf/cid_selftest
 bpf/ebpf_attach_check
+web/lunacast_wasm.wasm
 *.key
 *.pem

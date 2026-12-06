@@ -1,0 +1,231 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "websprit/lunacast/sfu"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+  "websprit/lunacast/loc",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/msf",
+}
+
+// Values
+pub fn dynacast_action_params(DynacastAction) -> Array[@wire.MessageParam]
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct ActiveSpeakerConfig {
+  threshold_dbov : Byte
+  require_vad : Bool
+  min_active_score : Int32
+  hysteresis_margin : Int32
+  min_change_interval_ms : UInt64
+  silence_timeout_ms : UInt64
+  dominant_video_priority : Byte
+  normal_video_priority : Byte
+}
+pub fn ActiveSpeakerConfig::default() -> Self
+
+pub struct ActiveSpeakerObserver {
+  // private fields
+}
+pub fn ActiveSpeakerObserver::bind_participant_video(Self, String, @wire.FullTrackName?) -> Unit
+pub fn ActiveSpeakerObserver::dominant_speaker(Self) -> String?
+pub fn ActiveSpeakerObserver::evaluate(Self, UInt64) -> SpeakerSnapshot
+pub fn ActiveSpeakerObserver::new(cfg? : ActiveSpeakerConfig) -> Self
+pub fn ActiveSpeakerObserver::on_audio_meta(Self, String, @loc.LocFastMeta, UInt64) -> Unit
+pub fn ActiveSpeakerObserver::remove_participant(Self, String) -> Unit
+
+#derive(Eq, @debug.Debug)
+pub(all) struct AllocatorConfig {
+  pacing_utilization : Double
+  congestion_cut_factor : Double
+  upgrade_cushion : Double
+  initial_backoff_ms : UInt64
+  max_backoff_ms : UInt64
+  backoff_reset_ms : UInt64
+}
+pub fn AllocatorConfig::default() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CatalogPublishUpdate {
+  room_id : String
+  catalog_track : @wire.FullTrackName
+  group_id : UInt64
+  snapshot_json : Bytes
+  delta_json : Bytes?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DynacastAction {
+  ResumeUpstream(track~ : @wire.FullTrackName, new_group_request~ : UInt64)
+  SeedKeyframe(track~ : @wire.FullTrackName, attempt~ : Int32)
+  PauseUpstream(track~ : @wire.FullTrackName)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DynacastConfig {
+  pause_debounce_ms : UInt64
+  keyframe_seed_initial_ms : UInt64
+  keyframe_seed_max_retries : Int32
+}
+pub fn DynacastConfig::default() -> Self
+
+pub struct DynacastController {
+  // private fields
+}
+pub fn DynacastController::acquire_switch_hold(Self, @wire.FullTrackName, UInt64) -> Array[DynacastAction]
+pub fn DynacastController::is_paused(Self, @wire.FullTrackName) -> Bool
+pub fn DynacastController::new(cfg? : DynacastConfig) -> Self
+pub fn DynacastController::on_keyframe_observed(Self, @wire.FullTrackName) -> Unit
+pub fn DynacastController::release_switch_hold(Self, @wire.FullTrackName, UInt64) -> Array[DynacastAction]
+pub fn DynacastController::remove_track(Self, @wire.FullTrackName) -> Unit
+pub fn DynacastController::set_subscriber_count(Self, @wire.FullTrackName, Int32, UInt64) -> Array[DynacastAction]
+pub fn DynacastController::tick(Self, UInt64) -> Array[DynacastAction]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct KickResult {
+  room_id : String
+  uid : String
+  revoke_below_gen : Int64
+  catalog_update : CatalogPublishUpdate?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LayerAllocation {
+  alt_group : String
+  layer_index : Int32
+  target_track : @wire.FullTrackName?
+  max_tid : Byte
+  allocated_bps : Int64
+  changed : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ParticipantCapabilities {
+  can_publish_sources : Array[String]
+  hidden : Bool
+  recorder : Bool
+  is_admin : Bool
+}
+pub fn ParticipantCapabilities::standard() -> Self
+
+pub struct PeerBandwidthAllocator {
+  // private fields
+}
+pub fn PeerBandwidthAllocator::allocate(Self, TransportCongestion, Int64, Array[VideoTrackDemand], UInt64) -> Array[LayerAllocation]
+pub fn PeerBandwidthAllocator::last_budget_bps(Self) -> Int64
+pub fn PeerBandwidthAllocator::new(cfg? : AllocatorConfig) -> Self
+
+pub struct RoomManager {
+  // private fields
+}
+pub fn RoomManager::has_active_recorder(Self, String) -> Bool
+pub fn RoomManager::is_track_muted(Self, String, String, String) -> Bool
+pub fn RoomManager::join_participant(Self, String, String, caps? : ParticipantCapabilities, token_generation? : Int64, now_ms? : UInt64) -> Result[Unit, String]
+pub fn RoomManager::kick_participant(Self, String, String, UInt64) -> Result[KickResult, String]
+pub fn RoomManager::list_rooms_json(Self) -> @json.Json
+pub fn RoomManager::new() -> Self
+pub fn RoomManager::remove_participant(Self, String, String, UInt64) -> CatalogPublishUpdate?
+pub fn RoomManager::room_summary_json(Self, String, include_hidden? : Bool) -> @json.Json?
+pub fn RoomManager::room_webhook_url(Self, String) -> String
+pub fn RoomManager::set_room_webhook(Self, String, String, UInt64) -> Result[Unit, String]
+pub fn RoomManager::set_track_muted(Self, String, String, String, Bool, UInt64, allow_remote_unmute? : Bool) -> Result[Unit, String]
+pub fn RoomManager::take_webhooks(Self) -> Array[WebhookEvent]
+pub fn RoomManager::upsert_participant_tracks(Self, String, String, Array[@msf.MsfTrack], UInt64) -> Result[CatalogPublishUpdate?, String]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RoomParticipant {
+  uid : String
+  joined_ms : UInt64
+  token_generation : Int64
+  caps : ParticipantCapabilities
+  tracks : Array[@msf.MsfTrack]
+  muted_tracks : Array[String]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SimulcastLayer {
+  layer_id : String
+  track : @wire.FullTrackName
+  bitrate_bps : Int64
+  max_tid : Byte
+}
+
+pub struct SimulcastSwitcher {
+  // private fields
+}
+pub fn SimulcastSwitcher::active_track(Self, String) -> @wire.FullTrackName?
+pub fn SimulcastSwitcher::new(cfg? : SwitcherConfig) -> Self
+pub fn SimulcastSwitcher::on_object_meta(Self, String, @wire.FullTrackName, @loc.LocFastMeta, DynacastController, UInt64) -> (Bool, Array[SwitchAction])
+pub fn SimulcastSwitcher::pending_track(Self, String) -> @wire.FullTrackName?
+pub fn SimulcastSwitcher::request_switch(Self, String, @wire.FullTrackName, DynacastController, UInt64) -> Array[SwitchAction]
+pub fn SimulcastSwitcher::tick(Self, DynacastController, UInt64) -> Array[SwitchAction]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SpeakerPriorityUpdate {
+  participant_id : String
+  video_track : @wire.FullTrackName
+  priority : Byte
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SpeakerSnapshot {
+  dominant : String?
+  ranked : Array[(String, Int32)]
+  changed : Bool
+  priority_updates : Array[SpeakerPriorityUpdate]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SwitchAction {
+  OverlapSubscribe(alt_group~ : String, target_track~ : @wire.FullTrackName)
+  CommitSwitch(alt_group~ : String, old_track~ : @wire.FullTrackName?, new_track~ : @wire.FullTrackName)
+  AbortOverlap(alt_group~ : String, pending_track~ : @wire.FullTrackName)
+  Dynacast(DynacastAction)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SwitcherConfig {
+  max_backward_skew_us : Int64
+  switch_timeout_ms : UInt64
+}
+pub fn SwitcherConfig::default() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TransportCongestion {
+  pacing_rate_bps : Int64
+  cwnd_bytes : Int64
+  in_flight_bytes : Int64
+  rtt_ms : Int64
+  pto_count : Int32
+  jwt_rate_cap_bps : Int64
+}
+pub fn TransportCongestion::unconstrained(Int64) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct VideoTrackDemand {
+  alt_group : String
+  participant_id : String
+  is_active_speaker : Bool
+  is_screen_share : Bool
+  ui_priority : Int32
+  layers : Array[SimulcastLayer]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct WebhookEvent {
+  event_type : String
+  room_id : String
+  participant_id : String
+  detail : String
+  timestamp_ms : UInt64
+  webhook_url : String
+}
+pub fn WebhookEvent::to_json(Self) -> @json.Json
+
+// Type aliases
+
+// Traits

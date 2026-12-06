@@ -169,6 +169,11 @@ priv struct SubWatermark {
   mut has_keyframe : Bool
   mut min_allowed_group : UInt64
   mut opened_streams : UInt64
+  /// Upper temporal-layer cap allowed for this subscription (RFC 9626 TID 0..7).
+  /// Lowered on Level-1 shedding and only raised back on keyframe or `base_layer_sync` (`B=1`).
+  mut active_max_tid : Byte
+  /// Target temporal-layer cap requested by the SFU bandwidth allocator (`b'\x07'` = uncapped).
+  mut target_max_tid : Byte
 }
 
 ///|
@@ -635,9 +640,41 @@ fn PeerPacer::get_or_add_watermark(
     has_keyframe: false,
     min_allowed_group: 0UL,
     opened_streams: 0UL,
+    active_max_tid: b'\x07',
+    target_max_tid: b'\x07',
   }
   self.watermarks.push(wm)
   wm
+}
+
+///|
+/// Dynamically configure the target temporal layer ceiling (`0..7`) for `sub`.
+/// Downgrades take effect immediately; upgrades wait for a keyframe or RFC 9626 `base_layer_sync`.
+pub fn PeerPacer::set_subscription_max_tid(
+  self : PeerPacer,
+  sub : SubKey,
+  max_tid : Byte,
+) -> Unit {
+  let clamped = if max_tid.to_int() > 7 { b'\x07' } else { max_tid }
+  let wm = self.get_or_add_watermark(sub)
+  wm.target_max_tid = clamped
+  if clamped < wm.active_max_tid {
+    wm.active_max_tid = clamped
+  }
+}
+
+///|
+/// Return the currently active temporal layer cap (`0..7`) enforced for `sub`.
+pub fn PeerPacer::subscription_active_max_tid(
+  self : PeerPacer,
+  sub : SubKey,
+) -> Byte {
+  for i = 0; i < self.watermarks.length(); i = i + 1 {
+    if self.watermarks[i].sub == sub {
+      return self.watermarks[i].active_max_tid
+    }
+  }
+  b'\x07'
 }
 
 ///|
@@ -665,6 +702,7 @@ pub fn PeerPacer::reset_track_watermarks(
       self.watermarks[i].min_allowed_group = 0UL
       self.watermarks[i].has_keyframe = false
       self.watermarks[i].latest_keyframe_group = 0UL
+      self.watermarks[i].active_max_tid = self.watermarks[i].target_max_tid
     }
   }
 }

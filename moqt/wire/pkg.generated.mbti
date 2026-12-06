@@ -7,7 +7,23 @@ import {
 }
 
 // Values
+pub let auth_alias_delete : UInt64
+
+pub let auth_alias_register : UInt64
+
+pub let auth_alias_use_alias : UInt64
+
+pub let auth_alias_use_value : UInt64
+
+pub let auth_token_cache_entry_overhead : UInt64
+
+pub fn auth_token_cache_entry_size(Int32) -> UInt64
+
+pub let auth_token_type_out_of_band : UInt64
+
 pub let datagram_type_padding : UInt64
+
+pub fn decode_auth_token(BytesView) -> AuthToken raise WireError
 
 pub fn decode_control_msg(BytesView, max_body? : Int32) -> (ControlMsg, Int32)? raise WireError
 
@@ -20,6 +36,8 @@ pub let default_max_control_message_bytes : Int32
 pub let default_max_object_properties : Int32
 
 pub fn each_kvp(BytesView, UInt64, (UInt64, UInt64, BytesView) -> Unit raise WireError) -> Unit raise WireError
+
+pub fn encode_auth_token(AuthToken) -> Bytes
 
 pub fn encode_control_msg(ControlMsg, max_body? : Int32) -> Bytes raise WireError
 
@@ -35,6 +53,10 @@ pub fn encode_params(@buffer.Buffer, UInt64, Array[MessageParam]) -> Unit raise 
 
 pub fn encode_subgroup_header(@buffer.Buffer, SubgroupHeader) -> Unit
 
+pub fn encode_unsupported_property_detail(UInt64) -> KeyValuePair
+
+pub let err_auth_token_cache_overflow : UInt64
+
 pub let err_closed_control_stream : UInt64
 
 pub let err_control_message_timeout : UInt64
@@ -43,7 +65,15 @@ pub let err_data_stream_timeout : UInt64
 
 pub let err_delta_encoding_overflow : UInt64
 
+pub let err_detail_redirect : UInt64
+
+pub let err_detail_unsupported_property : UInt64
+
+pub let err_duplicate_auth_token_alias : UInt64
+
 pub let err_duplicate_track_alias : UInt64
+
+pub let err_expired_auth_token : UInt64
 
 pub let err_field_length_exceeded : UInt64
 
@@ -66,6 +96,8 @@ pub let err_invalid_request_id : UInt64
 pub let err_invalid_stream_header : UInt64
 
 pub let err_invalid_track_namespace : UInt64
+
+pub let err_malformed_auth_token : UInt64
 
 pub let err_malformed_authority : UInt64
 
@@ -91,6 +123,8 @@ pub let err_unauthorized : UInt64
 
 pub let err_unexpected_message : UInt64
 
+pub let err_unknown_auth_token_alias : UInt64
+
 pub let fetch_end_of_gone_range : UInt64
 
 pub let fetch_end_of_group : UInt64
@@ -105,11 +139,17 @@ pub let fetch_end_of_unknown_range : UInt64
 
 pub fn find_param(Array[MessageParam], UInt64) -> ParamValue?
 
+pub fn find_unsupported_mandatory_track_property(ArrayView[KeyValuePair]) -> UInt64?
+
 pub let group_order_ascending : Byte
 
 pub let group_order_descending : Byte
 
+pub fn is_grease_property(UInt64) -> Bool
+
 pub fn is_reserved_dot_namespace(TrackNamespace) -> Bool
+
+pub fn is_reserved_session_namespace(TrackNamespace) -> Bool
 
 pub let loc_filter_absolute_group_end : UInt64
 
@@ -227,6 +267,24 @@ pub fn parse_object_datagram(BytesView) -> ObjectChunk? raise WireError
 
 pub fn parse_uni_stream_header(BytesView) -> (UniStreamHeader, Int32)? raise WireError
 
+pub let prop_default_pub_group_order : UInt64
+
+pub let prop_default_pub_priority : UInt64
+
+pub let prop_dynamic_groups : UInt64
+
+pub let prop_immutable_properties : UInt64
+
+pub let prop_max_cache_duration : UInt64
+
+pub let prop_object_delivery_timeout : UInt64
+
+pub let prop_prior_group_id_gap : UInt64
+
+pub let prop_prior_object_id_gap : UInt64
+
+pub let prop_subgroup_delivery_timeout : UInt64
+
 pub let pub_done_excessive_load : UInt64
 
 pub let pub_done_expired : UInt64
@@ -335,6 +393,14 @@ pub(all) suberror WireError {
 pub fn WireError::code(Self) -> UInt64
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum AuthToken {
+  Delete(alias_id~ : UInt64)
+  Register(alias_id~ : UInt64, token_type~ : UInt64, token_value~ : Bytes)
+  UseAlias(alias_id~ : UInt64)
+  UseValue(token_type~ : UInt64, token_value~ : Bytes)
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum ControlMsg {
   Setup(Array[KeyValuePair])

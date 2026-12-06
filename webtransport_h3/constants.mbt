@@ -96,6 +96,39 @@ pub let capsule_close_wt_session : UInt64 = 0x2843UL
 pub let capsule_drain_wt_session : UInt64 = 0x78aeUL
 
 ///|
+pub let capsule_wt_max_data : UInt64 = 0x190B4D3DUL
+
+///|
+pub let capsule_wt_max_stream_data_forbidden : UInt64 = 0x190B4D3EUL
+
+///|
+pub let capsule_wt_max_streams_bidi : UInt64 = 0x190B4D3FUL
+
+///|
+pub let capsule_wt_max_streams_uni : UInt64 = 0x190B4D40UL
+
+///|
+pub let capsule_wt_data_blocked : UInt64 = 0x190B4D41UL
+
+///|
+pub let capsule_wt_stream_data_blocked_forbidden : UInt64 = 0x190B4D42UL
+
+///|
+pub let capsule_wt_streams_blocked_bidi : UInt64 = 0x190B4D43UL
+
+///|
+pub let capsule_wt_streams_blocked_uni : UInt64 = 0x190B4D44UL
+
+///|
+let default_wt_initial_max_data : UInt64 = 1_048_576UL
+
+///|
+let default_wt_initial_max_streams_uni : UInt64 = 128UL
+
+///|
+let default_wt_initial_max_streams_bidi : UInt64 = 128UL
+
+///|
 /// Standard HTTP/3, QPACK, and WebTransport error codes.
 pub let h3_stream_creation_error : UInt64 = 0x0103UL
 
@@ -268,6 +301,10 @@ pub(all) enum WtEvent {
   StreamReset(UInt64, UInt64, UInt64)
   Datagram(UInt64, BytesView)
   SessionDraining(UInt64)
+  SessionMaxData(UInt64, UInt64)
+  SessionMaxStreams(UInt64, Bool, UInt64)
+  SessionFlowBlocked(UInt64, UInt64, UInt64)
+  Http3Goaway(UInt64)
   SessionClosed(UInt64, UInt32, String)
   ProtocolError(UInt64, String)
 }
@@ -337,6 +374,7 @@ pub struct H3WebTransportServer {
   priv mut control_seen : Bool
   priv mut control_buf : Bytes
   priv mut control_got_settings : Bool
+  priv mut peer_goaway_id : UInt64?
   priv mut qpack_enc_seen : Bool
   priv mut qpack_dec_seen : Bool
   priv fast_streams : FixedArray[FastStreamSlot?]

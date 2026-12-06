@@ -1,0 +1,11 @@
+import {
+  "moonbitlang/core/json",
+  "websprit/lunacast/loc",
+  "websprit/lunacast/moqt/session",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/msf",
+}
+
+supported_targets = "all"
+
+pkgtype(kind: "foreign_library")

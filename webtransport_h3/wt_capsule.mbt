@@ -686,8 +686,45 @@ fn H3WebTransportServer::feed_capsule_bytes(
         return false
       }
       self.push_event(SessionDraining(st.session_id))
+    } else if ctype == capsule_wt_max_stream_data_forbidden ||
+      ctype == capsule_wt_stream_data_blocked_forbidden {
+      // draft-17 §5.2: obsolete stream-level WT flow-control capsules are forbidden.
+      self.active_sessions.remove(st.session_id)
+      self.teardown_session_children(st.session_id)
+      self.retire_stream(st.session_id)
+      self.fail_conn(
+        h3_frame_error, "forbidden WebTransport stream-level flow-control capsule",
+      )
+      return false
+    } else if ctype == capsule_wt_max_data ||
+      ctype == capsule_wt_max_streams_bidi ||
+      ctype == capsule_wt_max_streams_uni ||
+      ctype == capsule_wt_data_blocked ||
+      ctype == capsule_wt_streams_blocked_bidi ||
+      ctype == capsule_wt_streams_blocked_uni {
+      match @quic.decode(payload) {
+        Some((val, vlen)) if vlen == payload.length() =>
+          if ctype == capsule_wt_max_data {
+            self.push_event(SessionMaxData(st.session_id, val))
+          } else if ctype == capsule_wt_max_streams_bidi {
+            self.push_event(SessionMaxStreams(st.session_id, true, val))
+          } else if ctype == capsule_wt_max_streams_uni {
+            self.push_event(SessionMaxStreams(st.session_id, false, val))
+          } else {
+            self.push_event(SessionFlowBlocked(st.session_id, ctype, val))
+          }
+        _ => {
+          self.active_sessions.remove(st.session_id)
+          self.teardown_session_children(st.session_id)
+          self.retire_stream(st.session_id)
+          self.fail_conn(
+            h3_frame_error, "malformed WebTransport flow-control capsule payload",
+          )
+          return false
+        }
+      }
     }
-    // draft-17 §5.1: ignore unknown or flow-control capsules when flow control is not enabled.
+    // draft-17 §5.1 / RFC 9297: ignore unknown capsules.
   }
   if off > 0 {
     st.capsule_buf = st.capsule_buf[off:].to_owned()

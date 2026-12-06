@@ -22,6 +22,8 @@ pub let prop_audio_level : UInt64
 
 pub let prop_codec_string : UInt64
 
+pub let prop_immutable_properties : UInt64
+
 pub let prop_timescale : UInt64
 
 pub let prop_timestamp : UInt64
@@ -63,6 +65,7 @@ pub fn LocFastMeta::is_independent(Self) -> Bool
 pub fn LocFastMeta::layer_id(Self) -> Byte?
 pub fn LocFastMeta::marking_len(Self) -> Int32
 pub fn LocFastMeta::temporal_id(Self) -> Byte
+pub fn LocFastMeta::timestamp_us(Self, default_timescale? : UInt64) -> UInt64?
 pub fn LocFastMeta::tl0_pic_idx(Self) -> Byte?
 pub fn LocFastMeta::voice_activity(Self) -> Bool
 

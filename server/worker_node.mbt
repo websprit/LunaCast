@@ -6,7 +6,7 @@
 /// - Coordinates authenticated `POST /drain` AND OS `SIGTERM` cancellation graceful `GOAWAY` drain
 
 ///|
-let max_sibling_sinks : Int32 = 256
+let max_sibling_sinks : Int32 = 4096
 
 ///|
 let internal_queue_cap : Int32 = 256
@@ -14,7 +14,6 @@ let internal_queue_cap : Int32 = 256
 ///|
 priv struct SiblingSubSink {
   peer_slot : Byte
-  track : @wire.FullTrackName
   track_slot : UInt32
   tx_queue : @async.Queue[Bytes]
   mut queued_frames : Int32
@@ -32,8 +31,99 @@ priv struct ActiveL2Pull {
 ///|
 priv struct ActiveL3Pull {
   track : @wire.FullTrackName
-  origin_node : UInt16
+  mut origin_node : UInt16
   opened_ms : UInt64
+  candidates : Array[(UInt16, String, Byte)]
+  mut next_cand_idx : Int32
+}
+
+///|
+fn hrw_origin_score(
+  track : @wire.FullTrackName,
+  origin_node : UInt16,
+) -> UInt64 {
+  let mut h = 0xCBF2_9CE4_8422_2325UL
+  for part in track.track_ns.parts {
+    for i = 0; i < part.length(); i = i + 1 {
+      h = (h ^ part.unsafe_get(i).to_uint64()) * 0x100_0000_01B3UL
+    }
+    h = (h ^ 0xFFUL) * 0x100_0000_01B3UL
+  }
+  for i = 0; i < track.name.length(); i = i + 1 {
+    h = (h ^ track.name.unsafe_get(i).to_uint64()) * 0x100_0000_01B3UL
+  }
+  h = (h ^ origin_node.to_uint64()) * 0x100_0000_01B3UL
+  h ^ (h >> 33)
+}
+
+///|
+/// Rank multi-origin L3 cascade candidates deterministically:
+/// 1. Non-Draining (Healthy) nodes strictly before Draining nodes
+/// 2. Lower `hop_count` strictly before higher `hop_count`
+/// 3. Highest HRW rendezvous score (`hrw_origin_score`) for stable track-to-origin pinning
+pub fn rank_l3_route_origins(
+  local_node : UInt16,
+  track : @wire.FullTrackName,
+  origins : Array[@cluster.RouteOrigin],
+  get_node : (UInt16) -> @cluster.NodeRecord?,
+) -> Array[(UInt16, String, Byte)] {
+  let scored : Array[(Bool, Int32, UInt64, UInt16, String, Byte)] = []
+  for orig in origins {
+    if !@cluster.can_accept_cascade_route(
+        local_node,
+        orig.origin_node,
+        orig.hop_count,
+      ) {
+      continue
+    }
+    guard get_node(orig.origin_node) is Some(nd) && !nd.mesh_addr.is_empty() else {
+      continue
+    }
+    let is_draining = nd.status == @cluster.Draining
+    let next_hop = if orig.hop_count.to_int() >= 254 {
+      b'\xFF'
+    } else {
+      (orig.hop_count.to_int() + 1).to_byte()
+    }
+    let hrw = hrw_origin_score(track, orig.origin_node)
+    scored.push(
+      (
+        is_draining,
+        orig.hop_count.to_int(),
+        hrw,
+        orig.origin_node,
+        nd.mesh_addr,
+        next_hop,
+      ),
+    )
+  }
+  // Insertion sort (origin lists per namespace are small, typically 1..16).
+  for i = 1; i < scored.length(); i = i + 1 {
+    let cur = scored[i]
+    let mut j = i - 1
+    while j >= 0 {
+      let prev = scored[j]
+      let better = if cur.0 != prev.0 {
+        !cur.0
+      } else if cur.1 != prev.1 {
+        cur.1 < prev.1
+      } else {
+        cur.2 > prev.2
+      }
+      if better {
+        scored[j + 1] = prev
+        j -= 1
+      } else {
+        break
+      }
+    }
+    scored[j + 1] = cur
+  }
+  let out : Array[(UInt16, String, Byte)] = Array(capacity=scored.length())
+  for item in scored {
+    out.push((item.3, item.4, item.5))
+  }
+  out
 }
 
 ///|
@@ -90,12 +180,17 @@ pub fn derive_mesh_cert(cfg : LunaCastConfig) -> @driver.ServerCert raise {
 ///|
 pub struct WorkerRuntime {
   priv cfg : LunaCastConfig
+  priv auth : AuthVerifier
   priv cert : @driver.ServerCert
   priv mesh_cert : @driver.ServerCert
   priv relay : @relay.RelayEngine
   priv loop_pub_peer : @relay.PeerId
   priv loop_sub_peer : @relay.PeerId
   priv mesh_pub_peer : @relay.PeerId
+  priv sfu_pub_peer : @relay.PeerId
+  priv rooms : @sfu.RoomManager
+  priv room_catalog_aliases : Map[String, UInt64]
+  priv webhook_queue : @async.Queue[(String, @sfu.WebhookEvent)]
   priv conns : Map[Bytes, ActivePeerConn]
   priv sess_refs : Map[Bytes, @conn.Session[@socket.Addr]]
   priv peer_to_cid : Map[@relay.PeerId, Bytes]
@@ -108,7 +203,9 @@ pub struct WorkerRuntime {
   priv pending_loop_reqs : @async.Queue[(Byte, UInt32, @wire.FullTrackName)]
   priv sibling_loops : Array[(Byte, String)]
   priv sibling_ns_owners : Array[(@wire.TrackNamespace, Byte)]
-  priv sibling_sinks : Array[SiblingSubSink]
+  priv sibling_sinks : Map[Bytes, Array[SiblingSubSink]]
+  priv mut sibling_sink_count : Int32
+  priv l2_ctrl_conns : Map[String, @socket.Tcp]
   priv pending_mesh_reqs : @async.Queue[
     (UInt16, String, Byte, @wire.FullTrackName),
   ]
@@ -136,20 +233,33 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
   guard relay.add_peer() is Some(mesh_pub_peer) else {
     raise Failure::Failure("failed allocating internal mesh_pub_peer")
   }
+  guard relay.add_peer() is Some(sfu_pub_peer) else {
+    raise Failure::Failure("failed allocating internal sfu_pub_peer")
+  }
   let sibling_loops : Array[(Byte, String)] = Array(
     capacity=cfg.sibling_loops.length(),
   )
   for entry in cfg.sibling_loops {
     sibling_loops.push(entry)
   }
+  let auth = AuthVerifier::new(
+    hs256_secret=cfg.auth_jwt_secret,
+    ed25519_pub=cfg.auth_jwt_ed25519_pub,
+    required_root=cfg.auth_required_root,
+  )
   {
     cfg,
+    auth,
     cert,
     mesh_cert,
     relay,
     loop_pub_peer,
     loop_sub_peer,
     mesh_pub_peer,
+    sfu_pub_peer,
+    rooms: @sfu.RoomManager::new(),
+    room_catalog_aliases: Map([]),
+    webhook_queue: @async.Queue(kind=Blocking(internal_queue_cap)),
     conns: Map([]),
     sess_refs: Map([]),
     peer_to_cid: Map([]),
@@ -162,7 +272,9 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     pending_loop_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
     sibling_loops,
     sibling_ns_owners: [],
-    sibling_sinks: [],
+    sibling_sinks: Map([]),
+    sibling_sink_count: 0,
+    l2_ctrl_conns: Map([]),
     pending_mesh_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
     pending_mesh_unsubs: @async.Queue(kind=Blocking(internal_queue_cap)),
     local_published_ns: [],
@@ -188,6 +300,32 @@ pub fn WorkerRuntime::mesh_cert(self : WorkerRuntime) -> @driver.ServerCert {
 ///|
 pub fn WorkerRuntime::relay(self : WorkerRuntime) -> @relay.RelayEngine {
   self.relay
+}
+
+///|
+pub fn WorkerRuntime::auth_verifier(self : WorkerRuntime) -> AuthVerifier {
+  self.auth
+}
+
+///|
+pub fn WorkerRuntime::room_manager(self : WorkerRuntime) -> @sfu.RoomManager {
+  self.rooms
+}
+
+///|
+/// Return the latest verified `AuthClaims` bound to `peer_id` (used by SFU room governance).
+pub fn WorkerRuntime::peer_auth_claims(
+  self : WorkerRuntime,
+  peer_id : @relay.PeerId,
+) -> AuthClaims? {
+  match self.peer_to_cid.get(peer_id) {
+    Some(cid) =>
+      match self.conns.get(cid) {
+        Some(pc) => pc.last_claims
+        None => None
+      }
+    None => None
+  }
 }
 
 ///|
@@ -564,9 +702,12 @@ fn WorkerRuntime::has_cascade_consumers(
   if self.relay.has_active_subs(track) {
     return true
   }
-  for _, s in self.sibling_sinks {
-    if s.active && s.track == track {
-      return true
+  let tkey = @relay.encode_track_key(track)
+  if self.sibling_sinks.get(tkey) is Some(arr) {
+    for s in arr {
+      if s.active {
+        return true
+      }
     }
   }
   for _, pc in self.conns {
@@ -661,22 +802,18 @@ fn WorkerRuntime::handle_sub_miss(
     }
   }
 
-  // 2. Check inter-node `ClusterDirectory` origins (Level 3: Raw QUIC mTLS single-pull).
+  // 2. Check inter-node `ClusterDirectory` origins (Level 3: Raw QUIC mTLS single-pull),
+  //    ranked by (non-Draining > lowest hop_count > HRW score) with automatic failover to origins[1..]!
   let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
   let origins = ctx.dir.lookup_route_origins(
     track.track_ns,
     exclude_node=self.cfg.node_id,
     now_ms~,
   )
-  if !origins.is_empty() {
-    let orig = origins[0]
-    if !@cluster.can_accept_cascade_route(
-        self.cfg.node_id,
-        orig.origin_node,
-        orig.hop_count,
-      ) {
-      return false
-    }
+  let ranked = rank_l3_route_origins(self.cfg.node_id, track, origins, nid => {
+    ctx.dir.get_node(nid, now_ms~)
+  })
+  if !ranked.is_empty() {
     // HRW Rendezvous Worker election: when running multi-worker (`workers > 1`), only the
     // designated rendezvous worker pulls cross-node; siblings pull from it over L2 Loopback!
     if self.cfg.workers > 1 {
@@ -697,26 +834,21 @@ fn WorkerRuntime::handle_sub_miss(
         }
       }
     }
-    if ctx.dir.get_node(orig.origin_node, now_ms~) is Some(nd) &&
-      !nd.mesh_addr.is_empty() {
-      let next_hop = if orig.hop_count.to_int() >= 254 {
-        b'\xFF'
-      } else {
-        (orig.hop_count.to_int() + 1).to_byte()
+    let (first_node, first_addr, first_hop) = ranked[0]
+    let put_ok = self.pending_mesh_reqs.try_put(
+      (first_node, first_addr, first_hop, track),
+    ) catch {
+      _ => false
+    }
+    if put_ok {
+      self.active_l3_pulls[tkey] = {
+        track,
+        origin_node: first_node,
+        opened_ms: now_ms,
+        candidates: ranked,
+        next_cand_idx: 1,
       }
-      let put_ok = self.pending_mesh_reqs.try_put(
-        (orig.origin_node, nd.mesh_addr, next_hop, track),
-      ) catch {
-        _ => false
-      }
-      if put_ok {
-        self.active_l3_pulls[tkey] = {
-          track,
-          origin_node: orig.origin_node,
-          opened_ms: now_ms,
-        }
-        return true
-      }
+      return true
     }
   }
   false
@@ -796,6 +928,19 @@ fn WorkerRuntime::cleanup_dead_peer(
     self.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
   }
   for tr in pc.published_tracks {
+    self.close_sibling_sinks_for_track(tr)
     self.remove_local_ns_if_unused(tr.track_ns, ctx.pending_ns_withdraws)
+  }
+}
+
+///|
+fn WorkerRuntime::close_l2_ctrl_conns(self : WorkerRuntime) -> Unit {
+  let keys : Array[String] = []
+  for k, tcp in self.l2_ctrl_conns {
+    tcp.close()
+    keys.push(k)
+  }
+  for k in keys {
+    self.l2_ctrl_conns.remove(k)
   }
 }

@@ -137,6 +137,7 @@ priv struct ReqLane {
   mut rx_alias : UInt64?
   mut tx_alias : UInt64?
   fetch_ids : Array[UInt64]
+  mut last_auth_tokens : Array[(UInt64, Bytes)]
   mut buffered : Int32
 }
 
@@ -225,6 +226,7 @@ pub struct MoqtSession {
   priv max_request_buffer_bytes : Int32
   priv max_object_properties : Int32
   priv max_request_updates : UInt64
+  priv max_auth_token_cache_size : UInt64
   priv max_pending : Int32
   priv implementation : Bytes
   priv reject_after_goaway : Bool
@@ -238,7 +240,11 @@ pub struct MoqtSession {
   priv mut local_goaway : Bool
   priv mut goaway_deadline_ms : UInt64?
   priv mut peer_max_request_updates : UInt64
+  priv mut peer_max_auth_token_cache_size : UInt64
   priv mut peer_max_control_bytes : Int32
+  priv auth_token_cache : Map[UInt64, (UInt64, Bytes)]
+  priv mut auth_token_cache_bytes : UInt64
+  priv session_auth_tokens : Array[(UInt64, Bytes)]
   // request ids
   priv mut next_request_id : UInt64
   priv peer_ids : IdWindow
@@ -277,6 +283,7 @@ pub fn MoqtSession::new(
   max_request_buffer_bytes~ : Int32 = 262_144,
   max_object_properties~ : Int32 = @wire.default_max_object_properties,
   max_request_updates~ : UInt64 = 8UL,
+  max_auth_token_cache_size~ : UInt64 = 4_096UL,
   max_pending~ : Int32 = 4_096,
   implementation~ : Bytes = b"LunaCast/0.1.0",
   reject_after_goaway~ : Bool = true,
@@ -291,6 +298,7 @@ pub fn MoqtSession::new(
     max_request_buffer_bytes,
     max_object_properties,
     max_request_updates,
+    max_auth_token_cache_size,
     max_pending,
     implementation,
     reject_after_goaway,
@@ -303,7 +311,11 @@ pub fn MoqtSession::new(
     local_goaway: false,
     goaway_deadline_ms: None,
     peer_max_request_updates: 0UL,
+    peer_max_auth_token_cache_size: 0UL,
     peer_max_control_bytes: @wire.default_max_control_message_bytes,
+    auth_token_cache: Map([]),
+    auth_token_cache_bytes: 0UL,
+    session_auth_tokens: [],
     next_request_id: match role {
       Client => 0UL
       Server => 1UL

@@ -32,6 +32,8 @@ SANS_IO_PACKAGES = {
     "loc",
     "msf",
     "relay",
+    "sfu",
+    "wasm_sdk",
 }
 
 FORBIDDEN_SANS_IO_EXT_MODULES = {
@@ -53,6 +55,8 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
     "loc": {"moqt/wire"},
     "msf": {"moqt/wire"},
     "relay": {"loc", "moqt/wire"},
+    "sfu": {"loc", "moqt/wire", "msf", "relay"},
+    "wasm_sdk": {"loc", "moqt/session", "moqt/wire", "msf"},
     # Layer 2 — Native transport, directory, cascade & server runtime
     "driver": {"cid"},
     "cluster": {"moqt/wire"},
@@ -72,7 +76,9 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
         "driver",
         "moqt/session",
         "moqt/wire",
+        "msf",
         "relay",
+        "sfu",
         "webtransport_h3",
     },
     # Layer 3 — Production CLI binary
@@ -85,7 +91,9 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
         "loc",
         "moqt/session",
         "moqt/wire",
+        "msf",
         "relay",
+        "sfu",
         "webtransport_h3",
     },
     "bench/wt_echo": {"driver", "webtransport_h3"},

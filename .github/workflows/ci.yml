@@ -42,6 +42,7 @@ jobs:
       - name: Check package boundaries, file sizes, and bilingual doc parity
         run: |
           python3 scripts/check_package_boundaries.py
+          python3 scripts/check_deploy_manifests.py
           en_lines=$(wc -l < docs/architecture.md | tr -d ' ')
           zh_lines=$(wc -l < docs/architecture.zh-CN.md | tr -d ' ')
           test "$en_lines" = "$zh_lines"
@@ -57,7 +58,8 @@ jobs:
         run: |
           moon fmt --check
           moon check --target native --deny-warn
-          moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay
+          moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+          ./scripts/build_web_wasm.sh
           moon info --target native
           git diff --exit-code -- '*.mbti'
 
@@ -70,7 +72,7 @@ jobs:
       - name: Run Native & Wasm-GC unit test suites
         run: |
           moon test --target native
-          moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay
+          moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
 
       - name: Run Headless Chrome WebTransport + MOQT draft-23 E2E
         run: ./scripts/interop_phase2_chrome.sh

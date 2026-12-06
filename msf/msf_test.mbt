@@ -172,7 +172,7 @@ test "delta update example 5.6.4 applies add, clone and update in order" {
     Delta(d) => d
     Independent(_) => fail("expected a delta")
   }
-  let out = @msf.apply_delta(base, delta)
+  let out = @msf.apply_delta(base, delta, catalog_ns="example.com/custom")
   let names = out.tracks().map(fn(t) { t.name() })
   assert_eq(names, ["video-1080", "slides", "video-720"])
   assert_eq(out.tracks()[0].get_number("bitrate"), Some(4000000.0))
@@ -323,4 +323,81 @@ test "regression: multi-publisher same-named video+depends snapshots cleanly and
     #|  "tracks": [{"name": "v", "namespace": "r", "packaging": "loc", "isLive": true, "depends": ["v"]}]
     #|}
   assert_true(expect_invalid(self_dep_json))
+}
+
+///|
+test "MSF GZIP compression (0x78), scoped parentNamespace, and strict schema validation" {
+  let cat = independent(example_catalog)
+  let gz_bytes = @msf.encode_catalog_bytes(Independent(cat), gzip=true)
+  assert_true(
+    gz_bytes.length() > 2 && gz_bytes[0] == b'\x1F' && gz_bytes[1] == b'\x8B',
+  )
+  let prop_bytes = @msf.encode_compression_property(@msf.msf_compression_gzip)
+  assert_eq(
+    @msf.compression_from_properties(prop_bytes[:]),
+    @msf.msf_compression_gzip,
+  )
+  let decoded = @msf.decode_catalog_bytes(
+    gz_bytes[:],
+    compression=@msf.msf_compression_gzip,
+  )
+  match decoded {
+    Independent(c2) => assert_eq(c2.tracks().length(), cat.tracks().length())
+    Delta(_) => fail("expected independent catalog")
+  }
+  // Decompression bomb cap rejects payloads expanding beyond max_decompressed_bytes.
+  let bomb_rejected = try {
+    ignore(
+      @msf.decode_catalog_bytes(
+        gz_bytes[:],
+        compression=@msf.msf_compression_gzip,
+        max_decompressed_bytes=64,
+      ),
+    )
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(bomb_rejected)
+
+  // Schema checks: isComplete=false, isLive+trackDuration, non-eventtimeline+eventType, secure-objects without cipherSuite.
+  assert_true(
+    expect_invalid(
+      "{\"version\":\"draft-02\",\"isComplete\":false,\"tracks\":[]}",
+    ),
+  )
+  assert_true(
+    expect_invalid(
+      "{\"version\":\"draft-02\",\"tracks\":[{\"name\":\"v\",\"packaging\":\"loc\",\"isLive\":true,\"trackDuration\":1000}]}",
+    ),
+  )
+  assert_true(
+    expect_invalid(
+      "{\"version\":\"draft-02\",\"tracks\":[{\"name\":\"v\",\"packaging\":\"loc\",\"isLive\":true,\"eventType\":\"x\"}]}",
+    ),
+  )
+  assert_true(
+    expect_invalid(
+      "{\"version\":\"draft-02\",\"tracks\":[{\"name\":\"v\",\"packaging\":\"loc\",\"isLive\":true,\"encryptionScheme\":\"moq-secure-objects\"}]}",
+    ),
+  )
+
+  // Scoped clone: omitting parentNamespace MUST NOT cross-match a track in another namespace!
+  let multi_ns = independent(
+    "{\"version\":\"draft-02\",\"tracks\":[{\"name\":\"v\",\"namespace\":\"room/alice\",\"packaging\":\"loc\",\"isLive\":true}]}",
+  )
+  let bad_clone = match
+    @msf.decode_catalog(
+      "{\"generatedAt\":9,\"deltaUpdate\":[{\"op\":\"clone\",\"tracks\":[{\"parentName\":\"v\",\"name\":\"v_low\"}]}]}",
+    ) {
+    Delta(d) => d
+    Independent(_) => fail("expected delta")
+  }
+  let cross_ns_rejected = try {
+    ignore(@msf.apply_delta(multi_ns, bad_clone, catalog_ns="room/bob"))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(cross_ns_rejected)
 }

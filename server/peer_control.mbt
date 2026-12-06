@@ -5,86 +5,6 @@
 /// - Dispatches `MoqtSession` request/response/closure events and `RENDEZVOUS_TIMEOUT` expiry
 
 ///|
-/// Fail a single in-flight `UpstreamPull` and notify all waiting downstream subscribers.
-fn fail_upstream_pull(
-  pull : UpstreamPull,
-  error_code : UInt64,
-  reason : Bytes,
-  relay : @relay.RelayEngine,
-  now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
-) -> Unit {
-  for w in pull.waiters {
-    let (w_peer, w_sid, w_req, _w_alias) = w
-    ignore(relay.unsubscribe(w_peer, w_req))
-    if find_conn_by_peer(w_peer) is Some((w_conn, w_sess)) {
-      ignore(w_conn.remove_req_stream(w_sid))
-      ignore(w_conn.moqt.respond_error(w_sid, error_code, reason~))
-      w_conn.flush_moqt(w_sess, now_us)
-    }
-  }
-}
-
-///|
-/// Fail all in-flight `UpstreamPull`s hosted on this peer (invoked when the upstream publisher disconnects).
-fn ActivePeerConn::fail_all_upstream_pulls(
-  self : ActivePeerConn,
-  relay : @relay.RelayEngine,
-  now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
-) -> Unit {
-  while !self.upstream_pulls.is_empty() {
-    let pull = self.upstream_pulls.remove(0)
-    fail_upstream_pull(
-      pull, @wire.req_err_internal_error, b"upstream publisher disconnected", relay,
-      now_us, find_conn_by_peer,
-    )
-  }
-}
-
-///|
-/// Expire any in-flight `UpstreamPull` whose publisher failed to reply within `upstream_pull_timeout_ms`.
-fn ActivePeerConn::tick_upstream_pulls(
-  self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
-  relay : @relay.RelayEngine,
-  now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
-) -> Unit {
-  if self.upstream_pulls.is_empty() {
-    return
-  }
-  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-  let mut i = 0
-  let mut closed_any = false
-  while i < self.upstream_pulls.length() {
-    if now_ms >= self.upstream_pulls[i].deadline_ms {
-      let pull = self.upstream_pulls.remove(i)
-      ignore(self.moqt.cancel_request(pull.srv_bsid))
-      closed_any = true
-      fail_upstream_pull(
-        pull, @wire.req_err_timeout, b"upstream subscribe timed out", relay, now_us,
-        find_conn_by_peer,
-      )
-    } else {
-      i += 1
-    }
-  }
-  if closed_any {
-    self.flush_moqt(sess, now_us)
-  }
-}
-
-///|
 /// Shared subscription execution kernel used by both `RequestReceived(Subscribe)` and
 /// `tick_rendezvous`, enforcing `draft-23` §7.5 (never send premature `SUBSCRIBE_OK` while
 /// an upstream pull is in-flight or failed to open).
@@ -114,68 +34,16 @@ fn ActivePeerConn::execute_subscribe_once(
   let mut last_opened_pull : (ActivePeerConn, UInt64)? = None
   let mut upstream_open_failed = false
   let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
-    match uact {
-      @relay.SubscribeUpstream(peer=up_peer, track_id=tid, track=utr, filter~) =>
-        match find_conn_by_peer(up_peer) {
-          Some((up_conn, up_sess)) => {
-            if up_conn.find_inflight_pull(tid) is Some(existing_bsid) {
-              last_opened_pull = Some((up_conn, existing_bsid))
-              return
-            }
-            if up_conn.upstream_pulls.length() >= max_upstream_pulls_per_conn {
-              upstream_open_failed = true
-              return
-            }
-            match up_conn.open_app_bidi_stream(up_sess) {
-              Some(srv_bsid) => {
-                let req_id = up_conn.moqt.next_request_id()
-                let up_params : Array[@wire.MessageParam] = [
-                  {
-                    ptype: @wire.param_location_filter,
-                    value: @wire.LocFilter(filter),
-                  },
-                ]
-                if up_conn.moqt.send_request(
-                    srv_bsid,
-                    @wire.ControlMsg::Subscribe(
-                      request_id=req_id,
-                      track=utr,
-                      params=up_params,
-                    ),
-                  ) {
-                  up_conn.upstream_pulls.push({
-                    srv_bsid,
-                    track_id: tid,
-                    track: utr,
-                    deadline_ms: now_ms + upstream_pull_timeout_ms,
-                    waiters: [],
-                  })
-                  last_opened_pull = Some((up_conn, srv_bsid))
-                  up_conn.flush_moqt(up_sess, now_us)
-                } else {
-                  upstream_open_failed = true
-                }
-              }
-              None => upstream_open_failed = true
-            }
-          }
-          None => upstream_open_failed = true
-        }
-      @relay.UnsubscribeUpstream(peer=up_peer, track_id=tid, ..) =>
-        if find_conn_by_peer(up_peer) is Some((up_conn, up_sess)) {
-          let mut i = 0
-          while i < up_conn.upstream_pulls.length() {
-            if up_conn.upstream_pulls[i].track_id == tid {
-              let pull = up_conn.upstream_pulls.remove(i)
-              ignore(up_conn.moqt.cancel_request(pull.srv_bsid))
-              up_conn.flush_moqt(up_sess, now_us)
-              break
-            }
-            i += 1
-          }
-        }
-    }
+    dispatch_upstream_action(
+      uact,
+      now_us,
+      now_ms,
+      find_conn_by_peer,
+      on_opened_pull=(c, sid) => last_opened_pull = Some((c, sid)),
+      on_open_failed=() => upstream_open_failed = true,
+    )
   }
+  let inc_props = params_include_properties(params)
 
   match
     relay.subscribe(
@@ -225,7 +93,9 @@ fn ActivePeerConn::execute_subscribe_once(
       if inflight_opt is Some((up_conn, srv_bsid)) {
         for pull in up_conn.upstream_pulls {
           if pull.srv_bsid == srv_bsid {
-            pull.waiters.push((self.peer_id, stream_id, request_id, tx_alias))
+            pull.waiters.push(
+              (self.peer_id, stream_id, request_id, tx_alias, inc_props),
+            )
             break
           }
         }
@@ -237,9 +107,20 @@ fn ActivePeerConn::execute_subscribe_once(
             value: @wire.Loc({ group: lg, object: lo, }),
           })
         }
+        let tprops = if inc_props { relay.track_properties(tid) } else { [] }
         ignore(
-          self.moqt.respond_subscribe_ok(stream_id, tx_alias, params=ok_params),
+          self.moqt.respond_subscribe_ok(
+            stream_id,
+            tx_alias,
+            params=ok_params,
+            track_properties=tprops,
+          ),
         )
+        if extract_fill_parameters(params) is Some(fill_p) {
+          self.emit_fill_fetch_stream(
+            sess, relay, request_id, track, params, fill_p, now_ms,
+          )
+        }
       }
       true
     }
@@ -329,20 +210,8 @@ fn ActivePeerConn::dispatch_moqt_events(
   let deliver_downstream_ctrl = fn(dc : @relay.DownstreamControl) -> Unit {
     deliver_downstream_ctrl_to_peer(dc, now_us, find_conn_by_peer)
   }
-  let handle_unsub_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
-    if uact is @relay.UnsubscribeUpstream(peer=up_peer, track_id=tid, ..) &&
-      find_conn_by_peer(up_peer) is Some((up_conn, up_sess)) {
-      let mut i = 0
-      while i < up_conn.upstream_pulls.length() {
-        if up_conn.upstream_pulls[i].track_id == tid {
-          let pull = up_conn.upstream_pulls.remove(i)
-          ignore(up_conn.moqt.cancel_request(pull.srv_bsid))
-          up_conn.flush_moqt(up_sess, now_us)
-          break
-        }
-        i += 1
-      }
-    }
+  let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
+    dispatch_upstream_action(uact, now_us, now_ms, find_conn_by_peer)
   }
 
   // 4. Process `MoqtSession` control & lifecycle events!
@@ -382,9 +251,23 @@ fn ActivePeerConn::dispatch_moqt_events(
             track~,
             track_alias~,
             params=_,
-            ..
+            track_properties~,
           ) =>
-            if self.req_streams.length() >= max_req_streams_per_conn ||
+            if !self.check_request_auth(stream_id, PublishTrack, track.track_ns) {
+              ()
+            } else if @wire.find_unsupported_mandatory_track_property(
+                track_properties[:],
+              )
+              is Some(bad_prop) {
+              ignore(
+                self.moqt.respond_error(
+                  stream_id,
+                  @wire.req_err_unsupported_extension,
+                  reason=b"unsupported mandatory track property",
+                  details=[@wire.encode_unsupported_property_detail(bad_prop)],
+                ),
+              )
+            } else if self.req_streams.length() >= max_req_streams_per_conn ||
               self.published_tracks.length() >= max_published_per_conn {
               ignore(
                 self.moqt.respond_error(
@@ -399,6 +282,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                   self.peer_id,
                   track,
                   track_alias,
+                  track_properties~,
                   now_ms~,
                   on_downstream=deliver_downstream_ctrl,
                 ) {
@@ -421,7 +305,9 @@ fn ActivePeerConn::dispatch_moqt_events(
               }
             }
           @wire.ControlMsg::PublishNamespace(request_id=_, prefix~, ..) =>
-            if self.req_streams.length() >= max_req_streams_per_conn ||
+            if !self.check_request_auth(stream_id, PublishNamespace, prefix) {
+              ()
+            } else if self.req_streams.length() >= max_req_streams_per_conn ||
               self.published_prefixes.length() >= max_published_per_conn {
               ignore(
                 self.moqt.respond_error(
@@ -449,6 +335,13 @@ fn ActivePeerConn::dispatch_moqt_events(
               )
             }
           @wire.ControlMsg::Subscribe(request_id~, track~, params~) => {
+            if !self.check_request_auth(
+                stream_id,
+                SubscribeTrack,
+                track.track_ns,
+              ) {
+              continue
+            }
             ignore(
               self.execute_subscribe_once(
                 sess, relay, stream_id, request_id, track, params, true, now_us,
@@ -460,53 +353,101 @@ fn ActivePeerConn::dispatch_moqt_events(
             }
           }
           @wire.ControlMsg::Fetch(request_id~, track~, params~) => {
-            let mut filter : @wire.LocationFilter = {
-              filter_type: @wire.loc_filter_none,
-              start_group: 0UL,
-              start_object: 0UL,
-              end_group_delta: 0UL,
-              end_object: 0UL,
+            if !self.check_request_auth(stream_id, FetchTrack, track.track_ns) {
+              continue
             }
-            let mut desc = false
-            for p in params {
-              if p.ptype == @wire.param_location_filter &&
-                p.value is @wire.LocFilter(lf) {
-                filter = lf
-              } else if p.ptype == @wire.param_group_order &&
-                p.value is @wire.U8(b'\x02') {
-                desc = true
-              }
-            }
-            let fbuf = Buffer(capacity=1024)
-            match
-              relay.handle_fetch(
-                self.peer_id,
-                request_id,
-                track,
-                filter,
-                descending=desc,
-                fbuf,
-              ) {
-              @relay.ServedFromCache(..) => {
-                ignore(self.moqt.respond_ok(stream_id, fin=true))
-                let (fsid, _) = self.open_app_uni_stream(sess)
-                sess.write(fsid, fbuf.to_bytes(), fin=true)
-              }
-              @relay.CacheMiss(..) =>
-                ignore(
-                  self.moqt.respond_error(
-                    stream_id,
-                    @wire.req_err_invalid_range,
-                    reason=b"empty cache",
-                  ),
-                )
-              @relay.Error(code~, reason~) => {
-                let rb = @cluster.string_to_utf8_bytes(reason)
-                ignore(self.moqt.respond_error(stream_id, code, reason=rb))
+            let (filter, desc, inc_props, bad_filter) = parse_fetch_params(
+              params,
+            )
+            if bad_filter {
+              ignore(
+                self.moqt.respond_error(
+                  stream_id,
+                  @wire.req_err_invalid_filter,
+                  reason=b"range filters not enabled",
+                ),
+              )
+            } else {
+              let fbuf = Buffer(capacity=1024)
+              match
+                relay.handle_fetch(
+                  self.peer_id,
+                  request_id,
+                  track,
+                  filter,
+                  descending=desc,
+                  now_ms~,
+                  fbuf,
+                ) {
+                @relay.ServedFromCache(track_id=ftid, ..) => {
+                  let ok_params : Array[@wire.MessageParam] = []
+                  if relay.query_track_status(track) is Some(Some((lg, lo))) {
+                    ok_params.push({
+                      ptype: @wire.param_largest_object,
+                      value: @wire.Loc({ group: lg, object: lo, }),
+                    })
+                  }
+                  let tprops = if inc_props {
+                    relay.track_properties(ftid)
+                  } else {
+                    []
+                  }
+                  ignore(
+                    self.moqt.respond_ok(
+                      stream_id,
+                      params=ok_params,
+                      track_properties=tprops,
+                      fin=true,
+                    ),
+                  )
+                  let (fsid, _) = self.open_app_uni_stream(sess)
+                  sess.write(fsid, fbuf.to_bytes(), fin=true)
+                }
+                @relay.CacheMiss(upstream_peer~, ..) => {
+                  let mut proxied = false
+                  if find_conn_by_peer(upstream_peer)
+                    is Some((up_conn, up_sess)) {
+                    proxied = open_upstream_fetch_proxy(
+                      self.peer_id,
+                      stream_id,
+                      request_id,
+                      track,
+                      params,
+                      desc,
+                      inc_props,
+                      up_conn,
+                      up_sess,
+                      now_us,
+                      now_ms,
+                    )
+                  }
+                  if !proxied {
+                    ignore(
+                      self.moqt.respond_error(
+                        stream_id,
+                        @wire.req_err_invalid_range,
+                        reason=b"empty cache",
+                      ),
+                    )
+                  }
+                }
+                @relay.Error(code~, reason~) => {
+                  let rb = @cluster.string_to_utf8_bytes(reason)
+                  ignore(self.moqt.respond_error(stream_id, code, reason=rb))
+                }
               }
             }
           }
-          @wire.ControlMsg::TrackStatus(track~, ..) =>
+          @wire.ControlMsg::TrackStatus(track~, params=ts_params, ..) => {
+            if !self.check_request_auth(stream_id, TrackStatus, track.track_ns) {
+              continue
+            }
+            let inc_props = params_include_properties(ts_params)
+            let tprops = if inc_props {
+              relay.track_properties_by_name(track)
+            } else {
+              []
+            }
             match relay.query_track_status(track) {
               Some(Some((lg, lo))) => {
                 let st_params : Array[@wire.MessageParam] = [
@@ -516,10 +457,22 @@ fn ActivePeerConn::dispatch_moqt_events(
                   },
                 ]
                 ignore(
-                  self.moqt.respond_ok(stream_id, params=st_params, fin=true),
+                  self.moqt.respond_ok(
+                    stream_id,
+                    params=st_params,
+                    track_properties=tprops,
+                    fin=true,
+                  ),
                 )
               }
-              Some(None) => ignore(self.moqt.respond_ok(stream_id, fin=true))
+              Some(None) =>
+                ignore(
+                  self.moqt.respond_ok(
+                    stream_id,
+                    track_properties=tprops,
+                    fin=true,
+                  ),
+                )
               None =>
                 ignore(
                   self.moqt.respond_error(
@@ -529,8 +482,11 @@ fn ActivePeerConn::dispatch_moqt_events(
                   ),
                 )
             }
+          }
           @wire.ControlMsg::SubscribeNamespace(request_id~, prefix~, ..) =>
-            if self.req_streams.length() >= max_req_streams_per_conn {
+            if !self.check_request_auth(stream_id, SubscribeNamespace, prefix) {
+              ()
+            } else if self.req_streams.length() >= max_req_streams_per_conn {
               ignore(
                 self.moqt.respond_error(
                   stream_id,
@@ -585,7 +541,9 @@ fn ActivePeerConn::dispatch_moqt_events(
               }
             }
           @wire.ControlMsg::SubscribeTracks(request_id~, prefix~, params~) =>
-            if self.req_streams.length() >= max_req_streams_per_conn {
+            if !self.check_request_auth(stream_id, SubscribeNamespace, prefix) {
+              ()
+            } else if self.req_streams.length() >= max_req_streams_per_conn {
               ignore(
                 self.moqt.respond_error(
                   stream_id,
@@ -594,6 +552,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                 ),
               )
             } else {
+              let initial_dcs : Array[@relay.DownstreamControl] = []
               match
                 relay.subscribe_tracks(
                   self.peer_id,
@@ -601,11 +560,16 @@ fn ActivePeerConn::dispatch_moqt_events(
                   prefix,
                   params~,
                   now_ms~,
-                  on_downstream=deliver_downstream_ctrl,
+                  on_downstream=dc => initial_dcs.push(dc),
                 ) {
                 @relay.Ok(..) => {
-                  self.req_streams.push((stream_id, SubTracks(request_id)))
+                  self.req_streams.push(
+                    (stream_id, SubTracks(request_id, prefix)),
+                  )
                   ignore(self.moqt.respond_ok(stream_id))
+                  for dc in initial_dcs {
+                    deliver_downstream_ctrl(dc)
+                  }
                 }
                 @relay.Rejected(code~, ..) =>
                   ignore(self.moqt.respond_error(stream_id, code))
@@ -618,22 +582,46 @@ fn ActivePeerConn::dispatch_moqt_events(
             }
           _ => ()
         }
-      @session.RequestUpdateReceived(stream_id~, params~, ..) =>
+      @session.RequestUpdateReceived(stream_id~, request_id=upd_req_id, params~) =>
         match self.find_req_stream(stream_id) {
           Some(SubSubscribe(orig_req_id)) =>
             if relay.update_subscription(
                 self.peer_id,
                 orig_req_id,
                 params,
-                on_upstream=handle_unsub_upstream,
+                on_upstream=handle_upstream,
               ) {
               ignore(self.moqt.respond_ok(stream_id))
+              if extract_fill_parameters(params) is Some(fill_p) &&
+                relay.subscription_track(self.peer_id, orig_req_id)
+                is Some(sub_track) {
+                self.emit_fill_fetch_stream(
+                  sess, relay, upd_req_id, sub_track, params, fill_p, now_ms,
+                )
+              }
             } else {
+              // draft-23 §9.5: failed subscription REQUEST_UPDATE MUST terminate with PUBLISH_DONE(UPDATE_FAILED).
               ignore(
                 self.moqt.respond_error(
                   stream_id,
                   @wire.req_err_invalid_filter,
                   reason=b"invalid subscription update",
+                ),
+              )
+              ignore(
+                relay.unsubscribe(
+                  self.peer_id,
+                  orig_req_id,
+                  on_upstream=handle_upstream,
+                ),
+              )
+              ignore(self.remove_req_stream(stream_id))
+              ignore(
+                self.moqt.send_publish_done(
+                  stream_id,
+                  @wire.pub_done_update_failed,
+                  0UL,
+                  reason=b"subscription update failed",
                 ),
               )
             }
@@ -655,19 +643,56 @@ fn ActivePeerConn::dispatch_moqt_events(
             )
         }
       @session.StreamMessage(stream_id~, msg~) =>
-        if msg is @wire.ControlMsg::PublishDone(status_code~, reason~, ..) {
-          if self.remove_req_stream(stream_id)
-            is Some(PubTrack(track, track_alias)) {
-            relay.unregister_publisher(
-              self.peer_id,
-              track_alias,
-              status_code~,
-              reason~,
-              on_downstream=deliver_downstream_ctrl,
-            )
-            self.remove_published_track(track)
-            on_local_track_unpublished(track)
-          }
+        match msg {
+          @wire.ControlMsg::PublishDone(status_code~, reason~, ..) =>
+            match self.remove_req_stream(stream_id) {
+              Some(PubTrack(track, track_alias)) => {
+                relay.unregister_publisher(
+                  self.peer_id,
+                  track_alias,
+                  status_code~,
+                  reason~,
+                  on_downstream=deliver_downstream_ctrl,
+                )
+                self.remove_published_track(track)
+                on_local_track_unpublished(track)
+              }
+              Some(UpstreamSub(_, track, track_alias)) => {
+                relay.unregister_publisher(
+                  self.peer_id,
+                  track_alias,
+                  status_code~,
+                  reason~,
+                  on_downstream=deliver_downstream_ctrl,
+                )
+                on_local_track_unpublished(track)
+              }
+              _ => ()
+            }
+          @wire.ControlMsg::PublishStateNotify(params~) =>
+            match self.find_req_stream(stream_id) {
+              Some(PubTrack(track, _)) | Some(UpstreamSub(_, track, _)) =>
+                relay.on_upstream_publish_state_notify(
+                  track, params, deliver_downstream_ctrl,
+                )
+              _ => ()
+            }
+          @wire.ControlMsg::Goaway(..) =>
+            match self.remove_req_stream(stream_id) {
+              Some(UpstreamSub(_, track, track_alias)) => {
+                ignore(self.moqt.cancel_request(stream_id))
+                relay.unregister_publisher(
+                  self.peer_id,
+                  track_alias,
+                  status_code=@wire.pub_done_going_away,
+                  reason=b"upstream request goaway",
+                  on_downstream=deliver_downstream_ctrl,
+                )
+                on_local_track_unpublished(track)
+              }
+              _ => ()
+            }
+          _ => ()
         }
       @session.ResponseReceived(stream_id~, msg~) =>
         match msg {
@@ -680,12 +705,35 @@ fn ActivePeerConn::dispatch_moqt_events(
             while k < self.upstream_pulls.length() {
               if self.upstream_pulls[k].srv_bsid == stream_id {
                 let pull = self.upstream_pulls.remove(k)
+                if @wire.find_unsupported_mandatory_track_property(
+                    track_properties[:],
+                  )
+                  is Some(bad_prop) {
+                  ignore(self.moqt.cancel_request(stream_id))
+                  fail_upstream_pull(
+                    pull,
+                    @wire.req_err_unsupported_extension,
+                    b"unsupported mandatory track property",
+                    relay,
+                    now_us,
+                    find_conn_by_peer,
+                    details=[@wire.encode_unsupported_property_detail(bad_prop)],
+                  )
+                  break
+                }
                 ignore(
                   relay.register_publisher(
                     self.peer_id,
                     pull.track,
                     track_alias,
+                    track_properties~,
                     now_ms~,
+                  ),
+                )
+                self.req_streams.push(
+                  (
+                    stream_id,
+                    UpstreamSub(pull.track_id, pull.track, track_alias),
                   ),
                 )
                 let ok_params : Array[@wire.MessageParam] = []
@@ -704,14 +752,19 @@ fn ActivePeerConn::dispatch_moqt_events(
                   }
                 }
                 for w in pull.waiters {
-                  let (w_peer, w_sid, _w_req, w_alias) = w
+                  let (w_peer, w_sid, _w_req, w_alias, w_inc_props) = w
                   if find_conn_by_peer(w_peer) is Some((w_conn, w_sess)) {
+                    let wtprops = if w_inc_props {
+                      track_properties
+                    } else {
+                      []
+                    }
                     ignore(
                       w_conn.moqt.respond_subscribe_ok(
                         w_sid,
                         w_alias,
                         params=ok_params,
-                        track_properties~,
+                        track_properties=wtprops,
                       ),
                     )
                     w_conn.flush_moqt(w_sess, now_us)
@@ -722,21 +775,118 @@ fn ActivePeerConn::dispatch_moqt_events(
               k += 1
             }
           }
-          @wire.ControlMsg::RequestError(error_code~, reason~, ..) => {
+          @wire.ControlMsg::RequestOk(params=ok_params, track_properties~) => {
             let mut k = 0
-            while k < self.upstream_pulls.length() {
-              if self.upstream_pulls[k].srv_bsid == stream_id {
-                let pull = self.upstream_pulls.remove(k)
-                fail_upstream_pull(
-                  pull, error_code, reason, relay, now_us, find_conn_by_peer,
-                )
+            while k < self.upstream_fetches.length() {
+              if self.upstream_fetches[k].srv_bsid == stream_id {
+                let fp = self.upstream_fetches[k]
+                if @wire.find_unsupported_mandatory_track_property(
+                    track_properties[:],
+                  )
+                  is Some(bad_prop) {
+                  ignore(self.upstream_fetches.remove(k))
+                  ignore(self.moqt.cancel_request(stream_id))
+                  fail_upstream_fetch(
+                    fp,
+                    @wire.req_err_unsupported_extension,
+                    b"unsupported mandatory track property",
+                    now_us,
+                    find_conn_by_peer,
+                    details=[@wire.encode_unsupported_property_detail(bad_prop)],
+                  )
+                  break
+                }
+                if find_conn_by_peer(fp.down_peer) is Some((d_conn, d_sess)) {
+                  let dtprops = if fp.inc_props { track_properties } else { [] }
+                  ignore(
+                    d_conn.moqt.respond_ok(
+                      fp.down_stream_id,
+                      params=ok_params,
+                      track_properties=dtprops,
+                      fin=true,
+                    ),
+                  )
+                  let (usid, _) = d_conn.open_app_uni_stream(d_sess)
+                  let hbuf = Buffer(capacity=16 + fp.pending_wire.length())
+                  @wire.encode_fetch_header(hbuf, fp.down_req_id)
+                  if fp.pending_wire.length() > 0 {
+                    let buffered = fp.pending_wire.to_bytes()
+                    hbuf.write_bytesview(buffered[:])
+                    fp.pending_wire.reset()
+                  }
+                  d_sess.write(usid, hbuf.to_bytes(), fin=fp.fetch_eof)
+                  fp.responded = true
+                  fp.down_uni_sid = Some(usid)
+                  d_conn.flush_moqt(d_sess, now_us)
+                  if fp.fetch_eof {
+                    ignore(self.upstream_fetches.remove(k))
+                  }
+                } else {
+                  ignore(self.upstream_fetches.remove(k))
+                  ignore(self.moqt.cancel_request(stream_id))
+                }
                 break
               }
               k += 1
             }
           }
+          @wire.ControlMsg::RequestError(error_code~, reason~, details~, ..) => {
+            let mut k = 0
+            while k < self.upstream_pulls.length() {
+              if self.upstream_pulls[k].srv_bsid == stream_id {
+                let pull = self.upstream_pulls.remove(k)
+                fail_upstream_pull(
+                  pull,
+                  error_code,
+                  reason,
+                  relay,
+                  now_us,
+                  find_conn_by_peer,
+                  details~,
+                )
+                break
+              }
+              k += 1
+            }
+            let mut fk = 0
+            while fk < self.upstream_fetches.length() {
+              if self.upstream_fetches[fk].srv_bsid == stream_id {
+                let fp = self.upstream_fetches.remove(fk)
+                fail_upstream_fetch(
+                  fp,
+                  error_code,
+                  reason,
+                  now_us,
+                  find_conn_by_peer,
+                  details~,
+                )
+                break
+              }
+              fk += 1
+            }
+          }
           _ => ()
         }
+      @session.FetchFinished(request_id~, ..) => {
+        let mut fk = 0
+        while fk < self.upstream_fetches.length() {
+          if self.upstream_fetches[fk].up_req_id == request_id {
+            let fp = self.upstream_fetches[fk]
+            if fp.down_uni_sid is Some(usid) {
+              ignore(self.upstream_fetches.remove(fk))
+              if find_conn_by_peer(fp.down_peer) is Some((_, d_sess)) {
+                d_sess.write(usid, b"", fin=true)
+              }
+            } else {
+              // Unidirectional FETCH stream finished before REQUEST_OK was dispatched; retain
+              // proxy so `ResponseReceived(RequestOk)` flushes `pending_wire` with `fin=true`.
+              fp.fetch_eof = true
+            }
+            break
+          }
+          fk += 1
+        }
+      }
       @session.RequestClosed(stream_id~, ..) => {
         let mut rvi = 0
         while rvi < self.pending_rendezvous.length() {
@@ -759,6 +909,20 @@ fn ActivePeerConn::dispatch_moqt_events(
           }
           ui += 1
         }
+        // Check if an in-flight upstream FETCH proxy control stream closed before receiving data.
+        let mut fi = 0
+        while fi < self.upstream_fetches.length() {
+          if self.upstream_fetches[fi].srv_bsid == stream_id &&
+            !self.upstream_fetches[fi].responded {
+            let fp = self.upstream_fetches.remove(fi)
+            fail_upstream_fetch(
+              fp, @wire.req_err_internal_error, b"upstream fetch stream closed",
+              now_us, find_conn_by_peer,
+            )
+            break
+          }
+          fi += 1
+        }
         // Dispatch exact cleanup by `SubStreamKind`!
         match self.remove_req_stream(stream_id) {
           Some(SubSubscribe(orig_req_id)) =>
@@ -766,11 +930,17 @@ fn ActivePeerConn::dispatch_moqt_events(
               relay.unsubscribe(
                 self.peer_id,
                 orig_req_id,
-                on_upstream=handle_unsub_upstream,
+                on_upstream=handle_upstream,
               ),
             )
-          Some(SubTracks(orig_req_id)) =>
-            ignore(relay.unsubscribe_tracks(self.peer_id, orig_req_id))
+          Some(SubTracks(orig_req_id, _)) =>
+            ignore(
+              relay.unsubscribe_tracks(
+                self.peer_id,
+                orig_req_id,
+                on_upstream=handle_upstream,
+              ),
+            )
           Some(SubNamespace(orig_req_id, prefix)) =>
             ignore(
               relay.unsubscribe_namespace(self.peer_id, orig_req_id, prefix),
@@ -782,6 +952,14 @@ fn ActivePeerConn::dispatch_moqt_events(
               on_downstream=deliver_downstream_ctrl,
             )
             self.remove_published_track(track)
+            on_local_track_unpublished(track)
+          }
+          Some(UpstreamSub(_, track, track_alias)) => {
+            relay.unregister_publisher(
+              self.peer_id,
+              track_alias,
+              on_downstream=deliver_downstream_ctrl,
+            )
             on_local_track_unpublished(track)
           }
           Some(PubNamespace(prefix)) => {
@@ -815,115 +993,5 @@ fn ActivePeerConn::dispatch_moqt_events(
       }
       _ => ()
     }
-  }
-}
-
-///|
-/// Check held `RENDEZVOUS_TIMEOUT` / cascade-wait subscriptions (§9.19.6): immediately bind any
-/// subscription whose publisher has arrived, or reply `REQUEST_ERROR(TIMEOUT = 0x2)` once
-/// `deadline_ms` elapses!
-fn ActivePeerConn::tick_rendezvous(
-  self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
-  relay : @relay.RelayEngine,
-  now_us : Int64,
-  on_local_sub_miss~ : (@wire.FullTrackName) -> Bool = _ => false,
-  find_conn_by_peer~ : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )? = _ => None,
-  find_inflight_pull_by_track~ : (@relay.TrackId) -> (ActivePeerConn, UInt64)? = _ => {
-    None
-  },
-) -> Unit {
-  if self.closed {
-    return
-  }
-  self.tick_upstream_pulls(sess, relay, now_us, find_conn_by_peer)
-  if self.pending_rendezvous.is_empty() {
-    return
-  }
-  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-  let mut changed = false
-  let mut idx = 0
-  while idx < self.pending_rendezvous.length() {
-    let rv = self.pending_rendezvous[idx]
-    if relay.find_track(rv.track) is Some(_) {
-      ignore(self.pending_rendezvous.remove(idx))
-      ignore(
-        self.execute_subscribe_once(
-          sess,
-          relay,
-          rv.stream_id,
-          rv.request_id,
-          rv.track,
-          rv.params,
-          false,
-          now_us,
-          on_local_sub_miss,
-          find_conn_by_peer,
-          find_inflight_pull_by_track,
-        ),
-      )
-      changed = true
-      if self.closed {
-        return
-      }
-    } else if now_ms >= rv.deadline_ms {
-      ignore(self.pending_rendezvous.remove(idx))
-      let err_code = if rv.is_cascade_wait {
-        @wire.req_err_does_not_exist
-      } else {
-        @wire.req_err_timeout
-      }
-      let reason = if rv.is_cascade_wait {
-        b"upstream cascade track unavailable"
-      } else {
-        b"rendezvous timeout"
-      }
-      ignore(self.moqt.respond_error(rv.stream_id, err_code, reason~))
-      changed = true
-    } else {
-      // If a PublishNamespace publisher appeared locally, retry once.
-      ignore(on_local_sub_miss(rv.track))
-      if relay.find_track(rv.track) is Some(_) {
-        continue
-      }
-      idx += 1
-    }
-  }
-  if changed {
-    self.flush_moqt(sess, now_us)
-  }
-}
-
-///|
-/// Immediately reject any cascade-wait `PendingRendezvous` for `track` when an L3 upstream node
-/// explicitly replies `REQUEST_ERROR`.
-fn ActivePeerConn::fail_cascade_wait(
-  self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
-  track : @wire.FullTrackName,
-  error_code : UInt64,
-  reason : Bytes,
-  now_us : Int64,
-) -> Unit {
-  if self.closed || self.pending_rendezvous.is_empty() {
-    return
-  }
-  let mut changed = false
-  let mut i = 0
-  while i < self.pending_rendezvous.length() {
-    let rv = self.pending_rendezvous[i]
-    if rv.track == track && rv.is_cascade_wait {
-      ignore(self.pending_rendezvous.remove(i))
-      ignore(self.moqt.respond_error(rv.stream_id, error_code, reason~))
-      changed = true
-    } else {
-      i += 1
-    }
-  }
-  if changed {
-    self.flush_moqt(sess, now_us)
   }
 }

@@ -230,10 +230,12 @@ fn TrackCache::each_group_in_range(
 }
 
 ///|
-/// Emit cached objects of the newest keyframe-bearing group (for SFU late-join).
+/// Emit cached objects of the newest keyframe-bearing group (for SFU late-join), skipping
+/// objects that have expired past `MAX_CACHE_DURATION` (§10.3).
 pub fn TrackCache::each_latest_keyframe_group(
   self : TrackCache,
   on_obj : (CachedObject) -> Unit,
+  now_ms~ : UInt64 = 0UL,
 ) -> Int32 {
   let n = self.groups.length()
   if n == 0 {
@@ -244,10 +246,18 @@ pub fn TrackCache::each_latest_keyframe_group(
   while idx >= 0 {
     let g = self.groups.get(idx)
     if g.has_keyframe && !g.objects.is_empty() {
+      let mut emitted = 0
       for i = 0; i < g.objects.length(); i = i + 1 {
-        on_obj(g.objects[i])
+        let o = g.objects[i]
+        if self.is_object_expired(o.arrival_ms, now_ms) {
+          continue
+        }
+        on_obj(o)
+        emitted += 1
       }
-      return g.objects.length()
+      if emitted > 0 {
+        return emitted
+      }
     }
     idx -= 1
   }
@@ -256,12 +266,13 @@ pub fn TrackCache::each_latest_keyframe_group(
 
 ///|
 /// Query cached objects falling inside `range`, ordered ascending or descending by Group ID
-/// (and ascending by Object ID within each Group).
+/// (and ascending by Object ID within each Group), skipping `MAX_CACHE_DURATION`-expired objects.
 pub fn TrackCache::query_range(
   self : TrackCache,
   range : ResolvedRange,
   descending : Bool,
   on_obj : (CachedObject) -> Unit,
+  now_ms~ : UInt64 = 0UL,
 ) -> Int32 {
   if self.groups.is_empty() {
     return 0
@@ -271,6 +282,9 @@ pub fn TrackCache::query_range(
   self.each_group_in_range(range, descending, fn(g) {
     for oi = 0; oi < g.objects.length(); oi = oi + 1 {
       let o = g.objects[oi]
+      if self.is_object_expired(o.arrival_ms, now_ms) {
+        continue
+      }
       if range.matches(o.group_id, o.object_id) {
         on_obj(o)
         count += 1
@@ -293,6 +307,7 @@ pub fn TrackCache::encode_fetch_stream(
   filter : @wire.LocationFilter,
   descending : Bool,
   buf : Buffer,
+  now_ms~ : UInt64 = 0UL,
 ) -> Int32 raise @wire.WireError {
   if filter.filter_type == @wire.loc_filter_relative_start ||
     filter.filter_type == @wire.loc_filter_next_object {
@@ -341,6 +356,9 @@ pub fn TrackCache::encode_fetch_stream(
     let mut group_wrote = 0
     for oi = 0; oi < g.objects.length(); oi = oi + 1 {
       let o = g.objects[oi]
+      if self.is_object_expired(o.arrival_ms, now_ms) {
+        continue
+      }
       if !range.matches(o.group_id, o.object_id) {
         continue
       }

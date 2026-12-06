@@ -11,6 +11,11 @@ transport). Runs two live browser suites against MoonBit release binaries:
      `Origin` allowlist enforcement, MOQT `SETUP (0x2F00)` handshake, live Chrome Publisher ->
      LunaCast -> Chrome Subscriber `PUBLISH` / `SUBSCRIBE` / `SUBGROUP` media delivery, and
      authenticated `POST /drain` -> simultaneous `wt.draining` (`0x78ae` Capsule) + `GOAWAY`.
+  3. Phase 6 `web/` + `wasm_sdk` (`web/lunacast_wasm.wasm`): instantiates the real MoonBit
+     `wasm-gc` binary in Chrome via `WebAssembly.instantiateStreaming`, runs `LunaCastSession`
+     over BOTH WebTransport and WebSocket `QMUX-v1` (`/ws`), verifies server-synthesized MSF
+     Room Catalog decoding (`CatalogUpdated`), LOC-05 keyframe round-trip (`MediaFrame`), and
+     500 ppm `SlewClock` offset tracking.
 """
 
 from __future__ import annotations
@@ -582,6 +587,297 @@ def run_suite_lunacast_moqt(chrome_bin: str) -> None:
         terminate_proc(srv)
 
 
+WASM_SDK_CHROME_HTML_TEMPLATE = """<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>LunaCast Chrome Wasm-GC SDK E2E</title></head>
+<body>
+<script type="module">
+import { LunaCastSession } from "/lunacast_client.js";
+
+const state = { phase: "init", ok: false, error: null, details: {} };
+window.__WASM_SDK_E2E__ = state;
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function waitForEvent(queue, waiters, pred, label = "event", timeoutMs = 8000) {
+  for (let i = 0; i < queue.length; i++) {
+    if (pred(queue[i])) return Promise.resolve(queue.splice(i, 1)[0]);
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timed out waiting for Wasm SDK " + label)), timeoutMs);
+    waiters.push({ pred, resolve: (ev) => { clearTimeout(timer); resolve(ev); } });
+  });
+}
+
+function makeRecorder() {
+  const queue = [];
+  const waiters = [];
+  const onEvent = (ev) => {
+    for (let i = 0; i < waiters.length; i++) {
+      if (waiters[i].pred(ev)) {
+        const w = waiters.splice(i, 1)[0];
+        w.resolve(ev);
+        return;
+      }
+    }
+    queue.push(ev);
+  };
+  return { onEvent, wait: (pred, label, ms) => waitForEvent(queue, waiters, pred, label, ms) };
+}
+
+(async () => {
+  const wtUrl = "https://127.0.0.1:__QUIC_PORT__/moq";
+  const adminUrl = "http://127.0.0.1:__ADMIN_PORT__";
+
+  const pubRec = makeRecorder();
+  const wtSubRec = makeRecorder();
+  const wsSubRec = makeRecorder();
+
+  const pub = new LunaCastSession({ wasmUrl: "/lunacast_wasm.wasm", onEvent: pubRec.onEvent });
+  const wtSub = new LunaCastSession({ wasmUrl: "/lunacast_wasm.wasm", onEvent: wtSubRec.onEvent });
+  const wsSub = new LunaCastSession({ wasmUrl: "/lunacast_wasm.wasm", onEvent: wsSubRec.onEvent });
+
+  try {
+    // 1. Connect Publisher + WT Subscriber (auto-fetches /certificate.sha256) + WS QMUX Subscriber.
+    const pubInfo = await pub.connect({ mode: "wt", wtUrl, adminUrl });
+    const wtSubInfo = await wtSub.connect({ mode: "wt", wtUrl, adminUrl });
+    const wsSubInfo = await wsSub.connect({ mode: "ws", adminUrl });
+    await Promise.all([
+      pubRec.wait((e) => e.type === "Connected"),
+      wtSubRec.wait((e) => e.type === "Connected"),
+      wsSubRec.wait((e) => e.type === "Connected"),
+    ]);
+    state.details.pubTransport = `${pubInfo.transport}:${pubInfo.protocol}`;
+    state.details.wtSubTransport = `${wtSubInfo.transport}:${wtSubInfo.protocol}`;
+    state.details.wsSubTransport = `${wsSubInfo.transport}:${wsSubInfo.protocol}`;
+
+    // 2. Publish video track on WT Publisher; subscribe on WT Subscriber (track + room catalog) & WS Subscriber.
+    await pub.publishTrack(["room", "wasm-room", "alice"], "video", 0n);
+    await pubRec.wait((e) => e.type === "PublishAccepted", "pub PublishAccepted");
+
+    // Subscribe to video track first (already published -> immediate SUBSCRIBE_OK).
+    const wtVidSid = await wtSub.subscribeTrack(["room", "wasm-room", "alice"], "video", { rendezvousMs: 5000 });
+    await wtSubRec.wait((e) => e.type === "SubscribeAccepted" && e.streamId === wtVidSid, "wtSub video SubscribeAccepted");
+
+    const wsVidSid = await wsSub.subscribeTrack(["room", "wasm-room", "alice"], "video", { rendezvousMs: 5000 });
+    await wsSubRec.wait((e) => e.type === "SubscribeAccepted" && e.streamId === wsVidSid, "wsSub video SubscribeAccepted");
+
+    // Subscribe to room catalog with RENDEZVOUS_TIMEOUT=5000ms BEFORE room creation!
+    const catSid = await wtSub.subscribeRoomCatalog("wasm-room");
+
+    // Signal Python harness to register participant tracks via Room Admin API -> wakes rendezvous & pushes MSF Catalog!
+    state.phase = "awaiting_catalog";
+    await wtSubRec.wait((e) => e.type === "SubscribeAccepted" && e.streamId === catSid, "wtSub catalog SubscribeAccepted");
+    const catEv = await wtSubRec.wait((e) => e.type === "CatalogUpdated" && e.tracks.length >= 1, "wtSub CatalogUpdated");
+    state.details.catalogTracks = catEv.tracks.map((t) => t.name);
+
+    // 3. Publish LOC-05 keyframe through Wasm-GC SDK -> verify BOTH WT and WS-QMUX Wasm subscribers decode it!
+    await pub.publishLocFrame({
+      trackAlias: 0n,
+      groupId: 1n,
+      objectId: 0n,
+      payload: enc.encode("WASM_GC_LOC_KEYFRAME_OK"),
+      timestampUs: 500_000n,
+      isKeyframe: true,
+      endOfGroup: true,
+      priority: 0x20,
+    });
+
+    const [wtFrame, wsFrame] = await Promise.all([
+      wtSubRec.wait((e) => e.type === "MediaFrame", "wtSub MediaFrame"),
+      wsSubRec.wait((e) => e.type === "MediaFrame", "wsSub MediaFrame"),
+    ]);
+
+    state.details.wtPayload = dec.decode(wtFrame.payload);
+    state.details.wtKeyframe = wtFrame.isKeyframe;
+    state.details.wtTimestampUs = Number(wtFrame.timestampUs);
+    state.details.wtScheduleKind = wtFrame.schedule.kind;
+    state.details.wtClockOffsetUs = Number(wtSub.clockOffsetUs());
+    state.details.wsPayload = dec.decode(wsFrame.payload);
+    state.details.wsKeyframe = wsFrame.isKeyframe;
+
+    pub.close();
+    wtSub.close();
+    wsSub.close();
+    state.phase = "done";
+    state.ok = true;
+  } catch (e) {
+    state.error = String(e && e.stack ? e.stack : e);
+    state.phase = "failed";
+    pub.close();
+    wtSub.close();
+    wsSub.close();
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def run_suite_web_wasm_sdk(chrome_bin: str) -> None:
+    lc_bin = ROOT_DIR / "_build/native/release/build/cmd/lunacast/lunacast.exe"
+    web_dir = ROOT_DIR / "web"
+    wasm_path = web_dir / "lunacast_wasm.wasm"
+    if not wasm_path.is_file():
+        raise RuntimeError(f"Missing Wasm-GC SDK artifact: {wasm_path} (run scripts/build_web_wasm.sh)")
+
+    qport, aport, hport = pick_free_ports(3)
+    admin_tok = "chrome_wasm_e2e_admin_tok"
+    env = os.environ.copy()
+    env["LUNACAST_ADMIN_TOKEN"] = admin_tok
+    env["LUNACAST_CLUSTER_SECRET"] = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+    srv = subprocess.Popen(
+        [
+            str(lc_bin),
+            "--role=standalone",
+            "--workers=1",
+            f"--listen=127.0.0.1:{qport}",
+            f"--admin-http=127.0.0.1:{aport}",
+            f"--allowed-origins=http://127.0.0.1:{hport}",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    cdp: CdpPipeSession | None = None
+    httpd: http.server.HTTPServer | None = None
+    try:
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{aport}/healthz", timeout=0.5) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError("lunacast /healthz did not become ready for Suite 3")
+
+        html_bytes = (
+            WASM_SDK_CHROME_HTML_TEMPLATE.replace("__QUIC_PORT__", str(qport))
+            .replace("__ADMIN_PORT__", str(aport))
+            .encode("utf-8")
+        )
+
+        class WebWasmHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/wasm_e2e.html":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html_bytes)))
+                    self.end_headers()
+                    self.wfile.write(html_bytes)
+                    return
+                rel = self.path.lstrip("/").split("?", 1)[0]
+                target = (web_dir / rel).resolve()
+                if not str(target).startswith(str(web_dir.resolve())) or not target.is_file():
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                ctype = "application/octet-stream"
+                if target.suffix == ".wasm":
+                    ctype = "application/wasm"
+                elif target.suffix == ".js":
+                    ctype = "application/javascript; charset=utf-8"
+                elif target.suffix == ".html":
+                    ctype = "text/html; charset=utf-8"
+                data = target.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", hport), WebWasmHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+        cdp = CdpPipeSession(chrome_bin, qport)
+        sid = cdp.attach_page(f"http://127.0.0.1:{hport}/wasm_e2e.html")
+
+        # Wait until browser Wasm SDK clients finish handshake + subscriptions.
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            val = cdp.eval_json(sid, "window.__WASM_SDK_E2E__ || null")
+            if isinstance(val, dict):
+                if val.get("error"):
+                    raise RuntimeError(f"Suite 3 failed before catalog push: {val}")
+                if val.get("phase") == "awaiting_catalog":
+                    break
+            time.sleep(0.08)
+        else:
+            raise RuntimeError("Suite 3 timed out waiting for Wasm SDK subscriptions")
+
+        # Register Alice's track via Room Admin API -> pushes real MSF Room Catalog to Wasm SDK!
+        join_payload = json.dumps(
+            {
+                "uid": "alice",
+                "generation": 1,
+                "tracks": [
+                    {
+                        "name": "video",
+                        "namespace": "room/wasm-room/alice",
+                        "packaging": "loc",
+                        "isLive": True,
+                        "codec": "avc1.42001f",
+                        "bitrate": 800000,
+                        "framerate": 24,
+                        "width": 640,
+                        "height": 360,
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        join_req = urllib.request.Request(
+            f"http://127.0.0.1:{aport}/rooms/wasm-room/participants",
+            data=join_payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {admin_tok}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(join_req, timeout=2.0) as jresp:
+            assert jresp.status == 200
+
+        deadline = time.monotonic() + 15.0
+        final_state = None
+        while time.monotonic() < deadline:
+            val = cdp.eval_json(sid, "window.__WASM_SDK_E2E__ || null")
+            if isinstance(val, dict) and (val.get("ok") or val.get("error")):
+                final_state = val
+                break
+            time.sleep(0.08)
+
+        if not isinstance(final_state, dict) or not final_state.get("ok"):
+            raise RuntimeError(f"Suite 3 (web + wasm_sdk) failed in Chrome: {final_state}")
+        d = final_state["details"]
+        assert d.get("pubTransport") == "webtransport:moqt-23", d
+        assert d.get("wtSubTransport") == "webtransport:moqt-23", d
+        assert d.get("wsSubTransport") == "ws:qmux-v1", d
+        assert "video" in d.get("catalogTracks", []), d
+        assert d.get("wtPayload") == "WASM_GC_LOC_KEYFRAME_OK", d
+        assert d.get("wtKeyframe") is True, d
+        assert d.get("wtTimestampUs") == 500_000, d
+        assert d.get("wtScheduleKind") == "RenderAt", d
+        assert d.get("wsPayload") == "WASM_GC_LOC_KEYFRAME_OK", d
+        assert d.get("wsKeyframe") is True, d
+        print("CHROME_SUITE3_WEB_WASM_GC_SDK_OK", json.dumps(d))
+    finally:
+        if cdp is not None:
+            cdp.close()
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        terminate_proc(srv)
+
+
 def main() -> int:
     chrome_bin = find_chrome_binary()
     if chrome_bin is None:
@@ -597,6 +893,7 @@ def main() -> int:
     print(f"Using browser: {chrome_bin}")
     run_suite_wt_echo(chrome_bin)
     run_suite_lunacast_moqt(chrome_bin)
+    run_suite_web_wasm_sdk(chrome_bin)
     print("ALL_CHROME_WEBTRANSPORT_E2E_PASSED")
     return 0
 

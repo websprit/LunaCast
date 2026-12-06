@@ -13,6 +13,22 @@ pub let capsule_close_wt_session : UInt64
 
 pub let capsule_drain_wt_session : UInt64
 
+pub let capsule_wt_data_blocked : UInt64
+
+pub let capsule_wt_max_data : UInt64
+
+pub let capsule_wt_max_stream_data_forbidden : UInt64
+
+pub let capsule_wt_max_streams_bidi : UInt64
+
+pub let capsule_wt_max_streams_uni : UInt64
+
+pub let capsule_wt_stream_data_blocked_forbidden : UInt64
+
+pub let capsule_wt_streams_blocked_bidi : UInt64
+
+pub let capsule_wt_streams_blocked_uni : UInt64
+
 pub let default_early_timeout_ms : Int64
 
 pub fn encode_bidi_stream_header(UInt64) -> Bytes raise WtWireError
@@ -22,6 +38,8 @@ pub fn encode_close_capsule_frame(UInt32, String) -> Bytes
 pub fn encode_datagram(UInt64, BytesView) -> Bytes raise WtWireError
 
 pub fn encode_drain_capsule_frame() -> Bytes
+
+pub fn encode_h3_goaway_frame(UInt64) -> Bytes raise WtWireError
 
 pub fn encode_uni_stream_header(UInt64) -> Bytes raise WtWireError
 
@@ -125,6 +143,8 @@ pub fn H3WebTransportServer::peer_settings(Self) -> PeerH3Settings?
 pub fn H3WebTransportServer::pending_connect_count(Self) -> Int32
 pub fn H3WebTransportServer::register_server_bidi_stream(Self, UInt64, UInt64) -> Bool
 pub fn H3WebTransportServer::reject_session(Self, UInt64, status? : String) -> Bool
+pub fn H3WebTransportServer::send_wt_max_data(Self, UInt64, UInt64) -> Bool
+pub fn H3WebTransportServer::send_wt_max_streams(Self, UInt64, is_bidi~ : Bool, UInt64) -> Bool
 pub fn H3WebTransportServer::server_init_streams(Self) -> Array[Bytes]
 pub fn H3WebTransportServer::take_actions(Self) -> Array[WtAction]
 pub fn H3WebTransportServer::take_events(Self) -> Array[WtEvent]
@@ -170,6 +190,10 @@ pub(all) enum WtEvent {
   StreamReset(UInt64, UInt64, UInt64)
   Datagram(UInt64, BytesView)
   SessionDraining(UInt64)
+  SessionMaxData(UInt64, UInt64)
+  SessionMaxStreams(UInt64, Bool, UInt64)
+  SessionFlowBlocked(UInt64, UInt64, UInt64)
+  Http3Goaway(UInt64)
   SessionClosed(UInt64, UInt32, String)
   ProtocolError(UInt64, String)
 }

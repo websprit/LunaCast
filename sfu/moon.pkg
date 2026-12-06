@@ -1,0 +1,8 @@
+import {
+  "websprit/lunacast/loc",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/msf",
+  "websprit/lunacast/relay",
+}
+
+supported_targets = "all"

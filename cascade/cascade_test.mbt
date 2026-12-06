@@ -765,3 +765,40 @@ async test "MeshQuicClient fails closed when peer SETUP omits mandatory OriginNo
     assert_true(cli.is_closed())
   })
 }
+
+///|
+test "PureCidRouter balances new Initials by worker load and preserves O(1) SplitMix64 affinity" {
+  let secret = @cid.CidSecret::new(0x1122_3344_5566_7788UL)
+  let w0 = try! @socket.Addr::parse("127.0.0.1:22000")
+  let w1 = try! @socket.Addr::parse("127.0.0.1:22001")
+  let w2 = try! @socket.Addr::parse("127.0.0.1:22002")
+  let router = @cascade.PureCidRouter::new(local_node=1, secret~, worker_addrs=[
+    w0, w1, w2,
+  ])
+  // Worker 0 and 1 are heavily loaded; Worker 2 is idle -> new Initial MUST land on Worker 2.
+  router.set_worker_load(b'\x00', 80)
+  router.set_worker_load(b'\x01', 50)
+  router.set_worker_load(b'\x02', 2)
+
+  let init_buf = Buffer(capacity=32)
+  init_buf.write_byte(b'\xC0')
+  init_buf.write_bytesview(b"\x00\x00\x00\x01"[:])
+  init_buf.write_byte(b'\x08')
+  init_buf.write_bytesview(b"\xAA\xBB\xCC\xDD\xEE\xFF\x00\x11"[:])
+  init_buf.write_byte(b'\x00')
+  let init_pkt = init_buf.to_bytes()
+
+  let c1 = try! @socket.Addr::parse("10.0.0.10:50001")
+  assert_eq(router.classify_client_packet(init_pkt[:], c1), Some(w2))
+  // Repeated Initial retransmissions from the same address stick to Worker 2 even if load changes.
+  router.set_worker_load(b'\x02', 100)
+  assert_eq(router.classify_client_packet(init_pkt[:], c1), Some(w2))
+
+  // A brand-new client prefers the least-loaded healthy worker (Worker 1, load=50).
+  let c2 = try! @socket.Addr::parse("10.0.0.11:50002")
+  assert_eq(router.classify_client_packet(init_pkt[:], c2), Some(w1))
+
+  // If Worker 2 dies, c1 rebinds cleanly to the next least-loaded healthy worker (Worker 1).
+  router.set_worker_alive(b'\x02', false)
+  assert_eq(router.classify_client_packet(init_pkt[:], c1), Some(w1))
+}

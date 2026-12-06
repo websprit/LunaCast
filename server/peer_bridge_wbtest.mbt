@@ -3,34 +3,36 @@
 /// pure helpers and internal state bookkeeping.
 
 ///|
-test "bytes_contains handles empty, prefix, middle, suffix, and oversized needles" {
-  assert_true(bytes_contains(b"abc"[:], b""[:]))
-  assert_true(bytes_contains(b""[:], b""[:]))
-  assert_false(bytes_contains(b""[:], b"a"[:]))
-  assert_true(bytes_contains(b"moqt-23"[:], b"moqt"[:]))
-  assert_true(bytes_contains(b"\"h3\", \"moqt-23\""[:], b"moqt-23"[:]))
-  assert_true(bytes_contains(b"abc-moqt-23"[:], b"23"[:]))
-  assert_false(bytes_contains(b"moqt-22"[:], b"moqt-23"[:]))
-  assert_false(bytes_contains(b"ab"[:], b"abc"[:]))
-}
-
-///|
-test "wt_client_offers_moqt23 allows omitted header and validates explicit protocol lists" {
-  assert_true(wt_client_offers_moqt23([][:]))
+test "wt_check_protocol_offer enforces strict RFC 9651 Structured Field List matching" {
+  assert_true(wt_check_protocol_offer([][:]) is Omitted)
   assert_true(
-    wt_client_offers_moqt23(
+    wt_check_protocol_offer(
       [@header.Header::of("wt-available-protocols", "\"moqt-23\"")][:],
-    ),
+    )
+    is Matched,
   )
   assert_true(
-    wt_client_offers_moqt23(
-      [@header.Header::of("wt-available-protocols", "\"foo\", \"moqt-23\"")][:],
-    ),
+    wt_check_protocol_offer(
+      [
+        @header.Header::of(
+          "wt-available-protocols", "\"foo\";v=1, \"moqt-23\";q=1",
+        ),
+      ][:],
+    )
+    is Matched,
   )
-  assert_false(
-    wt_client_offers_moqt23(
+  // Must NOT falsely match substrings like "moqt-230" or bare tokens.
+  assert_true(
+    wt_check_protocol_offer(
+      [@header.Header::of("wt-available-protocols", "\"moqt-230\"")][:],
+    )
+    is Mismatch,
+  )
+  assert_true(
+    wt_check_protocol_offer(
       [@header.Header::of("wt-available-protocols", "\"moqt-14\", \"chat\"")][:],
-    ),
+    )
+    is Mismatch,
   )
 }
 

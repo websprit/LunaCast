@@ -1,0 +1,142 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "websprit/lunacast/wasm_sdk"
+
+import {
+  "moonbitlang/core/debug",
+  "websprit/lunacast/moqt/session",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/msf",
+}
+
+// Values
+pub fn lunacast_client_clock_offset_us(Int32) -> Int64
+
+pub fn lunacast_client_free(Int32) -> Int32
+
+pub fn lunacast_client_new(Int32, Int32) -> Int32
+
+pub fn lunacast_client_on_bidi_data(Int32, Int64, Int32) -> Int32
+
+pub fn lunacast_client_on_datagram(Int32, Int64) -> Int32
+
+pub fn lunacast_client_on_uni_data(Int32, Int64, Int32, Int64) -> Int32
+
+pub fn lunacast_client_poll_actions(Int32) -> Int32
+
+pub fn lunacast_client_poll_events(Int32) -> Int32
+
+pub fn lunacast_client_publish_loc_frame(Int32, Int64, Int64, Int64, Int64, Int32, Int32, Int32) -> Int32
+
+pub fn lunacast_client_publish_track(Int32, Int64) -> Int64
+
+pub fn lunacast_client_rotate_jwt(Int32) -> Int32
+
+pub fn lunacast_client_start_handshake(Int32) -> Int32
+
+pub fn lunacast_client_subscribe_room_catalog(Int32) -> Int64
+
+pub fn lunacast_client_subscribe_track(Int32, Int32, Int32) -> Int64
+
+pub fn lunacast_client_update_pause(Int32, Int64, Int32, Int32) -> Int32
+
+pub fn lunacast_in_push_byte(Int32) -> Unit
+
+pub fn lunacast_in_push_u32(UInt32, Int32) -> Unit
+
+pub fn lunacast_in_reset() -> Unit
+
+pub fn lunacast_out_len() -> Int32
+
+pub fn lunacast_out_read_byte(Int32) -> Int32
+
+pub fn lunacast_out_read_u32(Int32) -> UInt32
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum ClientAction {
+  OpenControlStream(Bytes)
+  WriteStream(stream_id~ : UInt64, data~ : Bytes, fin~ : Bool)
+  OpenUniDataStream(data~ : Bytes, fin~ : Bool)
+  ResetStream(stream_id~ : UInt64, code~ : UInt64)
+  StopSending(stream_id~ : UInt64, code~ : UInt64)
+  CloseSession(code~ : UInt64, reason~ : String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ClientEvent {
+  Connected
+  PublishAccepted(stream_id~ : UInt64)
+  SubscribeAccepted(stream_id~ : UInt64, track_alias~ : UInt64)
+  RequestRejected(stream_id~ : UInt64, code~ : UInt64, reason~ : Bytes)
+  CatalogUpdated(Array[@msf.MsfTrack])
+  MediaFrame(DecodedMediaFrame)
+  Goaway(new_session_uri~ : Bytes, timeout_ms~ : UInt64)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DecodedMediaFrame {
+  track : @wire.FullTrackName
+  group_id : UInt64
+  subgroup_id : UInt64
+  object_id : UInt64
+  is_keyframe : Bool
+  timestamp_us : Int64
+  audio_level_dbov : Byte?
+  schedule : RenderSchedule
+  payload : Bytes
+}
+
+pub struct LunaClient {
+  // private fields
+}
+pub fn LunaClient::catalog_tracks(Self) -> Array[@msf.MsfTrack]
+pub fn LunaClient::clock_offset_us(Self) -> Int64
+pub fn LunaClient::new(transport? : @session.Transport, auth_jwt? : Bytes, target_buffer_ms? : Int64) -> Self
+pub fn LunaClient::on_bidi_data(Self, UInt64, BytesView, Bool) -> Unit
+pub fn LunaClient::on_datagram(Self, BytesView, now_local_us? : Int64) -> Unit
+pub fn LunaClient::on_uni_data(Self, UInt64, BytesView, Bool, now_local_us? : Int64) -> Unit
+pub fn LunaClient::publish_loc_frame(Self, UInt64, UInt64, UInt64, BytesView, timestamp_us? : UInt64, is_keyframe? : Bool, audio_level_dbov? : Byte, priority? : Byte, end_of_group? : Bool) -> Bytes raise
+pub fn LunaClient::publish_track(Self, @wire.FullTrackName, UInt64, track_properties? : Array[@wire.KeyValuePair]) -> UInt64?
+pub fn LunaClient::rotate_auth_jwt(Self, Bytes) -> Unit
+pub fn LunaClient::start_handshake(Self) -> Bytes raise @wire.WireError
+pub fn LunaClient::subscribe_room_catalog(Self, Bytes) -> UInt64?
+pub fn LunaClient::subscribe_track(Self, @wire.FullTrackName, paused? : Bool, rendezvous_timeout_ms? : UInt64) -> UInt64?
+pub fn LunaClient::take_actions(Self) -> Array[ClientAction]
+pub fn LunaClient::take_events(Self) -> Array[ClientEvent]
+pub fn LunaClient::update_subscription_pause(Self, UInt64, Bool, request_keyframe? : Bool) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) enum RenderSchedule {
+  RenderAt(present_at_us~ : Int64, delay_us~ : Int64)
+  DropLate(late_by_us~ : Int64)
+}
+
+pub struct SharedSyncPlayhead {
+  // private fields
+}
+pub fn SharedSyncPlayhead::clock_offset_us(Self) -> Int64
+pub fn SharedSyncPlayhead::new(target_buffer_ms? : Int64, max_late_ms? : Int64, slew_cfg? : SlewConfig) -> Self
+pub fn SharedSyncPlayhead::schedule_frame(Self, Int64, Int64, is_audio? : Bool, is_keyframe? : Bool) -> RenderSchedule
+pub fn SharedSyncPlayhead::set_target_buffer_ms(Self, Int64) -> Unit
+
+pub struct SlewClock {
+  // private fields
+}
+pub fn SlewClock::is_initialized(Self) -> Bool
+pub fn SlewClock::new(cfg? : SlewConfig) -> Self
+pub fn SlewClock::observe(Self, Int64, Int64) -> Int64
+pub fn SlewClock::offset_us(Self) -> Int64
+pub fn SlewClock::presentation_time_us(Self, Int64, Int64) -> Int64
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SlewConfig {
+  max_slew_ppm : Int64
+  hard_snap_us : Int64
+}
+pub fn SlewConfig::default() -> Self
+
+// Type aliases
+
+// Traits

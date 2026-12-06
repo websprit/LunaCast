@@ -350,6 +350,39 @@ async fn WorkerRuntime::run_l3_mesh_server(
 }
 
 ///|
+
+///|
+/// Handle an L3 origin pull failure: automatically fail over to the next ranked candidate in
+/// `ActiveL3Pull.candidates` if available; only reject waiting downstream subscribers once every
+/// origin candidate has been exhausted.
+fn WorkerRuntime::fail_or_failover_l3_pull(
+  self : WorkerRuntime,
+  ctx : WorkerRunCtx,
+  tr : @wire.FullTrackName,
+  code : UInt64,
+  reason : Bytes,
+) -> Unit {
+  let tkey = @relay.encode_track_key(tr)
+  if self.active_l3_pulls.get(tkey) is Some(l3) {
+    while l3.next_cand_idx < l3.candidates.length() {
+      let (next_node, next_addr, next_hop) = l3.candidates[l3.next_cand_idx]
+      l3.next_cand_idx += 1
+      let put_ok = self.pending_mesh_reqs.try_put(
+        (next_node, next_addr, next_hop, tr),
+      ) catch {
+        _ => false
+      }
+      if put_ok {
+        l3.origin_node = next_node
+        return
+      }
+    }
+    self.active_l3_pulls.remove(tkey)
+  }
+  self.fail_all_cascade_waits(ctx, tr, code, reason)
+}
+
+///|
 async fn WorkerRuntime::run_l3_mesh_origin_worker(
   self : WorkerRuntime,
   ctx : WorkerRunCtx,
@@ -370,8 +403,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     mesh_node_queues.remove(origin_node)
     mesh_unsub_queues.remove(origin_node)
     while (nq.try_get() catch { _ => None }) is Some((_, tr)) {
-      self.active_l3_pulls.remove(@relay.encode_track_key(tr))
-      self.fail_all_cascade_waits(
+      self.fail_or_failover_l3_pull(
         ctx, tr, @wire.req_err_internal_error, b"mesh origin worker exited",
       )
     }
@@ -398,8 +430,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
   defer {
     while !queued_before_est.is_empty() {
       let (_, tr) = queued_before_est.remove(0)
-      self.active_l3_pulls.remove(@relay.encode_track_key(tr))
-      self.fail_all_cascade_waits(
+      self.fail_or_failover_l3_pull(
         ctx, tr, @wire.req_err_internal_error, b"mesh link closed before setup",
       )
     }
@@ -407,8 +438,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
       self.relay,
       self.mesh_pub_peer,
       on_sub_error=(tr, code, msg) => {
-        self.active_l3_pulls.remove(@relay.encode_track_key(tr))
-        self.fail_all_cascade_waits(
+        self.fail_or_failover_l3_pull(
           ctx,
           tr,
           code,
@@ -417,6 +447,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
       },
       on_pub_done=(tr, _) => {
         self.active_l3_pulls.remove(@relay.encode_track_key(tr))
+        self.close_sibling_sinks_for_track(tr)
       },
       on_downstream=deliver_dc,
     )
@@ -431,8 +462,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     self.wake_all_rendezvous(ctx, ctx.clock.now_us())
   }
   let on_sub_error = fn(tr : @wire.FullTrackName, code : UInt64, msg : String) {
-    self.active_l3_pulls.remove(@relay.encode_track_key(tr))
-    self.fail_all_cascade_waits(
+    self.fail_or_failover_l3_pull(
       ctx,
       tr,
       code,
@@ -441,6 +471,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
   }
   let on_pub_done = fn(tr : @wire.FullTrackName, _code : UInt64) {
     self.active_l3_pulls.remove(@relay.encode_track_key(tr))
+    self.close_sibling_sinks_for_track(tr)
   }
   let on_ingested = fn(tr : @wire.FullTrackName, fobj : @relay.FastObjectRef) {
     self.push_to_sibling_sinks(tr, fobj)

@@ -257,6 +257,22 @@ fn check_full_track(m : Map[String, Json]) -> Unit raise MsfError {
       "track `\{name}` declares parent fields outside clone/update",
     )
   }
+  if m.get("isLive") is Some(True) && m.contains("trackDuration") {
+    raise MsfError(
+      "track `\{name}` cannot set `trackDuration` when `isLive` is true",
+    )
+  }
+  if packaging != "eventtimeline" && m.contains("eventType") {
+    raise MsfError(
+      "track `\{name}` sets `eventType` outside `eventtimeline` packaging",
+    )
+  }
+  if opt_string(m, "encryptionScheme") is Some("moq-secure-objects") &&
+    !m.contains("cipherSuite") {
+    raise MsfError(
+      "track `\{name}` requires `cipherSuite` for `moq-secure-objects`",
+    )
+  }
   match (packaging, opt_string(m, "role")) {
     ("loc", Some("audio")) =>
       for k in ["codec", "bitrate", "samplerate", "channelConfig"] {
@@ -442,27 +458,32 @@ fn find_track(tracks : Array[MsfTrack], r : TrackRef) -> Int32? {
 }
 
 ///|
-/// Resolve a parent reference: exact (namespace, name) match first; without a namespace,
-/// fall back to a unique match by name.
-fn find_parent(tracks : Array[MsfTrack], r : TrackRef) -> Int32? {
-  match find_track(tracks, r) {
-    Some(i) => Some(i)
-    None =>
-      if r.track_ns is None {
-        let mut found : Int32? = None
-        for i = 0; i < tracks.length(); i = i + 1 {
-          if tracks[i].name() == r.name {
-            if found is Some(_) {
-              return None
-            }
-            found = Some(i)
-          }
-        }
-        found
-      } else {
-        None
-      }
+/// Resolve a parent reference scoped to `catalog_ns` (§5.2.36).
+/// When `parentNamespace` is omitted, the parent MUST live in the catalog's own namespace
+/// (never matching an unrelated namespace in a multi-namespace catalog).
+fn find_parent(
+  tracks : Array[MsfTrack],
+  r : TrackRef,
+  catalog_ns : String?,
+) -> Int32? {
+  let target_ns = match r.track_ns {
+    Some(ns) => Some(ns)
+    None => catalog_ns
   }
+  for i = 0; i < tracks.length(); i = i + 1 {
+    let t = tracks[i]
+    if t.name() != r.name {
+      continue
+    }
+    let eff_ns = match t.track_ns() {
+      Some(ns) => Some(ns)
+      None => catalog_ns
+    }
+    if eff_ns == target_ns {
+      return Some(i)
+    }
+  }
+  None
 }
 
 ///|
@@ -724,7 +745,9 @@ pub fn decode_catalog(raw : String) -> CatalogDoc raise MsfError {
   }
   ignore(opt_integer(root, "generatedAt"))
   match root.get("isComplete") {
-    None | Some(True) | Some(False) => ()
+    None | Some(True) => ()
+    Some(False) =>
+      raise MsfError("`isComplete` must be true when present (§5.1.3)")
     Some(_) => raise MsfError("`isComplete` must be a boolean")
   }
   let tracks : Array[MsfTrack] = []
@@ -737,9 +760,6 @@ pub fn decode_catalog(raw : String) -> CatalogDoc raise MsfError {
     if k != "tracks" {
       kept[k] = v
     }
-  }
-  if root.get("isComplete") is Some(False) {
-    kept.remove("isComplete")
   }
   Independent({ root: kept, tracks, })
 }
@@ -771,7 +791,13 @@ fn merged(
 
 ///|
 /// Apply a delta update to a catalog (§5.3). Illogical operations make the update invalid.
-pub fn apply_delta(cat : MsfCatalog, d : MsfDelta) -> MsfCatalog raise MsfError {
+/// Pass `catalog_ns` when applying deltas to a catalog published under an explicit namespace so
+/// omitted `parentNamespace` resolves strictly within the catalog's own namespace (§5.2.36).
+pub fn apply_delta(
+  cat : MsfCatalog,
+  d : MsfDelta,
+  catalog_ns? : String,
+) -> MsfCatalog raise MsfError {
   let tracks = cat.tracks.copy()
   for op in d.ops {
     match op {
@@ -791,7 +817,7 @@ pub fn apply_delta(cat : MsfCatalog, d : MsfDelta) -> MsfCatalog raise MsfError 
         }
       Clone(ms) =>
         for m in ms {
-          let p = match find_parent(tracks, parent_ref(m)) {
+          let p = match find_parent(tracks, parent_ref(m), catalog_ns) {
             Some(i) => tracks[i]
             None => raise MsfError("clone: unknown parent track")
           }
@@ -803,7 +829,7 @@ pub fn apply_delta(cat : MsfCatalog, d : MsfDelta) -> MsfCatalog raise MsfError 
         }
       Update(ms) =>
         for m in ms {
-          match find_parent(tracks, parent_ref(m)) {
+          match find_parent(tracks, parent_ref(m), catalog_ns) {
             Some(i) =>
               tracks[i] = MsfTrack::from_fields(merged(tracks[i].fields, m))
             None => raise MsfError("update: unknown track")
@@ -836,159 +862,4 @@ pub fn room_catalog_track(
     track_ns: { parts: [b"lunacast", b"v1", b"room", room_id], },
     name: b"catalog",
   }
-}
-
-///|
-/// Merges per-publisher track lists into one room catalog and emits minimal delta updates.
-/// Full Track Names must be unique across publishers.
-pub struct CatalogAggregator {
-  priv publishers : Map[String, Array[MsfTrack]]
-  priv order : Array[String]
-}
-
-///|
-pub fn CatalogAggregator::new() -> CatalogAggregator {
-  { publishers: Map([]), order: [], }
-}
-
-///|
-fn same_fields(a : Map[String, Json], b : Map[String, Json]) -> Bool {
-  if a.length() != b.length() {
-    return false
-  }
-  for k, v in a {
-    match b.get(k) {
-      Some(w) if w == v => ()
-      _ => return false
-    }
-  }
-  true
-}
-
-///|
-/// Replace a publisher's tracks. Returns the delta to publish, or `None` when nothing changed.
-pub fn CatalogAggregator::upsert_publisher(
-  self : CatalogAggregator,
-  publisher_id : String,
-  tracks : Array[MsfTrack],
-  now_ms : Int64,
-) -> MsfDelta? raise MsfError {
-  check_catalog_tracks(tracks)
-  for pid, ts in self.publishers {
-    if pid != publisher_id {
-      for t in tracks {
-        if find_track(ts, t.track_ref()) is Some(_) {
-          raise MsfError(
-            "track `\{t.name()}` already published by another publisher",
-          )
-        }
-      }
-    }
-  }
-  let old = match self.publishers.get(publisher_id) {
-    Some(ts) => ts
-    None => {
-      self.order.push(publisher_id)
-      []
-    }
-  }
-  let removes : Array[TrackRef] = []
-  let adds : Array[MsfTrack] = []
-  let updates : Array[Map[String, Json]] = []
-  for o in old {
-    match find_track(tracks, o.track_ref()) {
-      None => removes.push(o.track_ref())
-      Some(i) => {
-        let n = tracks[i]
-        if !same_fields(o.fields, n.fields) {
-          // `update` cannot delete fields: fall back to remove + add when a field disappears.
-          let mut dropped = false
-          for k, _ in o.fields {
-            if !n.fields.contains(k) {
-              dropped = true
-            }
-          }
-          if dropped {
-            removes.push(o.track_ref())
-            adds.push(n)
-          } else {
-            let m : Map[String, Json] = Map([])
-            m["parentName"] = Json::string(n.name())
-            put_opt_str(m, "parentNamespace", n.track_ns())
-            for k, v in n.fields {
-              if k != "name" && k != "namespace" {
-                match o.fields.get(k) {
-                  Some(w) if w == v => ()
-                  _ => m[k] = v
-                }
-              }
-            }
-            updates.push(m)
-          }
-        }
-      }
-    }
-  }
-  for n in tracks {
-    if find_track(old, n.track_ref()) is None {
-      adds.push(n)
-    }
-  }
-  self.publishers[publisher_id] = tracks.copy()
-  let ops : Array[DeltaOp] = []
-  if removes.length() > 0 {
-    ops.push(Remove(removes))
-  }
-  if updates.length() > 0 {
-    ops.push(Update(updates))
-  }
-  if adds.length() > 0 {
-    ops.push(Add(adds))
-  }
-  if ops.length() == 0 {
-    None
-  } else {
-    Some({ generated_at_ms: now_ms, ops, })
-  }
-}
-
-///|
-/// Remove a publisher. Returns the delta removing its tracks, or `None` if unknown or empty.
-pub fn CatalogAggregator::remove_publisher(
-  self : CatalogAggregator,
-  publisher_id : String,
-  now_ms : Int64,
-) -> MsfDelta? {
-  guard self.publishers.get(publisher_id) is Some(ts) else { return None }
-  self.publishers.remove(publisher_id)
-  match self.order.search(publisher_id) {
-    Some(i) => ignore(self.order.remove(i))
-    None => ()
-  }
-  if ts.length() == 0 {
-    return None
-  }
-  Some({
-    generated_at_ms: now_ms,
-    ops: [Remove(ts.map(fn(t) { t.track_ref() }))],
-  })
-}
-
-///|
-/// Independent room catalog (publishers in join order).
-pub fn CatalogAggregator::snapshot(
-  self : CatalogAggregator,
-  now_ms : Int64,
-) -> MsfCatalog raise MsfError {
-  let all : Array[MsfTrack] = []
-  for pid in self.order {
-    match self.publishers.get(pid) {
-      Some(ts) =>
-        for t in ts {
-          all.push(t)
-        }
-      None => ()
-    }
-  }
-  MsfCatalog::new(all, generated_at_ms=now_ms)
 }

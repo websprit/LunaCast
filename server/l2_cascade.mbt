@@ -22,23 +22,16 @@ fn decode_ns_body(raw : BytesView) -> @wire.TrackNamespace? {
 }
 
 ///|
-async fn WorkerRuntime::send_l2_ctrl_frame(
+async fn WorkerRuntime::connect_l2_ctrl_conn(
   self : WorkerRuntime,
   addr_str : String,
-  op : Byte,
-  track_slot : UInt32,
-  payload : BytesView,
-) -> Unit {
-  if addr_str.is_empty() {
-    return
-  }
+) -> @socket.Tcp? {
   let addr_opt = Some(@socket.Addr::parse(addr_str[:])) catch { _ => None }
-  guard addr_opt is Some(addr) else { return }
+  guard addr_opt is Some(addr) else { return None }
   let conn_opt = @async.with_timeout_opt(500, () => @socket.Tcp::connect(addr)) catch {
     e => if @async.is_being_cancelled() { raise e } else { None }
   }
-  guard conn_opt is Some(tcp) else { return }
-  defer tcp.close()
+  guard conn_opt is Some(tcp) else { return None }
   let hs_ok = Some(
     @cascade.perform_loop_client_handshake(
       tcp,
@@ -50,27 +43,66 @@ async fn WorkerRuntime::send_l2_ctrl_frame(
     e => if @async.is_being_cancelled() { raise e } else { None }
   }
   if hs_ok is Some(_) {
-    let hdr : @cascade.LoopHeader = {
-      op,
-      flags: b'\x00',
-      track_slot,
-      group_id: 0UL,
-      subgroup_id: 0U,
-      object_id: 0U,
-      priority: b'\x00',
-      status_byte: b'\x00',
-      loc_flags16: 0,
-      props_len: 0,
-      payload_len: 0,
+    Some(tcp)
+  } else {
+    tcp.close()
+    None
+  }
+}
+
+///|
+async fn WorkerRuntime::send_l2_ctrl_frame(
+  self : WorkerRuntime,
+  addr_str : String,
+  op : Byte,
+  track_slot : UInt32,
+  payload : BytesView,
+  keep_alive~ : Bool = true,
+) -> Unit {
+  if addr_str.is_empty() {
+    return
+  }
+  let hdr : @cascade.LoopHeader = {
+    op,
+    flags: b'\x00',
+    track_slot,
+    group_id: 0UL,
+    subgroup_id: 0U,
+    object_id: 0U,
+    priority: b'\x00',
+    status_byte: b'\x00',
+    loc_flags16: 0,
+    props_len: 0,
+    payload_len: 0,
+  }
+  guard (Some(@cascade.encode_loop_frame(hdr, b""[:], payload)) catch {
+      _ => None
+    })
+    is Some(frame) else {
+    return
+  }
+  // Fast path: reuse persistent authenticated L2 control connection if available.
+  if keep_alive && self.l2_ctrl_conns.get(addr_str) is Some(cached_tcp) {
+    let w_ok = Some(cached_tcp.write(frame)) catch {
+      e => if @async.is_being_cancelled() { raise e } else { None }
     }
-    if (Some(@cascade.encode_loop_frame(hdr, b""[:], payload)) catch {
-        _ => None
-      })
-      is Some(frame) {
-      tcp.write(frame) catch {
-        e => if @async.is_being_cancelled() { raise e } else { () }
-      }
+    if w_ok is Some(_) {
+      return
     }
+    cached_tcp.close()
+    self.l2_ctrl_conns.remove(addr_str)
+  }
+  guard self.connect_l2_ctrl_conn(addr_str) is Some(tcp) else { return }
+  let w_ok = Some(tcp.write(frame)) catch {
+    e => if @async.is_being_cancelled() { raise e } else { None }
+  }
+  if keep_alive && w_ok is Some(_) {
+    if self.l2_ctrl_conns.get(addr_str) is Some(prev) {
+      prev.close()
+    }
+    self.l2_ctrl_conns[addr_str] = tcp
+  } else {
+    tcp.close()
   }
 }
 
@@ -110,6 +142,7 @@ async fn WorkerRuntime::notify_supervisor_drain(
       @cascade.loop_op_drain_goaway,
       self.cfg.worker_slot.to_uint(),
       payload,
+      keep_alive=false,
     )
   }
 }
@@ -127,7 +160,45 @@ async fn WorkerRuntime::notify_supervisor_ready(
       @cascade.loop_op_worker_ready,
       self.cfg.worker_slot.to_uint(),
       payload[:],
+      keep_alive=false,
     )
+  }
+}
+
+///|
+fn enqueue_sink_ctrl_frame(sink : SiblingSubSink, frame : Bytes) -> Unit {
+  if (sink.tx_queue.try_put(frame) catch { _ => false }) {
+    sink.queued_frames += 1
+    return
+  }
+  // Evict one stale queued data frame so control / EOF sentinel frames are NEVER dropped.
+  if (sink.tx_queue.try_get() catch { _ => None }) is Some(_) {
+    if sink.queued_frames > 0 {
+      sink.queued_frames -= 1
+    }
+    if (sink.tx_queue.try_put(frame) catch { _ => false }) {
+      sink.queued_frames += 1
+    }
+  }
+}
+
+///|
+/// Immediately tear down any active L2 sibling sinks serving `tr_name` once its local publisher
+/// disappears, eliminating zombie sibling pulls when an origin worker loses its publisher.
+fn WorkerRuntime::close_sibling_sinks_for_track(
+  self : WorkerRuntime,
+  tr_name : @wire.FullTrackName,
+) -> Unit {
+  if self.relay.find_track(tr_name) is Some(_) {
+    return
+  }
+  let tkey = @relay.encode_track_key(tr_name)
+  guard self.sibling_sinks.get(tkey) is Some(bucket) else { return }
+  for sink in bucket {
+    if sink.active {
+      sink.active = false
+      enqueue_sink_ctrl_frame(sink, b"")
+    }
   }
 }
 
@@ -137,55 +208,77 @@ fn WorkerRuntime::push_to_sibling_sinks(
   tr_name : @wire.FullTrackName,
   fobj : @relay.FastObjectRef,
 ) -> Unit {
+  let tkey = @relay.encode_track_key(tr_name)
+  guard self.sibling_sinks.get(tkey) is Some(bucket) else { return }
+  let is_vital = fobj.meta.is_independent() || fobj.priority < b'\x60'
+  let data_budget = internal_queue_cap - 4
   let mut i = 0
-  while i < self.sibling_sinks.length() {
-    let sink = self.sibling_sinks[i]
+  while i < bucket.length() {
+    let sink = bucket[i]
     if !sink.active {
-      ignore(self.sibling_sinks.remove(i))
+      ignore(bucket.remove(i))
+      if self.sibling_sink_count > 0 {
+        self.sibling_sink_count -= 1
+      }
       continue
     }
-    if sink.track == tr_name {
-      let frames : Array[Bytes] = []
-      if (Some(
-          @cascade.encode_object_to_loop_frames(sink.track_slot, fobj, frames),
-        ) catch {
-          _ => None
-        })
-        is Some(_) {
-        // Atomic whole-object check: NEVER enqueue partial slices of a multi-slice object!
-        if sink.queued_frames + frames.length() <= internal_queue_cap {
-          for f in frames {
-            if (sink.tx_queue.try_put(f) catch { _ => false }) {
-              sink.queued_frames += 1
+    let frames : Array[Bytes] = []
+    if (Some(
+        @cascade.encode_object_to_loop_frames(sink.track_slot, fobj, frames),
+      ) catch {
+        _ => None
+      })
+      is Some(_) {
+      // Protect keyframes / high-priority audio on saturated queues by evicting oldest frames.
+      if is_vital &&
+        frames.length() <= data_budget &&
+        sink.queued_frames + frames.length() > data_budget {
+        let mut need = sink.queued_frames + frames.length() - data_budget
+        while need > 0 {
+          if (sink.tx_queue.try_get() catch { _ => None }) is Some(_) {
+            if sink.queued_frames > 0 {
+              sink.queued_frames -= 1
             }
+            need -= 1
+          } else {
+            break
           }
-        } else if fobj.delivery == @wire.Subgroup &&
-          fobj.subgroup_id <= 0xFFFF_FFFFUL {
-          let rst_hdr : @cascade.LoopHeader = {
-            op: @cascade.loop_op_subgroup_reset,
-            flags: b'\x00',
-            track_slot: sink.track_slot,
-            group_id: fobj.group_id,
-            subgroup_id: fobj.subgroup_id.to_uint(),
-            object_id: 0U,
-            priority: b'\x00',
-            status_byte: b'\x00',
-            loc_flags16: 0,
-            props_len: 0,
-            payload_len: 0,
+        }
+      }
+      // Atomic whole-object check: NEVER enqueue partial slices of a multi-slice object!
+      if sink.queued_frames + frames.length() <= data_budget {
+        for f in frames {
+          if (sink.tx_queue.try_put(f) catch { _ => false }) {
+            sink.queued_frames += 1
           }
-          if (Some(@cascade.encode_loop_frame(rst_hdr, b""[:], b""[:])) catch {
-              _ => None
-            })
-            is Some(rf) {
-            if (sink.tx_queue.try_put(rf) catch { _ => false }) {
-              sink.queued_frames += 1
-            }
-          }
+        }
+      } else if fobj.delivery == @wire.Subgroup &&
+        fobj.subgroup_id <= 0xFFFF_FFFFUL {
+        let rst_hdr : @cascade.LoopHeader = {
+          op: @cascade.loop_op_subgroup_reset,
+          flags: b'\x00',
+          track_slot: sink.track_slot,
+          group_id: fobj.group_id,
+          subgroup_id: fobj.subgroup_id.to_uint(),
+          object_id: 0U,
+          priority: b'\x00',
+          status_byte: b'\x00',
+          loc_flags16: 0,
+          props_len: 0,
+          payload_len: 0,
+        }
+        if (Some(@cascade.encode_loop_frame(rst_hdr, b""[:], b""[:])) catch {
+            _ => None
+          })
+          is Some(rf) {
+          enqueue_sink_ctrl_frame(sink, rf)
         }
       }
     }
     i += 1
+  }
+  if bucket.is_empty() {
+    self.sibling_sinks.remove(tkey)
   }
 }
 
@@ -202,9 +295,11 @@ fn WorkerRuntime::broadcast_subgroup_ctl_to_sinks(
   if subgroup_id > 0xFFFF_FFFFUL {
     return
   }
+  let tkey = @relay.encode_track_key(tr_name)
+  guard self.sibling_sinks.get(tkey) is Some(bucket) else { return }
   let flags = if end_of_group { @cascade.loop_flag_sg_eog } else { b'\x00' }
-  for sink in self.sibling_sinks {
-    if sink.active && sink.track == tr_name {
+  for sink in bucket {
+    if sink.active {
       let hdr : @cascade.LoopHeader = {
         op,
         flags,
@@ -222,9 +317,7 @@ fn WorkerRuntime::broadcast_subgroup_ctl_to_sinks(
           _ => None
         })
         is Some(f) {
-        if (sink.tx_queue.try_put(f) catch { _ => false }) {
-          sink.queued_frames += 1
-        }
+        enqueue_sink_ctrl_frame(sink, f)
       }
     }
   }
@@ -248,291 +341,328 @@ async fn WorkerRuntime::handle_l2_loop_conn(
     e => if @async.is_being_cancelled() { raise e } else { None }
   }
   guard peer_slot_opt is Some(peer_slot) else { return }
-  let frame_opt = Some(@cascade.read_loop_frame(conn)) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
-  }
-  guard frame_opt is Some((hdr, _props, body)) else { return }
-
-  let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
-  if hdr.op == @cascade.loop_op_pub_ns {
-    if decode_ns_body(body[:]) is Some(ns) {
-      let had_before = self.has_any_sibling_ns(ns)
-      self.record_sibling_ns(ns, peer_slot)
-      if !had_before {
-        self.fanout_external_ns_event(ctx, ns, true, ctx.clock.now_us())
-      }
-      if self.cfg.worker_slot == b'\x00' &&
-        self.cfg.workers > 1 &&
-        self.cfg.cluster_kind != StandaloneDir {
-        ignore(ctx.pending_ext_ns_announces.try_put(ns) catch { _ => false })
-      }
+  // Loop on persistent authenticated L2 control connections until EOF or stream promotion (`sub_track`).
+  while !self.stop_flag {
+    let frame_opt = Some(@cascade.read_loop_frame(conn)) catch {
+      e => if @async.is_being_cancelled() { raise e } else { None }
     }
-  } else if hdr.op == @cascade.loop_op_unpub_ns {
-    if decode_ns_body(body[:]) is Some(ns) {
-      let had_before = self.has_any_sibling_ns(ns)
-      self.remove_sibling_ns(ns, peer_slot)
-      if had_before && !self.has_any_sibling_ns(ns) {
+    guard frame_opt is Some((hdr, _props, body)) else { return }
+
+    let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
+    if hdr.op == @cascade.loop_op_pub_ns {
+      if decode_ns_body(body[:]) is Some(ns) {
+        let had_before = self.has_any_sibling_ns(ns)
+        self.record_sibling_ns(ns, peer_slot)
+        if !had_before {
+          self.fanout_external_ns_event(ctx, ns, true, ctx.clock.now_us())
+        }
+        if self.cfg.worker_slot == b'\x00' &&
+          self.cfg.workers > 1 &&
+          self.cfg.cluster_kind != StandaloneDir {
+          ignore(ctx.pending_ext_ns_announces.try_put(ns) catch { _ => false })
+        }
+      }
+    } else if hdr.op == @cascade.loop_op_unpub_ns {
+      if decode_ns_body(body[:]) is Some(ns) {
+        let had_before = self.has_any_sibling_ns(ns)
+        self.remove_sibling_ns(ns, peer_slot)
+        if had_before && !self.has_any_sibling_ns(ns) {
+          self.fanout_external_ns_event(ctx, ns, false, ctx.clock.now_us())
+        }
+        if self.cfg.worker_slot == b'\x00' &&
+          self.cfg.workers > 1 &&
+          self.cfg.cluster_kind != StandaloneDir &&
+          !self.has_remaining_local_ns(ns) &&
+          !self.has_any_sibling_ns(ns) {
+          ignore(ctx.pending_ext_ns_withdraws.try_put(ns) catch { _ => false })
+        }
+      }
+    } else if hdr.op == @cascade.loop_op_dir_node_upsert {
+      if self.cfg.worker_slot != b'\x00' &&
+        (Some(@cluster.decode_node_record(body[:])) catch { _ => None })
+        is Some(nd) {
+        ctx.dir.register_or_renew_node(
+          nd,
+          ttl_ms=@cluster.default_lease_ttl_ms * 2UL,
+          now_ms~,
+        ) catch {
+          e => if @async.is_being_cancelled() { raise e } else { () }
+        }
+      }
+    } else if hdr.op == @cascade.loop_op_dir_node_remove {
+      if self.cfg.worker_slot != b'\x00' {
+        let nid = (hdr.track_slot & 0xFFFFU).to_uint16()
+        ctx.dir.remove_node(nid) catch {
+          e => if @async.is_being_cancelled() { raise e } else { () }
+        }
+      }
+    } else if hdr.op == @cascade.loop_op_dir_route_upsert {
+      if self.cfg.worker_slot != b'\x00' &&
+        (Some(@cluster.decode_route_origin(body[:])) catch { _ => None })
+        is Some(rt) {
+        let added = ctx.dir.publish_route(
+          rt,
+          ttl_ms=@cluster.default_lease_ttl_ms * 2UL,
+          now_ms~,
+        ) catch {
+          e => if @async.is_being_cancelled() { raise e } else { false }
+        }
+        if added {
+          self.fanout_external_ns_event(
+            ctx,
+            rt.namespace_prefix,
+            true,
+            ctx.clock.now_us(),
+          )
+        }
+      }
+    } else if hdr.op == @cascade.loop_op_dir_route_withdraw {
+      if self.cfg.worker_slot != b'\x00' && decode_ns_body(body[:]) is Some(ns) {
+        let orig = (hdr.track_slot & 0xFFFFU).to_uint16()
+        ctx.dir.withdraw_route(ns, orig) catch {
+          e => if @async.is_being_cancelled() { raise e } else { () }
+        }
         self.fanout_external_ns_event(ctx, ns, false, ctx.clock.now_us())
       }
-      if self.cfg.worker_slot == b'\x00' &&
-        self.cfg.workers > 1 &&
-        self.cfg.cluster_kind != StandaloneDir &&
-        !self.has_remaining_local_ns(ns) &&
-        !self.has_any_sibling_ns(ns) {
-        ignore(ctx.pending_ext_ns_withdraws.try_put(ns) catch { _ => false })
-      }
-    }
-  } else if hdr.op == @cascade.loop_op_dir_node_upsert {
-    if self.cfg.worker_slot != b'\x00' &&
-      (Some(@cluster.decode_node_record(body[:])) catch { _ => None })
-      is Some(nd) {
-      ctx.dir.register_or_renew_node(
-        nd,
-        ttl_ms=@cluster.default_lease_ttl_ms * 2UL,
-        now_ms~,
-      ) catch {
-        e => if @async.is_being_cancelled() { raise e } else { () }
-      }
-    }
-  } else if hdr.op == @cascade.loop_op_dir_node_remove {
-    if self.cfg.worker_slot != b'\x00' {
-      let nid = (hdr.track_slot & 0xFFFFU).to_uint16()
-      ctx.dir.remove_node(nid) catch {
-        e => if @async.is_being_cancelled() { raise e } else { () }
-      }
-    }
-  } else if hdr.op == @cascade.loop_op_dir_route_upsert {
-    if self.cfg.worker_slot != b'\x00' &&
-      (Some(@cluster.decode_route_origin(body[:])) catch { _ => None })
-      is Some(rt) {
-      let added = ctx.dir.publish_route(
-        rt,
-        ttl_ms=@cluster.default_lease_ttl_ms * 2UL,
-        now_ms~,
-      ) catch {
-        e => if @async.is_being_cancelled() { raise e } else { false }
-      }
-      if added {
-        self.fanout_external_ns_event(
-          ctx,
-          rt.namespace_prefix,
-          true,
-          ctx.clock.now_us(),
-        )
-      }
-    }
-  } else if hdr.op == @cascade.loop_op_dir_route_withdraw {
-    if self.cfg.worker_slot != b'\x00' && decode_ns_body(body[:]) is Some(ns) {
-      let orig = (hdr.track_slot & 0xFFFFU).to_uint16()
-      ctx.dir.withdraw_route(ns, orig) catch {
-        e => if @async.is_being_cancelled() { raise e } else { () }
-      }
-      self.fanout_external_ns_event(ctx, ns, false, ctx.clock.now_us())
-    }
-  } else if hdr.op == @cascade.loop_op_unsub_track {
-    for sink in self.sibling_sinks {
-      if sink.peer_slot == peer_slot && sink.track_slot == hdr.track_slot {
-        sink.active = false
-      }
-    }
-  } else if hdr.op == @cascade.loop_op_drain_goaway {
-    let uri = @cluster.decode_utf8_strict(body[:]) catch { _ => "" }
-    ignore(self.trigger_local_goaway(uri, ctx.clock.now_us()))
-    on_drain_triggered(uri)
-  } else if hdr.op == @cascade.loop_op_set_siblings {
-    if (Some(@cluster.decode_utf8_strict(body[:])) catch { _ => None })
-      is Some(sib_str) {
-      if parse_sibling_loops(sib_str[:]) is Ok(entries) {
-        for entry in entries {
-          self.register_sibling_loop(entry.0, entry.1)
-        }
-      }
-    }
-  } else if hdr.op == @cascade.loop_op_sub_track {
-    let tr_opt = Some(@cascade.decode_track_name_body(body[:])) catch {
-      _ => None
-    }
-    guard tr_opt is Some(tr) else { return }
-    if self.sibling_sinks.length() >= max_sibling_sinks {
-      return
-    }
-    let mut local_loop_sub_req : UInt64? = None
-    // Support BOTH direct `Publish` tracks AND `PublishNamespace` / L3 rendezvous pulls!
-    if self.relay.find_track(tr) is None {
-      ignore(self.handle_sub_miss(ctx, tr))
-      // If a local `PublishNamespace` publisher exists, subscribe via internal `loop_sub_peer`.
-      let lreq = self.alloc_loop_sub_req()
-      let mut opened_up = false
-      let up_cb = fn(uact : @relay.UpstreamAction) -> Unit {
-        if uact
-          is @relay.SubscribeUpstream(
-            peer=up_peer,
-            track_id=tid,
-            track=utr,
-            filter~,
-          ) &&
-          self.find_conn_by_peer(up_peer) is Some((up_conn, up_sess)) {
-          if up_conn.find_inflight_pull(tid) is Some(_) {
-            opened_up = true
-          } else if up_conn.open_app_bidi_stream(up_sess) is Some(srv_bsid) {
-            let req_id = up_conn.moqt.next_request_id()
-            let up_params : Array[@wire.MessageParam] = [
-              {
-                ptype: @wire.param_location_filter,
-                value: @wire.LocFilter(filter),
-              },
-            ]
-            if up_conn.moqt.send_request(
-                srv_bsid,
-                @wire.ControlMsg::Subscribe(
-                  request_id=req_id,
-                  track=utr,
-                  params=up_params,
-                ),
-              ) {
-              let now_us = ctx.clock.now_us()
-              up_conn.flush_moqt(up_sess, now_us)
-              opened_up = true
-            }
+    } else if hdr.op == @cascade.loop_op_unsub_track {
+      for _, bucket in self.sibling_sinks {
+        for sink in bucket {
+          if sink.peer_slot == peer_slot && sink.track_slot == hdr.track_slot {
+            sink.active = false
+            enqueue_sink_ctrl_frame(sink, b"")
           }
         }
       }
-      if self.relay.subscribe(self.loop_sub_peer, lreq, tr, on_upstream=up_cb)
-        is @relay.Ok(..) {
-        local_loop_sub_req = Some(lreq)
-        ignore(opened_up)
-      } else {
-        // Wait briefly for an in-flight L3 rendezvous pull if this worker is the HRW owner.
-        for _w = 0; _w < 100 && self.relay.find_track(tr) is None; _w = _w + 1 {
-          @async.sleep(10)
+    } else if hdr.op == @cascade.loop_op_drain_goaway {
+      let uri = @cluster.decode_utf8_strict(body[:]) catch { _ => "" }
+      ignore(self.trigger_local_goaway(uri, ctx.clock.now_us()))
+      on_drain_triggered(uri)
+    } else if hdr.op == @cascade.loop_op_set_siblings {
+      if (Some(@cluster.decode_utf8_strict(body[:])) catch { _ => None })
+        is Some(sib_str) {
+        if parse_sibling_loops(sib_str[:]) is Ok(entries) {
+          for entry in entries {
+            self.register_sibling_loop(entry.0, entry.1)
+          }
         }
       }
-    }
-    defer (if local_loop_sub_req is Some(r) {
-      ignore(self.relay.unsubscribe(self.loop_sub_peer, r))
-    })
-
-    let has_track = self.relay.find_track(tr) is Some(_)
-    let ack_hdr : @cascade.LoopHeader = {
-      op: @cascade.loop_op_sub_track,
-      flags: if has_track {
-        b'\x01'
-      } else {
-        b'\x00'
-      },
-      track_slot: hdr.track_slot,
-      group_id: 0UL,
-      subgroup_id: 0U,
-      object_id: 0U,
-      priority: b'\x00',
-      status_byte: b'\x00',
-      loc_flags16: 0,
-      props_len: 0,
-      payload_len: 0,
-    }
-    if (Some(@cascade.encode_loop_frame(ack_hdr, b""[:], b""[:])) catch {
+    } else if hdr.op == @cascade.loop_op_sub_track {
+      let tr_opt = Some(@cascade.decode_track_name_body(body[:])) catch {
         _ => None
-      })
-      is Some(ack_wire) {
-      let ack_ok = Some(conn.write(ack_wire)) catch {
-        e => if @async.is_being_cancelled() { raise e } else { None }
       }
-      if ack_ok is None || !has_track {
+      guard tr_opt is Some(tr) else { return }
+      if self.sibling_sink_count >= max_sibling_sinks {
         return
       }
-    } else {
-      return
-    }
-
-    let tx_q : @async.Queue[Bytes] = @async.Queue(
-      kind=Blocking(internal_queue_cap),
-    )
-    let sink : SiblingSubSink = {
-      peer_slot,
-      track: tr,
-      track_slot: hdr.track_slot,
-      tx_queue: tx_q,
-      queued_frames: 0,
-      active: true,
-    }
-    // Zero-copy, zero-temp-peer keyframe replay directly from `TrackCache`!
-    ignore(
-      self.relay.for_each_cached_keyframe(tr, fobj => {
-        let out_frames : Array[Bytes] = []
-        if (Some(
-            @cascade.encode_object_to_loop_frames(
-              hdr.track_slot,
-              fobj,
-              out_frames,
-            ),
-          ) catch {
-            _ => None
-          })
-          is Some(_) &&
-          sink.queued_frames + out_frames.length() <= internal_queue_cap {
-          for f in out_frames {
-            if (tx_q.try_put(f) catch { _ => false }) {
-              sink.queued_frames += 1
+      let mut local_loop_sub_req : UInt64? = None
+      // Support BOTH direct `Publish` tracks AND `PublishNamespace` / L3 rendezvous pulls!
+      if self.relay.find_track(tr) is None {
+        ignore(self.handle_sub_miss(ctx, tr))
+        let lreq = self.alloc_loop_sub_req()
+        let mut opened_up = false
+        let up_cb = fn(uact : @relay.UpstreamAction) -> Unit {
+          if uact
+            is @relay.SubscribeUpstream(
+              peer=up_peer,
+              track_id=tid,
+              track=utr,
+              filter~,
+            ) &&
+            self.find_conn_by_peer(up_peer) is Some((up_conn, up_sess)) {
+            if up_conn.find_inflight_pull(tid) is Some(_) {
+              opened_up = true
+            } else if up_conn.open_app_bidi_stream(up_sess) is Some(srv_bsid) {
+              let req_id = up_conn.moqt.next_request_id()
+              let up_params : Array[@wire.MessageParam] = [
+                {
+                  ptype: @wire.param_location_filter,
+                  value: @wire.LocFilter(filter),
+                },
+              ]
+              if up_conn.moqt.send_request(
+                  srv_bsid,
+                  @wire.ControlMsg::Subscribe(
+                    request_id=req_id,
+                    track=utr,
+                    params=up_params,
+                  ),
+                ) {
+                let now_us = ctx.clock.now_us()
+                up_conn.flush_moqt(up_sess, now_us)
+                opened_up = true
+              }
             }
           }
         }
-      }),
-    )
-    self.sibling_sinks.push(sink)
-    defer {
-      sink.active = false
-      let mut si = 0
-      while si < self.sibling_sinks.length() {
-        if !self.sibling_sinks[si].active {
-          ignore(self.sibling_sinks.remove(si))
+        if self.relay.subscribe(self.loop_sub_peer, lreq, tr, on_upstream=up_cb)
+          is @relay.Ok(..) {
+          local_loop_sub_req = Some(lreq)
+          ignore(opened_up)
         } else {
-          si += 1
+          for _w = 0; _w < 100 && self.relay.find_track(tr) is None; _w = _w + 1 {
+            @async.sleep(10)
+          }
         }
       }
-    }
-    @async.with_task_group(sg => {
-      // Detect peer EOF or explicit `loop_op_unsub_track` immediately so idle sibling sinks exit!
-      sg.spawn_bg(no_wait=true, () => {
-        while !self.stop_flag && sink.active {
-          let ctrl_opt = Some(@cascade.read_loop_frame(conn)) catch {
-            e => if @async.is_being_cancelled() { raise e } else { None }
+      defer (if local_loop_sub_req is Some(r) {
+        ignore(self.relay.unsubscribe(self.loop_sub_peer, r))
+      })
+
+      let has_track = self.relay.find_track(tr) is Some(_)
+      let ack_props_bytes = if has_track {
+        let tprops = self.relay.track_properties_by_name(tr)
+        if tprops.is_empty() {
+          b""
+        } else {
+          let pb = Buffer(capacity=64)
+          let ok = Some(@wire.encode_kvps(pb, tprops)) catch { _ => None }
+          if ok is Some(_) {
+            pb.to_bytes()
+          } else {
+            b""
           }
-          match ctrl_opt {
-            Some((chdr, _, _)) =>
-              if chdr.op == @cascade.loop_op_unsub_track {
+        }
+      } else {
+        b""
+      }
+      let ack_hdr : @cascade.LoopHeader = {
+        op: @cascade.loop_op_sub_track,
+        flags: if has_track {
+          b'\x01'
+        } else {
+          b'\x00'
+        },
+        track_slot: hdr.track_slot,
+        group_id: 0UL,
+        subgroup_id: 0U,
+        object_id: 0U,
+        priority: b'\x00',
+        status_byte: b'\x00',
+        loc_flags16: 0,
+        props_len: 0,
+        payload_len: 0,
+      }
+      if (Some(@cascade.encode_loop_frame(ack_hdr, ack_props_bytes[:], b""[:])) catch {
+          _ => None
+        })
+        is Some(ack_wire) {
+        let ack_ok = Some(conn.write(ack_wire)) catch {
+          e => if @async.is_being_cancelled() { raise e } else { None }
+        }
+        if ack_ok is None || !has_track {
+          return
+        }
+      } else {
+        return
+      }
+
+      let tx_q : @async.Queue[Bytes] = @async.Queue(
+        kind=Blocking(internal_queue_cap),
+      )
+      let sink : SiblingSubSink = {
+        peer_slot,
+        track_slot: hdr.track_slot,
+        tx_queue: tx_q,
+        queued_frames: 0,
+        active: true,
+      }
+      // Zero-copy, zero-temp-peer keyframe replay directly from `TrackCache`!
+      ignore(
+        self.relay.for_each_cached_keyframe(tr, fobj => {
+          let out_frames : Array[Bytes] = []
+          if (Some(
+              @cascade.encode_object_to_loop_frames(
+                hdr.track_slot,
+                fobj,
+                out_frames,
+              ),
+            ) catch {
+              _ => None
+            })
+            is Some(_) &&
+            sink.queued_frames + out_frames.length() <= internal_queue_cap {
+            for f in out_frames {
+              if (tx_q.try_put(f) catch { _ => false }) {
+                sink.queued_frames += 1
+              }
+            }
+          }
+        }),
+      )
+      let tkey = @relay.encode_track_key(tr)
+      let bucket = match self.sibling_sinks.get(tkey) {
+        Some(b) => b
+        None => {
+          let b : Array[SiblingSubSink] = []
+          self.sibling_sinks[tkey] = b
+          b
+        }
+      }
+      bucket.push(sink)
+      self.sibling_sink_count += 1
+      defer {
+        sink.active = false
+        if self.sibling_sinks.get(tkey) is Some(b) {
+          let mut si = 0
+          while si < b.length() {
+            if !b[si].active {
+              ignore(b.remove(si))
+              if self.sibling_sink_count > 0 {
+                self.sibling_sink_count -= 1
+              }
+            } else {
+              si += 1
+            }
+          }
+          if b.is_empty() {
+            self.sibling_sinks.remove(tkey)
+          }
+        }
+      }
+      @async.with_task_group(sg => {
+        sg.spawn_bg(no_wait=true, () => {
+          while !self.stop_flag && sink.active {
+            let ctrl_opt = Some(@cascade.read_loop_frame(conn)) catch {
+              e => if @async.is_being_cancelled() { raise e } else { None }
+            }
+            match ctrl_opt {
+              Some((chdr, _, _)) =>
+                if chdr.op == @cascade.loop_op_unsub_track {
+                  sink.active = false
+                  enqueue_sink_ctrl_frame(sink, b"")
+                  break
+                }
+              None => {
                 sink.active = false
-                ignore(tx_q.try_put(b"") catch { _ => false })
+                enqueue_sink_ctrl_frame(sink, b"")
                 break
               }
-            None => {
+            }
+          }
+        })
+        while !self.stop_flag && sink.active {
+          let f_opt = @async.with_timeout_opt(250, () => tx_q.get()) catch {
+            e => if @async.is_being_cancelled() { raise e } else { None }
+          }
+          if f_opt is Some(frame_bytes) {
+            if frame_bytes.is_empty() {
+              break
+            }
+            if sink.queued_frames > 0 {
+              sink.queued_frames -= 1
+            }
+            let w_ok = Some(conn.write(frame_bytes)) catch {
+              e => if @async.is_being_cancelled() { raise e } else { None }
+            }
+            if w_ok is None {
               sink.active = false
-              ignore(tx_q.try_put(b"") catch { _ => false })
               break
             }
           }
         }
       })
-      while !self.stop_flag && sink.active {
-        let f_opt = @async.with_timeout_opt(250, () => tx_q.get()) catch {
-          e => if @async.is_being_cancelled() { raise e } else { None }
-        }
-        if f_opt is Some(frame_bytes) {
-          if frame_bytes.is_empty() {
-            break
-          }
-          if sink.queued_frames > 0 {
-            sink.queued_frames -= 1
-          }
-          let w_ok = Some(conn.write(frame_bytes)) catch {
-            e => if @async.is_being_cancelled() { raise e } else { None }
-          }
-          if w_ok is None {
-            sink.active = false
-            break
-          }
-        }
-      }
-    })
+      return
+    }
   }
 }
 
@@ -641,7 +771,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
   }) catch {
     e => if @async.is_being_cancelled() { raise e } else { None }
   }
-  guard ack_opt is Some((ahdr, _, _)) &&
+  guard ack_opt is Some((ahdr, aprops, _)) &&
     ahdr.op == @cascade.loop_op_sub_track &&
     ahdr.flags == b'\x01' else {
     self.fail_all_cascade_waits(
@@ -649,8 +779,22 @@ async fn WorkerRuntime::pull_track_from_sibling(
     )
     return
   }
+  let ack_tprops : Array[@wire.KeyValuePair] = if aprops.length() > 0 {
+    @wire.decode_kvps(aprops[:], @wire.err_malformed_message) catch {
+      _ => []
+    }
+  } else {
+    []
+  }
   let v_alias = self.alloc_virtual_alias()
-  guard self.relay.register_publisher(self.loop_pub_peer, track, v_alias)
+  let reg_now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
+  guard self.relay.register_publisher(
+      self.loop_pub_peer,
+      track,
+      v_alias,
+      track_properties=ack_tprops,
+      now_ms=reg_now_ms,
+    )
     is Some(tid) else {
     self.fail_all_cascade_waits(
       ctx, track, @wire.req_err_excessive_load, b"local track table full",

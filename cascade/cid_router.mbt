@@ -52,8 +52,8 @@ pub struct PureCidRouter {
   priv proxy_auth_key : Bytes
   priv worker_addrs : Array[@socket.Addr]
   priv worker_alive : FixedArray[Bool]
+  priv worker_load : FixedArray[Int32]
   priv affinity : FixedArray[InitialAffinitySlot]
-  priv mut affinity_cursor : Int32
   priv mut rr_cursor : Int32
   priv mut draining : Bool
   priv stats : CidRouterStats
@@ -68,7 +68,9 @@ pub fn PureCidRouter::new(
   proxy_auth_key~ : Bytes = b"",
 ) -> PureCidRouter {
   let n = worker_addrs.length()
-  let alive = FixedArray::make(if n > 0 { n } else { 1 }, true)
+  let cnt = if n > 0 { n } else { 1 }
+  let alive = FixedArray::make(cnt, true)
+  let load = FixedArray::make(cnt, 0)
   let aff = FixedArray::makei(affinity_ring_cap, _ => {
     addr: None,
     worker_slot: b'\x00',
@@ -80,8 +82,8 @@ pub fn PureCidRouter::new(
     proxy_auth_key,
     worker_addrs,
     worker_alive: alive,
+    worker_load: load,
     affinity: aff,
-    affinity_cursor: 0,
     rr_cursor: 0,
     draining: false,
     stats: CidRouterStats::new(),
@@ -107,6 +109,20 @@ pub fn PureCidRouter::set_worker_alive(
   let idx = slot.to_int()
   if idx >= 0 && idx < self.worker_addrs.length() {
     self.worker_alive[idx] = alive
+  }
+}
+
+///|
+/// Update a worker's active load metric (e.g., active peers + streams) so new `Initial`
+/// handshakes bias toward the least-loaded healthy worker while preserving round-robin fairness.
+pub fn PureCidRouter::set_worker_load(
+  self : PureCidRouter,
+  slot : Byte,
+  load : Int32,
+) -> Unit {
+  let idx = slot.to_int()
+  if idx >= 0 && idx < self.worker_addrs.length() {
+    self.worker_load[idx] = if load < 0 { 0 } else { load }
   }
 }
 
@@ -143,44 +159,80 @@ fn PureCidRouter::pick_healthy_worker(self : PureCidRouter) -> Int32 {
   if n == 0 {
     return -1
   }
+  let mut best_idx = -1
+  let mut best_load = 0x7FFF_FFFF
   for step = 0; step < n; step = step + 1 {
     let idx = (self.rr_cursor + step) % n
     if self.worker_alive[idx] {
-      self.rr_cursor = (idx + 1) % n
-      return idx
+      let ld = self.worker_load[idx]
+      if best_idx < 0 || ld < best_load {
+        best_idx = idx
+        best_load = ld
+      }
     }
   }
-  -1
+  if best_idx >= 0 {
+    self.rr_cursor = (best_idx + 1) % n
+  }
+  best_idx
 }
 
 ///|
+fn splitmix64(x : UInt64) -> UInt64 {
+  let mut z = x + 0x9E37_79B9_7F4A_7C15UL
+  z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9UL
+  z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBUL
+  z ^ (z >> 31)
+}
+
+///|
+fn hash_client_addr_slot(from : @socket.Addr) -> Int32 {
+  let key = if from.is_ipv6() {
+    let s = from.to_string()
+    let mut h = 0xCBF2_9CE4_8422_2325UL
+    for i = 0; i < s.length(); i = i + 1 {
+      h = (h ^ s.code_unit_at(i).to_uint64()) * 0x100_0000_01B3UL
+    }
+    splitmix64(h)
+  } else {
+    splitmix64(
+      (from.ip().to_uint64() << 16) | (from.port().to_uint64() & 0xFFFFUL),
+    )
+  }
+  (key & 511UL).to_int()
+}
+
+///|
+/// O(1) SplitMix64 4-way probed client-address affinity cache (eliminates 512-slot linear scan).
 fn PureCidRouter::lookup_or_assign_initial(
   self : PureCidRouter,
   from : @socket.Addr,
 ) -> Int32 {
-  let mut stale_slot = -1
-  for i = 0; i < affinity_ring_cap; i = i + 1 {
-    let e = self.affinity[i]
-    if e.addr is Some(saved) && @driver.addr_eq(saved, from) {
-      let idx = e.worker_slot.to_int()
-      if idx >= 0 && idx < self.worker_addrs.length() && self.worker_alive[idx] {
-        return idx
-      }
-      stale_slot = i
-      break
+  let base = hash_client_addr_slot(from)
+  let mut empty_or_stale = -1
+  for probe = 0; probe < 4; probe = probe + 1 {
+    let pos = (base + probe) & 511
+    let e = self.affinity[pos]
+    match e.addr {
+      Some(saved) =>
+        if @driver.addr_eq(saved, from) {
+          let idx = e.worker_slot.to_int()
+          if idx >= 0 &&
+            idx < self.worker_addrs.length() &&
+            self.worker_alive[idx] {
+            return idx
+          }
+          empty_or_stale = pos
+          break
+        }
+      None => if empty_or_stale < 0 { empty_or_stale = pos }
     }
   }
   let chosen = self.pick_healthy_worker()
   if chosen < 0 {
     return -1
   }
-  let target_pos = if stale_slot >= 0 {
-    stale_slot
-  } else {
-    let slot_pos = self.affinity_cursor
-    self.affinity_cursor = (slot_pos + 1) % affinity_ring_cap
-    slot_pos
-  }
+  let target_pos = if empty_or_stale >= 0 { empty_or_stale } else { base }
   self.affinity[target_pos] = {
     addr: Some(from),
     worker_slot: chosen.to_byte(),

@@ -339,6 +339,79 @@ pub fn is_reserved_dot_namespace(ns : TrackNamespace) -> Bool {
 }
 
 ///|
+/// Return `true` when `ns` uses the reserved session-local namespace `[b".session", ..]` (§6.5).
+pub fn is_reserved_session_namespace(ns : TrackNamespace) -> Bool {
+  if ns.parts.is_empty() {
+    return false
+  }
+  ns.parts[0] == b".session"
+}
+
+///|
+/// Track & Object Property identifiers (`draft-23` §10).
+pub let prop_object_delivery_timeout : UInt64 = 0x02UL
+
+///|
+pub let prop_max_cache_duration : UInt64 = 0x04UL
+
+///|
+pub let prop_subgroup_delivery_timeout : UInt64 = 0x06UL
+
+///|
+pub let prop_immutable_properties : UInt64 = 0x0BUL
+
+///|
+pub let prop_default_pub_priority : UInt64 = 0x0EUL
+
+///|
+pub let prop_default_pub_group_order : UInt64 = 0x22UL
+
+///|
+pub let prop_dynamic_groups : UInt64 = 0x30UL
+
+///|
+pub let prop_prior_group_id_gap : UInt64 = 0x3CUL
+
+///|
+pub let prop_prior_object_id_gap : UInt64 = 0x3EUL
+
+///|
+/// Error Detail types (`draft-23` §9.4.2).
+pub let err_detail_redirect : UInt64 = 0x01UL
+
+///|
+pub let err_detail_unsupported_property : UInt64 = 0x02UL
+
+///|
+/// Return `true` if property type `k` is a GREASE value `0x7F * N + 0x9D` (§13).
+pub fn is_grease_property(k : UInt64) -> Bool {
+  k >= 0x9DUL && (k - 0x9DUL) % 0x7FUL == 0UL
+}
+
+///|
+/// Return the first unknown Mandatory-to-Understand Track Property (`0x4000..0x7FFF`, excluding
+/// GREASE) in `props` (`draft-23` §3.6), or `None` if all properties are permitted.
+pub fn find_unsupported_mandatory_track_property(
+  props : ArrayView[KeyValuePair],
+) -> UInt64? {
+  for p in props {
+    let k = p.key()
+    if k >= 0x4000UL && k <= 0x7FFFUL && !is_grease_property(k) {
+      return Some(k)
+    }
+  }
+  None
+}
+
+///|
+/// Encode an `UNSUPPORTED_PROPERTY (0x02)` Error Detail carrying the unsupported property ID.
+pub fn encode_unsupported_property_detail(prop_type : UInt64) -> KeyValuePair {
+  let buf = Buffer(capacity=10)
+  write_varint(buf, prop_type)
+  BytesPair(err_detail_unsupported_property, buf.to_bytes())
+}
+
+///|
 /// Stream reset error codes (§16.12.4, Table 23).
 pub let reset_internal_error : UInt64 = 0x0UL
 

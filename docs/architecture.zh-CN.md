@@ -210,7 +210,7 @@ flowchart TD
 ### 6.1 `webtransport_h3`（浏览器接入，独立可拆包）
 - 构建在 `moonbitstack/moonhttp/http3` 之上，对齐 **`draft-ietf-webtrans-http3-17`** 并向后兼容现网 Chrome 草案：
   - 控制流宣告 `QPACK_MAX_TABLE_CAPACITY (0x01) = 0`、`QPACK_BLOCKED_STREAMS (0x07) = 0`、`ENABLE_CONNECT_PROTOCOL (0x08) = 1`、`H3_DATAGRAM (0x33) = 1`、**`SETTINGS_WT_ENABLED (0x20b8933b) = 1`**，并按 `max_sessions` 同步宣告旧草案设置（`0x2b603742 = 1`、`0xc671706a`、`0x14e9cd29`）；
-  - 同时接受 `:protocol = "webtransport-h3"`（draft-17）与 `"webtransport"`（Chrome 兼容），延迟处理 `CONNECT` 直至收到客户端 `SETTINGS`（§7.1），未协商 WT 流控时默认强制 **`max_sessions = 1`**（§5.1，超限以 `H3_REQUEST_REJECTED` 重置），支持 `Origin` 白名单校验（`403`），拒绝畸形/重复/错序伪头及非零 QPACK 编码流指令，并校验 `session_id % 4 == 0`；
+  - 同时接受 `:protocol = "webtransport-h3"`（draft-17）与 `"webtransport"`（Chrome 兼容），支持 RFC 9651 `wt-available-protocols` / `wt-protocol` 协商，延迟处理 `CONNECT` 直至收到客户端 `SETTINGS`（§7.1），未协商 WT 流控时默认强制 **`max_sessions = 1`**（§5.1，超限以 `H3_REQUEST_REJECTED` 重置），支持 `Origin` 白名单校验（`403`），拒绝畸形/重复/错序伪头及非零 QPACK 编码流指令，并校验 `session_id % 4 == 0`；
   - 实现 §4.4 错误码双向映射（`wt_app_code_to_h3` / `h3_code_to_wt_app`）、`CLOSE_WEBTRANSPORT_SESSION (0x2843)` 严格 UTF-8 / `<= 1024 B` / 关闭后追加数据校验、`DRAIN_WEBTRANSPORT_SESSION (0x78ae)`、连接错误终止隔离以及 64 槽直索引流快表。
 - 流解复用：`0x54`（WT 单向流）与 `0x41`（WT 双向流）读取 `session_id` 后直接绑定至连接槽位，后续数据**跳过 HTTP/3 帧层直通 `moqt` 热路径**；Datagram 剥离 `quarter_stream_id` 后直通。
 - **底层传输限制**：`moonquic` 尚未实现 draft-17 §4.4 要求的 QUIC `RESET_STREAM_AT` 传输参数与帧，流重置当前退回标准 QUIC `RESET_STREAM`。
@@ -221,19 +221,19 @@ flowchart TD
   2. 每请求独立双向流：`SUBSCRIBE` / `PUBLISH` / `FETCH` / `TRACK_STATUS` / `PUBLISH_NAMESPACE` / `SUBSCRIBE_NAMESPACE (0x50)` / `SUBSCRIBE_TRACKS (0x51)` 各占一条；响应（`SUBSCRIBE_OK` / `REQUEST_OK` / `REQUEST_ERROR`）不带 Request ID，`REQUEST_UPDATE` 消耗新 Request ID，两个方向独立关闭（FIN 表示完成，重置表示取消）；
   3. Subgroup / Fetch 单向数据流：`SUBGROUP_HEADER`（`0b0XX1XXXX`：`0x01` Properties、`0x06` Subgroup ID Mode、`0x08` End of Group、`0x20` Default Priority、`0x40` First Object）、带 Serialization Flags 的 `FETCH_HEADER (0x05)`、填充流 `0x132B3E28`；未知类型、模式 `0b11` 或取值 `>= 128` 以 `INVALID_STREAM_HEADER` 关闭；
   4. Object Datagram：`0x01` Properties、`0x02` End of Group、`0x04` Zero Object ID、`0x08` Default Priority、`0x20` Status；bit 4 或未知位以 `INVALID_STREAM_HEADER` 关闭；填充 Datagram `0x132B3E29` 直接丢弃。
-- **流式增量解码**：完整实现 `draft-23` §8.1 `vi64` 变长整数编解码（1..9 字节前导 `1` 计数编码，满 64 位无符号范围）与 §6.3 有界预 `SETUP` 请求流缓冲，直接从每个 `StreamData` 数据块交出零拷贝 `ObjectChunk` 分片，从不重组载荷（每条流最多复制 `max_object_properties + 64` 字节跨块对象头）。
+- **流式增量解码与令牌鉴权**：完整实现 `draft-23` §8.1 `vi64` 变长整数编解码（1..9 字节，满 64 位无符号范围）、`AUTHORIZATION_TOKEN` Token Alias 缓存状态机（`MAX_AUTH_TOKEN_CACHE_SIZE`、`0x13/0x14/0x16/0x17/0x18`）、`FILL_PARAMETERS (0x23)` 补帧流与 §6.3 有界预 `SETUP` 请求流缓冲，直接从每个 `StreamData` 数据块交出零拷贝 `ObjectChunk` 分片，从不重组载荷（每条流最多复制 `max_object_properties + 64` 字节跨块对象头）。
 
 ### 6.3 `loc` + `msf`（零解密媒体感知与标准会议目录）
 - **LOC Public Properties（`draft-ietf-moq-loc-05`）**：热路径只读扫描出 `LocFastMeta`，直接利用：
   - `0x09` `Video Frame Marking`（1..4 字节，RFC 9626 `I`/`D`/`B`/`TID`/`LID`/`TL0PICIDX`）驱动 **Level 1 轻度拥塞丢弃 `Discardable`/高 `TID` 帧** 与 **零黑屏关键帧切层**；
   - `0x0C` `Audio Level`（VAD + dBov）在 **不解密端到端加密（E2EE）载荷** 的前提下实现 Top-N 活跃发言人检测；
-  - `0x08` Timescale、`0x0D`/`0x0F` Video/Audio Config、`0x10` Timestamp、`0x11` Codec String 原字节透传。
+  - `0x08` Timescale、`0x0B` Immutable Properties、`0x0D`/`0x0F` Video/Audio Config、`0x10` Timestamp（`timestamp_us`）、`0x11` Codec String 原字节透传。
 - **两级拥塞裁剪（`PeerPacer`）**：
   - **Level 0（正常）**：按 `(EffectivePriority, GroupId DESC, ObjectId ASC)` 以 `16~24 KiB` 低水位喂给 `moonquic`，音频绝对优先；
   - **Level 1（轻度拥塞）**：跳过 `Discardable=1` / 高 `TID` 非参考帧，不阻塞当前 GOP、不花屏（若 Subgroup 流已打开则遵循 `draft-23` §11.3.2 重置旧流并续开 `FIRST_OBJECT=0` 新流）；
   - **Level 2（重度拥塞：新关键帧 Group 已至且旧 Group 滞后超限或队列达 `128 KiB`）**：立即对旧视频流发 `RESET_STREAM(DELIVERY_TIMEOUT)`，直接切至最新关键帧 Group `Object 0`。
-- **MSF Catalog（`draft-ietf-moq-msf-02`）**：支持独立目录（`version: "draft-02"`）与 `deltaUpdate` 操作（`add` / `remove` / `clone` / `update`）；房间聚合 `["lunacast", "v1", "room", room_id]` / `"catalog"` 轨道（JSON，`packaging: "loc"`，`renderGroup` 音画同步，`altGroup` 标识同一视频源的 Simulcast 清晰度轨道组，支持在 `Independent=1` 关键帧边界零黑屏切层）。
-- **一码多端 Wasm SDK（`wasm_sdk`，规划中 — Phase 6）**：直接复用 `moqt` + `loc` + `msf` 编译为 `wasm-gc`，通过 MoonBit `extern "js"` 薄绑定对接浏览器 `WebTransport` 与 `WebCodecs`，保持 SDK 源码全纯 `.mbt`。
+- **MSF Catalog（`draft-ietf-moq-msf-02`）**：支持独立目录（`version: "draft-02"`）、`MSF_COMPRESSION (0x78)` GZIP 压缩与 `deltaUpdate` 操作（`add` / `remove` / `clone` / `update`）；房间聚合 `["lunacast", "v1", "room", room_id]` / `"catalog"` 轨道（JSON，`packaging: "loc"`，`renderGroup` 音画同步，`altGroup` 标识同一视频源的 Simulcast 清晰度轨道组，支持在 `Independent=1` 关键帧边界零黑屏切层）。
+- **跨目标 Wasm-GC SDK（`wasm_sdk`，已完成）与零打包 `web/` Demo**：直接复用 `moqt` + `loc` + `msf` 与 500 ppm `SlewClock` / `SharedSyncPlayhead` / `LunaClient` 编译为零宿主导入 `foreign_library` 工件（`web/lunacast_wasm.wasm`，约 217 KiB，由 `scripts/build_web_wasm.sh` 生成），直驱 `web/` 浏览器经 WebTransport（自动拉取 `/certificate.sha256` + WebSocket `QMUX-v1` 降级）与 WebCodecs 运行。
 
 ---
 
@@ -266,7 +266,7 @@ LunaCast/
 │   ├── cid_reuseport.c               # Linux SO_ATTACH_REUSEPORT_EBPF 两级 CID 路由 + clang 自测
 │   ├── ebpf_attach_check.c           # Linux libbpf ELF/BTF 结构与真实 SO_ATTACH_REUSEPORT_EBPF 挂载验证器
 │   └── Makefile
-├── deploy/                           # 规划中 — Phase 6：生产部署编排清单
+├── deploy/                           # 已完成：生产部署编排清单（由 scripts/check_deploy_manifests.py 机器校验）
 │   ├── k8s/                          # hostNetwork + PDB + Graceful Drain 清单
 │   ├── systemd/                      # Linux 实体机 / VM 模板与内核 UDP 调优脚本
 │   └── windows/                      # MVP 后扩展槽位：Windows Server 服务模板
@@ -281,10 +281,10 @@ LunaCast/
 ├── driver/                           # 已完成：L0 读写分离 UDP 驱动、双向 mTLS 1.3、16B HMAC 代理信封、严格 CSPRNG、P-256 短期证书
 ├── cluster/                          # 已完成：Seam 5 ClusterDirectory (etcd / redis / gossip / standalone + HRW + HopLimit)
 ├── cascade/                          # 已完成：L2 32B Loopback TCP 直通 + 纯 MoonBit CID 路由器 + L3 Raw QUIC mTLS 级联
-├── server/                           # 已完成：双栈 ActivePeerConn (含 RENDEZVOUS_TIMEOUT)、WorkerRuntime、多进程监管器
+├── server/                           # 已完成：双栈 ActivePeerConn、JWT AuthVerifier、WebSocket QMUX-v1、DX/房间 HTTP + Webhook、L2/L3 容灾、监管器
 ├── testkit/                          # 已完成：可复用 Native QUIC/MOQT 测试客户端（与生产依赖闭包严格隔离）
-├── sfu/                              # 规划中 — Phase 6：L5 Room / JwtAuthPolicy / ActiveSpeaker / SimulcastSwitcher
-├── wasm_sdk/                         # 规划中 — Phase 6：浏览器端 Wasm 导出层 (复用 moqt + loc + msf)
+├── sfu/                              # 已完成：L5 Sans-I/O ActiveSpeaker / Dynacast / Allocator / SimulcastSwitcher / RoomManager (Native + Wasm)
+├── wasm_sdk/                         # 已完成：跨目标 Wasm-GC foreign_library SDK (LunaClient + SlewClock -> web/lunacast_wasm.wasm)
 ├── cmd/
 │   └── lunacast/                     # 已完成：统一单二进制入口 (--role=worker|router|standalone, --workers=N)
 ├── bench/
@@ -301,7 +301,7 @@ LunaCast/
 │   ├── bench_phase4_relay.sh         # 可复现 Phase 4 1 推 100 延迟、OS RSS 与零泄漏长稳压测脚本
 │   ├── bench_phase5_cluster.sh       # 可复现 Phase 5 4-Worker 强杀 + 端口迁移 + 百连接真实 QUIC RSS 压测脚本
 │   └── interop_phase5_imquic.sh      # 可复现 meetecho/imquic 跨栈 MOQT draft-23 互操作验证脚本
-└── web/                              # 规划中 — Phase 6：Chrome WebTransport + WebCodecs + lunacast_wasm 会议 Demo
+└── web/                              # 已完成：零打包 Chrome 会议 Demo，直接实例化 web/lunacast_wasm.wasm（WT + WS QMUX-v1 + WebCodecs）
 ```
 
 ---
@@ -317,4 +317,4 @@ LunaCast/
 | **Phase 3（已完成）** | `moqt/{wire,session}` (`draft-23`) + `loc` + `msf` + `.github/workflows/ci.yml` | 1. Native 与 Wasm-GC 构建和测试通过 `--deny-warn` 与 `moon fix`，并配备 Linux（`ubuntu-latest`）+ macOS（`macos-14`）GitHub Actions 自动化 CI ✅（Windows 预留扩展槽位）；<br>2. 数据读取器交出零拷贝 `#valtype ObjectChunk` 从不重组载荷，且 Phase 4 C 代码审计确认稳态转发 `0` 次 `moonbit_malloc` ✅；<br>3. 完整覆盖 `draft-23` §8.1 `vi64` Table 4 官方测试向量、10 万组变异线格式输入、2 万次会话操作（0 panic），并通过 `meetecho/imquic`（Raw QUIC 7/7 + WebTransport 7/7）与无头 Google Chrome 双跨栈 MOQT `draft-23` 互操作 ✅ |
 | **Phase 4（已完成）** | `relay`（`SlotMap` / `NamespaceTrie` / `TrackCache` / `PeerPacer` / `RelayEngine`）+ `bench/phase4_relay_bench` + `scripts/bench_phase4_relay.sh` | 1. 可复现 `scripts/bench_phase4_relay.sh`（Apple M4 Pro，1 推 100 $\times$ 4 KiB LOC 对象，单轮 30 万次投递）：**P50 `56.2~90.4 us`、P99 `158.2~183.0 us`**（优于 `< 1 ms` 门禁约 6 倍），零拷贝扇出吞吐 `33.8~52.8 Gbps`，稳态 C 热路径 **`0` 次 `moonbit_malloc`**；OS Max RSS 增量：纯 L4 态 **`5.89 KiB / peer`**、Sans-I/O 全栈 **`16.13 KiB / conn`**、真实活跃 UDP QUIC 全栈 **`~52~57 KiB / conn`**（严守 `< 64 KiB` 红线） ✅；<br>2. 20% 丢包慢端精确触发 Level 1（跳过 `Discardable`/高 `TID` 帧并按 §11.3.2 重置续开 Subgroup 流）与 Level 2（`RESET_STREAM(DELIVERY_TIMEOUT=0x2)`），严守 `128 KiB` 队列上限、音频 100% 存活、健康端 0 丢帧 ✅；<br>3. 54,000 个独立分配 4 KiB 帧经 $O(1)$ 侵入式 LRU 严守 64 MiB 上限（`66,947,136 B <= 67,108,864 B`），`soak-wallclock`（支持 `SOAK_SECONDS` 配至 1800s）验证动态连接轮转 + 拥塞重置 + 全量销毁后 `post_teardown_bytes = 0` ✅ |
 | **Phase 5（已完成）** | `cluster` + `cascade` + `server` + `testkit` + `cmd/lunacast` + `bench/lunacast_bench` + `bpf/{cid_reuseport.c,ebpf_attach_check.c}` + `scripts/*` | 1. **零 TOCTOU 纯 MoonBit 多核模式（`--workers=4 --dispatch=pure`）**：子进程自绑 `:0` 并经 `loop_op_worker_ready` 认证汇报、禁绝明文 CLI 密钥（`argv` 与 `.mbti` 零密钥暴露）、16B 全载荷 HMAC-SHA256 代理信封、Prometheus `0.0.4` `/metrics` 指标导出，并在**第 10 组中途 `SIGKILL (-9)` 强杀 Worker 3** 叠加 **18 次 UDP 源端口迁移**下 6/6 存活订阅端 `198` 对象零丢帧；100 条在线 UDP QUIC 会话常驻内存 **`~57 KiB / conn`**（严守 `< 64 KiB`） ✅；<br>2. **双跨栈 MOQT `draft-23` 实测互操作（`meetecho/imquic` C/`picoquic` + 无头 Chrome）**：**Raw QUIC 7/7 + WebTransport 7/7 全绿**，Subgroup/Datagram/WT-QUIC 桥接、4-Worker 推拉流、`TrackStatus(LARGEST_OBJECT)`、跨节点 `SUBSCRIBE_NAMESPACE` 服务发现及 Chrome `wt.draining` + `GOAWAY` 全部通过 ✅；<br>3. **集群目录、零私钥共享 mTLS、分离角色与 eBPF 验证器**：四种适配器（`etcd`、`Redis`、`StaticGossip` 64 槽防重放、`Standalone`）+ 3 节点 Raw QUIC 双向 mTLS 1.3 级联 + 分离 `--role=router`/`worker` + 19 包边界守卫在 Native（**131/131**）与 Wasm-GC（**84/84**）全绿且通过 `--deny-warn` 与 `moon fix` ✅；`bpf/ebpf_attach_check.c` 在 Linux CI 校验 ELF/BTF 结构并在 `CAP_BPF` 主机执行真实 `SO_ATTACH_REUSEPORT_EBPF` 4-Worker 内核分流校验 ✅ |
-| **Phase 6** | `sfu` + `wasm_sdk` + `web/` + `deploy/` | 1. 多 Chrome 标签页纯走 `WebCodecs + WebTransport + lunacast_wasm` 完成 MSF + LOC 实时会议；<br>2. 验证 LOC `Audio Level` 零解密活跃发言人检测与 `altGroup` 零黑屏切层 |
+| **Phase 6（已完成）** | `sfu` + `wasm_sdk`（`foreign_library` -> `web/lunacast_wasm.wasm`）+ `web/` + `deploy/{k8s,systemd,windows}` + 阶段 A/B 协议补齐、JWT 鉴权、DX/WebSocket `QMUX-v1`、L3 自动回退与房间管理/Webhook | 1. **21 包依赖边界守卫（10 Sans-I/O + 11 Native）**、`check_deploy_manifests.py`（8 个 K8s YAML + systemd + Windows CLI/环境变量契约、禁 `limits.cpu`、禁命令行密钥）、`--deny-warn`、`moon fmt`、`wc -l <= 1,000`、Native（**158/158**）与 Wasm-GC（**102/102**）全绿 ✅；<br>2. 无头 Chrome 三套件 E2E（`scripts/interop_phase2_chrome.sh`）通过 `WebAssembly.instantiateStreaming` 真实实例化约 217 KiB 零导入 `web/lunacast_wasm.wasm`，跑通 WebTransport + WebSocket `QMUX-v1` 跨传输扇出、Rendezvous 唤醒 MSF 房间目录解析、LOC-05 关键帧闭环与 500 ppm `SlewClock` 调度，且单测/E2E 覆盖 LOC 活跃发言人、Dynacast、`moonquic` 带宽分配、`altGroup` 切层、HS256/EdDSA/JWK JWT + Token Alias 缓存、3 节点 L3 自动回退与房间治理 + HMAC Webhook ✅ |

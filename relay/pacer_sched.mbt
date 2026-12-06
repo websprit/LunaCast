@@ -57,6 +57,8 @@ fn PeerPacer::find_oldest_video_group(
 ) -> (SubKey, UInt64)? {
   let mut best_sub : SubKey = { req_id: 0UL, track: TrackId::invalid(), }
   let mut best_group = 0xFFFF_FFFF_FFFF_FFFFUL
+  let mut best_sub_priority : Byte = b'\x00'
+  let mut best_opened_ms = 0xFFFF_FFFF_FFFF_FFFFUL
   let mut found = false
   // Overflow-safe 64-bit comparison for 75% pressure watermark.
   let high_pressure = self.queued_bytes.to_int64() * 4L >=
@@ -101,9 +103,26 @@ fn PeerPacer::find_oldest_video_group(
         continue
       }
     }
-    if !found || s.group_id < best_group {
+    // Cross-track victim selection: NEVER compare raw `group_id` across independent publishers!
+    // 1. Shed lowest-priority tracks first (higher numeric `sub_priority` = lower MOQT priority).
+    // 2. Within the same subscription, evict the oldest `group_id`.
+    // 3. Across equal-priority tracks, evict the stream with the earliest `opened_ms` (most lagged).
+    let better = if !found {
+      true
+    } else if s.sub_priority != best_sub_priority {
+      s.sub_priority > best_sub_priority
+    } else if s.sub == best_sub {
+      s.group_id < best_group
+    } else if s.opened_ms != best_opened_ms {
+      s.opened_ms < best_opened_ms
+    } else {
+      s.group_id < best_group
+    }
+    if better {
       best_sub = s.sub
       best_group = s.group_id
+      best_sub_priority = s.sub_priority
+      best_opened_ms = s.opened_ms
       found = true
     }
   }
@@ -223,11 +242,14 @@ pub fn PeerPacer::enqueue_routed(
       self.stale_dropped_cnt += 1UL
       return DroppedStaleGroup
     }
-    if is_keyframe &&
-      (!wm.has_keyframe || obj.group_id > wm.latest_keyframe_group) {
-      wm.has_keyframe = true
-      wm.latest_keyframe_group = obj.group_id
-      self.sweep_stale_video_groups(now_ms, true, route.sub, obj.group_id)
+    if is_keyframe {
+      // A new keyframe starts an independent decoding boundary: restore active TID to target.
+      wm.active_max_tid = wm.target_max_tid
+      if !wm.has_keyframe || obj.group_id > wm.latest_keyframe_group {
+        wm.has_keyframe = true
+        wm.latest_keyframe_group = obj.group_id
+        self.sweep_stale_video_groups(now_ms, true, route.sub, obj.group_id)
+      }
     }
   }
 
@@ -266,11 +288,12 @@ pub fn PeerPacer::enqueue_routed(
     }
   }
 
-  // Level 1: Mild congestion LOC shedding on first piece of non-keyframe video objects.
+  // Level 1: Mild congestion LOC shedding & RFC 9626 temporal-layer up-switch gating (`B=1`).
   if is_first &&
     route.kind == Video &&
     !is_keyframe &&
-    obj.status == @wire.obj_status_normal {
+    obj.status == @wire.obj_status_normal &&
+    obj.meta.has_video_marking() {
     let in_flight = if sidx >= 0 {
       self.streams[sidx].in_flight_bytes
     } else {
@@ -281,30 +304,51 @@ pub fn PeerPacer::enqueue_routed(
     let queue_half = self.queued_bytes.to_int64() * 2L >=
       self.max_pending_bytes.to_int64()
     let stream_full = in_flight >= self.stream_low_watermark
-    if (lag_exceeded || queue_half || stream_full) &&
-      obj.meta.has_video_marking() {
-      let droppable = obj.meta.is_discardable() ||
-        obj.meta.temporal_id() >= self.level1_drop_min_tid
-      if droppable {
-        // §11.3.2: Record subgroup gap so any open downstream stream resets before next object!
-        if obj.delivery == @wire.Subgroup {
-          if sidx >= 0 {
-            self.streams[sidx].gap_pending = true
-            self.streams[sidx].in_multi_chunk_obj = false
-          } else {
-            let st = self.get_or_create_stream(
-              route,
-              obj.group_id,
-              obj.subgroup_id,
-              obj.subgroup_end_of_group,
-              now_ms,
-            )
-            st.gap_pending = true
-          }
+    let congested = lag_exceeded || queue_half || stream_full
+    let tid = obj.meta.temporal_id()
+    // Recovery gate: once temporal layers were shed, NEVER admit higher TID frames until a
+    // keyframe or an RFC 9626 `base_layer_sync` (`B=1`) up-switch point arrives under calm load.
+    if !congested &&
+      wm.active_max_tid < wm.target_max_tid &&
+      obj.meta.base_layer_sync() {
+      wm.active_max_tid = wm.target_max_tid
+    }
+    let mut shed = false
+    if tid > wm.active_max_tid {
+      shed = true
+    } else if congested &&
+      (obj.meta.is_discardable() || tid >= self.level1_drop_min_tid) {
+      shed = true
+      if tid >= self.level1_drop_min_tid {
+        let lower_cap = if self.level1_drop_min_tid.to_int() > 0 {
+          (self.level1_drop_min_tid.to_int() - 1).to_byte()
+        } else {
+          b'\x00'
         }
-        self.l1_dropped_cnt += 1UL
-        return DroppedLevel1
+        if lower_cap < wm.active_max_tid {
+          wm.active_max_tid = lower_cap
+        }
       }
+    }
+    if shed {
+      // §11.3.2: Record subgroup gap so any open downstream stream resets before next object!
+      if obj.delivery == @wire.Subgroup {
+        if sidx >= 0 {
+          self.streams[sidx].gap_pending = true
+          self.streams[sidx].in_multi_chunk_obj = false
+        } else {
+          let st = self.get_or_create_stream(
+            route,
+            obj.group_id,
+            obj.subgroup_id,
+            obj.subgroup_end_of_group,
+            now_ms,
+          )
+          st.gap_pending = true
+        }
+      }
+      self.l1_dropped_cnt += 1UL
+      return DroppedLevel1
     }
   }
 

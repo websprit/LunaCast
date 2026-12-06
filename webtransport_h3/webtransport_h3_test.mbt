@@ -643,3 +643,75 @@ test "regression: WebTransport wire encoders reject non-client-bidi and >62-bit 
     assert_true(d_rejected)
   }
 }
+
+///|
+test "WebTransport draft-17 flow-control settings, capsules, forbidden capsules, and H3 GOAWAY" {
+  // max_sessions > 1 MUST advertise all 3 initial flow-control settings in server_init_streams.
+  let multi = @webtransport_h3.H3WebTransportServer::new(max_sessions=4UL)
+  let init = multi.server_init_streams()
+  assert_eq(init.length(), 3)
+  let ctrl_bytes = init[0]
+  assert_true(ctrl_bytes.length() > 16)
+
+  // H3 GOAWAY frame round-trip and monotonic non-increasing enforcement.
+  let srv = @webtransport_h3.H3WebTransportServer::new()
+  send_client_settings(srv)
+  ignore(srv.take_events())
+  let ga1 = @webtransport_h3.encode_h3_goaway_frame(16UL)
+  srv.on_stream_data(2UL, ga1, false)
+  let evs1 = srv.take_events()
+  assert_eq(evs1.length(), 1)
+  assert_true(evs1[0] is Http3Goaway(16UL))
+  let ga2 = @webtransport_h3.encode_h3_goaway_frame(20UL)
+  srv.on_stream_data(2UL, ga2, false)
+  assert_true(srv.is_closed())
+
+  // Valid WT_MAX_DATA capsule emits SessionMaxData; forbidden 0x190B4D3E closes connection.
+  let srv2 = @webtransport_h3.H3WebTransportServer::new()
+  send_client_settings(srv2)
+  let req = @http3.connect(
+    "https",
+    "localhost:4433",
+    "/moq",
+    "webtransport-h3",
+    [],
+  )
+  srv2.on_stream_data(0UL, req, false)
+  ignore(srv2.take_events())
+  assert_true(srv2.accept_session(0UL))
+  ignore(srv2.take_actions())
+  assert_true(srv2.send_wt_max_data(0UL, 65536UL))
+  assert_true(srv2.send_wt_max_streams(0UL, is_bidi=true, 32UL))
+  assert_eq(srv2.take_actions().length(), 2)
+
+  // Feed incoming WT_MAX_DATA (0x190B4D3D) capsule wrapped in H3 DATA frame.
+  let cap_buf = Buffer(capacity=32)
+  cap_buf.write_bytesview(@quic.encode(@webtransport_h3.capsule_wt_max_data)[:])
+  let v_bytes = @quic.encode(131072UL)
+  cap_buf.write_bytesview(@quic.encode(v_bytes.length().to_uint64())[:])
+  cap_buf.write_bytesview(v_bytes[:])
+  let cap_raw = cap_buf.to_bytes()
+  let h3_data = Buffer(capacity=32)
+  h3_data.write_bytesview(@quic.encode(0UL)[:])
+  h3_data.write_bytesview(@quic.encode(cap_raw.length().to_uint64())[:])
+  h3_data.write_bytesview(cap_raw[:])
+  srv2.on_stream_data(0UL, h3_data.to_bytes(), false)
+  let fc_evs = srv2.take_events()
+  assert_eq(fc_evs.length(), 1)
+  assert_true(fc_evs[0] is SessionMaxData(0UL, 131072UL))
+
+  // Feed forbidden WT_MAX_STREAM_DATA (0x190B4D3E) -> MUST close connection.
+  let bad_cap = Buffer(capacity=32)
+  bad_cap.write_bytesview(
+    @quic.encode(@webtransport_h3.capsule_wt_max_stream_data_forbidden)[:],
+  )
+  bad_cap.write_bytesview(@quic.encode(1UL)[:])
+  bad_cap.write_byte(b'\x00')
+  let bad_raw = bad_cap.to_bytes()
+  let bad_h3 = Buffer(capacity=32)
+  bad_h3.write_bytesview(@quic.encode(0UL)[:])
+  bad_h3.write_bytesview(@quic.encode(bad_raw.length().to_uint64())[:])
+  bad_h3.write_bytesview(bad_raw[:])
+  srv2.on_stream_data(0UL, bad_h3.to_bytes(), false)
+  assert_true(srv2.is_closed())
+}

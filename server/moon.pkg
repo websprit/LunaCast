@@ -7,6 +7,12 @@ import {
   "moonbitlang/async/io",
   "moonbitlang/async/process",
   "moonbitlang/async/socket",
+  "moonbitlang/async/websocket",
+  "moonbitstack/mooncred/jwk",
+  "moonbitstack/mooncred/jwt",
+  "moonbitstack/mooncrypt/hash/sha2",
+  "moonbitstack/mooncrypt/mac/hmac",
+  "moonbitstack/mooncrypt/sign/ed25519",
   "moonbitstack/moonhttp/header",
   "moonbitstack/moonquic/conn",
   "websprit/lunacast/cascade",
@@ -15,7 +21,9 @@ import {
   "websprit/lunacast/driver",
   "websprit/lunacast/moqt/session",
   "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/msf",
   "websprit/lunacast/relay",
+  "websprit/lunacast/sfu",
   "websprit/lunacast/webtransport_h3",
 }
 

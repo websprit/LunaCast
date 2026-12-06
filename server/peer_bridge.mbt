@@ -31,10 +31,11 @@ let upstream_pull_timeout_ms : UInt64 = 10_000UL
 /// Discriminated lifecycle tag for every active bidirectional MOQT request stream on a peer.
 priv enum SubStreamKind {
   SubSubscribe(UInt64)
-  SubTracks(UInt64)
+  SubTracks(UInt64, @wire.TrackNamespace)
   SubNamespace(UInt64, @wire.TrackNamespace)
   PubTrack(@wire.FullTrackName, UInt64)
   PubNamespace(@wire.TrackNamespace)
+  UpstreamSub(@relay.TrackId, @wire.FullTrackName, UInt64)
 }
 
 ///|
@@ -61,13 +62,19 @@ priv struct UpstreamPull {
   track_id : @relay.TrackId
   track : @wire.FullTrackName
   deadline_ms : UInt64
-  waiters : Array[(@relay.PeerId, UInt64, UInt64, UInt64)]
+  /// `(peer_id, stream_id, req_id, tx_alias, include_properties)`
+  waiters : Array[(@relay.PeerId, UInt64, UInt64, UInt64, Bool)]
 }
 
 ///|
 priv struct ActivePeerConn {
   peer_id : @relay.PeerId
   is_mesh : Bool
+  auth : AuthVerifier
+  mut last_claims : AuthClaims?
+  mut max_bitrate_bps : Int64
+  mut rate_tokens_bytes : Int64
+  mut rate_last_ms : UInt64
   allowed_origins : Array[String]
   require_origin : Bool
   mut is_wt : Bool
@@ -82,6 +89,8 @@ priv struct ActivePeerConn {
   req_streams : Array[(UInt64, SubStreamKind)]
   /// Active upstream `SUBSCRIBE` pulls initiated by Relay toward a `PublishNamespace` publisher.
   upstream_pulls : Array[UpstreamPull]
+  /// Active upstream `FETCH` proxies forwarding objects on local `CacheMiss` (§3.2.3).
+  upstream_fetches : Array[UpstreamFetchProxy]
   /// Bounded list of downstream `SUBSCRIBE` requests waiting under `RENDEZVOUS_TIMEOUT` (§9.19.6)
   /// or asynchronous L2/L3 cascade pull setup.
   pending_rendezvous : Array[PendingRendezvous]
@@ -99,12 +108,18 @@ priv struct ActivePeerConn {
 fn ActivePeerConn::new(
   peer_id : @relay.PeerId,
   is_mesh~ : Bool = false,
+  auth~ : AuthVerifier = AuthVerifier::new(),
   allowed_origins~ : Array[String] = [],
   require_origin~ : Bool = false,
 ) -> ActivePeerConn {
   {
     peer_id,
     is_mesh,
+    auth,
+    last_claims: None,
+    max_bitrate_bps: 0L,
+    rate_tokens_bytes: 0L,
+    rate_last_ms: 0UL,
     allowed_origins,
     require_origin,
     is_wt: false,
@@ -123,6 +138,7 @@ fn ActivePeerConn::new(
     out_uni: [],
     req_streams: [],
     upstream_pulls: [],
+    upstream_fetches: [],
     pending_rendezvous: [],
     published_prefixes: [],
     published_tracks: [],
@@ -332,13 +348,42 @@ fn ActivePeerConn::pump_media_out(
     }
   }
 
-  // 2. Pull zero-alloc `PacerOp`s from `RelayEngine` and emit onto QUIC / WebTransport!
+  // 2. Enforce optional JWT `rate` token-bucket cap before pumping media onto QUIC.
+  if self.max_bitrate_bps > 0L {
+    let bytes_per_sec = self.max_bitrate_bps / 8L
+    let burst = if bytes_per_sec / 4L > 4096L {
+      bytes_per_sec / 4L
+    } else {
+      4096L
+    }
+    if self.rate_last_ms == 0UL {
+      self.rate_tokens_bytes = burst
+      self.rate_last_ms = now_ms
+    } else if now_ms > self.rate_last_ms {
+      let dt = (now_ms - self.rate_last_ms).reinterpret_as_int64()
+      let refill = bytes_per_sec * dt / 1000L
+      let next_tok = self.rate_tokens_bytes + refill
+      self.rate_tokens_bytes = if next_tok > burst { burst } else { next_tok }
+      self.rate_last_ms = now_ms
+    }
+    if self.rate_tokens_bytes <= 0L {
+      return
+    }
+  }
+
+  // 3. Pull zero-alloc `PacerOp`s from `RelayEngine` and emit onto QUIC / WebTransport!
   let mut ops = 0
   while ops < 64 {
+    if self.max_bitrate_bps > 0L && self.rate_tokens_bytes <= 0L {
+      break
+    }
     match relay.poll_peer_next(self.peer_id, now_ms) {
       Idle => break
       SendDatagram(dg_view) => {
         ops += 1
+        if self.max_bitrate_bps > 0L {
+          self.rate_tokens_bytes -= dg_view.length().to_int64()
+        }
         if self.is_wt {
           if self.wt_session_id is Some(wsid) &&
             (Some(@webtransport_h3.encode_datagram(wsid, dg_view)) catch {
@@ -392,6 +437,9 @@ fn ActivePeerConn::pump_media_out(
         }
         let slot = self.out_uni[slot_idx]
         let total_w = prefix.length() + payload.length()
+        if self.max_bitrate_bps > 0L {
+          self.rate_tokens_bytes -= total_w.to_int64()
+        }
         if prefix.length() > 0 && payload.length() > 0 {
           self.tx_scratch.reset()
           self.tx_scratch.write_bytesview(prefix)
@@ -458,44 +506,109 @@ fn ActivePeerConn::send_graceful_drain(
 }
 
 ///|
-fn bytes_contains(haystack : BytesView, needle : BytesView) -> Bool {
-  let n = needle.length()
-  if n == 0 {
-    return true
-  }
-  if haystack.length() < n {
-    return false
-  }
-  let limit = haystack.length() - n
-  for i = 0; i <= limit; i = i + 1 {
-    let mut matched = true
-    for j = 0; j < n; j = j + 1 {
-      if haystack.unsafe_get(i + j) != needle.unsafe_get(j) {
-        matched = false
-        break
+priv enum WtProtocolOffer {
+  Matched
+  Omitted
+  Mismatch
+}
+
+///|
+/// Strict RFC 9651 Structured Field List of Strings matcher for `wt-available-protocols`.
+/// Accepts quoted string items (e.g. `"moqt-23", "other";foo=1`), handles `\"` / `\\` escapes,
+/// and never falsely matches substrings like `"moqt-230"`.
+fn sf_list_contains_string(raw : BytesView, target : BytesView) -> Bool {
+  let n = raw.length()
+  let mut i = 0
+  while i < n {
+    // Skip OWS (SP / HTAB) and empty comma separators.
+    while i < n &&
+          (
+            raw.unsafe_get(i) == b' ' ||
+            raw.unsafe_get(i) == b'\t' ||
+            raw.unsafe_get(i) == b','
+          ) {
+      i += 1
+    }
+    if i >= n {
+      break
+    }
+    if raw.unsafe_get(i) == b'"' {
+      i += 1
+      let buf = Buffer(capacity=target.length() + 4)
+      let mut closed = false
+      while i < n {
+        let c = raw.unsafe_get(i)
+        if c == b'\\' && i + 1 < n {
+          buf.write_byte(raw.unsafe_get(i + 1))
+          i += 2
+        } else if c == b'"' {
+          i += 1
+          closed = true
+          break
+        } else {
+          buf.write_byte(c)
+          i += 1
+        }
+      }
+      if closed {
+        let item = buf.to_bytes()
+        if item.length() == target.length() {
+          let mut eq = true
+          for j = 0; j < target.length(); j = j + 1 {
+            if item.unsafe_get(j) != target.unsafe_get(j) {
+              eq = false
+              break
+            }
+          }
+          if eq {
+            return true
+          }
+        }
       }
     }
-    if matched {
-      return true
+    // Skip optional RFC 9651 parameters (`;k=v`) or non-string member until next comma.
+    let mut in_quotes = false
+    while i < n {
+      let c = raw.unsafe_get(i)
+      if in_quotes {
+        if c == b'\\' && i + 1 < n {
+          i += 2
+          continue
+        }
+        if c == b'"' {
+          in_quotes = false
+        }
+      } else if c == b'"' {
+        in_quotes = true
+      } else if c == b',' {
+        i += 1
+        break
+      }
+      i += 1
     }
   }
   false
 }
 
 ///|
-/// Check whether WebTransport `wt-available-protocols` header (if present) includes `"moqt-23"`.
-fn wt_client_offers_moqt23(headers : ArrayView[@header.Header]) -> Bool {
+/// Inspect WebTransport `wt-available-protocols` header (draft-ietf-webtrans-http3-17 §3.3).
+fn wt_check_protocol_offer(
+  headers : ArrayView[@header.Header],
+) -> WtProtocolOffer {
   let mut saw_header = false
   for h in headers {
     if h.name == b"wt-available-protocols" {
       saw_header = true
-      if bytes_contains(h.value[:], b"moqt-23"[:]) {
-        return true
+      if sf_list_contains_string(h.value[:], b"moqt-23"[:]) {
+        return Matched
       }
     }
   }
-  // If header omitted (legacy/interop client), accept by default and advertise `"moqt-23"`.
-  !saw_header
+  if saw_header {
+    Mismatch
+  } else {
+    Omitted
+  }
 }
 
 ///|
@@ -555,120 +668,6 @@ fn ActivePeerConn::remove_published_prefix(
       return
     }
     i += 1
-  }
-}
-
-///|
-fn deliver_ns_notify_to_peer(
-  note : @relay.NamespaceNotify,
-  now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
-) -> Unit {
-  match note {
-    @relay.Announced(peer~, request_id~, suffix~) =>
-      if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
-        for entry in target_conn.req_streams {
-          if entry.1 is SubNamespace(rid, _) && rid == request_id {
-            ignore(
-              target_conn.moqt.send_namespace_msg(
-                entry.0,
-                @wire.ControlMsg::Namespace(suffix~, params=[]),
-              ),
-            )
-            target_conn.flush_moqt(target_sess, now_us)
-            break
-          }
-        }
-      }
-    @relay.Done(peer~, request_id~, suffix~) =>
-      if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
-        for entry in target_conn.req_streams {
-          if entry.1 is SubNamespace(rid, _) && rid == request_id {
-            ignore(
-              target_conn.moqt.send_namespace_msg(
-                entry.0,
-                @wire.ControlMsg::NamespaceDone(suffix~),
-              ),
-            )
-            target_conn.flush_moqt(target_sess, now_us)
-            break
-          }
-        }
-      }
-  }
-}
-
-///|
-/// Public helper routing `RelayEngine::DownstreamControl` (`PublishDone` & `InitiatePublish`)
-/// to the target peer's `MoqtSession` and flushing QUIC output.
-fn deliver_downstream_ctrl_to_peer(
-  dc : @relay.DownstreamControl,
-  now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
-) -> Unit {
-  match dc {
-    @relay.PublishDone(peer~, req_id~, status_code~, stream_count~, reason~) =>
-      if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
-        for entry in target_conn.req_streams {
-          if entry.1 is SubSubscribe(rid) && rid == req_id {
-            ignore(
-              target_conn.moqt.send_publish_done(
-                entry.0,
-                status_code,
-                stream_count,
-                reason~,
-              ),
-            )
-            target_conn.flush_moqt(target_sess, now_us)
-            break
-          }
-        }
-      }
-    @relay.InitiatePublish(
-      peer~,
-      subscribe_tracks_req_id~,
-      sub_req_id~,
-      track~,
-      tx_alias~,
-      largest~,
-    ) =>
-      if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
-        if target_conn.req_streams.length() >= max_req_streams_per_conn {
-          return
-        }
-        if target_conn.open_app_bidi_stream(target_sess) is Some(srv_bsid) {
-          let params : Array[@wire.MessageParam] = [
-            {
-              ptype: @wire.param_subscribe_tracks_id,
-              value: @wire.VarInt(subscribe_tracks_req_id),
-            },
-          ]
-          if largest is Some((lg, lo)) {
-            params.push({
-              ptype: @wire.param_largest_object,
-              value: @wire.Loc({ group: lg, object: lo, }),
-            })
-          }
-          let wire_rid = target_conn.moqt.next_request_id()
-          let pub_msg = @wire.ControlMsg::Publish(
-            request_id=wire_rid,
-            track~,
-            track_alias=tx_alias,
-            params~,
-            track_properties=[],
-          )
-          if target_conn.moqt.send_request(srv_bsid, pub_msg) {
-            target_conn.req_streams.push((srv_bsid, SubSubscribe(sub_req_id)))
-            target_conn.flush_moqt(target_sess, now_us)
-          }
-        }
-      }
   }
 }
 
@@ -755,14 +754,18 @@ fn ActivePeerConn::on_quic_session_wake(
   }
 
   let ingest_chunk = fn(ch : @wire.ObjectChunk) -> Unit {
-    ignore(
-      relay.on_object_chunk(
-        self.peer_id,
-        ch,
-        now_ms,
-        on_ingested=on_object_ingested,
-      ),
-    )
+    if ch.delivery == @wire.Fetch {
+      self.forward_upstream_fetch_chunk(ch, find_conn_by_peer)
+    } else {
+      ignore(
+        relay.on_object_chunk(
+          self.peer_id,
+          ch,
+          now_ms,
+          on_ingested=on_object_ingested,
+        ),
+      )
+    }
   }
 
   let on_sg_hdr = fn(hdr : @wire.SubgroupHeader) -> Unit {
@@ -841,18 +844,23 @@ fn ActivePeerConn::on_quic_session_wake(
     for wev in wt_srv.take_events() {
       match wev {
         @webtransport_h3.WtEvent::SessionRequest(req) =>
-          if !wt_client_offers_moqt23(req.headers[:]) {
-            ignore(wt_srv.reject_session(req.session_id, status="406"))
-            self.flush_wt(sess, now_us)
-          } else {
-            // RFC 8941 String structured header (`draft-ietf-webtrans-http3-17` §3.3).
-            let extra : Array[@header.Header] = [
-              @header.Header::of("wt-protocol", "\"moqt-23\""),
-            ]
-            if wt_srv.accept_session(req.session_id, extra_headers=extra) {
-              self.wt_session_id = Some(req.session_id)
+          match wt_check_protocol_offer(req.headers[:]) {
+            Mismatch => {
+              ignore(wt_srv.reject_session(req.session_id, status="406"))
               self.flush_wt(sess, now_us)
-              self.send_server_setup(sess, local_node)
+            }
+            offer => {
+              // RFC 9651 / draft-17 §3.3: only echo `wt-protocol` when client sent `wt-available-protocols`.
+              let extra : Array[@header.Header] = if offer is Matched {
+                [@header.Header::of("wt-protocol", "\"moqt-23\"")]
+              } else {
+                []
+              }
+              if wt_srv.accept_session(req.session_id, extra_headers=extra) {
+                self.wt_session_id = Some(req.session_id)
+                self.flush_wt(sess, now_us)
+                self.send_server_setup(sess, local_node)
+              }
             }
           }
         @webtransport_h3.WtEvent::ClientUniData(_wsid, sid, view, fin) =>

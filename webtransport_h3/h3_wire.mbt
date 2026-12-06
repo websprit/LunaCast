@@ -298,7 +298,6 @@ fn decode_settings_strict(
     if (
         k == setting_enable_connect_protocol ||
         k == setting_h3_datagram ||
-        k == setting_wt_enabled ||
         k == setting_enable_webtransport_draft02
       ) &&
       v > 1UL {
@@ -307,6 +306,36 @@ fn decode_settings_strict(
     pairs.push((k, v))
   }
   Ok(pairs)
+}
+
+///|
+/// Encode an HTTP/3 `GOAWAY (0x07)` frame for transmission on the server control stream.
+pub fn encode_h3_goaway_frame(id : UInt64) -> Bytes raise WtWireError {
+  if id > MAX_VARINT {
+    raise InvalidSessionId(id)
+  }
+  let payload = @quic.encode(id)
+  let buf = Buffer(capacity=2 + payload.length())
+  buf.write_bytesview(@quic.encode(h3_frame_goaway)[:])
+  buf.write_bytesview(@quic.encode(payload.length().to_uint64())[:])
+  buf.write_bytesview(payload[:])
+  buf.to_bytes()
+}
+
+///|
+/// Encode a single-varint WebTransport flow-control capsule wrapped in an HTTP/3 `DATA` frame.
+fn encode_wt_varint_capsule_frame(ctype : UInt64, val : UInt64) -> Bytes {
+  let payload = @quic.encode(val)
+  let cap = Buffer(capacity=16)
+  cap.write_bytesview(@quic.encode(ctype)[:])
+  cap.write_bytesview(@quic.encode(payload.length().to_uint64())[:])
+  cap.write_bytesview(payload[:])
+  let cap_bytes = cap.to_bytes()
+  let frame = Buffer(capacity=cap_bytes.length() + 4)
+  frame.write_bytesview(@quic.encode(h3_frame_data)[:])
+  frame.write_bytesview(@quic.encode(cap_bytes.length().to_uint64())[:])
+  frame.write_bytesview(cap_bytes[:])
+  frame.to_bytes()
 }
 
 ///|
@@ -378,7 +407,10 @@ fn H3WebTransportServer::feed_control_bytes(
         } else if k == setting_h3_datagram {
           dgram = v == 1UL
         } else if k == setting_wt_enabled {
-          wt_en = v == 1UL
+          wt_en = v >= 1UL
+          if v > wt_max {
+            wt_max = v
+          }
         } else if k == setting_enable_webtransport_draft02 {
           if v == 1UL {
             draft02 = true
@@ -414,6 +446,23 @@ fn H3WebTransportServer::feed_control_bytes(
         h3_frame_unexpected, "duplicate SETTINGS frame on HTTP/3 control stream",
       )
       return
+    } else if ftype == h3_frame_goaway {
+      match @quic.decode(payload_view) {
+        Some((gid, glen)) if glen == payload_view.length() => {
+          if self.peer_goaway_id is Some(prev) && gid > prev {
+            self.fail_conn(
+              h3_id_error, "HTTP/3 GOAWAY identifier increased beyond previous value",
+            )
+            return
+          }
+          self.peer_goaway_id = Some(gid)
+          self.push_event(Http3Goaway(gid))
+        }
+        _ => {
+          self.fail_conn(h3_frame_error, "malformed HTTP/3 GOAWAY frame")
+          return
+        }
+      }
     }
   }
   if off > 0 {

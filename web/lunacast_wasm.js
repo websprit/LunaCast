@@ -1,0 +1,408 @@
+// Thin JS loader & binary TLV bridge for the MoonBit `wasm-gc` artifact (`web/lunacast_wasm.wasm`).
+// Built from `wasm_sdk/` (`moqt/wire` + `moqt/session` + `loc` + `msf` + `SlewClock`).
+// Zero third-party dependencies; requires zero host imports.
+
+const te = new TextEncoder();
+const td = new TextDecoder();
+
+function readU16LE(u8, off) {
+  return u8[off] | (u8[off + 1] << 8);
+}
+
+function readU32LE(u8, off) {
+  return (
+    (u8[off] |
+      (u8[off + 1] << 8) |
+      (u8[off + 2] << 16) |
+      (u8[off + 3] << 24)) >>>
+    0
+  );
+}
+
+function readU64LE(u8, off) {
+  const lo = BigInt(readU32LE(u8, off));
+  const hi = BigInt(readU32LE(u8, off + 4));
+  return lo | (hi << 32n);
+}
+
+function readI64LE(u8, off) {
+  const u = readU64LE(u8, off);
+  return u >= 0x8000000000000000n ? u - 0x10000000000000000n : u;
+}
+
+function encodeTrackNameLE(nsParts, trackName) {
+  const encodedParts = nsParts.map((p) => (typeof p === "string" ? te.encode(p) : p));
+  const nameBytes = typeof trackName === "string" ? te.encode(trackName) : trackName;
+  let total = 2 + 2 + nameBytes.length;
+  for (const p of encodedParts) total += 2 + p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  out[off++] = encodedParts.length & 0xff;
+  out[off++] = (encodedParts.length >> 8) & 0xff;
+  for (const p of encodedParts) {
+    out[off++] = p.length & 0xff;
+    out[off++] = (p.length >> 8) & 0xff;
+    out.set(p, off);
+    off += p.length;
+  }
+  out[off++] = nameBytes.length & 0xff;
+  out[off++] = (nameBytes.length >> 8) & 0xff;
+  out.set(nameBytes, off);
+  return out;
+}
+
+function decodeTrackNameLE(u8, off) {
+  const nsCount = readU16LE(u8, off);
+  off += 2;
+  const namespace = [];
+  for (let i = 0; i < nsCount; i++) {
+    const slen = readU16LE(u8, off);
+    off += 2;
+    namespace.push(td.decode(u8.subarray(off, off + slen)));
+    off += slen;
+  }
+  const nlen = readU16LE(u8, off);
+  off += 2;
+  const name = td.decode(u8.subarray(off, off + nlen));
+  off += nlen;
+  return { track: { namespace, name }, nextOff: off };
+}
+
+function decodeActionsTLV(u8) {
+  if (u8.length < 4) return [];
+  const count = readU32LE(u8, 0);
+  let off = 4;
+  const actions = [];
+  for (let i = 0; i < count && off < u8.length; i++) {
+    const tag = u8[off++];
+    if (tag === 1) {
+      const len = readU32LE(u8, off); off += 4;
+      const data = u8.slice(off, off + len); off += len;
+      actions.push({ type: "OpenControlStream", data });
+    } else if (tag === 2) {
+      const streamId = readU64LE(u8, off); off += 8;
+      const fin = u8[off++] !== 0;
+      const len = readU32LE(u8, off); off += 4;
+      const data = u8.slice(off, off + len); off += len;
+      actions.push({ type: "WriteStream", streamId, fin, data });
+    } else if (tag === 3) {
+      const fin = u8[off++] !== 0;
+      const len = readU32LE(u8, off); off += 4;
+      const data = u8.slice(off, off + len); off += len;
+      actions.push({ type: "OpenUniDataStream", fin, data });
+    } else if (tag === 4) {
+      const streamId = readU64LE(u8, off); off += 8;
+      const code = readU64LE(u8, off); off += 8;
+      actions.push({ type: "ResetStream", streamId, code });
+    } else if (tag === 5) {
+      const streamId = readU64LE(u8, off); off += 8;
+      const code = readU64LE(u8, off); off += 8;
+      actions.push({ type: "StopSending", streamId, code });
+    } else if (tag === 6) {
+      const code = readU64LE(u8, off); off += 8;
+      const len = readU32LE(u8, off); off += 4;
+      const reason = td.decode(u8.subarray(off, off + len)); off += len;
+      actions.push({ type: "CloseSession", code, reason });
+    } else {
+      break;
+    }
+  }
+  return actions;
+}
+
+function decodeEventsTLV(u8) {
+  if (u8.length < 4) return [];
+  const count = readU32LE(u8, 0);
+  let off = 4;
+  const events = [];
+  for (let i = 0; i < count && off < u8.length; i++) {
+    const tag = u8[off++];
+    if (tag === 1) {
+      events.push({ type: "Connected" });
+    } else if (tag === 2) {
+      const streamId = readU64LE(u8, off); off += 8;
+      events.push({ type: "PublishAccepted", streamId });
+    } else if (tag === 3) {
+      const streamId = readU64LE(u8, off); off += 8;
+      const trackAlias = readU64LE(u8, off); off += 8;
+      events.push({ type: "SubscribeAccepted", streamId, trackAlias });
+    } else if (tag === 4) {
+      const streamId = readU64LE(u8, off); off += 8;
+      const code = readU64LE(u8, off); off += 8;
+      const len = readU32LE(u8, off); off += 4;
+      const reason = td.decode(u8.subarray(off, off + len)); off += len;
+      events.push({ type: "RequestRejected", streamId, code, reason });
+    } else if (tag === 5) {
+      const len = readU32LE(u8, off); off += 4;
+      const jsonText = td.decode(u8.subarray(off, off + len)); off += len;
+      events.push({ type: "CatalogUpdated", tracks: JSON.parse(jsonText) });
+    } else if (tag === 6) {
+      const { track, nextOff } = decodeTrackNameLE(u8, off);
+      off = nextOff;
+      const groupId = readU64LE(u8, off); off += 8;
+      const subgroupId = readU64LE(u8, off); off += 8;
+      const objectId = readU64LE(u8, off); off += 8;
+      const flags = u8[off++];
+      const audioDbovRaw = u8[off++];
+      const timestampUs = readI64LE(u8, off); off += 8;
+      const schedVal1 = readI64LE(u8, off); off += 8;
+      const schedVal2 = readI64LE(u8, off); off += 8;
+      const payLen = readU32LE(u8, off); off += 4;
+      const payload = u8.slice(off, off + payLen); off += payLen;
+      const isKeyframe = (flags & 1) !== 0;
+      const audioLevelDbov = (flags & 2) !== 0 ? audioDbovRaw : null;
+      const schedule =
+        (flags & 4) !== 0
+          ? { kind: "DropLate", lateByUs: schedVal1 }
+          : { kind: "RenderAt", presentAtUs: schedVal1, delayUs: schedVal2 };
+      events.push({
+        type: "MediaFrame",
+        track,
+        groupId,
+        subgroupId,
+        objectId,
+        isKeyframe,
+        audioLevelDbov,
+        timestampUs,
+        schedule,
+        payload,
+      });
+    } else if (tag === 7) {
+      const timeoutMs = readU64LE(u8, off); off += 8;
+      const len = readU32LE(u8, off); off += 4;
+      const newSessionUri = td.decode(u8.subarray(off, off + len)); off += len;
+      events.push({ type: "Goaway", timeoutMs, newSessionUri });
+    } else {
+      break;
+    }
+  }
+  return events;
+}
+
+export class WasmLunaModule {
+  constructor(exports) {
+    this.e = exports;
+  }
+
+  stageIn(bytes) {
+    const u8 = typeof bytes === "string" ? te.encode(bytes) : bytes;
+    this.e.lunacast_in_reset();
+    const len = u8.length;
+    let off = 0;
+    while (off + 4 <= len) {
+      const word =
+        (u8[off] | (u8[off + 1] << 8) | (u8[off + 2] << 16) | (u8[off + 3] << 24)) >>> 0;
+      this.e.lunacast_in_push_u32(word, 4);
+      off += 4;
+    }
+    if (off < len) {
+      const rem = len - off;
+      let word = 0;
+      for (let i = 0; i < rem; i++) word |= u8[off + i] << (i * 8);
+      this.e.lunacast_in_push_u32(word >>> 0, rem);
+    }
+  }
+
+  readOut() {
+    const len = this.e.lunacast_out_len();
+    const out = new Uint8Array(len);
+    let off = 0;
+    while (off < len) {
+      const word = this.e.lunacast_out_read_u32(off) >>> 0;
+      const take = Math.min(4, len - off);
+      for (let i = 0; i < take; i++) {
+        out[off + i] = (word >>> (i * 8)) & 0xff;
+      }
+      off += take;
+    }
+    return out;
+  }
+
+  createClient({ transport = "webtransport", authJwt = "", targetBufferMs = 60 } = {}) {
+    this.stageIn(authJwt ? te.encode(authJwt) : new Uint8Array(0));
+    const kind = transport === "quic" ? 1 : 0;
+    const handle = this.e.lunacast_client_new(kind, targetBufferMs | 0);
+    if (handle < 0) throw new Error("WasmLunaModule: client handle table exhausted");
+    return new WasmLunaClient(this, handle);
+  }
+}
+
+export class WasmLunaClient {
+  constructor(mod, handle) {
+    this.mod = mod;
+    this.handle = handle;
+    this.closed = false;
+  }
+
+  _ensureOpen() {
+    if (this.closed) throw new Error("WasmLunaClient is closed");
+  }
+
+  rotateJwt(newJwt) {
+    this._ensureOpen();
+    this.mod.stageIn(newJwt ? te.encode(newJwt) : new Uint8Array(0));
+    return this.mod.e.lunacast_client_rotate_jwt(this.handle) === 1;
+  }
+
+  startHandshake() {
+    this._ensureOpen();
+    const n = this.mod.e.lunacast_client_start_handshake(this.handle);
+    if (n < 0) throw new Error("lunacast_client_start_handshake failed");
+    return this.mod.readOut();
+  }
+
+  publishTrack(nsParts, trackName, trackAlias = 0n) {
+    this._ensureOpen();
+    this.mod.stageIn(encodeTrackNameLE(nsParts, trackName));
+    const sid = this.mod.e.lunacast_client_publish_track(this.handle, BigInt(trackAlias));
+    if (sid < 0n) throw new Error("lunacast_client_publish_track rejected");
+    return sid;
+  }
+
+  subscribeTrack(nsParts, trackName, { paused = false, rendezvousMs = 3000 } = {}) {
+    this._ensureOpen();
+    this.mod.stageIn(encodeTrackNameLE(nsParts, trackName));
+    const sid = this.mod.e.lunacast_client_subscribe_track(
+      this.handle,
+      paused ? 1 : 0,
+      rendezvousMs | 0,
+    );
+    if (sid < 0n) throw new Error("lunacast_client_subscribe_track rejected");
+    return sid;
+  }
+
+  subscribeRoomCatalog(roomId) {
+    this._ensureOpen();
+    this.mod.stageIn(te.encode(roomId));
+    const sid = this.mod.e.lunacast_client_subscribe_room_catalog(this.handle);
+    if (sid < 0n) throw new Error("lunacast_client_subscribe_room_catalog rejected");
+    return sid;
+  }
+
+  updatePause(streamId, paused, requestKeyframe = false) {
+    this._ensureOpen();
+    return (
+      this.mod.e.lunacast_client_update_pause(
+        this.handle,
+        BigInt(streamId),
+        paused ? 1 : 0,
+        requestKeyframe ? 1 : 0,
+      ) === 1
+    );
+  }
+
+  publishLocFrame({
+    trackAlias = 0n,
+    groupId,
+    objectId,
+    payload,
+    timestampUs = 0n,
+    isKeyframe = false,
+    endOfGroup = true,
+    priority = 0x80,
+    audioLevelDbov = null,
+  }) {
+    this._ensureOpen();
+    this.mod.stageIn(payload);
+    let flags = 0;
+    if (isKeyframe) flags |= 1;
+    if (endOfGroup) flags |= 2;
+    if (audioLevelDbov !== null && audioLevelDbov !== undefined) flags |= 4;
+    const len = this.mod.e.lunacast_client_publish_loc_frame(
+      this.handle,
+      BigInt(trackAlias),
+      BigInt(groupId),
+      BigInt(objectId),
+      BigInt(Math.max(0, Math.floor(Number(timestampUs)))),
+      flags,
+      priority & 0xff,
+      audioLevelDbov !== null && audioLevelDbov !== undefined ? audioLevelDbov & 0xff : 0,
+    );
+    if (len < 0) throw new Error("lunacast_client_publish_loc_frame failed");
+    return this.mod.readOut();
+  }
+
+  onBidiData(streamId, bytes, fin = false) {
+    this._ensureOpen();
+    this.mod.stageIn(bytes);
+    this.mod.e.lunacast_client_on_bidi_data(this.handle, BigInt(streamId), fin ? 1 : 0);
+  }
+
+  onUniData(streamId, bytes, fin = false, nowLocalUs = 0n) {
+    this._ensureOpen();
+    this.mod.stageIn(bytes);
+    this.mod.e.lunacast_client_on_uni_data(
+      this.handle,
+      BigInt(streamId),
+      fin ? 1 : 0,
+      BigInt(Math.floor(Number(nowLocalUs))),
+    );
+  }
+
+  onDatagram(bytes, nowLocalUs = 0n) {
+    this._ensureOpen();
+    this.mod.stageIn(bytes);
+    this.mod.e.lunacast_client_on_datagram(
+      this.handle,
+      BigInt(Math.floor(Number(nowLocalUs))),
+    );
+  }
+
+  pollActions() {
+    this._ensureOpen();
+    const n = this.mod.e.lunacast_client_poll_actions(this.handle);
+    if (n <= 0) return [];
+    return decodeActionsTLV(this.mod.readOut());
+  }
+
+  pollEvents() {
+    this._ensureOpen();
+    const n = this.mod.e.lunacast_client_poll_events(this.handle);
+    if (n <= 0) return [];
+    return decodeEventsTLV(this.mod.readOut());
+  }
+
+  clockOffsetUs() {
+    this._ensureOpen();
+    return this.mod.e.lunacast_client_clock_offset_us(this.handle);
+  }
+
+  close() {
+    if (!this.closed) {
+      this.closed = true;
+      this.mod.e.lunacast_client_free(this.handle);
+    }
+  }
+}
+
+let cachedModulePromise = null;
+
+/**
+ * Load and instantiate the MoonBit `wasm-gc` SDK artifact (`web/lunacast_wasm.wasm`).
+ * Caches the compiled `WasmLunaModule` per URL for multi-session reuse inside a single tab.
+ */
+export async function loadLunaCastWasm(wasmUrl = "./lunacast_wasm.wasm") {
+  if (!cachedModulePromise) {
+    cachedModulePromise = (async () => {
+      const resp = await fetch(wasmUrl);
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} loading Wasm-GC SDK from ${wasmUrl}`);
+      }
+      let result;
+      if (
+        typeof WebAssembly.instantiateStreaming === "function" &&
+        (resp.headers.get("content-type") || "").includes("application/wasm")
+      ) {
+        result = await WebAssembly.instantiateStreaming(resp, {});
+      } else {
+        const buf = await resp.arrayBuffer();
+        result = await WebAssembly.instantiate(buf, {});
+      }
+      return new WasmLunaModule(result.instance.exports);
+    })().catch((err) => {
+      cachedModulePromise = null;
+      throw err;
+    });
+  }
+  return cachedModulePromise;
+}

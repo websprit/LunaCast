@@ -80,6 +80,15 @@ fn RelayEngine::dispatch_object_piece(
   if obj.is_first_piece() {
     hub.objects_in += 1UL
     self.total_objects_in += 1UL
+    if hub.has_outstanding_new_group_req {
+      let prev_largest_g = match hub.cache.largest_location() {
+        Some((g, _)) => g
+        None => 0UL
+      }
+      if hub.cache.largest_location() is None || obj.group_id > prev_largest_g {
+        hub.has_outstanding_new_group_req = false
+      }
+    }
   }
   let plen64 = if obj.payload.length() > 0 {
     obj.payload.length().to_uint64()
@@ -480,12 +489,13 @@ pub fn RelayEngine::handle_fetch(
   track : @wire.FullTrackName,
   filter : @wire.LocationFilter,
   descending~ : Bool = false,
+  now_ms~ : UInt64 = 0UL,
   buf : Buffer,
 ) -> FetchResult {
-  if @wire.is_reserved_dot_namespace(track.track_ns) {
+  if is_forbidden_relay_namespace(track.track_ns) {
     return Error(
       code=@wire.req_err_does_not_exist,
-      reason="reserved '.' namespace is forbidden",
+      reason="reserved namespace is forbidden",
     )
   }
   if !self.peers.contains(peer.key) {
@@ -512,21 +522,59 @@ pub fn RelayEngine::handle_fetch(
   guard self.tracks.get(tid.key) is Some(hub) else {
     return Error(code=@wire.req_err_internal_error, reason="missing track hub")
   }
-  if hub.cache.mode() == Disabled &&
-    hub.publisher_peer.is_valid() &&
-    hub.publisher_peer != peer {
+  let has_upstream = hub.publisher_peer.is_valid() && hub.publisher_peer != peer
+  if hub.cache.mode() == Disabled && has_upstream {
     return CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
   }
+  // Validate syntactic range legality before deciding between local cache and upstream FETCH proxy.
+  let local_largest = hub.cache.largest_obj()
+  guard resolve_location_filter(filter, local_largest) is Some(resolved_range) else {
+    return Error(
+      code=@wire.req_err_invalid_range,
+      reason="FETCH range/filter error",
+    )
+  }
+  if !local_largest.present {
+    if has_upstream {
+      return CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
+    }
+    return Error(
+      code=@wire.req_err_invalid_range,
+      reason="FETCH on track with no published objects",
+    )
+  }
+  if resolved_range.has_start &&
+    compare_location(
+      resolved_range.start_group,
+      resolved_range.start_object,
+      local_largest.group,
+      local_largest.object,
+    ) >
+    0 {
+    if has_upstream {
+      return CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
+    }
+    return Error(
+      code=@wire.req_err_invalid_range,
+      reason="FETCH Start Location exceeds Largest Object",
+    )
+  }
   let res : Result[Int32, @wire.WireError] = Ok(
-    hub.cache.encode_fetch_stream(req_id, filter, descending, buf),
+    hub.cache.encode_fetch_stream(req_id, filter, descending, buf, now_ms~),
   ) catch {
     e => Err(e)
   }
   match res {
     Ok(n) =>
-      if n > 0 || hub.publisher_bound {
+      if n > 0 {
         ServedFromCache(track_id=tid, objects_written=n)
-      } else if hub.publisher_peer.is_valid() && hub.publisher_peer != peer {
+      } else if now_ms > 0UL &&
+        hub.cache.max_cache_duration_ms() > 0UL &&
+        hub.cache.query_range(resolved_range, descending, _ => (), now_ms=0UL) >
+        0 {
+        // Matched cached objects existed locally but expired past MAX_CACHE_DURATION (§10.3).
+        ServedFromCache(track_id=tid, objects_written=0)
+      } else if has_upstream {
         buf.reset()
         CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
       } else {

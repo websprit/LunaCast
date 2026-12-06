@@ -135,3 +135,69 @@ test "extract_loc_configs rejects duplicate config attributes (0x0D / 0x0F / 0x1
   }
   assert_true(failed)
 }
+
+///|
+test "LOC parser penetrates IMMUTABLE_PROPERTIES (0x0B) and rejects nested/duplicate 0x0B" {
+  // Build inner immutable KVP block containing VIDEO_FRAME_MARKING (0x09, keyframe S=1 E=1 I=1)
+  // + AUDIO_LEVEL (0x0C = 0x8A: voice=true, 10 -dBov) + VIDEO_CONFIG (0x0D = 0x0164).
+  let inner_buf = Buffer(capacity=32)
+  @wire.encode_kvps(inner_buf, [
+    BytesPair(@loc.prop_video_frame_marking, b"\xE0"),
+    IntPair(@loc.prop_audio_level, 0x8AUL),
+    BytesPair(@loc.prop_video_config, b"\x01\x64"),
+  ])
+  let outer_buf = Buffer(capacity=64)
+  @wire.encode_kvps(outer_buf, [
+    IntPair(@loc.prop_timescale, 90_000UL),
+    BytesPair(@loc.prop_immutable_properties, inner_buf.to_bytes()),
+    IntPair(@loc.prop_timestamp, 180_000UL),
+  ])
+  let props = outer_buf.to_bytes()
+  let meta = @loc.parse_loc_properties(props[:])
+  assert_true(meta.is_independent())
+  assert_true(meta.has_audio_level())
+  assert_true(meta.voice_activity())
+  assert_eq(meta.audio_level_dbov(), b'\x0A')
+  assert_eq(meta.timestamp_us(), Some(2_000_000UL))
+  let cfgs = @loc.extract_loc_configs(props[:])
+  assert_eq(cfgs.video_config.to_owned(), b"\x01\x64")
+
+  // Default timescale when TIMESCALE is omitted is 1_000_000 Hz (LOC-05 §2.3.1).
+  let ts_only = @loc.LocFastMeta::build(timestamp=1_234_567UL)
+  assert_eq(ts_only.timestamp_us(), Some(1_234_567UL))
+  assert_eq(
+    ts_only.timestamp_us(default_timescale=48_000UL),
+    Some(25_720_145UL),
+  )
+
+  // Nested 0x0B inside 0x0B MUST fail.
+  let nested_inner = Buffer(capacity=16)
+  @wire.encode_kvps(nested_inner, [
+    BytesPair(@loc.prop_immutable_properties, b""),
+  ])
+  let nested_outer = Buffer(capacity=32)
+  @wire.encode_kvps(nested_outer, [
+    BytesPair(@loc.prop_immutable_properties, nested_inner.to_bytes()),
+  ])
+  let nested_err = try {
+    ignore(@loc.parse_loc_properties(nested_outer.to_bytes()[:]))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(nested_err)
+
+  // Duplicate LOC property split across outer and 0x0B MUST fail.
+  let dup_outer = Buffer(capacity=64)
+  @wire.encode_kvps(dup_outer, [
+    BytesPair(@loc.prop_immutable_properties, inner_buf.to_bytes()),
+    IntPair(@loc.prop_audio_level, 0x80UL),
+  ])
+  let dup_err = try {
+    ignore(@loc.parse_loc_properties(dup_outer.to_bytes()[:]))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(dup_err)
+}

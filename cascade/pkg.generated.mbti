@@ -187,6 +187,7 @@ pub fn PureCidRouter::rotate_secret(Self, @cid.CidSecret) -> Unit
 pub async fn PureCidRouter::run(Self, public_bind_addr~ : String, return_bind_addr? : String, on_ready? : (@socket.Addr, @socket.Addr) -> Unit, should_stop? : () -> Bool) -> Unit
 pub fn PureCidRouter::set_draining(Self, Bool) -> Unit
 pub fn PureCidRouter::set_worker_alive(Self, Byte, Bool) -> Unit
+pub fn PureCidRouter::set_worker_load(Self, Byte, Int32) -> Unit
 pub fn PureCidRouter::stats(Self) -> CidRouterStats
 pub fn PureCidRouter::update_worker_addr(Self, Byte, @socket.Addr) -> Unit
 

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LunaCast — MOQT draft-23 + WebTransport / WebCodecs SFU</title>
+  <style>
+    :root {
+      --bg: #0b0f17; --panel: #121826; --border: #232d42;
+      --fg: #e6edf7; --muted: #8b9bb4; --accent: #5b8cff; --ok: #2ecc71; --warn: #f5a623;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 14px 22px; border-bottom: 1px solid var(--border); background: var(--panel); }
+    .brand { font-weight: 700; letter-spacing: 0.4px; }
+    .badge { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #1d273b; color: var(--muted); }
+    .badge.ok { background: rgba(46,204,113,0.16); color: var(--ok); }
+    main { max-width: 1180px; margin: 20px auto; padding: 0 20px; display: grid; grid-template-columns: 340px 1fr; gap: 18px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+    input, select { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: #0d121d; color: var(--fg); }
+    .row { display: flex; gap: 8px; margin-top: 14px; }
+    button { flex: 1; padding: 9px 12px; border-radius: 8px; border: 0; cursor: pointer; font-weight: 600; background: var(--accent); color: #fff; }
+    button.sec { background: #222c40; color: var(--fg); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+    video, canvas { width: 100%; aspect-ratio: 16/9; background: #05070c; border-radius: 10px; border: 1px solid var(--border); }
+    .metrics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 12px; }
+    .stat { background: #0d121d; border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
+    .stat .k { font-size: 11px; color: var(--muted); }
+    .stat .v { font-size: 15px; font-weight: 600; margin-top: 2px; }
+    pre { max-height: 180px; overflow: auto; font-size: 12px; background: #090d14; padding: 10px; border-radius: 8px; border: 1px solid var(--border); color: #a9bbd6; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">LunaCast &middot; MOQT draft-23 SFU</div>
+    <div id="statusBadge" class="badge">Disconnected</div>
+  </header>
+  <main>
+    <section class="card">
+      <h3 style="margin:0 0 6px;">Connection &amp; Room</h3>
+      <label>WebTransport URL (QUIC/H3)</label>
+      <input id="wtUrl" value="https://127.0.0.1:4433/moq" />
+      <label>Admin / DX HTTP URL (for /certificate.sha256 &amp; /ws)</label>
+      <input id="adminUrl" value="http://127.0.0.1:8080" />
+      <label>Transport Mode</label>
+      <select id="transportMode">
+        <option value="auto">Auto (WebTransport -> WebSocket QMUX)</option>
+        <option value="wt">WebTransport (HTTP/3 QUIC)</option>
+        <option value="ws">WebSocket QMUX-v1 (/ws)</option>
+      </select>
+      <label>Room ID &amp; Participant UID</label>
+      <div class="row" style="margin-top:0;">
+        <input id="roomId" value="demo" placeholder="room" />
+        <input id="uid" value="alice" placeholder="uid" />
+      </div>
+      <label>Optional JWT Token (HS256 / EdDSA)</label>
+      <input id="jwt" placeholder="leave empty in open dev mode" />
+      <div class="row">
+        <button id="btnConnect">Join Room</button>
+        <button id="btnDisconnect" class="sec">Leave</button>
+      </div>
+      <div class="metrics">
+        <div class="stat"><div class="k">Protocol Core</div><div id="mEngine" class="v">-</div></div>
+        <div class="stat"><div class="k">Transport</div><div id="mTransport" class="v">-</div></div>
+        <div class="stat"><div class="k">Slew Offset</div><div id="mSlew" class="v">0 ms</div></div>
+        <div class="stat"><div class="k">Frames RX</div><div id="mFrames" class="v">0</div></div>
+      </div>
+      <label style="margin-top:14px;">Room MSF Catalog &amp; Event Log</label>
+      <pre id="log"></pre>
+    </section>
+
+    <section class="card">
+      <h3 style="margin:0 0 12px;">Live Media Stage (WebCodecs + LOC)</h3>
+      <div class="grid">
+        <div>
+          <label style="margin-top:0;">Local Camera Preview (WebCodecs VideoEncoder)</label>
+          <video id="localVideo" autoplay muted playsinline></video>
+        </div>
+        <div>
+          <label style="margin-top:0;">Remote Subscriber Canvas (WebCodecs VideoDecoder)</label>
+          <canvas id="remoteCanvas" width="640" height="360"></canvas>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

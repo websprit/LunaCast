@@ -16,6 +16,21 @@ pub fn MoqtSession::build_setup(
       IntPair(@wire.setup_opt_max_request_updates, self.max_request_updates),
     )
   }
+  let mut has_extra_auth_cache_sz = false
+  for kv in extra_options {
+    if kv.key() == @wire.setup_opt_max_auth_token_cache_size {
+      has_extra_auth_cache_sz = true
+      break
+    }
+  }
+  if self.max_auth_token_cache_size > 0UL && !has_extra_auth_cache_sz {
+    opts.push(
+      IntPair(
+        @wire.setup_opt_max_auth_token_cache_size,
+        self.max_auth_token_cache_size,
+      ),
+    )
+  }
   for kv in extra_options {
     let k = kv.key()
     if (k == @wire.setup_opt_path || k == @wire.setup_opt_authority) &&
@@ -37,6 +52,7 @@ fn MoqtSession::apply_peer_setup(
   let mut saw_path = false
   let mut saw_authority = false
   let mut saw_max_updates = false
+  let mut saw_max_auth_cache = false
   let mut saw_max_ctrl = false
   for kv in opts {
     match kv {
@@ -73,6 +89,15 @@ fn MoqtSession::apply_peer_setup(
         saw_max_updates = true
         self.peer_max_request_updates = v
       }
+      IntPair(k, v) if k == @wire.setup_opt_max_auth_token_cache_size => {
+        if saw_max_auth_cache {
+          raise @wire.WireError(
+            @wire.err_malformed_key_value, "duplicate MAX_AUTH_TOKEN_CACHE_SIZE setup option",
+          )
+        }
+        saw_max_auth_cache = true
+        self.peer_max_auth_token_cache_size = v
+      }
       BytesPair(k, b) if k == @wire.setup_opt_max_control_message_size => {
         if saw_max_ctrl {
           raise @wire.WireError(
@@ -101,6 +126,7 @@ fn MoqtSession::apply_peer_setup(
       _ => ()
     }
   }
+  self.process_setup_auth_tokens(opts)
 }
 
 ///|
@@ -394,6 +420,7 @@ fn MoqtSession::classify_uni(
         Some(_) if self.data_count >= self.max_data_streams =>
           self.drop_uni(sid, @wire.reset_excessive_load, fin)
         Some(desc) => {
+          self.fetch_targets.remove(rid)
           let r = @wire.FetchReader::new(
             rid,
             descending=desc,

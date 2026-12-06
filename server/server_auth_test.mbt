@@ -1,0 +1,256 @@
+///|
+/// Stage B1 Authorization & JWT Prefix Grant Verification Tests (`server`):
+/// 1. Segment-wise prefix matching blocks `"room/a"` -> `"room/admin"` confusion attacks
+/// 2. HS256 & EdDSA (Ed25519) signing/verification, Scoped Key confinement, expiry, and
+///    revocation generation (`revoke_subject_below` / `revoke_jti`)
+/// 3. Live QUIC MOQT `draft-23` E2E: `REGISTER` -> `USE_ALIAS` compression + `UNAUTHORIZED`
+///    + live `EXPIRED_AUTH_TOKEN` after runtime subject generation revocation
+
+///|
+test "Stage B1: AuthVerifier enforces segment-wise HS256/EdDSA prefix grants, Scoped Root, and revocation" {
+  let hs_secret = b"lunacast-stage-b1-hs256-test-secret-key"
+  let verifier = @server.AuthVerifier::new(
+    hs256_secret=hs_secret,
+    required_root="org1",
+  )
+  let now_sec = 1_750_000_000L
+
+  // Valid token for `org1/room/a`, publish `alice`, subscribe `` (all under org1/room/a).
+  let claims = @server.build_jwt_claims(
+    subject="alice",
+    jti="tok-1",
+    root="org1/room/a",
+    pub_prefixes=["alice"],
+    sub_prefixes=[""],
+    generation=1L,
+    max_bitrate_bps=2_000_000L,
+    exp_sec=now_sec + 300L,
+  )
+  let jwt_bytes = @cluster.string_to_utf8_bytes(
+    @server.sign_hs256_jwt(claims, hs_secret[:]),
+  )
+  let req_toks = [(0UL, jwt_bytes)]
+
+  // Exact segment match succeeds.
+  assert_true(
+    verifier.authorize(
+      PublishTrack,
+      { parts: [b"org1", b"room", b"a", b"alice", b"cam"], },
+      req_toks,
+      [],
+      now_sec~,
+    )
+    is Allowed(_),
+  )
+  // Prefix-confusion attacks MUST fail (`"a"` != `"admin"`, `"alice"` != `"alice2"`).
+  assert_true(
+    verifier.authorize(
+      SubscribeTrack,
+      { parts: [b"org1", b"room", b"admin", b"cam"], },
+      req_toks,
+      [],
+      now_sec~,
+    )
+    is Unauthorized(_),
+  )
+  assert_true(
+    verifier.authorize(
+      PublishTrack,
+      { parts: [b"org1", b"room", b"a", b"alice2", b"cam"], },
+      req_toks,
+      [],
+      now_sec~,
+    )
+    is Unauthorized(_),
+  )
+  // Scoped Key confinement: token escaping `required_root="org1"` MUST fail!
+  let rogue_claims = @server.build_jwt_claims(
+    subject="mallory",
+    root="org2/room/a",
+    pub_prefixes=[""],
+    exp_sec=now_sec + 300L,
+  )
+  let rogue_bytes = @cluster.string_to_utf8_bytes(
+    @server.sign_hs256_jwt(rogue_claims, hs_secret[:]),
+  )
+  assert_true(
+    verifier.authorize(
+      PublishTrack,
+      { parts: [b"org2", b"room", b"a"], },
+      [(0UL, rogue_bytes)],
+      [],
+      now_sec~,
+    )
+    is Unauthorized(_),
+  )
+  // Expiry maps cleanly to `ExpiredToken` -> `req_err_expired_auth_token (0x5)`.
+  assert_true(
+    verifier.authorize(
+      SubscribeTrack,
+      { parts: [b"org1", b"room", b"a", b"bob"], },
+      req_toks,
+      [],
+      now_sec=now_sec + 400L,
+    )
+    is ExpiredToken(_),
+  )
+  // Runtime generation revocation immediately invalidates gen=1 tokens!
+  verifier.revoke_subject_below("alice", 2L)
+  assert_true(
+    verifier.authorize(
+      PublishTrack,
+      { parts: [b"org1", b"room", b"a", b"alice", b"cam"], },
+      req_toks,
+      [],
+      now_sec~,
+    )
+    is ExpiredToken(_),
+  )
+
+  // EdDSA (Ed25519) asymmetric signing & verification.
+  let ed_seed = Bytes::make(32, b'\x42')
+  let ed_pub = @server.ed25519_public_key_from_seed(ed_seed[:])
+  let ed_verifier = @server.AuthVerifier::new(ed25519_pub=ed_pub)
+  let ed_claims = @server.build_jwt_claims(
+    subject="bob",
+    jti="ed-jti-1",
+    root="conf/42",
+    pub_prefixes=["bob"],
+    sub_prefixes=[""],
+    exp_sec=now_sec + 600L,
+  )
+  let ed_jwt = @cluster.string_to_utf8_bytes(
+    @server.sign_ed25519_jwt(ed_claims, ed_seed[:]),
+  )
+  assert_true(
+    ed_verifier.authorize(
+      PublishTrack,
+      { parts: [b"conf", b"42", b"bob"], },
+      [(0UL, ed_jwt)],
+      [],
+      now_sec~,
+    )
+    is Allowed(_),
+  )
+  ed_verifier.revoke_jti("ed-jti-1")
+  assert_true(
+    ed_verifier.authorize(
+      PublishTrack,
+      { parts: [b"conf", b"42", b"bob"], },
+      [(0UL, ed_jwt)],
+      [],
+      now_sec~,
+    )
+    is ExpiredToken(_),
+  )
+}
+
+///|
+async test "Stage B1: Live MOQT server enforces JWT REGISTER/USE_ALIAS and runtime revocation over QUIC" {
+  let hs_secret = b"lunacast-live-e2e-jwt-secret-key-32b"
+  let cfg = @server.LunaCastConfig::default().with_overrides(
+    role=Standalone,
+    listen_udp="127.0.0.1:0",
+    loop_listen_tcp="127.0.0.1:0",
+    cluster_secret=Bytes::make(32, b'\x71'),
+    cert_seed=Bytes::make(32, b'\x81'),
+    auth_jwt_secret=hs_secret,
+  )
+  let rt = @server.WorkerRuntime::new(cfg)
+  let mut ready_opt : @server.WorkerReadyInfo? = None
+
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => {
+      rt.run(on_ready=info => ready_opt = Some(info))
+    })
+    while ready_opt is None {
+      @async.sleep(2)
+    }
+    let info = ready_opt.unwrap()
+    let ep = info.quic_addr.to_string()
+    let cli = @testkit.MoqtNetClient::connect(ep, info.cert_der)
+    assert_true(cli.wait_established())
+
+    let allowed_track = mk_track([b"room", b"alpha", b"alice"], b"cam")
+    let forbidden_track = mk_track([b"room", b"alpha", b"bob"], b"cam")
+
+    // 1. Publishing without token MUST fail with `req_err_unauthorized (0x1)`.
+    assert_true(cli.publish_track(allowed_track, 0UL))
+    for _i = 0; _i < 20 && cli.last_req_error() is None; _i = _i + 1 {
+      cli.pump_once(wait_ms=6)
+    }
+    assert_eq(cli.last_req_error(), Some(@wire.req_err_unauthorized))
+
+    // 2. Mint valid JWT (gen=1) and REGISTER under alias=1 on first PUBLISH -> succeeds!
+    let exp_sec = @async.now() / 1000L + 600L
+    let claims = @server.build_jwt_claims(
+      subject="alice",
+      root="room/alpha",
+      pub_prefixes=["alice"],
+      sub_prefixes=[""],
+      generation=1L,
+      exp_sec~,
+    )
+    let jwt_bytes = @cluster.string_to_utf8_bytes(
+      @server.sign_hs256_jwt(claims, hs_secret[:]),
+    )
+    let reg_param : @wire.MessageParam = {
+      ptype: @wire.param_authorization_token,
+      value: @wire.LenBytes(
+        @wire.encode_auth_token(
+          Register(alias_id=1UL, token_type=0UL, token_value=jwt_bytes),
+        ),
+      ),
+    }
+    assert_true(
+      cli.publish_track_with_props(allowed_track, 1UL, [], params=[reg_param])
+      is Some(_),
+    )
+    for _i = 0; _i < 20 && cli.pub_ok_count() == 0; _i = _i + 1 {
+      cli.pump_once(wait_ms=6)
+    }
+    assert_eq(cli.pub_ok_count(), 1)
+
+    // 3. Subsequent SUBSCRIBE uses compact 2-byte `USE_ALIAS(1)` -> succeeds!
+    let use_param : @wire.MessageParam = {
+      ptype: @wire.param_authorization_token,
+      value: @wire.LenBytes(@wire.encode_auth_token(UseAlias(alias_id=1UL))),
+    }
+    assert_true(
+      cli.subscribe_track_with_params(allowed_track, [use_param]) is Some(_),
+    )
+    for _i = 0; _i < 20 && cli.sub_ok_count() == 0; _i = _i + 1 {
+      cli.pump_once(wait_ms=6)
+    }
+    assert_eq(cli.sub_ok_count(), 1)
+
+    // 4. Attempting to PUBLISH to `room/alpha/bob` with alice's alias -> `UNAUTHORIZED (0x1)`!
+    assert_true(
+      cli.publish_track_with_props(forbidden_track, 2UL, [], params=[use_param])
+      is Some(_),
+    )
+    for _i = 0; _i < 20 && cli.pub_ok_count() == 1; _i = _i + 1 {
+      cli.pump_once(wait_ms=5)
+      if cli.last_req_error() == Some(@wire.req_err_unauthorized) {
+        break
+      }
+    }
+    assert_eq(cli.last_req_error(), Some(@wire.req_err_unauthorized))
+
+    // 5. Server revokes alice's generation (< 2) -> next USE_ALIAS fails with `EXPIRED_AUTH_TOKEN (0x5)`!
+    rt.auth_verifier().revoke_subject_below("alice", 2L)
+    assert_true(
+      cli.subscribe_track_with_params(forbidden_track, [use_param]) is Some(_),
+    )
+    for _i = 0; _i < 25; _i = _i + 1 {
+      cli.pump_once(wait_ms=5)
+      if cli.last_req_error() == Some(@wire.req_err_expired_auth_token) {
+        break
+      }
+    }
+    assert_eq(cli.last_req_error(), Some(@wire.req_err_expired_auth_token))
+
+    cli.close()
+    rt.stop()
+  })
+}

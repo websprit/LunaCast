@@ -97,6 +97,7 @@ pub async fn WorkerRuntime::run(
 
   // Graceful OS `SIGTERM` / cancellation handler: mark draining in directory even on cancel!
   defer @async.protect_from_cancel(() => {
+    self.close_l2_ctrl_conns()
     let now_us = ctx.clock.now_us()
     let now_ms = (now_us / 1000L).reinterpret_as_uint64()
     if !self.draining {
@@ -145,6 +146,9 @@ pub async fn WorkerRuntime::run(
     group.spawn_bg(no_wait=true, () => {
       self.run_l3_mesh_puller(ctx, group, trusted_mesh_certs)
     })
+
+    // Coroutine G: Bounded Asynchronous SFU Webhook Dispatcher (HMAC-SHA256 signed).
+    group.spawn_bg(no_wait=true, () => self.run_webhook_dispatcher())
 
     // Coroutine F: Authenticated Admin / Observability & Graceful Drain HTTP Server (`--admin-http`).
     if admin_srv_opt is Some(asrv) {
@@ -293,6 +297,7 @@ pub async fn WorkerRuntime::run(
             let c = ActivePeerConn::new(
               pid,
               is_mesh=false,
+              auth=self.auth,
               allowed_origins=self.cfg.allowed_origins,
               require_origin=self.cfg.require_origin,
             )
@@ -311,6 +316,7 @@ pub async fn WorkerRuntime::run(
             self.notify_local_publish(ctx, tr.track_ns)
           },
           on_local_track_unpublished=tr => {
+            self.close_sibling_sinks_for_track(tr)
             self.remove_local_ns_if_unused(
               tr.track_ns,
               ctx.pending_ns_withdraws,

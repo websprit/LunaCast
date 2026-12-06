@@ -1,0 +1,52 @@
+[Unit]
+Description=LunaCast MOQT draft-23 High-Performance Relay & SFU
+Documentation=https://github.com/websprit/lunacast
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lunacast
+Group=lunacast
+
+# Root-owned 0600 environment file holding non-CLI secrets (`LUNACAST_*` variables).
+EnvironmentFile=/etc/lunacast/lunacast.env
+
+# Tune these flags per host (every node in a cluster MUST use a unique `--node-id` 1..65535).
+ExecStart=/usr/local/bin/lunacast \
+  --role=standalone \
+  --dispatch=pure \
+  --node-id=1 \
+  --workers=4 \
+  --listen=0.0.0.0:4433 \
+  --mesh-listen=0.0.0.0:4434 \
+  --admin-http=127.0.0.1:8080 \
+  --public-uri=https://edge1.example.com:4433/moq \
+  --cluster=etcd \
+  --cluster-endpoints=http://10.0.0.10:2379,http://10.0.0.11:2379,http://10.0.0.12:2379 \
+  --allowed-origins=https://meet.example.com \
+  --require-origin=true \
+  --drain-grace-ms=30000 \
+  --cluster-secret-file=/etc/lunacast/secrets/cluster-secret \
+  --cert-seed-file=/etc/lunacast/secrets/cert-seed \
+  --admin-token-file=/etc/lunacast/secrets/admin-token
+
+# Make-before-break graceful drain: SIGTERM marks node Draining and emits MOQT GOAWAY + WT DRAIN.
+KillSignal=SIGTERM
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=2s
+
+# High-density QUIC socket & memory-lock limits (never apply CPUQuota to avoid CFS jitter).
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+# Sandboxing (for `--dispatch=ebpf` on Linux >= 5.8, add AmbientCapabilities=CAP_BPF CAP_NET_ADMIN).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/lunacast
+
+[Install]
+WantedBy=multi-user.target

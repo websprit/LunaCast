@@ -66,6 +66,9 @@ pub struct LunaCastConfig {
   priv allowed_origins : Array[String]
   priv require_origin : Bool
   priv high_throughput : Bool
+  priv auth_jwt_secret : Bytes
+  priv auth_jwt_ed25519_pub : Bytes
+  priv auth_required_root : String
 }
 
 ///|
@@ -291,6 +294,9 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     allowed_origins: [],
     require_origin: false,
     high_throughput: false,
+    auth_jwt_secret: b"",
+    auth_jwt_ed25519_pub: b"",
+    auth_required_root: "",
   }
 }
 
@@ -330,6 +336,9 @@ pub fn LunaCastConfig::with_overrides(
   allowed_origins? : Array[String],
   require_origin? : Bool,
   high_throughput? : Bool,
+  auth_jwt_secret? : Bytes,
+  auth_jwt_ed25519_pub? : Bytes,
+  auth_required_root? : String,
 ) -> LunaCastConfig raise {
   let nid = node_id.unwrap_or(self.node_id)
   if nid == 0 {
@@ -414,6 +423,11 @@ pub fn LunaCastConfig::with_overrides(
     allowed_origins: next_origins,
     require_origin: next_req_origin,
     high_throughput: high_throughput.unwrap_or(self.high_throughput),
+    auth_jwt_secret: auth_jwt_secret.unwrap_or(self.auth_jwt_secret),
+    auth_jwt_ed25519_pub: auth_jwt_ed25519_pub.unwrap_or(
+      self.auth_jwt_ed25519_pub,
+    ),
+    auth_required_root: auth_required_root.unwrap_or(self.auth_required_root),
   }
 }
 
@@ -463,6 +477,9 @@ pub fn parse_cli_args(
   let mut require_origin = base.require_origin
   let mut require_origin_explicit = false
   let mut high_throughput = base.high_throughput
+  let mut auth_jwt_secret = base.auth_jwt_secret
+  let mut auth_jwt_ed25519_pub = base.auth_jwt_ed25519_pub
+  let mut auth_required_root = base.auth_required_root
 
   // 1. Ingest sensitive configuration from environment variables or *_FILE paths (never CLI argv).
   if @env.get_env_var("LUNACAST_CLUSTER_SECRET_FILE") is Some(p) &&
@@ -503,6 +520,24 @@ pub fn parse_cli_args(
   if @env.get_env_var("LUNACAST_REDIS_PASSWORD") is Some(env_rp) &&
     !env_rp.is_empty() {
     redis_password = env_rp
+  }
+  if @env.get_env_var("LUNACAST_AUTH_JWT_SECRET") is Some(env_jwt) &&
+    !env_jwt.is_empty() {
+    auth_jwt_secret = @cluster.string_to_utf8_bytes(env_jwt)
+  }
+  if @env.get_env_var("LUNACAST_AUTH_JWT_ED25519_PUB") is Some(env_ed) &&
+    !env_ed.is_empty() {
+    match decode_hex_bytes(env_ed[:]) {
+      Some(b) if b.length() == 32 => auth_jwt_ed25519_pub = b
+      _ =>
+        return Err(
+          "LUNACAST_AUTH_JWT_ED25519_PUB must be valid 64-char hex (32 bytes)",
+        )
+    }
+  }
+  if @env.get_env_var("LUNACAST_AUTH_REQUIRED_ROOT") is Some(env_rr) &&
+    !env_rr.is_empty() {
+    auth_required_root = env_rr
   }
 
   // 2. Parse CLI flags (`args[0]` program name skipped when invoked from `@env.args()`).
@@ -703,6 +738,9 @@ pub fn parse_cli_args(
     allowed_origins,
     require_origin,
     high_throughput,
+    auth_jwt_secret,
+    auth_jwt_ed25519_pub,
+    auth_required_root,
   })
 }
 

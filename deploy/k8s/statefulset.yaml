@@ -1,0 +1,134 @@
+# Alternative multi-VM / anti-affinity StatefulSet deployment when running on shared K8s node pools
+# rather than every node via DaemonSet.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: lunacast
+  namespace: lunacast
+  labels:
+    app.kubernetes.io/name: lunacast
+spec:
+  serviceName: lunacast-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: lunacast
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: lunacast
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: lunacast
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 90
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: lunacast
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: lunacast
+          image: ghcr.io/websprit/lunacast:v0.1.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/lunacast
+          args:
+            - --role=standalone
+            - --dispatch=$(LUNACAST_DISPATCH)
+            - --workers=$(LUNACAST_WORKERS)
+            # For multi-replica clusters, set unique --node-id per replica (e.g. ordinal + 1).
+            - --node-id=1
+            - --listen=0.0.0.0:4433
+            - --mesh-listen=0.0.0.0:4434
+            - --admin-http=0.0.0.0:8080
+            - --public-uri=$(LUNACAST_PUBLIC_URI)
+            - --cluster=$(LUNACAST_CLUSTER_KIND)
+            - --cluster-endpoints=$(LUNACAST_CLUSTER_ENDPOINTS)
+            - --allowed-origins=$(LUNACAST_ALLOWED_ORIGINS)
+            - --require-origin=true
+            - --drain-grace-ms=$(LUNACAST_DRAIN_GRACE_MS)
+            - --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret
+            - --cert-seed-file=/var/run/lunacast/secrets/cert-seed
+            - --admin-token-file=/var/run/lunacast/secrets/admin-token
+          envFrom:
+            - configMapRef:
+                name: lunacast-config
+          env:
+            - name: LUNACAST_AUTH_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: lunacast-secrets
+                  key: auth-jwt-secret
+                  optional: true
+            - name: LUNACAST_AUTH_JWT_ED25519_PUB
+              valueFrom:
+                secretKeyRef:
+                  name: lunacast-secrets
+                  key: auth-jwt-ed25519-pub
+                  optional: true
+          ports:
+            - name: quic-wt
+              containerPort: 4433
+              hostPort: 4433
+              protocol: UDP
+            - name: mesh-quic
+              containerPort: 4434
+              hostPort: 4434
+              protocol: UDP
+            - name: admin-http
+              containerPort: 8080
+              hostPort: 8080
+              protocol: TCP
+          resources:
+            # Rule 1 (Zero CFS Throttling): requests.cpu ONLY — NEVER set limits.cpu!
+            requests:
+              cpu: "4"
+              memory: "512Mi"
+            limits:
+              memory: "2Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: admin-http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin-http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+          volumeMounts:
+            - name: secrets
+              mountPath: /var/run/lunacast/secrets
+              readOnly: true
+      volumes:
+        - name: secrets
+          secret:
+            secretName: lunacast-secrets
+            defaultMode: 0400

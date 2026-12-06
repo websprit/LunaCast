@@ -19,6 +19,7 @@ fn new_lane(sid : UInt64, is_local : Bool, max_body : Int32) -> ReqLane {
     rx_alias: None,
     tx_alias: None,
     fetch_ids: [],
+    last_auth_tokens: [],
     buffered: 0,
   }
 }
@@ -58,8 +59,10 @@ fn MoqtSession::cleanup_lane(self : MoqtSession, lane : ReqLane) -> Unit {
   if lane.tx_alias is Some(a) {
     self.release_tx_alias(a)
   }
-  for id in lane.fetch_ids {
-    self.fetch_targets.remove(id)
+  if !lane.complete || lane.failed || lane.aborted {
+    for id in lane.fetch_ids {
+      self.fetch_targets.remove(id)
+    }
   }
   self.act(ReleaseStream(lane.sid))
   if lane.kind != 0UL {
@@ -288,6 +291,17 @@ fn MoqtSession::on_first_request(
       raise @wire.WireError(@wire.err_unexpected_message, "missing Request ID")
   }
   self.validate_peer_request_id(rid)
+  let req_params = match msg {
+    Subscribe(params~, ..)
+    | Publish(params~, ..)
+    | Fetch(params~, ..)
+    | TrackStatus(params~, ..)
+    | PublishNamespace(params~, ..)
+    | SubscribeNamespace(params~, ..)
+    | SubscribeTracks(params~, ..) => params
+    _ => []
+  }
+  lane.last_auth_tokens = self.process_message_auth_tokens(req_params)
   lane.kind = t
   match msg {
     Subscribe(track~, ..) => lane.track = Some(track)
@@ -330,6 +344,7 @@ fn MoqtSession::accept_peer_update(
   params : Array[@wire.MessageParam],
 ) -> Unit raise @wire.WireError {
   self.validate_peer_request_id(rid)
+  lane.last_auth_tokens = self.process_message_auth_tokens(params)
   if self.max_request_updates > 0UL &&
     lane.updates_recv.to_uint64() >= self.max_request_updates {
     raise @wire.WireError(
@@ -747,6 +762,7 @@ pub fn MoqtSession::respond_error(
   error_code : UInt64,
   reason~ : Bytes = b"",
   retry_interval_ms~ : UInt64 = 0UL,
+  details~ : Array[@wire.KeyValuePair] = [],
 ) -> Bool {
   self.local_op(fn() raise @wire.WireError {
     guard self.lanes.get(sid) is Some(lane) else { return false }
@@ -758,7 +774,7 @@ pub fn MoqtSession::respond_error(
       return false
     }
     let bytes = self.encode(
-      RequestError(error_code~, retry_interval_ms~, reason~, details=[]),
+      RequestError(error_code~, retry_interval_ms~, reason~, details~),
     )
     if initial {
       lane.responded = true

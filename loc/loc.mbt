@@ -15,6 +15,10 @@ pub let prop_timescale : UInt64 = 0x08UL
 pub let prop_video_frame_marking : UInt64 = 0x09UL
 
 ///|
+/// MOQT `IMMUTABLE_PROPERTIES` container (draft-23 §10.7).
+pub let prop_immutable_properties : UInt64 = 0x0BUL
+
+///|
 pub let prop_audio_level : UInt64 = 0x0CUL
 
 ///|
@@ -258,6 +262,33 @@ pub fn LocFastMeta::audio_level_dbov(self : LocFastMeta) -> Byte {
 }
 
 ///|
+/// Normalize media timestamp to microseconds (`LOC-05` §2.3.1: defaults to `1_000_000` Hz when
+/// `TIMESCALE` is absent, or inherits track-level `default_timescale`).
+pub fn LocFastMeta::timestamp_us(
+  self : LocFastMeta,
+  default_timescale~ : UInt64 = 1_000_000UL,
+) -> UInt64? {
+  if !self.has_timestamp() {
+    return None
+  }
+  let ts_scale = if self.has_timescale() {
+    self.timescale
+  } else {
+    default_timescale
+  }
+  if ts_scale == 0UL {
+    return None
+  }
+  if ts_scale == 1_000_000UL {
+    return Some(self.timestamp)
+  }
+  // Overflow-safe `(timestamp * 1_000_000) / ts_scale`: split quotient & remainder.
+  let sec = self.timestamp / ts_scale
+  let rem = self.timestamp % ts_scale
+  Some(sec * 1_000_000UL + rem * 1_000_000UL / ts_scale)
+}
+
+///|
 fn seen_once(seen : UInt64, bit : UInt64) -> UInt64 raise @wire.WireError {
   if (seen & bit) != 0UL {
     raise @wire.WireError(0UL, "duplicate LOC property")
@@ -268,14 +299,17 @@ fn seen_once(seen : UInt64, bit : UInt64) -> UInt64 raise @wire.WireError {
 ///|
 /// Parse the hot LOC properties from Object Properties without allocation. Unknown properties
 /// are skipped; known properties must appear at most once and match their definition.
+/// Searches both outer mutable properties and single-level `IMMUTABLE_PROPERTIES (0x0B)` per
+/// `draft-ietf-moq-transport-23` §10.7 and `draft-ietf-moq-loc-05` §3.1.2.
 pub fn parse_loc_properties(props : BytesView) -> LocFastMeta raise LocError {
   let mut timescale = 0UL
   let mut timestamp = 0UL
   let mut packed = 0UL
-  @wire.each_kvp(props, @wire.err_malformed_object, fn(
-    k,
-    iv,
-    bv,
+  let mut saw_immutable = false
+  let handle_kv = fn(
+    k : UInt64,
+    iv : UInt64,
+    bv : BytesView,
   ) raise @wire.WireError {
     if k == prop_timescale {
       packed = seen_once(packed, FLAG_HAS_TIMESCALE)
@@ -294,6 +328,34 @@ pub fn parse_loc_properties(props : BytesView) -> LocFastMeta raise LocError {
       }
       packed = packed | pack_marking(bv)
     }
+  }
+  @wire.each_kvp(props, @wire.err_malformed_object, fn(
+    k,
+    iv,
+    bv,
+  ) raise @wire.WireError {
+    if k == prop_immutable_properties {
+      if saw_immutable {
+        raise @wire.WireError(
+          @wire.err_malformed_object, "duplicate IMMUTABLE_PROPERTIES",
+        )
+      }
+      saw_immutable = true
+      @wire.each_kvp(bv, @wire.err_malformed_object, fn(
+        ik,
+        iiv,
+        ibv,
+      ) raise @wire.WireError {
+        if ik == prop_immutable_properties {
+          raise @wire.WireError(
+            @wire.err_malformed_object, "nested IMMUTABLE_PROPERTIES",
+          )
+        }
+        handle_kv(ik, iiv, ibv)
+      })
+    } else {
+      handle_kv(k, iv, bv)
+    }
   }) catch {
     @wire.WireError(_, why) => raise LocError(why)
   }
@@ -302,7 +364,8 @@ pub fn parse_loc_properties(props : BytesView) -> LocFastMeta raise LocError {
 
 ///|
 /// Zero-copy lookup of the configuration properties (`0x0D`, `0x0F`, `0x11`).
-/// Rejects duplicate configuration property entries per `draft-ietf-moq-loc-05`.
+/// Searches both mutable properties and `IMMUTABLE_PROPERTIES (0x0B)`, rejecting duplicates and
+/// nested `0x0B` containers per `draft-ietf-moq-transport-23` §10.7 and `draft-ietf-moq-loc-05`.
 pub fn extract_loc_configs(props : BytesView) -> LocConfigRefs raise LocError {
   let mut video_config = props[0:0]
   let mut audio_config = props[0:0]
@@ -310,11 +373,8 @@ pub fn extract_loc_configs(props : BytesView) -> LocConfigRefs raise LocError {
   let mut saw_vc = false
   let mut saw_ac = false
   let mut saw_cs = false
-  @wire.each_kvp(props, @wire.err_malformed_object, fn(
-    k,
-    _iv,
-    bv,
-  ) raise @wire.WireError {
+  let mut saw_immutable = false
+  let handle_cfg = fn(k : UInt64, bv : BytesView) raise @wire.WireError {
     if k == prop_video_config {
       if saw_vc {
         raise @wire.WireError(
@@ -339,6 +399,34 @@ pub fn extract_loc_configs(props : BytesView) -> LocConfigRefs raise LocError {
       }
       saw_cs = true
       codec_string = bv
+    }
+  }
+  @wire.each_kvp(props, @wire.err_malformed_object, fn(
+    k,
+    _iv,
+    bv,
+  ) raise @wire.WireError {
+    if k == prop_immutable_properties {
+      if saw_immutable {
+        raise @wire.WireError(
+          @wire.err_malformed_object, "duplicate IMMUTABLE_PROPERTIES",
+        )
+      }
+      saw_immutable = true
+      @wire.each_kvp(bv, @wire.err_malformed_object, fn(
+        ik,
+        _iiv,
+        ibv,
+      ) raise @wire.WireError {
+        if ik == prop_immutable_properties {
+          raise @wire.WireError(
+            @wire.err_malformed_object, "nested IMMUTABLE_PROPERTIES",
+          )
+        }
+        handle_cfg(ik, ibv)
+      })
+    } else {
+      handle_cfg(k, bv)
     }
   }) catch {
     @wire.WireError(_, why) => raise LocError(why)

@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lunacast
+  labels:
+    app.kubernetes.io/name: lunacast
+    pod-security.kubernetes.io/enforce: baseline

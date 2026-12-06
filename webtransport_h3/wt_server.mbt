@@ -33,6 +33,7 @@ pub fn H3WebTransportServer::new(
     control_seen: false,
     control_buf: b"",
     control_got_settings: false,
+    peer_goaway_id: None,
     qpack_enc_seen: false,
     qpack_dec_seen: false,
     fast_streams: FixedArray::make(FAST_STREAM_SLOTS, None),
@@ -63,11 +64,21 @@ pub fn H3WebTransportServer::server_init_streams(
     (setting_qpack_blocked_streams, 0UL),
     (setting_enable_connect_protocol, 1UL),
     (setting_h3_datagram, 1UL),
-    (setting_wt_enabled, 1UL),
+    (setting_wt_enabled, self.max_sessions),
     (setting_enable_webtransport_draft02, 1UL),
     (setting_wt_max_sessions_draft07, self.max_sessions),
     (setting_wt_max_sessions_draft13, self.max_sessions),
   ]
+  if self.max_sessions > 1UL {
+    // draft-17 §5.1: SETTINGS_WT_ENABLED > 1 MUST advertise all three initial flow-control settings.
+    pairs.push((setting_wt_initial_max_data, default_wt_initial_max_data))
+    pairs.push(
+      (setting_wt_initial_max_streams_uni, default_wt_initial_max_streams_uni),
+    )
+    pairs.push(
+      (setting_wt_initial_max_streams_bidi, default_wt_initial_max_streams_bidi),
+    )
+  }
   [
     @http3.control(pairs),
     @quic.encode(uni_type_qpack_encoder),
@@ -891,6 +902,44 @@ pub fn H3WebTransportServer::drain_session(
   }
   guard self.active_sessions.contains(session_id) else { return false }
   let frame = encode_drain_capsule_frame()
+  self.push_action(WriteStream(session_id, frame, false))
+  true
+}
+
+///|
+/// Emit a `WT_MAX_DATA (0x190B4D3D)` session flow-control credit update capsule (draft-17 §5.3).
+pub fn H3WebTransportServer::send_wt_max_data(
+  self : H3WebTransportServer,
+  session_id : UInt64,
+  max_data : UInt64,
+) -> Bool {
+  if self.closed || max_data > MAX_VARINT {
+    return false
+  }
+  guard self.active_sessions.contains(session_id) else { return false }
+  let frame = encode_wt_varint_capsule_frame(capsule_wt_max_data, max_data)
+  self.push_action(WriteStream(session_id, frame, false))
+  true
+}
+
+///|
+/// Emit a `WT_MAX_STREAMS` (`0x190B4D3F` bidi / `0x190B4D40` uni) session credit update capsule.
+pub fn H3WebTransportServer::send_wt_max_streams(
+  self : H3WebTransportServer,
+  session_id : UInt64,
+  is_bidi~ : Bool,
+  max_streams : UInt64,
+) -> Bool {
+  if self.closed || max_streams > MAX_VARINT {
+    return false
+  }
+  guard self.active_sessions.contains(session_id) else { return false }
+  let ctype = if is_bidi {
+    capsule_wt_max_streams_bidi
+  } else {
+    capsule_wt_max_streams_uni
+  }
+  let frame = encode_wt_varint_capsule_frame(ctype, max_streams)
   self.push_action(WriteStream(session_id, frame, false))
   true
 }

@@ -1,0 +1,31 @@
+# LunaCast Production Deployment Manifests (`deploy/`)
+
+Production deployment templates enforcing the non-negotiable runtime rules from [`docs/architecture.md`](../docs/architecture.md):
+
+1. **Zero-Conntrack UDP Path**: Kubernetes manifests default to `hostNetwork: true` and `dnsPolicy: ClusterFirstWithHostNet` so high-rate QUIC/WebTransport UDP traffic bypasses `iptables`/`IPVS` conntrack bottlenecks.
+2. **Zero Linux CFS CPU Throttling**: Containers set `requests.cpu` only — **never `limits.cpu`** — to prevent kernel CFS quota stalls on real-time media pacing.
+3. **Zero Plaintext CLI Secrets**: `cmd/lunacast` hard-rejects `--admin-token`, `--cluster-secret`, `--cert-seed`, and `--redis-password` on `argv`. All manifests pass secrets exclusively via mounted files (`--*-file=...`) or `LUNACAST_*` environment variables sourced from Kubernetes Secrets / root-owned systemd env files.
+4. **Make-Before-Break Graceful Drain**: `SIGTERM` triggers `ClusterDirectory` `Draining` status plus MOQT `GOAWAY` + WebTransport `DRAIN_WEBTRANSPORT_SESSION (0x78ae)` across all workers (`--drain-grace-ms=30000`, `terminationGracePeriodSeconds: 90`).
+
+## Port Matrix
+
+| Port | Protocol | Flag | Purpose |
+| --- | --- | --- | --- |
+| `4433` (or `443`) | UDP | `--listen` | Public client ingress (Raw QUIC `moqt-23` + WebTransport HTTP/3 `h3`) |
+| `4434` | UDP | `--mesh-listen` | Private inter-node L3 Raw QUIC mTLS 1.3 cascade |
+| `8080` | TCP | `--admin-http` | `/healthz`, `/metrics`, `POST /drain`, `/rooms/*`, `/certificate.sha256`, `/ws` (`QMUX-v1`) |
+| `7946` | UDP | `--gossip-listen` | Optional authenticated UDP gossip (`--cluster=gossip`) |
+
+## Directory Layout
+
+- [`k8s/`](./k8s/) — `DaemonSet` (recommended for bare-metal/dedicated nodes), anti-affinity `StatefulSet`, `PodDisruptionBudget`, `ServiceAccount`, `ConfigMap`, `Secret` template, and `kustomization.yaml`.
+- [`systemd/`](./systemd/) — Bare-metal / VM systemd unit (`lunacast.service`), environment file template (`lunacast.env.example`), and Linux kernel UDP tuning (`99-lunacast-udp.conf`).
+- [`windows/`](./windows/) — Post-MVP extension slot for Windows Server (`--dispatch=pure`).
+
+## Validation
+
+Run the machine-checked manifest & CLI contract verifier before deploying:
+
+```bash
+python3 scripts/check_deploy_manifests.py
+```

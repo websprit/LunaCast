@@ -397,6 +397,7 @@ pub struct TrackCache {
   priv mut has_keyframe : Bool
   priv mut has_evicted : Bool
   priv mut max_evicted_group : UInt64
+  priv mut max_cache_duration_ms : UInt64
 }
 
 ///|
@@ -435,6 +436,7 @@ pub fn TrackCache::new(
     has_keyframe: false,
     has_evicted: false,
     max_evicted_group: 0UL,
+    max_cache_duration_ms: 0UL,
   }
   if mode != Disabled && cap > 0L {
     budget.register(cache)
@@ -450,6 +452,32 @@ pub fn TrackCache::track_id(self : TrackCache) -> TrackId {
 ///|
 pub fn TrackCache::mode(self : TrackCache) -> CacheMode {
   self.mode
+}
+
+///|
+/// Configure MOQT `MAX_CACHE_DURATION (0x04)` per-object TTL in milliseconds (`0` = unbounded).
+pub fn TrackCache::set_max_cache_duration_ms(
+  self : TrackCache,
+  ms : UInt64,
+) -> Unit {
+  self.max_cache_duration_ms = ms
+}
+
+///|
+pub fn TrackCache::max_cache_duration_ms(self : TrackCache) -> UInt64 {
+  self.max_cache_duration_ms
+}
+
+///|
+/// Return `true` when `arrival_ms` has aged past `MAX_CACHE_DURATION` at `now_ms` (§10.3).
+pub fn TrackCache::is_object_expired(
+  self : TrackCache,
+  arrival_ms : UInt64,
+  now_ms : UInt64,
+) -> Bool {
+  self.max_cache_duration_ms > 0UL &&
+  now_ms > arrival_ms &&
+  now_ms - arrival_ms > self.max_cache_duration_ms
 }
 
 ///|

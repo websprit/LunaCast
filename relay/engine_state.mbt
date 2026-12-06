@@ -24,7 +24,7 @@ let max_active_rx_subgroups_per_peer : Int32 = 64
 let late_join_slice_bytes : Int32 = 16_384
 
 ///|
-/// Action emitted when subscriber aggregation opens or closes an upstream `SUBSCRIBE`.
+/// Action emitted when subscriber aggregation opens, closes, or requests a new GOP upstream.
 #derive(Eq, Debug)
 pub(all) enum UpstreamAction {
   SubscribeUpstream(
@@ -37,6 +37,13 @@ pub(all) enum UpstreamAction {
     peer~ : PeerId,
     track_id~ : TrackId,
     track~ : @wire.FullTrackName,
+  )
+  /// Deduplicated `NEW_GROUP_REQUEST (0x32)` to trigger a fresh IDR Group upstream (§9.19.19).
+  RequestNewGroupUpstream(
+    peer~ : PeerId,
+    track_id~ : TrackId,
+    track~ : @wire.FullTrackName,
+    requested_group~ : UInt64,
   )
 }
 
@@ -60,6 +67,14 @@ pub(all) enum DownstreamControl {
     track~ : @wire.FullTrackName,
     tx_alias~ : UInt64,
     largest~ : (UInt64, UInt64)?,
+    params~ : Array[@wire.MessageParam],
+    track_properties~ : Array[@wire.KeyValuePair],
+  )
+  /// Forward `PUBLISH_STATE_NOTIFY (0x22)` to downstream subscription `req_id` (§9.8).
+  PublishStateChanged(
+    peer~ : PeerId,
+    req_id~ : UInt64,
+    params~ : Array[@wire.MessageParam],
   )
 }
 
@@ -199,6 +214,11 @@ priv struct TrackHub {
   mut kind : TrackKind
   mut default_priority : Byte
   mut default_group_order : GroupOrder
+  mut track_properties : Array[@wire.KeyValuePair]
+  mut dynamic_groups : Bool
+  mut has_outstanding_new_group_req : Bool
+  mut outstanding_new_group_req : UInt64
+  mut upstream_paused : Bool
   mut cache : TrackCache
   mut publisher_peer : PeerId
   mut publisher_bound : Bool
@@ -550,6 +570,155 @@ pub fn RelayEngine::track_subscriber_count(
 }
 
 ///|
+/// Return the Track Properties associated with `track_id` (`draft-23` §7.8).
+pub fn RelayEngine::track_properties(
+  self : RelayEngine,
+  track_id : TrackId,
+) -> Array[@wire.KeyValuePair] {
+  match self.tracks.get(track_id.key) {
+    Some(hub) => hub.track_properties.copy()
+    None => []
+  }
+}
+
+///|
+/// Return the Track Properties associated with `track` by full name.
+pub fn RelayEngine::track_properties_by_name(
+  self : RelayEngine,
+  track : @wire.FullTrackName,
+) -> Array[@wire.KeyValuePair] {
+  match self.find_track(track) {
+    Some(tid) => self.track_properties(tid)
+    None => []
+  }
+}
+
+///|
+/// Return `true` when `track_id` advertised `DYNAMIC_GROUPS = 1` (§10.6).
+pub fn RelayEngine::is_dynamic_groups(
+  self : RelayEngine,
+  track_id : TrackId,
+) -> Bool {
+  match self.tracks.get(track_id.key) {
+    Some(hub) => hub.dynamic_groups
+    None => false
+  }
+}
+
+///|
+/// Return `true` when the upstream publisher has reported `PAUSED = 1` via `PUBLISH_STATE_NOTIFY`.
+pub fn RelayEngine::is_upstream_paused(
+  self : RelayEngine,
+  track_id : TrackId,
+) -> Bool {
+  match self.tracks.get(track_id.key) {
+    Some(hub) => hub.upstream_paused
+    None => false
+  }
+}
+
+///|
+/// Look up the `FullTrackName` bound to `(peer, req_id)`, if active.
+pub fn RelayEngine::subscription_track(
+  self : RelayEngine,
+  peer : PeerId,
+  req_id : UInt64,
+) -> @wire.FullTrackName? {
+  guard self.peers.get(peer.key) is Some(sp) else { return None }
+  for i = 0; i < sp.subs.length(); i = i + 1 {
+    if sp.subs[i].req_id == req_id {
+      if self.tracks.get(sp.subs[i].track_id.key) is Some(hub) {
+        return Some(hub.full_name)
+      }
+      return None
+    }
+  }
+  None
+}
+
+///|
+/// Count non-paused subscribers currently receiving `track`.
+pub fn RelayEngine::active_unpaused_subscribers(
+  self : RelayEngine,
+  track : @wire.FullTrackName,
+) -> Int32 {
+  guard self.find_track(track) is Some(tid) else { return 0 }
+  guard self.tracks.get(tid.key) is Some(hub) else { return 0 }
+  let mut cnt = 0
+  for i = 0; i < hub.subs.length(); i = i + 1 {
+    if !hub.subs[i].paused {
+      cnt += 1
+    }
+  }
+  cnt
+}
+
+///|
+/// Dynamically adjust temporal layer cap (`0..7`) for one subscriber's subscription.
+pub fn RelayEngine::set_subscription_max_tid(
+  self : RelayEngine,
+  peer : PeerId,
+  req_id : UInt64,
+  track_id : TrackId,
+  max_tid : Byte,
+) -> Unit {
+  guard self.peers.get(peer.key) is Some(sp) else { return }
+  sp.pacer.set_subscription_max_tid({ req_id, track: track_id, }, max_tid)
+}
+
+///|
+/// Dynamically update the effective downstream priority of one subscription (e.g. Active Speaker boost).
+pub fn RelayEngine::set_subscription_priority(
+  self : RelayEngine,
+  peer : PeerId,
+  req_id : UInt64,
+  priority : Byte,
+) -> Bool {
+  guard self.peers.get(peer.key) is Some(sp) else { return false }
+  for i = 0; i < sp.subs.length(); i = i + 1 {
+    if sp.subs[i].req_id == req_id {
+      let tid = sp.subs[i].track_id
+      guard self.tracks.get(tid.key) is Some(hub) else { return false }
+      for j = 0; j < hub.subs.length(); j = j + 1 {
+        if hub.subs[j].peer_id == peer && hub.subs[j].req_id == req_id {
+          hub.subs[j].sub_priority = priority
+          sp.pacer.update_subscription_priority(
+            { req_id, track: tid, },
+            priority,
+            hub.subs[j].delivery_timeout_ms,
+          )
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Propagate an upstream `PUBLISH_STATE_NOTIFY (0x22)` to `track`'s metadata and all subscribers.
+pub fn RelayEngine::on_upstream_publish_state_notify(
+  self : RelayEngine,
+  track : @wire.FullTrackName,
+  params : Array[@wire.MessageParam],
+  on_downstream : (DownstreamControl) -> Unit,
+) -> Unit {
+  guard self.find_track(track) is Some(tid) else { return }
+  guard self.tracks.get(tid.key) is Some(hub) else { return }
+  for p in params {
+    if p.ptype == @wire.param_largest_object && p.value is @wire.Loc(loc) {
+      self.record_upstream_largest(tid, loc.group, loc.object)
+    } else if p.ptype == @wire.param_paused && p.value is @wire.U8(v) {
+      hub.upstream_paused = v == b'\x01'
+    }
+  }
+  for i = 0; i < hub.subs.length(); i = i + 1 {
+    let b = hub.subs[i]
+    on_downstream(PublishStateChanged(peer=b.peer_id, req_id=b.req_id, params~))
+  }
+}
+
+///|
 pub fn RelayEngine::find_track(
   self : RelayEngine,
   track : @wire.FullTrackName,
@@ -687,6 +856,11 @@ fn RelayEngine::get_or_create_track(
         kind,
         default_priority,
         default_group_order,
+        track_properties: [],
+        dynamic_groups: false,
+        has_outstanding_new_group_req: false,
+        outstanding_new_group_req: 0UL,
+        upstream_paused: false,
         cache: real_cache,
         publisher_peer: PeerId::invalid(),
         publisher_bound: false,
@@ -717,4 +891,71 @@ fn RelayEngine::maybe_gc_track(self : RelayEngine, tid : TrackId) -> Unit {
     self.track_index.remove(hub.track_key)
     ignore(self.tracks.remove(tid.key))
   }
+}
+
+///|
+/// List deduplicated announced track namespaces currently known to this `RelayEngine`
+/// (from both active `TrackHub`s and `PUBLISH_NAMESPACE` trie entries), optionally filtered
+/// by `prefix` (used by DX `GET /announced` endpoints).
+pub fn RelayEngine::list_announced_namespaces(
+  self : RelayEngine,
+  prefix~ : @wire.TrackNamespace = { parts: [], },
+) -> Array[@wire.TrackNamespace] {
+  let out : Array[@wire.TrackNamespace] = []
+  let push_unique = fn(ns : @wire.TrackNamespace) -> Unit {
+    if !namespace_has_prefix(ns, prefix) {
+      return
+    }
+    for existing in out {
+      if existing == ns {
+        return
+      }
+    }
+    out.push(ns)
+  }
+  for _, tid in self.track_index {
+    if self.tracks.get(tid.key) is Some(hub) &&
+      (hub.publisher_bound || hub.publisher_peer.is_valid()) {
+      push_unique(hub.full_name.track_ns)
+    }
+  }
+  self.ns_trie.each_published_under(prefix, fn(suffix, _peer) {
+    let full_parts : Array[Bytes] = Array(
+      capacity=prefix.parts.length() + suffix.parts.length(),
+    )
+    for p in prefix.parts {
+      full_parts.push(p)
+    }
+    for s in suffix.parts {
+      full_parts.push(s)
+    }
+    push_unique({ parts: full_parts, })
+  })
+  out
+}
+
+///|
+/// Return the latest non-expired cached object `(group_id, object_id, payload)` for `track`
+/// (used by DX `GET /fetch/<ns>/<track>` debugging endpoints).
+pub fn RelayEngine::latest_cached_object(
+  self : RelayEngine,
+  track : @wire.FullTrackName,
+  now_ms~ : UInt64 = 0UL,
+) -> (UInt64, UInt64, Bytes)? {
+  guard self.find_track(track) is Some(tid) else { return None }
+  guard self.tracks.get(tid.key) is Some(hub) else { return None }
+  let mut latest : (UInt64, UInt64, Bytes)? = None
+  ignore(
+    hub.cache.query_range(
+      ResolvedRange::all(),
+      true,
+      fn(o) {
+        if latest is None {
+          latest = Some((o.group_id, o.object_id, o.payload))
+        }
+      },
+      now_ms~,
+    ),
+  )
+  latest
 }

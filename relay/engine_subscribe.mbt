@@ -8,6 +8,8 @@ priv struct ParsedSubParams {
   paused : Bool
   delivery_timeout_ms : UInt64
   filter_updated : Bool
+  has_fill_params : Bool
+  new_group_request : UInt64?
 }
 
 ///|
@@ -39,6 +41,8 @@ fn validate_and_parse_params(
   let mut raw_filter = init_raw_filter
   let mut range = init_range
   let mut filter_updated = false
+  let mut has_fill_params = false
+  let mut new_group_request : UInt64? = None
 
   for i = 0; i < params.length(); i = i + 1 {
     let p = params[i]
@@ -108,6 +112,28 @@ fn validate_and_parse_params(
         }
         _ => return Err(@wire.err_invalid_parameter)
       }
+    } else if p.ptype == @wire.param_include_properties {
+      match p.value {
+        @wire.U8(b'\x00') | @wire.U8(b'\x01') => ()
+        _ => return Err(@wire.err_invalid_parameter)
+      }
+    } else if p.ptype == @wire.param_fill_parameters {
+      match p.value {
+        @wire.Nested(_) => has_fill_params = true
+        _ => return Err(@wire.err_invalid_parameter)
+      }
+    } else if p.ptype == @wire.param_new_group_request {
+      match p.value {
+        @wire.VarInt(v) => new_group_request = Some(v)
+        _ => return Err(@wire.err_invalid_parameter)
+      }
+    } else if p.ptype == @wire.param_subgroup_filter ||
+      p.ptype == @wire.param_objectid_filter ||
+      p.ptype == @wire.param_priority_filter ||
+      p.ptype == @wire.param_object_property_filter ||
+      p.ptype == @wire.param_track_property_filter {
+      // draft-23 §3.3.2: MAX_FILTER_RANGES defaults to 0 -> MUST reject Range Filters!
+      return Err(@wire.req_err_invalid_filter)
     }
   }
 
@@ -135,7 +161,58 @@ fn validate_and_parse_params(
     paused,
     delivery_timeout_ms,
     filter_updated,
+    has_fill_params,
+    new_group_request,
   })
+}
+
+///|
+/// Deduplicated `NEW_GROUP_REQUEST (0x32)` upstream propagation (§9.19.19).
+fn maybe_forward_new_group_request(
+  tid : TrackId,
+  hub : TrackHub,
+  req_group : UInt64,
+  on_upstream : (UpstreamAction) -> Unit,
+) -> Unit {
+  if !hub.dynamic_groups || !hub.publisher_peer.is_valid() {
+    return
+  }
+  let largest_group = match hub.cache.largest_location() {
+    Some((cg, _)) =>
+      match hub.upstream_largest {
+        Some((ug, _)) if ug > cg => ug
+        _ => cg
+      }
+    None =>
+      match hub.upstream_largest {
+        Some((ug, _)) => ug
+        None => 0UL
+      }
+  }
+  let has_largest = hub.cache.largest_location() is Some(_) ||
+    hub.upstream_largest is Some(_)
+  if req_group != 0UL && has_largest && req_group <= largest_group {
+    return
+  }
+  let eff_req = if req_group == 0UL && has_largest {
+    largest_group + 1UL
+  } else {
+    req_group
+  }
+  if hub.has_outstanding_new_group_req &&
+    hub.outstanding_new_group_req >= eff_req {
+    return
+  }
+  hub.has_outstanding_new_group_req = true
+  hub.outstanding_new_group_req = eff_req
+  on_upstream(
+    RequestNewGroupUpstream(
+      peer=hub.publisher_peer,
+      track_id=tid,
+      track=hub.full_name,
+      requested_group=eff_req,
+    ),
+  )
 }
 
 ///|
@@ -287,10 +364,10 @@ pub fn RelayEngine::subscribe(
   kind_hint~ : TrackKind = Video,
   on_upstream~ : (UpstreamAction) -> Unit = fn(_) { () },
 ) -> SubscribeResult {
-  if @wire.is_reserved_dot_namespace(track.track_ns) {
+  if is_forbidden_relay_namespace(track.track_ns) {
     return Rejected(
       code=@wire.req_err_does_not_exist,
-      reason="reserved '.' namespace is forbidden",
+      reason="reserved namespace is forbidden",
     )
   }
   guard self.peers.get(peer.key) is Some(sub_peer) else {
@@ -354,8 +431,9 @@ pub fn RelayEngine::subscribe(
     ) {
     Ok(v) => v
     Err(code) =>
-      return if code == @wire.req_err_invalid_range {
-        Rejected(code~, reason="invalid SUBSCRIBE location range")
+      return if code == @wire.req_err_invalid_range ||
+        code == @wire.req_err_invalid_filter {
+        Rejected(code~, reason="invalid SUBSCRIBE range or filter")
       } else {
         ProtocolError(code~, reason="invalid SUBSCRIBE parameter")
       }
@@ -442,12 +520,15 @@ pub fn RelayEngine::subscribe(
         self.upstream_dedup_hits += 1UL
       }
     }
+    if parsed.new_group_request is Some(ngr) {
+      maybe_forward_new_group_request(tid, hub, ngr, on_upstream)
+    }
   }
 
-  // Late-Join cache replay (`Windowed` replays all matching groups in requested GroupOrder;
-  // `KeyframeOnly` replays newest keyframe group; large >64 KiB objects stage cleanly).
+  // Late-Join cache replay (skipped when subscriber explicitly uses `FILL_PARAMETERS (0x23)`
+  // so objects are delivered once on the standard Fill Fetch Stream per `draft-23` §3.4).
   let mut late_join = 0
-  if !parsed.paused && hub.cache.group_count() > 0 {
+  if !parsed.paused && !parsed.has_fill_params && hub.cache.group_count() > 0 {
     let sub_key : SubKey = { req_id, track: tid, }
     let route : SubRoute = {
       sub: sub_key,
@@ -530,10 +611,11 @@ pub fn RelayEngine::subscribe(
           parsed.range,
           parsed.group_order == Descending,
           replay_one,
+          now_ms~,
         ),
       )
     } else if hub.cache.has_keyframe() {
-      ignore(hub.cache.each_latest_keyframe_group(replay_one))
+      ignore(hub.cache.each_latest_keyframe_group(replay_one, now_ms~))
     }
     // Close completed historical Subgroup streams that finished replaying directly.
     for k = 0; k < direct_sgs.length(); k = k + 1 {
@@ -740,6 +822,9 @@ pub fn RelayEngine::update_subscription(
             on_upstream,
           ),
         )
+      }
+      if !parsed.paused && parsed.new_group_request is Some(ngr) {
+        maybe_forward_new_group_request(found_tid, hub, ngr, on_upstream)
       }
       if parsed.filter_updated && b.staged_head < b.staged_replays.length() {
         b.staged_replays.clear()

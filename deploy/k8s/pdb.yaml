@@ -1,0 +1,12 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: lunacast-pdb
+  namespace: lunacast
+  labels:
+    app.kubernetes.io/name: lunacast
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: lunacast

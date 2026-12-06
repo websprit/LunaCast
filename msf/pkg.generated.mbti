@@ -8,15 +8,33 @@ import {
 }
 
 // Values
-pub fn apply_delta(MsfCatalog, MsfDelta) -> MsfCatalog raise MsfError
+pub fn apply_delta(MsfCatalog, MsfDelta, catalog_ns? : String) -> MsfCatalog raise MsfError
+
+pub fn compression_from_properties(BytesView) -> UInt64 raise MsfError
 
 pub fn decode_catalog(String) -> CatalogDoc raise MsfError
 
+pub fn decode_catalog_bytes(BytesView, compression? : UInt64, max_decompressed_bytes? : Int32) -> CatalogDoc raise MsfError
+
+pub let default_max_catalog_bytes : Int32
+
 pub fn encode_catalog(MsfCatalog) -> String
+
+pub fn encode_catalog_bytes(CatalogDoc, gzip? : Bool) -> Bytes
+
+pub fn encode_compression_property(UInt64) -> Bytes raise MsfError
 
 pub fn encode_delta(MsfDelta) -> String
 
+pub let msf_compression_gzip : UInt64
+
+pub let msf_compression_none : UInt64
+
 pub let msf_packaging_loc : String
+
+pub let msf_prop_compression : UInt64
+
+pub let msf_prop_event_timeline_header : UInt64
 
 pub let msf_version : String
 

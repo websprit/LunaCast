@@ -1,12 +1,68 @@
 ///|
-/// Handle `PUBLISH_NAMESPACE`: rejects `[b"."]` and per-peer namespace flood.
+fn is_forbidden_relay_namespace(ns : @wire.TrackNamespace) -> Bool {
+  @wire.is_reserved_dot_namespace(ns) || @wire.is_reserved_session_namespace(ns)
+}
+
+///|
+/// Filter `SUBSCRIBE_TRACKS` parameters forwarded on derived `PUBLISH` messages (§3.5.2).
+fn filter_subscribe_tracks_publish_params(
+  params : Array[@wire.MessageParam],
+) -> (Array[@wire.MessageParam], Bool) {
+  let out : Array[@wire.MessageParam] = []
+  let mut include_props = true
+  for p in params {
+    if p.ptype == @wire.param_include_properties && p.value is @wire.U8(b'\x00') {
+      include_props = false
+    } else if p.ptype != @wire.param_authorization_token &&
+      p.ptype != @wire.param_track_property_filter &&
+      p.ptype != @wire.param_rendezvous_timeout &&
+      p.ptype != @wire.param_new_group_request &&
+      p.ptype != @wire.param_include_properties {
+      out.push(p)
+    }
+  }
+  (out, include_props)
+}
+
+///|
+/// Apply standard MOQT Track Properties (§10) onto `hub` and its `TrackCache`.
+fn apply_track_properties(
+  hub : TrackHub,
+  props : Array[@wire.KeyValuePair],
+) -> Unit {
+  hub.track_properties = props.copy()
+  hub.dynamic_groups = false
+  hub.cache.set_max_cache_duration_ms(0UL)
+  for p in props {
+    match p {
+      IntPair(k, v) =>
+        if k == @wire.prop_max_cache_duration {
+          hub.cache.set_max_cache_duration_ms(v)
+        } else if k == @wire.prop_default_pub_priority && v <= 255UL {
+          hub.default_priority = v.to_byte()
+        } else if k == @wire.prop_default_pub_group_order {
+          if v == 1UL {
+            hub.default_group_order = Ascending
+          } else if v == 2UL {
+            hub.default_group_order = Descending
+          }
+        } else if k == @wire.prop_dynamic_groups {
+          hub.dynamic_groups = v == 1UL
+        }
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Handle `PUBLISH_NAMESPACE`: rejects `[b"."]` / `[b".session"]` and per-peer namespace flood.
 pub fn RelayEngine::publish_namespace(
   self : RelayEngine,
   peer : PeerId,
   prefix : @wire.TrackNamespace,
   on_notify : (NamespaceNotify) -> Unit,
 ) -> Bool {
-  if @wire.is_reserved_dot_namespace(prefix) {
+  if is_forbidden_relay_namespace(prefix) {
     return false
   }
   guard self.peers.get(peer.key) is Some(p) else { return false }
@@ -55,7 +111,7 @@ pub fn RelayEngine::subscribe_namespace(
   prefix : @wire.TrackNamespace,
   on_notify : (NamespaceNotify) -> Unit,
 ) -> Bool {
-  if @wire.is_reserved_dot_namespace(prefix) {
+  if is_forbidden_relay_namespace(prefix) {
     return false
   }
   guard self.peers.get(peer.key) is Some(p) else { return false }
@@ -106,10 +162,10 @@ pub fn RelayEngine::subscribe_tracks(
   now_ms~ : UInt64 = 0UL,
   on_downstream~ : (DownstreamControl) -> Unit = fn(_) { () },
 ) -> SubscribeResult {
-  if @wire.is_reserved_dot_namespace(prefix) {
+  if is_forbidden_relay_namespace(prefix) {
     return Rejected(
       code=@wire.req_err_does_not_exist,
-      reason="reserved '.' namespace is forbidden",
+      reason="reserved namespace is forbidden",
     )
   }
   guard self.peers.get(peer.key) is Some(p) else {
@@ -122,18 +178,22 @@ pub fn RelayEngine::subscribe_tracks(
     )
   }
   // Validate parameters upfront using shared strict parser.
-  guard validate_and_parse_params(
+  match
+    validate_and_parse_params(
       params,
       b'\x80',
       Descending,
       ObjLocation::none(),
       allow_group_order=true,
-    )
-    is Ok(_) else {
-    return ProtocolError(
-      code=@wire.err_invalid_parameter,
-      reason="invalid SUBSCRIBE_TRACKS parameter",
-    )
+    ) {
+    Ok(_) => ()
+    Err(code) =>
+      return if code == @wire.req_err_invalid_filter ||
+        code == @wire.req_err_invalid_range {
+        Rejected(code~, reason="invalid SUBSCRIBE_TRACKS filter")
+      } else {
+        ProtocolError(code~, reason="invalid SUBSCRIBE_TRACKS parameter")
+      }
   }
   if !self.ns_trie.register_subscriber(
       prefix,
@@ -165,14 +225,18 @@ pub fn RelayEngine::subscribe_tracks(
       matching_tracks.push(hub.full_name)
     }
   })
+  let (fwd_params, include_props) = filter_subscribe_tracks_publish_params(
+    params,
+  )
   let mut total_replayed = 0
   for i = 0; i < matching_tracks.length(); i = i + 1 {
     let tr = matching_tracks[i]
     let sub_req_id = p.alloc_local_sub_req_id()
     if self.subscribe(peer, sub_req_id, tr, params~, now_ms~)
-      is Ok(tx_alias~, largest~, late_join_objects~, ..) {
+      is Ok(track_id=tid, tx_alias~, largest~, late_join_objects~, ..) {
       entry.spawned_req_ids.push(sub_req_id)
       total_replayed += late_join_objects
+      let tprops = if include_props { self.track_properties(tid) } else { [] }
       on_downstream(
         InitiatePublish(
           peer~,
@@ -181,6 +245,8 @@ pub fn RelayEngine::subscribe_tracks(
           track=tr,
           tx_alias~,
           largest~,
+          params=fwd_params,
+          track_properties=tprops,
         ),
       )
     }
@@ -227,17 +293,31 @@ pub fn RelayEngine::register_publisher(
   kind~ : TrackKind = Video,
   default_priority~ : Byte = b'\x80',
   default_group_order~ : GroupOrder = Descending,
+  track_properties~ : Array[@wire.KeyValuePair] = [],
   cache_mode? : CacheMode,
   cache_cap_bytes? : Int32,
   now_ms~ : UInt64 = 0UL,
   on_downstream~ : (DownstreamControl) -> Unit = fn(_) { () },
 ) -> TrackId? {
-  if @wire.is_reserved_dot_namespace(track.track_ns) {
+  if is_forbidden_relay_namespace(track.track_ns) {
+    return None
+  }
+  if @wire.find_unsupported_mandatory_track_property(track_properties[:])
+    is Some(_) {
     return None
   }
   guard self.peers.get(peer.key) is Some(pub_state) else { return None }
+  let mut eff_cache_mode = cache_mode
+  if eff_cache_mode is None {
+    for p in track_properties {
+      if p is IntPair(k, v) && k == @wire.prop_max_cache_duration && v > 0UL {
+        eff_cache_mode = Some(Windowed)
+        break
+      }
+    }
+  }
   guard self.get_or_create_track(
-      track, kind, default_priority, default_group_order, cache_mode, cache_cap_bytes,
+      track, kind, default_priority, default_group_order, eff_cache_mode, cache_cap_bytes,
     )
     is Some(tid) else {
     return None
@@ -279,6 +359,8 @@ pub fn RelayEngine::register_publisher(
   }
   hub.publisher_peer = peer
   hub.publisher_bound = true
+  hub.upstream_paused = false
+  apply_track_properties(hub, track_properties)
   if old_pub != peer || !was_bound {
     // Clear stale group watermarks on existing subscribers so a fresh publisher starting at
     // Group 0 is never dropped as `DroppedStaleGroup`!
@@ -306,6 +388,14 @@ pub fn RelayEngine::register_publisher(
           )
           is Ok(tx_alias~, largest~, ..) {
           st.spawned_req_ids.push(sub_req_id)
+          let (fwd_params, include_props) = filter_subscribe_tracks_publish_params(
+            st.params,
+          )
+          let tprops = if include_props {
+            hub.track_properties.copy()
+          } else {
+            []
+          }
           on_downstream(
             InitiatePublish(
               peer=st.peer_id,
@@ -314,6 +404,8 @@ pub fn RelayEngine::register_publisher(
               track~,
               tx_alias~,
               largest~,
+              params=fwd_params,
+              track_properties=tprops,
             ),
           )
         }

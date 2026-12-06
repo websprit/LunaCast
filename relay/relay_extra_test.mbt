@@ -683,3 +683,257 @@ test "regression: multi-chunk mid-object drop resets stream, out-of-order Group 
   assert_true(relay.unsubscribe_tracks(watcher, 20UL))
   assert_eq(relay.track_subscriber_count(relay.find_track(tr2).unwrap()), 1)
 }
+
+///|
+test "Stage A2: TrackProperties persistence, MAX_CACHE_DURATION TTL, .session isolation, and NEW_GROUP_REQUEST dedup" {
+  let relay = @relay.RelayEngine::new()
+  let pub_p = relay.add_peer().unwrap()
+  let sub1 = relay.add_peer().unwrap()
+  let sub2 = relay.add_peer().unwrap()
+
+  // 1. `.session` reserved namespace MUST be rejected on publish/subscribe/fetch (§6.5).
+  let ses_tr = mk_track([b".session", b"internal"], b"stats")
+  assert_true(relay.register_publisher(pub_p, ses_tr, 0UL) is None)
+  assert_false(
+    relay.publish_namespace(pub_p, { parts: [b".session"], }, _ => ()),
+  )
+  assert_true(
+    relay.subscribe(sub1, 0UL, ses_tr) is Rejected(code~, ..) &&
+    code == @wire.req_err_does_not_exist,
+  )
+
+  // 2. Unknown Mandatory Track Property (0x4001) MUST be rejected (§3.6).
+  let tr = mk_track([b"room", b"a2"], b"video")
+  assert_true(
+    relay.register_publisher(pub_p, tr, 1UL, track_properties=[
+      BytesPair(0x4001UL, b"x"),
+    ])
+    is None,
+  )
+
+  // 3. Valid Track Properties persist (MAX_CACHE_DURATION=500ms, DYNAMIC_GROUPS=1, VIDEO_CONFIG).
+  let props : Array[@wire.KeyValuePair] = [
+    IntPair(@wire.prop_max_cache_duration, 500UL),
+    BytesPair(@loc.prop_video_config, b"\x01\x64\x00\x1f"),
+    IntPair(@wire.prop_dynamic_groups, 1UL),
+  ]
+  guard relay.register_publisher(
+      pub_p,
+      tr,
+      1UL,
+      kind=Video,
+      track_properties=props,
+      cache_mode=Windowed,
+    )
+    is Some(tid) else {
+    fail("register_publisher failed")
+  }
+  assert_eq(relay.track_properties(tid).length(), 3)
+  assert_true(relay.is_dynamic_groups(tid))
+
+  // Ingest keyframe at t=1000ms.
+  let kf_props = Buffer(capacity=16)
+  try! @wire.encode_kvps(kf_props, [
+    BytesPair(@loc.prop_video_frame_marking, b"\xE0"),
+  ])
+  ignore(
+    relay.on_object_chunk(
+      pub_p,
+      mk_chunk(1UL, 1UL, 0UL, 0UL, kf_props.to_bytes(), b"idr_frame"),
+      1000UL,
+    ),
+  )
+
+  // Fetch at t=1200ms (age 200ms <= 500ms) hits cache; Fetch at t=2000ms (age 1000ms > 500ms) skips expired!
+  let flt : @wire.LocationFilter = {
+    filter_type: @wire.loc_filter_absolute_start,
+    start_group: 1UL,
+    start_object: 0UL,
+    end_group_delta: 0UL,
+    end_object: 0UL,
+  }
+  let ok_buf = Buffer()
+  assert_true(
+    relay.handle_fetch(sub1, 0UL, tr, flt, now_ms=1200UL, ok_buf)
+    is ServedFromCache(objects_written=1, ..),
+  )
+  let exp_buf = Buffer()
+  assert_true(
+    relay.handle_fetch(sub1, 2UL, tr, flt, now_ms=2000UL, exp_buf)
+    is ServedFromCache(objects_written=0, ..),
+  )
+
+  // Range Filter parameter MUST be rejected with INVALID_FILTER when MAX_FILTER_RANGES=0.
+  let bad_rf : Array[@wire.MessageParam] = [
+    { ptype: @wire.param_subgroup_filter, value: @wire.LenBytes(b"\x00"), },
+  ]
+  assert_true(
+    relay.subscribe(sub1, 4UL, tr, params=bad_rf, now_ms=1200UL)
+    is Rejected(code~, ..) &&
+    code == @wire.req_err_invalid_filter,
+  )
+
+  // 4. Deduplicated NEW_GROUP_REQUEST (§9.19.19): two subscribers ask for new group -> only ONE upstream action until group advances!
+  let up_acts : Array[@relay.UpstreamAction] = []
+  let ngr_params : Array[@wire.MessageParam] = [
+    { ptype: @wire.param_new_group_request, value: @wire.VarInt(0UL), },
+  ]
+  assert_true(
+    relay.subscribe(sub1, 6UL, tr, params=ngr_params, now_ms=1200UL, on_upstream=a => {
+      up_acts.push(a)
+    })
+    is Ok(..),
+  )
+  assert_true(
+    relay.subscribe(sub2, 8UL, tr, params=ngr_params, now_ms=1200UL, on_upstream=a => {
+      up_acts.push(a)
+    })
+    is Ok(..),
+  )
+  assert_eq(up_acts.length(), 1)
+  assert_true(up_acts[0] is RequestNewGroupUpstream(requested_group=2UL, ..))
+
+  // Group advances to 2 -> clears outstanding flag so a later NEW_GROUP_REQUEST forwards again!
+  ignore(
+    relay.on_object_chunk(
+      pub_p,
+      mk_chunk(1UL, 2UL, 0UL, 0UL, kf_props.to_bytes(), b"idr_g2"),
+      1300UL,
+    ),
+  )
+  assert_true(
+    relay.update_subscription(
+      sub1,
+      6UL,
+      [{ ptype: @wire.param_new_group_request, value: @wire.VarInt(3UL), }],
+      on_upstream=a => up_acts.push(a),
+    ),
+  )
+  assert_eq(up_acts.length(), 2)
+  assert_true(up_acts[1] is RequestNewGroupUpstream(requested_group=3UL, ..))
+}
+
+///|
+test "Stage A2: PeerPacer cross-track L2 respects priority (never kills speaker) and gates L1 recovery on base_layer_sync" {
+  // 1. Cross-track L2 priority test: Speaker (sub_priority=10, group_id=5) vs Background tile (sub_priority=200, group_id=99999).
+  let cfg : @relay.RelayConfig = {
+    ..@relay.RelayConfig::default(),
+    max_pending_bytes_per_peer: 1200,
+    stream_write_watermark_bytes: 512,
+  }
+  let pacer = @relay.PeerPacer::new(config=cfg)
+  let relay = @relay.RelayEngine::new()
+  let pub_p = relay.add_peer().unwrap()
+  let spk_tid = relay
+    .register_publisher(pub_p, mk_track([b"r"], b"speaker"), 0UL)
+    .unwrap()
+  let tile_tid = relay
+    .register_publisher(pub_p, mk_track([b"r"], b"tile"), 1UL)
+    .unwrap()
+  let spk_sub : @relay.SubKey = { req_id: 0UL, track: spk_tid, }
+  let tile_sub : @relay.SubKey = { req_id: 2UL, track: tile_tid, }
+  let spk_route : @relay.SubRoute = {
+    sub: spk_sub,
+    tx_alias: 0UL,
+    kind: Video,
+    sub_priority: b'\x0A',
+    pub_priority: b'\x80',
+    group_order: Descending,
+    delivery_timeout_ms: 0UL,
+  }
+  let tile_route : @relay.SubRoute = {
+    sub: tile_sub,
+    tx_alias: 1UL,
+    kind: Video,
+    sub_priority: b'\xC8',
+    pub_priority: b'\x80',
+    group_order: Descending,
+    delivery_timeout_ms: 0UL,
+  }
+  let kf_meta = try! @loc.LocFastMeta::build(
+    marking=Bytes::from_array([@loc.frame_marking_byte0(independent=true)])[:],
+  )
+  let p500 = Bytes::make(500, b'\x55')
+  let spk_obj : @relay.FastObjectRef = {
+    track_id: spk_tid,
+    delivery: @wire.Subgroup,
+    group_id: 5UL,
+    subgroup_id: 0UL,
+    object_id: 0UL,
+    priority: b'\x80',
+    default_priority: false,
+    status: @wire.obj_status_normal,
+    subgroup_first_object: true,
+    subgroup_end_of_group: false,
+    meta: kf_meta,
+    raw_props: b""[:],
+    payload_len: 500,
+    offset: 0,
+    payload: p500[:],
+    arrival_ms: 100UL,
+  }
+  let tile_obj : @relay.FastObjectRef = {
+    ..spk_obj,
+    track_id: tile_tid,
+    group_id: 99_999UL,
+    arrival_ms: 101UL,
+  }
+  assert_eq(pacer.enqueue_routed(spk_obj, spk_route, 100UL), Enqueued)
+  assert_eq(pacer.enqueue_routed(tile_obj, tile_route, 101UL), Enqueued)
+  // Force over-cap with another speaker object: MUST evict low-priority tile (group 99999), NOT speaker (group 5)!
+  let spk_obj2 = { ..spk_obj, object_id: 1UL, subgroup_first_object: false, }
+  assert_eq(pacer.enqueue_routed(spk_obj2, spk_route, 102UL), Enqueued)
+  // Next polled op must belong to speaker (tx_alias=0), while tile stream was dropped!
+  guard pacer.poll_next(102UL) is SendSubgroupObject(payload~, ..) else {
+    fail("expected speaker object")
+  }
+  assert_eq(payload.length(), 500)
+  assert_eq(pacer.stats().l2_dropped, 1UL)
+
+  // 2. Level-1 TID up-switch gating (`base_layer_sync` B=1):
+  let p2 = @relay.PeerPacer::new(config={
+    ..@relay.RelayConfig::default(),
+    max_pending_bytes_per_peer: 4096,
+    level1_lag_ms: 100UL,
+    level1_drop_min_tid: b'\x01',
+  })
+  let tid1_no_sync = try! @loc.LocFastMeta::build(
+    marking=Bytes::from_array([
+        @loc.frame_marking_byte0(independent=false, temporal_id=b'\x01'),
+      ])[:],
+  )
+  let tid1_sync = try! @loc.LocFastMeta::build(
+    marking=Bytes::from_array([
+        @loc.frame_marking_byte0(
+          independent=false,
+          base_layer_sync=true,
+          temporal_id=b'\x01',
+        ),
+      ])[:],
+  )
+  // Trigger Level-1 shed on lagged TID=1 frame (`now_ms - arrival_ms = 200 >= 100`).
+  let lagged_t1 : @relay.FastObjectRef = {
+    ..spk_obj,
+    group_id: 10UL,
+    object_id: 1UL,
+    subgroup_first_object: false,
+    meta: tid1_no_sync,
+    payload_len: 10,
+    payload: b"0123456789"[:],
+    arrival_ms: 100UL,
+  }
+  assert_eq(p2.enqueue_routed(lagged_t1, spk_route, 300UL), DroppedLevel1)
+  assert_eq(p2.subscription_active_max_tid(spk_sub), b'\x00')
+  // Even when congestion vanishes (lag=0), a non-sync TID=1 frame MUST stay dropped!
+  let calm_no_sync = { ..lagged_t1, object_id: 2UL, arrival_ms: 310UL, }
+  assert_eq(p2.enqueue_routed(calm_no_sync, spk_route, 310UL), DroppedLevel1)
+  // Once an RFC 9626 `base_layer_sync` (B=1) frame arrives under calm load, TID=1 recovers!
+  let calm_sync = {
+    ..lagged_t1,
+    object_id: 3UL,
+    meta: tid1_sync,
+    arrival_ms: 320UL,
+  }
+  assert_eq(p2.enqueue_routed(calm_sync, spk_route, 320UL), Enqueued)
+  assert_eq(p2.subscription_active_max_tid(spk_sub), b'\x07')
+}
