@@ -120,7 +120,7 @@ pub async fn run_multiprocess_cluster(
     let conn_opt = @async.with_timeout_opt(1000, () => {
       @socket.Tcp::connect(addr)
     }) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
+      _ => None
     }
     guard conn_opt is Some(tcp) else { return false }
     defer tcp.close()
@@ -132,7 +132,7 @@ pub async fn run_multiprocess_cluster(
         timeout_ms=1000,
       ),
     ) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
+      _ => None
     }
     guard hs_ok is Some(_) else { return false }
     let hdr : @cascade.LoopHeader = {
@@ -158,7 +158,7 @@ pub async fn run_multiprocess_cluster(
       tcp.write(frame)
       true
     } catch {
-      e => if @async.is_being_cancelled() { raise e } else { false }
+      _ => false
     }
     wrote
   }
@@ -206,11 +206,11 @@ pub async fn run_multiprocess_cluster(
               timeout_ms=1000,
             ),
           ) catch {
-            e => if @async.is_being_cancelled() { raise e } else { None }
+            _ => None
           }
           guard hs_ok is Some(peer_slot) else { return }
           let frame_opt = Some(@cascade.read_loop_frame(conn)) catch {
-            e => if @async.is_being_cancelled() { raise e } else { None }
+            _ => None
           }
           guard frame_opt is Some((hdr, _, body)) else { return }
           if hdr.op == @cascade.loop_op_drain_goaway {
@@ -362,9 +362,7 @@ pub async fn run_multiprocess_cluster(
       for w = 0; w < num_w; w = w + 1 {
         if worker_udp_slots[w] is Some(_) && worker_loop_slots[w] is Some(_) {
           ready_cnt += 1
-        } else if (Some(procs[w].try_wait()) catch {
-            e => if @async.is_being_cancelled() { raise e } else { None }
-          })
+        } else if (Some(procs[w].try_wait()) catch { _ => None })
           is Some(Some(exit_code)) {
           raise Failure::Failure(
             "worker slot \{w} exited prematurely before ready (code=\{exit_code})",
@@ -407,19 +405,13 @@ pub async fn run_multiprocess_cluster(
     // `PureCidRouter`, respawn with fresh `:0` ports, and broadcast updated sibling addresses!
     while !should_stop() {
       for w = 0; w < num_w; w = w + 1 {
-        if (Some(procs[w].try_wait()) catch {
-            e => if @async.is_being_cancelled() { raise e } else { None }
-          })
-          is Some(Some(_)) {
+        if (Some(procs[w].try_wait()) catch { _ => None }) is Some(Some(_)) {
           router.set_worker_alive(w.to_byte(), false)
           worker_udp_slots[w] = None
           worker_loop_slots[w] = None
           if !router_draining && !stop_router && !should_stop() {
             @async.sleep(50)
-            if (Some(spawn_slot(w)) catch {
-                e => if @async.is_being_cancelled() { raise e } else { None }
-              })
-              is Some(restarted) {
+            if (Some(spawn_slot(w)) catch { _ => None }) is Some(restarted) {
               procs[w] = restarted
               let mut recovered = false
               for _retry = 0; _retry < 200; _retry = _retry + 1 {

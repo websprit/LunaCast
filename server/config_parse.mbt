@@ -577,9 +577,7 @@ fn trim_ascii_whitespace(s : String) -> StringView {
 
 ///|
 async fn read_trimmed_secret_file(path : String) -> Result[String, String] {
-  let text_opt = Some(@fs.read_file(path).text()) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
-  }
+  let text_opt = Some(@fs.read_file(path).text()) catch { _ => None }
   guard text_opt is Some(raw) else {
     return Err("failed to read secret file: \{path}")
   }

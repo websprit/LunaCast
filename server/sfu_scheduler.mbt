@@ -51,6 +51,13 @@ fn is_screen_share_track_name(name : Bytes) -> Bool {
 /// Fallback Simulcast `altGroup` discovery from a cached room MSF catalog track
 /// (`lunacast/v1/room/<room_id>/catalog`), enabling cross-worker L2/L3 subscribers on workers
 /// without a local `RoomManager` entry to resolve the full rendition ladder before pulling layers.
+///
+/// Precondition: the target worker must already hold the room catalog in its local `RelayEngine`
+/// cache (typically because a client subscribed to `lunacast/v1/room/<room_id>/catalog` with
+/// `--auto-room-catalog` enabled, or the Room Admin API populated `self.rooms`); video-only native
+/// subscribers without a cached room catalog fall back to single-track temporal SVC.
+/// Decoded `MsfCatalog` snapshots are memoized per `(room_id, group_id)` in
+/// `self.parsed_room_catalogs` so 100ms SFU ticks never re-parse JSON or decompress GZIP repeatedly.
 fn WorkerRuntime::resolve_alt_group_from_cached_catalog(
   self : WorkerRuntime,
   room_id : String,
@@ -60,11 +67,21 @@ fn WorkerRuntime::resolve_alt_group_from_cached_catalog(
   let cat_tr = @msf.room_catalog_track(@cluster.string_to_utf8_bytes(room_id)) catch {
     _ => return None
   }
-  guard self.relay.latest_cached_object(cat_tr) is Some((_, _, payload)) else {
+  guard self.relay.latest_cached_object(cat_tr) is Some((gid, _, payload)) else {
     return None
   }
-  let doc = @msf.decode_catalog_bytes(payload[:]) catch { _ => return None }
-  guard doc is @msf.Independent(cat) else { return None }
+  let cat = match self.parsed_room_catalogs.get(room_id) {
+    Some((cached_gid, cached_cat)) if cached_gid == gid => cached_cat
+    _ => {
+      let doc = @msf.decode_catalog_bytes(payload[:]) catch { _ => return None }
+      guard doc is @msf.Independent(parsed) else { return None }
+      if self.parsed_room_catalogs.length() >= 256 {
+        self.parsed_room_catalogs.clear()
+      }
+      self.parsed_room_catalogs[room_id] = (gid, parsed)
+      parsed
+    }
+  }
   let target_ns_str = "room/\{room_id}/\{uid}"
   let mut matched_alt : Int64? = None
   for tr in cat.tracks() {
@@ -505,8 +522,9 @@ fn WorkerRuntime::on_sfu_media_ingested(
   if is_kf {
     self.dynacast.on_keyframe_observed(track)
   }
-  // O(1) TrackId-indexed zero-allocation hot path: skips all unrelated connections completely
-  // and invokes `on_track_object_meta_each` with zero heap allocations on steady-state frames.
+  // O(1) TrackId-indexed hot path: skips all unrelated connections completely; steady-state
+  // frames (non-keyframe or no pending overlap switch) call `update_active_track_ts` directly
+  // with zero closure or heap allocation.
   if self.switcher_watch_by_name.is_empty() {
     return
   }
@@ -527,20 +545,19 @@ fn WorkerRuntime::on_sfu_media_ingested(
     if pc.closed {
       continue
     }
-    let mut peer_mutated = false
-    pc.switcher.on_track_object_meta_each(
-      track,
-      fobj.meta,
-      self.dynacast,
-      now_ms,
-      sact => {
-        peer_mutated = true
-        self.apply_peer_switch_action(pc, sact, now_us)
-      },
-      group_id=fobj.group_id,
-      object_id=fobj.object_id,
-    )
-    if peer_mutated {
+    if !is_kf || !pc.switcher.has_pending_switches() {
+      pc.switcher.update_active_track_ts(track, fobj.meta)
+      continue
+    }
+    if pc.switcher.on_track_object_meta_each(
+        track,
+        fobj.meta,
+        self.dynacast,
+        now_ms,
+        sact => self.apply_peer_switch_action(pc, sact, now_us),
+        group_id=fobj.group_id,
+        object_id=fobj.object_id,
+      ) {
       match mutated_peers {
         Some(mp) => mp.push(pc)
         None => mutated_peers = Some([pc])

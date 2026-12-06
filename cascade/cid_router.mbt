@@ -360,9 +360,7 @@ pub async fn PureCidRouter::run(
     group.spawn_bg(no_wait=true, () => {
       let rbuf = FixedArray::make(65536, b'\x00')
       while !should_stop() {
-        let res = Some(ret_sock.recvfrom(rbuf)) catch {
-          e => if @async.is_being_cancelled() { raise e } else { None }
-        }
+        let res = Some(ret_sock.recvfrom(rbuf)) catch { _ => None }
         guard res is Some((n, worker_from)) else {
           if should_stop() || closed {
             break
@@ -384,7 +382,7 @@ pub async fn PureCidRouter::run(
           ) {
           Some((cli_addr, raw_pkt)) => {
             pub_sock.sendto(raw_pkt, cli_addr) catch {
-              e => if @async.is_being_cancelled() { raise e } else { () }
+              _ => ()
             }
             self.stats.return_packets += 1UL
           }
@@ -396,9 +394,7 @@ pub async fn PureCidRouter::run(
     // Ingress-path coroutine: Client -> pub_sock -> CID classify -> wrap authenticated envelope -> worker
     let ibuf = FixedArray::make(65536, b'\x00')
     while !should_stop() {
-      let res = Some(pub_sock.recvfrom(ibuf)) catch {
-        e => if @async.is_being_cancelled() { raise e } else { None }
-      }
+      let res = Some(pub_sock.recvfrom(ibuf)) catch { _ => None }
       guard res is Some((n, cli_addr)) else {
         if should_stop() || closed {
           break
@@ -416,7 +412,7 @@ pub async fn PureCidRouter::run(
           auth_key=self.proxy_auth_key[:],
         )
         ret_sock.sendto(env, worker_addr) catch {
-          e => if @async.is_being_cancelled() { raise e } else { () }
+          _ => ()
         }
       }
     }

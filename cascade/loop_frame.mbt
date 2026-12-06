@@ -310,36 +310,21 @@ pub fn decode_loop_header(raw32 : BytesView) -> LoopHeader raise CascadeError {
 ///|
 pub async fn read_loop_frame(tcp : @socket.Tcp) -> (LoopHeader, Bytes, Bytes) {
   let raw_hdr = tcp.read_exactly(32) catch {
-    e =>
-      if @async.is_being_cancelled() {
-        raise e
-      } else {
-        raise IoClosed("EOF reading 32B LoopHeader")
-      }
+    _ => raise IoClosed("EOF reading 32B LoopHeader")
   }
   let hdr = decode_loop_header(raw_hdr[:])
   let plen = hdr.props_len.to_int()
   let dlen = hdr.payload_len.to_int()
   let props = if plen > 0 {
     tcp.read_exactly(plen) catch {
-      e =>
-        if @async.is_being_cancelled() {
-          raise e
-        } else {
-          raise IoClosed("EOF reading LoopFrame props")
-        }
+      _ => raise IoClosed("EOF reading LoopFrame props")
     }
   } else {
     b""
   }
   let payload = if dlen > 0 {
     tcp.read_exactly(dlen) catch {
-      e =>
-        if @async.is_being_cancelled() {
-          raise e
-        } else {
-          raise IoClosed("EOF reading LoopFrame payload")
-        }
+      _ => raise IoClosed("EOF reading LoopFrame payload")
     }
   } else {
     b""
@@ -462,16 +447,11 @@ pub async fn perform_loop_server_handshake(
   }
   let chal_wire = encode_loop_frame(chal_hdr, b""[:], srv_nonce[:])
   tcp.write(chal_wire) catch {
-    e =>
-      if @async.is_being_cancelled() {
-        raise e
-      } else {
-        raise IoClosed("failed sending AuthChallenge")
-      }
+    _ => raise IoClosed("failed sending AuthChallenge")
   }
 
   let resp_opt = @async.with_timeout_opt(timeout_ms, () => read_loop_frame(tcp)) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   guard resp_opt is Some((rhdr, _, rpay)) else {
     raise HandshakeFailed("timed out or failed reading AuthResponse")
@@ -501,12 +481,7 @@ pub async fn perform_loop_server_handshake(
   }
   let acc_wire = encode_loop_frame(acc_hdr, b""[:], s2c_tag[:])
   tcp.write(acc_wire) catch {
-    e =>
-      if @async.is_being_cancelled() {
-        raise e
-      } else {
-        raise IoClosed("failed sending AuthAccept")
-      }
+    _ => raise IoClosed("failed sending AuthAccept")
   }
   cli_slot
 }
@@ -524,7 +499,7 @@ pub async fn perform_loop_client_handshake(
   }
   let loop_key = @cluster.derive_subkey(secret, b"lunacast-loop-v1"[:])
   let chal_opt = @async.with_timeout_opt(timeout_ms, () => read_loop_frame(tcp)) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   guard chal_opt is Some((chdr, _, srv_nonce)) else {
     raise HandshakeFailed("timed out reading AuthChallenge")
@@ -556,16 +531,11 @@ pub async fn perform_loop_client_handshake(
     payload_len: 64,
   }
   tcp.write(encode_loop_frame(resp_hdr, b""[:], body.to_bytes()[:])) catch {
-    e =>
-      if @async.is_being_cancelled() {
-        raise e
-      } else {
-        raise IoClosed("failed sending AuthResponse")
-      }
+    _ => raise IoClosed("failed sending AuthResponse")
   }
 
   let acc_opt = @async.with_timeout_opt(timeout_ms, () => read_loop_frame(tcp)) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   guard acc_opt is Some((ahdr, _, s2c_tag)) else {
     raise HandshakeFailed("timed out reading AuthAccept")

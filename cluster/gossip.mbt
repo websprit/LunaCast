@@ -225,7 +225,7 @@ async fn StaticGossipDirectory::broadcast_packet(
       continue
     }
     self.sock.sendto(pkt, target) catch {
-      e => if @async.is_being_cancelled() { raise e } else { () }
+      _ => ()
     }
   }
 }
@@ -381,7 +381,7 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
         if enc_opt is Some(encoded) &&
           self.seal_packet(gossip_op_node_upsert, encoded[:]) is Some(reply) {
           self.sock.sendto(reply, from_addr) catch {
-            e => if @async.is_being_cancelled() { raise e } else { () }
+            _ => ()
           }
           sent_nodes += 1
         }
@@ -417,7 +417,7 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
         if enc_opt is Some(encoded) &&
           self.seal_packet(gossip_op_route_upsert, encoded[:]) is Some(reply) {
           self.sock.sendto(reply, from_addr) catch {
-            e => if @async.is_being_cancelled() { raise e } else { () }
+            _ => ()
           }
           sent_routes += 1
         }
@@ -554,7 +554,7 @@ pub impl ClusterDirectory for StaticGossipDirectory with fn sync(self, now_ms~) 
     let rx_opt = @async.with_timeout_opt(2, () => {
       self.sock.recvfrom(self.rx_scratch)
     }) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
+      _ => None
     }
     match rx_opt {
       Some((n, from_addr)) => {

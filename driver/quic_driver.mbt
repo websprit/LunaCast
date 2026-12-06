@@ -512,26 +512,12 @@ async fn send_udp_packet(
     Some(ret) => {
       let env = encode_udp_proxy_envelope(to, pkt[:], auth_key=proxy_auth_key)
       udp_srv.sendto(env, ret) catch {
-        e => {
-          if @async.is_being_cancelled() {
-            raise e
-          }
-          if stats is Some(st) {
-            st.sendto_errors += 1UL
-          }
-        }
+        _ => if stats is Some(st) { st.sendto_errors += 1UL }
       }
     }
     None =>
       udp_srv.sendto(pkt, to) catch {
-        e => {
-          if @async.is_being_cancelled() {
-            raise e
-          }
-          if stats is Some(st) {
-            st.sendto_errors += 1UL
-          }
-        }
+        _ => if stats is Some(st) { st.sendto_errors += 1UL }
       }
   }
 }
@@ -653,9 +639,7 @@ pub async fn run_quic_udp_server(
       // Dedicated TX + RFC 9002 pacing coroutine
       group.spawn_bg(no_wait=true) <| () => {
         while !should_stop() {
-          let _ = tx_wake.get() catch {
-            e => if @async.is_being_cancelled() { raise e } else { break }
-          }
+          let _ = tx_wake.get() catch { _ => break }
           if should_stop() {
             break
           }
@@ -773,12 +757,10 @@ pub async fn run_quic_udp_server(
 
       // Hot path UDP receive loop (64 KiB reusable buffer; never runs O(N) on_drain per packet)
       let rbuf = FixedArray::make(65536, b'\x00')
-      while !should_stop() {
+      while !should_stop() && !@async.is_being_cancelled() {
         let (n, from) = udp_srv.recvfrom(rbuf) catch {
-          e =>
-            if @async.is_being_cancelled() {
-              raise e
-            } else if should_stop() || srv_closed {
+          _ =>
+            if should_stop() || srv_closed || @async.is_being_cancelled() {
               break
             } else {
               continue

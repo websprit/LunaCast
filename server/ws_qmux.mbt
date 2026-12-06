@@ -44,14 +44,14 @@ async fn handle_ws_qmux_session(
     }
   }
   let ws_opt = Some(@websocket.Conn::from_http_server(req, conn)) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   guard ws_opt is Some(ws) else { return }
   defer ws.close()
 
   guard rt.relay.add_peer() is Some(peer_id) else {
     ws.send_close(code=InternalError, reason="peer capacity full") catch {
-      e => if @async.is_being_cancelled() { raise e } else { () }
+      _ => ()
     }
     return
   }
@@ -102,9 +102,7 @@ async fn handle_ws_qmux_session(
 
   let send_frame = async fn(fr : QmuxFrame) -> Bool {
     let wire = encode_qmux_frame(fr)
-    let ok = Some(ws.send_binary(wire[:])) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
-    }
+    let ok = Some(ws.send_binary(wire[:])) catch { _ => None }
     if ok is None {
       closed = true
       false
@@ -341,52 +339,45 @@ async fn handle_ws_qmux_session(
     ignore(send_frame(StreamData(stream_id=ctrl_sid, fin=false, data=sb)))
   }
 
-  // Dedicated reader coroutine drains complete bounded WebSocket messages into `rx_q` so timer
-  // ticks NEVER cancel `ws.recv()` mid-frame and corrupt stream parsing state.
-  let rx_q : @async.Queue[WsRxEvent] = @async.Queue(kind=Blocking(64))
+  // Dedicated reader coroutine drains complete bounded WebSocket messages into a tight
+  // `Blocking(4)` queue (<= 1 MiB worst-case per connection at 256 KiB/frame cap) so timer
+  // ticks NEVER cancel `ws.recv()` mid-frame without amplifying per-connection memory.
+  let rx_q : @async.Queue[WsRxEvent] = @async.Queue(kind=Blocking(4))
   @async.with_task_group(ws_grp => {
     ws_grp.spawn_bg(no_wait=true, () => {
-      while !closed && !rt.stop_flag {
-        let msg_opt = Some(ws.recv()) catch {
-          e => if @async.is_being_cancelled() { raise e } else { None }
-        }
+      while !closed && !rt.stop_flag && !@async.is_being_cancelled() {
+        let msg_opt = Some(ws.recv()) catch { _ => None }
         guard msg_opt is Some(ws_msg) else {
           rx_q.put(WsRxEvent::Closed) catch {
-            e => if @async.is_being_cancelled() { raise e } else { () }
+            _ => ()
           }
           break
         }
         let mut read_failed = false
         let raw_opt = read_bounded_body(ws_msg, max_ws_qmux_frame_bytes) catch {
-          e =>
-            if @async.is_being_cancelled() {
-              raise e
-            } else {
-              read_failed = true
-              None
-            }
+          _ => {
+            read_failed = true
+            None
+          }
         }
         if read_failed {
           rx_q.put(WsRxEvent::Closed) catch {
-            e => if @async.is_being_cancelled() { raise e } else { () }
+            _ => ()
           }
           break
         }
         match raw_opt {
-          Some(raw) =>
-            rx_q.put(WsRxEvent::Frame(raw)) catch {
-              e => if @async.is_being_cancelled() { raise e } else { break }
-            }
+          Some(raw) => rx_q.put(WsRxEvent::Frame(raw)) catch { _ => break }
           None => {
             rx_q.put(WsRxEvent::TooBig) catch {
-              e => if @async.is_being_cancelled() { raise e } else { () }
+              _ => ()
             }
             break
           }
         }
       }
     })
-    while !closed && !rt.stop_flag {
+    while !closed && !rt.stop_flag && !@async.is_being_cancelled() {
       if kick_close_code is Some(kcode) {
         ignore(
           send_frame(Close(code=kcode, reason=b"participant kicked from room")),
@@ -455,7 +446,7 @@ async fn handle_ws_qmux_session(
             code=MessageTooBig,
             reason="qmux frame exceeds 256 KiB cap",
           ) catch {
-            e => if @async.is_being_cancelled() { raise e } else { () }
+            _ => ()
           }
           closed = true
           break

@@ -118,12 +118,7 @@ fn encode_resp_command(args : ArrayView[Bytes]) -> Bytes {
 ///|
 async fn read_resp_line_bounded(tcp : @socket.Tcp) -> String {
   let line_opt = tcp.read_until("\r\n") catch {
-    e =>
-      if @async.is_being_cancelled() {
-        raise e
-      } else {
-        raise IoFailure("socket error reading RESP line")
-      }
+    _ => raise IoFailure("socket error reading RESP line")
   }
   guard line_opt is Some(line) && line.length() >= 1 else {
     raise IoFailure("unexpected EOF reading RESP line")
@@ -161,12 +156,7 @@ async fn read_resp_val(tcp : @socket.Tcp, depth : Int32) -> RespVal {
       }
       let n = n64.to_int()
       let raw = tcp.read_exactly(n + 2) catch {
-        e =>
-          if @async.is_being_cancelled() {
-            raise e
-          } else {
-            raise WireMalformed("truncated RESP bulk payload")
-          }
+        _ => raise WireMalformed("truncated RESP bulk payload")
       }
       if raw.length() != n + 2 || raw[n] != b'\r' || raw[n + 1] != b'\n' {
         raise WireMalformed("malformed RESP bulk CRLF")
@@ -257,14 +247,8 @@ async fn RedisDirectory::resolve_endpoint(
   let a = @async.with_timeout(5000, () => {
     @socket.Addr::resolve(self.host, port=self.port)
   }) catch {
-    e =>
-      if @async.is_being_cancelled() {
-        raise e
-      } else {
-        raise IoFailure(
-          "failed to resolve Redis host \{self.host}:\{self.port}",
-        )
-      }
+    _ =>
+      raise IoFailure("failed to resolve Redis host \{self.host}:\{self.port}")
   }
   self.resolved_addr = Some(a)
   a
@@ -283,14 +267,10 @@ async fn RedisDirectory::exec(
       None => {
         let addr = self.resolve_endpoint()
         let c = @async.with_timeout(5000, () => @socket.Tcp::connect(addr)) catch {
-          e =>
-            if @async.is_being_cancelled() {
-              raise e
-            } else {
-              raise IoFailure("failed to connect to Redis \{addr}")
-            }
+          _ => raise IoFailure("failed to connect to Redis \{addr}")
         }
         if !self.password.is_empty() {
+          errdefer c.close()
           let auth_args : Array[Bytes] = if self.username.is_empty() {
             [b"AUTH", string_to_utf8_bytes(self.password)]
           } else {
@@ -302,31 +282,15 @@ async fn RedisDirectory::exec(
           }
           let auth_wire = encode_resp_command(auth_args[:])
           let w_ok = @async.with_timeout_opt(5000, () => c.write(auth_wire)) catch {
-            e =>
-              if @async.is_being_cancelled() {
-                c.close()
-                raise e
-              } else {
-                None
-              }
+            _ => None
           }
           if w_ok is None {
-            c.close()
             raise IoFailure("failed writing AUTH to Redis")
           }
-          let auth_reply = {
-            errdefer c.close()
-            @async.with_timeout(5000, () => read_resp_val(c, 0)) catch {
-              e =>
-                if @async.is_being_cancelled() {
-                  raise e
-                } else {
-                  raise IoFailure("Redis AUTH reply timed out or failed")
-                }
-            }
+          let auth_reply = @async.with_timeout(5000, () => read_resp_val(c, 0)) catch {
+            _ => raise IoFailure("Redis AUTH reply timed out or failed")
           }
           if auth_reply is ErrMsg(msg) {
-            c.close()
             raise AuthFailed("Redis AUTH rejected: \{msg}")
           }
         }
@@ -336,23 +300,12 @@ async fn RedisDirectory::exec(
     }
     let wire = encode_resp_command(args)
     let w_ok = @async.with_timeout_opt(5000, () => tcp.write(wire)) catch {
-      e =>
-        if @async.is_being_cancelled() {
-          self.close_unlocked()
-          raise e
-        } else {
-          None
-        }
+      _ => None
     }
     if w_ok is Some(_) {
       let r_res : Result[RespVal, Error] = try {
         let v = @async.with_timeout(5000, () => read_resp_val(tcp, 0)) catch {
-          e =>
-            if @async.is_being_cancelled() {
-              raise e
-            } else {
-              raise IoFailure("Redis read timeout or socket error")
-            }
+          _ => raise IoFailure("Redis read timeout or socket error")
         }
         Ok(v)
       } catch {
@@ -363,9 +316,6 @@ async fn RedisDirectory::exec(
         Ok(val) => return val
         Err(e) => {
           self.close_unlocked()
-          if @async.is_being_cancelled() {
-            raise e
-          }
           if e is CapacityExceeded(m) {
             raise CapacityExceeded(m)
           }

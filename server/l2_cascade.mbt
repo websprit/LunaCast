@@ -29,7 +29,7 @@ async fn WorkerRuntime::connect_l2_ctrl_conn(
   let addr_opt = Some(@socket.Addr::parse(addr_str[:])) catch { _ => None }
   guard addr_opt is Some(addr) else { return None }
   let conn_opt = @async.with_timeout_opt(500, () => @socket.Tcp::connect(addr)) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   guard conn_opt is Some(tcp) else { return None }
   let hs_ok = Some(
@@ -40,7 +40,7 @@ async fn WorkerRuntime::connect_l2_ctrl_conn(
       timeout_ms=500,
     ),
   ) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   if hs_ok is Some(_) {
     Some(tcp)
@@ -94,9 +94,7 @@ async fn WorkerRuntime::send_l2_ctrl_frame(
   defer sem.release()
   // Fast path: reuse persistent authenticated L2 control connection if available.
   if keep_alive && self.l2_ctrl_conns.get(addr_str) is Some(cached_tcp) {
-    let w_ok = Some(cached_tcp.write(frame)) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
-    }
+    let w_ok = Some(cached_tcp.write(frame)) catch { _ => None }
     if w_ok is Some(_) {
       return
     }
@@ -104,9 +102,7 @@ async fn WorkerRuntime::send_l2_ctrl_frame(
     self.l2_ctrl_conns.remove(addr_str)
   }
   guard self.connect_l2_ctrl_conn(addr_str) is Some(tcp) else { return }
-  let w_ok = Some(tcp.write(frame)) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
-  }
+  let w_ok = Some(tcp.write(frame)) catch { _ => None }
   if keep_alive && w_ok is Some(_) {
     if self.l2_ctrl_conns.get(addr_str) is Some(prev) {
       prev.close()
@@ -349,14 +345,12 @@ async fn WorkerRuntime::handle_l2_loop_conn(
       self.cfg.cluster_secret[:],
     ),
   ) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   guard peer_slot_opt is Some(peer_slot) else { return }
   // Loop on persistent authenticated L2 control connections until EOF or stream promotion (`sub_track`).
   while !self.stop_flag {
-    let frame_opt = Some(@cascade.read_loop_frame(conn)) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
-    }
+    let frame_opt = Some(@cascade.read_loop_frame(conn)) catch { _ => None }
     guard frame_opt is Some((hdr, _props, body)) else { return }
 
     let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
@@ -398,14 +392,14 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           ttl_ms=@cluster.default_lease_ttl_ms * 2UL,
           now_ms~,
         ) catch {
-          e => if @async.is_being_cancelled() { raise e } else { () }
+          _ => ()
         }
       }
     } else if hdr.op == @cascade.loop_op_dir_node_remove {
       if self.cfg.worker_slot != b'\x00' {
         let nid = (hdr.track_slot & 0xFFFFU).to_uint16()
         ctx.dir.remove_node(nid) catch {
-          e => if @async.is_being_cancelled() { raise e } else { () }
+          _ => ()
         }
       }
     } else if hdr.op == @cascade.loop_op_dir_route_upsert {
@@ -417,7 +411,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           ttl_ms=@cluster.default_lease_ttl_ms * 2UL,
           now_ms~,
         ) catch {
-          e => if @async.is_being_cancelled() { raise e } else { false }
+          _ => false
         }
         if added {
           self.fanout_external_ns_event(
@@ -433,7 +427,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
       if self.cfg.worker_slot != b'\x00' && decode_ns_body(body[:]) is Some(ns) {
         let orig = (hdr.track_slot & 0xFFFFU).to_uint16()
         ctx.dir.withdraw_route(ns, orig) catch {
-          e => if @async.is_being_cancelled() { raise e } else { () }
+          _ => ()
         }
         self.fanout_external_ns_event(ctx, ns, false, ctx.clock.now_us())
       }
@@ -584,9 +578,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           _ => None
         })
         is Some(ack_wire) {
-        let ack_ok = Some(conn.write(ack_wire)) catch {
-          e => if @async.is_being_cancelled() { raise e } else { None }
-        }
+        let ack_ok = Some(conn.write(ack_wire)) catch { _ => None }
         if ack_ok is None || !has_track {
           return
         }
@@ -661,7 +653,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         sg.spawn_bg(no_wait=true, () => {
           while !self.stop_flag && sink.active {
             let ctrl_opt = Some(@cascade.read_loop_frame(conn)) catch {
-              e => if @async.is_being_cancelled() { raise e } else { None }
+              _ => None
             }
             match ctrl_opt {
               Some((chdr, _, _)) =>
@@ -687,9 +679,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
             if sink.queued_frames > 0 {
               sink.queued_frames -= 1
             }
-            let w_ok = Some(conn.write(frame_bytes)) catch {
-              e => if @async.is_being_cancelled() { raise e } else { None }
-            }
+            let w_ok = Some(conn.write(frame_bytes)) catch { _ => None }
             if w_ok is None {
               sink.active = false
               break
@@ -745,7 +735,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
     return
   }
   let conn_opt = @async.with_timeout_opt(2000, () => @socket.Tcp::connect(addr)) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   guard conn_opt is Some(tcp) else {
     self.fail_all_cascade_waits(
@@ -761,7 +751,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
       self.cfg.cluster_secret[:],
     ),
   ) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   guard hs_ok is Some(_) else {
     self.fail_all_cascade_waits(
@@ -790,9 +780,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
       _ => None
     })
     is Some(req_wire) {
-    let w_ok = Some(tcp.write(req_wire)) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
-    }
+    let w_ok = Some(tcp.write(req_wire)) catch { _ => None }
     if w_ok is None {
       self.fail_all_cascade_waits(
         ctx, track, @wire.req_err_internal_error, b"sibling subscribe send failed",
@@ -805,7 +793,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
   let ack_opt = @async.with_timeout_opt(3000, () => {
     @cascade.read_loop_frame(tcp)
   }) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   guard ack_opt is Some((ahdr, aprops, _)) &&
     ahdr.op == @cascade.loop_op_sub_track &&
@@ -855,9 +843,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
       pull_grp.return_immediately(())
     })
     while !self.stop_flag {
-      let f_opt = Some(@cascade.read_loop_frame(tcp)) catch {
-        e => if @async.is_being_cancelled() { raise e } else { None }
-      }
+      let f_opt = Some(@cascade.read_loop_frame(tcp)) catch { _ => None }
       guard f_opt is Some((fhdr, fprops, fpay)) else { break }
       let now_us = ctx.clock.now_us()
       let now_ms = (now_us / 1000L).reinterpret_as_uint64()

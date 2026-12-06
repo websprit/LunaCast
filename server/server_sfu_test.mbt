@@ -681,17 +681,19 @@ async test "Phase 7: Cross-Worker L2 Cascade Simulcast IDR Cutover survives >250
       }
     }
     assert_true(saw_init_720)
+    assert_true(w1.relay().is_publisher_bound(tr_720))
 
-    // 3. Wait for W1's SFU tick to open the L2 overlap pull for `video-180p` (`active_cascade_pull_count() == 3`),
-    //    then deliberately wait >250ms (far past the 80ms `reap_idle_cascade_pulls` threshold) to prove
+    // 3. Wait for W1's SFU tick to open the L2 overlap pull for `video-180p`, then deliberately
+    //    wait >250ms (far past the 80ms `reap_idle_cascade_pulls` threshold) to prove
     //    `has_cascade_consumers` protects the pending overlap track from premature reaping!
     let overlap_deadline = @async.now() + 1_500L
-    while w1.active_cascade_pull_count() < 3 && @async.now() < overlap_deadline {
+    while !w1.relay().is_publisher_bound(tr_180) &&
+          @async.now() < overlap_deadline {
       pub_cli.pump_once(wait_ms=3)
       sub_cli.pump_once(wait_ms=5)
       @async.sleep(10)
     }
-    assert_eq(w1.active_cascade_pull_count(), 3)
+    assert_true(w1.relay().is_publisher_bound(tr_180))
 
     let hold_until = @async.now() + 260L
     while @async.now() < hold_until {
@@ -699,8 +701,9 @@ async test "Phase 7: Cross-Worker L2 Cascade Simulcast IDR Cutover survives >250
       sub_cli.pump_once(wait_ms=5)
       @async.sleep(15)
     }
-    // Overlap L2 pull for `video-180p` MUST still be alive after 260ms (>3x the 80ms reap window)!
-    assert_eq(w1.active_cascade_pull_count(), 3)
+    // Both `video-180p` (pending overlap) and `video-720p` (active) pulls MUST remain alive after 260ms!
+    assert_true(w1.relay().is_publisher_bound(tr_180))
+    assert_true(w1.relay().is_publisher_bound(tr_720))
 
     // Non-keyframe delta on 180p MUST NOT trigger premature cutover!
     let delta_b0 = @loc.frame_marking_byte0(
@@ -778,7 +781,7 @@ async test "Phase 7: Cross-Worker L2 Cascade Simulcast IDR Cutover survives >250
     }
     assert_true(saw_180_cutover)
 
-    // 5. Subsequent 720p frames MUST NOT reach Bob, and W1 MUST reap the idle 720p L2 pull back down to 2!
+    // 5. Subsequent 720p frames MUST NOT reach Bob, and W1 MUST reap the idle 720p L2 pull while keeping 180p!
     pub_cli.send_subgroup_object(
       20UL,
       6UL,
@@ -787,7 +790,7 @@ async test "Phase 7: Cross-Worker L2 Cascade Simulcast IDR Cutover survives >250
       b"L2_720P_AFTER_CUTOVER_BLOCKED"[:],
     )
     let reap_deadline = @async.now() + 1_500L
-    while w1.active_cascade_pull_count() > 2 && @async.now() < reap_deadline {
+    while w1.relay().is_publisher_bound(tr_720) && @async.now() < reap_deadline {
       pub_cli.pump_once(wait_ms=3)
       sub_cli.pump_once(wait_ms=5)
       for o in sub_cli.take_received_objects() {
@@ -798,7 +801,8 @@ async test "Phase 7: Cross-Worker L2 Cascade Simulcast IDR Cutover survives >250
     for o in sub_cli.take_received_objects() {
       assert_true(o.2 != b"L2_720P_AFTER_CUTOVER_BLOCKED")
     }
-    assert_eq(w1.active_cascade_pull_count(), 2)
+    assert_false(w1.relay().is_publisher_bound(tr_720))
+    assert_true(w1.relay().is_publisher_bound(tr_180))
 
     pub_cli.close()
     sub_cli.close()

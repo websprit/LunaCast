@@ -12,6 +12,13 @@ Validates the full MoonBit package dependency graph via `moon tree --package --j
 4. `testkit` may only be imported via test edges or from `bench/*`; no
    production package or `cmd/lunacast` may pull `testkit` or `bench/*` into
    its transitive production closure.
+5. Production `.mbt` files must follow `moonbitlang/async` concurrency hygiene:
+   - Never wrap `@async.Queue::get()` or stateful stream `.recv()` directly in
+     `@async.with_timeout` / `@async.with_timeout_opt` (use `queue_get_timeout`
+     in `server/async_util.mbt` and dedicated reader coroutines instead).
+   - Never re-raise caught errors inside `if @async.is_being_cancelled() { raise ... }`
+     (cancellation bypasses `catch` automatically; re-raising ordinary I/O errors
+     during teardown turns graceful shutdown into `TaskGroup` failures).
 """
 
 from __future__ import annotations
@@ -106,6 +113,9 @@ EXCLUDED_SCAN_DIRS = {".git", ".mooncakes", "_build", "target"}
 TIMEOUT_CALL_RE = re.compile(r"\bwith_timeout(?:_opt)?\s*\(")
 QUEUE_GET_CALL_RE = re.compile(r"\.get\s*\(\s*\)")
 STREAM_RECV_CALL_RE = re.compile(r"\.recv\s*\(\s*\)")
+CANCEL_RERAISE_RE = re.compile(
+    r"\bif\s+@async\.is_being_cancelled\s*\(\s*\)\s*\{[^{}]*\braise\b"
+)
 
 
 def strip_mbt_comments_and_strings(text: str) -> str:
@@ -153,10 +163,10 @@ def strip_mbt_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
-def check_async_queue_timeout_hygiene(
+def check_async_concurrency_hygiene(
     root: pathlib.Path, failures: list[str]
 ) -> None:
-    """Forbid `@async.with_timeout[_opt](..., () => q.get())` in production `.mbt` files."""
+    """Enforce `moonbitlang/async` timeout & cancellation hygiene in production `.mbt` files."""
     for path in sorted(root.rglob("*.mbt")):
         rel_parts = path.relative_to(root).parts
         if any(part in EXCLUDED_SCAN_DIRS for part in rel_parts):
@@ -164,9 +174,15 @@ def check_async_queue_timeout_hygiene(
         rel_posix = "/".join(rel_parts)
         if rel_posix.endswith(("_test.mbt", "_wbtest.mbt")):
             continue
+        cleaned = strip_mbt_comments_and_strings(path.read_text(encoding="utf-8"))
+        for match in CANCEL_RERAISE_RE.finditer(cleaned):
+            line_no = cleaned.count("\n", 0, match.start()) + 1
+            failures.append(
+                f"{rel_posix}:{line_no}: forbidden `if @async.is_being_cancelled() {{ raise ... }}` "
+                "(cancellation bypasses `catch` automatically; re-raising ordinary errors breaks teardown)"
+            )
         if rel_posix == "server/async_util.mbt":
             continue
-        cleaned = strip_mbt_comments_and_strings(path.read_text(encoding="utf-8"))
         for match in TIMEOUT_CALL_RE.finditer(cleaned):
             start = match.end() - 1  # position of '('
             depth = 0
@@ -323,8 +339,8 @@ def main() -> int:
                 f"Sans-I/O package {label(pkg)} must not pin supported_targets = \"native\""
             )
 
-    # 5. Verify production `.mbt` code never wraps `@async.Queue::get` in `with_timeout[_opt]`.
-    check_async_queue_timeout_hygiene(root, failures)
+    # 5. Verify `moonbitlang/async` timeout & cancellation hygiene across production `.mbt` files.
+    check_async_concurrency_hygiene(root, failures)
 
     if failures:
         print("Package boundary violations detected:", file=sys.stderr)

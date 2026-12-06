@@ -693,7 +693,7 @@ async test "regression: supervisor fails closed without firing on_cluster_ready 
     )
     false
   } catch {
-    e => if @async.is_being_cancelled() { raise e } else { true }
+    _ => true
   }
   assert_true(failed)
   assert_eq(ready_fired, 0)

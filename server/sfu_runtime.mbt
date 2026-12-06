@@ -502,9 +502,7 @@ async fn handle_room_admin_request(
     conn.end_response()
     return
   }
-  let raw_opt = read_bounded_body(body_reader, 16_384) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
-  }
+  let raw_opt = read_bounded_body(body_reader, 16_384) catch { _ => None }
   guard raw_opt is Some(raw_bytes) else {
     conn.send_response(413, "Payload Too Large", extra_headers=hdrs)
     conn.write(json_err("body exceeds 16 KiB"))

@@ -213,9 +213,7 @@ pub async fn WorkerRuntime::run(
     )
     if !self.cfg.supervisor_ctrl_tcp.is_empty() {
       group.spawn_bg(no_wait=true, () => {
-        let qaddr_opt = Some(sup_ready_q.get()) catch {
-          e => if @async.is_being_cancelled() { raise e } else { None }
-        }
+        let qaddr_opt = Some(sup_ready_q.get()) catch { _ => None }
         if qaddr_opt is Some(qa) {
           self.notify_supervisor_ready(qa, loop_bound_addr)
         }

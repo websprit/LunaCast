@@ -105,6 +105,7 @@ pub struct WorkerRuntime {
   priv switcher_watch_by_name : Map[Bytes, Array[ActivePeerConn]]
   priv switcher_peer_keys : Map[@relay.PeerId, Array[Bytes]]
   priv switcher_tid_cache : Map[@relay.TrackId, Array[ActivePeerConn]?]
+  priv parsed_room_catalogs : Map[String, (UInt64, @msf.MsfCatalog)]
   priv mut last_sfu_tick_ms : UInt64
   priv room_catalog_aliases : Map[String, UInt64]
   priv webhook_queue : @async.Queue[(String, @sfu.WebhookEvent)]
@@ -184,6 +185,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     switcher_watch_by_name: Map([]),
     switcher_peer_keys: Map([]),
     switcher_tid_cache: Map([]),
+    parsed_room_catalogs: Map([]),
     last_sfu_tick_ms: 0UL,
     room_catalog_aliases: Map([]),
     webhook_queue: @async.Queue(kind=Blocking(internal_queue_cap)),

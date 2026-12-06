@@ -90,6 +90,45 @@ pub fn SimulcastSwitcher::pending_track(
 }
 
 ///|
+/// Return whether any alt group in this switcher currently has a pending overlap switch in flight.
+pub fn SimulcastSwitcher::has_pending_switches(
+  self : SimulcastSwitcher,
+) -> Bool {
+  for _, st in self.groups {
+    if st.pending_track is Some(_) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Allocation-free steady-state timestamp update for `track` across matching active alt groups.
+/// Used on media hot paths when the frame is not a keyframe or no overlap switch is pending,
+/// avoiding closure allocation entirely.
+pub fn SimulcastSwitcher::update_active_track_ts(
+  self : SimulcastSwitcher,
+  track : @wire.FullTrackName,
+  meta : @loc.LocFastMeta,
+) -> Unit {
+  if self.groups.is_empty() {
+    return
+  }
+  guard meta.timestamp_us() is Some(ts) else { return }
+  let ts_i = ts.reinterpret_as_int64()
+  for _, st in self.groups {
+    match st.current_track {
+      Some(ct) if ct == track =>
+        if !st.has_current_ts || ts_i > st.current_last_ts_us {
+          st.current_last_ts_us = ts_i
+          st.has_current_ts = true
+        }
+      _ => ()
+    }
+  }
+}
+
+///|
 /// Return whether `track` is currently awaited as a pending overlap target in any alt group.
 pub fn SimulcastSwitcher::has_pending_track(
   self : SimulcastSwitcher,
@@ -336,8 +375,8 @@ pub fn SimulcastSwitcher::clear(
 }
 
 ///|
-/// Allocation-free hot-path media hook: matches `track` against active/pending groups
-/// and invokes `on_action` directly only when a keyframe-gated cutover fires.
+/// Hot-path media hook: matches `track` against active/pending groups, invokes `on_action` only
+/// when a keyframe-gated cutover fires, and returns whether any switch action was emitted.
 pub fn SimulcastSwitcher::on_track_object_meta_each(
   self : SimulcastSwitcher,
   track : @wire.FullTrackName,
@@ -347,10 +386,11 @@ pub fn SimulcastSwitcher::on_track_object_meta_each(
   on_action : (SwitchAction) -> Unit,
   group_id~ : UInt64 = 0UL,
   object_id~ : UInt64 = 0UL,
-) -> Unit {
+) -> Bool {
   if self.groups.is_empty() {
-    return
+    return false
   }
+  let mut emitted = false
   let ts_opt = meta.timestamp_us()
   for _, st in self.groups {
     match st.current_track {
@@ -390,6 +430,7 @@ pub fn SimulcastSwitcher::on_track_object_meta_each(
               st.current_last_ts_us = target_ts.reinterpret_as_int64()
               st.has_current_ts = true
             }
+            emitted = true
             on_action(
               CommitSwitch(
                 alt_group=st.alt_group,
@@ -408,6 +449,7 @@ pub fn SimulcastSwitcher::on_track_object_meta_each(
       _ => ()
     }
   }
+  emitted
 }
 
 ///|
@@ -422,14 +464,16 @@ pub fn SimulcastSwitcher::on_track_object_meta(
   object_id~ : UInt64 = 0UL,
 ) -> Array[SwitchAction] {
   let out : Array[SwitchAction] = []
-  self.on_track_object_meta_each(
-    track,
-    meta,
-    dynacast,
-    now_ms,
-    act => out.push(act),
-    group_id~,
-    object_id~,
+  ignore(
+    self.on_track_object_meta_each(
+      track,
+      meta,
+      dynacast,
+      now_ms,
+      act => out.push(act),
+      group_id~,
+      object_id~,
+    ),
   )
   out
 }

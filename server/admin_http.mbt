@@ -97,7 +97,7 @@ fn json_err(msg : String) -> Json {
 async fn drain_bounded_body(reader : &@io.Reader) -> Unit {
   ignore(
     read_bounded_body(reader, max_admin_drain_body_bytes) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
+      _ => None
     },
   )
 }
@@ -701,7 +701,7 @@ async fn handle_admin_request(
       return
     }
     let body_opt = read_bounded_body(body_reader, max_admin_drain_body_bytes) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
+      _ => None
     }
     guard body_opt is Some(raw_bytes) else {
       conn.send_response(413, "Payload Too Large", extra_headers=hdrs)
@@ -753,11 +753,7 @@ async fn handle_admin_request(
     }
     let now_us = clock.now_us()
     let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-    ignore(
-      dir.mark_node_draining(rt.cfg.node_id, now_ms~) catch {
-        e => if @async.is_being_cancelled() { raise e } else { None }
-      },
-    )
+    ignore(dir.mark_node_draining(rt.cfg.node_id, now_ms~) catch { _ => None })
     if target_uri.is_empty() {
       target_uri = dir
         .pick_goaway_uri(

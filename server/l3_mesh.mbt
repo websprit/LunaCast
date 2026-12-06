@@ -239,7 +239,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
           ttl_ms=@cluster.default_lease_ttl_ms,
           now_ms~,
         ) catch {
-          e => if @async.is_being_cancelled() { raise e } else { false }
+          _ => false
         },
       )
     }
@@ -260,7 +260,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
           ttl_ms=@cluster.default_lease_ttl_ms,
           now_ms~,
         ) catch {
-          e => if @async.is_being_cancelled() { raise e } else { false }
+          _ => false
         },
       )
     }
@@ -273,7 +273,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
       }
       if !self.has_any_sibling_ns(ns) {
         ctx.dir.withdraw_route(ns, self.cfg.node_id) catch {
-          e => if @async.is_being_cancelled() { raise e } else { () }
+          _ => ()
         }
       }
     }
@@ -283,7 +283,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
       guard ew_opt is Some(ns) else { break }
       if !self.has_remaining_local_ns(ns) && !self.has_any_sibling_ns(ns) {
         ctx.dir.withdraw_route(ns, self.cfg.node_id) catch {
-          e => if @async.is_being_cancelled() { raise e } else { () }
+          _ => ()
         }
       }
     }
@@ -319,19 +319,17 @@ async fn WorkerRuntime::run_directory_sync_loop(
           ttl_ms=@cluster.default_lease_ttl_ms,
           now_ms~,
         ) catch {
-          e => if @async.is_being_cancelled() { raise e } else { () }
+          _ => ()
         }
         if gossip_opt is Some(g) &&
           (last_gossip_pull_ms == 0UL || now_ms - last_gossip_pull_ms >= 2000UL) {
           last_gossip_pull_ms = now_ms
           g.request_anti_entropy() catch {
-            e => if @async.is_being_cancelled() { raise e } else { () }
+            _ => ()
           }
         }
       }
-      let deltas = ctx.dir.sync(now_ms~) catch {
-        e => if @async.is_being_cancelled() { raise e } else { [] }
-      }
+      let deltas = ctx.dir.sync(now_ms~) catch { _ => [] }
       let sync_now_us = ctx.clock.now_us()
       for d in deltas {
         match d {
@@ -663,11 +661,11 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     }
     for pkt in mcli.quic_cli.poll_out(ctx.clock.now_us()) {
       udp_cli.send(pkt) catch {
-        e => if @async.is_being_cancelled() { raise e } else { () }
+        _ => ()
       }
     }
     let rx_opt = @async.with_timeout_opt(10, () => udp_cli.recv(rbuf)) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
+      _ => None
     }
     if rx_opt is Some(n) && n > 0 {
       let p = Bytes::from_array(rbuf[:n])

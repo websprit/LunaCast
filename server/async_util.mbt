@@ -25,7 +25,7 @@ async fn[X] queue_get_timeout(q : @async.Queue[X], ms : Int32) -> X? {
   let mut got : X? = None
   ignore(
     @async.with_timeout_opt(ms, () => got = Some(q.get())) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
+      _ => None
     },
   )
   got

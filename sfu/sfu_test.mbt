@@ -406,15 +406,24 @@ test "SimulcastSwitcher: has_pending_track, watched_tracks, group_count, and on_
   let tr_hi = mk_tr([b"room", b"r2", b"u"], b"video-720p")
   let tr_lo = mk_tr([b"room", b"r2", b"u"], b"video-180p")
   assert_eq(sw.group_count(), 0)
+  assert_false(sw.has_pending_switches())
   assert_false(sw.has_pending_track(tr_lo))
   assert_true(sw.watched_tracks().is_empty())
 
   ignore(sw.request_switch("cam", tr_hi, dc, 100UL))
   assert_eq(sw.group_count(), 1)
   assert_eq(sw.watched_tracks(), [tr_hi])
+  assert_false(sw.has_pending_switches())
   assert_false(sw.has_pending_track(tr_lo))
 
+  let hi_ts_meta = try! @loc.LocFastMeta::build(
+    timescale=90_000UL,
+    timestamp=9_000UL,
+  )
+  sw.update_active_track_ts(tr_hi, hi_ts_meta)
+
   ignore(sw.request_switch("cam", tr_lo, dc, 200UL))
+  assert_true(sw.has_pending_switches())
   assert_true(sw.has_pending_track(tr_lo))
   assert_false(sw.has_pending_track(tr_hi))
   assert_eq(sw.watched_tracks().length(), 2)
@@ -434,14 +443,16 @@ test "SimulcastSwitcher: has_pending_track, watched_tracks, group_count, and on_
     marking=Bytes::from_array([delta_b0])[:],
   )
   let mut emitted = 0
-  sw.on_track_object_meta_each(
-    tr_lo,
-    delta_meta,
-    dc,
-    250UL,
-    _ => emitted += 1,
-    group_id=1UL,
-    object_id=1UL,
+  assert_false(
+    sw.on_track_object_meta_each(
+      tr_lo,
+      delta_meta,
+      dc,
+      250UL,
+      _ => emitted += 1,
+      group_id=1UL,
+      object_id=1UL,
+    ),
   )
   assert_eq(emitted, 0)
   assert_true(sw.has_pending_track(tr_lo))
@@ -461,23 +472,30 @@ test "SimulcastSwitcher: has_pending_track, watched_tracks, group_count, and on_
     marking=Bytes::from_array([kf_b0])[:],
   )
   let mut committed = false
-  sw.on_track_object_meta_each(
-    tr_lo,
-    kf_meta,
-    dc,
-    300UL,
-    act => {
-      if act
-        is CommitSwitch(alt_group="cam", old_track=Some(old_t), new_track=new_t) &&
-        old_t == tr_hi &&
-        new_t == tr_lo {
-        committed = true
-      }
-    },
-    group_id=2UL,
-    object_id=0UL,
+  assert_true(
+    sw.on_track_object_meta_each(
+      tr_lo,
+      kf_meta,
+      dc,
+      300UL,
+      act => {
+        if act
+          is CommitSwitch(
+            alt_group="cam",
+            old_track=Some(old_t),
+            new_track=new_t,
+          ) &&
+          old_t == tr_hi &&
+          new_t == tr_lo {
+          committed = true
+        }
+      },
+      group_id=2UL,
+      object_id=0UL,
+    ),
   )
   assert_true(committed)
+  assert_false(sw.has_pending_switches())
   assert_false(sw.has_pending_track(tr_lo))
   assert_eq(sw.watched_tracks(), [tr_lo])
 

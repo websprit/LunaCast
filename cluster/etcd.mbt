@@ -126,7 +126,7 @@ async fn EtcdDirectory::post_json(
     let res = @async.with_timeout_opt(5000, () => {
       @http.post(url, payload, headers~)
     }) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
+      _ => None
     }
     if res is Some((resp, body_data)) && resp.code >= 200 && resp.code < 300 {
       self.active_ep_idx = idx
@@ -168,7 +168,7 @@ async fn EtcdDirectory::ensure_lease(
     }
     let ka_req : Json = { "ID": Json::string(self.lease_id) }
     let ka_ok = Some(self.post_json("/v3/lease/keepalive", ka_req)) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
+      _ => None
     }
     if ka_ok is Some(ka_json) && etcd_keepalive_alive(ka_json) {
       if now_ms > 0UL {
@@ -297,7 +297,7 @@ pub impl ClusterDirectory for EtcdDirectory with fn remove_node(self, node_id) {
   }
   for rk in owned_routes {
     self.kv_delete(rk) catch {
-      e => if @async.is_being_cancelled() { raise e } else { () }
+      _ => ()
     }
   }
   if node_id == self.store.local_node && !self.lease_id.is_empty() {
@@ -306,7 +306,7 @@ pub impl ClusterDirectory for EtcdDirectory with fn remove_node(self, node_id) {
     let rev_req : Json = { "ID": Json::string(lid) }
     ignore(
       self.post_json("/v3/lease/revoke", rev_req) catch {
-        e => if @async.is_being_cancelled() { raise e } else { Json::null() }
+        _ => Json::null()
       },
     )
   }
