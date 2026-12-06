@@ -3,10 +3,30 @@
 /// - Compiles identically to `wasm-gc` (browser) and `native` (tests / desktop clients)
 /// - Reuses the exact server-verified `moqt/wire`, `moqt/session`, `loc`, and `msf` core packages
 /// - Handles:
-///   * MOQT `SETUP` (with optional JWT `AUTHORIZATION_TOKEN` registration)
+///   * MOQT `SETUP` (with optional JWT `AUTHORIZATION_TOKEN` & compliant §8.8 alias state machine)
 ///   * Publishing LOC-framed video/audio objects with RFC 9626 Frame Marking + RFC 6464 Audio Level
 ///   * Subscribing to tracks and auto-decoding `lunacast/v1/room/<id>/catalog` MSF snapshots & deltas
 ///   * `SlewClock` (500 ppm) + `SharedSyncPlayhead` AV scheduling on every decoded media frame
+///   * Bounded `rx_partial` + `early_uni` stream reset / stop-sending lifecycle management
+
+///|
+let max_client_object_bytes : Int32 = 4_194_304
+
+///|
+let max_client_rx_partial_total_bytes : Int32 = 8_388_608
+
+///|
+let max_early_uni_stream_bytes : Int32 = 131_072
+
+///|
+let max_early_uni_streams : Int32 = 16
+
+///|
+priv enum AuthAliasState {
+  Unregistered
+  RegisterInFlight(stream_id~ : UInt64, alias_id~ : UInt64)
+  Confirmed(alias_id~ : UInt64)
+}
 
 ///|
 #derive(Eq, Debug)
@@ -46,21 +66,42 @@ pub(all) enum ClientEvent {
 }
 
 ///|
+fn format_track_ns_string(ns : @wire.TrackNamespace) -> String {
+  let sb = StringBuilder(capacity=48)
+  for i = 0; i < ns.parts.length(); i = i + 1 {
+    if i > 0 {
+      sb.write_char('/')
+    }
+    let part = ns.parts[i]
+    for j = 0; j < part.length(); j = j + 1 {
+      let b = part.unsafe_get(j).to_int()
+      if b > 0 && b < 0x80 {
+        sb.write_char(b.unsafe_to_char())
+      }
+    }
+  }
+  sb.to_string()
+}
+
+///|
 pub struct LunaClient {
   priv moqt : @session.MoqtSession
   priv playhead : SharedSyncPlayhead
   priv mut next_bidi_sid : UInt64
   priv mut catalog_track : @wire.FullTrackName?
   priv mut current_catalog : @msf.MsfCatalog?
-  priv mut auth_alias_registered : Bool
-  priv mut auth_alias_id : UInt64
+  priv mut auth_state : AuthAliasState
+  priv mut next_auth_alias_id : UInt64
+  priv pending_delete_aliases : Array[UInt64]
   priv mut auth_jwt : Bytes
   priv pending_actions : Array[ClientAction]
   priv pending_events : Array[ClientEvent]
   priv rx_partial : Map[UInt64, (UInt64, UInt64, Buffer, Int32, Bytes)]
-  priv mut pending_sub_count : Int32
+  priv mut rx_partial_bytes : Int32
+  priv pending_sub_sids : Array[UInt64]
   /// Bounded hold buffer for Subgroup uni streams arriving ahead of `SUBSCRIBE_OK` (QUIC stream race).
   priv early_uni : Array[(UInt64, UInt64, Buffer, Bool, Int64)]
+  priv discarded_early_sids : Array[UInt64]
 }
 
 ///|
@@ -81,14 +122,17 @@ pub fn LunaClient::new(
     next_bidi_sid: 0UL,
     catalog_track: None,
     current_catalog: None,
-    auth_alias_registered: false,
-    auth_alias_id: 1UL,
+    auth_state: Unregistered,
+    next_auth_alias_id: 1UL,
+    pending_delete_aliases: [],
     auth_jwt,
     pending_actions: [],
     pending_events: [],
     rx_partial: Map([]),
-    pending_sub_count: 0,
+    rx_partial_bytes: 0,
+    pending_sub_sids: [],
     early_uni: [],
+    discarded_early_sids: [],
   }
 }
 
@@ -97,6 +141,41 @@ fn LunaClient::alloc_bidi(self : LunaClient) -> UInt64 {
   let sid = self.next_bidi_sid
   self.next_bidi_sid += 4UL
   sid
+}
+
+///|
+fn LunaClient::remove_pending_sub_sid(self : LunaClient, sid : UInt64) -> Unit {
+  for i = 0; i < self.pending_sub_sids.length(); i = i + 1 {
+    if self.pending_sub_sids[i] == sid {
+      ignore(self.pending_sub_sids.remove(i))
+      break
+    }
+  }
+}
+
+///|
+fn LunaClient::mark_discarded_early_sid(
+  self : LunaClient,
+  sid : UInt64,
+) -> Unit {
+  if self.discarded_early_sids.contains(sid) {
+    return
+  }
+  if self.discarded_early_sids.length() >= 32 {
+    ignore(self.discarded_early_sids.remove(0))
+  }
+  self.discarded_early_sids.push(sid)
+}
+
+///|
+fn LunaClient::drop_rx_partial(self : LunaClient, sid : UInt64) -> Unit {
+  if self.rx_partial.get(sid) is Some((_, _, b, _, _)) {
+    self.rx_partial_bytes -= b.length()
+    if self.rx_partial_bytes < 0 {
+      self.rx_partial_bytes = 0
+    }
+    self.rx_partial.remove(sid)
+  }
 }
 
 ///|
@@ -113,37 +192,81 @@ fn LunaClient::drain_moqt_actions(self : LunaClient) -> Unit {
         self.pending_actions.push(StopSending(stream_id=sid, code~))
       @session.CloseSession(code, reason) =>
         self.pending_actions.push(CloseSession(code~, reason~))
-      @session.ReleaseStream(_) => ()
+      @session.ReleaseStream(sid) => self.drop_rx_partial(sid)
     }
   }
 }
 
 ///|
-fn LunaClient::build_auth_param(self : LunaClient) -> Array[@wire.MessageParam] {
+/// Build compliant `draft-23` §8.8 `AUTHORIZATION_TOKEN` parameters for `stream_id`:
+/// - Never emits `USE_ALIAS` before `SETUP` completes or before the `REGISTER` response is confirmed
+///   on its originating bidirectional stream (preventing cross-stream `UNKNOWN_AUTH_TOKEN_ALIAS`).
+/// - Respects `peer_max_auth_token_cache_size`, falling back to `USE_VALUE` when peer cache is 0/small.
+/// - Emits `DELETE(old_alias)` ahead of re-registration after `rotate_auth_jwt`.
+fn LunaClient::build_auth_params(
+  self : LunaClient,
+  stream_id : UInt64,
+) -> Array[@wire.MessageParam] {
   if self.auth_jwt.is_empty() {
     return []
   }
-  let raw = if !self.auth_alias_registered {
-    self.auth_alias_registered = true
-    @wire.encode_auth_token(
-      Register(
-        alias_id=self.auth_alias_id,
-        token_type=@wire.auth_token_type_out_of_band,
-        token_value=self.auth_jwt,
-      ),
-    )
-  } else {
-    @wire.encode_auth_token(UseAlias(alias_id=self.auth_alias_id))
+  let out : Array[@wire.MessageParam] = []
+  let established = self.moqt.state() == @session.Established
+  if established {
+    while !self.pending_delete_aliases.is_empty() {
+      let old_aid = self.pending_delete_aliases.remove(0)
+      let del_raw = @wire.encode_auth_token(Delete(alias_id=old_aid))
+      out.push({
+        ptype: @wire.param_authorization_token,
+        value: @wire.LenBytes(del_raw),
+      })
+    }
   }
-  [{ ptype: @wire.param_authorization_token, value: @wire.LenBytes(raw), }]
+  let entry_cost = @wire.auth_token_cache_entry_size(self.auth_jwt.length())
+  let can_cache = established &&
+    entry_cost <= self.moqt.peer_max_auth_token_cache_size()
+  let tok_raw = match self.auth_state {
+    Confirmed(alias_id~) if established =>
+      @wire.encode_auth_token(UseAlias(alias_id~))
+    Unregistered if can_cache => {
+      let aid = self.next_auth_alias_id
+      self.next_auth_alias_id += 1UL
+      self.auth_state = RegisterInFlight(stream_id~, alias_id=aid)
+      @wire.encode_auth_token(
+        Register(
+          alias_id=aid,
+          token_type=@wire.auth_token_type_out_of_band,
+          token_value=self.auth_jwt,
+        ),
+      )
+    }
+    _ =>
+      @wire.encode_auth_token(
+        UseValue(
+          token_type=@wire.auth_token_type_out_of_band,
+          token_value=self.auth_jwt,
+        ),
+      )
+  }
+  out.push({
+    ptype: @wire.param_authorization_token,
+    value: @wire.LenBytes(tok_raw),
+  })
+  out
 }
 
 ///|
-/// Rotate the client's JWT token (allocating a fresh alias on the next MOQT request).
+/// Rotate the client's JWT token, queueing `DELETE` for any active alias on the next MOQT request.
 pub fn LunaClient::rotate_auth_jwt(self : LunaClient, new_jwt : Bytes) -> Unit {
+  match self.auth_state {
+    Confirmed(alias_id~) | RegisterInFlight(alias_id~, ..) =>
+      if !self.pending_delete_aliases.contains(alias_id) {
+        self.pending_delete_aliases.push(alias_id)
+      }
+    Unregistered => ()
+  }
   self.auth_jwt = new_jwt
-  self.auth_alias_registered = false
-  self.auth_alias_id += 1UL
+  self.auth_state = Unregistered
 }
 
 ///|
@@ -176,7 +299,7 @@ pub fn LunaClient::publish_track(
 ) -> UInt64? {
   let sid = self.alloc_bidi()
   let rid = self.moqt.next_request_id()
-  let params = self.build_auth_param()
+  let params = self.build_auth_params(sid)
   let ok = self.moqt.send_request(
     sid,
     @wire.ControlMsg::Publish(
@@ -187,9 +310,13 @@ pub fn LunaClient::publish_track(
       track_properties~,
     ),
   )
+  if !ok {
+    if self.auth_state is RegisterInFlight(stream_id=rsid, ..) && rsid == sid {
+      self.auth_state = Unregistered
+    }
+  }
   self.drain_moqt_actions()
   if ok {
-    self.pending_sub_count += 1
     Some(sid)
   } else {
     None
@@ -206,7 +333,7 @@ pub fn LunaClient::subscribe_track(
 ) -> UInt64? {
   let sid = self.alloc_bidi()
   let rid = self.moqt.next_request_id()
-  let params = self.build_auth_param()
+  let params = self.build_auth_params(sid)
   if paused {
     params.push({ ptype: @wire.param_paused, value: @wire.U8(b'\x01'), })
   }
@@ -220,9 +347,14 @@ pub fn LunaClient::subscribe_track(
     sid,
     @wire.ControlMsg::Subscribe(request_id=rid, track~, params~),
   )
+  if !ok {
+    if self.auth_state is RegisterInFlight(stream_id=rsid, ..) && rsid == sid {
+      self.auth_state = Unregistered
+    }
+  }
   self.drain_moqt_actions()
   if ok {
-    self.pending_sub_count += 1
+    self.pending_sub_sids.push(sid)
     Some(sid)
   } else {
     None
@@ -248,12 +380,11 @@ pub fn LunaClient::update_subscription_pause(
   paused : Bool,
   request_keyframe~ : Bool = false,
 ) -> Bool {
-  let params : Array[@wire.MessageParam] = [
-    {
-      ptype: @wire.param_paused,
-      value: @wire.U8(if paused { b'\x01' } else { b'\x00' }),
-    },
-  ]
+  let params = self.build_auth_params(stream_id)
+  params.push({
+    ptype: @wire.param_paused,
+    value: @wire.U8(if paused { b'\x01' } else { b'\x00' }),
+  })
   if !paused && request_keyframe {
     params.push({
       ptype: @wire.param_new_group_request,
@@ -352,7 +483,10 @@ fn LunaClient::handle_complete_object(
       }
       Some(@msf.Delta(delta)) =>
         if self.current_catalog is Some(cur) {
-          if (Some(@msf.apply_delta(cur, delta)) catch { _ => None })
+          let cat_ns = format_track_ns_string(track.track_ns)
+          if (Some(@msf.apply_delta(cur, delta, catalog_ns=cat_ns)) catch {
+              _ => None
+            })
             is Some(next_cat) {
             self.current_catalog = Some(next_cat)
             self.pending_events.push(CatalogUpdated(next_cat.tracks()))
@@ -367,10 +501,19 @@ fn LunaClient::handle_complete_object(
   }
   let is_audio = meta.has_audio_level()
   let ts_us = match meta.timestamp_us() {
-    Some(t) => t.reinterpret_as_int64()
+    Some(t) =>
+      if t > 0x7FFF_FFFF_FFFF_FFFFUL {
+        0x7FFF_FFFF_FFFF_FFFFL
+      } else {
+        t.reinterpret_as_int64()
+      }
     None => now_local_us
   }
-  let is_kf = meta.is_independent() || (group_id > 0UL && object_id == 0UL)
+  let is_kf = if meta.has_video_marking() {
+    meta.is_independent()
+  } else {
+    group_id > 0UL && object_id == 0UL
+  }
   let sched = self.playhead.schedule_frame(
     ts_us,
     now_local_us,
@@ -417,11 +560,16 @@ fn LunaClient::ingest_chunk(
     return
   }
   if ch.offset == 0 {
-    if ch.payload_len > 4_194_304 {
+    self.drop_rx_partial(stream_id)
+    if ch.payload_len > max_client_object_bytes ||
+      self.rx_partial_bytes + ch.data.length() >
+      max_client_rx_partial_total_bytes {
       return
     }
-    let b = Buffer(capacity=ch.payload_len)
+    // Incremental allocation sized strictly to arrived bytes (never trusting unverified payload_len).
+    let b = Buffer(capacity=ch.data.length())
     b.write_bytesview(ch.data)
+    self.rx_partial_bytes += ch.data.length()
     self.rx_partial[stream_id] = (
       ch.group_id,
       ch.object_id,
@@ -433,16 +581,24 @@ fn LunaClient::ingest_chunk(
     is Some((gid, oid, b, total, props_owned)) &&
     gid == ch.group_id &&
     oid == ch.object_id {
+    if self.rx_partial_bytes + ch.data.length() >
+      max_client_rx_partial_total_bytes ||
+      b.length() + ch.data.length() > total {
+      self.drop_rx_partial(stream_id)
+      return
+    }
     b.write_bytesview(ch.data)
+    self.rx_partial_bytes += ch.data.length()
     if b.length() >= total {
-      self.rx_partial.remove(stream_id)
+      let full_payload = b.to_bytes()
+      self.drop_rx_partial(stream_id)
       self.handle_complete_object(
         tr,
         gid,
         ch.subgroup_id,
         oid,
         props_owned[:],
-        b.to_bytes(),
+        full_payload,
         now_local_us,
       )
     }
@@ -456,26 +612,45 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
       @session.SetupComplete(_) => self.pending_events.push(Connected)
       @session.ResponseReceived(stream_id~, msg~) =>
         match msg {
-          @wire.ControlMsg::RequestOk(..) =>
-            self.pending_events.push(PublishAccepted(stream_id~))
-          @wire.ControlMsg::SubscribeOk(track_alias~, ..) => {
-            if self.pending_sub_count > 0 {
-              self.pending_sub_count -= 1
+          @wire.ControlMsg::RequestOk(..) => {
+            if self.auth_state is RegisterInFlight(stream_id=rsid, alias_id~) &&
+              rsid == stream_id {
+              self.auth_state = Confirmed(alias_id~)
             }
+            self.pending_events.push(PublishAccepted(stream_id~))
+          }
+          @wire.ControlMsg::SubscribeOk(track_alias~, ..) => {
+            if self.auth_state is RegisterInFlight(stream_id=rsid, alias_id~) &&
+              rsid == stream_id {
+              self.auth_state = Confirmed(alias_id~)
+            }
+            self.remove_pending_sub_sid(stream_id)
             self.pending_events.push(
               SubscribeAccepted(stream_id~, track_alias~),
             )
           }
           @wire.ControlMsg::RequestError(error_code~, reason~, ..) => {
-            if self.pending_sub_count > 0 {
-              self.pending_sub_count -= 1
+            if self.auth_state is RegisterInFlight(stream_id=rsid, alias_id~) &&
+              rsid == stream_id {
+              if !self.pending_delete_aliases.contains(alias_id) {
+                self.pending_delete_aliases.push(alias_id)
+              }
+              self.auth_state = Unregistered
             }
+            self.remove_pending_sub_sid(stream_id)
             self.pending_events.push(
               RequestRejected(stream_id~, code=error_code, reason~),
             )
           }
           _ => ()
         }
+      @session.RequestClosed(stream_id~, ..) => {
+        if self.auth_state is RegisterInFlight(stream_id=rsid, ..) &&
+          rsid == stream_id {
+          self.auth_state = Unregistered
+        }
+        self.remove_pending_sub_sid(stream_id)
+      }
       @session.GoawayReceived(new_session_uri~, timeout_ms~) =>
         self.pending_events.push(Goaway(new_session_uri~, timeout_ms~))
       _ => ()
@@ -498,14 +673,22 @@ fn LunaClient::flush_early_uni(self : LunaClient) -> Unit {
         self.ingest_chunk(esid, ch, enow)
       })
       if efin {
-        self.rx_partial.remove(esid)
+        self.drop_rx_partial(esid)
       }
     } else {
       i += 1
     }
   }
-  if self.pending_sub_count <= 0 {
-    self.early_uni.clear()
+  if self.pending_sub_sids.is_empty() && !self.early_uni.is_empty() {
+    while !self.early_uni.is_empty() {
+      let (esid, _, _, efin, _) = self.early_uni.remove(0)
+      if !efin {
+        self.pending_actions.push(
+          StopSending(stream_id=esid, code=@wire.reset_cancelled),
+        )
+      }
+      self.mark_discarded_early_sid(esid)
+    }
   }
 }
 
@@ -531,24 +714,59 @@ pub fn LunaClient::on_uni_data(
   fin : Bool,
   now_local_us~ : Int64 = 0L,
 ) -> Unit {
+  if self.discarded_early_sids.contains(stream_id) {
+    if fin {
+      for i = 0; i < self.discarded_early_sids.length(); i = i + 1 {
+        if self.discarded_early_sids[i] == stream_id {
+          ignore(self.discarded_early_sids.remove(i))
+          break
+        }
+      }
+    }
+    return
+  }
   // Append to existing early-arrival stream if buffered awaiting `SUBSCRIBE_OK`.
   for i = 0; i < self.early_uni.length(); i = i + 1 {
     let (esid, ealias, ebuf, _efin, _enow) = self.early_uni[i]
     if esid == stream_id {
-      if ebuf.length() + data.length() <= 131_072 {
-        ebuf.write_bytesview(data)
+      if ebuf.length() + data.length() > max_early_uni_stream_bytes {
+        ignore(self.early_uni.remove(i))
+        self.mark_discarded_early_sid(stream_id)
+        if !fin {
+          self.pending_actions.push(
+            StopSending(stream_id~, code=@wire.reset_excessive_load),
+          )
+        }
+        return
       }
+      ebuf.write_bytesview(data)
       self.early_uni[i] = (esid, ealias, ebuf, fin, now_local_us)
       return
     }
   }
   // Hold a newly arrived Subgroup stream whose TrackAlias is not yet bound while SUBSCRIBE is in flight.
-  if self.moqt.state() == @session.Established && self.pending_sub_count > 0 {
+  if self.moqt.state() == @session.Established &&
+    !self.pending_sub_sids.is_empty() {
     let parsed_opt = @wire.parse_uni_stream_header(data) catch { _ => None }
     if parsed_opt is Some((Subgroup(h), _)) &&
       self.moqt.rx_track_for_alias(h.track_alias) is None {
-      if self.early_uni.length() >= 16 {
-        ignore(self.early_uni.remove(0))
+      if data.length() > max_early_uni_stream_bytes {
+        self.mark_discarded_early_sid(stream_id)
+        if !fin {
+          self.pending_actions.push(
+            StopSending(stream_id~, code=@wire.reset_excessive_load),
+          )
+        }
+        return
+      }
+      if self.early_uni.length() >= max_early_uni_streams {
+        let (ev_sid, _, _, ev_fin, _) = self.early_uni.remove(0)
+        self.mark_discarded_early_sid(ev_sid)
+        if !ev_fin {
+          self.pending_actions.push(
+            StopSending(stream_id=ev_sid, code=@wire.reset_excessive_load),
+          )
+        }
       }
       let buf = Buffer(capacity=data.length())
       buf.write_bytesview(data)
@@ -560,8 +778,54 @@ pub fn LunaClient::on_uni_data(
     self.ingest_chunk(stream_id, ch, now_local_us)
   })
   if fin {
-    self.rx_partial.remove(stream_id)
+    self.drop_rx_partial(stream_id)
   }
+  self.drain_moqt_events()
+  self.drain_moqt_actions()
+}
+
+///|
+/// Handle peer `RESET_STREAM` on either a unidirectional Subgroup/Fetch stream or bidirectional
+/// request stream, reclaiming `MoqtSession` `data_count` slots and `rx_partial` memory!
+pub fn LunaClient::on_stream_reset(
+  self : LunaClient,
+  stream_id : UInt64,
+  code~ : UInt64 = 0UL,
+) -> Unit {
+  ignore(code)
+  self.drop_rx_partial(stream_id)
+  for i = 0; i < self.early_uni.length(); i = i + 1 {
+    if self.early_uni[i].0 == stream_id {
+      ignore(self.early_uni.remove(i))
+      break
+    }
+  }
+  for i = 0; i < self.discarded_early_sids.length(); i = i + 1 {
+    if self.discarded_early_sids[i] == stream_id {
+      ignore(self.discarded_early_sids.remove(i))
+      break
+    }
+  }
+  if self.auth_state is RegisterInFlight(stream_id=rsid, ..) &&
+    rsid == stream_id {
+    self.auth_state = Unregistered
+  }
+  self.remove_pending_sub_sid(stream_id)
+  self.flush_early_uni()
+  self.moqt.on_stream_reset(stream_id)
+  self.drain_moqt_events()
+  self.drain_moqt_actions()
+}
+
+///|
+/// Handle peer `STOP_SENDING` on a client-initiated stream.
+pub fn LunaClient::on_stop_sending(
+  self : LunaClient,
+  stream_id : UInt64,
+  code~ : UInt64 = 0UL,
+) -> Unit {
+  ignore(code)
+  self.moqt.on_stop_sending(stream_id)
   self.drain_moqt_events()
   self.drain_moqt_actions()
 }
@@ -602,4 +866,14 @@ pub fn LunaClient::catalog_tracks(self : LunaClient) -> Array[@msf.MsfTrack] {
 ///|
 pub fn LunaClient::clock_offset_us(self : LunaClient) -> Int64 {
   self.playhead.clock_offset_us()
+}
+
+///|
+pub fn LunaClient::active_data_streams(self : LunaClient) -> Int32 {
+  self.moqt.active_data_streams()
+}
+
+///|
+pub fn LunaClient::rx_partial_buffered_bytes(self : LunaClient) -> Int32 {
+  self.rx_partial_bytes
 }

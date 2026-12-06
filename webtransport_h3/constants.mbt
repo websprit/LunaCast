@@ -196,6 +196,9 @@ const MAX_VARINT : UInt64 = 0x3FFF_FFFF_FFFF_FFFFUL
 const MAX_QUARTER_STREAM_ID : UInt64 = 0x0FFF_FFFF_FFFF_FFFFUL
 
 ///|
+const MAX_WT_STREAMS : UInt64 = 0x1000_0000_0000_0000UL
+
+///|
 const MAX_CLOSE_REASON_BYTES : Int32 = 1_024
 
 ///|
@@ -327,6 +330,9 @@ priv struct ConnectStreamState {
   mut skip_remaining : UInt64
   mut capsule_skip_remaining : UInt64
   mut capsule_buf : Bytes
+  mut peer_max_data : UInt64
+  mut peer_max_streams_bidi : UInt64
+  mut peer_max_streams_uni : UInt64
 }
 
 ///|
@@ -371,6 +377,7 @@ pub struct H3WebTransportServer {
   priv max_request_heads : Int32
   priv mut closed : Bool
   priv mut peer_settings : PeerH3Settings?
+  priv mut peer_wt_flow_control : Bool
   priv mut control_seen : Bool
   priv mut control_buf : Bytes
   priv mut control_got_settings : Bool

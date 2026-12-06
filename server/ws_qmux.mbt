@@ -3,8 +3,14 @@
 /// - Inspired by `moq` (`qmux`): carries full MOQT `draft-23` bidirectional request streams,
 ///   unidirectional Subgroup/Fetch data streams, and Datagrams over a single TCP/TLS WebSocket
 ///   connection when corporate firewalls block UDP 443!
-/// - Reuses the exact same `MoqtSession`, `RelayEngine`, and `AuthVerifier` as Native QUIC and
-///   WebTransport with zero protocol duplication.
+/// - Unified with the QUIC/WebTransport control & cascade plane:
+///   * Bounded frame reads (`<= 256 KiB` against `read_all` OOM)
+///   * Full L2/L3 cascade integration (`notify_local_publish`, `push_to_sibling_sinks`, `handle_sub_miss`)
+///   * `RENDEZVOUS_TIMEOUT` hold queue, `REQUEST_UPDATE` re-authorization, `PublishDone`, `PublishNamespace`
+///   * Live `/kick` revocation disconnect, `GOAWAY` graceful drain, and JWT `max_bitrate_bps` rate cap
+
+///|
+let max_ws_qmux_frame_bytes : Int32 = 262_144
 
 ///|
 pub let qmux_frame_stream_data : Byte = b'\x01'
@@ -115,13 +121,14 @@ pub fn decode_qmux_frame(raw : BytesView) -> QmuxFrame? {
 
 ///|
 /// Upgrade an incoming HTTP `GET /ws` request into a full MOQT `draft-23` over WebSocket `QMUX-v1`
-/// session backed directly by `rt.relay` and `rt.auth`.
+/// session backed by `rt.relay`, `rt.auth`, and the L2/L3 cascade & SFU runtime!
 async fn handle_ws_qmux_session(
   rt : WorkerRuntime,
-  clock : @driver.MonotonicClock,
+  ctx : WorkerRunCtx,
   req : @http.Request,
   conn : @http.ServerConnection,
 ) -> Unit {
+  let clock = ctx.clock
   if !rt.cfg.allowed_origins.is_empty() {
     let origin_ok = match
       req.headers.get(@http.CaseInsensitiveString("origin")) {
@@ -159,7 +166,31 @@ async fn handle_ws_qmux_session(
     }
     return
   }
-  defer ignore(rt.relay.remove_peer(peer_id))
+  let ws_pub_tracks : Array[@wire.FullTrackName] = []
+  let ws_pub_prefixes : Array[@wire.TrackNamespace] = []
+  defer {
+    rt.ws_peers.remove(peer_id)
+    let end_us = clock.now_us()
+    let end_ms = (end_us / 1000L).reinterpret_as_uint64()
+    let find_conn = fn(pid : @relay.PeerId) { rt.find_conn_by_peer(pid) }
+    ignore(
+      rt.relay.remove_peer(
+        peer_id,
+        on_notify=note => deliver_ns_notify_to_peer(note, end_us, find_conn),
+        on_downstream=dc => {
+          deliver_downstream_ctrl_to_peer(dc, end_us, find_conn)
+        },
+      ),
+    )
+    for pfx in ws_pub_prefixes {
+      rt.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
+    }
+    for tr in ws_pub_tracks {
+      rt.on_sfu_track_unpublished(tr, end_ms)
+      rt.close_sibling_sinks_for_track(tr)
+      rt.remove_local_ns_if_unused(tr.track_ns, ctx.pending_ns_withdraws)
+    }
+  }
 
   let moqt = @session.MoqtSession::new(
     Server,
@@ -172,7 +203,13 @@ async fn handle_ws_qmux_session(
   let mut next_srv_uni = 7UL
   let pacer_uni_map : Map[UInt64, UInt64] = Map([])
   let req_streams : Array[(UInt64, SubStreamKind)] = []
+  let pending_rv : Array[PendingRendezvous] = []
+  let mut max_bitrate_bps = 0L
+  let mut rate_tokens_bytes = 0L
+  let mut rate_last_ms = 0UL
+  let mut goaway_sent = false
   let mut closed = false
+  let mut kick_close_code : UInt64? = None
 
   let send_frame = async fn(fr : QmuxFrame) -> Bool {
     let wire = encode_qmux_frame(fr)
@@ -215,12 +252,39 @@ async fn handle_ws_qmux_session(
     if closed || moqt.state() != Established {
       return
     }
+    if max_bitrate_bps > 0L {
+      let bytes_per_sec = max_bitrate_bps / 8L
+      let burst = if bytes_per_sec / 4L > 4096L {
+        bytes_per_sec / 4L
+      } else {
+        4096L
+      }
+      if rate_last_ms == 0UL {
+        rate_tokens_bytes = burst
+        rate_last_ms = now_ms
+      } else if now_ms > rate_last_ms {
+        let dt = (now_ms - rate_last_ms).reinterpret_as_int64()
+        let refill = bytes_per_sec * dt / 1000L
+        let next_tok = rate_tokens_bytes + refill
+        rate_tokens_bytes = if next_tok > burst { burst } else { next_tok }
+        rate_last_ms = now_ms
+      }
+      if rate_tokens_bytes <= 0L {
+        return
+      }
+    }
     let mut ops = 0
     while ops < 64 && !closed {
+      if max_bitrate_bps > 0L && rate_tokens_bytes <= 0L {
+        break
+      }
       match rt.relay.poll_peer_next(peer_id, now_ms) {
         Idle => break
         SendDatagram(dg) => {
           ops += 1
+          if max_bitrate_bps > 0L {
+            rate_tokens_bytes -= dg.length().to_int64()
+          }
           ignore(send_frame(Datagram(data=dg.to_owned())))
         }
         ResetStream(stream_id=psid, code~) => {
@@ -242,6 +306,9 @@ async fn handle_ws_qmux_session(
             }
           }
           let total = prefix.length() + payload.length()
+          if max_bitrate_bps > 0L {
+            rate_tokens_bytes -= total.to_int64()
+          }
           let out = Buffer(capacity=total)
           out.write_bytesview(prefix)
           out.write_bytesview(payload)
@@ -261,22 +328,121 @@ async fn handle_ws_qmux_session(
     stream_id : UInt64,
     action : AuthAction,
     target_ns : @wire.TrackNamespace,
+    track_name : Bytes,
   ) -> Bool {
-    if !rt.auth.is_enabled() {
-      return true
-    }
     let dec = rt.auth.authorize(
       action,
       target_ns,
       moqt.stream_auth_tokens(stream_id),
       moqt.session_auth_tokens(),
       now_sec=@async.now() / 1000L,
+      track_name~,
     )
-    match auth_decision_error(dec) {
-      None => true
-      Some((code, reason)) => {
-        ignore(moqt.respond_error(stream_id, code, reason~))
+    match dec {
+      OpenMode => true
+      Allowed(claims) => {
+        if claims.max_bitrate_bps > 0L {
+          max_bitrate_bps = claims.max_bitrate_bps
+        }
+        rt.ws_peers[peer_id] = (
+          claims.subject,
+          claims.generation,
+          code => kick_close_code = Some(code),
+        )
+        true
+      }
+      _ => {
+        if auth_decision_error(dec) is Some((code, reason)) {
+          ignore(moqt.respond_error(stream_id, code, reason~))
+        }
         false
+      }
+    }
+  }
+
+  let try_ws_subscribe = fn(
+    stream_id : UInt64,
+    request_id : UInt64,
+    track : @wire.FullTrackName,
+    params : Array[@wire.MessageParam],
+    allow_hold : Bool,
+    cur_ms : UInt64,
+  ) -> Bool {
+    let mut triggered_cascade = false
+    if rt.relay.find_track(track) is None {
+      triggered_cascade = rt.handle_sub_miss(ctx, track)
+    }
+    match
+      rt.relay.subscribe(peer_id, request_id, track, params~, now_ms=cur_ms) {
+      @relay.Ok(track_id=tid, tx_alias~, largest~, ..) => {
+        req_streams.push((stream_id, SubSubscribe(request_id)))
+        let ok_p : Array[@wire.MessageParam] = []
+        if largest is Some((lg, lo)) {
+          ok_p.push({
+            ptype: @wire.param_largest_object,
+            value: @wire.Loc({ group: lg, object: lo, }),
+          })
+        }
+        let tprops = if params_include_properties(params) {
+          rt.relay.track_properties(tid)
+        } else {
+          []
+        }
+        ignore(
+          moqt.respond_subscribe_ok(
+            stream_id,
+            tx_alias,
+            params=ok_p,
+            track_properties=tprops,
+          ),
+        )
+        true
+      }
+      @relay.Rejected(code~, reason~) => {
+        if code == @wire.req_err_does_not_exist && allow_hold {
+          let mut rv_ms = 0UL
+          for p in params {
+            if p.ptype == @wire.param_rendezvous_timeout &&
+              p.value is @wire.VarInt(v) {
+              rv_ms = v
+            }
+          }
+          let hold_ms = if rv_ms > 0UL {
+            if rv_ms > 30_000UL {
+              30_000UL
+            } else {
+              rv_ms
+            }
+          } else if triggered_cascade {
+            5_000UL
+          } else {
+            0UL
+          }
+          if hold_ms > 0UL && pending_rv.length() < max_rendezvous_per_conn {
+            pending_rv.push({
+              stream_id,
+              request_id,
+              track,
+              params,
+              deadline_ms: cur_ms + hold_ms,
+              is_cascade_wait: triggered_cascade && rv_ms == 0UL,
+            })
+            return false
+          }
+        }
+        ignore(
+          moqt.respond_error(
+            stream_id,
+            code,
+            reason=@cluster.string_to_utf8_bytes(reason),
+          ),
+        )
+        true
+      }
+      @relay.ProtocolError(code~, ..) => {
+        closed = true
+        ignore(code)
+        true
       }
     }
   }
@@ -287,7 +453,58 @@ async fn handle_ws_qmux_session(
   }
 
   while !closed && !rt.stop_flag {
-    let now_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
+    if kick_close_code is Some(kcode) {
+      ignore(
+        send_frame(Close(code=kcode, reason=b"participant kicked from room")),
+      )
+      closed = true
+      break
+    }
+    let now_us = clock.now_us()
+    let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+    if rt.draining && !goaway_sent && moqt.state() == Established {
+      goaway_sent = true
+      let uri_b = @cluster.string_to_utf8_bytes(rt.drain_target_uri)
+      if moqt.send_goaway(now_ms~, new_session_uri=uri_b, timeout_ms=10_000UL) {
+        flush_moqt_ws()
+      }
+    }
+    if !pending_rv.is_empty() {
+      let mut rvi = 0
+      let mut rv_changed = false
+      while rvi < pending_rv.length() {
+        let item = pending_rv[rvi]
+        if rt.relay.find_track(item.track) is Some(_) {
+          ignore(pending_rv.remove(rvi))
+          ignore(
+            try_ws_subscribe(
+              item.stream_id,
+              item.request_id,
+              item.track,
+              item.params,
+              false,
+              now_ms,
+            ),
+          )
+          rv_changed = true
+        } else if now_ms >= item.deadline_ms {
+          ignore(pending_rv.remove(rvi))
+          let err_c = if item.is_cascade_wait {
+            @wire.req_err_does_not_exist
+          } else {
+            @wire.req_err_timeout
+          }
+          ignore(moqt.respond_error(item.stream_id, err_c))
+          rv_changed = true
+        } else {
+          ignore(rt.handle_sub_miss(ctx, item.track))
+          rvi += 1
+        }
+      }
+      if rv_changed {
+        flush_moqt_ws()
+      }
+    }
     pump_media_ws(now_ms)
     let msg_opt = @async.with_timeout_opt(10, () => ws.recv()) catch {
       e =>
@@ -298,14 +515,55 @@ async fn handle_ws_qmux_session(
           None
         }
     }
+    if kick_close_code is Some(kcode) {
+      ignore(
+        send_frame(Close(code=kcode, reason=b"participant kicked from room")),
+      )
+      closed = true
+      break
+    }
     if msg_opt is Some(ws_msg) {
-      let raw_opt = Some(ws_msg.read_all().binary()) catch {
-        e => if @async.is_being_cancelled() { raise e } else { None }
+      let mut read_failed = false
+      let raw_opt = read_bounded_body(ws_msg, max_ws_qmux_frame_bytes) catch {
+        e =>
+          if @async.is_being_cancelled() {
+            raise e
+          } else {
+            read_failed = true
+            None
+          }
       }
-      if raw_opt is Some(raw) && decode_qmux_frame(raw[:]) is Some(fr) {
-        let cur_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
+      if read_failed {
+        closed = true
+        break
+      }
+      guard raw_opt is Some(raw) else {
+        ws.send_close(
+          code=MessageTooBig,
+          reason="qmux frame exceeds 256 KiB cap",
+        ) catch {
+          e => if @async.is_being_cancelled() { raise e } else { () }
+        }
+        closed = true
+        break
+      }
+      if decode_qmux_frame(raw[:]) is Some(fr) {
+        let cur_us = clock.now_us()
+        let cur_ms = (cur_us / 1000L).reinterpret_as_uint64()
+        let find_conn = fn(pid : @relay.PeerId) { rt.find_conn_by_peer(pid) }
+        let deliver_dc = fn(dc : @relay.DownstreamControl) {
+          deliver_downstream_ctrl_to_peer(dc, cur_us, find_conn)
+        }
+        let deliver_ns = fn(note : @relay.NamespaceNotify) {
+          deliver_ns_notify_to_peer(note, cur_us, find_conn)
+        }
         let on_chunk = fn(ch : @wire.ObjectChunk) -> Unit {
-          ignore(rt.relay.on_object_chunk(peer_id, ch, cur_ms))
+          ignore(
+            rt.relay.on_object_chunk(peer_id, ch, cur_ms, on_ingested=(tr, fobj) => {
+              rt.on_sfu_media_ingested(tr, fobj, cur_us)
+              rt.push_to_sibling_sinks(tr, fobj)
+            }),
+          )
         }
         match fr {
           StreamData(stream_id~, fin~, data~) =>
@@ -331,19 +589,28 @@ async fn handle_ws_qmux_session(
                   track_properties~,
                   ..
                 ) =>
-                  if check_ws_auth(stream_id, PublishTrack, track.track_ns) {
+                  if check_ws_auth(
+                      stream_id,
+                      PublishTrack,
+                      track.track_ns,
+                      track.name,
+                    ) {
                     if rt.relay.register_publisher(
                         peer_id,
                         track,
                         track_alias,
                         track_properties~,
                         now_ms=cur_ms,
+                        on_downstream=deliver_dc,
                       )
                       is Some(_) {
+                      ws_pub_tracks.push(track)
                       req_streams.push(
                         (stream_id, PubTrack(track, track_alias)),
                       )
                       ignore(moqt.respond_ok(stream_id))
+                      rt.on_sfu_track_published(track, cur_us)
+                      rt.notify_local_publish(ctx, track.track_ns)
                     } else {
                       ignore(
                         moqt.respond_error(
@@ -352,57 +619,36 @@ async fn handle_ws_qmux_session(
                       )
                     }
                   }
-                @wire.ControlMsg::Subscribe(request_id~, track~, params~) =>
-                  if check_ws_auth(stream_id, SubscribeTrack, track.track_ns) {
-                    match
-                      rt.relay.subscribe(
-                        peer_id,
-                        request_id,
-                        track,
-                        params~,
-                        now_ms=cur_ms,
-                      ) {
-                      @relay.Ok(track_id=tid, tx_alias~, largest~, ..) => {
-                        req_streams.push((stream_id, SubSubscribe(request_id)))
-                        let ok_p : Array[@wire.MessageParam] = []
-                        if largest is Some((lg, lo)) {
-                          ok_p.push({
-                            ptype: @wire.param_largest_object,
-                            value: @wire.Loc({ group: lg, object: lo, }),
-                          })
-                        }
-                        let tprops = if params_include_properties(params) {
-                          rt.relay.track_properties(tid)
-                        } else {
-                          []
-                        }
-                        ignore(
-                          moqt.respond_subscribe_ok(
-                            stream_id,
-                            tx_alias,
-                            params=ok_p,
-                            track_properties=tprops,
-                          ),
-                        )
-                      }
-                      @relay.Rejected(code~, reason~) =>
-                        ignore(
-                          moqt.respond_error(
-                            stream_id,
-                            code,
-                            reason=@cluster.string_to_utf8_bytes(reason),
-                          ),
-                        )
-                      @relay.ProtocolError(code~, ..) => {
-                        ignore(
-                          send_frame(Close(code~, reason=b"protocol error")),
-                        )
-                        closed = true
-                      }
+                @wire.ControlMsg::PublishNamespace(prefix~, ..) =>
+                  if check_ws_auth(stream_id, PublishNamespace, prefix, b"") {
+                    if rt.relay.publish_namespace(peer_id, prefix, deliver_ns) {
+                      ws_pub_prefixes.push(prefix)
+                      req_streams.push((stream_id, PubNamespace(prefix)))
+                      ignore(moqt.respond_ok(stream_id))
+                      rt.notify_local_publish(ctx, prefix)
+                    } else {
+                      ignore(
+                        moqt.respond_error(
+                          stream_id, @wire.req_err_does_not_exist,
+                        ),
+                      )
                     }
                   }
+                @wire.ControlMsg::Subscribe(request_id~, track~, params~) =>
+                  if check_ws_auth(
+                      stream_id,
+                      SubscribeTrack,
+                      track.track_ns,
+                      b"",
+                    ) {
+                    ignore(
+                      try_ws_subscribe(
+                        stream_id, request_id, track, params, true, cur_ms,
+                      ),
+                    )
+                  }
                 @wire.ControlMsg::Fetch(request_id~, track~, params~) =>
-                  if check_ws_auth(stream_id, FetchTrack, track.track_ns) {
+                  if check_ws_auth(stream_id, FetchTrack, track.track_ns, b"") {
                     let (flt, desc, inc_props, bad_flt) = parse_fetch_params(
                       params,
                     )
@@ -467,7 +713,7 @@ async fn handle_ws_qmux_session(
                     }
                   }
                 @wire.ControlMsg::TrackStatus(track~, params=ts_p, ..) =>
-                  if check_ws_auth(stream_id, TrackStatus, track.track_ns) {
+                  if check_ws_auth(stream_id, TrackStatus, track.track_ns, b"") {
                     let tprops = if params_include_properties(ts_p) {
                       rt.relay.track_properties_by_name(track)
                     } else {
@@ -504,20 +750,186 @@ async fn handle_ws_qmux_session(
                         )
                     }
                   }
+                @wire.ControlMsg::SubscribeNamespace(request_id~, prefix~, ..) =>
+                  if check_ws_auth(stream_id, SubscribeNamespace, prefix, b"") {
+                    let init_notes : Array[@relay.NamespaceNotify] = []
+                    if rt.relay.subscribe_namespace(
+                        peer_id,
+                        request_id,
+                        prefix,
+                        n => init_notes.push(n),
+                      ) {
+                      req_streams.push(
+                        (stream_id, SubNamespace(request_id, prefix)),
+                      )
+                      ignore(moqt.respond_ok(stream_id))
+                      for n in init_notes {
+                        if n is @relay.Announced(suffix~, ..) {
+                          ignore(
+                            moqt.send_namespace_msg(
+                              stream_id,
+                              @wire.ControlMsg::Namespace(suffix~, params=[]),
+                            ),
+                          )
+                        }
+                      }
+                      for
+                        ext_sfx in rt.query_external_ns_suffixes(
+                          ctx, prefix, cur_ms,
+                        ) {
+                        let mut seen = false
+                        for n in init_notes {
+                          if n is @relay.Announced(suffix~, ..) &&
+                            suffix == ext_sfx {
+                            seen = true
+                            break
+                          }
+                        }
+                        if !seen {
+                          ignore(
+                            moqt.send_namespace_msg(
+                              stream_id,
+                              @wire.ControlMsg::Namespace(suffix=ext_sfx, params=[]),
+                            ),
+                          )
+                        }
+                      }
+                    } else {
+                      ignore(
+                        moqt.respond_error(
+                          stream_id, @wire.req_err_excessive_load,
+                        ),
+                      )
+                    }
+                  }
                 _ =>
                   ignore(
                     moqt.respond_error(stream_id, @wire.req_err_not_supported),
                   )
               }
+            @session.RequestUpdateReceived(stream_id~, params~, ..) => {
+              let mut found_sub : UInt64? = None
+              for item in req_streams {
+                if item.0 == stream_id && item.1 is SubSubscribe(orig_rid) {
+                  found_sub = Some(orig_rid)
+                  break
+                }
+              }
+              match found_sub {
+                Some(orig_rid) => {
+                  let mut auth_ok = true
+                  if rt.relay.subscription_track(peer_id, orig_rid)
+                    is Some(sub_tr) {
+                    auth_ok = check_ws_auth(
+                      stream_id,
+                      SubscribeTrack,
+                      sub_tr.track_ns,
+                      sub_tr.name,
+                    )
+                  }
+                  if !auth_ok {
+                    ignore(rt.relay.unsubscribe(peer_id, orig_rid))
+                    ignore(
+                      moqt.send_publish_done(
+                        stream_id,
+                        @wire.pub_done_update_failed,
+                        0UL,
+                        reason=b"authorization expired or revoked",
+                      ),
+                    )
+                  } else if rt.relay.update_subscription(
+                      peer_id, orig_rid, params,
+                    ) {
+                    ignore(moqt.respond_ok(stream_id))
+                  } else {
+                    ignore(
+                      moqt.respond_error(
+                        stream_id, @wire.req_err_invalid_filter,
+                      ),
+                    )
+                    ignore(rt.relay.unsubscribe(peer_id, orig_rid))
+                    ignore(
+                      moqt.send_publish_done(
+                        stream_id,
+                        @wire.pub_done_update_failed,
+                        0UL,
+                        reason=b"subscription update failed",
+                      ),
+                    )
+                  }
+                }
+                None =>
+                  ignore(
+                    moqt.respond_error(stream_id, @wire.req_err_not_supported),
+                  )
+              }
+            }
+            @session.StreamMessage(
+              stream_id~,
+              msg=@wire.ControlMsg::PublishDone(status_code~, reason~, ..),
+            ) => {
+              let mut i = 0
+              while i < req_streams.length() {
+                if req_streams[i].0 == stream_id &&
+                  req_streams[i].1 is PubTrack(tr, alias_id) {
+                  ignore(req_streams.remove(i))
+                  rt.relay.unregister_publisher(
+                    peer_id,
+                    alias_id,
+                    status_code~,
+                    reason~,
+                    on_downstream=deliver_dc,
+                  )
+                  rt.on_sfu_track_unpublished(tr, cur_ms)
+                  rt.close_sibling_sinks_for_track(tr)
+                  rt.remove_local_ns_if_unused(
+                    tr.track_ns,
+                    ctx.pending_ns_withdraws,
+                  )
+                  break
+                }
+                i += 1
+              }
+            }
             @session.RequestClosed(stream_id~, ..) => {
+              let mut rvi = 0
+              while rvi < pending_rv.length() {
+                if pending_rv[rvi].stream_id == stream_id {
+                  ignore(pending_rv.remove(rvi))
+                  break
+                }
+                rvi += 1
+              }
               let mut i = 0
               while i < req_streams.length() {
                 if req_streams[i].0 == stream_id {
                   match req_streams.remove(i).1 {
                     SubSubscribe(rid) =>
                       ignore(rt.relay.unsubscribe(peer_id, rid))
-                    PubTrack(_, alias_id) =>
-                      rt.relay.unregister_publisher(peer_id, alias_id)
+                    SubNamespace(rid, pfx) =>
+                      ignore(rt.relay.unsubscribe_namespace(peer_id, rid, pfx))
+                    PubTrack(tr, alias_id) => {
+                      rt.relay.unregister_publisher(
+                        peer_id,
+                        alias_id,
+                        on_downstream=deliver_dc,
+                      )
+                      rt.on_sfu_track_unpublished(tr, cur_ms)
+                      rt.close_sibling_sinks_for_track(tr)
+                      rt.remove_local_ns_if_unused(
+                        tr.track_ns,
+                        ctx.pending_ns_withdraws,
+                      )
+                    }
+                    PubNamespace(pfx) => {
+                      ignore(
+                        rt.relay.unpublish_namespace(peer_id, pfx, deliver_ns),
+                      )
+                      rt.remove_local_ns_if_unused(
+                        pfx,
+                        ctx.pending_ns_withdraws,
+                      )
+                    }
                     _ => ()
                   }
                   break
@@ -531,7 +943,7 @@ async fn handle_ws_qmux_session(
               subgroup_id~,
               end_of_group~,
               ..
-            ) =>
+            ) => {
               rt.relay.on_subgroup_finished(
                 peer_id,
                 track_alias,
@@ -540,6 +952,13 @@ async fn handle_ws_qmux_session(
                 subgroup_id~,
                 now_ms=cur_ms,
               )
+              if moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
+                rt.broadcast_subgroup_ctl_to_sinks(
+                  tr_name, @cascade.loop_op_subgroup_fin, group_id, subgroup_id,
+                  end_of_group,
+                )
+              }
+            }
             _ => ()
           }
         }

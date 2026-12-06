@@ -437,6 +437,7 @@ fn DatagramRing::pop_front(self : DatagramRing) -> QueuedDatagram {
 /// State of one active downstream unidirectional Subgroup stream.
 priv struct OutStreamState {
   sub : SubKey
+  wm : SubWatermark
   tx_alias : UInt64
   group_id : UInt64
   subgroup_id : UInt64

@@ -714,4 +714,56 @@ test "WebTransport draft-17 flow-control settings, capsules, forbidden capsules,
   bad_h3.write_bytesview(bad_raw[:])
   srv2.on_stream_data(0UL, bad_h3.to_bytes(), false)
   assert_true(srv2.is_closed())
+
+  // Multi-session server MUST still emit boolean `SETTINGS_WT_ENABLED = 1` (never `max_sessions`),
+  // enforce `WT_MAX_STREAMS <= 2^60` + monotonicity per-session without killing the connection,
+  // and reject truncated WT session_id with FIN as H3_FRAME_ERROR.
+  let multi_srv = @webtransport_h3.H3WebTransportServer::new(max_sessions=4UL)
+  let init_ctrl = multi_srv.server_init_streams()[0]
+  // Feed `init_ctrl` into a verifier server: if `setting_wt_enabled` were 4UL, strict settings
+  // parser would immediately close `verifier` with H3_SETTINGS_ERROR!
+  let verifier = @webtransport_h3.H3WebTransportServer::new()
+  verifier.on_stream_data(2UL, init_ctrl, false)
+  assert_false(verifier.is_closed())
+
+  // Peer sending `setting_wt_enabled = 2UL` MUST be rejected with H3_SETTINGS_ERROR.
+  let bad_wt_en = @webtransport_h3.H3WebTransportServer::new()
+  bad_wt_en.on_stream_data(
+    2UL,
+    @http3.control([(@webtransport_h3.setting_wt_enabled, 2UL)]),
+    false,
+  )
+  assert_true(bad_wt_en.is_closed())
+
+  // Decreasing `WT_MAX_DATA` terminates ONLY session 0 (with `wt_flow_control_error`), keeping H3 alive!
+  let srv3 = @webtransport_h3.H3WebTransportServer::new()
+  send_client_settings(srv3)
+  srv3.on_stream_data(0UL, req, false)
+  ignore(srv3.take_events())
+  assert_true(srv3.accept_session(0UL))
+  ignore(srv3.take_actions())
+  srv3.on_stream_data(0UL, h3_data.to_bytes(), false) // sets peer_max_data = 131072
+  ignore(srv3.take_events())
+  let dec_cap = Buffer(capacity=16)
+  dec_cap.write_bytesview(@quic.encode(@webtransport_h3.capsule_wt_max_data)[:])
+  let dec_v = @quic.encode(1024UL)
+  dec_cap.write_bytesview(@quic.encode(dec_v.length().to_uint64())[:])
+  dec_cap.write_bytesview(dec_v[:])
+  let dec_raw = dec_cap.to_bytes()
+  let dec_h3 = Buffer(capacity=16)
+  dec_h3.write_bytesview(@quic.encode(0UL)[:])
+  dec_h3.write_bytesview(@quic.encode(dec_raw.length().to_uint64())[:])
+  dec_h3.write_bytesview(dec_raw[:])
+  srv3.on_stream_data(0UL, dec_h3.to_bytes(), false)
+  assert_false(srv3.is_closed())
+  assert_false(srv3.has_session(0UL))
+
+  // Truncated WT uni stream (`0x54` with 0 session_id bytes + FIN) MUST close with H3_FRAME_ERROR.
+  let srv4 = @webtransport_h3.H3WebTransportServer::new()
+  srv4.on_stream_data(
+    6UL,
+    @quic.encode(@webtransport_h3.uni_type_webtransport),
+    true,
+  )
+  assert_true(srv4.is_closed())
 }

@@ -81,6 +81,17 @@ async fn WorkerRuntime::send_l2_ctrl_frame(
     is Some(frame) else {
     return
   }
+  // Serialize writes & connection establishment per sibling address to prevent interleaved L2 frames!
+  let sem = match self.l2_ctrl_locks.get(addr_str) {
+    Some(s) => s
+    None => {
+      let s = @async.Semaphore(1)
+      self.l2_ctrl_locks[addr_str] = s
+      s
+    }
+  }
+  sem.acquire()
+  defer sem.release()
   // Fast path: reuse persistent authenticated L2 control connection if available.
   if keep_alive && self.l2_ctrl_conns.get(addr_str) is Some(cached_tcp) {
     let w_ok = Some(cached_tcp.write(frame)) catch {
@@ -356,6 +367,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         if !had_before {
           self.fanout_external_ns_event(ctx, ns, true, ctx.clock.now_us())
         }
+        self.wake_all_rendezvous(ctx, ctx.clock.now_us())
         if self.cfg.worker_slot == b'\x00' &&
           self.cfg.workers > 1 &&
           self.cfg.cluster_kind != StandaloneDir {
@@ -414,6 +426,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
             true,
             ctx.clock.now_us(),
           )
+          self.wake_all_rendezvous(ctx, ctx.clock.now_us())
         }
       }
     } else if hdr.op == @cascade.loop_op_dir_route_withdraw {
@@ -444,6 +457,31 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           for entry in entries {
             self.register_sibling_loop(entry.0, entry.1)
           }
+        }
+      }
+    } else if hdr.op == @cascade.loop_op_auth_revoke {
+      if body.length() > 8 {
+        let mut gen_u = 0UL
+        for i = 0; i < 8; i = i + 1 {
+          gen_u = (gen_u << 8) | body.unsafe_get(i).to_uint64()
+        }
+        if (Some(@cluster.decode_utf8_strict(body[8:])) catch { _ => None })
+          is Some(uid) {
+          ignore(
+            self.enforce_local_subject_revocation(
+              uid,
+              gen_u.reinterpret_as_int64(),
+              ctx.clock.now_us(),
+            ),
+          )
+        }
+      }
+    } else if hdr.op == @cascade.loop_op_track_mute {
+      if body.length() > 1 {
+        let muted = body.unsafe_get(0) != b'\x00'
+        if (Some(@cascade.decode_track_name_body(body[1:])) catch { _ => None })
+          is Some(tr) {
+          self.relay.set_track_muted(tr, muted)
         }
       }
     } else if hdr.op == @cascade.loop_op_sub_track {

@@ -7,6 +7,7 @@ let localStream = null;
 let encoder = null;
 let decoder = null;
 let rxFrames = 0;
+const subscribedTrackKeys = new Set();
 
 function log(msg) {
   const ts = new Date().toISOString().slice(11, 23);
@@ -17,6 +18,33 @@ function setStatus(text, ok = false) {
   const b = $("statusBadge");
   b.textContent = text;
   b.className = ok ? "badge ok" : "badge";
+}
+
+function cleanupMediaAndSession() {
+  subscribedTrackKeys.clear();
+  if (activeSession) {
+    activeSession.close();
+    activeSession = null;
+  }
+  if (localStream) {
+    localStream.getTracks().forEach((t) => t.stop());
+    localStream = null;
+  }
+  if ($("localVideo")) {
+    $("localVideo").srcObject = null;
+  }
+  if (encoder) {
+    try {
+      if (encoder.state !== "closed") encoder.close();
+    } catch {}
+    encoder = null;
+  }
+  if (decoder) {
+    try {
+      if (decoder.state !== "closed") decoder.close();
+    } catch {}
+    decoder = null;
+  }
 }
 
 function initRemoteDecoder() {
@@ -32,6 +60,7 @@ function initRemoteDecoder() {
     },
     error: (e) => log(`VideoDecoder error: ${e.message}`),
   });
+  // Annex-B H.264 stream carries inline SPS/PPS on IDR keyframes without out-of-band description.
   dec.configure({ codec: "avc1.42001f" });
   return dec;
 }
@@ -49,9 +78,9 @@ async function startLocalPublish(session, roomId, uid) {
     $("localVideo").srcObject = localStream;
     let groupId = 1n;
     let objId = 0n;
-    encoder = new VideoEncoder({
+    const enc = new VideoEncoder({
       output: (chunk) => {
-        if (!activeSession) return;
+        if (activeSession !== session) return;
         const isKf = chunk.type === "key";
         if (isKf) {
           groupId += 1n;
@@ -69,34 +98,45 @@ async function startLocalPublish(session, roomId, uid) {
             payload: data,
             timestampUs: BigInt(Math.max(0, Math.floor(chunk.timestamp))),
             isKeyframe: isKf,
-            endOfGroup: true,
+            endOfGroup: false,
             priority: isKf ? 0x20 : 0x80,
           })
           .catch(() => {});
       },
       error: (e) => log(`VideoEncoder error: ${e.message}`),
     });
-    encoder.configure({
+    // Explicitly configure Annex-B output so keyframes carry inline SPS/PPS matching VideoDecoder!
+    enc.configure({
       codec: "avc1.42001f",
       width: 640,
       height: 360,
       bitrate: 800_000,
       framerate: 24,
+      avc: { format: "annexb" },
     });
+    encoder = enc;
     const track = localStream.getVideoTracks()[0];
     const processor = new MediaStreamTrackProcessor({ track });
     const reader = processor.readable.getReader();
     let frameCount = 0;
     (async () => {
-      while (activeSession) {
-        const { value: frame, done } = await reader.read();
-        if (done) break;
-        encoder.encode(frame, { keyFrame: frameCount % 48 === 0 });
-        frame.close();
-        frameCount += 1;
+      try {
+        while (activeSession === session) {
+          const { value: frame, done } = await reader.read();
+          if (done || !frame) break;
+          if (activeSession !== session || !encoder || encoder.state !== "configured") {
+            frame.close();
+            break;
+          }
+          encoder.encode(frame, { keyFrame: frameCount % 48 === 0 });
+          frame.close();
+          frameCount += 1;
+        }
+      } catch {
+        // Track stopped or encoder closed during disconnect.
       }
     })();
-    log(`Publishing WebCodecs H.264 stream via Wasm-GC SDK on room/${roomId}/${uid}/video`);
+    log(`Publishing Annex-B H.264 stream via Wasm-GC SDK on room/${roomId}/${uid}/video`);
   } catch (e) {
     log(`Camera publish skipped: ${e.message}`);
   }
@@ -110,15 +150,13 @@ $("btnConnect").onclick = async () => {
   const uid = $("uid").value.trim() || "alice";
   const jwt = $("jwt").value.trim();
 
-  if (activeSession) {
-    activeSession.close();
-    activeSession = null;
-  }
+  cleanupMediaAndSession();
   rxFrames = 0;
   $("mFrames").textContent = "0";
 
   try {
     decoder = initRemoteDecoder();
+    const selfNs = `room/${roomId}/${uid}`;
     const session = new LunaCastSession({
       wasmUrl: "./lunacast_wasm.wasm",
       authJwt: jwt,
@@ -134,6 +172,16 @@ $("btnConnect").onclick = async () => {
           log(`Request rejected (sid=${ev.streamId}, code=${ev.code}): ${ev.reason}`);
         } else if (ev.type === "CatalogUpdated") {
           log(`MSF Catalog updated (${ev.tracks.length} tracks): ${JSON.stringify(ev.tracks).slice(0, 200)}`);
+          // Automatically subscribe to newly discovered remote room participant tracks!
+          for (const tr of ev.tracks) {
+            if (!tr || !tr.namespace || !tr.name || tr.namespace === selfNs) continue;
+            const key = `${tr.namespace}/${tr.name}`;
+            if (!subscribedTrackKeys.has(key)) {
+              subscribedTrackKeys.add(key);
+              const nsParts = tr.namespace.split("/").filter(Boolean);
+              session.subscribeTrack(nsParts, tr.name, { rendezvousMs: 5000 }).catch(() => {});
+            }
+          }
         } else if (ev.type === "Goaway") {
           log(`GOAWAY received -> migrate to ${ev.newSessionUri} (timeout=${ev.timeoutMs}ms)`);
         } else if (ev.type === "MediaFrame") {
@@ -169,31 +217,18 @@ $("btnConnect").onclick = async () => {
 
     await session.publishTrack(["room", roomId, uid], "video", 0n);
     await session.subscribeRoomCatalog(roomId);
+    subscribedTrackKeys.add(`${selfNs}/video`);
     await session.subscribeTrack(["room", roomId, uid], "video", { rendezvousMs: 5000 });
     await startLocalPublish(session, roomId, uid);
   } catch (e) {
+    cleanupMediaAndSession();
     setStatus("Error", false);
     log(`Connect error: ${e.message}`);
   }
 };
 
 $("btnDisconnect").onclick = () => {
-  if (activeSession) {
-    activeSession.close();
-    activeSession = null;
-  }
-  if (localStream) {
-    localStream.getTracks().forEach((t) => t.stop());
-    localStream = null;
-  }
-  if (encoder) {
-    encoder.close();
-    encoder = null;
-  }
-  if (decoder) {
-    decoder.close();
-    decoder = null;
-  }
+  cleanupMediaAndSession();
   setStatus("Disconnected", false);
   $("mTransport").textContent = "-";
   $("mEngine").textContent = "-";

@@ -71,6 +71,12 @@ pub let loop_op_worker_ready : Byte = b'\x11'
 pub let loop_op_set_siblings : Byte = b'\x12'
 
 ///|
+pub let loop_op_auth_revoke : Byte = b'\x13'
+
+///|
+pub let loop_op_track_mute : Byte = b'\x14'
+
+///|
 pub let loop_flag_first_piece : Byte = b'\x01'
 
 ///|

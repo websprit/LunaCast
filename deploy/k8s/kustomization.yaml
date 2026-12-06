@@ -5,6 +5,7 @@ resources:
   - namespace.yaml
   - serviceaccount.yaml
   - configmap.yaml
+  - service-headless.yaml
   - daemonset.yaml
   - pdb.yaml
 # Provision `lunacast-secrets` out-of-band (see secret.example.yaml) before applying.

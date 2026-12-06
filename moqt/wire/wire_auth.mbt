@@ -45,7 +45,12 @@ pub let auth_token_cache_entry_overhead : UInt64 = 16UL
 ///|
 /// Compute the exact `MAX_AUTH_TOKEN_CACHE_SIZE` footprint of a registered token (§9.4.1).
 pub fn auth_token_cache_entry_size(token_value_len : Int32) -> UInt64 {
-  auth_token_cache_entry_overhead + token_value_len.to_uint64()
+  let clamped = if token_value_len < 0 {
+    0UL
+  } else {
+    token_value_len.to_uint64()
+  }
+  auth_token_cache_entry_overhead + clamped
 }
 
 ///|

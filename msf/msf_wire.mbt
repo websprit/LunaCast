@@ -109,22 +109,47 @@ fn decode_utf8_strict(raw : BytesView) -> String raise MsfError {
 }
 
 ///|
-/// Inspect MOQT Track or Object Properties for `MSF_COMPRESSION (0x78)` (§12.1).
-/// Returns `msf_compression_none (0)` when absent, and rejects duplicate or unknown algorithms.
+/// Inspect MOQT Track or Object Properties (including `IMMUTABLE_PROPERTIES 0x0B`) for
+/// `MSF_COMPRESSION (0x78)` (§12.1). Returns `msf_compression_none (0)` when absent.
 pub fn compression_from_properties(props : BytesView) -> UInt64 raise MsfError {
   let mut found : UInt64? = None
+  let mut saw_immutable = false
+  let record_comp = fn(iv : UInt64) -> Unit raise @wire.WireError {
+    if found is Some(_) {
+      raise @wire.WireError(
+        @wire.err_malformed_object, "duplicate MSF_COMPRESSION property",
+      )
+    }
+    found = Some(iv)
+  }
   @wire.each_kvp(props, @wire.err_malformed_object, fn(
     k,
     iv,
-    _bv,
+    bv,
   ) raise @wire.WireError {
     if k == msf_prop_compression {
-      if found is Some(_) {
+      record_comp(iv)
+    } else if k == @wire.prop_immutable_properties {
+      if saw_immutable {
         raise @wire.WireError(
-          @wire.err_malformed_object, "duplicate MSF_COMPRESSION property",
+          @wire.err_malformed_object, "duplicate IMMUTABLE_PROPERTIES",
         )
       }
-      found = Some(iv)
+      saw_immutable = true
+      @wire.each_kvp(bv, @wire.err_malformed_object, fn(
+        ik,
+        iiv,
+        _ibv,
+      ) raise @wire.WireError {
+        if ik == @wire.prop_immutable_properties {
+          raise @wire.WireError(
+            @wire.err_malformed_object, "nested IMMUTABLE_PROPERTIES forbidden",
+          )
+        }
+        if ik == msf_prop_compression {
+          record_comp(iiv)
+        }
+      })
     }
   }) catch {
     @wire.WireError(_, why) => raise MsfError(why)

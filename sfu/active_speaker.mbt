@@ -219,11 +219,10 @@ fn compute_multi_scale_score(
   let mut c_long = 0 // 50 slots = 1000ms
   let mut peak_loudness = 0
   for back = 0; back < speaker_ring_slots; back = back + 1 {
-    let idx = if cur_slot >= back.to_uint64() {
-      ((cur_slot - back.to_uint64()) % speaker_ring_slots.to_uint64()).to_int()
-    } else {
-      0
+    if cur_slot < back.to_uint64() {
+      break
     }
+    let idx = ((cur_slot - back.to_uint64()) % speaker_ring_slots.to_uint64()).to_int()
     let lv = st.ring[idx].to_int()
     if lv > 0 {
       if lv > peak_loudness {

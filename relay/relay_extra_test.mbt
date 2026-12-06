@@ -936,4 +936,69 @@ test "Stage A2: PeerPacer cross-track L2 respects priority (never kills speaker)
   }
   assert_eq(p2.enqueue_routed(calm_sync, spk_route, 320UL), Enqueued)
   assert_eq(p2.subscription_active_max_tid(spk_sub), b'\x07')
+
+  // 3. Secondary Level-1 drop of a tail `fin_after == true` frame MUST emit `ResetStream` and
+  //    reclaim the `OutStreamState` (preventing permanent 64-stream Subgroup exhaustion!).
+  let p3 = @relay.PeerPacer::new(config={
+    ..@relay.RelayConfig::default(),
+    max_pending_bytes_per_peer: 8192,
+    level1_lag_ms: 50UL,
+    level1_drop_min_tid: b'\x01',
+  })
+  let kf0 = try! @loc.LocFastMeta::build(
+    marking=Bytes::from_array([
+        @loc.frame_marking_byte0(independent=true, temporal_id=b'\x00'),
+      ])[:],
+  )
+  let f0 : @relay.FastObjectRef = {
+    ..spk_obj,
+    group_id: 20UL,
+    subgroup_id: 0UL,
+    object_id: 0UL,
+    subgroup_first_object: true,
+    meta: kf0,
+    payload_len: 8,
+    payload: b"keyframe"[:],
+    arrival_ms: 100UL,
+  }
+  let f1_tail : @relay.FastObjectRef = {
+    ..f0,
+    object_id: 1UL,
+    subgroup_first_object: false,
+    meta: tid1_no_sync,
+    payload: b"taildrop"[:],
+    arrival_ms: 100UL,
+  }
+  assert_eq(p3.enqueue_routed(f0, spk_route, 105UL), Enqueued)
+  assert_eq(p3.enqueue_routed(f1_tail, spk_route, 110UL), Enqueued)
+  p3.finish_subgroup(spk_sub, 20UL, 0UL, 110UL)
+  // Pop `f0` at t=110ms (opens Subgroup stream with `header_sent = true`), ack immediately.
+  match p3.poll_next(110UL) {
+    SendSubgroupObject(stream_id~, prefix~, payload~, fin~) => {
+      assert_false(fin)
+      p3.on_stream_acked(stream_id, prefix.length() + payload.length())
+    }
+    _ => fail("expected SendSubgroupObject for f0")
+  }
+  // Poll at t=200ms (`200 - 100 = 100 >= 50` -> `f1_tail` with `fin_after=true` is shed!)
+  match p3.poll_next(200UL) {
+    ResetStream(code~, ..) => assert_eq(code, @wire.reset_delivery_timeout)
+    _ => fail("expected ResetStream when tail fin_after object is L1-dropped")
+  }
+  assert_eq(p3.stats().active_streams, 0)
+
+  // 4. `TrackCache::purge_expired_groups` MUST physically reclaim `GlobalCacheBudget` bytes!
+  let ttl_budget = @relay.GlobalCacheBudget::new(65536L)
+  let ttl_cache = @relay.TrackCache::new(
+    spk_sub.track,
+    Windowed,
+    32768,
+    32,
+    ttl_budget,
+  )
+  ttl_cache.set_max_cache_duration_ms(200UL)
+  assert_true(ttl_cache.insert(f0))
+  assert_true(ttl_budget.total_bytes() > 0L)
+  assert_eq(ttl_cache.purge_expired_groups(500UL), 1)
+  assert_eq(ttl_budget.total_bytes(), 0L)
 }

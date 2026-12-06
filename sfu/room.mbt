@@ -222,13 +222,32 @@ pub fn RoomManager::join_participant(
     Err(e) => return Err(e)
   }
   let is_new = !r.participants.contains(uid)
-  r.participants[uid] = {
-    uid,
-    joined_ms: now_ms,
-    token_generation,
-    caps,
-    tracks: [],
-    muted_tracks: [],
+  match r.participants.get(uid) {
+    Some(prev) => {
+      let next_gen = if token_generation > prev.token_generation {
+        token_generation
+      } else {
+        prev.token_generation
+      }
+      // Preserve existing published `tracks` and admin-enforced `muted_tracks` across refresh!
+      r.participants[uid] = {
+        uid,
+        joined_ms: prev.joined_ms,
+        token_generation: next_gen,
+        caps,
+        tracks: prev.tracks,
+        muted_tracks: prev.muted_tracks,
+      }
+    }
+    None =>
+      r.participants[uid] = {
+        uid,
+        joined_ms: now_ms,
+        token_generation,
+        caps,
+        tracks: [],
+        muted_tracks: [],
+      }
   }
   if is_new {
     if caps.recorder {
@@ -416,7 +435,11 @@ pub fn RoomManager::kick_participant(
   guard r.participants.get(uid) is Some(part) else {
     return Err("participant not found")
   }
-  let revoke_below_gen = part.token_generation + 1L
+  let revoke_below_gen = if part.token_generation == 0x7FFF_FFFF_FFFF_FFFFL {
+    0x7FFF_FFFF_FFFF_FFFFL
+  } else {
+    part.token_generation + 1L
+  }
   self.push_webhook({
     event_type: "participant_kicked",
     room_id,
@@ -467,6 +490,42 @@ pub fn RoomManager::set_track_muted(
     }
   }
   Ok(())
+}
+
+///|
+/// Resolve all concrete MOQT `FullTrackName`s belonging to `(room_id, uid, track_name)`
+/// (including both catalog-registered namespaces and canonical `room/<room_id>/<uid>/<track_name>`).
+pub fn RoomManager::resolve_participant_tracks(
+  self : RoomManager,
+  room_id : String,
+  uid : String,
+  track_name : String,
+) -> Array[@wire.FullTrackName] {
+  let out : Array[@wire.FullTrackName] = []
+  let push_uniq = fn(ft : @wire.FullTrackName) -> Unit {
+    if !out.contains(ft) {
+      out.push(ft)
+    }
+  }
+  push_uniq({
+    track_ns: {
+      parts: [b"room", string_to_utf8(room_id), string_to_utf8(uid)],
+    },
+    name: string_to_utf8(track_name),
+  })
+  if self.rooms.get(room_id) is Some(r) && r.participants.get(uid) is Some(part) {
+    let default_ns : @wire.TrackNamespace = {
+      parts: [b"room", string_to_utf8(room_id), string_to_utf8(uid)],
+    }
+    for tr in part.tracks {
+      if tr.name() == track_name {
+        if (Some(tr.to_wire_track(default_ns)) catch { _ => None }) is Some(ft) {
+          push_uniq(ft)
+        }
+      }
+    }
+  }
+  out
 }
 
 ///|

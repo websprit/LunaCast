@@ -234,6 +234,17 @@ pub fn lunacast_client_free(handle : Int32) -> Int32 {
   }
   if wasm_host.clients[handle] is Some(_) {
     wasm_host.clients[handle] = None
+    let mut any_live = false
+    for entry in wasm_host.clients {
+      if entry is Some(_) {
+        any_live = true
+        break
+      }
+    }
+    if !any_live {
+      wasm_host.in_buf = Buffer(capacity=256)
+      wasm_host.out_buf = b""
+    }
     return 1
   }
   0
@@ -434,6 +445,38 @@ pub fn lunacast_client_on_datagram(
   let dg = take_in_bytes()
   guard get_client(handle) is Some(cli) else { return 0 }
   cli.on_datagram(dg[:], now_local_us~)
+  1
+}
+
+///|
+/// Notify Wasm-GC `LunaClient` of a peer `RESET_STREAM` (`code` in MOQT/QUIC space).
+#export_name("lunacast_client_on_stream_reset")
+pub fn lunacast_client_on_stream_reset(
+  handle : Int32,
+  stream_id : Int64,
+  code : Int64,
+) -> Int32 {
+  guard get_client(handle) is Some(cli) else { return 0 }
+  cli.on_stream_reset(
+    stream_id.reinterpret_as_uint64(),
+    code=code.reinterpret_as_uint64(),
+  )
+  1
+}
+
+///|
+/// Notify Wasm-GC `LunaClient` of a peer `STOP_SENDING`.
+#export_name("lunacast_client_on_stop_sending")
+pub fn lunacast_client_on_stop_sending(
+  handle : Int32,
+  stream_id : Int64,
+  code : Int64,
+) -> Int32 {
+  guard get_client(handle) is Some(cli) else { return 0 }
+  cli.on_stop_sending(
+    stream_id.reinterpret_as_uint64(),
+    code=code.reinterpret_as_uint64(),
+  )
   1
 }
 

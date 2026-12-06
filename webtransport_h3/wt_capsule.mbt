@@ -72,6 +72,9 @@ fn H3WebTransportServer::classify_uni_stream(
       None => {
         if fin {
           self.retire_stream(sid)
+          self.fail_conn(
+            h3_frame_error, "truncated WebTransport uni stream session_id",
+          )
         } else if view.length() > max_varint_pair_bytes {
           self.stream_set(sid, Ignored)
           self.push_action(StopSending(sid, h3_frame_error))
@@ -148,6 +151,9 @@ fn H3WebTransportServer::classify_bidi_stream(
       None => {
         if fin {
           self.retire_stream(sid)
+          self.fail_conn(
+            h3_frame_error, "truncated WebTransport bidi stream session_id",
+          )
         } else if view.length() > max_varint_pair_bytes {
           self.reset_bidi_stream(sid, h3_frame_error, false)
         } else {
@@ -620,11 +626,11 @@ fn H3WebTransportServer::feed_capsule_bytes(
 
     if ctype == capsule_close_wt_session {
       if payload.length() < 4 {
-        self.active_sessions.remove(st.session_id)
-        self.teardown_session_children(st.session_id)
-        self.retire_stream(st.session_id)
-        self.fail_conn(
-          h3_frame_error, "WT_CLOSE_SESSION capsule shorter than 4 bytes",
+        self.terminate_active_session(
+          st.session_id,
+          0U,
+          "WT_CLOSE_SESSION capsule shorter than 4 bytes",
+          reset_code=h3_message_error,
         )
         return false
       }
@@ -677,11 +683,11 @@ fn H3WebTransportServer::feed_capsule_bytes(
       return false
     } else if ctype == capsule_drain_wt_session {
       if payload.length() != 0 {
-        self.active_sessions.remove(st.session_id)
-        self.teardown_session_children(st.session_id)
-        self.retire_stream(st.session_id)
-        self.fail_conn(
-          h3_frame_error, "WT_DRAIN_SESSION capsule must have empty payload",
+        self.terminate_active_session(
+          st.session_id,
+          0U,
+          "WT_DRAIN_SESSION capsule must have empty payload",
+          reset_code=h3_message_error,
         )
         return false
       }
@@ -703,22 +709,68 @@ fn H3WebTransportServer::feed_capsule_bytes(
       ctype == capsule_wt_streams_blocked_bidi ||
       ctype == capsule_wt_streams_blocked_uni {
       match @quic.decode(payload) {
-        Some((val, vlen)) if vlen == payload.length() =>
+        Some((val, vlen)) if vlen == payload.length() => {
+          if (
+              ctype == capsule_wt_max_streams_bidi ||
+              ctype == capsule_wt_max_streams_uni ||
+              ctype == capsule_wt_streams_blocked_bidi ||
+              ctype == capsule_wt_streams_blocked_uni
+            ) &&
+            val > MAX_WT_STREAMS {
+            self.terminate_active_session(
+              st.session_id,
+              0U,
+              "WT_MAX_STREAMS/WT_STREAMS_BLOCKED exceeds 2^60",
+              reset_code=wt_flow_control_error,
+            )
+            return false
+          }
           if ctype == capsule_wt_max_data {
+            if val < st.peer_max_data {
+              self.terminate_active_session(
+                st.session_id,
+                0U,
+                "WT_MAX_DATA decreased",
+                reset_code=wt_flow_control_error,
+              )
+              return false
+            }
+            st.peer_max_data = val
             self.push_event(SessionMaxData(st.session_id, val))
           } else if ctype == capsule_wt_max_streams_bidi {
+            if val < st.peer_max_streams_bidi {
+              self.terminate_active_session(
+                st.session_id,
+                0U,
+                "WT_MAX_STREAMS(bidi) decreased",
+                reset_code=wt_flow_control_error,
+              )
+              return false
+            }
+            st.peer_max_streams_bidi = val
             self.push_event(SessionMaxStreams(st.session_id, true, val))
           } else if ctype == capsule_wt_max_streams_uni {
+            if val < st.peer_max_streams_uni {
+              self.terminate_active_session(
+                st.session_id,
+                0U,
+                "WT_MAX_STREAMS(uni) decreased",
+                reset_code=wt_flow_control_error,
+              )
+              return false
+            }
+            st.peer_max_streams_uni = val
             self.push_event(SessionMaxStreams(st.session_id, false, val))
           } else {
             self.push_event(SessionFlowBlocked(st.session_id, ctype, val))
           }
+        }
         _ => {
-          self.active_sessions.remove(st.session_id)
-          self.teardown_session_children(st.session_id)
-          self.retire_stream(st.session_id)
-          self.fail_conn(
-            h3_frame_error, "malformed WebTransport flow-control capsule payload",
+          self.terminate_active_session(
+            st.session_id,
+            0U,
+            "malformed WebTransport flow-control capsule payload",
+            reset_code=h3_message_error,
           )
           return false
         }

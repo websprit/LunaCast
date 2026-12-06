@@ -315,8 +315,6 @@ fn param_allowed(msg_type : UInt64, t : UInt64) -> Bool {
     | 0x34UL)
   } else if msg_type == param_fill_parameters {
     t is (0x0AUL | 0x20UL | 0x21UL | 0x22UL | 0x25UL | 0x26UL | 0x27UL | 0x28UL)
-  } else if msg_type == msg_namespace {
-    param_kind(t) is Some(_) && t != param_fill_parameters
   } else {
     false
   }
@@ -351,24 +349,30 @@ fn write_param_value(
       if p.ptype == param_group_order && b != b'\x01' && b != b'\x02' {
         raise WireError(err_invalid_parameter, "GROUP_ORDER must be 1 or 2")
       }
+      if (p.ptype == param_paused || p.ptype == param_include_properties) &&
+        b > b'\x01' {
+        raise WireError(
+          err_invalid_parameter, "PAUSED/INCLUDE_PROPERTIES must be 0 or 1",
+        )
+      }
       buf.write_byte(b)
     }
     (KLoc, Loc(l)) => {
       write_varint(buf, l.group)
       write_varint(buf, l.object)
     }
-    (KLenBytes, LenBytes(b)) => {
-      if b.length() > default_max_control_message_bytes {
-        raise WireError(err_field_length_exceeded, "parameter value too long")
-      }
-      write_len_bytes(buf, b[:])
-    }
+    (KLenBytes, LenBytes(b)) => write_len_bytes(buf, b[:])
     (KNamespace, Namespace(ns)) => write_namespace(buf, ns)
     (KLocFilter, LocFilter(lf)) => {
       let n = match loc_filter_field_count(lf.filter_type) {
         Some(n) => n
         None =>
           raise WireError(err_invalid_parameter, "unknown Location Filter Type")
+      }
+      if n >= 3 && lf.end_group_delta > 0xFFFF_FFFF_FFFF_FFFFUL - lf.start_group {
+        raise WireError(
+          err_delta_encoding_overflow, "LOCATION_FILTER EndGroup overflow",
+        )
       }
       write_varint(buf, lf.filter_type)
       if n >= 1 {
@@ -472,6 +476,11 @@ fn Cursor::params(
         if t == param_group_order && b != b'\x01' && b != b'\x02' {
           raise WireError(err_invalid_parameter, "GROUP_ORDER must be 1 or 2")
         }
+        if (t == param_paused || t == param_include_properties) && b > b'\x01' {
+          raise WireError(
+            err_invalid_parameter, "PAUSED/INCLUDE_PROPERTIES must be 0 or 1",
+          )
+        }
         U8(b)
       }
       Some(KLoc) => {
@@ -480,11 +489,7 @@ fn Cursor::params(
       }
       Some(KLenBytes) =>
         LenBytes(
-          self
-          .len_view(
-            default_max_control_message_bytes, err_field_length_exceeded,
-          )
-          .to_owned(),
+          self.len_view(0x7FFF_FFFF, err_field_length_exceeded).to_owned(),
         )
       Some(KNamespace) => Namespace(self.track_ns())
       Some(KLocFilter) => {
@@ -500,6 +505,11 @@ fn Cursor::params(
         let f1 = if nf >= 2 { self.u64() } else { 0UL }
         let f2 = if nf >= 3 { self.u64() } else { 0UL }
         let f3 = if nf >= 4 { self.u64() } else { 0UL }
+        if nf >= 3 && f2 > 0xFFFF_FFFF_FFFF_FFFFUL - f0 {
+          raise WireError(
+            err_delta_encoding_overflow, "LOCATION_FILTER EndGroup overflow",
+          )
+        }
         LocFilter({
           filter_type: ft,
           start_group: f0,

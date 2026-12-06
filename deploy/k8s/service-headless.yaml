@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: lunacast-headless
+  namespace: lunacast
+  labels:
+    app.kubernetes.io/name: lunacast
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: lunacast
+  ports:
+    - name: quic-wt
+      port: 4433
+      targetPort: 4433
+      protocol: UDP
+    - name: mesh-quic
+      port: 4434
+      targetPort: 4434
+      protocol: UDP
+    - name: ws-qmux
+      port: 8443
+      targetPort: 8443
+      protocol: TCP

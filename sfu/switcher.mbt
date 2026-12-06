@@ -188,6 +188,8 @@ pub fn SimulcastSwitcher::on_object_meta(
   meta : @loc.LocFastMeta,
   dynacast : DynacastController,
   now_ms : UInt64,
+  group_id~ : UInt64 = 0UL,
+  object_id~ : UInt64 = 0UL,
 ) -> (Bool, Array[SwitchAction]) {
   let out : Array[SwitchAction] = []
   guard self.groups.get(alt_group) is Some(st) else { return (true, out) }
@@ -203,7 +205,12 @@ pub fn SimulcastSwitcher::on_object_meta(
     return (true, out)
   }
   if st.pending_track == Some(track) {
-    if meta.is_independent() {
+    let is_kf = if meta.has_video_marking() {
+      meta.is_independent()
+    } else {
+      group_id > 0UL && object_id == 0UL
+    }
+    if is_kf {
       dynacast.on_keyframe_observed(track)
       let ts_ok = match (st.has_current_ts, ts_opt) {
         (true, Some(target_ts)) => {
@@ -244,6 +251,47 @@ pub fn SimulcastSwitcher::tick(
       st.pending_track = None
       out.push(AbortOverlap(alt_group=st.alt_group, pending_track=pt))
       release_holds(st, dynacast, now_ms, out)
+    }
+  }
+  out
+}
+
+///|
+/// Remove an `alt_group` (e.g. when a publisher leaves or subscriber unsubscribes), releasing any
+/// held `DynacastController` transition locks immediately.
+pub fn SimulcastSwitcher::remove_group(
+  self : SimulcastSwitcher,
+  alt_group : String,
+  dynacast : DynacastController,
+  now_ms : UInt64,
+) -> Array[SwitchAction] {
+  let out : Array[SwitchAction] = []
+  if self.groups.get(alt_group) is Some(st) {
+    self.groups.remove(alt_group)
+    if st.pending_track is Some(pt) {
+      st.pending_track = None
+      out.push(AbortOverlap(alt_group~, pending_track=pt))
+    }
+    release_holds(st, dynacast, now_ms, out)
+  }
+  out
+}
+
+///|
+/// Clear all tracked `alt_group` states on peer disconnect, releasing all held Dynacast locks.
+pub fn SimulcastSwitcher::clear(
+  self : SimulcastSwitcher,
+  dynacast : DynacastController,
+  now_ms : UInt64,
+) -> Array[SwitchAction] {
+  let out : Array[SwitchAction] = []
+  let keys : Array[String] = []
+  for k, _ in self.groups {
+    keys.push(k)
+  }
+  for k in keys {
+    for act in self.remove_group(k, dynacast, now_ms) {
+      out.push(act)
     }
   }
   out

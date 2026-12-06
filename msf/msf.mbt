@@ -488,28 +488,42 @@ fn find_parent(
 
 ///|
 /// Catalog-level rules: unique Full Track Names (§5.2.3) and resolvable `depends` (§5.2.15).
-fn check_catalog_tracks(tracks : Array[MsfTrack]) -> Unit raise MsfError {
+fn check_catalog_tracks(
+  tracks : Array[MsfTrack],
+  catalog_ns~ : String? = None,
+) -> Unit raise MsfError {
+  let eff_ref = fn(t : MsfTrack) -> TrackRef {
+    let ns = match t.track_ns() {
+      Some(s) => Some(s)
+      None => catalog_ns
+    }
+    { track_ns: ns, name: t.name(), }
+  }
   for i = 0; i < tracks.length(); i = i + 1 {
     for j = i + 1; j < tracks.length(); j = j + 1 {
-      if tracks[i].track_ref() == tracks[j].track_ref() {
+      if eff_ref(tracks[i]) == eff_ref(tracks[j]) {
         raise MsfError("duplicate track `\{tracks[i].name()}`")
       }
     }
   }
   for t in tracks {
+    let t_ns = eff_ref(t).track_ns
     match t.fields.get("depends") {
       Some(Array(items)) =>
         for it in items {
           let matches = match it {
             String(s) =>
-              if s == t.name() {
+              if s == t.name() &&
+                tracks
+                .iter()
+                .filter(fn(o) { eff_ref(o).track_ns == t_ns && o.name() == s })
+                .count() <=
+                1 {
                 0
               } else {
                 let same_ns = tracks
                   .iter()
-                  .filter(fn(o) {
-                    o.track_ns() == t.track_ns() && o.name() == s
-                  })
+                  .filter(fn(o) { eff_ref(o).track_ns == t_ns && o.name() == s })
                   .count()
                 if same_ns > 0 {
                   same_ns
@@ -522,7 +536,7 @@ fn check_catalog_tracks(tracks : Array[MsfTrack]) -> Unit raise MsfError {
               let all_groups : Array[Double] = []
               for o in tracks {
                 if o.get_number("renderGroup") is Some(g) {
-                  if o.track_ns() == t.track_ns() && !same_ns_groups.contains(g) {
+                  if eff_ref(o).track_ns == t_ns && !same_ns_groups.contains(g) {
                     same_ns_groups.push(g)
                   }
                   if !all_groups.contains(g) {
@@ -799,45 +813,62 @@ pub fn apply_delta(
   catalog_ns? : String,
 ) -> MsfCatalog raise MsfError {
   let tracks = cat.tracks.copy()
+  let complete = cat.is_complete()
   for op in d.ops {
     match op {
-      Add(ts) =>
+      Add(ts) => {
+        if complete {
+          raise MsfError("add: cannot add tracks after isComplete=true")
+        }
         for t in ts {
-          if find_track(tracks, t.track_ref()) is Some(_) {
+          if find_parent(tracks, t.track_ref(), catalog_ns) is Some(_) {
             raise MsfError("add: track `\{t.name()}` already declared")
           }
           tracks.push(t)
         }
+      }
       Remove(rs) =>
         for r in rs {
-          match find_track(tracks, r) {
+          match find_parent(tracks, r, catalog_ns) {
             Some(i) => ignore(tracks.remove(i))
             None => raise MsfError("remove: unknown track `\{r.name}`")
           }
         }
-      Clone(ms) =>
+      Clone(ms) => {
+        if complete {
+          raise MsfError("clone: cannot clone tracks after isComplete=true")
+        }
         for m in ms {
           let p = match find_parent(tracks, parent_ref(m), catalog_ns) {
             Some(i) => tracks[i]
             None => raise MsfError("clone: unknown parent track")
           }
           let t = MsfTrack::from_fields(merged(p.fields, m))
-          if find_track(tracks, t.track_ref()) is Some(_) {
+          if find_parent(tracks, t.track_ref(), catalog_ns) is Some(_) {
             raise MsfError("clone: track `\{t.name()}` already declared")
           }
           tracks.push(t)
         }
+      }
       Update(ms) =>
         for m in ms {
           match find_parent(tracks, parent_ref(m), catalog_ns) {
-            Some(i) =>
-              tracks[i] = MsfTrack::from_fields(merged(tracks[i].fields, m))
+            Some(i) => {
+              let prev_t = tracks[i]
+              let next_t = MsfTrack::from_fields(merged(prev_t.fields, m))
+              if !prev_t.is_live() && next_t.is_live() {
+                raise MsfError(
+                  "update: cannot transition `isLive` from false to true",
+                )
+              }
+              tracks[i] = next_t
+            }
             None => raise MsfError("update: unknown track")
           }
         }
     }
   }
-  check_catalog_tracks(tracks)
+  check_catalog_tracks(tracks, catalog_ns~)
   let root : Map[String, Json] = Map([])
   for k, v in cat.root {
     root[k] = v

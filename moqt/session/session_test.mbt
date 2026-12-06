@@ -865,4 +865,28 @@ test "regression: REQUEST_ERROR on one shared-alias Publish decrements refs inst
       ),
     ),
   )
+
+  // REQUEST_UPDATE on PUBLISH_NAMESPACE carrying forbidden `SUBSCRIBER_PRIORITY` MUST be rejected!
+  let r5 = cli.next_request_id()
+  assert_true(
+    cli.send_request(
+      12UL,
+      PublishNamespace(request_id=r5, prefix={ parts: [b"live"], }, params=[]),
+    ),
+  )
+  ignore(pump(cli, srv))
+  assert_true(
+    cli.send_request_update(12UL, [
+      { ptype: @wire.param_subscriber_priority, value: U8(b'\x10'), },
+    ])
+    is None,
+  )
+  // Inject raw disallowed REQUEST_UPDATE from wire -> server closes with `err_invalid_parameter`.
+  let bad_upd = try! @wire.encode_control_msg(
+    RequestUpdate(request_id=cli.next_request_id(), params=[
+      { ptype: @wire.param_subscriber_priority, value: U8(b'\x10'), },
+    ]),
+  )
+  srv.on_bidi_stream_data(12UL, bad_upd[:], false)
+  assert_eq(srv.state(), Closed(@wire.err_invalid_parameter))
 }

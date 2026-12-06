@@ -373,4 +373,28 @@ test "SFU RoomManager aggregates MSF catalog, enforces capabilities, Kick revoca
   assert_true(types.contains("recorder_joined"))
   assert_true(types.contains("track_muted"))
   assert_true(types.contains("participant_kicked"))
+
+  // Batch 3A: ActiveSpeaker first-second slot 0 MUST NOT wrap-count 49 times;
+  // Switcher `remove_group` MUST release Dynacast switch holds immediately!
+  let obs0 = @sfu.ActiveSpeakerObserver::new()
+  let loud_meta = try! @loc.LocFastMeta::build(audio_level=b'\x94') // VAD=1, -20 dBov
+  obs0.on_audio_meta("u1", loud_meta, 0UL)
+  let snap0 = obs0.evaluate(0UL)
+  // Only 1 active 20ms slot at t=0ms -> score MUST stay below multi-window saturation (< 480)!
+  assert_eq(snap0.dominant, None)
+
+  let dc2 = @sfu.DynacastController::new()
+  let sw2 = @sfu.SimulcastSwitcher::new()
+  let l0 = mk_tr([b"room", b"r", b"u"], b"low")
+  let l1 = mk_tr([b"room", b"r", b"u"], b"high")
+  ignore(dc2.set_subscriber_count(l0, 1, 100UL))
+  ignore(sw2.request_switch("cam", l0, dc2, 100UL))
+  ignore(sw2.request_switch("cam", l1, dc2, 200UL))
+  // Drop subscriber count on `l1` to 0: while overlap is in flight, `l1` is protected by switch hold;
+  // once `remove_group` runs and debounce elapses, `l1` MUST pause cleanly!
+  ignore(dc2.set_subscriber_count(l0, 0, 250UL))
+  ignore(dc2.set_subscriber_count(l1, 0, 250UL))
+  ignore(sw2.remove_group("cam", dc2, 300UL))
+  let pause_acts = dc2.tick(5_000UL)
+  assert_true(pause_acts.contains(PauseUpstream(track=l1)))
 }

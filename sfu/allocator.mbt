@@ -128,6 +128,19 @@ pub fn PeerBandwidthAllocator::last_budget_bps(
 }
 
 ///|
+pub fn PeerBandwidthAllocator::remove_group(
+  self : PeerBandwidthAllocator,
+  alt_group : String,
+) -> Unit {
+  self.track_states.remove(alt_group)
+}
+
+///|
+pub fn PeerBandwidthAllocator::clear(self : PeerBandwidthAllocator) -> Unit {
+  self.track_states.clear()
+}
+
+///|
 fn PeerBandwidthAllocator::effective_budget_bps(
   self : PeerBandwidthAllocator,
   c : TransportCongestion,

@@ -169,6 +169,15 @@ fn validate_status(status : UInt64, props_len : Int32) -> Unit raise WireError {
   }
 }
 
+///|
+/// Zero-allocation structural validation of serialized Object Properties KVPs (§8.3, §11.1).
+/// Prevents malformed KVP blobs from being forwarded raw across relay fanout and crashing peers.
+fn validate_object_properties(props : BytesView) -> Unit raise WireError {
+  if props.length() > 0 {
+    each_kvp(props, err_malformed_object, fn(_k, _iv, _bv) { () })
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Stream header (§6.4.1, §11.3.1, §11.4.1, §11.5.1)
 // ---------------------------------------------------------------------------
@@ -407,6 +416,7 @@ fn SubgroupReader::parse_object_header(
     if v.length() - off < props_len {
       return None
     }
+    validate_object_properties(v[props_start:props_start + props_len])
     off += props_len
   }
   guard decode_varint(v[off:]) is Some((plen, n2)) else { return None }

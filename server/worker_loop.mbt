@@ -79,6 +79,18 @@ pub async fn WorkerRuntime::run(
   }
   defer (if admin_srv_opt is Some(asrv) { asrv.close() })
 
+  let ws_srv_opt : @http.Server? = if self.cfg.ws_listen_tcp.is_empty() {
+    None
+  } else {
+    Some(
+      @http.Server(
+        @socket.Addr::parse(self.cfg.ws_listen_tcp[:]),
+        reuse_addr=true,
+      ),
+    )
+  }
+  defer (if ws_srv_opt is Some(wsrv) { wsrv.close() })
+
   let ctx : WorkerRunCtx = {
     dir,
     clock: @driver.MonotonicClock::start(),
@@ -120,6 +132,9 @@ pub async fn WorkerRuntime::run(
       if admin_srv_opt is Some(asrv) {
         asrv.close()
       }
+      if ws_srv_opt is Some(wsrv) {
+        wsrv.close()
+      }
     })
 
     // Coroutine A: Level 2 Intra-Node Loopback TCP Server.
@@ -151,22 +166,37 @@ pub async fn WorkerRuntime::run(
     group.spawn_bg(no_wait=true, () => self.run_webhook_dispatcher())
 
     // Coroutine F: Authenticated Admin / Observability & Graceful Drain HTTP Server (`--admin-http`).
+    // Uses 512 slots while `/ws` caps itself at 256 so `/livez` & `/readyz` probes can NEVER starve!
     if admin_srv_opt is Some(asrv) {
       group.spawn_bg(no_wait=true, () => {
         asrv.run_forever(
           (req, body_reader, conn) => {
             handle_admin_request(
-              self,
-              dir,
-              ctx.clock,
-              req,
-              body_reader,
-              conn,
-              on_drain_triggered,
+              self, ctx, req, body_reader, conn, on_drain_triggered,
             )
           },
           allow_failure=true,
-          max_connections=32,
+          max_connections=512,
+        )
+      })
+    }
+
+    // Optional dedicated WebSocket `QMUX-v1` listener (`--ws-listen`) completely isolated from Admin HTTP.
+    if ws_srv_opt is Some(wsrv) {
+      group.spawn_bg(no_wait=true, () => {
+        wsrv.run_forever(
+          (req, body_reader, conn) => {
+            let clean = strip_query_string(req.path)
+            if clean == "/ws" || clean == "/" {
+              handle_ws_upgrade_checked(self, ctx, req, body_reader, conn)
+            } else {
+              drain_bounded_body(body_reader)
+              conn.send_response(404, "Not Found")
+              conn.end_response()
+            }
+          },
+          allow_failure=true,
+          max_connections=512,
         )
       })
     }
@@ -270,6 +300,7 @@ pub async fn WorkerRuntime::run(
           self.conns.remove(cid)
           self.sess_refs.remove(cid)
         }
+        self.tick_sfu_controllers(now_us)
         self.reap_idle_cascade_pulls(now_ms)
       },
       on_session=(sess, now_us) => {
@@ -313,9 +344,14 @@ pub async fn WorkerRuntime::run(
           self.relay,
           now_us,
           on_local_track_published=tr => {
+            self.on_sfu_track_published(tr, now_us)
             self.notify_local_publish(ctx, tr.track_ns)
           },
           on_local_track_unpublished=tr => {
+            self.on_sfu_track_unpublished(
+              tr,
+              (now_us / 1000L).reinterpret_as_uint64(),
+            )
             self.close_sibling_sinks_for_track(tr)
             self.remove_local_ns_if_unused(
               tr.track_ns,
@@ -327,7 +363,10 @@ pub async fn WorkerRuntime::run(
             self.remove_local_ns_if_unused(ns, ctx.pending_ns_withdraws)
           },
           on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
-          on_object_ingested=(tr, fobj) => self.push_to_sibling_sinks(tr, fobj),
+          on_object_ingested=(tr, fobj) => {
+            self.on_sfu_media_ingested(tr, fobj, now_us)
+            self.push_to_sibling_sinks(tr, fobj)
+          },
           on_subgroup_finished=(tr_name, gid, sgid, eog) => {
             self.broadcast_subgroup_ctl_to_sinks(
               tr_name, @cascade.loop_op_subgroup_fin, gid, sgid, eog,

@@ -200,4 +200,16 @@ test "LOC parser penetrates IMMUTABLE_PROPERTIES (0x0B) and rejects nested/dupli
     _ => true
   }
   assert_true(dup_err)
+
+  // Large `timescale` / `timestamp` MUST NOT wrap unsigned multiplication in `timestamp_us()`.
+  let big_meta = try! @loc.LocFastMeta::build(
+    timescale=1_000_000_000_000_000UL,
+    timestamp=500_000_000_000_000UL,
+  )
+  assert_eq(big_meta.timestamp_us(), Some(500_000UL))
+  let huge_sec = try! @loc.LocFastMeta::build(
+    timescale=1UL,
+    timestamp=0xFFFF_FFFF_FFFF_FFFFUL,
+  )
+  assert_eq(huge_sec.timestamp_us(), Some(0xFFFF_FFFF_FFFF_FFFFUL))
 }

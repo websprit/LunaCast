@@ -298,6 +298,7 @@ fn decode_settings_strict(
     if (
         k == setting_enable_connect_protocol ||
         k == setting_h3_datagram ||
+        k == setting_wt_enabled ||
         k == setting_enable_webtransport_draft02
       ) &&
       v > 1UL {
@@ -400,6 +401,9 @@ fn H3WebTransportServer::feed_control_bytes(
       let mut wt_en = false
       let mut wt_max = 0UL
       let mut draft02 = false
+      let mut saw_init_data = false
+      let mut saw_init_uni = false
+      let mut saw_init_bidi = false
       for p in pairs {
         let (k, v) = p
         if k == setting_enable_connect_protocol {
@@ -407,10 +411,16 @@ fn H3WebTransportServer::feed_control_bytes(
         } else if k == setting_h3_datagram {
           dgram = v == 1UL
         } else if k == setting_wt_enabled {
-          wt_en = v >= 1UL
-          if v > wt_max {
-            wt_max = v
+          wt_en = v == 1UL
+          if wt_en && wt_max == 0UL {
+            wt_max = 1UL
           }
+        } else if k == setting_wt_initial_max_data {
+          saw_init_data = true
+        } else if k == setting_wt_initial_max_streams_uni {
+          saw_init_uni = true
+        } else if k == setting_wt_initial_max_streams_bidi {
+          saw_init_bidi = true
         } else if k == setting_enable_webtransport_draft02 {
           if v == 1UL {
             draft02 = true
@@ -425,6 +435,7 @@ fn H3WebTransportServer::feed_control_bytes(
           }
         }
       }
+      self.peer_wt_flow_control = saw_init_data && saw_init_uni && saw_init_bidi
       let ps : PeerH3Settings = {
         enable_connect_protocol: ecp,
         h3_datagram: dgram,

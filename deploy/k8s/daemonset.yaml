@@ -47,11 +47,14 @@ spec:
             - --role=standalone
             - --dispatch=$(LUNACAST_DISPATCH)
             - --workers=$(LUNACAST_WORKERS)
-            # Assign a unique --node-id (1..65535) per host via per-node Kustomize overlay or entrypoint wrapper.
-            - --node-id=1
+            # Dynamically derive a deterministic non-zero 16-bit node_id from POD_NAME / HOSTNAME.
+            - --node-id-from-hostname
             - --listen=0.0.0.0:4433
             - --mesh-listen=0.0.0.0:4434
-            - --admin-http=0.0.0.0:8080
+            # Bind admin/metrics strictly to host loopback under hostNetwork; expose /ws separately on 8443.
+            - --admin-http=127.0.0.1:8080
+            - --enable-debug-http=false
+            - --ws-listen=0.0.0.0:8443
             - --public-uri=$(LUNACAST_PUBLIC_URI)
             - --cluster=$(LUNACAST_CLUSTER_KIND)
             - --cluster-endpoints=$(LUNACAST_CLUSTER_ENDPOINTS)
@@ -65,6 +68,10 @@ spec:
             - configMapRef:
                 name: lunacast-config
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: LUNACAST_AUTH_JWT_SECRET
               valueFrom:
                 secretKeyRef:
@@ -86,9 +93,12 @@ spec:
               containerPort: 4434
               hostPort: 4434
               protocol: UDP
+            - name: ws-qmux
+              containerPort: 8443
+              hostPort: 8443
+              protocol: TCP
             - name: admin-http
               containerPort: 8080
-              hostPort: 8080
               protocol: TCP
           resources:
             # Rule 1 (Zero CFS Throttling): configure requests.cpu ONLY — NEVER set limits.cpu!
@@ -109,16 +119,18 @@ spec:
               #   - NET_ADMIN
           readinessProbe:
             httpGet:
-              path: /healthz
-              port: admin-http
+              host: 127.0.0.1
+              path: /readyz
+              port: 8080
             initialDelaySeconds: 2
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /healthz
-              port: admin-http
+              host: 127.0.0.1
+              path: /livez
+              port: 8080
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 2

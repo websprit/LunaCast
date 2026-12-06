@@ -59,11 +59,10 @@ fn MoqtSession::cleanup_lane(self : MoqtSession, lane : ReqLane) -> Unit {
   if lane.tx_alias is Some(a) {
     self.release_tx_alias(a)
   }
-  if !lane.complete || lane.failed || lane.aborted {
-    for id in lane.fetch_ids {
-      self.fetch_targets.remove(id)
-    }
+  for id in lane.fetch_ids {
+    self.fetch_targets.remove(id)
   }
+  lane.fetch_ids.clear()
   self.act(ReleaseStream(lane.sid))
   if lane.kind != 0UL {
     self.emit(RequestClosed(stream_id=lane.sid, complete=lane.complete))
@@ -337,6 +336,48 @@ fn MoqtSession::on_first_request(
 }
 
 ///|
+fn is_update_param_allowed_for_kind(kind : UInt64, ptype : UInt64) -> Bool {
+  if kind == @wire.msg_subscribe || kind == @wire.msg_publish {
+    ptype
+    is (0x02UL
+    | 0x03UL
+    | 0x06UL
+    | 0x11UL
+    | 0x20UL
+    | 0x21UL
+    | 0x23UL
+    | 0x25UL
+    | 0x26UL
+    | 0x27UL
+    | 0x28UL
+    | 0x32UL)
+  } else if kind == @wire.msg_fetch {
+    ptype is (0x03UL | 0x20UL)
+  } else if kind == @wire.msg_publish_namespace {
+    ptype == 0x03UL
+  } else if kind == @wire.msg_subscribe_namespace {
+    ptype is (0x03UL | 0x34UL)
+  } else if kind == @wire.msg_subscribe_tracks {
+    ptype
+    is (0x02UL
+    | 0x03UL
+    | 0x06UL
+    | 0x11UL
+    | 0x20UL
+    | 0x21UL
+    | 0x23UL
+    | 0x25UL
+    | 0x26UL
+    | 0x27UL
+    | 0x28UL
+    | 0x29UL
+    | 0x34UL)
+  } else {
+    false
+  }
+}
+
+///|
 fn MoqtSession::accept_peer_update(
   self : MoqtSession,
   lane : ReqLane,
@@ -344,6 +385,14 @@ fn MoqtSession::accept_peer_update(
   params : Array[@wire.MessageParam],
 ) -> Unit raise @wire.WireError {
   self.validate_peer_request_id(rid)
+  for p in params {
+    if !is_update_param_allowed_for_kind(lane.kind, p.ptype) {
+      raise @wire.WireError(
+        @wire.err_invalid_parameter,
+        "parameter 0x\{p.ptype} not allowed in REQUEST_UPDATE for request kind 0x\{lane.kind}",
+      )
+    }
+  }
   lane.last_auth_tokens = self.process_message_auth_tokens(params)
   if self.max_request_updates > 0UL &&
     lane.updates_recv.to_uint64() >= self.max_request_updates {
@@ -660,6 +709,11 @@ pub fn MoqtSession::send_request_update(
     if self.peer_max_request_updates > 0UL &&
       lane.updates_sent.to_uint64() >= self.peer_max_request_updates {
       return false
+    }
+    for p in params {
+      if !is_update_param_allowed_for_kind(lane.kind, p.ptype) {
+        return false
+      }
     }
     let rid = self.next_request_id
     let bytes = self.encode(RequestUpdate(request_id=rid, params~))

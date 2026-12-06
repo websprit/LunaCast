@@ -282,10 +282,29 @@ pub fn LocFastMeta::timestamp_us(
   if ts_scale == 1_000_000UL {
     return Some(self.timestamp)
   }
-  // Overflow-safe `(timestamp * 1_000_000) / ts_scale`: split quotient & remainder.
+  // Overflow-safe `(timestamp * 1_000_000) / ts_scale`: split quotient & remainder without wrap.
   let sec = self.timestamp / ts_scale
   let rem = self.timestamp % ts_scale
-  Some(sec * 1_000_000UL + rem * 1_000_000UL / ts_scale)
+  let max_u64 = 0xFFFF_FFFF_FFFF_FFFFUL
+  if sec > max_u64 / 1_000_000UL {
+    return Some(max_u64)
+  }
+  let base_us = sec * 1_000_000UL
+  let frac_us = if rem <= max_u64 / 1_000_000UL {
+    rem * 1_000_000UL / ts_scale
+  } else {
+    let denom = ts_scale / 1_000_000UL
+    if denom == 0UL {
+      0UL
+    } else {
+      rem / denom
+    }
+  }
+  if frac_us > max_u64 - base_us {
+    Some(max_u64)
+  } else {
+    Some(base_us + frac_us)
+  }
 }
 
 ///|

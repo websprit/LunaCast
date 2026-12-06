@@ -770,3 +770,99 @@ test "regression: ControlReader::new enforces protocol 65535 floor while with_lo
     @wire.err_field_length_exceeded,
   )
 }
+
+///|
+test "regression Batch 2A: malformed Object Properties KVPs, consecutive EndOfGroup, PAUSED>1, and LocFilter overflow" {
+  assert_eq(@wire.auth_token_cache_entry_size(-7), 16UL)
+
+  // 1. SubgroupReader & Datagram MUST reject malformed Object Properties KVPs immediately.
+  let hdr : @wire.SubgroupHeader = {
+    has_properties: true,
+    subgroup_id_mode: Zero,
+    end_of_group: false,
+    default_priority: false,
+    first_object: true,
+    track_alias: 1UL,
+    group_id: 1UL,
+    subgroup_id: 0UL,
+    priority: b'\x80',
+  }
+  let sr = @wire.SubgroupReader::new(hdr)
+  let bad_obj = Buffer()
+  @wire.write_varint(bad_obj, 0UL) // delta=0
+  // Odd KVP type 1 claiming 50 bytes, but properties slice is only 2 bytes -> truncated KVP!
+  @wire.write_varint(bad_obj, 2UL) // props_len=2
+  bad_obj.write_byte(b'\x01')
+  bad_obj.write_byte(b'\x32')
+  @wire.write_varint(bad_obj, 1UL) // payload_len=1
+  bad_obj.write_byte(b'x')
+  assert_eq(
+    err_code(() => sr.feed(bad_obj.to_bytes()[:], true, _ => ())),
+    @wire.err_malformed_object,
+  )
+
+  // 2. FetchReader MUST reject back-to-back `fetch_end_of_group (0x80)` without intervening object.
+  let fb = Buffer()
+  let fw = @wire.FetchWriter::new()
+  try! fw.write_object(fb, 1UL, Some(0UL), 0UL, b'\x80', b""[:], b"ok"[:])
+  try! fw.write_end(fb, false)
+  @wire.write_varint(fb, @wire.fetch_end_of_group)
+  let fr = @wire.FetchReader::new(0UL)
+  assert_eq(
+    err_code(() => fr.feed(fb.to_bytes()[:], true, _ => ())),
+    @wire.err_malformed_object,
+  )
+
+  // 3. `PAUSED > 1`, `NAMESPACE` params, and `LOCATION_FILTER` EndGroup overflow MUST fail.
+  assert_eq(
+    err_code(() => {
+      ignore(
+        @wire.encode_control_msg(
+          Subscribe(
+            request_id=0UL,
+            track={ track_ns: { parts: [b"ns"], }, name: b"t", },
+            params=[{ ptype: @wire.param_paused, value: U8(b'\x02'), }],
+          ),
+        ),
+      )
+    }),
+    @wire.err_invalid_parameter,
+  )
+  assert_eq(
+    err_code(() => {
+      ignore(
+        @wire.encode_control_msg(
+          Namespace(suffix={ parts: [b"sub"], }, params=[
+            { ptype: @wire.param_subscriber_priority, value: U8(b'\x10'), },
+          ]),
+        ),
+      )
+    }),
+    @wire.err_invalid_parameter,
+  )
+  assert_eq(
+    err_code(() => {
+      ignore(
+        @wire.encode_control_msg(
+          Fetch(
+            request_id=0UL,
+            track={ track_ns: { parts: [b"ns"], }, name: b"t", },
+            params=[
+              {
+                ptype: @wire.param_location_filter,
+                value: LocFilter({
+                  filter_type: @wire.loc_filter_absolute_range,
+                  start_group: 10UL,
+                  start_object: 0UL,
+                  end_group_delta: 0xFFFF_FFFF_FFFF_FFFFUL,
+                  end_object: 0UL,
+                }),
+              },
+            ],
+          ),
+        ),
+      )
+    }),
+    @wire.err_delta_encoding_overflow,
+  )
+}

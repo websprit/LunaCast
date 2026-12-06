@@ -30,6 +30,12 @@ function readI64LE(u8, off) {
   return u >= 0x8000000000000000n ? u - 0x10000000000000000n : u;
 }
 
+function toI64BigInt(v, clampNonNegative = false) {
+  let b = typeof v === "bigint" ? v : BigInt(Math.floor(Number(v) || 0));
+  if (clampNonNegative && b < 0n) b = 0n;
+  return BigInt.asIntN(64, b);
+}
+
 function encodeTrackNameLE(nsParts, trackName) {
   const encodedParts = nsParts.map((p) => (typeof p === "string" ? te.encode(p) : p));
   const nameBytes = typeof trackName === "string" ? te.encode(trackName) : trackName;
@@ -52,17 +58,22 @@ function encodeTrackNameLE(nsParts, trackName) {
 }
 
 function decodeTrackNameLE(u8, off) {
+  if (off + 2 > u8.length) return null;
   const nsCount = readU16LE(u8, off);
   off += 2;
   const namespace = [];
   for (let i = 0; i < nsCount; i++) {
+    if (off + 2 > u8.length) return null;
     const slen = readU16LE(u8, off);
     off += 2;
+    if (off + slen > u8.length) return null;
     namespace.push(td.decode(u8.subarray(off, off + slen)));
     off += slen;
   }
+  if (off + 2 > u8.length) return null;
   const nlen = readU16LE(u8, off);
   off += 2;
+  if (off + nlen > u8.length) return null;
   const name = td.decode(u8.subarray(off, off + nlen));
   off += nlen;
   return { track: { namespace, name }, nextOff: off };
@@ -76,31 +87,41 @@ function decodeActionsTLV(u8) {
   for (let i = 0; i < count && off < u8.length; i++) {
     const tag = u8[off++];
     if (tag === 1) {
+      if (off + 4 > u8.length) break;
       const len = readU32LE(u8, off); off += 4;
+      if (off + len > u8.length) break;
       const data = u8.slice(off, off + len); off += len;
       actions.push({ type: "OpenControlStream", data });
     } else if (tag === 2) {
+      if (off + 13 > u8.length) break;
       const streamId = readU64LE(u8, off); off += 8;
       const fin = u8[off++] !== 0;
       const len = readU32LE(u8, off); off += 4;
+      if (off + len > u8.length) break;
       const data = u8.slice(off, off + len); off += len;
       actions.push({ type: "WriteStream", streamId, fin, data });
     } else if (tag === 3) {
+      if (off + 5 > u8.length) break;
       const fin = u8[off++] !== 0;
       const len = readU32LE(u8, off); off += 4;
+      if (off + len > u8.length) break;
       const data = u8.slice(off, off + len); off += len;
       actions.push({ type: "OpenUniDataStream", fin, data });
     } else if (tag === 4) {
+      if (off + 16 > u8.length) break;
       const streamId = readU64LE(u8, off); off += 8;
       const code = readU64LE(u8, off); off += 8;
       actions.push({ type: "ResetStream", streamId, code });
     } else if (tag === 5) {
+      if (off + 16 > u8.length) break;
       const streamId = readU64LE(u8, off); off += 8;
       const code = readU64LE(u8, off); off += 8;
       actions.push({ type: "StopSending", streamId, code });
     } else if (tag === 6) {
+      if (off + 12 > u8.length) break;
       const code = readU64LE(u8, off); off += 8;
       const len = readU32LE(u8, off); off += 4;
+      if (off + len > u8.length) break;
       const reason = td.decode(u8.subarray(off, off + len)); off += len;
       actions.push({ type: "CloseSession", code, reason });
     } else {
@@ -120,25 +141,34 @@ function decodeEventsTLV(u8) {
     if (tag === 1) {
       events.push({ type: "Connected" });
     } else if (tag === 2) {
+      if (off + 8 > u8.length) break;
       const streamId = readU64LE(u8, off); off += 8;
       events.push({ type: "PublishAccepted", streamId });
     } else if (tag === 3) {
+      if (off + 16 > u8.length) break;
       const streamId = readU64LE(u8, off); off += 8;
       const trackAlias = readU64LE(u8, off); off += 8;
       events.push({ type: "SubscribeAccepted", streamId, trackAlias });
     } else if (tag === 4) {
+      if (off + 20 > u8.length) break;
       const streamId = readU64LE(u8, off); off += 8;
       const code = readU64LE(u8, off); off += 8;
       const len = readU32LE(u8, off); off += 4;
+      if (off + len > u8.length) break;
       const reason = td.decode(u8.subarray(off, off + len)); off += len;
       events.push({ type: "RequestRejected", streamId, code, reason });
     } else if (tag === 5) {
+      if (off + 4 > u8.length) break;
       const len = readU32LE(u8, off); off += 4;
+      if (off + len > u8.length) break;
       const jsonText = td.decode(u8.subarray(off, off + len)); off += len;
       events.push({ type: "CatalogUpdated", tracks: JSON.parse(jsonText) });
     } else if (tag === 6) {
-      const { track, nextOff } = decodeTrackNameLE(u8, off);
+      const trParsed = decodeTrackNameLE(u8, off);
+      if (!trParsed) break;
+      const { track, nextOff } = trParsed;
       off = nextOff;
+      if (off + 54 > u8.length) break;
       const groupId = readU64LE(u8, off); off += 8;
       const subgroupId = readU64LE(u8, off); off += 8;
       const objectId = readU64LE(u8, off); off += 8;
@@ -148,6 +178,7 @@ function decodeEventsTLV(u8) {
       const schedVal1 = readI64LE(u8, off); off += 8;
       const schedVal2 = readI64LE(u8, off); off += 8;
       const payLen = readU32LE(u8, off); off += 4;
+      if (off + payLen > u8.length) break;
       const payload = u8.slice(off, off + payLen); off += payLen;
       const isKeyframe = (flags & 1) !== 0;
       const audioLevelDbov = (flags & 2) !== 0 ? audioDbovRaw : null;
@@ -168,8 +199,10 @@ function decodeEventsTLV(u8) {
         payload,
       });
     } else if (tag === 7) {
+      if (off + 12 > u8.length) break;
       const timeoutMs = readU64LE(u8, off); off += 8;
       const len = readU32LE(u8, off); off += 4;
+      if (off + len > u8.length) break;
       const newSessionUri = td.decode(u8.subarray(off, off + len)); off += len;
       events.push({ type: "Goaway", timeoutMs, newSessionUri });
     } else {
@@ -254,7 +287,7 @@ export class WasmLunaClient {
   publishTrack(nsParts, trackName, trackAlias = 0n) {
     this._ensureOpen();
     this.mod.stageIn(encodeTrackNameLE(nsParts, trackName));
-    const sid = this.mod.e.lunacast_client_publish_track(this.handle, BigInt(trackAlias));
+    const sid = this.mod.e.lunacast_client_publish_track(this.handle, toI64BigInt(trackAlias, true));
     if (sid < 0n) throw new Error("lunacast_client_publish_track rejected");
     return sid;
   }
@@ -284,7 +317,7 @@ export class WasmLunaClient {
     return (
       this.mod.e.lunacast_client_update_pause(
         this.handle,
-        BigInt(streamId),
+        toI64BigInt(streamId, true),
         paused ? 1 : 0,
         requestKeyframe ? 1 : 0,
       ) === 1
@@ -310,10 +343,10 @@ export class WasmLunaClient {
     if (audioLevelDbov !== null && audioLevelDbov !== undefined) flags |= 4;
     const len = this.mod.e.lunacast_client_publish_loc_frame(
       this.handle,
-      BigInt(trackAlias),
-      BigInt(groupId),
-      BigInt(objectId),
-      BigInt(Math.max(0, Math.floor(Number(timestampUs)))),
+      toI64BigInt(trackAlias, true),
+      toI64BigInt(groupId, true),
+      toI64BigInt(objectId, true),
+      toI64BigInt(timestampUs, true),
       flags,
       priority & 0xff,
       audioLevelDbov !== null && audioLevelDbov !== undefined ? audioLevelDbov & 0xff : 0,
@@ -325,7 +358,7 @@ export class WasmLunaClient {
   onBidiData(streamId, bytes, fin = false) {
     this._ensureOpen();
     this.mod.stageIn(bytes);
-    this.mod.e.lunacast_client_on_bidi_data(this.handle, BigInt(streamId), fin ? 1 : 0);
+    this.mod.e.lunacast_client_on_bidi_data(this.handle, toI64BigInt(streamId, true), fin ? 1 : 0);
   }
 
   onUniData(streamId, bytes, fin = false, nowLocalUs = 0n) {
@@ -333,9 +366,9 @@ export class WasmLunaClient {
     this.mod.stageIn(bytes);
     this.mod.e.lunacast_client_on_uni_data(
       this.handle,
-      BigInt(streamId),
+      toI64BigInt(streamId, true),
       fin ? 1 : 0,
-      BigInt(Math.floor(Number(nowLocalUs))),
+      toI64BigInt(nowLocalUs),
     );
   }
 
@@ -344,8 +377,30 @@ export class WasmLunaClient {
     this.mod.stageIn(bytes);
     this.mod.e.lunacast_client_on_datagram(
       this.handle,
-      BigInt(Math.floor(Number(nowLocalUs))),
+      toI64BigInt(nowLocalUs),
     );
+  }
+
+  onStreamReset(streamId, code = 0n) {
+    this._ensureOpen();
+    if (typeof this.mod.e.lunacast_client_on_stream_reset === "function") {
+      this.mod.e.lunacast_client_on_stream_reset(
+        this.handle,
+        toI64BigInt(streamId, true),
+        toI64BigInt(code, true),
+      );
+    }
+  }
+
+  onStopSending(streamId, code = 0n) {
+    this._ensureOpen();
+    if (typeof this.mod.e.lunacast_client_on_stop_sending === "function") {
+      this.mod.e.lunacast_client_on_stop_sending(
+        this.handle,
+        toI64BigInt(streamId, true),
+        toI64BigInt(code, true),
+      );
+    }
   }
 
   pollActions() {
@@ -375,15 +430,16 @@ export class WasmLunaClient {
   }
 }
 
-let cachedModulePromise = null;
+const moduleCache = new Map();
 
 /**
  * Load and instantiate the MoonBit `wasm-gc` SDK artifact (`web/lunacast_wasm.wasm`).
- * Caches the compiled `WasmLunaModule` per URL for multi-session reuse inside a single tab.
+ * Caches compiled `WasmLunaModule` promises keyed by `wasmUrl`.
  */
 export async function loadLunaCastWasm(wasmUrl = "./lunacast_wasm.wasm") {
-  if (!cachedModulePromise) {
-    cachedModulePromise = (async () => {
+  let promise = moduleCache.get(wasmUrl);
+  if (!promise) {
+    promise = (async () => {
       const resp = await fetch(wasmUrl);
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status} loading Wasm-GC SDK from ${wasmUrl}`);
@@ -400,9 +456,10 @@ export async function loadLunaCastWasm(wasmUrl = "./lunacast_wasm.wasm") {
       }
       return new WasmLunaModule(result.instance.exports);
     })().catch((err) => {
-      cachedModulePromise = null;
+      moduleCache.delete(wasmUrl);
       throw err;
     });
+    moduleCache.set(wasmUrl, promise);
   }
-  return cachedModulePromise;
+  return promise;
 }

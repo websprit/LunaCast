@@ -481,6 +481,53 @@ pub fn TrackCache::is_object_expired(
 }
 
 ///|
+/// Reclaim oldest `GroupBucket`s whose newest object has aged past `MAX_CACHE_DURATION` (§10.3),
+/// freeing `GlobalCacheBudget` bytes and detaching fully expired tracks from the global LRU list.
+pub fn TrackCache::purge_expired_groups(
+  self : TrackCache,
+  now_ms : UInt64,
+) -> Int32 {
+  if self.max_cache_duration_ms == 0UL || now_ms == 0UL {
+    return 0
+  }
+  let mut purged = 0
+  while !self.groups.is_empty() {
+    let front = self.groups.get(0)
+    let all_exp = if front.objects.is_empty() {
+      true
+    } else {
+      let newest = front.objects[front.objects.length() - 1]
+      self.is_object_expired(newest.arrival_ms, now_ms)
+    }
+    if all_exp {
+      if !self.evict_oldest_group() {
+        break
+      }
+      purged += 1
+    } else {
+      break
+    }
+  }
+  if self.groups.is_empty() {
+    self.has_keyframe = false
+  }
+  purged
+}
+
+///|
+/// Return `true` when evicted/TTL-purged groups overlap the requested `range`.
+pub fn TrackCache::has_evicted_in_range(
+  self : TrackCache,
+  range : ResolvedRange,
+) -> Bool {
+  if !self.has_evicted {
+    return false
+  }
+  let req_start = if range.has_start { range.start_group } else { 0UL }
+  req_start <= self.max_evicted_group
+}
+
+///|
 pub fn TrackCache::bytes_used(self : TrackCache) -> Int64 {
   self.bytes_used
 }

@@ -143,6 +143,122 @@ test "Stage B1: AuthVerifier enforces segment-wise HS256/EdDSA prefix grants, Sc
     )
     is ExpiredToken(_),
   )
+
+  // Missing `exp` claim MUST be rejected (`MalformedToken`), never accepted as immortal!
+  let no_exp_claims = @server.build_jwt_claims(
+    subject="immortal",
+    root="conf/42",
+    pub_prefixes=["immortal"],
+  )
+  let no_exp_jwt = @cluster.string_to_utf8_bytes(
+    @server.sign_ed25519_jwt(no_exp_claims, ed_seed[:]),
+  )
+  assert_true(
+    ed_verifier.authorize(
+      PublishTrack,
+      { parts: [b"conf", b"42", b"immortal"], },
+      [(0UL, no_exp_jwt)],
+      [],
+      now_sec~,
+    )
+    is MalformedToken(_),
+  )
+
+  // Empty `root=""` + `pub_prefixes=["/"]` MUST NOT collapse into global root wildcard!
+  let slash_claims = @server.build_jwt_claims(
+    subject="slash",
+    root="",
+    pub_prefixes=["/"],
+    exp_sec=now_sec + 600L,
+  )
+  let slash_jwt = @cluster.string_to_utf8_bytes(
+    @server.sign_ed25519_jwt(slash_claims, ed_seed[:]),
+  )
+  assert_true(
+    ed_verifier.authorize(
+      PublishTrack,
+      { parts: [b"any", b"room"], },
+      [(0UL, slash_jwt)],
+      [],
+      now_sec~,
+    )
+    is Unauthorized(_),
+  )
+
+  // System-reserved `lunacast/...` namespace MUST block external publish even in OpenMode or `*`!
+  let open_verifier = @server.AuthVerifier::new()
+  assert_true(
+    open_verifier.authorize(
+      PublishTrack,
+      { parts: [b"lunacast", b"v1", b"room", b"conf1"], },
+      [],
+      [],
+      now_sec~,
+    )
+    is Unauthorized(_),
+  )
+
+  // `hidden=true` blocks publishing; `can_publish_sources=["camera"]` blocks `"screen"`!
+  let hidden_claims = @server.build_jwt_claims(
+    subject="ghost",
+    root="conf/42",
+    pub_prefixes=["ghost"],
+    hidden=true,
+    exp_sec=now_sec + 600L,
+  )
+  let hidden_jwt = @cluster.string_to_utf8_bytes(
+    @server.sign_ed25519_jwt(hidden_claims, ed_seed[:]),
+  )
+  assert_true(
+    ed_verifier.authorize(
+      PublishTrack,
+      { parts: [b"conf", b"42", b"ghost"], },
+      [(0UL, hidden_jwt)],
+      [],
+      now_sec~,
+    )
+    is Unauthorized(_),
+  )
+  let src_claims = @server.build_jwt_claims(
+    subject="camonly",
+    root="conf/42",
+    pub_prefixes=["camonly"],
+    can_publish_sources=["camera"],
+    exp_sec=now_sec + 600L,
+  )
+  let src_jwt = @cluster.string_to_utf8_bytes(
+    @server.sign_ed25519_jwt(src_claims, ed_seed[:]),
+  )
+  assert_true(
+    ed_verifier.authorize(
+      PublishTrack,
+      { parts: [b"conf", b"42", b"camonly"], },
+      [(0UL, src_jwt)],
+      [],
+      now_sec~,
+      track_name=b"camera",
+    )
+    is Allowed(_),
+  )
+  assert_true(
+    ed_verifier.authorize(
+      PublishTrack,
+      { parts: [b"conf", b"42", b"camonly"], },
+      [(0UL, src_jwt)],
+      [],
+      now_sec~,
+      track_name=b"screen",
+    )
+    is Unauthorized(_),
+  )
+
+  // Dynamic K8s `derive_node_id_from_identity` verification.
+  assert_eq(@server.derive_node_id_from_identity("lunacast-0"), Some(1))
+  assert_eq(@server.derive_node_id_from_identity("lunacast-2"), Some(3))
+  assert_eq(@server.derive_node_id_from_identity("42"), Some(42))
+  assert_eq(@server.derive_node_id_from_identity("0"), None)
+  let fnv_nid = @server.derive_node_id_from_identity("worker-node-eu-west-1a")
+  assert_true(fnv_nid is Some(n) && n >= 1)
 }
 
 ///|

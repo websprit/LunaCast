@@ -38,95 +38,6 @@ priv struct ActiveL3Pull {
 }
 
 ///|
-fn hrw_origin_score(
-  track : @wire.FullTrackName,
-  origin_node : UInt16,
-) -> UInt64 {
-  let mut h = 0xCBF2_9CE4_8422_2325UL
-  for part in track.track_ns.parts {
-    for i = 0; i < part.length(); i = i + 1 {
-      h = (h ^ part.unsafe_get(i).to_uint64()) * 0x100_0000_01B3UL
-    }
-    h = (h ^ 0xFFUL) * 0x100_0000_01B3UL
-  }
-  for i = 0; i < track.name.length(); i = i + 1 {
-    h = (h ^ track.name.unsafe_get(i).to_uint64()) * 0x100_0000_01B3UL
-  }
-  h = (h ^ origin_node.to_uint64()) * 0x100_0000_01B3UL
-  h ^ (h >> 33)
-}
-
-///|
-/// Rank multi-origin L3 cascade candidates deterministically:
-/// 1. Non-Draining (Healthy) nodes strictly before Draining nodes
-/// 2. Lower `hop_count` strictly before higher `hop_count`
-/// 3. Highest HRW rendezvous score (`hrw_origin_score`) for stable track-to-origin pinning
-pub fn rank_l3_route_origins(
-  local_node : UInt16,
-  track : @wire.FullTrackName,
-  origins : Array[@cluster.RouteOrigin],
-  get_node : (UInt16) -> @cluster.NodeRecord?,
-) -> Array[(UInt16, String, Byte)] {
-  let scored : Array[(Bool, Int32, UInt64, UInt16, String, Byte)] = []
-  for orig in origins {
-    if !@cluster.can_accept_cascade_route(
-        local_node,
-        orig.origin_node,
-        orig.hop_count,
-      ) {
-      continue
-    }
-    guard get_node(orig.origin_node) is Some(nd) && !nd.mesh_addr.is_empty() else {
-      continue
-    }
-    let is_draining = nd.status == @cluster.Draining
-    let next_hop = if orig.hop_count.to_int() >= 254 {
-      b'\xFF'
-    } else {
-      (orig.hop_count.to_int() + 1).to_byte()
-    }
-    let hrw = hrw_origin_score(track, orig.origin_node)
-    scored.push(
-      (
-        is_draining,
-        orig.hop_count.to_int(),
-        hrw,
-        orig.origin_node,
-        nd.mesh_addr,
-        next_hop,
-      ),
-    )
-  }
-  // Insertion sort (origin lists per namespace are small, typically 1..16).
-  for i = 1; i < scored.length(); i = i + 1 {
-    let cur = scored[i]
-    let mut j = i - 1
-    while j >= 0 {
-      let prev = scored[j]
-      let better = if cur.0 != prev.0 {
-        !cur.0
-      } else if cur.1 != prev.1 {
-        cur.1 < prev.1
-      } else {
-        cur.2 > prev.2
-      }
-      if better {
-        scored[j + 1] = prev
-        j -= 1
-      } else {
-        break
-      }
-    }
-    scored[j + 1] = cur
-  }
-  let out : Array[(UInt16, String, Byte)] = Array(capacity=scored.length())
-  for item in scored {
-    out.push((item.3, item.4, item.5))
-  }
-  out
-}
-
-///|
 priv struct WorkerRunCtx {
   dir : &@cluster.ClusterDirectory
   clock : @driver.MonotonicClock
@@ -189,6 +100,9 @@ pub struct WorkerRuntime {
   priv mesh_pub_peer : @relay.PeerId
   priv sfu_pub_peer : @relay.PeerId
   priv rooms : @sfu.RoomManager
+  priv dynacast : @sfu.DynacastController
+  priv room_speakers : Map[String, @sfu.ActiveSpeakerObserver]
+  priv mut last_sfu_tick_ms : UInt64
   priv room_catalog_aliases : Map[String, UInt64]
   priv webhook_queue : @async.Queue[(String, @sfu.WebhookEvent)]
   priv conns : Map[Bytes, ActivePeerConn]
@@ -206,6 +120,8 @@ pub struct WorkerRuntime {
   priv sibling_sinks : Map[Bytes, Array[SiblingSubSink]]
   priv mut sibling_sink_count : Int32
   priv l2_ctrl_conns : Map[String, @socket.Tcp]
+  priv l2_ctrl_locks : Map[String, @async.Semaphore]
+  priv pending_sibling_resync : @async.Queue[(Byte, String)]
   priv pending_mesh_reqs : @async.Queue[
     (UInt16, String, Byte, @wire.FullTrackName),
   ]
@@ -217,6 +133,8 @@ pub struct WorkerRuntime {
   priv mut draining : Bool
   priv mut drain_target_uri : String
   priv mut stop_flag : Bool
+  priv mut active_ws_conns : Int32
+  priv ws_peers : Map[@relay.PeerId, (String, Int64, (UInt64) -> Unit)]
 }
 
 ///|
@@ -258,6 +176,9 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     mesh_pub_peer,
     sfu_pub_peer,
     rooms: @sfu.RoomManager::new(),
+    dynacast: @sfu.DynacastController::new(),
+    room_speakers: Map([]),
+    last_sfu_tick_ms: 0UL,
     room_catalog_aliases: Map([]),
     webhook_queue: @async.Queue(kind=Blocking(internal_queue_cap)),
     conns: Map([]),
@@ -275,6 +196,8 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     sibling_sinks: Map([]),
     sibling_sink_count: 0,
     l2_ctrl_conns: Map([]),
+    l2_ctrl_locks: Map([]),
+    pending_sibling_resync: @async.Queue(kind=Blocking(internal_queue_cap)),
     pending_mesh_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
     pending_mesh_unsubs: @async.Queue(kind=Blocking(internal_queue_cap)),
     local_published_ns: [],
@@ -284,6 +207,8 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     draining: false,
     drain_target_uri: "",
     stop_flag: false,
+    active_ws_conns: 0,
+    ws_peers: Map([]),
   }
 }
 
@@ -350,17 +275,44 @@ pub fn WorkerRuntime::register_sibling_loop(
   slot : Byte,
   addr : String,
 ) -> Unit {
-  if slot == self.cfg.worker_slot {
+  if slot == self.cfg.worker_slot || addr.is_empty() {
     return
   }
   for i = 0; i < self.sibling_loops.length(); i = i + 1 {
     if self.sibling_loops[i].0 == slot {
+      let old_addr = self.sibling_loops[i].1
+      if old_addr == addr {
+        return
+      }
+      if self.l2_ctrl_conns.get(old_addr) is Some(old_tcp) {
+        old_tcp.close()
+        self.l2_ctrl_conns.remove(old_addr)
+      }
+      // Purge stale namespace ownership records from a restarted/replaced sibling slot.
+      let mut k = 0
+      while k < self.sibling_ns_owners.length() {
+        if self.sibling_ns_owners[k].1 == slot {
+          ignore(self.sibling_ns_owners.remove(k))
+        } else {
+          k += 1
+        }
+      }
       self.sibling_loops[i] = (slot, addr)
+      ignore(
+        self.pending_sibling_resync.try_put((slot, addr)) catch {
+          _ => false
+        },
+      )
       return
     }
   }
   if self.sibling_loops.length() < 256 {
     self.sibling_loops.push((slot, addr))
+    ignore(
+      self.pending_sibling_resync.try_put((slot, addr)) catch {
+        _ => false
+      },
+    )
   }
 }
 
@@ -915,7 +867,14 @@ fn WorkerRuntime::cleanup_dead_peer(
   pc : ActivePeerConn,
   now_us : Int64,
 ) -> Unit {
+  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
+  for sact in pc.switcher.clear(self.dynacast, now_ms) {
+    if sact is @sfu.Dynacast(dact) {
+      self.dispatch_dynacast_action(dact, now_us)
+    }
+  }
+  pc.bwe.clear()
   pc.fail_all_upstream_pulls(self.relay, now_us, find_conn)
   ignore(
     self.relay.remove_peer(
@@ -928,6 +887,7 @@ fn WorkerRuntime::cleanup_dead_peer(
     self.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
   }
   for tr in pc.published_tracks {
+    self.on_sfu_track_unpublished(tr, now_ms)
     self.close_sibling_sinks_for_track(tr)
     self.remove_local_ns_if_unused(tr.track_ns, ctx.pending_ns_withdraws)
   }

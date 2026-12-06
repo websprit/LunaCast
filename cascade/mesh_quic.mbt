@@ -398,6 +398,12 @@ pub fn MeshQuicClient::step(
   on_ingested~ : (@wire.FullTrackName, @relay.FastObjectRef) -> Unit = (_, _) => {
     ()
   },
+  on_subgroup_finished~ : (@wire.FullTrackName, UInt64, UInt64, Bool) -> Unit = (
+    _,
+    _,
+    _,
+    _,
+  ) => (),
   on_downstream~ : (@relay.DownstreamControl) -> Unit = _ => (),
 ) -> Unit {
   if self.closed {
@@ -611,7 +617,7 @@ pub fn MeshQuicClient::step(
         subgroup_id~,
         end_of_group~,
         ..
-      ) =>
+      ) => {
         relay.on_subgroup_finished(
           mesh_pub_peer,
           track_alias,
@@ -620,6 +626,10 @@ pub fn MeshQuicClient::step(
           subgroup_id~,
           now_ms~,
         )
+        if self.moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
+          on_subgroup_finished(tr_name, group_id, subgroup_id, end_of_group)
+        }
+      }
       _ => ()
     }
   }

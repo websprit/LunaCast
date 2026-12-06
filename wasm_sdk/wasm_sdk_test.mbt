@@ -322,3 +322,95 @@ test "LunaClient buffers Subgroup stream arriving ahead of SUBSCRIBE_OK and repl
   assert_eq(cli.catalog_tracks().length(), 1)
   assert_eq(cli.catalog_tracks()[0].name(), "mic")
 }
+
+///|
+test "Batch 2B: LunaClient enforces §8.8 Auth Alias confirmation, emits DELETE on JWT rotate, and reclaims 65+ reset Subgroup streams" {
+  let cli = @wasm_sdk.LunaClient::new(auth_jwt=b"jwt-gen-1")
+  let srv = @session.MoqtSession::new(
+    Server,
+    transport=WebTransport,
+    max_auth_token_cache_size=4096UL,
+  )
+  let c_setup = try! cli.start_handshake()
+  let s_setup = try! srv.build_setup()
+  srv.on_uni_stream_data(2UL, c_setup[:], false, _ => ())
+  cli.on_uni_data(3UL, s_setup[:], false, now_local_us=1_000L)
+  ignore(cli.take_actions())
+  ignore(cli.take_events())
+
+  // Fire TWO concurrent requests BEFORE receiving the first response:
+  // Request 1 (sid=0) sends REGISTER(1); Request 2 (sid=4) MUST send USE_VALUE (not unconfirmed USE_ALIAS)!
+  let tr1 : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"x", b"a"], },
+    name: b"v1",
+  }
+  let tr2 : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"x", b"a"], },
+    name: b"v2",
+  }
+  let sid1 = cli.publish_track(tr1, 1UL).unwrap()
+  let sid2 = cli.subscribe_track(tr2).unwrap()
+  let acts = cli.take_actions()
+  // Deliver sid2 FIRST to `srv` (simulating QUIC stream reordering): MUST NOT fail with UNKNOWN_AUTH_TOKEN_ALIAS!
+  for a in acts {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == sid2 {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  assert_eq(srv.state(), Established)
+  for a in acts {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == sid1 {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  assert_true(srv.respond_ok(sid1))
+  assert_true(srv.respond_subscribe_ok(sid2, 9UL))
+  for a in srv.take_actions() {
+    if a is @session.WriteStream(sid, b, fin) {
+      cli.on_bidi_data(sid, b[:], fin)
+    }
+  }
+  ignore(cli.take_events())
+
+  // Rotate JWT -> next request MUST carry `DELETE(1)` + `REGISTER(2)` without overflowing server cache!
+  cli.rotate_auth_jwt(b"jwt-gen-2")
+  let tr3 : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"x", b"a"], },
+    name: b"v3",
+  }
+  let sid3 = cli.publish_track(tr3, 2UL).unwrap()
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == sid3 {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  assert_eq(srv.state(), Established)
+
+  // Simulate 70 aborted partial Subgroup streams (> max_data_streams=64):
+  // `on_stream_reset` MUST reclaim both `active_data_streams` AND `rx_partial_buffered_bytes`!
+  for i = 0; i < 70; i = i + 1 {
+    let usid = 11UL + i.to_uint64() * 4UL
+    let hdr : @wire.SubgroupHeader = {
+      has_properties: false,
+      subgroup_id_mode: @wire.Zero,
+      end_of_group: false,
+      default_priority: false,
+      first_object: true,
+      track_alias: 9UL,
+      group_id: (i + 1).to_uint64(),
+      subgroup_id: 0UL,
+      priority: b'\x80',
+    }
+    let partial = Buffer(capacity=64)
+    @wire.encode_subgroup_header(partial, hdr)
+    let sw = @wire.SubgroupWriter::new(hdr)
+    // Declare 65536-byte object, feed only 16 bytes, then reset stream!
+    try! sw.write_object_prefix(partial, 0UL, b""[:], 65_536)
+    partial.write_bytesview(b"0123456789abcdef"[:])
+    cli.on_uni_data(usid, partial.to_bytes()[:], false, now_local_us=5_000L)
+    cli.on_stream_reset(usid, code=@wire.reset_delivery_timeout)
+    ignore(cli.take_actions())
+  }
+  assert_eq(cli.active_data_streams(), 0)
+  assert_eq(cli.rx_partial_buffered_bytes(), 0)
+}

@@ -46,8 +46,48 @@ pub(all) enum AuthDecision {
 }
 
 ///|
+/// System-reserved namespaces (`lunacast/...` and leading `.` segments) that external MOQT peers
+/// MUST NEVER publish or hijack (even in open unauthenticated development mode).
+pub fn is_system_reserved_namespace(ns : @wire.TrackNamespace) -> Bool {
+  if ns.parts.is_empty() {
+    return false
+  }
+  let first = ns.parts[0]
+  first == b"lunacast" || (!first.is_empty() && first.unsafe_get(0) == b'.')
+}
+
+///|
+fn infer_track_source_role(track_name : Bytes) -> String {
+  let name_str = (@cluster.decode_utf8_strict(track_name[:]) catch { _ => "" }).to_lower()
+  if name_str.contains("audio") || name_str.contains("mic") {
+    "microphone"
+  } else if name_str.contains("screen") {
+    "screen"
+  } else {
+    "camera"
+  }
+}
+
+///|
+fn source_role_allowed(allowed_list : Array[String], role : String) -> Bool {
+  if allowed_list.is_empty() {
+    return true
+  }
+  for item in allowed_list {
+    let a = item.to_lower()
+    if a == "*" ||
+      a == role ||
+      (a == "video" && role == "camera") ||
+      (a == "audio" && role == "microphone") {
+      return true
+    }
+  }
+  false
+}
+
+///|
 /// Convert a `/` separated path prefix into exact UTF-8 namespace segments (stripping leading /
-/// trailing slashes and ignoring empty segments). An empty string `""` maps to `[]` (wildcard root).
+/// trailing slashes and ignoring empty segments). An empty string `""` maps to `[]`.
 pub fn split_prefix_segments(path : String) -> Array[Bytes] {
   let out : Array[Bytes] = []
   let len = path.length()
@@ -80,15 +120,6 @@ pub fn segments_has_prefix(
     }
   }
   true
-}
-
-///|
-fn combine_prefix_segments(root : String, rel : String) -> Array[Bytes] {
-  let base = split_prefix_segments(root)
-  for seg in split_prefix_segments(rel) {
-    base.push(seg)
-  }
-  base
 }
 
 ///|
@@ -268,6 +299,7 @@ pub fn AuthVerifier::from_jwk(
 ///|
 /// Returns `false` when no cryptographic key is configured (open development mode).
 pub fn AuthVerifier::is_enabled(self : AuthVerifier) -> Bool {
+  // Require minimum 16-byte HS256 secret when enabled.
   !self.hs256_secret.is_empty() || self.ed25519_pub.length() == 32
 }
 
@@ -349,6 +381,10 @@ fn AuthVerifier::verify_single_jwt(
     return MalformedToken("unsupported or unconfigured JWT alg: \{alg_name}")
   }
 
+  let exp_opt = json_i64_field(claims_map, "exp")
+  if now_sec > 0L && exp_opt is None {
+    return MalformedToken("JWT missing mandatory numeric exp claim")
+  }
   let subject = json_str_field(claims_map, "uid")
   let jti = json_str_field(claims_map, "jti")
   let root = json_str_field(claims_map, "root")
@@ -379,7 +415,7 @@ fn AuthVerifier::verify_single_jwt(
     hidden: json_bool_field(claims_map, "hidden"),
     recorder: json_bool_field(claims_map, "recorder"),
     can_publish_sources: json_str_list_field(claims_map, "can_pub_sources"),
-    exp_sec: json_i64_field(claims_map, "exp"),
+    exp_sec: exp_opt,
   })
 }
 
@@ -388,22 +424,53 @@ fn claims_grant_namespace(
   claims : AuthClaims,
   action : AuthAction,
   target_ns : @wire.TrackNamespace,
-) -> Bool {
+  track_name : Bytes,
+) -> Result[Unit, String] {
+  if action is (PublishTrack | PublishNamespace) {
+    if is_system_reserved_namespace(target_ns) {
+      return Err("system reserved namespace cannot be published externally")
+    }
+    if claims.hidden {
+      return Err("hidden participant cannot publish media tracks")
+    }
+    if action is PublishTrack && !track_name.is_empty() {
+      let role = infer_track_source_role(track_name)
+      if !source_role_allowed(claims.can_publish_sources, role) {
+        return Err("track source denied by can_publish_sources capability")
+      }
+    }
+  }
   let prefixes = match action {
     PublishTrack | PublishNamespace => claims.pub_prefixes
     SubscribeTrack | FetchTrack | SubscribeNamespace | TrackStatus =>
       claims.sub_prefixes
   }
   if prefixes.is_empty() {
-    return false
+    return Err("namespace not permitted by token grant")
   }
+  let root_segs = split_prefix_segments(claims.root)
   for rel in prefixes {
-    let grant_segs = combine_prefix_segments(claims.root, rel)
+    if rel == "*" {
+      if segments_has_prefix(root_segs, target_ns.parts) {
+        return Ok(())
+      }
+      continue
+    }
+    let rel_segs = split_prefix_segments(rel)
+    // Prevent accidental `root=""` + `rel="/"` or `rel=""` collapsing into a global wildcard!
+    // Global root access requires explicit `"*"` when `root` is empty.
+    if root_segs.is_empty() && rel_segs.is_empty() {
+      continue
+    }
+    let grant_segs = root_segs.copy()
+    for seg in rel_segs {
+      grant_segs.push(seg)
+    }
     if segments_has_prefix(grant_segs, target_ns.parts) {
-      return true
+      return Ok(())
     }
   }
-  false
+  Err("namespace not permitted by token grant")
 }
 
 ///|
@@ -416,7 +483,14 @@ pub fn AuthVerifier::authorize(
   request_tokens : Array[(UInt64, Bytes)],
   session_tokens : Array[(UInt64, Bytes)],
   now_sec~ : Int64 = 0L,
+  track_name~ : Bytes = b"",
 ) -> AuthDecision {
+  if action is (PublishTrack | PublishNamespace) &&
+    is_system_reserved_namespace(target_ns) {
+    return Unauthorized(
+      "system reserved namespace cannot be published externally",
+    )
+  }
   if !self.is_enabled() {
     return OpenMode
   }
@@ -430,11 +504,12 @@ pub fn AuthVerifier::authorize(
       saw_any = true
       match self.verify_single_jwt(item.1[:], now_sec) {
         Allowed(claims) =>
-          if claims_grant_namespace(claims, action, target_ns) {
-            return Some(claims)
-          } else {
-            saw_valid_but_denied = true
-            last_err = "namespace not permitted by token grant"
+          match claims_grant_namespace(claims, action, target_ns, track_name) {
+            Ok(_) => return Some(claims)
+            Err(deny_msg) => {
+              saw_valid_but_denied = true
+              last_err = deny_msg
+            }
           }
         ExpiredToken(msg) => {
           saw_expired = true
@@ -498,7 +573,20 @@ fn ActivePeerConn::check_request_auth(
   stream_id : UInt64,
   action : AuthAction,
   target_ns : @wire.TrackNamespace,
+  track_name~ : Bytes = b"",
 ) -> Bool {
+  if !self.is_mesh &&
+    action is (PublishTrack | PublishNamespace) &&
+    is_system_reserved_namespace(target_ns) {
+    ignore(
+      self.moqt.respond_error(
+        stream_id,
+        @wire.req_err_unauthorized,
+        reason=b"system reserved namespace cannot be published externally",
+      ),
+    )
+    return false
+  }
   if self.is_mesh || !self.auth.is_enabled() {
     return true
   }
@@ -509,6 +597,7 @@ fn ActivePeerConn::check_request_auth(
     self.moqt.stream_auth_tokens(stream_id),
     self.moqt.session_auth_tokens(),
     now_sec~,
+    track_name~,
   )
   match dec {
     OpenMode => true

@@ -19,6 +19,10 @@ pub fn lunacast_client_on_bidi_data(Int32, Int64, Int32) -> Int32
 
 pub fn lunacast_client_on_datagram(Int32, Int64) -> Int32
 
+pub fn lunacast_client_on_stop_sending(Int32, Int64, Int64) -> Int32
+
+pub fn lunacast_client_on_stream_reset(Int32, Int64, Int64) -> Int32
+
 pub fn lunacast_client_on_uni_data(Int32, Int64, Int32, Int64) -> Int32
 
 pub fn lunacast_client_poll_actions(Int32) -> Int32
@@ -91,15 +95,19 @@ pub(all) struct DecodedMediaFrame {
 pub struct LunaClient {
   // private fields
 }
+pub fn LunaClient::active_data_streams(Self) -> Int32
 pub fn LunaClient::catalog_tracks(Self) -> Array[@msf.MsfTrack]
 pub fn LunaClient::clock_offset_us(Self) -> Int64
 pub fn LunaClient::new(transport? : @session.Transport, auth_jwt? : Bytes, target_buffer_ms? : Int64) -> Self
 pub fn LunaClient::on_bidi_data(Self, UInt64, BytesView, Bool) -> Unit
 pub fn LunaClient::on_datagram(Self, BytesView, now_local_us? : Int64) -> Unit
+pub fn LunaClient::on_stop_sending(Self, UInt64, code? : UInt64) -> Unit
+pub fn LunaClient::on_stream_reset(Self, UInt64, code? : UInt64) -> Unit
 pub fn LunaClient::on_uni_data(Self, UInt64, BytesView, Bool, now_local_us? : Int64) -> Unit
 pub fn LunaClient::publish_loc_frame(Self, UInt64, UInt64, UInt64, BytesView, timestamp_us? : UInt64, is_keyframe? : Bool, audio_level_dbov? : Byte, priority? : Byte, end_of_group? : Bool) -> Bytes raise
 pub fn LunaClient::publish_track(Self, @wire.FullTrackName, UInt64, track_properties? : Array[@wire.KeyValuePair]) -> UInt64?
 pub fn LunaClient::rotate_auth_jwt(Self, Bytes) -> Unit
+pub fn LunaClient::rx_partial_buffered_bytes(Self) -> Int32
 pub fn LunaClient::start_handshake(Self) -> Bytes raise @wire.WireError
 pub fn LunaClient::subscribe_room_catalog(Self, Bytes) -> UInt64?
 pub fn LunaClient::subscribe_track(Self, @wire.FullTrackName, paused? : Bool, rendezvous_timeout_ms? : UInt64) -> UInt64?

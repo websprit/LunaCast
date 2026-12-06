@@ -12,6 +12,9 @@ let max_admin_drain_body_bytes : Int32 = 4096
 let max_admin_uri_bytes : Int32 = 1024
 
 ///|
+let max_ws_concurrent_conns : Int32 = 256
+
+///|
 fn ct_string_eq(a : String, b : String) -> Bool {
   let ab = @cluster.string_to_utf8_bytes(a)
   let bb = @cluster.string_to_utf8_bytes(b)
@@ -256,19 +259,123 @@ fn format_namespace_slash(ns : @wire.TrackNamespace) -> String {
 }
 
 ///|
+
+///|
+fn extract_bearer_token_bytes(
+  headers : Map[@http.CaseInsensitiveString, String],
+) -> Bytes? {
+  if headers.get(@http.CaseInsensitiveString("authorization")) is Some(auth_val) &&
+    auth_val.has_prefix("Bearer ") {
+    let tok = auth_val[7:].to_owned()
+    if !tok.is_empty() {
+      return Some(@cluster.string_to_utf8_bytes(tok))
+    }
+  }
+  None
+}
+
+///|
+/// Build safe CORS headers for DX endpoints (`/announced`, `/fetch`): NEVER emit wildcard `*`
+/// when `Origin` is untrusted or when JWT auth is enabled; reflect only validated `Origin`.
+fn build_dx_cors_headers(
+  req : @http.Request,
+  cfg : LunaCastConfig,
+) -> Map[@http.CaseInsensitiveString, String] {
+  let out : Map[@http.CaseInsensitiveString, String] = Map([
+    (
+      @http.CaseInsensitiveString("access-control-allow-methods"),
+      "GET, HEAD, OPTIONS",
+    ),
+    (
+      @http.CaseInsensitiveString("access-control-allow-headers"),
+      "Content-Type, Authorization",
+    ),
+  ])
+  if req.headers.get(@http.CaseInsensitiveString("origin")) is Some(orig) {
+    if check_admin_host_origin(req, cfg) {
+      out[@http.CaseInsensitiveString("access-control-allow-origin")] = orig
+      out[@http.CaseInsensitiveString("vary")] = "Origin"
+    }
+  }
+  out
+}
+
+///|
+/// Enforce JWT or Admin Token authorization on DX discovery/fetch endpoints when auth is enabled.
+fn authorize_dx_http_request(
+  rt : WorkerRuntime,
+  req : @http.Request,
+  action : AuthAction,
+  target_ns : @wire.TrackNamespace,
+  track_name~ : Bytes = b"",
+) -> Bool {
+  if !rt.auth.is_enabled() {
+    return true
+  }
+  if verify_admin_token(req.headers, rt.cfg.admin_token) {
+    return true
+  }
+  guard extract_bearer_token_bytes(req.headers) is Some(jwt_bytes) else {
+    return false
+  }
+  let dec = rt.auth.authorize(
+    action,
+    target_ns,
+    [(0UL, jwt_bytes)],
+    [],
+    now_sec=@async.now() / 1000L,
+    track_name~,
+  )
+  dec is (Allowed(_) | OpenMode)
+}
+
+///|
+async fn handle_ws_upgrade_checked(
+  rt : WorkerRuntime,
+  ctx : WorkerRunCtx,
+  req : @http.Request,
+  body_reader : &@io.Reader,
+  conn : @http.ServerConnection,
+) -> Unit {
+  let hdrs : Map[@http.CaseInsensitiveString, String] = Map([
+    (@http.CaseInsensitiveString("content-type"), "application/json"),
+  ])
+  if rt.draining {
+    drain_bounded_body(body_reader)
+    conn.send_response(503, "Service Unavailable", extra_headers=hdrs)
+    conn.write(json_err("node is draining"))
+    conn.end_response()
+    return
+  }
+  if rt.active_ws_conns >= max_ws_concurrent_conns {
+    drain_bounded_body(body_reader)
+    conn.send_response(503, "Service Unavailable", extra_headers=hdrs)
+    conn.write(json_err("websocket connection cap reached"))
+    conn.end_response()
+    return
+  }
+  rt.active_ws_conns += 1
+  defer {
+    rt.active_ws_conns -= 1
+  }
+  handle_ws_qmux_session(rt, ctx, req, conn)
+}
+
+///|
 async fn handle_admin_request(
   rt : WorkerRuntime,
-  dir : &@cluster.ClusterDirectory,
-  clock : @driver.MonotonicClock,
+  ctx : WorkerRunCtx,
   req : @http.Request,
   body_reader : &@io.Reader,
   conn : @http.ServerConnection,
   on_drain_triggered : (String) -> Unit,
 ) -> Unit {
+  let dir = ctx.dir
+  let clock = ctx.clock
   let hdrs : Map[@http.CaseInsensitiveString, String] = Map([
     (@http.CaseInsensitiveString("content-type"), "application/json"),
   ])
-  let cors_hdrs : Map[@http.CaseInsensitiveString, String] = Map([
+  let pub_cert_cors : Map[@http.CaseInsensitiveString, String] = Map([
     (@http.CaseInsensitiveString("access-control-allow-origin"), "*"),
     (
       @http.CaseInsensitiveString("access-control-allow-methods"),
@@ -281,9 +388,9 @@ async fn handle_admin_request(
   ])
   let clean_path = strip_query_string(req.path)
 
-  // WebSocket `QMUX-v1` MOQT fallback upgrade (`GET /ws`).
+  // WebSocket `QMUX-v1` MOQT fallback upgrade (`GET /ws`) with isolated concurrency cap.
   if clean_path == "/ws" {
-    handle_ws_qmux_session(rt, clock, req, conn)
+    handle_ws_upgrade_checked(rt, ctx, req, body_reader, conn)
     return
   }
 
@@ -302,12 +409,23 @@ async fn handle_admin_request(
       clean_path.has_prefix("/fetch/")
     ) {
     drain_bounded_body(body_reader)
-    conn.send_response(204, "No Content", extra_headers=cors_hdrs)
+    if clean_path != "/certificate.sha256" &&
+      (!rt.cfg.enable_debug_http || !check_admin_host_origin(req, rt.cfg)) {
+      conn.send_response(403, "Forbidden", extra_headers=hdrs)
+      conn.end_response()
+      return
+    }
+    let pre_hdrs = if clean_path == "/certificate.sha256" {
+      pub_cert_cors
+    } else {
+      build_dx_cors_headers(req, rt.cfg)
+    }
+    conn.send_response(204, "No Content", extra_headers=pre_hdrs)
     conn.end_response()
     return
   }
 
-  // DX endpoint 1: `GET /certificate.sha256` (self-signed WebTransport SHA-256 hex digest).
+  // DX endpoint 1: `GET /certificate.sha256` (public TLS certificate SHA-256 hex digest).
   if clean_path == "/certificate.sha256" {
     if req.meth != Get && req.meth != Head {
       drain_bounded_body(body_reader)
@@ -317,7 +435,7 @@ async fn handle_admin_request(
       return
     }
     drain_bounded_body(body_reader)
-    let cert_hdrs = cors_hdrs.copy()
+    let cert_hdrs = pub_cert_cors.copy()
     cert_hdrs[@http.CaseInsensitiveString("content-type")] = "text/plain; charset=utf-8"
     conn.send_response(200, "OK", extra_headers=cert_hdrs)
     if req.meth == Get {
@@ -327,8 +445,22 @@ async fn handle_admin_request(
     return
   }
 
-  // DX endpoint 2: `GET /announced` or `GET /announced/<prefix>` (JSON namespace discovery).
+  // DX endpoint 2: `GET /announced` or `GET /announced/<prefix>` (authenticated when JWT is active).
   if clean_path == "/announced" || clean_path.has_prefix("/announced/") {
+    if !rt.cfg.enable_debug_http {
+      drain_bounded_body(body_reader)
+      conn.send_response(404, "Not Found", extra_headers=hdrs)
+      conn.write(json_err("debug HTTP endpoints disabled"))
+      conn.end_response()
+      return
+    }
+    if !check_admin_host_origin(req, rt.cfg) {
+      drain_bounded_body(body_reader)
+      conn.send_response(403, "Forbidden", extra_headers=hdrs)
+      conn.write(json_err("forbidden host or origin"))
+      conn.end_response()
+      return
+    }
     if req.meth != Get && req.meth != Head {
       drain_bounded_body(body_reader)
       conn.send_response(405, "Method Not Allowed", extra_headers=hdrs)
@@ -343,6 +475,12 @@ async fn handle_admin_request(
       ""
     }
     let pfx : @wire.TrackNamespace = { parts: split_prefix_segments(pfx_str), }
+    if !authorize_dx_http_request(rt, req, SubscribeNamespace, pfx) {
+      conn.send_response(401, "Unauthorized", extra_headers=hdrs)
+      conn.write(json_err("missing or unauthorized bearer token"))
+      conn.end_response()
+      return
+    }
     let local_list = rt.relay.list_announced_namespaces(prefix=pfx)
     let items : Array[Json] = []
     for ns in local_list {
@@ -356,7 +494,7 @@ async fn handle_admin_request(
         items.push(j)
       }
     }
-    let ann_hdrs = cors_hdrs.copy()
+    let ann_hdrs = build_dx_cors_headers(req, rt.cfg)
     ann_hdrs[@http.CaseInsensitiveString("content-type")] = "application/json"
     let body : Json = { "announced": Json::array(items) }
     conn.send_response(200, "OK", extra_headers=ann_hdrs)
@@ -367,8 +505,22 @@ async fn handle_admin_request(
     return
   }
 
-  // DX endpoint 3: `GET /fetch/<ns...>/<track>` (latest cached object / MSF catalog inspection).
+  // DX endpoint 3: `GET /fetch/<ns...>/<track>` (authenticated when JWT is active).
   if clean_path.has_prefix("/fetch/") {
+    if !rt.cfg.enable_debug_http {
+      drain_bounded_body(body_reader)
+      conn.send_response(404, "Not Found", extra_headers=hdrs)
+      conn.write(json_err("debug HTTP endpoints disabled"))
+      conn.end_response()
+      return
+    }
+    if !check_admin_host_origin(req, rt.cfg) {
+      drain_bounded_body(body_reader)
+      conn.send_response(403, "Forbidden", extra_headers=hdrs)
+      conn.write(json_err("forbidden host or origin"))
+      conn.end_response()
+      return
+    }
     if req.meth != Get && req.meth != Head {
       drain_bounded_body(body_reader)
       conn.send_response(405, "Method Not Allowed", extra_headers=hdrs)
@@ -379,7 +531,7 @@ async fn handle_admin_request(
     drain_bounded_body(body_reader)
     let segs = split_prefix_segments(clean_path[7:].to_owned())
     if segs.length() < 2 {
-      let eh = cors_hdrs.copy()
+      let eh = build_dx_cors_headers(req, rt.cfg)
       eh[@http.CaseInsensitiveString("content-type")] = "application/json"
       conn.send_response(400, "Bad Request", extra_headers=eh)
       conn.write(json_err("expected /fetch/<namespace...>/<track>"))
@@ -395,10 +547,22 @@ async fn handle_admin_request(
       track_ns: { parts: ns_parts, },
       name: track_name,
     }
+    if !authorize_dx_http_request(
+        rt,
+        req,
+        FetchTrack,
+        full_tr.track_ns,
+        track_name~,
+      ) {
+      conn.send_response(401, "Unauthorized", extra_headers=hdrs)
+      conn.write(json_err("missing or unauthorized bearer token"))
+      conn.end_response()
+      return
+    }
     let now_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
     match rt.relay.latest_cached_object(full_tr, now_ms~) {
       Some((gid, oid, payload)) => {
-        let fh = cors_hdrs.copy()
+        let fh = build_dx_cors_headers(req, rt.cfg)
         fh[@http.CaseInsensitiveString("content-type")] = "application/octet-stream"
         fh[@http.CaseInsensitiveString("x-moq-group")] = "\{gid}"
         fh[@http.CaseInsensitiveString("x-moq-object")] = "\{oid}"
@@ -409,13 +573,54 @@ async fn handle_admin_request(
         conn.end_response()
       }
       None => {
-        let nh = cors_hdrs.copy()
+        let nh = build_dx_cors_headers(req, rt.cfg)
         nh[@http.CaseInsensitiveString("content-type")] = "application/json"
         conn.send_response(404, "Not Found", extra_headers=nh)
         conn.write(json_err("no cached object for track"))
         conn.end_response()
       }
     }
+    return
+  }
+
+  // Dedicated Kubernetes liveness probe (`200 OK` whenever event loop is responsive).
+  if clean_path == "/livez" {
+    if req.meth != Get && req.meth != Head {
+      drain_bounded_body(body_reader)
+      conn.send_response(405, "Method Not Allowed", extra_headers=hdrs)
+      conn.end_response()
+      return
+    }
+    drain_bounded_body(body_reader)
+    conn.send_response(200, "OK", extra_headers=hdrs)
+    if req.meth == Get {
+      conn.write(Json::object(Map([("status", Json::string("alive"))])))
+    }
+    conn.end_response()
+    return
+  }
+
+  // Dedicated Kubernetes readiness probe (`503 Service Unavailable` immediately when draining!).
+  if clean_path == "/readyz" {
+    if req.meth != Get && req.meth != Head {
+      drain_bounded_body(body_reader)
+      conn.send_response(405, "Method Not Allowed", extra_headers=hdrs)
+      conn.end_response()
+      return
+    }
+    drain_bounded_body(body_reader)
+    if rt.draining {
+      conn.send_response(503, "Service Unavailable", extra_headers=hdrs)
+      if req.meth == Get {
+        conn.write(Json::object(Map([("status", Json::string("draining"))])))
+      }
+    } else {
+      conn.send_response(200, "OK", extra_headers=hdrs)
+      if req.meth == Get {
+        conn.write(Json::object(Map([("status", Json::string("ready"))])))
+      }
+    }
+    conn.end_response()
     return
   }
 
@@ -428,23 +633,17 @@ async fn handle_admin_request(
       return
     }
     drain_bounded_body(body_reader)
-    let st = rt.relay.stats()
     let status_str = if rt.draining { "draining" } else { "healthy" }
     let body : Json = {
       "node_id": Json::number(rt.cfg.node_id.to_double()),
       "worker_slot": Json::number(rt.cfg.worker_slot.to_double()),
       "status": Json::string(status_str),
-      "active_peers": Json::number(st.active_peers.to_double()),
-      "active_tracks": Json::number(st.active_tracks.to_double()),
-      "objects_in": Json::number(st.total_objects_in.to_double()),
-      "objects_fanned_out": Json::number(
-        st.total_objects_fanned_out.to_double(),
-      ),
-      "cache_bytes": Json::number(st.cache_bytes_used.to_double()),
       "cert_sha256": Json::string(rt.cert.sha256_hex()),
     }
     conn.send_response(200, "OK", extra_headers=hdrs)
-    conn.write(body)
+    if req.meth == Get {
+      conn.write(body)
+    }
     conn.end_response()
     return
   }

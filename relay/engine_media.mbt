@@ -151,6 +151,9 @@ pub fn RelayEngine::on_fast_object(
   now_ms : UInt64,
 ) -> Int32 {
   guard self.tracks.get(obj.track_id.key) is Some(hub) else { return 0 }
+  if hub.muted {
+    return 0
+  }
   self.dispatch_object_piece(obj.track_id, hub, obj, now_ms)
 }
 
@@ -171,7 +174,7 @@ pub fn RelayEngine::on_object_chunk(
     return 0
   }
   guard self.tracks.get(tid.key) is Some(hub) else { return 0 }
-  if !hub.publisher_bound || hub.publisher_peer != pub_peer {
+  if !hub.publisher_bound || hub.publisher_peer != pub_peer || hub.muted {
     return 0
   }
 
@@ -570,8 +573,11 @@ pub fn RelayEngine::handle_fetch(
         ServedFromCache(track_id=tid, objects_written=n)
       } else if now_ms > 0UL &&
         hub.cache.max_cache_duration_ms() > 0UL &&
-        hub.cache.query_range(resolved_range, descending, _ => (), now_ms=0UL) >
-        0 {
+        (
+          hub.cache.has_evicted_in_range(resolved_range) ||
+          hub.cache.query_range(resolved_range, descending, _ => (), now_ms=0UL) >
+          0
+        ) {
         // Matched cached objects existed locally but expired past MAX_CACHE_DURATION (§10.3).
         ServedFromCache(track_id=tid, objects_written=0)
       } else if has_upstream {

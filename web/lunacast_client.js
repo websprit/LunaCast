@@ -90,6 +90,8 @@ export class WsQmuxTransport {
     this.nextClientUni = 6n;
     this.onUniChunk = () => {};
     this.onBidiChunk = () => {};
+    this.onStreamReset = () => {};
+    this.onStopSending = () => {};
     this.onDatagram = () => {};
     this.onClose = () => {};
   }
@@ -98,8 +100,25 @@ export class WsQmuxTransport {
     this.ws = new WebSocket(this.wsUrl);
     this.ws.binaryType = "arraybuffer";
     await new Promise((res, rej) => {
-      this.ws.onopen = () => res();
-      this.ws.onerror = () => rej(new Error("WebSocket QMUX connect failed"));
+      let settled = false;
+      this.ws.onopen = () => {
+        if (!settled) {
+          settled = true;
+          res();
+        }
+      };
+      this.ws.onerror = () => {
+        if (!settled) {
+          settled = true;
+          rej(new Error("WebSocket QMUX connect failed"));
+        }
+      };
+      this.ws.onclose = () => {
+        if (!settled) {
+          settled = true;
+          rej(new Error("WebSocket QMUX closed during handshake"));
+        }
+      };
     });
     this.ws.onmessage = (ev) => {
       const raw = new Uint8Array(ev.data);
@@ -115,6 +134,18 @@ export class WsQmuxTransport {
         } else {
           this.onBidiChunk(sid.value, payload, fin);
         }
+      } else if (tag === QMUX_RESET_STREAM) {
+        const sid = decodeQmuxVarInt(raw, 1);
+        if (!sid) return;
+        const code = decodeQmuxVarInt(raw, 1 + sid.size);
+        if (!code) return;
+        this.onStreamReset(sid.value, code.value);
+      } else if (tag === QMUX_STOP_SENDING) {
+        const sid = decodeQmuxVarInt(raw, 1);
+        if (!sid) return;
+        const code = decodeQmuxVarInt(raw, 1 + sid.size);
+        if (!code) return;
+        this.onStopSending(sid.value, code.value);
       } else if (tag === QMUX_DATAGRAM) {
         this.onDatagram(raw.subarray(1));
       } else if (tag === QMUX_CLOSE) {
@@ -125,6 +156,7 @@ export class WsQmuxTransport {
   }
 
   sendStreamData(streamId, data, fin = false) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const frame = concatBytes(
       new Uint8Array([QMUX_STREAM_DATA]),
       encodeQmuxVarInt(streamId),
@@ -135,6 +167,7 @@ export class WsQmuxTransport {
   }
 
   sendReset(streamId, code) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     this.ws.send(
       concatBytes(
         new Uint8Array([QMUX_RESET_STREAM]),
@@ -145,6 +178,7 @@ export class WsQmuxTransport {
   }
 
   sendStopSending(streamId, code) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     this.ws.send(
       concatBytes(
         new Uint8Array([QMUX_STOP_SENDING]),
@@ -200,6 +234,7 @@ export class LunaCastSession {
     this.wt = null;
     this.wtCtrlWriter = null;
     this.wtBidiWriters = new Map();
+    this.wtUniReaders = new Map();
     this.nextServerUniId = 3n;
     this.qmux = null;
     this.actionChain = Promise.resolve();
@@ -255,6 +290,14 @@ export class LunaCastSession {
     this.transportKind = "webtransport";
     this.negotiatedProtocol = wt.protocol || MOQT_PROTO;
 
+    wt.closed
+      .then(() => {
+        if (!this.closed) this.close();
+      })
+      .catch(() => {
+        if (!this.closed) this.close();
+      });
+
     // Pump incoming server-initiated unidirectional streams (control SETUP/GOAWAY + Subgroup data).
     (async () => {
       const reader = wt.incomingUnidirectionalStreams.getReader();
@@ -287,6 +330,7 @@ export class LunaCastSession {
   _pumpWtUniStream(streamId, readable) {
     (async () => {
       const r = readable.getReader();
+      this.wtUniReaders.set(streamId, r);
       try {
         while (!this.closed) {
           const { value, done } = await r.read();
@@ -304,8 +348,15 @@ export class LunaCastSession {
             this.flushActions();
           }
         }
-      } catch {
-        // Stream reset or session teardown.
+      } catch (err) {
+        if (!this.closed && this.client) {
+          const resetCode = err && typeof err.streamErrorCode === "number" ? BigInt(err.streamErrorCode >>> 0) : 0n;
+          this.client.onStreamReset(streamId, resetCode);
+          this.drainEvents();
+          this.flushActions();
+        }
+      } finally {
+        this.wtUniReaders.delete(streamId);
       }
     })();
   }
@@ -330,8 +381,14 @@ export class LunaCastSession {
             this.flushActions();
           }
         }
-      } catch {
-        // Stream reset or session teardown.
+      } catch (err) {
+        this.wtBidiWriters.delete(streamId);
+        if (!this.closed && this.client) {
+          const resetCode = err && typeof err.streamErrorCode === "number" ? BigInt(err.streamErrorCode >>> 0) : 0n;
+          this.client.onStreamReset(streamId, resetCode);
+          this.drainEvents();
+          this.flushActions();
+        }
       }
     })();
   }
@@ -355,11 +412,26 @@ export class LunaCastSession {
       this.drainEvents();
       this.flushActions();
     };
+    qmux.onStreamReset = (sid, code) => {
+      if (this.closed || !this.client) return;
+      this.client.onStreamReset(sid, code);
+      this.drainEvents();
+      this.flushActions();
+    };
+    qmux.onStopSending = (sid, code) => {
+      if (this.closed || !this.client) return;
+      this.client.onStopSending(sid, code);
+      this.drainEvents();
+      this.flushActions();
+    };
     qmux.onDatagram = (dg) => {
       if (this.closed || !this.client) return;
       this.client.onDatagram(dg, this._nowUs());
       this.drainEvents();
       this.flushActions();
+    };
+    qmux.onClose = () => {
+      if (!this.closed) this.close();
     };
   }
 
@@ -371,12 +443,14 @@ export class LunaCastSession {
     if (this.closed || !this.client) return this.actionChain;
     const actions = this.client.pollActions();
     if (actions.length === 0) return this.actionChain;
-    this.actionChain = this.actionChain.then(async () => {
-      for (const act of actions) {
-        if (this.closed) break;
-        await this._execAction(act);
-      }
-    });
+    this.actionChain = this.actionChain
+      .then(async () => {
+        for (const act of actions) {
+          if (this.closed) break;
+          await this._execAction(act);
+        }
+      })
+      .catch(() => {});
     return this.actionChain;
   }
 
@@ -409,11 +483,20 @@ export class LunaCastSession {
       } else if (act.type === "ResetStream") {
         const w = this.wtBidiWriters.get(act.streamId);
         if (w) {
-          await w.abort(Number(act.code)).catch(() => {});
+          const code32 = Number(BigInt.asUintN(32, act.code));
+          await w.abort(code32).catch(() => {});
           this.wtBidiWriters.delete(act.streamId);
         }
+      } else if (act.type === "StopSending") {
+        const r = this.wtUniReaders.get(act.streamId);
+        if (r) {
+          const code32 = Number(BigInt.asUintN(32, act.code));
+          await r.cancel(code32).catch(() => {});
+          this.wtUniReaders.delete(act.streamId);
+        }
       } else if (act.type === "CloseSession") {
-        this.wt.close({ closeCode: Number(act.code), reason: act.reason });
+        const code32 = Number(BigInt.asUintN(32, act.code));
+        this.wt.close({ closeCode: code32, reason: act.reason });
       }
     } else if (this.transportKind === "ws" && this.qmux) {
       if (act.type === "OpenControlStream") {
@@ -484,6 +567,7 @@ export class LunaCastSession {
       this.qmux = null;
     }
     this.wtBidiWriters.clear();
+    this.wtUniReaders.clear();
     this.wtCtrlWriter = null;
     if (this.client) {
       this.client.close();

@@ -30,6 +30,7 @@ pub fn H3WebTransportServer::new(
     },
     closed: false,
     peer_settings: None,
+    peer_wt_flow_control: false,
     control_seen: false,
     control_buf: b"",
     control_got_settings: false,
@@ -64,7 +65,8 @@ pub fn H3WebTransportServer::server_init_streams(
     (setting_qpack_blocked_streams, 0UL),
     (setting_enable_connect_protocol, 1UL),
     (setting_h3_datagram, 1UL),
-    (setting_wt_enabled, self.max_sessions),
+    // draft-17 §3.1: SETTINGS_WT_ENABLED (0x20b8933b) is a boolean (0 or 1); > 1 is H3_SETTINGS_ERROR.
+    (setting_wt_enabled, 1UL),
     (setting_enable_webtransport_draft02, 1UL),
     (setting_wt_max_sessions_draft07, self.max_sessions),
     (setting_wt_max_sessions_draft13, self.max_sessions),
@@ -150,7 +152,25 @@ pub fn H3WebTransportServer::take_actions(
 
 ///|
 fn fast_slot_index(sid : UInt64) -> Int32 {
-  (sid & (FAST_STREAM_SLOTS - 1).to_uint64()).to_int()
+  // Pack stream ordinal `(sid >> 2)` with direction bit `((sid >> 1) & 1)` so all 64 slots are utilized.
+  (((sid >> 2 << 1) | ((sid >> 1) & 1UL)) & (FAST_STREAM_SLOTS - 1).to_uint64()).to_int()
+}
+
+///|
+fn H3WebTransportServer::effective_max_sessions(
+  self : H3WebTransportServer,
+) -> UInt64 {
+  // draft-17 §5.1: concurrent sessions > 1 require negotiated WebTransport flow-control settings
+  // (or legacy draft-07/13 explicit max_sessions > 1 from peer).
+  let legacy_multi = match self.peer_settings {
+    Some(ps) => ps.wt_max_sessions > 1UL
+    None => false
+  }
+  if self.max_sessions > 1UL && (self.peer_wt_flow_control || legacy_multi) {
+    self.max_sessions
+  } else {
+    1UL
+  }
 }
 
 ///|
@@ -471,7 +491,7 @@ fn H3WebTransportServer::dispatch_pending_connect(
     self.reset_bidi_stream(sid, h3_message_error, pc.fin)
     return
   }
-  if self.active_sessions.length().to_uint64() >= self.max_sessions {
+  if self.active_sessions.length().to_uint64() >= self.effective_max_sessions() {
     self.pending_connects.remove(sid)
     self.teardown_session_children(sid)
     // draft-17 §5.1: reset excess CONNECT streams with H3_REQUEST_REJECTED.
@@ -754,6 +774,7 @@ pub fn H3WebTransportServer::on_datagram(
   guard @quic.decode(raw[:]) is Some((quarter_stream_id, consumed)) else {
     return
   }
+  // RFC 9297 §5.2: silently drop datagrams carrying out-of-range quarter_stream_id.
   if quarter_stream_id > MAX_QUARTER_STREAM_ID {
     return
   }
@@ -776,7 +797,7 @@ pub fn H3WebTransportServer::accept_session(
   if !pc.emitted {
     return false
   }
-  if self.active_sessions.length().to_uint64() >= self.max_sessions {
+  if self.active_sessions.length().to_uint64() >= self.effective_max_sessions() {
     self.pending_connects.remove(session_id)
     self.teardown_session_children(session_id)
     self.reset_bidi_stream(session_id, h3_request_rejected, pc.fin)
@@ -848,6 +869,9 @@ pub fn H3WebTransportServer::accept_session(
     skip_remaining: 0UL,
     capsule_skip_remaining: 0UL,
     capsule_buf: b"",
+    peer_max_data: 0UL,
+    peer_max_streams_bidi: 0UL,
+    peer_max_streams_uni: 0UL,
   }
   self.stream_set(session_id, WtConnectActive(st))
   if pc.rest_bytes.length() > 0 || pc.fin {
@@ -930,7 +954,7 @@ pub fn H3WebTransportServer::send_wt_max_streams(
   is_bidi~ : Bool,
   max_streams : UInt64,
 ) -> Bool {
-  if self.closed || max_streams > MAX_VARINT {
+  if self.closed || max_streams > MAX_WT_STREAMS {
     return false
   }
   guard self.active_sessions.contains(session_id) else { return false }

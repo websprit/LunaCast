@@ -10,6 +10,7 @@ pub struct FetchReader {
   priv mut in_payload : Bool
   priv mut has_entry : Bool
   priv mut has_object : Bool
+  priv mut last_was_object : Bool
   priv mut prior_group : UInt64
   priv mut prior_object : UInt64
   priv mut prior_subgroup : UInt64
@@ -34,6 +35,7 @@ pub fn FetchReader::new(
     in_payload: false,
     has_entry: false,
     has_object: false,
+    last_was_object: false,
     prior_group: 0UL,
     prior_object: 0UL,
     prior_subgroup: 0UL,
@@ -90,9 +92,10 @@ fn FetchReader::parse_entry(
     let mut group = self.prior_group
     let mut object = self.prior_object
     if flags == fetch_end_of_group || flags == fetch_end_of_track {
-      if !self.has_entry {
+      if !self.has_entry ||
+        (flags == fetch_end_of_group && !self.last_was_object) {
         raise WireError(
-          err_malformed_object, "End of Group/Track without prior object",
+          err_malformed_object, "End of Group/Track without immediately preceding object",
         )
       }
       if flags == fetch_end_of_track {
@@ -128,6 +131,7 @@ fn FetchReader::parse_entry(
       )
     }
     self.has_entry = true
+    self.last_was_object = false
     self.cur.group_id = group
     self.cur.subgroup_id = 0UL
     self.cur.object_id = object
@@ -206,6 +210,7 @@ fn FetchReader::parse_entry(
     if v.length() - off < props_len {
       return None
     }
+    validate_object_properties(v[props_start:props_start + props_len])
     off += props_len
   }
   guard decode_varint(v[off:]) is Some((plen, n)) else { return None }
@@ -232,6 +237,7 @@ fn FetchReader::parse_entry(
   }
   self.has_entry = true
   self.has_object = true
+  self.last_was_object = true
   self.prior_group = group
   self.prior_object = object
   self.prior_subgroup = subgroup
@@ -418,6 +424,7 @@ pub fn parse_object_datagram(raw : BytesView) -> ObjectChunk? raise WireError {
         err_malformed_object, "PROPERTIES bit with empty properties",
       )
     }
+    validate_object_properties(props)
   }
   let mut status = obj_status_normal
   let mut payload = raw[0:0]
@@ -656,6 +663,7 @@ pub struct FetchWriter {
   priv descending : Bool
   priv mut has_entry : Bool
   priv mut has_object : Bool
+  priv mut last_was_object : Bool
   priv mut prior_group : UInt64
   priv mut prior_object : UInt64
   priv mut prior_subgroup : UInt64
@@ -668,6 +676,7 @@ pub fn FetchWriter::new(descending~ : Bool = false) -> FetchWriter {
     descending,
     has_entry: false,
     has_object: false,
+    last_was_object: false,
     prior_group: 0UL,
     prior_object: 0UL,
     prior_subgroup: 0UL,
@@ -778,6 +787,7 @@ pub fn FetchWriter::write_object(
   buf.write_bytesview(payload)
   self.has_entry = true
   self.has_object = true
+  self.last_was_object = true
   self.prior_group = group_id
   self.prior_object = object_id
   self.prior_subgroup = match subgroup_id {
@@ -794,7 +804,7 @@ pub fn FetchWriter::write_end(
   buf : Buffer,
   end_of_track : Bool,
 ) -> Unit raise WireError {
-  if !self.has_entry {
+  if !self.has_entry || (!end_of_track && !self.last_was_object) {
     raise WireError(
       err_internal_error, "End of Group/Track requires a prior object",
     )
@@ -804,6 +814,7 @@ pub fn FetchWriter::write_end(
   } else {
     write_varint(buf, fetch_end_of_group)
   }
+  self.last_was_object = false
   // §11.4.2.2: The prior Object ID becomes 2^64 - 1 after End of Group or Track.
   self.prior_object = 0xFFFF_FFFF_FFFF_FFFFUL
 }
@@ -854,6 +865,7 @@ pub fn FetchWriter::write_end_of_range(
   write_varint(buf, gd)
   write_varint(buf, od)
   self.has_entry = true
+  self.last_was_object = false
   self.prior_group = group_id
   self.prior_object = object_id
 }

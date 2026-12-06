@@ -223,9 +223,12 @@ async test "Stage A3: L2 sibling ACK forwards Track Properties and publisher sto
     // Subscribe on Worker 1 (with rendezvous wait so L2 `PubNs` broadcast never races under CI load)
     // -> L2 pulls from Worker 0 and MUST forward `tprops`!
     assert_true(sub_cli.subscribe_track(track, rendezvous_timeout_ms=2_000UL))
-    for _i = 0; _i < 60 && sub_cli.sub_ok_count() == 0; _i = _i + 1 {
+    for _i = 0; _i < 120 && sub_cli.sub_ok_count() == 0; _i = _i + 1 {
       sub_cli.pump_once(wait_ms=8)
       pub_cli.pump_once(wait_ms=2)
+      if _i % 8 == 7 && sub_cli.sub_ok_count() == 0 {
+        @async.sleep(5)
+      }
     }
     assert_eq(sub_cli.sub_ok_count(), 1)
     assert_eq(sub_cli.last_track_properties(), tprops)

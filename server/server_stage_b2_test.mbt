@@ -159,12 +159,27 @@ async test "Stage B2: DX endpoints (/certificate.sha256, /announced, /fetch), DN
       Some("0"),
     )
 
-    // 5. Verify DNS Rebinding defense rejects cross-site Origin on `/metrics` with 403!
+    // 5. Verify DNS Rebinding defense rejects cross-site Origin on `/metrics`, `/announced`, `/fetch` with 403!
     let evil_hdrs : Map[@http.CaseInsensitiveString, String] = Map([
       (@http.CaseInsensitiveString("origin"), "https://evil.attacker.invalid"),
     ])
     let (r_evil, _) = @http.get("\{base_url}/metrics", headers=evil_hdrs)
     assert_eq(r_evil.code, 403)
+    let (r_evil_ann, _) = @http.get("\{base_url}/announced", headers=evil_hdrs)
+    assert_eq(r_evil_ann.code, 403)
+    let (r_evil_fetch, _) = @http.get(
+      "\{base_url}/fetch/dx/demo/catalog",
+      headers=evil_hdrs,
+    )
+    assert_eq(r_evil_fetch.code, 403)
+    // Verify `/livez`, `/readyz`, and minimal `/healthz` (no internal peer/track leak).
+    let (r_live, _) = @http.get("\{base_url}/livez")
+    assert_eq(r_live.code, 200)
+    let (r_ready, _) = @http.get("\{base_url}/readyz")
+    assert_eq(r_ready.code, 200)
+    let (r_hz, b_hz) = @http.get("\{base_url}/healthz")
+    assert_eq(r_hz.code, 200)
+    assert_false(b_hz.text().contains("active_peers"))
     // Legitimate loopback request succeeds.
     let (r_ok, b_ok) = @http.get("\{base_url}/metrics")
     assert_eq(r_ok.code, 200)
@@ -240,6 +255,45 @@ async test "Stage B2: DX endpoints (/certificate.sha256, /announced, /fetch), DN
     assert_true(ws_sub_ok)
     assert_eq(ws_objs.length(), 1)
     assert_eq(ws_objs[0], b"{\"version\":1,\"tracks\":[]}")
+
+    // 7. Verify unified `ws_qmux` control plane handles `REQUEST_UPDATE(PAUSED=1)` -> `REQUEST_OK`!
+    assert_true(
+      ws_moqt.send_request_update(0UL, [
+        { ptype: @wire.param_paused, value: @wire.U8(b'\x01'), },
+      ])
+      is Some(_),
+    )
+    for act in ws_moqt.take_actions() {
+      if act is @session.WriteStream(sid, b, fin) {
+        ws.send_binary(
+          @server.encode_qmux_frame(StreamData(stream_id=sid, fin~, data=b))[:],
+        )
+      }
+    }
+    let mut ws_upd_ok = false
+    for _step = 0; _step < 25 && !ws_upd_ok; _step = _step + 1 {
+      let m_opt = @async.with_timeout_opt(25, () => ws.recv()) catch {
+        _ => None
+      }
+      if m_opt is Some(wmsg) {
+        let raw = wmsg.read_all().binary()
+        if @server.decode_qmux_frame(raw[:])
+          is Some(StreamData(stream_id~, fin~, data~)) &&
+          (stream_id & 0x2UL) == 0UL {
+          ws_moqt.on_bidi_stream_data(stream_id, data[:], fin)
+        }
+        for ev in ws_moqt.take_events() {
+          if ev
+            is @session.ResponseReceived(
+              stream_id=0UL,
+              msg=@wire.ControlMsg::RequestOk(..),
+            ) {
+            ws_upd_ok = true
+          }
+        }
+      }
+    }
+    assert_true(ws_upd_ok)
 
     ws.close()
     pub_cli.close()

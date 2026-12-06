@@ -72,7 +72,7 @@ fn PeerPacer::find_oldest_video_group(
     if has_exclude && s.sub == exclude_sub && s.group_id == exclude_group {
       continue
     }
-    let wm = self.get_or_add_watermark(s.sub)
+    let wm = s.wm
     let has_explicit_timeout = s.delivery_timeout_ms > 0UL
     if require_newer_kf && !has_explicit_timeout {
       if !wm.has_keyframe || s.group_id >= wm.latest_keyframe_group {
@@ -192,6 +192,7 @@ fn PeerPacer::get_or_create_stream(
   }
   let st : OutStreamState = {
     sub: route.sub,
+    wm: self.get_or_add_watermark(route.sub),
     tx_alias: route.tx_alias,
     group_id,
     subgroup_id,
@@ -622,8 +623,7 @@ fn PeerPacer::encode_subgroup_prefix_in_place(
       off += 1
     }
     st.header_sent = true
-    let wm = self.get_or_add_watermark(st.sub)
-    wm.opened_streams += 1UL
+    st.wm.opened_streams += 1UL
   }
   let delta = if st.has_prev_oid {
     item.object_id - st.prev_sent_oid - 1UL
@@ -794,6 +794,20 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
         item.meta.temporal_id() >= self.level1_drop_min_tid
       ) {
       self.l1_dropped_cnt += 1UL
+      if item.fin_after && st.ring.is_empty() {
+        st.finished = true
+        let old_sid = st.stream_id
+        let had_hdr = st.header_sent
+        ignore(self.streams.remove(best_sidx))
+        if had_hdr {
+          self.l2_resets_cnt += 1UL
+          return ResetStream(
+            stream_id=old_sid,
+            code=@wire.reset_delivery_timeout,
+          )
+        }
+        continue
+      }
       if st.header_sent && !st.finished {
         if !st.ring.is_empty() {
           // Mark the new front with break_stream_before so §11.3.2 reset+reopen fires next!

@@ -56,6 +56,24 @@ pub async fn run_multiprocess_cluster(
   if !cfg.redis_password.is_empty() {
     child_env["LUNACAST_REDIS_PASSWORD"] = cfg.redis_password
   }
+  if !cfg.auth_jwt_secret.is_empty() {
+    child_env["LUNACAST_AUTH_JWT_SECRET_HEX"] = encode_hex_bytes(
+      cfg.auth_jwt_secret[:],
+    )
+  }
+  if cfg.auth_jwt_ed25519_pub.length() == 32 {
+    child_env["LUNACAST_AUTH_JWT_ED25519_PUB"] = encode_hex_bytes(
+      cfg.auth_jwt_ed25519_pub[:],
+    )
+  }
+  if !cfg.auth_required_root.is_empty() {
+    child_env["LUNACAST_AUTH_REQUIRED_ROOT"] = cfg.auth_required_root
+  }
+  if !cfg.webhook_secret.is_empty() {
+    child_env["LUNACAST_WEBHOOK_SECRET_HEX"] = encode_hex_bytes(
+      cfg.webhook_secret[:],
+    )
+  }
 
   // Zero-TOCTOU port allocation: workers bind `127.0.0.1:0` directly inside their own processes
   // and report their kernel-assigned `(udp_addr, loop_addr)` over the authenticated supervisor
@@ -304,6 +322,12 @@ pub async fn run_multiprocess_cluster(
       }
       if w == 0 && !cfg.admin_http.is_empty() {
         child_args.push("--admin-http=\{cfg.admin_http}")
+      }
+      if w == 0 && !cfg.ws_listen_tcp.is_empty() {
+        child_args.push("--ws-listen=\{cfg.ws_listen_tcp}")
+      }
+      if !cfg.enable_debug_http {
+        child_args.push("--enable-debug-http=false")
       }
       if w == 0 && !cfg.mesh_listen_udp.is_empty() {
         child_args.push("--mesh-listen=\{cfg.mesh_listen_udp}")

@@ -7,6 +7,45 @@
 ///   with bounded jitter buffer (`target_latency_ms`) and clean late-frame drop signaling
 
 ///|
+let i64_max : Int64 = 0x7FFF_FFFF_FFFF_FFFFL
+
+///|
+let i64_min : Int64 = 0x8000_0000_0000_0000UL.reinterpret_as_int64()
+
+///|
+fn sat_sub_i64(a : Int64, b : Int64) -> Int64 {
+  if b > 0L && a < i64_min + b {
+    i64_min
+  } else if b < 0L && a > i64_max + b {
+    i64_max
+  } else {
+    a - b
+  }
+}
+
+///|
+fn sat_add_i64(a : Int64, b : Int64) -> Int64 {
+  if b > 0L && a > i64_max - b {
+    i64_max
+  } else if b < 0L && a < i64_min - b {
+    i64_min
+  } else {
+    a + b
+  }
+}
+
+///|
+fn sat_abs_i64(x : Int64) -> Int64 {
+  if x == i64_min {
+    i64_max
+  } else if x < 0L {
+    -x
+  } else {
+    x
+  }
+}
+
+///|
 #derive(Eq, Debug)
 pub(all) struct SlewConfig {
   /// Maximum smooth clock slew rate in parts-per-million (`500` => 0.05% rate adjustment).
@@ -54,36 +93,41 @@ pub fn SlewClock::observe(
   media_ts_us : Int64,
   arrival_local_us : Int64,
 ) -> Int64 {
-  let sample_offset = arrival_local_us - media_ts_us
+  let sample_offset = sat_sub_i64(arrival_local_us, media_ts_us)
   if !self.initialized {
     self.initialized = true
     self.offset_us = sample_offset
     self.last_update_local_us = arrival_local_us
     return 0L
   }
-  let err = sample_offset - self.offset_us
-  let abs_err = if err < 0L { -err } else { err }
+  let err = sat_sub_i64(sample_offset, self.offset_us)
+  let abs_err = sat_abs_i64(err)
   if abs_err >= self.cfg.hard_snap_us {
     self.offset_us = sample_offset
     self.last_update_local_us = arrival_local_us
     return 0L
   }
   let dt_us = if arrival_local_us > self.last_update_local_us {
-    arrival_local_us - self.last_update_local_us
+    sat_sub_i64(arrival_local_us, self.last_update_local_us)
   } else {
     0L
   }
   self.last_update_local_us = arrival_local_us
-  // Max adjustment = `dt_us * max_slew_ppm / 1_000_000`.
-  let max_step = dt_us * self.cfg.max_slew_ppm / 1_000_000L
+  // Max adjustment = `dt_us * max_slew_ppm / 1_000_000` (overflow-safe).
+  let max_step = if dt_us > i64_max / 1_000_000L {
+    dt_us / 1_000_000L * self.cfg.max_slew_ppm
+  } else {
+    dt_us * self.cfg.max_slew_ppm / 1_000_000L
+  }
   let step = if max_step < 1L && dt_us > 0L { 1L } else { max_step }
   if err > 0L {
-    self.offset_us += if err < step { err } else { step }
+    let adj = if err < step { err } else { step }
+    self.offset_us = sat_add_i64(self.offset_us, adj)
   } else if err < 0L {
-    let neg_step = if -err < step { -err } else { step }
-    self.offset_us -= neg_step
+    let neg_step = if abs_err < step { abs_err } else { step }
+    self.offset_us = sat_sub_i64(self.offset_us, neg_step)
   }
-  sample_offset - self.offset_us
+  sat_sub_i64(sample_offset, self.offset_us)
 }
 
 ///|
@@ -93,7 +137,7 @@ pub fn SlewClock::presentation_time_us(
   media_ts_us : Int64,
   target_buffer_us : Int64,
 ) -> Int64 {
-  media_ts_us + self.offset_us + target_buffer_us
+  sat_add_i64(sat_add_i64(media_ts_us, self.offset_us), target_buffer_us)
 }
 
 ///|
@@ -157,11 +201,11 @@ pub fn SharedSyncPlayhead::schedule_frame(
     media_ts_us,
     self.target_buffer_us,
   )
-  let delta = present_at - now_local_us
+  let delta = sat_sub_i64(present_at, now_local_us)
   if delta >= 0L {
     RenderAt(present_at_us=present_at, delay_us=delta)
   } else {
-    let late = -delta
+    let late = sat_abs_i64(delta)
     if late > self.max_late_us && !is_keyframe {
       DropLate(late_by_us=late)
     } else {

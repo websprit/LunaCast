@@ -400,4 +400,54 @@ test "MSF GZIP compression (0x78), scoped parentNamespace, and strict schema val
     _ => true
   }
   assert_true(cross_ns_rejected)
+
+  // `isComplete: true` forbids subsequent `add`; `isLive: false -> true` is rejected;
+  // `compression_from_properties` inspects `IMMUTABLE_PROPERTIES (0x0B)`.
+  let comp_cat = independent(
+    "{\"version\":\"draft-02\",\"isComplete\":true,\"tracks\":[{\"name\":\"vod\",\"packaging\":\"loc\",\"isLive\":false}]}",
+  )
+  let add_delta = match
+    @msf.decode_catalog(
+      "{\"generatedAt\":10,\"deltaUpdate\":[{\"op\":\"add\",\"tracks\":[{\"name\":\"v2\",\"packaging\":\"loc\",\"isLive\":false}]}]}",
+    ) {
+    Delta(d) => d
+    Independent(_) => fail("expected delta")
+  }
+  assert_true(
+    try {
+      ignore(@msf.apply_delta(comp_cat, add_delta))
+      false
+    } catch {
+      _ => true
+    },
+  )
+  let vod_cat = independent(
+    "{\"version\":\"draft-02\",\"tracks\":[{\"name\":\"vod\",\"packaging\":\"loc\",\"isLive\":false}]}",
+  )
+  let flip_live = match
+    @msf.decode_catalog(
+      "{\"generatedAt\":11,\"deltaUpdate\":[{\"op\":\"update\",\"tracks\":[{\"parentName\":\"vod\",\"isLive\":true}]}]}",
+    ) {
+    Delta(d) => d
+    Independent(_) => fail("expected delta")
+  }
+  assert_true(
+    try {
+      ignore(@msf.apply_delta(vod_cat, flip_live))
+      false
+    } catch {
+      _ => true
+    },
+  )
+  let inner_comp = try! @msf.encode_compression_property(
+    @msf.msf_compression_gzip,
+  )
+  let outer_imm = Buffer(capacity=16)
+  try! @wire.encode_kvps(outer_imm, [
+    BytesPair(@wire.prop_immutable_properties, inner_comp),
+  ])
+  assert_eq(
+    try! @msf.compression_from_properties(outer_imm.to_bytes()[:]),
+    @msf.msf_compression_gzip,
+  )
 }

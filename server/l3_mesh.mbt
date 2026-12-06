@@ -5,6 +5,95 @@
 /// - Runs the dedicated mTLS Mesh QUIC server (`--mesh-listen`) and per-origin outbound pullers
 
 ///|
+fn hrw_origin_score(
+  track : @wire.FullTrackName,
+  origin_node : UInt16,
+) -> UInt64 {
+  let mut h = 0xCBF2_9CE4_8422_2325UL
+  for part in track.track_ns.parts {
+    for i = 0; i < part.length(); i = i + 1 {
+      h = (h ^ part.unsafe_get(i).to_uint64()) * 0x100_0000_01B3UL
+    }
+    h = (h ^ 0xFFUL) * 0x100_0000_01B3UL
+  }
+  for i = 0; i < track.name.length(); i = i + 1 {
+    h = (h ^ track.name.unsafe_get(i).to_uint64()) * 0x100_0000_01B3UL
+  }
+  h = (h ^ origin_node.to_uint64()) * 0x100_0000_01B3UL
+  h ^ (h >> 33)
+}
+
+///|
+/// Rank multi-origin L3 cascade candidates deterministically:
+/// 1. Non-Draining (Healthy) nodes strictly before Draining nodes
+/// 2. Lower `hop_count` strictly before higher `hop_count`
+/// 3. Highest HRW rendezvous score (`hrw_origin_score`) for stable track-to-origin pinning
+pub fn rank_l3_route_origins(
+  local_node : UInt16,
+  track : @wire.FullTrackName,
+  origins : Array[@cluster.RouteOrigin],
+  get_node : (UInt16) -> @cluster.NodeRecord?,
+) -> Array[(UInt16, String, Byte)] {
+  let scored : Array[(Bool, Int32, UInt64, UInt16, String, Byte)] = []
+  for orig in origins {
+    if !@cluster.can_accept_cascade_route(
+        local_node,
+        orig.origin_node,
+        orig.hop_count,
+      ) {
+      continue
+    }
+    guard get_node(orig.origin_node) is Some(nd) && !nd.mesh_addr.is_empty() else {
+      continue
+    }
+    let is_draining = nd.status == @cluster.Draining
+    let next_hop = if orig.hop_count.to_int() >= 254 {
+      b'\xFF'
+    } else {
+      (orig.hop_count.to_int() + 1).to_byte()
+    }
+    let hrw = hrw_origin_score(track, orig.origin_node)
+    scored.push(
+      (
+        is_draining,
+        orig.hop_count.to_int(),
+        hrw,
+        orig.origin_node,
+        nd.mesh_addr,
+        next_hop,
+      ),
+    )
+  }
+  // Insertion sort (origin lists per namespace are small, typically 1..16).
+  for i = 1; i < scored.length(); i = i + 1 {
+    let cur = scored[i]
+    let mut j = i - 1
+    while j >= 0 {
+      let prev = scored[j]
+      let better = if cur.0 != prev.0 {
+        !cur.0
+      } else if cur.1 != prev.1 {
+        cur.1 < prev.1
+      } else {
+        cur.2 > prev.2
+      }
+      if better {
+        scored[j + 1] = prev
+        j -= 1
+      } else {
+        break
+      }
+    }
+    scored[j + 1] = cur
+  }
+  let out : Array[(UInt16, String, Byte)] = Array(capacity=scored.length())
+  for item in scored {
+    out.push((item.3, item.4, item.5))
+  }
+  out
+}
+
+///|
 /// Build the configured `ClusterDirectory` adapter. Fails closed (raises) on misconfiguration
 /// instead of silently downgrading to `StandaloneDirectory`.
 async fn build_directory(
@@ -116,6 +205,20 @@ async fn WorkerRuntime::run_directory_sync_loop(
   let mut last_sync_ms = 0UL
   let mut last_gossip_pull_ms = 0UL
   while !self.stop_flag {
+    // Replay local published namespaces onto newly registered or restarted L2 siblings!
+    while (self.pending_sibling_resync.try_get() catch { _ => None })
+          is Some((_sib_slot, sib_addr)) {
+      for ns in self.local_published_ns {
+        if encode_ns_body(ns) is Some(nb) {
+          self.send_l2_ctrl_frame(
+            sib_addr,
+            @cascade.loop_op_pub_ns,
+            self.cfg.worker_slot.to_uint(),
+            nb[:],
+          )
+        }
+      }
+    }
     // Drain immediate namespace announcements.
     while true {
       let ns_opt = @async.with_timeout_opt(20, () => {
@@ -476,6 +579,16 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
   let on_ingested = fn(tr : @wire.FullTrackName, fobj : @relay.FastObjectRef) {
     self.push_to_sibling_sinks(tr, fobj)
   }
+  let on_sg_fin = fn(
+    tr_name : @wire.FullTrackName,
+    gid : UInt64,
+    sgid : UInt64,
+    eog : Bool,
+  ) {
+    self.broadcast_subgroup_ctl_to_sinks(
+      tr_name, @cascade.loop_op_subgroup_fin, gid, sgid, eog,
+    )
+  }
 
   while !self.stop_flag && !mcli.is_closed() {
     while (unsub_q.try_get() catch { _ => None }) is Some(utr) {
@@ -526,6 +639,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
       on_sub_error~,
       on_pub_done~,
       on_ingested~,
+      on_subgroup_finished=on_sg_fin,
       on_downstream=deliver_dc,
     )
     if mcli.is_established() && !queued_before_est.is_empty() {
@@ -546,6 +660,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
         on_sub_error~,
         on_pub_done~,
         on_ingested~,
+        on_subgroup_finished=on_sg_fin,
         on_downstream=deliver_dc,
       )
     }
@@ -570,6 +685,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
         on_sub_error~,
         on_pub_done~,
         on_ingested~,
+        on_subgroup_finished=on_sg_fin,
         on_downstream=deliver_dc,
       )
     }

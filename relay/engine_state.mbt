@@ -219,6 +219,7 @@ priv struct TrackHub {
   mut has_outstanding_new_group_req : Bool
   mut outstanding_new_group_req : UInt64
   mut upstream_paused : Bool
+  mut muted : Bool
   mut cache : TrackCache
   mut publisher_peer : PeerId
   mut publisher_bound : Bool
@@ -455,6 +456,7 @@ pub struct RelayEngine {
   priv track_index : Map[Bytes, TrackId]
   priv ns_trie : NamespaceTrie
   priv sub_tracks : Array[SubTracksEntry]
+  priv muted_tracks : Map[Bytes, Bool]
   priv mut total_objects_in : UInt64
   priv mut total_bytes_in : UInt64
   priv mut total_objects_fanned_out : UInt64
@@ -474,6 +476,7 @@ pub fn RelayEngine::new(
     track_index: Map([]),
     ns_trie: NamespaceTrie::new(max_entries=config.max_trie_entries),
     sub_tracks: [],
+    muted_tracks: Map([]),
     total_objects_in: 0UL,
     total_bytes_in: 0UL,
     total_objects_fanned_out: 0UL,
@@ -861,6 +864,7 @@ fn RelayEngine::get_or_create_track(
         has_outstanding_new_group_req: false,
         outstanding_new_group_req: 0UL,
         upstream_paused: false,
+        muted: self.muted_tracks.contains(track_key),
         cache: real_cache,
         publisher_peer: PeerId::invalid(),
         publisher_bound: false,
@@ -891,71 +895,4 @@ fn RelayEngine::maybe_gc_track(self : RelayEngine, tid : TrackId) -> Unit {
     self.track_index.remove(hub.track_key)
     ignore(self.tracks.remove(tid.key))
   }
-}
-
-///|
-/// List deduplicated announced track namespaces currently known to this `RelayEngine`
-/// (from both active `TrackHub`s and `PUBLISH_NAMESPACE` trie entries), optionally filtered
-/// by `prefix` (used by DX `GET /announced` endpoints).
-pub fn RelayEngine::list_announced_namespaces(
-  self : RelayEngine,
-  prefix~ : @wire.TrackNamespace = { parts: [], },
-) -> Array[@wire.TrackNamespace] {
-  let out : Array[@wire.TrackNamespace] = []
-  let push_unique = fn(ns : @wire.TrackNamespace) -> Unit {
-    if !namespace_has_prefix(ns, prefix) {
-      return
-    }
-    for existing in out {
-      if existing == ns {
-        return
-      }
-    }
-    out.push(ns)
-  }
-  for _, tid in self.track_index {
-    if self.tracks.get(tid.key) is Some(hub) &&
-      (hub.publisher_bound || hub.publisher_peer.is_valid()) {
-      push_unique(hub.full_name.track_ns)
-    }
-  }
-  self.ns_trie.each_published_under(prefix, fn(suffix, _peer) {
-    let full_parts : Array[Bytes] = Array(
-      capacity=prefix.parts.length() + suffix.parts.length(),
-    )
-    for p in prefix.parts {
-      full_parts.push(p)
-    }
-    for s in suffix.parts {
-      full_parts.push(s)
-    }
-    push_unique({ parts: full_parts, })
-  })
-  out
-}
-
-///|
-/// Return the latest non-expired cached object `(group_id, object_id, payload)` for `track`
-/// (used by DX `GET /fetch/<ns>/<track>` debugging endpoints).
-pub fn RelayEngine::latest_cached_object(
-  self : RelayEngine,
-  track : @wire.FullTrackName,
-  now_ms~ : UInt64 = 0UL,
-) -> (UInt64, UInt64, Bytes)? {
-  guard self.find_track(track) is Some(tid) else { return None }
-  guard self.tracks.get(tid.key) is Some(hub) else { return None }
-  let mut latest : (UInt64, UInt64, Bytes)? = None
-  ignore(
-    hub.cache.query_range(
-      ResolvedRange::all(),
-      true,
-      fn(o) {
-        if latest is None {
-          latest = Some((o.group_id, o.object_id, o.payload))
-        }
-      },
-      now_ms~,
-    ),
-  )
-  latest
 }

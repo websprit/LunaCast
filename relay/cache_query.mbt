@@ -27,6 +27,7 @@ pub fn TrackCache::insert(self : TrackCache, obj : FastObjectRef) -> Bool {
   if self.mode == Disabled || self.cap_bytes <= 0L {
     return false
   }
+  ignore(self.purge_expired_groups(obj.arrival_ms))
 
   // Handle status-only EndOfGroup / EndOfTrack markers cleanly without fake 0B objects.
   if obj.status != @wire.obj_status_normal {
@@ -237,11 +238,11 @@ pub fn TrackCache::each_latest_keyframe_group(
   on_obj : (CachedObject) -> Unit,
   now_ms~ : UInt64 = 0UL,
 ) -> Int32 {
+  ignore(self.purge_expired_groups(now_ms))
   let n = self.groups.length()
   if n == 0 {
     return 0
   }
-  self.touch()
   let mut idx = n - 1
   while idx >= 0 {
     let g = self.groups.get(idx)
@@ -256,6 +257,7 @@ pub fn TrackCache::each_latest_keyframe_group(
         emitted += 1
       }
       if emitted > 0 {
+        self.touch()
         return emitted
       }
     }
@@ -274,10 +276,10 @@ pub fn TrackCache::query_range(
   on_obj : (CachedObject) -> Unit,
   now_ms~ : UInt64 = 0UL,
 ) -> Int32 {
+  ignore(self.purge_expired_groups(now_ms))
   if self.groups.is_empty() {
     return 0
   }
-  self.touch()
   let mut count = 0
   self.each_group_in_range(range, descending, fn(g) {
     for oi = 0; oi < g.objects.length(); oi = oi + 1 {
@@ -291,6 +293,9 @@ pub fn TrackCache::query_range(
       }
     }
   })
+  if count > 0 {
+    self.touch()
+  }
   count
 }
 
@@ -338,7 +343,7 @@ pub fn TrackCache::encode_fetch_stream(
     )
   }
 
-  self.touch()
+  ignore(self.purge_expired_groups(now_ms))
   // §3.2.1: Always write FETCH_HEADER on valid FETCH, even if 0 objects match.
   @wire.encode_fetch_header(buf, request_id)
   let writer = @wire.FetchWriter::new(descending~)
@@ -354,13 +359,24 @@ pub fn TrackCache::encode_fetch_stream(
   let emit_group = fn(g : GroupBucket) -> Unit raise @wire.WireError {
     let mut last_emitted_oid = 0UL
     let mut group_wrote = 0
+    let mut pending_exp_end : UInt64? = None
     for oi = 0; oi < g.objects.length(); oi = oi + 1 {
       let o = g.objects[oi]
-      if self.is_object_expired(o.arrival_ms, now_ms) {
-        continue
-      }
       if !range.matches(o.group_id, o.object_id) {
         continue
+      }
+      if self.is_object_expired(o.arrival_ms, now_ms) {
+        pending_exp_end = Some(o.object_id)
+        continue
+      }
+      if pending_exp_end is Some(exp_oid) {
+        writer.write_end_of_range(
+          buf,
+          @wire.fetch_end_of_unknown_range,
+          g.group_id,
+          exp_oid,
+        )
+        pending_exp_end = None
       }
       let sg_opt : UInt64? = if o.is_datagram {
         None
@@ -380,9 +396,20 @@ pub fn TrackCache::encode_fetch_stream(
       written += 1
       group_wrote += 1
     }
+    if pending_exp_end is Some(exp_oid) {
+      writer.write_end_of_range(
+        buf,
+        @wire.fetch_end_of_unknown_range,
+        g.group_id,
+        exp_oid,
+      )
+    }
     // Only emit EndOfGroup / EndOfTrack when this group is genuinely complete AND the requested
     // range was NOT clipped before `g.max_known_oid` (prevents false EndOfGroup on partial FETCH).
-    if group_wrote > 0 && g.complete && g.has_max_known {
+    if group_wrote > 0 &&
+      pending_exp_end is None &&
+      g.complete &&
+      g.has_max_known {
       let unclipped_end = !range.has_end ||
         range.end_group > g.group_id ||
         range.end_full_group ||
@@ -478,6 +505,9 @@ pub fn TrackCache::encode_fetch_stream(
         buf, @wire.fetch_end_of_unknown_range, tail_end, end_oid,
       )
     }
+  }
+  if written > 0 {
+    self.touch()
   }
   written
 }

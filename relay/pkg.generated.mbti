@@ -241,6 +241,7 @@ pub fn RelayEngine::handle_fetch(Self, PeerId, UInt64, @wire.FullTrackName, @wir
 pub fn RelayEngine::has_active_subs(Self, @wire.FullTrackName) -> Bool
 pub fn RelayEngine::is_dynamic_groups(Self, TrackId) -> Bool
 pub fn RelayEngine::is_publisher_bound(Self, @wire.FullTrackName) -> Bool
+pub fn RelayEngine::is_track_muted(Self, @wire.FullTrackName) -> Bool
 pub fn RelayEngine::is_upstream_paused(Self, TrackId) -> Bool
 pub fn RelayEngine::latest_cached_object(Self, @wire.FullTrackName, now_ms? : UInt64) -> (UInt64, UInt64, Bytes)?
 pub fn RelayEngine::list_announced_namespaces(Self, prefix? : @wire.TrackNamespace) -> Array[@wire.TrackNamespace]
@@ -261,6 +262,7 @@ pub fn RelayEngine::register_publisher(Self, PeerId, @wire.FullTrackName, UInt64
 pub fn RelayEngine::remove_peer(Self, PeerId, on_upstream? : (UpstreamAction) -> Unit, on_notify? : (NamespaceNotify) -> Unit, on_downstream? : (DownstreamControl) -> Unit) -> Bool
 pub fn RelayEngine::set_subscription_max_tid(Self, PeerId, UInt64, TrackId, Byte) -> Unit
 pub fn RelayEngine::set_subscription_priority(Self, PeerId, UInt64, Byte) -> Bool
+pub fn RelayEngine::set_track_muted(Self, @wire.FullTrackName, Bool) -> Unit
 pub fn RelayEngine::stats(Self) -> RelayStats
 pub fn RelayEngine::subscribe(Self, PeerId, UInt64, @wire.FullTrackName, params? : Array[@wire.MessageParam], now_ms? : UInt64, kind_hint? : TrackKind, on_upstream? : (UpstreamAction) -> Unit) -> SubscribeResult
 pub fn RelayEngine::subscribe_namespace(Self, PeerId, UInt64, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool
@@ -360,6 +362,7 @@ pub fn TrackCache::clear_and_unregister(Self) -> Unit
 pub fn TrackCache::each_latest_keyframe_group(Self, (CachedObject) -> Unit, now_ms? : UInt64) -> Int32
 pub fn TrackCache::encode_fetch_stream(Self, UInt64, @wire.LocationFilter, Bool, @buffer.Buffer, now_ms? : UInt64) -> Int32 raise @wire.WireError
 pub fn TrackCache::group_count(Self) -> Int32
+pub fn TrackCache::has_evicted_in_range(Self, ResolvedRange) -> Bool
 pub fn TrackCache::has_keyframe(Self) -> Bool
 pub fn TrackCache::insert(Self, FastObjectRef) -> Bool
 pub fn TrackCache::is_group_complete(Self, UInt64) -> Bool
@@ -371,6 +374,7 @@ pub fn TrackCache::mark_group_complete(Self, UInt64, ended_track? : Bool) -> Uni
 pub fn TrackCache::max_cache_duration_ms(Self) -> UInt64
 pub fn TrackCache::mode(Self) -> CacheMode
 pub fn TrackCache::new(TrackId, CacheMode, Int32, Int32, GlobalCacheBudget) -> Self
+pub fn TrackCache::purge_expired_groups(Self, UInt64) -> Int32
 pub fn TrackCache::query_range(Self, ResolvedRange, Bool, (CachedObject) -> Unit, now_ms? : UInt64) -> Int32
 pub fn TrackCache::set_max_cache_duration_ms(Self, UInt64) -> Unit
 pub fn TrackCache::track_id(Self) -> TrackId

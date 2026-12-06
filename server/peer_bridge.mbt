@@ -96,6 +96,8 @@ priv struct ActivePeerConn {
   pending_rendezvous : Array[PendingRendezvous]
   published_prefixes : Array[@wire.TrackNamespace]
   published_tracks : Array[@wire.FullTrackName]
+  bwe : @sfu.PeerBandwidthAllocator
+  switcher : @sfu.SimulcastSwitcher
   /// Reusable hot-path scratch buffers avoiding per-wake / per-object allocations.
   deferred_bidi : Array[(UInt64, Bytes, Bool)]
   wt_deferred_bidi : Array[(UInt64, Bytes, Bool)]
@@ -142,6 +144,8 @@ fn ActivePeerConn::new(
     pending_rendezvous: [],
     published_prefixes: [],
     published_tracks: [],
+    bwe: @sfu.PeerBandwidthAllocator::new(),
+    switcher: @sfu.SimulcastSwitcher::new(),
     deferred_bidi: [],
     wt_deferred_bidi: [],
     tx_scratch: Buffer(capacity=4096),

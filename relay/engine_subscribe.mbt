@@ -730,32 +730,35 @@ pub fn RelayEngine::for_each_cached_keyframe(
   }
   let mut count = 0
   ignore(
-    hub.cache.each_latest_keyframe_group(fn(cached) {
-      count += 1
-      let fast_obj : FastObjectRef = {
-        track_id: tid,
-        delivery: if cached.is_datagram {
-          @wire.Datagram
-        } else {
-          @wire.Subgroup
-        },
-        group_id: cached.group_id,
-        subgroup_id: cached.subgroup_id,
-        object_id: cached.object_id,
-        priority: cached.priority,
-        default_priority: false,
-        status: @wire.obj_status_normal,
-        subgroup_first_object: cached.subgroup_first_object,
-        subgroup_end_of_group: false,
-        meta: cached.meta,
-        raw_props: cached.raw_props[:],
-        payload_len: cached.payload.length(),
-        offset: 0,
-        payload: cached.payload[:],
-        arrival_ms: now_ms,
-      }
-      f(fast_obj)
-    }),
+    hub.cache.each_latest_keyframe_group(
+      fn(cached) {
+        count += 1
+        let fast_obj : FastObjectRef = {
+          track_id: tid,
+          delivery: if cached.is_datagram {
+            @wire.Datagram
+          } else {
+            @wire.Subgroup
+          },
+          group_id: cached.group_id,
+          subgroup_id: cached.subgroup_id,
+          object_id: cached.object_id,
+          priority: cached.priority,
+          default_priority: false,
+          status: @wire.obj_status_normal,
+          subgroup_first_object: cached.subgroup_first_object,
+          subgroup_end_of_group: false,
+          meta: cached.meta,
+          raw_props: cached.raw_props[:],
+          payload_len: cached.payload.length(),
+          offset: 0,
+          payload: cached.payload[:],
+          arrival_ms: now_ms,
+        }
+        f(fast_obj)
+      },
+      now_ms~,
+    ),
   )
   count
 }

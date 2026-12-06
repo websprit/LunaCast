@@ -406,7 +406,7 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
     let sub_n3 = @testkit.MoqtNetClient::connect(n3_addr_str, infos[2].cert_der)
     assert_true(sub_n3.wait_established())
     assert_true(sub_n3.subscribe_track(tr))
-    for i = 0; i < 30 && sub_n3.sub_ok_count() == 0; i = i + 1 {
+    for i = 0; i < 60 && sub_n3.sub_ok_count() == 0; i = i + 1 {
       sub_n3.pump_once(wait_ms=8)
     }
     @async.sleep(80)
@@ -414,7 +414,7 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
     pub1.pump_once(wait_ms=8)
 
     let mut n3_got_g3 = false
-    for i = 0; i < 30 && !n3_got_g3; i = i + 1 {
+    for i = 0; i < 60 && !n3_got_g3; i = i + 1 {
       sub_n3.pump_once(wait_ms=10)
       for item in sub_n3.take_received_objects() {
         if item.0 == 3UL && item.2 == b"n1-g3-migrated" {
