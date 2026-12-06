@@ -73,6 +73,40 @@ function cleanupMediaAndSession() {
   }
 }
 
+function createConfiguredDecoder(entry, trackKey) {
+  if (entry.decoder && entry.decoder.state !== "closed") {
+    try {
+      entry.decoder.close();
+    } catch {}
+  }
+  const dec = new VideoDecoder({
+    output: (frame) => {
+      if ($("mRes")) {
+        $("mRes").textContent = `${frame.codedWidth}x${frame.codedHeight}`;
+      }
+      entry.ctx.drawImage(frame, 0, 0, entry.canvas.width, entry.canvas.height);
+      frame.close();
+    },
+    error: (e) => {
+      log(`VideoDecoder (${trackKey}) error: ${e.message}; awaiting next keyframe to recover`);
+      try {
+        if (dec.state !== "closed") dec.close();
+      } catch {}
+      if (remoteDecoders.get(trackKey) === entry && entry.decoder === dec) {
+        entry.needsRebuild = true;
+        entry.awaitingKeyframe = true;
+      }
+    },
+  });
+  // Annex-B H.264 carries inline SPS/PPS on every IDR keyframe so cross-track Simulcast switches
+  // (e.g. 640x360 <-> 320x180) decode seamlessly without out-of-band reconfiguration!
+  dec.configure({ codec: "avc1.42001f" });
+  entry.decoder = dec;
+  entry.needsRebuild = false;
+  entry.awaitingKeyframe = true;
+  return dec;
+}
+
 function getOrCreateRemoteDecoder(trackKey) {
   let entry = remoteDecoders.get(trackKey);
   if (entry) return entry;
@@ -99,20 +133,15 @@ function getOrCreateRemoteDecoder(trackKey) {
     dynamicEl = wrap;
   }
   const ctx = canvas.getContext("2d");
-  const dec = new VideoDecoder({
-    output: (frame) => {
-      if ($("mRes")) {
-        $("mRes").textContent = `${frame.codedWidth}x${frame.codedHeight}`;
-      }
-      ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-      frame.close();
-    },
-    error: (e) => log(`VideoDecoder (${trackKey}) error: ${e.message}`),
-  });
-  // Annex-B H.264 carries inline SPS/PPS on every IDR keyframe so cross-track Simulcast switches
-  // (e.g. 640x360 <-> 320x180) decode seamlessly without out-of-band reconfiguration!
-  dec.configure({ codec: "avc1.42001f" });
-  entry = { decoder: dec, canvas, ctx, dynamicEl };
+  entry = {
+    decoder: null,
+    canvas,
+    ctx,
+    dynamicEl,
+    awaitingKeyframe: true,
+    needsRebuild: true,
+  };
+  createConfiguredDecoder(entry, trackKey);
   remoteDecoders.set(trackKey, entry);
   return entry;
 }
@@ -337,19 +366,43 @@ $("btnConnect").onclick = async () => {
           }
           if (ev.payload.length > 0) {
             const tk = ev.track
-              ? `${(ev.track.ns || []).join("/")}/${ev.track.name || "video"}`
+              ? `${(ev.track.namespace || []).join("/")}/${ev.track.name || "video"}`
               : "default";
             const slot = getOrCreateRemoteDecoder(tk);
-            if (slot && slot.decoder.state === "configured") {
-              try {
-                slot.decoder.decode(
-                  new EncodedVideoChunk({
-                    type: ev.isKeyframe ? "key" : "delta",
-                    timestamp: Number(ev.timestampUs),
-                    data: ev.payload,
-                  }),
-                );
-              } catch {}
+            if (slot) {
+              // Gate initial decode and post-error recovery strictly on an IDR keyframe so
+              // WebCodecs VideoDecoder never receives a leading delta chunk and enters `closed`.
+              if (slot.awaitingKeyframe) {
+                if (!ev.isKeyframe) {
+                  return;
+                }
+                if (
+                  slot.needsRebuild ||
+                  !slot.decoder ||
+                  slot.decoder.state === "closed"
+                ) {
+                  createConfiguredDecoder(slot, tk);
+                }
+                slot.awaitingKeyframe = false;
+              }
+              if (slot.decoder && slot.decoder.state === "configured") {
+                try {
+                  slot.decoder.decode(
+                    new EncodedVideoChunk({
+                      type: ev.isKeyframe ? "key" : "delta",
+                      timestamp: Number(ev.timestampUs),
+                      data: ev.payload,
+                    }),
+                  );
+                } catch (e) {
+                  log(`VideoDecoder (${tk}) decode threw: ${e.message}; awaiting next keyframe`);
+                  try {
+                    if (slot.decoder.state !== "closed") slot.decoder.close();
+                  } catch {}
+                  slot.needsRebuild = true;
+                  slot.awaitingKeyframe = true;
+                }
+              }
             }
           }
         }

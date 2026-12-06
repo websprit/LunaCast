@@ -23,7 +23,7 @@ priv struct SiblingSubSink {
 ///|
 priv struct ActiveL2Pull {
   track : @wire.FullTrackName
-  tcp : @socket.Tcp
+  stop_q : @async.Queue[Unit]
   opened_ms : UInt64
   mut unsub_requested : Bool
 }
@@ -102,6 +102,9 @@ pub struct WorkerRuntime {
   priv rooms : @sfu.RoomManager
   priv dynacast : @sfu.DynacastController
   priv room_speakers : Map[String, @sfu.ActiveSpeakerObserver]
+  priv switcher_watch_by_name : Map[Bytes, Array[ActivePeerConn]]
+  priv switcher_peer_keys : Map[@relay.PeerId, Array[Bytes]]
+  priv switcher_tid_cache : Map[@relay.TrackId, Array[ActivePeerConn]?]
   priv mut last_sfu_tick_ms : UInt64
   priv room_catalog_aliases : Map[String, UInt64]
   priv webhook_queue : @async.Queue[(String, @sfu.WebhookEvent)]
@@ -178,6 +181,9 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     rooms: @sfu.RoomManager::new(),
     dynacast: @sfu.DynacastController::new(),
     room_speakers: Map([]),
+    switcher_watch_by_name: Map([]),
+    switcher_peer_keys: Map([]),
+    switcher_tid_cache: Map([]),
     last_sfu_tick_ms: 0UL,
     room_catalog_aliases: Map([]),
     webhook_queue: @async.Queue(kind=Blocking(internal_queue_cap)),
@@ -664,6 +670,9 @@ fn WorkerRuntime::has_cascade_consumers(
   }
   for _, pc in self.conns {
     if !pc.closed {
+      if pc.switcher.has_pending_track(track) {
+        return true
+      }
       for rv in pc.pending_rendezvous {
         if rv.track == track {
           return true
@@ -703,7 +712,7 @@ fn WorkerRuntime::reap_idle_cascade_pulls(
       now_ms - l2.opened_ms >= 80UL &&
       !self.has_cascade_consumers(l2.track) {
       l2.unsub_requested = true
-      l2.tcp.close()
+      ignore(l2.stop_q.try_put(()) catch { _ => false })
     }
   }
   let idle_l3 : Array[(Bytes, UInt16, @wire.FullTrackName)] = []
@@ -874,6 +883,7 @@ fn WorkerRuntime::cleanup_dead_peer(
       self.dispatch_dynacast_action(dact, now_us)
     }
   }
+  self.clear_peer_switcher_watches(pc.peer_id)
   pc.bwe.clear()
   pc.fail_all_upstream_pulls(self.relay, now_us, find_conn)
   ignore(

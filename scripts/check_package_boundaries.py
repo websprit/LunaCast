@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -99,6 +100,98 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
     "bench/wt_echo": {"driver", "webtransport_h3"},
     "bench/lunacast_bench": {"loc", "moqt/wire", "server", "testkit"},
 }
+
+
+EXCLUDED_SCAN_DIRS = {".git", ".mooncakes", "_build", "target"}
+TIMEOUT_CALL_RE = re.compile(r"\bwith_timeout(?:_opt)?\s*\(")
+QUEUE_GET_CALL_RE = re.compile(r"\.get\s*\(\s*\)")
+STREAM_RECV_CALL_RE = re.compile(r"\.recv\s*\(\s*\)")
+
+
+def strip_mbt_comments_and_strings(text: str) -> str:
+    """Replace // comments, #| raw strings, char and string literals with spaces while keeping line offsets."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "#" and i + 1 < n and text[i + 1] == "|":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "'":
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == "\\" and i < n:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+                elif c == "'" or c == "\n":
+                    break
+        elif ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == "\\" and i < n:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+                elif c == '"':
+                    break
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def check_async_queue_timeout_hygiene(
+    root: pathlib.Path, failures: list[str]
+) -> None:
+    """Forbid `@async.with_timeout[_opt](..., () => q.get())` in production `.mbt` files."""
+    for path in sorted(root.rglob("*.mbt")):
+        rel_parts = path.relative_to(root).parts
+        if any(part in EXCLUDED_SCAN_DIRS for part in rel_parts):
+            continue
+        rel_posix = "/".join(rel_parts)
+        if rel_posix.endswith(("_test.mbt", "_wbtest.mbt")):
+            continue
+        if rel_posix == "server/async_util.mbt":
+            continue
+        cleaned = strip_mbt_comments_and_strings(path.read_text(encoding="utf-8"))
+        for match in TIMEOUT_CALL_RE.finditer(cleaned):
+            start = match.end() - 1  # position of '('
+            depth = 0
+            end = start
+            while end < len(cleaned):
+                if cleaned[end] == "(":
+                    depth += 1
+                elif cleaned[end] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                end += 1
+            call_body = cleaned[start : end + 1]
+            if QUEUE_GET_CALL_RE.search(call_body):
+                line_no = cleaned.count("\n", 0, match.start()) + 1
+                failures.append(
+                    f"{rel_posix}:{line_no}: forbidden `@async.with_timeout[_opt]` wrapping `.get()` "
+                    "(drops messages on timer race; use `queue_get_timeout` from server/async_util.mbt)"
+                )
+            if STREAM_RECV_CALL_RE.search(call_body):
+                line_no = cleaned.count("\n", 0, match.start()) + 1
+                failures.append(
+                    f"{rel_posix}:{line_no}: forbidden `@async.with_timeout[_opt]` wrapping stateful stream `.recv()` "
+                    "(can cancel mid-frame; use a dedicated reader coroutine + `queue_get_timeout`)"
+                )
 
 
 def label(rel: str) -> str:
@@ -229,6 +322,9 @@ def main() -> int:
             failures.append(
                 f"Sans-I/O package {label(pkg)} must not pin supported_targets = \"native\""
             )
+
+    # 5. Verify production `.mbt` code never wraps `@async.Queue::get` in `with_timeout[_opt]`.
+    check_async_queue_timeout_hygiene(root, failures)
 
     if failures:
         print("Package boundary violations detected:", file=sys.stderr)

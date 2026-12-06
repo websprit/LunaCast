@@ -1,0 +1,121 @@
+///|
+/// WebSocket `QMUX-v1` Wire Framing Codec (`server/ws_qmux_wire.mbt`):
+/// - Multiplexes MOQT `draft-23` bidirectional request streams, unidirectional Subgroup/Fetch
+///   data streams, Datagrams, and transport close frames over binary WebSocket messages.
+
+///|
+let max_ws_qmux_frame_bytes : Int32 = 262_144
+
+///|
+pub let qmux_frame_stream_data : Byte = b'\x01'
+
+///|
+pub let qmux_frame_reset_stream : Byte = b'\x02'
+
+///|
+pub let qmux_frame_stop_sending : Byte = b'\x03'
+
+///|
+pub let qmux_frame_datagram : Byte = b'\x04'
+
+///|
+pub let qmux_frame_close : Byte = b'\x05'
+
+///|
+#derive(Eq, Debug)
+pub(all) enum QmuxFrame {
+  StreamData(stream_id~ : UInt64, fin~ : Bool, data~ : Bytes)
+  ResetStream(stream_id~ : UInt64, code~ : UInt64)
+  StopSending(stream_id~ : UInt64, code~ : UInt64)
+  Datagram(data~ : Bytes)
+  Close(code~ : UInt64, reason~ : Bytes)
+}
+
+///|
+priv enum WsRxEvent {
+  Frame(Bytes)
+  TooBig
+  Closed
+}
+
+///|
+pub fn encode_qmux_frame(frame : QmuxFrame) -> Bytes {
+  let buf = Buffer(capacity=64)
+  match frame {
+    StreamData(stream_id~, fin~, data~) => {
+      buf.write_byte(qmux_frame_stream_data)
+      @wire.write_varint(buf, stream_id)
+      buf.write_byte(if fin { b'\x01' } else { b'\x00' })
+      buf.write_bytesview(data[:])
+    }
+    ResetStream(stream_id~, code~) => {
+      buf.write_byte(qmux_frame_reset_stream)
+      @wire.write_varint(buf, stream_id)
+      @wire.write_varint(buf, code)
+    }
+    StopSending(stream_id~, code~) => {
+      buf.write_byte(qmux_frame_stop_sending)
+      @wire.write_varint(buf, stream_id)
+      @wire.write_varint(buf, code)
+    }
+    Datagram(data~) => {
+      buf.write_byte(qmux_frame_datagram)
+      buf.write_bytesview(data[:])
+    }
+    Close(code~, reason~) => {
+      buf.write_byte(qmux_frame_close)
+      @wire.write_varint(buf, code)
+      buf.write_bytesview(reason[:])
+    }
+  }
+  buf.to_bytes()
+}
+
+///|
+pub fn decode_qmux_frame(raw : BytesView) -> QmuxFrame? {
+  if raw.length() == 0 {
+    return None
+  }
+  let kind = raw.unsafe_get(0)
+  let mut off = 1
+  if kind == qmux_frame_stream_data {
+    guard @wire.decode_varint(raw[off:]) is Some((sid, u1)) else { return None }
+    off += u1
+    if off >= raw.length() {
+      return None
+    }
+    let fin = (raw.unsafe_get(off).to_int() & 1) != 0
+    off += 1
+    Some(StreamData(stream_id=sid, fin~, data=raw[off:].to_owned()))
+  } else if kind == qmux_frame_reset_stream {
+    guard @wire.decode_varint(raw[off:]) is Some((sid, u1)) else { return None }
+    off += u1
+    guard @wire.decode_varint(raw[off:]) is Some((code, u2)) else {
+      return None
+    }
+    if off + u2 != raw.length() {
+      return None
+    }
+    Some(ResetStream(stream_id=sid, code~))
+  } else if kind == qmux_frame_stop_sending {
+    guard @wire.decode_varint(raw[off:]) is Some((sid, u1)) else { return None }
+    off += u1
+    guard @wire.decode_varint(raw[off:]) is Some((code, u2)) else {
+      return None
+    }
+    if off + u2 != raw.length() {
+      return None
+    }
+    Some(StopSending(stream_id=sid, code~))
+  } else if kind == qmux_frame_datagram {
+    Some(Datagram(data=raw[off:].to_owned()))
+  } else if kind == qmux_frame_close {
+    guard @wire.decode_varint(raw[off:]) is Some((code, u1)) else {
+      return None
+    }
+    off += u1
+    Some(Close(code~, reason=raw[off:].to_owned()))
+  } else {
+    None
+  }
+}

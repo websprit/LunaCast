@@ -167,15 +167,19 @@ pub struct SimulcastSwitcher {
 }
 pub fn SimulcastSwitcher::active_track(Self, String) -> @wire.FullTrackName?
 pub fn SimulcastSwitcher::clear(Self, DynacastController, UInt64) -> Array[SwitchAction]
+pub fn SimulcastSwitcher::group_count(Self) -> Int32
+pub fn SimulcastSwitcher::has_pending_track(Self, @wire.FullTrackName) -> Bool
 pub fn SimulcastSwitcher::new(cfg? : SwitcherConfig) -> Self
 pub fn SimulcastSwitcher::on_object_meta(Self, String, @wire.FullTrackName, @loc.LocFastMeta, DynacastController, UInt64, group_id? : UInt64, object_id? : UInt64) -> (Bool, Array[SwitchAction])
 pub fn SimulcastSwitcher::on_track_object_meta(Self, @wire.FullTrackName, @loc.LocFastMeta, DynacastController, UInt64, group_id? : UInt64, object_id? : UInt64) -> Array[SwitchAction]
+pub fn SimulcastSwitcher::on_track_object_meta_each(Self, @wire.FullTrackName, @loc.LocFastMeta, DynacastController, UInt64, (SwitchAction) -> Unit, group_id? : UInt64, object_id? : UInt64) -> Unit
 pub fn SimulcastSwitcher::pending_track(Self, String) -> @wire.FullTrackName?
 pub fn SimulcastSwitcher::prune_groups_not_in(Self, Array[String], DynacastController, UInt64) -> Array[SwitchAction]
 pub fn SimulcastSwitcher::remove_group(Self, String, DynacastController, UInt64) -> Array[SwitchAction]
 pub fn SimulcastSwitcher::remove_track(Self, @wire.FullTrackName, DynacastController, UInt64) -> Array[SwitchAction]
 pub fn SimulcastSwitcher::request_switch(Self, String, @wire.FullTrackName, DynacastController, UInt64) -> Array[SwitchAction]
 pub fn SimulcastSwitcher::tick(Self, DynacastController, UInt64) -> Array[SwitchAction]
+pub fn SimulcastSwitcher::watched_tracks(Self) -> Array[@wire.FullTrackName]
 
 #derive(Eq, @debug.Debug)
 pub(all) struct SpeakerPriorityUpdate {

@@ -90,6 +90,44 @@ pub fn SimulcastSwitcher::pending_track(
 }
 
 ///|
+/// Return whether `track` is currently awaited as a pending overlap target in any alt group.
+pub fn SimulcastSwitcher::has_pending_track(
+  self : SimulcastSwitcher,
+  track : @wire.FullTrackName,
+) -> Bool {
+  for _, st in self.groups {
+    match st.pending_track {
+      Some(pt) if pt == track => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+/// Return the number of active alt-group entries currently tracked by this switcher.
+pub fn SimulcastSwitcher::group_count(self : SimulcastSwitcher) -> Int32 {
+  self.groups.length()
+}
+
+///|
+/// Return all active and pending tracks currently tracked across all alt groups (deduplicated).
+pub fn SimulcastSwitcher::watched_tracks(
+  self : SimulcastSwitcher,
+) -> Array[@wire.FullTrackName] {
+  let out : Array[@wire.FullTrackName] = []
+  for _, st in self.groups {
+    if st.current_track is Some(ct) && !out.contains(ct) {
+      out.push(ct)
+    }
+    if st.pending_track is Some(pt) && !out.contains(pt) {
+      out.push(pt)
+    }
+  }
+  out
+}
+
+///|
 fn release_holds(
   st : AltGroupSwitchState,
   dynacast : DynacastController,
@@ -298,8 +336,82 @@ pub fn SimulcastSwitcher::clear(
 }
 
 ///|
-/// Hot-path zero-allocation media hook: directly matches `track` against active/pending groups
-/// without re-resolving room catalogs or string `alt_group` keys on every incoming video object!
+/// Allocation-free hot-path media hook: matches `track` against active/pending groups
+/// and invokes `on_action` directly only when a keyframe-gated cutover fires.
+pub fn SimulcastSwitcher::on_track_object_meta_each(
+  self : SimulcastSwitcher,
+  track : @wire.FullTrackName,
+  meta : @loc.LocFastMeta,
+  dynacast : DynacastController,
+  now_ms : UInt64,
+  on_action : (SwitchAction) -> Unit,
+  group_id~ : UInt64 = 0UL,
+  object_id~ : UInt64 = 0UL,
+) -> Unit {
+  if self.groups.is_empty() {
+    return
+  }
+  let ts_opt = meta.timestamp_us()
+  for _, st in self.groups {
+    match st.current_track {
+      Some(ct) if ct == track => {
+        if ts_opt is Some(ts) {
+          let ts_i = ts.reinterpret_as_int64()
+          if !st.has_current_ts || ts_i > st.current_last_ts_us {
+            st.current_last_ts_us = ts_i
+            st.has_current_ts = true
+          }
+        }
+        continue
+      }
+      _ => ()
+    }
+    match st.pending_track {
+      Some(pt) if pt == track => {
+        let is_kf = if meta.has_video_marking() {
+          meta.is_independent()
+        } else {
+          group_id > 0UL && object_id == 0UL
+        }
+        if is_kf {
+          dynacast.on_keyframe_observed(track)
+          let ts_ok = match (st.has_current_ts, ts_opt) {
+            (true, Some(target_ts)) => {
+              let t_i = target_ts.reinterpret_as_int64()
+              t_i + self.cfg.max_backward_skew_us >= st.current_last_ts_us
+            }
+            _ => true
+          }
+          if ts_ok {
+            let old_tr = st.current_track
+            st.current_track = Some(track)
+            st.pending_track = None
+            if ts_opt is Some(target_ts) {
+              st.current_last_ts_us = target_ts.reinterpret_as_int64()
+              st.has_current_ts = true
+            }
+            on_action(
+              CommitSwitch(
+                alt_group=st.alt_group,
+                old_track=old_tr,
+                new_track=track,
+              ),
+            )
+            let holds : Array[SwitchAction] = []
+            release_holds(st, dynacast, now_ms, holds)
+            for act in holds {
+              on_action(act)
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Convenience wrapper returning emitted `SwitchAction`s as an array.
 pub fn SimulcastSwitcher::on_track_object_meta(
   self : SimulcastSwitcher,
   track : @wire.FullTrackName,
@@ -309,67 +421,17 @@ pub fn SimulcastSwitcher::on_track_object_meta(
   group_id~ : UInt64 = 0UL,
   object_id~ : UInt64 = 0UL,
 ) -> Array[SwitchAction] {
-  if self.groups.is_empty() {
-    return []
-  }
-  let mut out : Array[SwitchAction]? = None
-  let ts_opt = meta.timestamp_us()
-  for _, st in self.groups {
-    if st.current_track == Some(track) {
-      if ts_opt is Some(ts) {
-        let ts_i = ts.reinterpret_as_int64()
-        if !st.has_current_ts || ts_i > st.current_last_ts_us {
-          st.current_last_ts_us = ts_i
-          st.has_current_ts = true
-        }
-      }
-    } else if st.pending_track == Some(track) {
-      let is_kf = if meta.has_video_marking() {
-        meta.is_independent()
-      } else {
-        group_id > 0UL && object_id == 0UL
-      }
-      if is_kf {
-        dynacast.on_keyframe_observed(track)
-        let ts_ok = match (st.has_current_ts, ts_opt) {
-          (true, Some(target_ts)) => {
-            let t_i = target_ts.reinterpret_as_int64()
-            t_i + self.cfg.max_backward_skew_us >= st.current_last_ts_us
-          }
-          _ => true
-        }
-        if ts_ok {
-          let old_tr = st.current_track
-          st.current_track = Some(track)
-          st.pending_track = None
-          if ts_opt is Some(target_ts) {
-            st.current_last_ts_us = target_ts.reinterpret_as_int64()
-            st.has_current_ts = true
-          }
-          let arr = match out {
-            Some(a) => a
-            None => {
-              let a : Array[SwitchAction] = []
-              out = Some(a)
-              a
-            }
-          }
-          arr.push(
-            CommitSwitch(
-              alt_group=st.alt_group,
-              old_track=old_tr,
-              new_track=track,
-            ),
-          )
-          release_holds(st, dynacast, now_ms, arr)
-        }
-      }
-    }
-  }
-  match out {
-    Some(a) => a
-    None => []
-  }
+  let out : Array[SwitchAction] = []
+  self.on_track_object_meta_each(
+    track,
+    meta,
+    dynacast,
+    now_ms,
+    act => out.push(act),
+    group_id~,
+    object_id~,
+  )
+  out
 }
 
 ///|

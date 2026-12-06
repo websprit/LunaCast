@@ -398,3 +398,90 @@ test "SFU RoomManager aggregates MSF catalog, enforces capabilities, Kick revoca
   let pause_acts = dc2.tick(5_000UL)
   assert_true(pause_acts.contains(PauseUpstream(track=l1)))
 }
+
+///|
+test "SimulcastSwitcher: has_pending_track, watched_tracks, group_count, and on_track_object_meta_each" {
+  let dc = @sfu.DynacastController::new()
+  let sw = @sfu.SimulcastSwitcher::new()
+  let tr_hi = mk_tr([b"room", b"r2", b"u"], b"video-720p")
+  let tr_lo = mk_tr([b"room", b"r2", b"u"], b"video-180p")
+  assert_eq(sw.group_count(), 0)
+  assert_false(sw.has_pending_track(tr_lo))
+  assert_true(sw.watched_tracks().is_empty())
+
+  ignore(sw.request_switch("cam", tr_hi, dc, 100UL))
+  assert_eq(sw.group_count(), 1)
+  assert_eq(sw.watched_tracks(), [tr_hi])
+  assert_false(sw.has_pending_track(tr_lo))
+
+  ignore(sw.request_switch("cam", tr_lo, dc, 200UL))
+  assert_true(sw.has_pending_track(tr_lo))
+  assert_false(sw.has_pending_track(tr_hi))
+  assert_eq(sw.watched_tracks().length(), 2)
+
+  // Non-keyframe delta on `tr_lo` emits zero actions via callback hook.
+  let delta_b0 = @loc.frame_marking_byte0(
+    start_of_frame=true,
+    end_of_frame=true,
+    independent=false,
+    discardable=true,
+    base_layer_sync=false,
+    temporal_id=b'\x01',
+  )
+  let delta_meta = try! @loc.LocFastMeta::build(
+    timescale=90_000UL,
+    timestamp=18_000UL,
+    marking=Bytes::from_array([delta_b0])[:],
+  )
+  let mut emitted = 0
+  sw.on_track_object_meta_each(
+    tr_lo,
+    delta_meta,
+    dc,
+    250UL,
+    _ => emitted += 1,
+    group_id=1UL,
+    object_id=1UL,
+  )
+  assert_eq(emitted, 0)
+  assert_true(sw.has_pending_track(tr_lo))
+
+  // Clean IDR keyframe triggers CommitSwitch and clears pending track!
+  let kf_b0 = @loc.frame_marking_byte0(
+    start_of_frame=true,
+    end_of_frame=true,
+    independent=true,
+    discardable=false,
+    base_layer_sync=true,
+    temporal_id=b'\x00',
+  )
+  let kf_meta = try! @loc.LocFastMeta::build(
+    timescale=90_000UL,
+    timestamp=27_000UL,
+    marking=Bytes::from_array([kf_b0])[:],
+  )
+  let mut committed = false
+  sw.on_track_object_meta_each(
+    tr_lo,
+    kf_meta,
+    dc,
+    300UL,
+    act => {
+      if act
+        is CommitSwitch(alt_group="cam", old_track=Some(old_t), new_track=new_t) &&
+        old_t == tr_hi &&
+        new_t == tr_lo {
+        committed = true
+      }
+    },
+    group_id=2UL,
+    object_id=0UL,
+  )
+  assert_true(committed)
+  assert_false(sw.has_pending_track(tr_lo))
+  assert_eq(sw.watched_tracks(), [tr_lo])
+
+  ignore(sw.remove_group("cam", dc, 350UL))
+  assert_eq(sw.group_count(), 0)
+  assert_true(sw.watched_tracks().is_empty())
+}

@@ -268,7 +268,7 @@ async fn resolve_verified_webhook_target(
     return Err("webhook host/IP is forbidden by SSRF protection policy")
   }
   let resolved_opt = Some(@socket.Addr::resolve(host_only, port~)) catch {
-    e => if @async.is_being_cancelled() { raise e } else { None }
+    _ => None
   }
   guard resolved_opt is Some(resolved_addr) else {
     return Err("failed resolving webhook target host")
@@ -369,10 +369,8 @@ async fn WorkerRuntime::apply_track_mute_cluster(
 /// SSRF DNS-rebinding-safe, zero response-body buffering against Gzip Bombs).
 async fn WorkerRuntime::run_webhook_dispatcher(self : WorkerRuntime) -> Unit {
   let sign_key = webhook_signing_key(self.cfg)
-  while !self.stop_flag {
-    let item_opt = @async.with_timeout_opt(50, () => self.webhook_queue.get()) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
-    }
+  while !self.stop_flag && !@async.is_being_cancelled() {
+    let item_opt = queue_get_timeout(self.webhook_queue, 50)
     guard item_opt is Some((url, ev)) else { continue }
     let body_str = ev.to_json().stringify()
     let body_bytes = @cluster.string_to_utf8_bytes(body_str)
@@ -406,7 +404,7 @@ async fn WorkerRuntime::run_webhook_dispatcher(self : WorkerRuntime) -> Unit {
           }
         }
       }) catch {
-        e => if @async.is_being_cancelled() { raise e } else { None }
+        _ => None
       },
     )
   }

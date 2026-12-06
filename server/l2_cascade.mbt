@@ -679,9 +679,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           }
         })
         while !self.stop_flag && sink.active {
-          let f_opt = @async.with_timeout_opt(250, () => tx_q.get()) catch {
-            e => if @async.is_being_cancelled() { raise e } else { None }
-          }
+          let f_opt = queue_get_timeout(tx_q, 250)
           if f_opt is Some(frame_bytes) {
             if frame_bytes.is_empty() {
               break
@@ -841,59 +839,69 @@ async fn WorkerRuntime::pull_track_from_sibling(
   }
   bound_alias = Some(v_alias)
   let opened_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
+  let stop_q : @async.Queue[Unit] = @async.Queue(kind=Blocking(1))
   self.active_l2_pulls[tkey] = {
     track,
-    tcp,
+    stop_q,
     opened_ms,
     unsub_requested: false,
   }
   self.wake_all_rendezvous(ctx, ctx.clock.now_us())
 
   let rx_tracker = @cascade.LoopRxStreamTracker::new()
-  while !self.stop_flag {
-    let f_opt = Some(@cascade.read_loop_frame(tcp)) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
-    }
-    guard f_opt is Some((fhdr, fprops, fpay)) else { break }
-    let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
-    if fhdr.op == @cascade.loop_op_object_slice {
-      if (Some(
-          rx_tracker.decode_to_fast_object(tid, fhdr, fprops, fpay, now_ms),
-        ) catch {
-          _ => None
-        })
-        is Some(fobj) {
-        ignore(self.relay.on_fast_object(fobj, now_ms))
+  @async.with_task_group(pull_grp => {
+    pull_grp.spawn_bg(no_wait=true, () => {
+      ignore(stop_q.get() catch { _ => () })
+      pull_grp.return_immediately(())
+    })
+    while !self.stop_flag {
+      let f_opt = Some(@cascade.read_loop_frame(tcp)) catch {
+        e => if @async.is_being_cancelled() { raise e } else { None }
       }
-    } else if fhdr.op == @cascade.loop_op_subgroup_fin {
-      rx_tracker.clear_subgroup(
-        fhdr.track_slot,
-        fhdr.group_id,
-        fhdr.subgroup_id,
-      )
-      let eog = (fhdr.flags.to_int() & @cascade.loop_flag_sg_eog.to_int()) != 0
-      self.relay.on_subgroup_finished(
-        self.loop_pub_peer,
-        v_alias,
-        fhdr.group_id,
-        eog,
-        subgroup_id=fhdr.subgroup_id.to_uint64(),
-        now_ms~,
-      )
-    } else if fhdr.op == @cascade.loop_op_subgroup_reset {
-      rx_tracker.clear_subgroup(
-        fhdr.track_slot,
-        fhdr.group_id,
-        fhdr.subgroup_id,
-      )
-      self.relay.on_upstream_stream_reset(
-        self.loop_pub_peer,
-        v_alias,
-        fhdr.group_id,
-        fhdr.subgroup_id.to_uint64(),
-      )
+      guard f_opt is Some((fhdr, fprops, fpay)) else { break }
+      let now_us = ctx.clock.now_us()
+      let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+      if fhdr.op == @cascade.loop_op_object_slice {
+        if (Some(
+            rx_tracker.decode_to_fast_object(tid, fhdr, fprops, fpay, now_ms),
+          ) catch {
+            _ => None
+          })
+          is Some(fobj) {
+          self.on_sfu_media_ingested(track, fobj, now_us)
+          ignore(self.relay.on_fast_object(fobj, now_ms))
+        }
+      } else if fhdr.op == @cascade.loop_op_subgroup_fin {
+        rx_tracker.clear_subgroup(
+          fhdr.track_slot,
+          fhdr.group_id,
+          fhdr.subgroup_id,
+        )
+        let eog = (fhdr.flags.to_int() & @cascade.loop_flag_sg_eog.to_int()) !=
+          0
+        self.relay.on_subgroup_finished(
+          self.loop_pub_peer,
+          v_alias,
+          fhdr.group_id,
+          eog,
+          subgroup_id=fhdr.subgroup_id.to_uint64(),
+          now_ms~,
+        )
+      } else if fhdr.op == @cascade.loop_op_subgroup_reset {
+        rx_tracker.clear_subgroup(
+          fhdr.track_slot,
+          fhdr.group_id,
+          fhdr.subgroup_id,
+        )
+        self.relay.on_upstream_stream_reset(
+          self.loop_pub_peer,
+          v_alias,
+          fhdr.group_id,
+          fhdr.subgroup_id.to_uint64(),
+        )
+      }
     }
-  }
+  })
 }
 
 ///|
@@ -904,11 +912,7 @@ async fn WorkerRuntime::run_l2_loop_puller(
   group : @async.TaskGroup[Unit],
 ) -> Unit {
   while !self.stop_flag {
-    let req_opt = @async.with_timeout_opt(100, () => {
-      self.pending_loop_reqs.get()
-    }) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
-    }
+    let req_opt = queue_get_timeout(self.pending_loop_reqs, 100)
     guard req_opt is Some((owner_slot, slot_id, track)) else { continue }
     guard self.lookup_sibling_addr(owner_slot) is Some(addr_str) else {
       ignore(self.loop_pulls.release(track, owner_worker=owner_slot))

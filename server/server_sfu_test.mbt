@@ -40,9 +40,9 @@ async test "Stage C1: Room Admin API publishes virtual MSF catalog, blocks remot
   )
   let hook_url = "http://\{hook_srv.addr}/hook"
   let received_hooks : Array[(String, String)] = []
+  defer hook_srv.close()
 
   @async.with_task_group(group => {
-    defer hook_srv.close()
     group.spawn_bg(no_wait=true, () => {
       hook_srv.run_forever(
         (req, body_reader, conn) => {
@@ -518,5 +518,291 @@ async test "Phase 7: Auto MSF Room Catalog + True Multi-Track altGroup Simulcast
     pub_cli.close()
     sub_cli.close()
     rt.stop()
+  })
+}
+
+///|
+async test "Phase 7: Cross-Worker L2 Cascade Simulcast IDR Cutover survives >250ms overlap wait and reaps old 720p pull" {
+  let hs_secret = b"lunacast-phase7-l2-simulcast-jwt-key!"
+  let cluster_secret = Bytes::make(32, b'\xE1')
+  let cert_seed = Bytes::make(32, b'\xE2')
+  let w0 = @server.WorkerRuntime::new(
+    @server.LunaCastConfig::default().with_overrides(
+      role=Worker,
+      node_id=1,
+      workers=2,
+      worker_slot=b'\x00',
+      listen_udp="127.0.0.1:0",
+      loop_listen_tcp="127.0.0.1:0",
+      cluster_secret~,
+      cert_seed~,
+      auth_jwt_secret=hs_secret,
+      auto_room_catalog=true,
+    ),
+  )
+  let w1 = @server.WorkerRuntime::new(
+    @server.LunaCastConfig::default().with_overrides(
+      role=Worker,
+      node_id=1,
+      workers=2,
+      worker_slot=b'\x01',
+      listen_udp="127.0.0.1:0",
+      loop_listen_tcp="127.0.0.1:0",
+      cluster_secret~,
+      cert_seed~,
+      auth_jwt_secret=hs_secret,
+      auto_room_catalog=true,
+    ),
+  )
+  let mut r0_opt : @server.WorkerReadyInfo? = None
+  let mut r1_opt : @server.WorkerReadyInfo? = None
+
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => w0.run(on_ready=i => r0_opt = Some(i)))
+    group.spawn_bg(no_wait=true, () => w1.run(on_ready=i => r1_opt = Some(i)))
+    while r0_opt is None || r1_opt is None {
+      @async.sleep(2)
+    }
+    let r0 = r0_opt.unwrap()
+    let r1 = r1_opt.unwrap()
+    w0.register_sibling_loop(b'\x01', r1.loop_addr.to_string())
+    w1.register_sibling_loop(b'\x00', r0.loop_addr.to_string())
+
+    let exp_sec = @async.now() / 1000L + 300L
+    let alice_jwt = @cluster.string_to_utf8_bytes(
+      @server.sign_hs256_jwt(
+        @server.build_jwt_claims(
+          subject="alice",
+          root="room/siml2",
+          pub_prefixes=["alice"],
+          sub_prefixes=[""],
+          generation=1L,
+          exp_sec~,
+        ),
+        hs_secret[:],
+      ),
+    )
+    let bob_jwt = @cluster.string_to_utf8_bytes(
+      @server.sign_hs256_jwt(
+        @server.build_jwt_claims(
+          subject="bob",
+          root="room/siml2",
+          pub_prefixes=["bob"],
+          sub_prefixes=[""],
+          max_bitrate_bps=350_000L,
+          generation=1L,
+          exp_sec~,
+        ),
+        hs_secret[:],
+      ),
+    )
+    let alice_auth : @wire.MessageParam = {
+      ptype: @wire.param_authorization_token,
+      value: @wire.LenBytes(
+        @wire.encode_auth_token(UseValue(token_type=0UL, token_value=alice_jwt)),
+      ),
+    }
+    let bob_auth : @wire.MessageParam = {
+      ptype: @wire.param_authorization_token,
+      value: @wire.LenBytes(
+        @wire.encode_auth_token(UseValue(token_type=0UL, token_value=bob_jwt)),
+      ),
+    }
+
+    // Alice publishes 180p + 720p on Worker 0; Bob subscribes on Worker 1!
+    let pub_cli = @testkit.MoqtNetClient::connect(
+      r0.quic_addr.to_string(),
+      r0.cert_der,
+    )
+    let sub_cli = @testkit.MoqtNetClient::connect(
+      r1.quic_addr.to_string(),
+      r1.cert_der,
+    )
+    assert_true(pub_cli.wait_established())
+    assert_true(sub_cli.wait_established())
+
+    let tr_180 = mk_track([b"room", b"siml2", b"alice"], b"video-180p")
+    let tr_720 = mk_track([b"room", b"siml2", b"alice"], b"video-720p")
+    let tr_cat = mk_track([b"lunacast", b"v1", b"room", b"siml2"], b"catalog")
+    assert_true(
+      pub_cli.publish_track_with_props(tr_180, 10UL, [], params=[alice_auth])
+      is Some(_),
+    )
+    assert_true(
+      pub_cli.publish_track_with_props(tr_720, 20UL, [], params=[alice_auth])
+      is Some(_),
+    )
+    for _i = 0; _i < 25 && pub_cli.pub_ok_count() < 2; _i = _i + 1 {
+      pub_cli.pump_once(wait_ms=6)
+    }
+    assert_eq(pub_cli.pub_ok_count(), 2)
+
+    // 1. Bob subscribes to room MSF catalog and `video-720p` on Worker 1 via L2 cascade!
+    let rdv_param : @wire.MessageParam = {
+      ptype: @wire.param_rendezvous_timeout,
+      value: @wire.VarInt(2_000UL),
+    }
+    assert_true(
+      sub_cli.subscribe_track_with_params(tr_cat, [bob_auth, rdv_param])
+      is Some(_),
+    )
+    assert_true(
+      sub_cli.subscribe_track_with_params(tr_720, [bob_auth, rdv_param])
+      is Some(_),
+    )
+    let sub_deadline = @async.now() + 2_500L
+    while sub_cli.sub_ok_count() < 2 && @async.now() < sub_deadline {
+      pub_cli.pump_once(wait_ms=3)
+      sub_cli.pump_once(wait_ms=8)
+      if sub_cli.sub_ok_count() < 2 {
+        @async.sleep(5)
+      }
+    }
+    assert_eq(sub_cli.sub_ok_count(), 2)
+
+    // 2. Deliver initial 720p IDR across L2 so Bob receives it cleanly.
+    let kf_props = mk_kf_props()
+    pub_cli.send_subgroup_object(
+      20UL,
+      1UL,
+      0UL,
+      kf_props[:],
+      b"L2_720P_INIT"[:],
+    )
+    let mut saw_init_720 = false
+    let init_deadline = @async.now() + 1_500L
+    while !saw_init_720 && @async.now() < init_deadline {
+      pub_cli.pump_once(wait_ms=3)
+      sub_cli.pump_once(wait_ms=6)
+      for o in sub_cli.take_received_objects() {
+        if o.2 == b"L2_720P_INIT" {
+          saw_init_720 = true
+        }
+      }
+    }
+    assert_true(saw_init_720)
+
+    // 3. Wait for W1's SFU tick to open the L2 overlap pull for `video-180p` (`active_cascade_pull_count() == 3`),
+    //    then deliberately wait >250ms (far past the 80ms `reap_idle_cascade_pulls` threshold) to prove
+    //    `has_cascade_consumers` protects the pending overlap track from premature reaping!
+    let overlap_deadline = @async.now() + 1_500L
+    while w1.active_cascade_pull_count() < 3 && @async.now() < overlap_deadline {
+      pub_cli.pump_once(wait_ms=3)
+      sub_cli.pump_once(wait_ms=5)
+      @async.sleep(10)
+    }
+    assert_eq(w1.active_cascade_pull_count(), 3)
+
+    let hold_until = @async.now() + 260L
+    while @async.now() < hold_until {
+      pub_cli.pump_once(wait_ms=3)
+      sub_cli.pump_once(wait_ms=5)
+      @async.sleep(15)
+    }
+    // Overlap L2 pull for `video-180p` MUST still be alive after 260ms (>3x the 80ms reap window)!
+    assert_eq(w1.active_cascade_pull_count(), 3)
+
+    // Non-keyframe delta on 180p MUST NOT trigger premature cutover!
+    let delta_b0 = @loc.frame_marking_byte0(
+      start_of_frame=true,
+      end_of_frame=true,
+      independent=false,
+      discardable=true,
+      base_layer_sync=false,
+      temporal_id=b'\x01',
+    )
+    let delta_mark = Bytes::from_array([delta_b0])
+    let delta_buf = Buffer(capacity=16)
+    try! @loc.encode_loc_properties(
+      delta_buf,
+      try! @loc.LocFastMeta::build(
+        timescale=90_000UL,
+        timestamp=18_000UL,
+        marking=delta_mark[:],
+      ),
+    )
+    let delta_props = delta_buf.to_bytes()
+    ignore(sub_cli.take_received_objects())
+    pub_cli.send_subgroup_object(
+      10UL,
+      4UL,
+      1UL,
+      delta_props[:],
+      b"L2_180P_DELTA_BLOCKED"[:],
+    )
+    for _i = 0; _i < 12; _i = _i + 1 {
+      pub_cli.pump_once(wait_ms=3)
+      sub_cli.pump_once(wait_ms=4)
+    }
+    for o in sub_cli.take_received_objects() {
+      assert_true(o.2 != b"L2_180P_DELTA_BLOCKED")
+    }
+
+    // 4. Clean 180p IDR crosses L2 -> triggers `on_sfu_media_ingested` -> atomic `CommitSwitch` on W1!
+    let kf_b0 = @loc.frame_marking_byte0(
+      start_of_frame=true,
+      end_of_frame=true,
+      independent=true,
+      discardable=false,
+      base_layer_sync=true,
+      temporal_id=b'\x00',
+    )
+    let kf_mark = Bytes::from_array([kf_b0])
+    let kf_180_buf = Buffer(capacity=16)
+    try! @loc.encode_loc_properties(
+      kf_180_buf,
+      try! @loc.LocFastMeta::build(
+        timescale=90_000UL,
+        timestamp=27_000UL,
+        marking=kf_mark[:],
+      ),
+    )
+    let kf_180 = kf_180_buf.to_bytes()
+    pub_cli.send_subgroup_object(
+      10UL,
+      5UL,
+      0UL,
+      kf_180[:],
+      b"L2_180P_IDR_CUTOVER"[:],
+    )
+    let mut saw_180_cutover = false
+    let cut_deadline = @async.now() + 1_500L
+    while !saw_180_cutover && @async.now() < cut_deadline {
+      pub_cli.pump_once(wait_ms=3)
+      sub_cli.pump_once(wait_ms=6)
+      for o in sub_cli.take_received_objects() {
+        if o.2 == b"L2_180P_IDR_CUTOVER" {
+          saw_180_cutover = true
+        }
+      }
+    }
+    assert_true(saw_180_cutover)
+
+    // 5. Subsequent 720p frames MUST NOT reach Bob, and W1 MUST reap the idle 720p L2 pull back down to 2!
+    pub_cli.send_subgroup_object(
+      20UL,
+      6UL,
+      0UL,
+      kf_props[:],
+      b"L2_720P_AFTER_CUTOVER_BLOCKED"[:],
+    )
+    let reap_deadline = @async.now() + 1_500L
+    while w1.active_cascade_pull_count() > 2 && @async.now() < reap_deadline {
+      pub_cli.pump_once(wait_ms=3)
+      sub_cli.pump_once(wait_ms=5)
+      for o in sub_cli.take_received_objects() {
+        assert_true(o.2 != b"L2_720P_AFTER_CUTOVER_BLOCKED")
+      }
+      @async.sleep(15)
+    }
+    for o in sub_cli.take_received_objects() {
+      assert_true(o.2 != b"L2_720P_AFTER_CUTOVER_BLOCKED")
+    }
+    assert_eq(w1.active_cascade_pull_count(), 2)
+
+    pub_cli.close()
+    sub_cli.close()
+    w0.stop()
+    w1.stop()
   })
 }

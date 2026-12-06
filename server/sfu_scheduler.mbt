@@ -48,9 +48,76 @@ fn is_screen_share_track_name(name : Bytes) -> Bool {
 }
 
 ///|
+/// Fallback Simulcast `altGroup` discovery from a cached room MSF catalog track
+/// (`lunacast/v1/room/<room_id>/catalog`), enabling cross-worker L2/L3 subscribers on workers
+/// without a local `RoomManager` entry to resolve the full rendition ladder before pulling layers.
+fn WorkerRuntime::resolve_alt_group_from_cached_catalog(
+  self : WorkerRuntime,
+  room_id : String,
+  uid : String,
+  tname : String,
+) -> (String, Array[@sfu.SimulcastLayer])? {
+  let cat_tr = @msf.room_catalog_track(@cluster.string_to_utf8_bytes(room_id)) catch {
+    _ => return None
+  }
+  guard self.relay.latest_cached_object(cat_tr) is Some((_, _, payload)) else {
+    return None
+  }
+  let doc = @msf.decode_catalog_bytes(payload[:]) catch { _ => return None }
+  guard doc is @msf.Independent(cat) else { return None }
+  let target_ns_str = "room/\{room_id}/\{uid}"
+  let mut matched_alt : Int64? = None
+  for tr in cat.tracks() {
+    if tr.track_ns() == Some(target_ns_str) && tr.name() == tname {
+      if tr.get_number("altGroup") is Some(ag_num) {
+        matched_alt = Some(ag_num.to_int64())
+      }
+      break
+    }
+  }
+  guard matched_alt is Some(alt_id) else { return None }
+  let ns_wire = @msf.namespace_from_string(target_ns_str) catch {
+    _ => return None
+  }
+  let layers : Array[@sfu.SimulcastLayer] = []
+  for tr in cat.tracks() {
+    if tr.track_ns() == Some(target_ns_str) &&
+      tr.get_number("altGroup") is Some(ag_num) &&
+      ag_num.to_int64() == alt_id {
+      let tr_wire = tr.to_wire_track(ns_wire) catch { _ => continue }
+      let br = match tr.get_number("bitrate") {
+        Some(v) if v > 0.0 => v.to_int64()
+        _ => @sfu.infer_simulcast_video_profile(tr.name()).0
+      }
+      layers.push({
+        layer_id: tr.name(),
+        track: tr_wire,
+        bitrate_bps: br,
+        max_tid: b'\x07',
+      })
+    }
+  }
+  if layers.length() < 2 {
+    return None
+  }
+  for i = 1; i < layers.length(); i = i + 1 {
+    let cur = layers[i]
+    let mut j = i - 1
+    while j >= 0 && layers[j].bitrate_bps > cur.bitrate_bps {
+      layers[j + 1] = layers[j]
+      j -= 1
+    }
+    layers[j + 1] = cur
+  }
+  Some(("\{target_ns_str}#alt\{alt_id}", layers))
+}
+
+///|
 /// Resolve the canonical `alt_group` key and sorted `Array[@sfu.SimulcastLayer]` (`low -> high`
 /// bitrate) for `track`:
 /// 1. Prefers explicit MSF `altGroup` renditions registered in `self.rooms` (`RoomManager`);
+/// 1b. Falls back to the cached room MSF catalog (`lunacast/v1/room/<room_id>/catalog`) pulled
+///     over L2/L3 cascade so sibling workers discover full Simulcast ladders automatically;
 /// 2. Falls back to zero-config discovery of sibling video renditions published under the same
 ///    `room/<room_id>/<uid>` namespace (e.g. `video-180p` + `video-720p`);
 /// 3. Falls back to single-track temporal SVC layers (`base` TID 0 / `full` TID 7) when only one
@@ -63,6 +130,10 @@ fn WorkerRuntime::resolve_simulcast_demand_layers(
   let is_scr = is_screen_share_track_name(track.name)
   if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) {
     if self.rooms.resolve_alt_group_layers(room_id, uid, tname)
+      is Some((ag, cat_layers)) {
+      return (ag, cat_layers)
+    }
+    if self.resolve_alt_group_from_cached_catalog(room_id, uid, tname)
       is Some((ag, cat_layers)) {
       return (ag, cat_layers)
     }
@@ -290,6 +361,61 @@ fn WorkerRuntime::on_sfu_track_published(
 }
 
 ///|
+/// Remove `peer_id` from the per-track `SimulcastSwitcher` watch index and invalidate the
+/// `TrackId` fast-path cache. Called only on control-plane state changes and peer disconnects.
+fn WorkerRuntime::clear_peer_switcher_watches(
+  self : WorkerRuntime,
+  peer_id : @relay.PeerId,
+) -> Unit {
+  guard self.switcher_peer_keys.get(peer_id) is Some(old_keys) else { return }
+  for k in old_keys {
+    if self.switcher_watch_by_name.get(k) is Some(arr) {
+      let mut i = 0
+      while i < arr.length() {
+        if arr[i].peer_id == peer_id {
+          ignore(arr.remove(i))
+        } else {
+          i += 1
+        }
+      }
+      if arr.is_empty() {
+        self.switcher_watch_by_name.remove(k)
+      }
+    }
+  }
+  self.switcher_peer_keys.remove(peer_id)
+  self.switcher_tid_cache.clear()
+}
+
+///|
+/// Synchronize the per-track `SimulcastSwitcher` watch index for `pc` after any control-plane
+/// switch request, cutover commit, overlap abort, or track removal.
+fn WorkerRuntime::sync_peer_switcher_watches(
+  self : WorkerRuntime,
+  pc : ActivePeerConn,
+) -> Unit {
+  self.clear_peer_switcher_watches(pc.peer_id)
+  if pc.closed {
+    return
+  }
+  let tracks = pc.switcher.watched_tracks()
+  if tracks.is_empty() {
+    return
+  }
+  let keys : Array[Bytes] = Array(capacity=tracks.length())
+  for tr in tracks {
+    let k = @relay.encode_track_key(tr)
+    keys.push(k)
+    match self.switcher_watch_by_name.get(k) {
+      Some(arr) => arr.push(pc)
+      None => self.switcher_watch_by_name[k] = [pc]
+    }
+  }
+  self.switcher_peer_keys[pc.peer_id] = keys
+  self.switcher_tid_cache.clear()
+}
+
+///|
 /// Clean up SFU controller state when a local track is unpublished.
 fn WorkerRuntime::on_sfu_track_unpublished(
   self : WorkerRuntime,
@@ -303,9 +429,16 @@ fn WorkerRuntime::on_sfu_track_unpublished(
   self.dynacast.remove_track(track)
   for _, pc in self.conns {
     pc.bwe.remove_group(ag)
-    ignore(pc.switcher.remove_group(ag, self.dynacast, now_ms))
-    ignore(pc.switcher.remove_track(track, self.dynacast, now_ms))
+    let before_groups = pc.switcher.group_count()
+    let r1 = pc.switcher.remove_group(ag, self.dynacast, now_ms)
+    let r2 = pc.switcher.remove_track(track, self.dynacast, now_ms)
+    if !r1.is_empty() ||
+      !r2.is_empty() ||
+      pc.switcher.group_count() != before_groups {
+      self.sync_peer_switcher_watches(pc)
+    }
   }
+  self.switcher_tid_cache.clear()
   if self.cfg.auto_room_catalog {
     if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) &&
       (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
@@ -372,22 +505,51 @@ fn WorkerRuntime::on_sfu_media_ingested(
   if is_kf {
     self.dynacast.on_keyframe_observed(track)
   }
-  // Zero-allocation hot path: directly match `track` against active/pending SimulcastSwitcher
-  // entries without decoding UTF-8 or scanning `RelayEngine` track tables per video frame!
-  for _, pc in self.conns {
+  // O(1) TrackId-indexed zero-allocation hot path: skips all unrelated connections completely
+  // and invokes `on_track_object_meta_each` with zero heap allocations on steady-state frames.
+  if self.switcher_watch_by_name.is_empty() {
+    return
+  }
+  let watchers = match self.switcher_tid_cache.get(fobj.track_id) {
+    Some(w) => w
+    None => {
+      if self.switcher_tid_cache.length() >= 4096 {
+        self.switcher_tid_cache.clear()
+      }
+      let w = self.switcher_watch_by_name.get(@relay.encode_track_key(track))
+      self.switcher_tid_cache[fobj.track_id] = w
+      w
+    }
+  }
+  guard watchers is Some(pcs) else { return }
+  let mut mutated_peers : Array[ActivePeerConn]? = None
+  for pc in pcs {
     if pc.closed {
       continue
     }
-    let sacts = pc.switcher.on_track_object_meta(
+    let mut peer_mutated = false
+    pc.switcher.on_track_object_meta_each(
       track,
       fobj.meta,
       self.dynacast,
       now_ms,
+      sact => {
+        peer_mutated = true
+        self.apply_peer_switch_action(pc, sact, now_us)
+      },
       group_id=fobj.group_id,
       object_id=fobj.object_id,
     )
-    for sact in sacts {
-      self.apply_peer_switch_action(pc, sact, now_us)
+    if peer_mutated {
+      match mutated_peers {
+        Some(mp) => mp.push(pc)
+        None => mutated_peers = Some([pc])
+      }
+    }
+  }
+  if mutated_peers is Some(mp) {
+    for pc in mp {
+      self.sync_peer_switcher_watches(pc)
     }
   }
 }
@@ -499,9 +661,15 @@ fn WorkerRuntime::tick_sfu_controllers(
         ui_idx += 1
       }
     }
+    let mut switcher_dirty = false
+    let groups_before_prune = pc.switcher.group_count()
     for
       sact in pc.switcher.prune_groups_not_in(active_ags, self.dynacast, now_ms) {
+      switcher_dirty = true
       self.apply_peer_switch_action(pc, sact, now_us, ctx=Some(ctx))
+    }
+    if pc.switcher.group_count() != groups_before_prune {
+      switcher_dirty = true
     }
     let allocs = pc.bwe.allocate(cong, audio_reserved, demands, now_ms)
     for alloc in allocs {
@@ -517,13 +685,20 @@ fn WorkerRuntime::tick_sfu_controllers(
           // Seed `SimulcastSwitcher`'s initial active track to the currently bound track first so
           // any subsequent transition to a different `target_track` uses true overlap keyframe gating!
           if pc.switcher.active_track(ag) is None {
-            ignore(
-              pc.switcher.request_switch(ag, cur_sub_tr, self.dynacast, now_ms),
+            let init_acts = pc.switcher.request_switch(
+              ag,
+              cur_sub_tr,
+              self.dynacast,
+              now_ms,
             )
+            if !init_acts.is_empty() {
+              switcher_dirty = true
+            }
           }
           if alloc.target_track is Some(ttr) {
             for
               sact in pc.switcher.request_switch(ag, ttr, self.dynacast, now_ms) {
+              switcher_dirty = true
               self.apply_peer_switch_action(pc, sact, now_us, ctx=Some(ctx))
             }
           }
@@ -532,7 +707,11 @@ fn WorkerRuntime::tick_sfu_controllers(
       }
     }
     for sact in pc.switcher.tick(self.dynacast, now_ms) {
+      switcher_dirty = true
       self.apply_peer_switch_action(pc, sact, now_us, ctx=Some(ctx))
+    }
+    if switcher_dirty {
+      self.sync_peer_switcher_watches(pc)
     }
   }
 }

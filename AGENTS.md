@@ -21,7 +21,7 @@ Top-level packages follow a strict four-layer dependency DAG enforced by [`scrip
    - `driver/` — `moonquic` + `moontls` UDP server, deterministic P-256 / mTLS certs, 16B HMAC proxy return path
    - `cluster/` — `ClusterDirectory` trait (`directory.mbt`, `types.mbt`, `etcd.mbt`, `redis.mbt`, `gossip.mbt`)
    - `cascade/` — Level-1 CID UDP router, Level-2 32B HMAC Loopback TCP cascade (`loop_{frame,stream}.mbt`), Level-3 Raw QUIC mTLS mesh client
-   - `server/` — Unified node runtime (`config{,_parse}.mbt`, `auth.mbt`, `token_cli.mbt`, `worker_{node,loop}.mbt`, `peer_{bridge,control,subscribe,upstream}.mbt`, `ws_qmux.mbt`, `sfu_{runtime,scheduler}.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `admin_http.mbt`, `supervisor.mbt`)
+   - `server/` — Unified node runtime (`async_util.mbt`, `config{,_parse}.mbt`, `auth.mbt`, `token_cli.mbt`, `worker_{node,loop}.mbt`, `peer_{bridge,control,subscribe,upstream}.mbt`, `ws_qmux{,_wire}.mbt`, `sfu_{runtime,scheduler}.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `admin_http.mbt`, `supervisor.mbt`)
 3. **Production Executable**:
    - `cmd/lunacast/` — Unified single binary (`--role=standalone|router|worker`). Never pull `testkit` or `bench/*` into its transitive production dependency closure.
 4. **Test Harness, Benchmarks & eBPF**:
@@ -35,7 +35,8 @@ Top-level packages follow a strict four-layer dependency DAG enforced by [`scrip
 - **Keep files focused**: Avoid letting single implementation files grow past ~1,000 lines; split cohesive concerns across sibling files within the same package (`etcd.mbt`/`redis.mbt`/`gossip.mbt`, `peer_bridge.mbt`/`peer_control.mbt`, etc.) without fragmenting hot-path packages unnecessarily.
 - **Avoid macOS `sockaddr_in.sin_len` pitfalls**: Never compare `@socket.Addr` with raw `==` (macOS `recvfrom` populates `sin_len` differently from `Addr::parse`). Use `driver.addr_eq` / `gossip_addr_eq`.
 - **Preserve MOQT subgroup causal ordering**: Always invoke `on_subgroup_header` synchronously before `on_object` when feeding unidirectional streams into `MoqtSession`.
-- **Cancellation & error hygiene**: Never swallow `@async` cancellations; re-raise when `@async.is_being_cancelled()` is true, and prefer `defer` over catch-and-rethrow (`[0092] fragile_catch_all`).
+- **Cancellation & error hygiene**: In `moonbitlang/async`, cancellation bypasses `catch` automatically — never re-raise ordinary I/O errors inside `catch` when `@async.is_being_cancelled()` is true (doing so turns graceful teardown resets into `TaskGroup` failures); instead check `!@async.is_being_cancelled()` in loop conditions and prefer `defer` over catch-and-rethrow. Never call `Tcp::close()` from another coroutine to interrupt a blocked reader (`IoHandle::close()` detaches the fd without waking `Waiting` readers); use cooperative cancellation via a stop queue + `TaskGroup::return_immediately`.
+- **Lossless async queue & stream timeouts**: Never wrap `@async.Queue::get()` or stateful stream `ws.recv()` directly in `@async.with_timeout` / `@async.with_timeout_opt` (timer expiration races with `Queue::try_put` point-to-point handoff and silently drops items, or cancels WebSocket frame reads mid-frame). Always use `queue_get_timeout` in `server/async_util.mbt` and dedicated reader coroutines for stateful stream transports (enforced by `scripts/check_package_boundaries.py`).
 - **Dual-language docs parity**: Keep `docs/architecture.md` and `docs/architecture.zh-CN.md` strictly synchronized in content and line count (`wc -l`).
 
 ## Required Verification Before Commit

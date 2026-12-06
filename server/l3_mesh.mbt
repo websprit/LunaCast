@@ -221,11 +221,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
     }
     // Drain immediate namespace announcements.
     while true {
-      let ns_opt = @async.with_timeout_opt(20, () => {
-        ctx.pending_ns_announces.get()
-      }) catch {
-        e => if @async.is_being_cancelled() { raise e } else { None }
-      }
+      let ns_opt = queue_get_timeout(ctx.pending_ns_announces, 20)
       guard ns_opt is Some(ns) else { break }
       if encode_ns_body(ns) is Some(nb) {
         self.broadcast_to_siblings(@cascade.loop_op_pub_ns, nb[:])
@@ -577,6 +573,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     self.close_sibling_sinks_for_track(tr)
   }
   let on_ingested = fn(tr : @wire.FullTrackName, fobj : @relay.FastObjectRef) {
+    self.on_sfu_media_ingested(tr, fobj, ctx.clock.now_us())
     self.push_to_sibling_sinks(tr, fobj)
   }
   let on_sg_fin = fn(
@@ -713,11 +710,7 @@ async fn WorkerRuntime::run_l3_mesh_puller(
         ignore(uq.try_put(u_track) catch { _ => false })
       }
     }
-    let mreq_opt = @async.with_timeout_opt(40, () => {
-      self.pending_mesh_reqs.get()
-    }) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
-    }
+    let mreq_opt = queue_get_timeout(self.pending_mesh_reqs, 40)
     guard mreq_opt is Some((origin_node, mesh_ep, hop_count, track)) else {
       continue
     }

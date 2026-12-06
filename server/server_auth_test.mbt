@@ -503,4 +503,59 @@ test "Phase 7: lunacast token CLI mints HS256 & EdDSA room JWTs, bans plaintext 
     )
     is Unauthorized(_),
   )
+
+  // 4. Custom `--root` mode MUST default to read-only (deny publish, allow subscribe) unless
+  //    `--pub=...` or `--can-publish=true` is explicitly supplied!
+  guard @server.mint_room_jwt_from_args(
+      ["--sub=viewer", "--root=room"][:],
+      now_sec=1_700_000_000L,
+      hs256_secret=hs_secret,
+    )
+    is Ok((ro_tok, _, false)) else {
+    fail("expected custom --root read-only token minting to succeed")
+  }
+  let ro_bytes = @cluster.string_to_utf8_bytes(ro_tok)
+  assert_true(
+    v_hs.authorize(
+      SubscribeTrack,
+      { parts: [b"room", b"demo", b"alice"], },
+      [(0UL, ro_bytes)],
+      [],
+      now_sec=1_700_000_050L,
+      track_name=b"video-720p",
+    )
+    is Allowed(_),
+  )
+  assert_true(
+    v_hs.authorize(
+      PublishTrack,
+      { parts: [b"room", b"demo", b"viewer"], },
+      [(0UL, ro_bytes)],
+      [],
+      now_sec=1_700_000_050L,
+      track_name=b"video",
+    )
+    is Unauthorized(_),
+  )
+  // Explicit `--can-publish=true` in `--root` mode opens publish under the root.
+  guard @server.mint_room_jwt_from_args(
+      ["--sub=broadcaster", "--root=room/live", "--can-publish=true"][:],
+      now_sec=1_700_000_000L,
+      hs256_secret=hs_secret,
+    )
+    is Ok((rw_tok, _, false)) else {
+    fail("expected custom --root --can-publish=true token minting to succeed")
+  }
+  let rw_bytes = @cluster.string_to_utf8_bytes(rw_tok)
+  assert_true(
+    v_hs.authorize(
+      PublishTrack,
+      { parts: [b"room", b"live", b"broadcaster"], },
+      [(0UL, rw_bytes)],
+      [],
+      now_sec=1_700_000_050L,
+      track_name=b"video",
+    )
+    is Allowed(_),
+  )
 }
