@@ -7,9 +7,11 @@
 ///    MOQT `draft-23` `REQUEST_UPDATE(PAUSED=0/1, NEW_GROUP_REQUEST=0)` onto upstream `PubTrack`
 ///    bidirectional streams with 0ms wakeups, exponential IDR seeding, and 4s sleep debounce.
 /// 3. `PeerBandwidthAllocator` + `SimulcastSwitcher` (per subscriber connection): samples live QUIC
-///    `Session.sender` congestion every 100ms (`sample_quic_congestion`), runs horizontal water-fill
-///    allocation reserving audio first, enforces `set_subscription_max_tid` on `PeerPacer`, and
-///    drives keyframe-gated Simulcast layer transitions.
+///    `Session.sender` congestion every 100ms (`sample_quic_congestion`), resolves multi-track MSF
+///    `altGroup` renditions (both explicit room catalog `altGroup` and zero-config sibling video
+///    renditions under `room/<id>/<uid>`), runs horizontal water-fill allocation reserving audio
+///    first, enforces `set_subscription_max_tid`, and executes atomic zero-black-screen cross-track
+///    cutovers on clean IDR keyframes via `RelayEngine::rebind_subscription_track`.
 
 ///|
 let sfu_tick_interval_ms : UInt64 = 100UL
@@ -46,10 +48,64 @@ fn is_screen_share_track_name(name : Bytes) -> Bool {
 }
 
 ///|
-fn default_alt_group_key(track : @wire.FullTrackName) -> String {
+/// Resolve the canonical `alt_group` key and sorted `Array[@sfu.SimulcastLayer]` (`low -> high`
+/// bitrate) for `track`:
+/// 1. Prefers explicit MSF `altGroup` renditions registered in `self.rooms` (`RoomManager`);
+/// 2. Falls back to zero-config discovery of sibling video renditions published under the same
+///    `room/<room_id>/<uid>` namespace (e.g. `video-180p` + `video-720p`);
+/// 3. Falls back to single-track temporal SVC layers (`base` TID 0 / `full` TID 7) when only one
+///    video rendition exists.
+fn WorkerRuntime::resolve_simulcast_demand_layers(
+  self : WorkerRuntime,
+  track : @wire.FullTrackName,
+) -> (String, Array[@sfu.SimulcastLayer]) {
+  let tname = @cluster.decode_utf8_strict(track.name[:]) catch { _ => "video" }
+  let is_scr = is_screen_share_track_name(track.name)
+  if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) {
+    if self.rooms.resolve_alt_group_layers(room_id, uid, tname)
+      is Some((ag, cat_layers)) {
+      return (ag, cat_layers)
+    }
+    let sibs = self.relay.list_published_tracks_in_namespace(track.track_ns)
+    let cands : Array[@sfu.SimulcastLayer] = []
+    for sib in sibs {
+      if is_audio_track_name(sib.name) ||
+        is_screen_share_track_name(sib.name) != is_scr {
+        continue
+      }
+      let sname = @cluster.decode_utf8_strict(sib.name[:]) catch {
+        _ => continue
+      }
+      let (br, _, _, _) = @sfu.infer_simulcast_video_profile(sname)
+      cands.push({
+        layer_id: sname,
+        track: sib,
+        bitrate_bps: br,
+        max_tid: b'\x07',
+      })
+    }
+    if cands.length() >= 2 {
+      for i = 1; i < cands.length(); i = i + 1 {
+        let cur = cands[i]
+        let mut j = i - 1
+        while j >= 0 && cands[j].bitrate_bps > cur.bitrate_bps {
+          cands[j + 1] = cands[j]
+          j -= 1
+        }
+        cands[j + 1] = cur
+      }
+      let alt_id = if is_scr { 2 } else { 1 }
+      return ("room/\{room_id}/\{uid}#alt\{alt_id}", cands)
+    }
+  }
   let ns_s = format_namespace_slash(track.track_ns)
-  let name_s = @cluster.decode_utf8_strict(track.name[:]) catch { _ => "track" }
-  "\{ns_s}/\{name_s}"
+  (
+    "\{ns_s}/\{tname}",
+    [
+      { layer_id: "base", track, bitrate_bps: 400_000L, max_tid: b'\x00', },
+      { layer_id: "full", track, bitrate_bps: 1_200_000L, max_tid: b'\x07', },
+    ],
+  )
 }
 
 ///|
@@ -119,12 +175,65 @@ fn WorkerRuntime::dispatch_dynacast_action(
 }
 
 ///|
-/// Register a newly published local track with room `ActiveSpeakerObserver` & `DynacastController`.
+/// Handle a `SwitchAction` produced by `pc.switcher` during overlap setup, keyframe cutover, or tick.
+fn WorkerRuntime::apply_peer_switch_action(
+  self : WorkerRuntime,
+  pc : ActivePeerConn,
+  sact : @sfu.SwitchAction,
+  now_us : Int64,
+  ctx~ : WorkerRunCtx? = None,
+) -> Unit {
+  match sact {
+    @sfu.Dynacast(dact) => self.dispatch_dynacast_action(dact, now_us)
+    @sfu.OverlapSubscribe(target_track~, ..) => {
+      if ctx is Some(c) && self.relay.find_track(target_track) is None {
+        ignore(self.handle_sub_miss(c, target_track))
+      }
+      // Request an immediate IDR keyframe on the target layer so cutover completes rapidly.
+      self.dispatch_dynacast_action(
+        @sfu.SeedKeyframe(track=target_track, attempt=0),
+        now_us,
+      )
+    }
+    @sfu.CommitSwitch(old_track=Some(old_tr), new_track~, ..) =>
+      if old_tr != new_track && old_tr.track_ns == new_track.track_ns {
+        let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+        let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
+        let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
+          dispatch_upstream_action(uact, now_us, now_ms, find_conn)
+        }
+        for entry in pc.req_streams {
+          if entry.1 is SubSubscribe(req_id) &&
+            self.relay.subscription_track(pc.peer_id, req_id) == Some(old_tr) {
+            ignore(
+              self.relay.rebind_subscription_track(
+                pc.peer_id,
+                req_id,
+                new_track,
+                on_upstream=handle_upstream,
+              ),
+            )
+            break
+          }
+        }
+      }
+    @sfu.CommitSwitch(old_track=None, ..) | @sfu.AbortOverlap(..) => ()
+  }
+}
+
+///|
+/// Register a newly published local track with room `ActiveSpeakerObserver`, `DynacastController`,
+/// and (when `--auto-room-catalog` is enabled) synthesize the room's MSF catalog automatically.
 fn WorkerRuntime::on_sfu_track_published(
   self : WorkerRuntime,
+  peer_id : @relay.PeerId,
   track : @wire.FullTrackName,
   now_us : Int64,
+  ctx~ : WorkerRunCtx? = None,
 ) -> Unit {
+  if is_system_reserved_namespace(track.track_ns) {
+    return
+  }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) {
     let obs = match self.room_speakers.get(room_id) {
@@ -137,6 +246,41 @@ fn WorkerRuntime::on_sfu_track_published(
     }
     if !is_audio_track_name(track.name) {
       obs.bind_participant_video(uid, Some(track))
+    }
+    if self.cfg.auto_room_catalog {
+      if (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
+        is Some(tname) {
+        let (caps, gen) : (@sfu.ParticipantCapabilities, Int64) = match
+          self.peer_auth_claims(peer_id) {
+          Some(cl) =>
+            (
+              {
+                can_publish_sources: cl.can_publish_sources,
+                hidden: cl.hidden,
+                recorder: cl.recorder,
+                is_admin: false,
+              },
+              cl.generation,
+            )
+          None => (@sfu.ParticipantCapabilities::standard(), 1L)
+        }
+        if self.rooms.auto_register_published_track(
+            room_id,
+            uid,
+            tname,
+            caps,
+            now_ms,
+            token_generation=gen,
+          )
+          is Some(upd) {
+          self.publish_room_catalog_update(upd, now_ms)
+          self.enqueue_pending_room_webhooks()
+          if ctx is Some(c) {
+            self.notify_local_publish(c, upd.catalog_track.track_ns)
+            self.wake_all_rendezvous(c, now_us)
+          }
+        }
+      }
     }
   }
   let sub_cnt = self.relay.active_unpaused_subscribers(track)
@@ -152,11 +296,26 @@ fn WorkerRuntime::on_sfu_track_unpublished(
   track : @wire.FullTrackName,
   now_ms : UInt64,
 ) -> Unit {
+  if is_system_reserved_namespace(track.track_ns) {
+    return
+  }
+  let (ag, _) = self.resolve_simulcast_demand_layers(track)
   self.dynacast.remove_track(track)
-  let ag = default_alt_group_key(track)
   for _, pc in self.conns {
     pc.bwe.remove_group(ag)
     ignore(pc.switcher.remove_group(ag, self.dynacast, now_ms))
+    ignore(pc.switcher.remove_track(track, self.dynacast, now_ms))
+  }
+  if self.cfg.auto_room_catalog {
+    if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) &&
+      (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
+      is Some(tname) {
+      if self.rooms.auto_unregister_published_track(room_id, uid, tname, now_ms)
+        is Some(upd) {
+        self.publish_room_catalog_update(upd, now_ms)
+        self.enqueue_pending_room_webhooks()
+      }
+    }
   }
 }
 
@@ -178,8 +337,9 @@ fn WorkerRuntime::on_sfu_participant_removed(
 }
 
 ///|
-/// Fast-path media ingestion hook: feeds audio levels to `ActiveSpeakerObserver` and keyframe
-/// observations to `DynacastController` + subscriber `SimulcastSwitcher`s.
+/// Fast-path media ingestion hook (invoked right BEFORE `RelayEngine::dispatch_object_piece`):
+/// feeds audio levels to `ActiveSpeakerObserver` and drives atomic IDR-gated `SimulcastSwitcher`
+/// cutovers so the triggering keyframe itself is fanned out onto the rebound subscriber!
 fn WorkerRuntime::on_sfu_media_ingested(
   self : WorkerRuntime,
   track : @wire.FullTrackName,
@@ -212,27 +372,22 @@ fn WorkerRuntime::on_sfu_media_ingested(
   if is_kf {
     self.dynacast.on_keyframe_observed(track)
   }
-  let ag = default_alt_group_key(track)
+  // Zero-allocation hot path: directly match `track` against active/pending SimulcastSwitcher
+  // entries without decoding UTF-8 or scanning `RelayEngine` track tables per video frame!
   for _, pc in self.conns {
     if pc.closed {
       continue
     }
-    if pc.switcher.active_track(ag) is Some(_) ||
-      pc.switcher.pending_track(ag) is Some(_) {
-      let (_, sacts) = pc.switcher.on_object_meta(
-        ag,
-        track,
-        fobj.meta,
-        self.dynacast,
-        now_ms,
-        group_id=fobj.group_id,
-        object_id=fobj.object_id,
-      )
-      for sact in sacts {
-        if sact is @sfu.Dynacast(dact) {
-          self.dispatch_dynacast_action(dact, now_us)
-        }
-      }
+    let sacts = pc.switcher.on_track_object_meta(
+      track,
+      fobj.meta,
+      self.dynacast,
+      now_ms,
+      group_id=fobj.group_id,
+      object_id=fobj.object_id,
+    )
+    for sact in sacts {
+      self.apply_peer_switch_action(pc, sact, now_us)
     }
   }
 }
@@ -241,6 +396,7 @@ fn WorkerRuntime::on_sfu_media_ingested(
 /// Execute the 100ms SFU control plane tick across rooms, publishers, and downstream subscribers.
 fn WorkerRuntime::tick_sfu_controllers(
   self : WorkerRuntime,
+  ctx : WorkerRunCtx,
   now_us : Int64,
 ) -> Unit {
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
@@ -304,7 +460,10 @@ fn WorkerRuntime::tick_sfu_controllers(
     let cong = sample_quic_congestion(sess, jwt_rate_cap_bps=pc.max_bitrate_bps)
     let mut audio_reserved = 0L
     let demands : Array[@sfu.VideoTrackDemand] = []
-    let sub_Lookup : Array[(String, UInt64, @relay.TrackId)] = []
+    let active_ags : Array[String] = []
+    let sub_lookup : Array[
+      (String, UInt64, @relay.TrackId, @wire.FullTrackName),
+    ] = []
     let mut ui_idx = 0
     for entry in pc.req_streams {
       if entry.1 is SubSubscribe(req_id) &&
@@ -322,36 +481,32 @@ fn WorkerRuntime::tick_sfu_controllers(
           Some((rid, uid)) => (uid, self.dominant_speaker(rid) == Some(uid))
           None => ("", false)
         }
-        let ag = default_alt_group_key(sub_tr)
+        let (ag, layers) = self.resolve_simulcast_demand_layers(sub_tr)
+        // Deduplicate if a subscriber manually subscribed to multiple renditions of the same altGroup.
+        if active_ags.contains(ag) {
+          continue
+        }
+        active_ags.push(ag)
         demands.push({
           alt_group: ag,
           participant_id: part_id,
           is_active_speaker: is_dom,
           is_screen_share: is_screen_share_track_name(sub_tr.name),
           ui_priority: ui_idx,
-          layers: [
-            {
-              layer_id: "base",
-              track: sub_tr,
-              bitrate_bps: 400_000L,
-              max_tid: b'\x00',
-            },
-            {
-              layer_id: "full",
-              track: sub_tr,
-              bitrate_bps: 1_200_000L,
-              max_tid: b'\x07',
-            },
-          ],
+          layers,
         })
-        sub_Lookup.push((ag, req_id, tid))
+        sub_lookup.push((ag, req_id, tid, sub_tr))
         ui_idx += 1
       }
     }
+    for
+      sact in pc.switcher.prune_groups_not_in(active_ags, self.dynacast, now_ms) {
+      self.apply_peer_switch_action(pc, sact, now_us, ctx=Some(ctx))
+    }
     let allocs = pc.bwe.allocate(cong, audio_reserved, demands, now_ms)
     for alloc in allocs {
-      for item in sub_Lookup {
-        let (ag, req_id, tid) = item
+      for item in sub_lookup {
+        let (ag, req_id, tid, cur_sub_tr) = item
         if ag == alloc.alt_group {
           self.relay.set_subscription_max_tid(
             pc.peer_id,
@@ -359,12 +514,17 @@ fn WorkerRuntime::tick_sfu_controllers(
             tid,
             alloc.max_tid,
           )
+          // Seed `SimulcastSwitcher`'s initial active track to the currently bound track first so
+          // any subsequent transition to a different `target_track` uses true overlap keyframe gating!
+          if pc.switcher.active_track(ag) is None {
+            ignore(
+              pc.switcher.request_switch(ag, cur_sub_tr, self.dynacast, now_ms),
+            )
+          }
           if alloc.target_track is Some(ttr) {
             for
               sact in pc.switcher.request_switch(ag, ttr, self.dynacast, now_ms) {
-              if sact is @sfu.Dynacast(dact) {
-                self.dispatch_dynacast_action(dact, now_us)
-              }
+              self.apply_peer_switch_action(pc, sact, now_us, ctx=Some(ctx))
             }
           }
           break
@@ -372,9 +532,7 @@ fn WorkerRuntime::tick_sfu_controllers(
       }
     }
     for sact in pc.switcher.tick(self.dynacast, now_ms) {
-      if sact is @sfu.Dynacast(dact) {
-        self.dispatch_dynacast_action(dact, now_us)
-      }
+      self.apply_peer_switch_action(pc, sact, now_us, ctx=Some(ctx))
     }
   }
 }

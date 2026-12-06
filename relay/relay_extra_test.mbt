@@ -1002,3 +1002,66 @@ test "Stage A2: PeerPacer cross-track L2 respects priority (never kills speaker)
   assert_eq(ttl_cache.purge_expired_groups(500UL), 1)
   assert_eq(ttl_budget.total_bytes(), 0L)
 }
+
+///|
+test "Phase 7: rebind_subscription_track enforces same-namespace confinement and emits upstream switch actions" {
+  let eng = @relay.RelayEngine::new()
+  let up_peer = eng.add_peer().unwrap()
+  let sub_peer = eng.add_peer().unwrap()
+  let ns_a : @wire.TrackNamespace = { parts: [b"room", b"r1", b"alice"], }
+  let ns_b : @wire.TrackNamespace = { parts: [b"room", b"r2", b"eve"], }
+  let tr_720 : @wire.FullTrackName = { track_ns: ns_a, name: b"video-720p", }
+  let tr_180 : @wire.FullTrackName = { track_ns: ns_a, name: b"video-180p", }
+  let tr_other_room : @wire.FullTrackName = { track_ns: ns_b, name: b"video", }
+
+  assert_true(eng.publish_namespace(up_peer, ns_a, _ => ()))
+  assert_true(eng.publish_namespace(up_peer, ns_b, _ => ()))
+  // Seed `tr_180` & `tr_other_room` as namespace-backed upstream tracks (not locally bound).
+  let sub_probe = eng.add_peer().unwrap()
+  assert_true(
+    eng.subscribe(sub_probe, 10UL, tr_180, params=[
+      { ptype: @wire.param_paused, value: @wire.U8(b'\x01'), },
+    ])
+    is Ok(..),
+  )
+  assert_true(
+    eng.subscribe(sub_probe, 11UL, tr_other_room, params=[
+      { ptype: @wire.param_paused, value: @wire.U8(b'\x01'), },
+    ])
+    is Ok(..),
+  )
+
+  // Subscribes `sub_peer` to `tr_720` (opens upstream pull on `tr_720`).
+  let mut init_sub_up = 0
+  assert_true(
+    eng.subscribe(sub_peer, 1UL, tr_720, on_upstream=act => {
+      if act is SubscribeUpstream(track~, ..) && track == tr_720 {
+        init_sub_up += 1
+      }
+    })
+    is Ok(..),
+  )
+  assert_eq(init_sub_up, 1)
+
+  // B3: Cross-namespace rebind (`room/r1/alice` -> `room/r2/eve`) MUST be rejected!
+  assert_false(eng.rebind_subscription_track(sub_peer, 1UL, tr_other_room))
+  assert_eq(eng.subscription_track(sub_peer, 1UL), Some(tr_720))
+
+  // B2: Same-namespace rebind (`tr_720` -> `tr_180`) MUST emit BOTH `UnsubscribeUpstream(tr_720)`
+  // and `SubscribeUpstream(tr_180)`!
+  let mut saw_unsub_720 = false
+  let mut saw_sub_180 = false
+  assert_true(
+    eng.rebind_subscription_track(sub_peer, 1UL, tr_180, on_upstream=act => {
+      match act {
+        UnsubscribeUpstream(track~, ..) if track == tr_720 =>
+          saw_unsub_720 = true
+        SubscribeUpstream(track~, ..) if track == tr_180 => saw_sub_180 = true
+        _ => ()
+      }
+    }),
+  )
+  assert_true(saw_unsub_720)
+  assert_true(saw_sub_180)
+  assert_eq(eng.subscription_track(sub_peer, 1UL), Some(tr_180))
+}

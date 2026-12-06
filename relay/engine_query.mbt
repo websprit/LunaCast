@@ -103,3 +103,129 @@ pub fn RelayEngine::latest_cached_object(
   )
   latest
 }
+
+///|
+/// List all currently bound or upstream-active tracks published under exact `track_ns`.
+pub fn RelayEngine::list_published_tracks_in_namespace(
+  self : RelayEngine,
+  track_ns : @wire.TrackNamespace,
+) -> Array[@wire.FullTrackName] {
+  let out : Array[@wire.FullTrackName] = []
+  for _, tid in self.track_index {
+    if self.tracks.get(tid.key) is Some(hub) &&
+      (hub.publisher_bound || hub.publisher_peer.is_valid()) &&
+      hub.full_name.track_ns == track_ns {
+      out.push(hub.full_name)
+    }
+  }
+  out
+}
+
+///|
+/// Atomically rebind an existing downstream subscription `(peer, req_id)` to a sibling rendition
+/// `target_track` (e.g. during an MSF `altGroup` Simulcast layer switch on an IDR keyframe):
+/// - Preserves the subscriber's original `req_id` and `tx_alias` (zero control-stream churn!)
+/// - Resets any open Subgroup streams from the old rendition (`DELIVERY_TIMEOUT`) and carries
+///   forward `opened_streams` onto the new `SubKey` for exact `PUBLISH_DONE` accounting
+/// - Resets `range` to `ResolvedRange::all()` so independent rendition `group_id` sequences pass
+pub fn RelayEngine::rebind_subscription_track(
+  self : RelayEngine,
+  peer : PeerId,
+  req_id : UInt64,
+  target_track : @wire.FullTrackName,
+  on_upstream~ : (UpstreamAction) -> Unit = fn(_) { () },
+) -> Bool {
+  if is_forbidden_relay_namespace(target_track.track_ns) {
+    return false
+  }
+  guard self.peers.get(peer.key) is Some(sub_peer) else { return false }
+  let mut ref_idx = -1
+  for i = 0; i < sub_peer.subs.length(); i = i + 1 {
+    if sub_peer.subs[i].req_id == req_id {
+      ref_idx = i
+      break
+    }
+  }
+  if ref_idx < 0 {
+    return false
+  }
+  let old_tid = sub_peer.subs[ref_idx].track_id
+  guard self.find_track(target_track) is Some(new_tid) else { return false }
+  if old_tid == new_tid {
+    return true
+  }
+  guard self.tracks.get(old_tid.key) is Some(old_hub) else { return false }
+  guard self.tracks.get(new_tid.key) is Some(new_hub) else { return false }
+  // Defense-in-depth: Simulcast rebinding MUST stay strictly within the original track namespace
+  // so an altGroup catalog misconfiguration can NEVER cross room/JWT authorization boundaries!
+  if old_hub.full_name.track_ns != new_hub.full_name.track_ns {
+    return false
+  }
+
+  let mut binding_opt : SubBinding? = None
+  for i = 0; i < old_hub.subs.length(); i = i + 1 {
+    if old_hub.subs[i].peer_id == peer && old_hub.subs[i].req_id == req_id {
+      let b = old_hub.subs.remove(i)
+      if b.staged_head < b.staged_replays.length() {
+        b.staged_replays.clear()
+        b.staged_head = 0
+        if sub_peer.staged_replay_subs > 0 {
+          sub_peer.staged_replay_subs -= 1
+        }
+      }
+      binding_opt = Some(b)
+      break
+    }
+  }
+  guard binding_opt is Some(binding) else { return false }
+
+  let prior_opened = sub_peer.pacer.clear_subscription(
+    { req_id, track: old_tid, },
+    code=@wire.reset_delivery_timeout,
+  )
+  sub_peer.pacer.carry_opened_streams({ req_id, track: new_tid, }, prior_opened)
+
+  binding.raw_filter = {
+    filter_type: @wire.loc_filter_none,
+    start_group: 0UL,
+    start_object: 0UL,
+    end_group_delta: 0UL,
+    end_object: 0UL,
+  }
+  binding.range = ResolvedRange::all()
+  new_hub.subs.push(binding)
+  sub_peer.subs[ref_idx] = { req_id, track_id: new_tid, }
+
+  // Release old upstream pull if no active unpaused subscribers remain on `old_hub`.
+  let mut old_has_active = false
+  for i = 0; i < old_hub.subs.length(); i = i + 1 {
+    if !old_hub.subs[i].paused {
+      old_has_active = true
+      break
+    }
+  }
+  if !old_has_active && old_hub.upstream_subscribed {
+    old_hub.upstream_subscribed = false
+    if old_hub.publisher_peer.is_valid() {
+      on_upstream(
+        UnsubscribeUpstream(
+          peer=old_hub.publisher_peer,
+          track_id=old_tid,
+          track=old_hub.full_name,
+        ),
+      )
+    }
+  }
+  if !binding.paused {
+    ignore(
+      self.sync_upstream_subscription(
+        new_tid,
+        new_hub,
+        peer,
+        binding.raw_filter,
+        on_upstream,
+      ),
+    )
+  }
+  true
+}

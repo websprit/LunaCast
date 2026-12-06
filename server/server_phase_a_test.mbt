@@ -223,11 +223,12 @@ async test "Stage A3: L2 sibling ACK forwards Track Properties and publisher sto
     // Subscribe on Worker 1 (with rendezvous wait so L2 `PubNs` broadcast never races under CI load)
     // -> L2 pulls from Worker 0 and MUST forward `tprops`!
     assert_true(sub_cli.subscribe_track(track, rendezvous_timeout_ms=2_000UL))
-    for _i = 0; _i < 120 && sub_cli.sub_ok_count() == 0; _i = _i + 1 {
-      sub_cli.pump_once(wait_ms=8)
+    let sub_deadline = @async.now() + 2_000L
+    while sub_cli.sub_ok_count() == 0 && @async.now() < sub_deadline {
+      sub_cli.pump_once(wait_ms=10)
       pub_cli.pump_once(wait_ms=2)
-      if _i % 8 == 7 && sub_cli.sub_ok_count() == 0 {
-        @async.sleep(5)
+      if sub_cli.sub_ok_count() == 0 {
+        @async.sleep(10)
       }
     }
     assert_eq(sub_cli.sub_ok_count(), 1)
@@ -236,9 +237,13 @@ async test "Stage A3: L2 sibling ACK forwards Track Properties and publisher sto
     // Publisher ends track via `PUBLISH_DONE` -> Worker 0 closes sibling sink -> Worker 1 delivers
     // `PUBLISH_DONE` to downstream subscriber with zero zombie pull left behind!
     assert_true(pub_cli.send_publish_done(pub_bsid))
-    for _i = 0; _i < 90 && sub_cli.publish_done_count() == 0; _i = _i + 1 {
-      pub_cli.pump_once(wait_ms=4)
-      sub_cli.pump_once(wait_ms=8)
+    let done_deadline = @async.now() + 2_000L
+    while sub_cli.publish_done_count() == 0 && @async.now() < done_deadline {
+      pub_cli.pump_once(wait_ms=5)
+      sub_cli.pump_once(wait_ms=10)
+      if sub_cli.publish_done_count() == 0 {
+        @async.sleep(10)
+      }
     }
     assert_eq(sub_cli.publish_done_count(), 1)
     assert_eq(w1.active_cascade_pull_count(), 0)

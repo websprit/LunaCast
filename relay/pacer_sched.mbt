@@ -907,3 +907,17 @@ pub fn PeerPacer::drain(
   }
   emitted
 }
+
+///|
+/// Carry forward accumulated `opened_streams` onto a newly rebound `SubKey` during a seamless
+/// Simulcast `altGroup` track switch so `PUBLISH_DONE(stream_count)` stays exact (§9.9).
+pub fn PeerPacer::carry_opened_streams(
+  self : PeerPacer,
+  sub : SubKey,
+  prior_opened : UInt64,
+) -> Unit {
+  if prior_opened > 0UL {
+    let wm = self.get_or_add_watermark(sub)
+    wm.opened_streams += prior_opened
+  }
+}

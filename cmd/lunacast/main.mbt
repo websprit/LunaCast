@@ -25,6 +25,20 @@ async fn main {
   @signal.set_global_cancellation_signals([SIGINT, SIGTERM])
   let raw_args = @env.args()
   let exe_path = if raw_args.length() > 0 { raw_args[0] } else { "lunacast" }
+  if raw_args.length() >= 2 && raw_args[1] == "token" {
+    match @server.run_token_subcommand(raw_args[2:]) {
+      Ok(out) => {
+        println(out)
+        return
+      }
+      Err(msg) => {
+        println(
+          "[LunaCast] token error: \{msg}\nRun 'lunacast token --help' for usage.",
+        )
+        @env.exit(1)
+      }
+    }
+  }
   for i = 1; i < raw_args.length(); i = i + 1 {
     let a = raw_args[i]
     if a == "--help" || a == "-h" {

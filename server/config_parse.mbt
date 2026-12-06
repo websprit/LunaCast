@@ -187,6 +187,7 @@ pub fn parse_cli_args(
   let mut auth_required_root = base.auth_required_root
   let mut webhook_secret = base.webhook_secret
   let mut webhook_secret_file = base.webhook_secret_file
+  let mut auto_room_catalog = base.auto_room_catalog
 
   // 1. Ingest configuration & secrets from environment variables (never CLI argv).
   if @env.get_env_var("LUNACAST_NODE_ID") is Some(nid_env) &&
@@ -293,6 +294,11 @@ pub fn parse_cli_args(
     }
   }
 
+  if @env.get_env_var("LUNACAST_AUTO_ROOM_CATALOG") is Some(env_arc) &&
+    !env_arc.is_empty() {
+    auto_room_catalog = env_arc == "true" || env_arc == "1"
+  }
+
   // 2. Parse CLI flags (`args[0]` program name skipped when invoked from `@env.args()`).
   let start_idx = if args.length() > 0 && !args[0].has_prefix("--") {
     1
@@ -311,6 +317,10 @@ pub fn parse_cli_args(
     }
     if arg == "--node-id-from-hostname" || arg == "--node-id-from-hostname=true" {
       node_id_from_host = true
+      continue
+    }
+    if arg == "--auto-room-catalog" || arg == "--auto-room-catalog=true" {
+      auto_room_catalog = true
       continue
     }
     if !arg.has_prefix("--") {
@@ -477,6 +487,8 @@ pub fn parse_cli_args(
         require_origin = val == "true" || val == "1"
         require_origin_explicit = true
       }
+      "auto-room-catalog" => auto_room_catalog = val == "true" || val == "1"
+      "auth-required-root" => auth_required_root = val.to_owned()
       _ => return Err("unknown flag: --\{key}")
     }
   }
@@ -536,6 +548,7 @@ pub fn parse_cli_args(
     webhook_secret,
     webhook_secret_file,
     allow_private_webhooks: false,
+    auto_room_catalog,
   })
 }
 
@@ -706,12 +719,16 @@ pub fn cli_usage_text() -> String {
   "  --admin-http=<ip:port>            Authenticated HTTP admin/metrics bind address\n" +
   "  --ws-listen=<ip:port>             Dedicated WebSocket QMUX-v1 bind address\n" +
   "  --enable-debug-http=true|false    Toggle DX /announced & /fetch endpoints\n" +
+  "  --auto-room-catalog=true|false    Auto-synthesize room MSF catalog on PUBLISH\n" +
+  "  --auth-required-root=<prefix>     Enforce scoped JWT root confinement prefix\n" +
   "  --cluster=standalone|etcd|redis|gossip\n" +
   "  --cluster-endpoints=<ep1,ep2,...> Directory endpoints or gossip seed peers\n" +
   "  --allowed-origins=<o1,o2,...>     WebTransport/HTTP Origin allowlist\n" +
   "  --high-throughput                 Enable benchmark QUIC flow-control profile\n" +
   "  -h, --help                        Print this help message and exit\n" +
-  "  -V, --version                     Print version string and exit"
+  "  -V, --version                     Print version string and exit\n\n" +
+  "Subcommands:\n" +
+  "  lunacast token [OPTIONS]          Mint an HS256 / EdDSA room JWT (run 'lunacast token --help')"
 }
 
 ///|

@@ -609,7 +609,12 @@ async fn handle_ws_qmux_session(
                         (stream_id, PubTrack(track, track_alias)),
                       )
                       ignore(moqt.respond_ok(stream_id))
-                      rt.on_sfu_track_published(track, cur_us)
+                      rt.on_sfu_track_published(
+                        peer_id,
+                        track,
+                        cur_us,
+                        ctx=Some(ctx),
+                      )
                       rt.notify_local_publish(ctx, track.track_ns)
                     } else {
                       ignore(

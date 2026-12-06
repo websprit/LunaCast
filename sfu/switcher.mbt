@@ -296,3 +296,132 @@ pub fn SimulcastSwitcher::clear(
   }
   out
 }
+
+///|
+/// Hot-path zero-allocation media hook: directly matches `track` against active/pending groups
+/// without re-resolving room catalogs or string `alt_group` keys on every incoming video object!
+pub fn SimulcastSwitcher::on_track_object_meta(
+  self : SimulcastSwitcher,
+  track : @wire.FullTrackName,
+  meta : @loc.LocFastMeta,
+  dynacast : DynacastController,
+  now_ms : UInt64,
+  group_id~ : UInt64 = 0UL,
+  object_id~ : UInt64 = 0UL,
+) -> Array[SwitchAction] {
+  if self.groups.is_empty() {
+    return []
+  }
+  let mut out : Array[SwitchAction]? = None
+  let ts_opt = meta.timestamp_us()
+  for _, st in self.groups {
+    if st.current_track == Some(track) {
+      if ts_opt is Some(ts) {
+        let ts_i = ts.reinterpret_as_int64()
+        if !st.has_current_ts || ts_i > st.current_last_ts_us {
+          st.current_last_ts_us = ts_i
+          st.has_current_ts = true
+        }
+      }
+    } else if st.pending_track == Some(track) {
+      let is_kf = if meta.has_video_marking() {
+        meta.is_independent()
+      } else {
+        group_id > 0UL && object_id == 0UL
+      }
+      if is_kf {
+        dynacast.on_keyframe_observed(track)
+        let ts_ok = match (st.has_current_ts, ts_opt) {
+          (true, Some(target_ts)) => {
+            let t_i = target_ts.reinterpret_as_int64()
+            t_i + self.cfg.max_backward_skew_us >= st.current_last_ts_us
+          }
+          _ => true
+        }
+        if ts_ok {
+          let old_tr = st.current_track
+          st.current_track = Some(track)
+          st.pending_track = None
+          if ts_opt is Some(target_ts) {
+            st.current_last_ts_us = target_ts.reinterpret_as_int64()
+            st.has_current_ts = true
+          }
+          let arr = match out {
+            Some(a) => a
+            None => {
+              let a : Array[SwitchAction] = []
+              out = Some(a)
+              a
+            }
+          }
+          arr.push(
+            CommitSwitch(
+              alt_group=st.alt_group,
+              old_track=old_tr,
+              new_track=track,
+            ),
+          )
+          release_holds(st, dynacast, now_ms, arr)
+        }
+      }
+    }
+  }
+  match out {
+    Some(a) => a
+    None => []
+  }
+}
+
+///|
+/// Remove any group currently tracking `track` (as active or pending), releasing Dynacast holds
+/// even if the logical `alt_group` key drifted after catalog updates.
+pub fn SimulcastSwitcher::remove_track(
+  self : SimulcastSwitcher,
+  track : @wire.FullTrackName,
+  dynacast : DynacastController,
+  now_ms : UInt64,
+) -> Array[SwitchAction] {
+  if self.groups.is_empty() {
+    return []
+  }
+  let victim_keys : Array[String] = []
+  for k, st in self.groups {
+    if st.current_track == Some(track) || st.pending_track == Some(track) {
+      victim_keys.push(k)
+    }
+  }
+  let out : Array[SwitchAction] = []
+  for k in victim_keys {
+    for act in self.remove_group(k, dynacast, now_ms) {
+      out.push(act)
+    }
+  }
+  out
+}
+
+///|
+/// Prune stale `alt_group` entries absent from `active_groups` (e.g. when a group key migrates
+/// from single-track fallback to explicit `#altN`), guaranteeing zero Dynacast hold leaks.
+pub fn SimulcastSwitcher::prune_groups_not_in(
+  self : SimulcastSwitcher,
+  active_groups : Array[String],
+  dynacast : DynacastController,
+  now_ms : UInt64,
+) -> Array[SwitchAction] {
+  if self.groups.is_empty() {
+    return []
+  }
+  let stale : Array[String] = []
+  for k, _ in self.groups {
+    if !active_groups.contains(k) {
+      stale.push(k)
+    }
+  }
+  let out : Array[SwitchAction] = []
+  for k in stale {
+    for act in self.remove_group(k, dynacast, now_ms) {
+      out.push(act)
+    }
+  }
+  out
+}

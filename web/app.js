@@ -4,10 +4,25 @@ const $ = (id) => document.getElementById(id);
 const logEl = $("log");
 let activeSession = null;
 let localStream = null;
-let encoder = null;
-let decoder = null;
+let synthTimer = null;
+let encoders = [];
+// Per-remote-track isolated WebCodecs VideoDecoders so concurrent publishers never corrupt each other!
+const remoteDecoders = new Map();
 let rxFrames = 0;
 const subscribedTrackKeys = new Set();
+const subscribedAltGroups = new Set();
+
+// Populate fields from URL query parameters (`?wt=...&admin=...&room=...&uid=...&jwt=...&pub=...`).
+(function initFromQuery() {
+  const q = new URLSearchParams(location.search);
+  if (q.get("wt")) $("wtUrl").value = q.get("wt");
+  if (q.get("admin")) $("adminUrl").value = q.get("admin");
+  if (q.get("mode")) $("transportMode").value = q.get("mode");
+  if (q.get("pub")) $("publishMode").value = q.get("pub");
+  if (q.get("room")) $("roomId").value = q.get("room");
+  if (q.get("uid")) $("uid").value = q.get("uid");
+  if (q.get("jwt")) $("jwt").value = q.get("jwt");
+})();
 
 function log(msg) {
   const ts = new Date().toISOString().slice(11, 23);
@@ -22,6 +37,11 @@ function setStatus(text, ok = false) {
 
 function cleanupMediaAndSession() {
   subscribedTrackKeys.clear();
+  subscribedAltGroups.clear();
+  if (synthTimer) {
+    clearInterval(synthTimer);
+    synthTimer = null;
+  }
   if (activeSession) {
     activeSession.close();
     activeSession = null;
@@ -33,89 +53,180 @@ function cleanupMediaAndSession() {
   if ($("localVideo")) {
     $("localVideo").srcObject = null;
   }
-  if (encoder) {
+  for (const item of encoders) {
     try {
-      if (encoder.state !== "closed") encoder.close();
+      if (item && item.enc && item.enc.state !== "closed") item.enc.close();
     } catch {}
-    encoder = null;
   }
-  if (decoder) {
+  encoders = [];
+  for (const entry of remoteDecoders.values()) {
     try {
-      if (decoder.state !== "closed") decoder.close();
+      if (entry.decoder && entry.decoder.state !== "closed") entry.decoder.close();
     } catch {}
-    decoder = null;
+    if (entry.dynamicEl && entry.dynamicEl.parentNode) {
+      entry.dynamicEl.parentNode.removeChild(entry.dynamicEl);
+    }
+  }
+  remoteDecoders.clear();
+  if ($("remotePlaceholder")) {
+    $("remotePlaceholder").style.display = "";
   }
 }
 
-function initRemoteDecoder() {
+function getOrCreateRemoteDecoder(trackKey) {
+  let entry = remoteDecoders.get(trackKey);
+  if (entry) return entry;
   if (typeof VideoDecoder === "undefined") {
     log("WebCodecs VideoDecoder unavailable in this browser");
     return null;
   }
-  const ctx = $("remoteCanvas").getContext("2d");
+  let canvas = $("remoteCanvas");
+  let dynamicEl = null;
+  if (remoteDecoders.size === 0 && canvas) {
+    const lbl = $("remotePlaceholder")?.querySelector("label");
+    if (lbl) lbl.textContent = `Remote: ${trackKey}`;
+  } else {
+    const wrap = document.createElement("div");
+    const lbl = document.createElement("label");
+    lbl.style.marginTop = "0";
+    lbl.textContent = `Remote: ${trackKey}`;
+    canvas = document.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = 360;
+    wrap.appendChild(lbl);
+    wrap.appendChild(canvas);
+    $("remoteStage")?.appendChild(wrap);
+    dynamicEl = wrap;
+  }
+  const ctx = canvas.getContext("2d");
   const dec = new VideoDecoder({
     output: (frame) => {
-      ctx.drawImage(frame, 0, 0, $("remoteCanvas").width, $("remoteCanvas").height);
+      if ($("mRes")) {
+        $("mRes").textContent = `${frame.codedWidth}x${frame.codedHeight}`;
+      }
+      ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
       frame.close();
     },
-    error: (e) => log(`VideoDecoder error: ${e.message}`),
+    error: (e) => log(`VideoDecoder (${trackKey}) error: ${e.message}`),
   });
-  // Annex-B H.264 stream carries inline SPS/PPS on IDR keyframes without out-of-band description.
+  // Annex-B H.264 carries inline SPS/PPS on every IDR keyframe so cross-track Simulcast switches
+  // (e.g. 640x360 <-> 320x180) decode seamlessly without out-of-band reconfiguration!
   dec.configure({ codec: "avc1.42001f" });
-  return dec;
+  entry = { decoder: dec, canvas, ctx, dynamicEl };
+  remoteDecoders.set(trackKey, entry);
+  return entry;
 }
 
-async function startLocalPublish(session, roomId, uid) {
-  if (!navigator.mediaDevices || typeof VideoEncoder === "undefined") {
-    log("Camera or WebCodecs VideoEncoder unavailable; staying in receive-only mode");
+function createSyntheticVideoStream(uid) {
+  const c = document.createElement("canvas");
+  c.width = 640;
+  c.height = 360;
+  const ctx = c.getContext("2d");
+  let tick = 0;
+  synthTimer = setInterval(() => {
+    tick += 1;
+    const hue = (tick * 4) % 360;
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.fillStyle = `hsl(${hue}, 75%, 55%)`;
+    const barX = (tick * 8) % (c.width - 120);
+    ctx.fillRect(barX, 60, 120, 180);
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "bold 28px ui-monospace, monospace";
+    ctx.fillText(`LunaCast · ${uid}`, 28, 44);
+    ctx.font = "20px ui-monospace, monospace";
+    ctx.fillText(`frame #${tick} · ${new Date().toISOString().slice(11, 23)}`, 28, 326);
+  }, 1000 / 24);
+  return c.captureStream(24);
+}
+
+function openRenditionEncoder(session, alias, width, height, bitrate, label) {
+  let groupId = 1n;
+  let objId = 0n;
+  const enc = new VideoEncoder({
+    output: (chunk) => {
+      if (activeSession !== session) return;
+      const isKf = chunk.type === "key";
+      if (isKf) {
+        groupId += 1n;
+        objId = 0n;
+      } else {
+        objId += 1n;
+      }
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      session
+        .publishLocFrame({
+          trackAlias: alias,
+          groupId,
+          objectId: objId,
+          payload: data,
+          timestampUs: BigInt(Math.max(0, Math.floor(chunk.timestamp))),
+          isKeyframe: isKf,
+          endOfGroup: false,
+          priority: isKf ? 0x20 : 0x80,
+        })
+        .catch(() => {});
+    },
+    error: (e) => log(`VideoEncoder (${label}) error: ${e.message}`),
+  });
+  enc.configure({
+    codec: "avc1.42001f",
+    width,
+    height,
+    bitrate,
+    framerate: 24,
+    avc: { format: "annexb" },
+  });
+  return enc;
+}
+
+async function acquireSourceStream(uid) {
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        video: { width: 640, height: 360 },
+        audio: false,
+      });
+    } catch (e) {
+      log(`Camera unavailable (${e.message}); falling back to synthetic 24fps canvas source`);
+    }
+  }
+  return createSyntheticVideoStream(uid);
+}
+
+async function startLocalPublish(session, roomId, uid, pubMode) {
+  if (pubMode === "recvonly") {
+    log("Joined in receive-only subscriber mode");
     return;
   }
-  try {
-    localStream = await navigator.mediaDevices.getUserMedia({
-      video: { width: 640, height: 360 },
-      audio: false,
+  if (typeof VideoEncoder === "undefined") {
+    log("WebCodecs VideoEncoder unavailable; staying in receive-only mode");
+    return;
+  }
+  localStream = await acquireSourceStream(uid);
+  $("localVideo").srcObject = localStream;
+
+  const renditions =
+    pubMode === "simulcast"
+      ? [
+          { name: "video-180p", alias: 0n, w: 320, h: 180, bps: 180_000 },
+          { name: "video-360p", alias: 1n, w: 640, h: 360, bps: 650_000 },
+        ]
+      : [{ name: "video", alias: 0n, w: 640, h: 360, bps: 750_000 }];
+
+  for (const r of renditions) {
+    await session.publishTrack(["room", roomId, uid], r.name, r.alias);
+    subscribedTrackKeys.add(`room/${roomId}/${uid}/${r.name}`);
+    encoders.push({
+      ...r,
+      enc: openRenditionEncoder(session, r.alias, r.w, r.h, r.bps, r.name),
     });
-    $("localVideo").srcObject = localStream;
-    let groupId = 1n;
-    let objId = 0n;
-    const enc = new VideoEncoder({
-      output: (chunk) => {
-        if (activeSession !== session) return;
-        const isKf = chunk.type === "key";
-        if (isKf) {
-          groupId += 1n;
-          objId = 0n;
-        } else {
-          objId += 1n;
-        }
-        const data = new Uint8Array(chunk.byteLength);
-        chunk.copyTo(data);
-        session
-          .publishLocFrame({
-            trackAlias: 0n,
-            groupId,
-            objectId: objId,
-            payload: data,
-            timestampUs: BigInt(Math.max(0, Math.floor(chunk.timestamp))),
-            isKeyframe: isKf,
-            endOfGroup: false,
-            priority: isKf ? 0x20 : 0x80,
-          })
-          .catch(() => {});
-      },
-      error: (e) => log(`VideoEncoder error: ${e.message}`),
-    });
-    // Explicitly configure Annex-B output so keyframes carry inline SPS/PPS matching VideoDecoder!
-    enc.configure({
-      codec: "avc1.42001f",
-      width: 640,
-      height: 360,
-      bitrate: 800_000,
-      framerate: 24,
-      avc: { format: "annexb" },
-    });
-    encoder = enc;
-    const track = localStream.getVideoTracks()[0];
+  }
+
+  // Feed captured frames into all active rendition encoders (synchronized IDR every 36 frames = 1.5s).
+  const track = localStream.getVideoTracks()[0];
+  if (typeof MediaStreamTrackProcessor !== "undefined") {
     const processor = new MediaStreamTrackProcessor({ track });
     const reader = processor.readable.getReader();
     let frameCount = 0;
@@ -124,26 +235,64 @@ async function startLocalPublish(session, roomId, uid) {
         while (activeSession === session) {
           const { value: frame, done } = await reader.read();
           if (done || !frame) break;
-          if (activeSession !== session || !encoder || encoder.state !== "configured") {
-            frame.close();
-            break;
+          const forceKf = frameCount % 36 === 0;
+          for (const item of encoders) {
+            if (item.enc.state === "configured") {
+              item.enc.encode(frame, { keyFrame: forceKf });
+            }
           }
-          encoder.encode(frame, { keyFrame: frameCount % 48 === 0 });
           frame.close();
           frameCount += 1;
         }
-      } catch {
-        // Track stopped or encoder closed during disconnect.
-      }
+      } catch {}
     })();
-    log(`Publishing Annex-B H.264 stream via Wasm-GC SDK on room/${roomId}/${uid}/video`);
-  } catch (e) {
-    log(`Camera publish skipped: ${e.message}`);
+  } else {
+    log("MediaStreamTrackProcessor unavailable in this browser; local video capture disabled");
+  }
+  log(
+    `Publishing ${renditions.map((r) => r.name).join(" + ")} under room/${roomId}/${uid}`,
+  );
+}
+
+function handleCatalogTracks(session, selfNs, tracks) {
+  if ($("mTracks")) $("mTracks").textContent = String(tracks.length);
+  // Group remote tracks by `(namespace, altGroup)` so we subscribe ONCE per Simulcast ladder
+  // (preferring the highest-bitrate rendition; server SFU handles seamless BWE down/up-switching!).
+  const bestByAltGroup = new Map();
+  const standalone = [];
+  for (const tr of tracks) {
+    if (!tr || !tr.namespace || !tr.name || tr.namespace === selfNs) continue;
+    if (tr.altGroup !== undefined && tr.altGroup !== null) {
+      const gk = `${tr.namespace}#alt${tr.altGroup}`;
+      const prev = bestByAltGroup.get(gk);
+      if (!prev || (Number(tr.bitrate) || 0) >= (Number(prev.bitrate) || 0)) {
+        bestByAltGroup.set(gk, tr);
+      }
+    } else {
+      standalone.push(tr);
+    }
+  }
+  for (const [gk, tr] of bestByAltGroup.entries()) {
+    if (!subscribedAltGroups.has(gk)) {
+      subscribedAltGroups.add(gk);
+      const nsParts = tr.namespace.split("/").filter(Boolean);
+      log(`Subscribing Simulcast ladder ${gk} -> initial ${tr.name}`);
+      session.subscribeTrack(nsParts, tr.name, { rendezvousMs: 5000 }).catch(() => {});
+    }
+  }
+  for (const tr of standalone) {
+    const key = `${tr.namespace}/${tr.name}`;
+    if (!subscribedTrackKeys.has(key)) {
+      subscribedTrackKeys.add(key);
+      const nsParts = tr.namespace.split("/").filter(Boolean);
+      session.subscribeTrack(nsParts, tr.name, { rendezvousMs: 5000 }).catch(() => {});
+    }
   }
 }
 
 $("btnConnect").onclick = async () => {
   const mode = $("transportMode").value;
+  const pubMode = $("publishMode").value;
   const wtUrl = $("wtUrl").value.trim();
   const adminUrl = $("adminUrl").value.trim();
   const roomId = $("roomId").value.trim() || "demo";
@@ -153,9 +302,10 @@ $("btnConnect").onclick = async () => {
   cleanupMediaAndSession();
   rxFrames = 0;
   $("mFrames").textContent = "0";
+  if ($("mRes")) $("mRes").textContent = "-";
+  if ($("mTracks")) $("mTracks").textContent = "0";
 
   try {
-    decoder = initRemoteDecoder();
     const selfNs = `room/${roomId}/${uid}`;
     const session = new LunaCastSession({
       wasmUrl: "./lunacast_wasm.wasm",
@@ -171,17 +321,10 @@ $("btnConnect").onclick = async () => {
         } else if (ev.type === "RequestRejected") {
           log(`Request rejected (sid=${ev.streamId}, code=${ev.code}): ${ev.reason}`);
         } else if (ev.type === "CatalogUpdated") {
-          log(`MSF Catalog updated (${ev.tracks.length} tracks): ${JSON.stringify(ev.tracks).slice(0, 200)}`);
-          // Automatically subscribe to newly discovered remote room participant tracks!
-          for (const tr of ev.tracks) {
-            if (!tr || !tr.namespace || !tr.name || tr.namespace === selfNs) continue;
-            const key = `${tr.namespace}/${tr.name}`;
-            if (!subscribedTrackKeys.has(key)) {
-              subscribedTrackKeys.add(key);
-              const nsParts = tr.namespace.split("/").filter(Boolean);
-              session.subscribeTrack(nsParts, tr.name, { rendezvousMs: 5000 }).catch(() => {});
-            }
-          }
+          log(
+            `MSF Catalog (${ev.tracks.length} tracks): ${ev.tracks.map((t) => `${t.namespace}/${t.name}`).join(", ")}`,
+          );
+          handleCatalogTracks(session, selfNs, ev.tracks);
         } else if (ev.type === "Goaway") {
           log(`GOAWAY received -> migrate to ${ev.newSessionUri} (timeout=${ev.timeoutMs}ms)`);
         } else if (ev.type === "MediaFrame") {
@@ -192,16 +335,22 @@ $("btnConnect").onclick = async () => {
           if (ev.schedule.kind === "DropLate") {
             return;
           }
-          if (decoder && decoder.state === "configured" && ev.payload.length > 0) {
-            try {
-              decoder.decode(
-                new EncodedVideoChunk({
-                  type: ev.isKeyframe ? "key" : "delta",
-                  timestamp: Number(ev.timestampUs),
-                  data: ev.payload,
-                }),
-              );
-            } catch {}
+          if (ev.payload.length > 0) {
+            const tk = ev.track
+              ? `${(ev.track.ns || []).join("/")}/${ev.track.name || "video"}`
+              : "default";
+            const slot = getOrCreateRemoteDecoder(tk);
+            if (slot && slot.decoder.state === "configured") {
+              try {
+                slot.decoder.decode(
+                  new EncodedVideoChunk({
+                    type: ev.isKeyframe ? "key" : "delta",
+                    timestamp: Number(ev.timestampUs),
+                    data: ev.payload,
+                  }),
+                );
+              } catch {}
+            }
           }
         }
       },
@@ -215,11 +364,8 @@ $("btnConnect").onclick = async () => {
     setStatus(`${$("mTransport").textContent} (${info.protocol})`, true);
     log(`Connected via ${info.transport} (${info.protocol}) using lunacast_wasm.wasm`);
 
-    await session.publishTrack(["room", roomId, uid], "video", 0n);
     await session.subscribeRoomCatalog(roomId);
-    subscribedTrackKeys.add(`${selfNs}/video`);
-    await session.subscribeTrack(["room", roomId, uid], "video", { rendezvousMs: 5000 });
-    await startLocalPublish(session, roomId, uid);
+    await startLocalPublish(session, roomId, uid, pubMode);
   } catch (e) {
     cleanupMediaAndSession();
     setStatus("Error", false);
@@ -232,5 +378,6 @@ $("btnDisconnect").onclick = () => {
   setStatus("Disconnected", false);
   $("mTransport").textContent = "-";
   $("mEngine").textContent = "-";
+  if ($("mRes")) $("mRes").textContent = "-";
   log("Disconnected");
 };

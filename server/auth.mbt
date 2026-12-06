@@ -449,9 +449,24 @@ fn claims_grant_namespace(
     return Err("namespace not permitted by token grant")
   }
   let root_segs = split_prefix_segments(claims.root)
+  // Allow read-only access to the synthesized room MSF catalog `lunacast/v1/room/<id>` whenever
+  // the token's subscribe grants cover the corresponding `room/<id>` namespace!
+  let equiv_room_ns : Array[Bytes]? = if action
+    is (SubscribeTrack | FetchTrack | TrackStatus) &&
+    target_ns.parts.length() == 4 &&
+    target_ns.parts[0] == b"lunacast" &&
+    target_ns.parts[1] == b"v1" &&
+    target_ns.parts[2] == b"room" {
+    Some([b"room", target_ns.parts[3]])
+  } else {
+    None
+  }
   for rel in prefixes {
     if rel == "*" {
       if segments_has_prefix(root_segs, target_ns.parts) {
+        return Ok(())
+      }
+      if equiv_room_ns is Some(rns) && segments_has_prefix(root_segs, rns) {
         return Ok(())
       }
       continue
@@ -467,6 +482,9 @@ fn claims_grant_namespace(
       grant_segs.push(seg)
     }
     if segments_has_prefix(grant_segs, target_ns.parts) {
+      return Ok(())
+    }
+    if equiv_room_ns is Some(rns) && segments_has_prefix(grant_segs, rns) {
       return Ok(())
     }
   }

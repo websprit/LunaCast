@@ -2,96 +2,143 @@
 
 [English](./README.md) | 简体中文
 
-**LunaCast** 是一个采用纯 [MoonBit](https://www.moonbitlang.com/) 编写、基于严格 **Sans-I/O** 架构设计的 **MoQ（Media over QUIC）Relay 与 SFU**，面向亚秒级实时音视频分发与互动场景，同时覆盖 Native 服务端与 WebAssembly 浏览器客户端。
+**LunaCast** 是一个采用纯 [MoonBit](https://www.moonbitlang.com/) 编写、围绕严格 **Sans-I/O** 协议内核构建的高性能 **MoQ（Media over QUIC）Relay 与 SFU**，面向亚秒级实时音视频分发与多人互动会议场景，一套核心协议栈同时驱动 Native 多进程集群与 WebAssembly（`wasm-gc`）浏览器客户端。
 
-> **项目状态：Alpha（`v0.1.0` — Phase 1–5 已完成，Phase 6 规划中）**
+> **项目状态：`v0.1.0` — Phase 0–7 全部完成**
 >
-> Phase 1–5（Raw QUIC 与 WebTransport/H3 接入、Sans-I/O MOQT `draft-23` + LOC + MSF 协议核、零拷贝 Relay 转发引擎、多进程/跨机级联及 `meetecho/imquic` 跨栈互操作）已完成实现与基准验证；Phase 6（SFU 会议业务层、浏览器 Wasm SDK 与部署编排清单）尚未实现，生产上线前请结合业务负载充分评估。
+> 全仓 21 个模块包（10 个跨目标 Sans-I/O 核心包 + 11 个 Native 运行时/集群/基准测试包）、与 `meetecho/imquic` 及无头 Google Chrome 的双跨栈互操作、实时接线的 SFU 四大控制器（零解密 LOC 活跃发言人检测、MOQT 原生 Dynacast、横向水注式带宽分配、关键帧门控 MSF `altGroup` 真跨轨 Simulcast 切层、房间治理与防 SSRF 签名 Webhook）、零宿主导入 `wasm-gc` 浏览器 SDK（`web/lunacast_wasm.wasm`）以及经结构与契约校验的 Kubernetes / systemd 部署清单均已完成实现。
 
 ---
 
 ## 为什么做 LunaCast？
 
-- **原生面向 MoQ，摆脱传统 WebRTC 历史包袱**：传统 WebRTC SFU 需要同时背负 `SDP + ICE + DTLS + SRTP + SCTP` 五层协议栈复杂度；MoQ（`draft-ietf-moq-transport`）直接将实时媒体发布/订阅构建在 **QUIC** 与 **WebTransport over HTTP/3** 之上。
-- **一码多端（Native + Wasm 共享协议核）**：将 MOQT 编解码与会话状态机保持为严格无 I/O 依赖的纯 MoonBit 包，同一套核心逻辑既可编译为 **Native 服务端 Relay/SFU**，也可编译为 **极小体积的 Wasm 浏览器 SDK**（对接浏览器 `WebTransport` + `WebCodecs`）。
-- **兼顾确定性内存与开发体验**：探索利用 MoonBit 的代数数据类型（ADT）、穷尽模式匹配、结构化并发与引用计数原生编译，在避开传统 STW GC 停顿与 Rust 借用检查器高心智负担的同时，构建高可靠实时媒体基础设施。
-- **反哺 MoonBit 开源生态**：避免做成无法拆解的巨石服务，规划将关键基础设施（`webtransport-h3`、`moqt-core`、`moq-relay`）按职责拆分并沉淀回 `mooncakes.io` 生态。
+- **原生面向 MoQ，摆脱传统 WebRTC 历史包袱**：传统 WebRTC SFU 背负 `SDP + ICE + DTLS + SRTP + SCTP` 五层历史复杂度；LunaCast 基于 IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**，直接将实时媒体发布/订阅统一在 **QUIC**、**WebTransport over HTTP/3**（`draft-ietf-webtrans-http3-17`）与 **WebSocket `QMUX-v1`** 多路复用降级通道之上。
+- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 219 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
+- **零堆分配热路径与确定性低内存**：媒体转发采用 `#valtype` 栈值描述符、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传——稳态 Subgroup 转发 **`0` 次 `moonbit_malloc`**，1 推 100 扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**，在线真实 UDP QUIC 全栈常驻内存仅 **`~59.8 KiB / conn`**。
+- **原生兼容端到端加密（E2EE）的会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人视频提权、MOQT `REQUEST_UPDATE` Dynacast 启停以及 `altGroup` 关键帧边界零黑屏跨轨切层。
+
+---
+
+## 快速上手（Quick Start）
+
+### 1. 一键运行端到端示例套件
+
+```sh
+# 1) 单核鉴权 SFU + 内置 'lunacast token' 签发房间 JWT + MSF 目录拉取 + 单向闭麦/踢人验证
+./examples/01_single_node_jwt_room.sh
+
+# 2) 单端口 4 进程纯 MoonBit 集群 (--workers=4 --dispatch=pure) + L2 32B 回环级联 + 端口迁移零丢包
+./examples/02_cluster_4workers_cascade.sh
+
+# 3) 浏览器 WebTransport + WebCodecs 双流 Simulcast 实时会议室 (打印 Alice/Bob/Carol 预填链接)
+./examples/03_browser_simulcast_demo.sh
+```
+
+### 2. 手动签发房间 JWT 并启动服务
+
+全仓严禁通过命令行明文参数传递密钥，所有密钥均通过环境变量或 `--*-file` 挂载文件注入：
+
+```sh
+moon build --target native --release cmd/lunacast
+LUNACAST=./_build/native/release/build/cmd/lunacast/lunacast.exe
+
+# 使用内置子命令签发 HS256 房间参会者 JWT（亦支持 --alg=EdDSA）
+export LUNACAST_AUTH_JWT_SECRET="replace-with-at-least-16-byte-secret"
+ALICE_JWT="$("$LUNACAST" token --sub=alice --room=demo --sources=camera,microphone --ttl-sec=3600)"
+
+# 启动 4-Worker 多进程单端口节点（开启房间作用域校验与自动 MSF 目录合成）
+LUNACAST_CLUSTER_SECRET="$(openssl rand -hex 32)" \
+LUNACAST_CERT_SEED="$(openssl rand -hex 32)" \
+LUNACAST_ADMIN_TOKEN="$(openssl rand -hex 16)" \
+LUNACAST_AUTH_REQUIRED_ROOT="room" \
+"$LUNACAST" \
+  --role=standalone \
+  --dispatch=pure \
+  --workers=4 \
+  --listen=0.0.0.0:4433 \
+  --admin-http=127.0.0.1:8080 \
+  --auto-room-catalog=true
+```
 
 ---
 
 ## 架构总览
 
-完整的 `v0.1.0` 工程架构蓝图（含冷热路径分离、`#valtype` 零堆分配转发、两级 QUIC-LB CID、全平台纯 MoonBit / Linux 可选 eBPF 双模式及分布式 `ClusterDirectory`）请见 [docs/architecture.zh-CN.md](./docs/architecture.zh-CN.md)。
-
-LunaCast 将操作系统 I/O 与纯协议/路由逻辑彻底解耦：
+完整 `v0.1.0` 工程架构蓝图见 [docs/architecture.zh-CN.md](./docs/architecture.zh-CN.md)。
 
 ```text
 +-----------------------------------------------------------------------+
-| L5: SFU 会议业务层（房间模型 / Token 鉴权 / Catalog 目录 / 大小流切换）  |
+| L5: SFU 会议业务层（活跃发言人 / Dynacast / 水注带宽分配 / 跨轨切层）   |
 +-----------------------------------------------------------------------+
-| L4: MoQ Relay 核心引擎（Sans-I/O：路由表 / 扇出 / Group 缓存 / 丢帧调度）|
+| L4: MoQ Relay 核心引擎（Sans-I/O：SlotMap / TrackCache / PeerPacer）  |
 +-----------------------------------------------------------------------+
-| L3: MOQT 协议与会话层（Sans-I/O：Native 服务端与 Wasm 浏览器端共享）     |
-+-----------------------------------+-----------------------------------+
-| L2a: Raw QUIC 接入与级联           | L2b: HTTP/3 + WebTransport        |
-|      （Native 客户端 / Relay 级联） |      （浏览器端接入必经通道）       |
-+-----------------------------------+-----------------------------------+
-| L1: QUIC 与 TLS 1.3 传输层（基于 moonquic + moontls，ChaCha20 与 mTLS） |
+| L3: MOQT draft-23 + LOC-05 + MSF-02（Sans-I/O：Native 与 Wasm-GC 共享）|
++-----------------------+-----------------------+-----------------------+
+| L2a: Raw QUIC + mTLS  | L2b: WebTransport/H3  | L2c: WebSocket QMUX-v1|
++-----------------------+-----------------------+-----------------------+
+| L1: QUIC 与 TLS 1.3（moonquic + moontls，ChaCha20 置顶，8B 路由 CID）  |
 +-----------------------------------------------------------------------+
-| L0: 原生 UDP 事件循环与多进程 Worker 调度池                              |
+| L0: 读写解耦 UDP 驱动、32B Loopback L2 同机级联与多进程 Worker 监管池   |
 +-----------------------------------------------------------------------+
 ```
 
-### 对齐规范
+### 实测性能与内存指标（Apple M4 Pro，`--release`）
 
-- **MOQT**：跟踪 IETF [`draft-ietf-moq-transport`](https://datatracker.ietf.org/doc/draft-ietf-moq-transport/)（面向最新 `-23` 草案及主流开源互操作配置演进）。
-- **传输层**：同时支持 **Raw QUIC**（RFC 9000 / RFC 9221 Datagram）与 **WebTransport over HTTP/3**（Extended `CONNECT` + Capsule），确保原生端与现代浏览器均可直接接入。
-
----
-
-## 显式工程权衡（Design Trade-offs）
-
-用一门年轻语言做实时媒体服务端，必须把运行时边界摆在台面上设计：
-
-1. **以多进程 Worker 换取多核扩展与崩溃隔离**：MoonBit 当前原生运行时为单线程协作式事件循环 + 非原子引用计数。LunaCast 采用类似 **mediasoup 的多进程单线程 Worker 模型**（房间级分片或 `SO_REUSEPORT` 路由），既吃满多核 CPU，又将单节点异常隔离在房间子集内。
-2. **密码学层保留可插拔接口**：纯 MoonBit 软实现 AEAD 带来零外部依赖与跨 Wasm 复用的优势，但无法直接使用 CPU 的 AES-NI / ARMv8 Crypto 指令。项目通过 Trait 隔离加解密边界——默认纯 MoonBit 跑通全链路，若基准压测遇到加密带宽瓶颈，可平滑外挂硬件加速后端。
-3. **零拷贝扇出与慢消费者隔离**：上游媒体数据通过引用计数共享只读 `Bytes` 切片向多路订阅端扇出，避免按观众数线性拷贝；下游拥塞时严格按优先级调度，优先保音频并对积压的旧视频 Group 发送 `RESET_STREAM` 跳转至最新关键帧，防止单人弱网拖垮整房。
-4. **Sans-I/O 模糊测试与形式化验证**：核心解析与状态机完全脱离网络 I/O，通过变异模糊测试对畸形字节流做回归校验，并探索使用 `moonc-prove` 对关键状态机与边界不变式进行验证。
-
----
-
-## 仓库包布局
-
-包依赖遵循四层有向无环图，由 [`scripts/check_package_boundaries.py`](./scripts/check_package_boundaries.py) 强制校验（完整工程规范见 [`AGENTS.md`](./AGENTS.md)）：
-
-| 包目录 | 职责说明 | 目标后端 |
+| 指标项 | 实测结果 | 架构门禁 |
 | --- | --- | --- |
-| `.`、`cid/`、`webtransport_h3/` | 根包元信息、两级 QUIC-LB 路由 CID 编解码与 HTTP/3 WebTransport（`draft-17`） | Native、Wasm-GC |
-| `moqt/{wire,session}/`、`loc/`、`msf/` | 纯 Sans-I/O MOQT `draft-23` 编解码、会话状态机、LOC 与 MSF 目录 | Native、Wasm-GC |
-| `relay/` | 零拷贝 `RelayEngine`、`TrackCache`、`PeerPacer`、命名空间与订阅路由 | Native、Wasm-GC |
-| `driver/`、`cluster/`、`cascade/`、`server/` | Native UDP QUIC/mTLS 传输、`ClusterDirectory`、L2/L3 级联与多进程节点运行时 | Native |
-| `cmd/lunacast/` | 统一单二进制生产服务端入口（`--role=standalone\|router\|worker`） | Native |
-| `testkit/`、`bench/`、`bpf/` | 与生产闭包隔离的测试客户端（`MoqtNetClient`）、基准/探针程序与可选 Linux eBPF 路由 | Native / Linux eBPF |
+| 1 推 100 LOC 4 KiB 零拷贝扇出延迟 | **P50 `52.3 us` / P99 `116.6 us`**（扇出吞吐 `55.8 Gbps`） | `< 1 ms` |
+| 稳态 Subgroup 转发热路径堆分配 | **`0` 次 `moonbit_malloc`**（`#valtype` + 环形槽位复用） | `0` |
+| 单活跃连接常驻内存增量（OS RSS） | **`5.87 KiB`**（L4）/ **`16.32 KiB`**（Sans-I/O）/ **`59.84 KiB`**（真实 UDP QUIC） | `< 64 KiB` |
+| 单核加密 UDP 回环吞吐 | **中位 `358.2 Mbps` / 峰值 `392.0 Mbps`**（`ChaCha20-Poly1305` `1.12 Gbps`） | `>= 350 Mbps` |
+| 零宿主导入 `wasm-gc` 浏览器 SDK 体积 | **`223,824 B`（约 219 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 |
+
+---
+
+## 仓库包与目录布局
+
+包依赖遵循四层有向无环图，由 [`scripts/check_package_boundaries.py`](./scripts/check_package_boundaries.py) 机器校验（工程规范见 [`AGENTS.md`](./AGENTS.md)）：
+
+| 路径 | 职责说明 | 目标后端 |
+| --- | --- | --- |
+| `.`、`cid/`、`webtransport_h3/` | 根元信息、8B 两级加密路由 CID（`SplitMix64`）、HTTP/3 WebTransport（`draft-17` + Chrome 兼容） | Native、Wasm-GC |
+| `moqt/{wire,session}/`、`loc/`、`msf/` | MOQT `draft-23` 编解码、会话与 §8.8 Token Alias 状态机、LOC `0x0B` 元数据、MSF `draft-02` 目录与 GZIP | Native、Wasm-GC |
+| `relay/` | 零拷贝 `RelayEngine`、TTL + $O(1)$ LRU `TrackCache`、两级 `PeerPacer`、原子 `altGroup` 跨轨重绑定 | Native、Wasm-GC |
+| `sfu/` | `ActiveSpeakerObserver`、`DynacastController`、横向水注 `PeerBandwidthAllocator`、`SimulcastSwitcher`、`RoomManager` | Native、Wasm-GC |
+| `wasm_sdk/` 与 `web/` | 标量 ABI `foreign_library` SDK（`LunaClient` + 500 ppm `SlewClock`）及零打包 Annex-B WebCodecs 双流会议 Demo | Wasm-GC / Browser |
+| `driver/`、`cluster/`、`cascade/`、`server/` | UDP QUIC/mTLS 驱动、`etcd`/`redis`/`gossip`/`standalone` 目录、L1/L2/L3 级联、JWT 鉴权、WS `QMUX-v1`、房间 API/Webhook | Native |
+| `cmd/lunacast/` | 统一单二进制生产入口（`--role=standalone\|router\|worker` 及 `lunacast token` 签发子命令） | Native |
+| `deploy/`、`examples/`、`bpf/`、`bench/`、`testkit/` | K8s/systemd/Windows 清单（`check_deploy_manifests.py`）、可运行示例、Linux eBPF 路由、压测基准与测试客户端 | Native / Ops |
 
 ---
 
 ## 开发路线图（Roadmap）
 
-- [x] **Phase 0 — 项目初始化**：仓库搭建、架构边界定义与中英文文档。
-- [x] **Phase 1 — 传输层地基验证与压测**：完成 `moonquic` + `moontls` + `moonhttp/http3` 源码与 API 审计、QUIC Datagram / `RESET_STREAM` 验证与单核实测（`ChaCha20-Poly1305` 1.12 Gbps 双工 / 671 Mbps 全栈，见 `bench/phase1_probe`）。
-- [x] **Phase 2 — WebTransport over HTTP/3**：实现 `webtransport_h3`、`driver`、`cid` 与 `bench/wt_echo`，中位 UDP 下行吞吐 358 Mbps，跑通真实 Chrome `new WebTransport(...)`。
-- [x] **Phase 3 — Sans-I/O MOQT 协议核**：实现 `moqt/{wire,session}`（`draft-23`）、`loc` 与 `msf`，通过模糊测试与 `meetecho/imquic` 真实跨栈互操作（Raw QUIC 7/7 + WebTransport 7/7）。
-- [x] **Phase 4 — MoQ Relay 转发引擎**：实现 `relay` 零拷贝扇出（1 推 100 `P99 ~180 us`）、LRU Group 缓存 / `FETCH` 与两级拥塞裁剪（`bench/phase4_relay_bench`）。
-- [x] **Phase 5 — 多进程集群与跨机级联**：实现 `cluster`（`etcd`/`redis`/`gossip`/`standalone`）、`cascade`、`server`、`cmd/lunacast`、`testkit` 与 `bpf/cid_reuseport.c`，通过中途 `SIGKILL` 容灾与 `GOAWAY` 优雅排空压测（`bench/lunacast_bench`）。
-- [ ] **Phase 6 — SFU 会议层与浏览器 Wasm SDK**：补齐房间鉴权、Catalog 轨道目录、Simulcast 切层，并提供 Chrome `WebTransport + WebCodecs` 端到端实时音视频 Demo。
+- [x] **Phase 0 — 项目初始化**：仓库搭建、四层包边界定义与中英文架构蓝图。
+- [x] **Phase 1 — 传输层地基验证与压测**：完成 `moonquic` + `moontls` 审计与基准实测（`ChaCha20-Poly1305` 1.12 Gbps 双工 / 671 Mbps 全栈，`bench/phase1_probe`）。
+- [x] **Phase 2 — WebTransport over HTTP/3**：实现 `webtransport_h3`、`driver`、`cid` 与 `bench/wt_echo`（中位 358 Mbps UDP 下行 + 无头 Chrome 自动化 E2E）。
+- [x] **Phase 3 — Sans-I/O MOQT 协议核**：实现 `moqt/{wire,session}`（`draft-23`）、`loc`（`draft-05`）与 `msf`（`draft-02`），通过 10 万组变异测试及 `meetecho/imquic` 互操作（Raw QUIC 7/7 + WebTransport 7/7）。
+- [x] **Phase 4 — MoQ Relay 转发引擎**：实现零拷贝 `RelayEngine`、64 MiB LRU `TrackCache` / `FETCH` 与两级 `PeerPacer` 拥塞裁剪（`bench/phase4_relay_bench`）。
+- [x] **Phase 5 — 多进程集群与跨机级联**：实现 `cluster`（`etcd`/`redis`/`gossip`/`standalone`）、L2 32B 回环 + L3 Raw QUIC mTLS 级联、中途 `SIGKILL` 自愈与 `GOAWAY` 排空（`bench/lunacast_bench`、`bpf/`）。
+- [x] **Phase 6 — SFU 会议层、浏览器 Wasm-GC SDK 与部署清单**：实现 `sfu/`、`wasm_sdk/`（`web/lunacast_wasm.wasm`）、`web/` WebTransport + WS `QMUX-v1` + WebCodecs 舞台、HS256/EdDSA/JWK JWT 鉴权、房间管理 API + 防 SSRF 签名 Webhook 及 K8s/systemd 清单。
+- [x] **Phase 7 — 真多轨 Simulcast 切层、内置 Token CLI 与交付闭环**：打通 MSF `altGroup` 关键帧边界跨轨原子重绑定（`rebind_subscription_track`）、内置 `lunacast token` 安全签发子命令、浏览器双档位 Simulcast 推流（含无摄像头合成源回退）及可运行 `examples/` 套件。
 
 ---
 
-## 开发环境要求
+## 全量验证与工具链要求
 
-本项目面向 **MoonBit `v1.0.0-rc1` 及以上版本**（支持 macOS Apple Silicon / Linux x86-64 & ARM64）。
+本项目面向 **MoonBit `v1.0.0-rc1` 及以上版本**（`moon` 工具链，支持 Linux `x86_64` / `arm64` 与 macOS `Apple Silicon`）。安装方式见 [MoonBit 官方下载指南](https://www.moonbitlang.com/download/)。
 
-工具链安装方式请参考 [MoonBit 官方下载指南](https://www.moonbitlang.com/download/)。
+```sh
+python3 scripts/check_package_boundaries.py
+python3 scripts/check_deploy_manifests.py
+make -C bpf selftest
+./scripts/build_web_wasm.sh
+moon check --target native --deny-warn
+moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+moon test --target native
+moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+./scripts/interop_phase2_chrome.sh
+```
 
 ---
 

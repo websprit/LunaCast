@@ -75,6 +75,7 @@ pub struct LunaCastConfig {
   priv webhook_secret : Bytes
   priv webhook_secret_file : String
   priv allow_private_webhooks : Bool
+  priv auto_room_catalog : Bool
 }
 
 ///|
@@ -238,6 +239,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     webhook_secret: b"",
     webhook_secret_file: "",
     allow_private_webhooks: false,
+    auto_room_catalog: false,
   }
 }
 
@@ -284,6 +286,7 @@ pub fn LunaCastConfig::with_overrides(
   auth_required_root? : String,
   webhook_secret? : Bytes,
   allow_private_webhooks? : Bool,
+  auto_room_catalog? : Bool,
 ) -> LunaCastConfig raise {
   let nid = node_id.unwrap_or(self.node_id)
   if nid == 0 {
@@ -385,6 +388,7 @@ pub fn LunaCastConfig::with_overrides(
     allow_private_webhooks: allow_private_webhooks.unwrap_or(
       self.allow_private_webhooks,
     ),
+    auto_room_catalog: auto_room_catalog.unwrap_or(self.auto_room_catalog),
   }
 }
 

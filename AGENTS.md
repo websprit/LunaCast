@@ -21,7 +21,7 @@ Top-level packages follow a strict four-layer dependency DAG enforced by [`scrip
    - `driver/` — `moonquic` + `moontls` UDP server, deterministic P-256 / mTLS certs, 16B HMAC proxy return path
    - `cluster/` — `ClusterDirectory` trait (`directory.mbt`, `types.mbt`, `etcd.mbt`, `redis.mbt`, `gossip.mbt`)
    - `cascade/` — Level-1 CID UDP router, Level-2 32B HMAC Loopback TCP cascade (`loop_{frame,stream}.mbt`), Level-3 Raw QUIC mTLS mesh client
-   - `server/` — Unified node runtime (`config{,_parse}.mbt`, `auth.mbt`, `worker_{node,loop}.mbt`, `peer_{bridge,control,subscribe,upstream}.mbt`, `ws_qmux.mbt`, `sfu_{runtime,scheduler}.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `admin_http.mbt`, `supervisor.mbt`)
+   - `server/` — Unified node runtime (`config{,_parse}.mbt`, `auth.mbt`, `token_cli.mbt`, `worker_{node,loop}.mbt`, `peer_{bridge,control,subscribe,upstream}.mbt`, `ws_qmux.mbt`, `sfu_{runtime,scheduler}.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `admin_http.mbt`, `supervisor.mbt`)
 3. **Production Executable**:
    - `cmd/lunacast/` — Unified single binary (`--role=standalone|router|worker`). Never pull `testkit` or `bench/*` into its transitive production dependency closure.
 4. **Test Harness, Benchmarks & eBPF**:

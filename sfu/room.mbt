@@ -607,3 +607,203 @@ pub fn RoomManager::list_rooms_json(self : RoomManager) -> Json {
   }
   { "rooms": Json::array(arr) }
 }
+
+///|
+/// Infer `(bitrate_bps, width, height, alt_group_id)` from a standard video track name convention
+/// (`video-180p` / `video-360p` / `video-720p` / `video-1080p` / `video_low` / `video_mid` / `video_high`).
+pub fn infer_simulcast_video_profile(
+  track_name : String,
+) -> (Int64, Int64, Int64, Int64) {
+  let low = track_name.to_lower()
+  let alt_id = if low == "screen" ||
+    low.has_prefix("screen") ||
+    low.contains("share") {
+    2L
+  } else {
+    1L
+  }
+  if low.contains("180") ||
+    low.contains("low") ||
+    low.has_suffix("-q") ||
+    low.has_suffix("_q") {
+    (180_000L, 320L, 180L, alt_id)
+  } else if low.contains("360") ||
+    low.contains("mid") ||
+    low.has_suffix("-h") ||
+    low.has_suffix("_h") {
+    (500_000L, 640L, 360L, alt_id)
+  } else if low.contains("1080") {
+    (2_500_000L, 1920L, 1080L, alt_id)
+  } else if low.contains("720") ||
+    low.contains("high") ||
+    low.has_suffix("-f") ||
+    low.has_suffix("_f") {
+    (1_200_000L, 1280L, 720L, alt_id)
+  } else {
+    (800_000L, 640L, 360L, alt_id)
+  }
+}
+
+///|
+/// Auto-register a live MOQT `PUBLISH` track (`room/<room_id>/<uid>/<track_name>`) into the room's
+/// MSF `CatalogAggregator` if not already declared, returning the synthesized catalog update.
+pub fn RoomManager::auto_register_published_track(
+  self : RoomManager,
+  room_id : String,
+  uid : String,
+  track_name : String,
+  caps : ParticipantCapabilities,
+  now_ms : UInt64,
+  token_generation~ : Int64 = 1L,
+) -> CatalogPublishUpdate? {
+  if room_id.is_empty() || uid.is_empty() || track_name.is_empty() {
+    return None
+  }
+  if self.join_participant(room_id, uid, caps~, token_generation~, now_ms~)
+    is Err(_) {
+    return None
+  }
+  guard self.rooms.get(room_id) is Some(r) else { return None }
+  guard r.participants.get(uid) is Some(part) else { return None }
+  for existing in part.tracks {
+    if existing.name() == track_name {
+      return None
+    }
+  }
+  let ns_str = "room/\{room_id}/\{uid}"
+  let low = track_name.to_lower()
+  let is_audio = low == "audio" ||
+    low == "mic" ||
+    low == "microphone" ||
+    low.has_prefix("audio")
+  let new_mt = if is_audio {
+    @msf.MsfTrack::audio(
+      track_name,
+      codec="opus",
+      bitrate=64_000L,
+      samplerate=48_000L,
+      channel_config="2",
+      track_ns=ns_str,
+      render_group=1L,
+    ) catch {
+      _ => return None
+    }
+  } else {
+    let (br, w, h, alt_id) = infer_simulcast_video_profile(track_name)
+    @msf.MsfTrack::video(
+      track_name,
+      codec="avc1.42001f",
+      bitrate=br,
+      framerate=24.0,
+      track_ns=ns_str,
+      width=w,
+      height=h,
+      render_group=1L,
+      alt_group=alt_id,
+    ) catch {
+      _ => return None
+    }
+  }
+  let next_tracks = part.tracks.copy()
+  next_tracks.push(new_mt)
+  match self.upsert_participant_tracks(room_id, uid, next_tracks, now_ms) {
+    Ok(upd_opt) => upd_opt
+    Err(_) => None
+  }
+}
+
+///|
+/// Remove an unpublished track from `uid`'s MSF catalog tracks (cleaning up the participant if empty).
+pub fn RoomManager::auto_unregister_published_track(
+  self : RoomManager,
+  room_id : String,
+  uid : String,
+  track_name : String,
+  now_ms : UInt64,
+) -> CatalogPublishUpdate? {
+  guard self.rooms.get(room_id) is Some(r) else { return None }
+  guard r.participants.get(uid) is Some(part) else { return None }
+  let next_tracks : Array[@msf.MsfTrack] = []
+  let mut removed = false
+  for tr in part.tracks {
+    if tr.name() == track_name {
+      removed = true
+    } else {
+      next_tracks.push(tr)
+    }
+  }
+  if !removed {
+    return None
+  }
+  if next_tracks.is_empty() {
+    self.remove_participant(room_id, uid, now_ms)
+  } else {
+    match self.upsert_participant_tracks(room_id, uid, next_tracks, now_ms) {
+      Ok(upd_opt) => upd_opt
+      Err(_) => None
+    }
+  }
+}
+
+///|
+/// Resolve MSF `altGroup` Simulcast renditions for `uid` in `room_id` matching `track_name`,
+/// returning `(alt_group_key, sorted_layers_low_to_high)` when declared in the room catalog.
+pub fn RoomManager::resolve_alt_group_layers(
+  self : RoomManager,
+  room_id : String,
+  uid : String,
+  track_name : String,
+) -> (String, Array[SimulcastLayer])? {
+  guard self.rooms.get(room_id) is Some(r) else { return None }
+  guard r.participants.get(uid) is Some(part) else { return None }
+  let default_ns : @wire.TrackNamespace = {
+    parts: [b"room", string_to_utf8(room_id), string_to_utf8(uid)],
+  }
+  let mut target_alt : Int64? = None
+  for tr in part.tracks {
+    if tr.name() == track_name {
+      if tr.get_number("altGroup") is Some(ag_num) {
+        target_alt = Some(ag_num.to_int64())
+      }
+      break
+    }
+  }
+  guard target_alt is Some(alt_id) else { return None }
+  let cands : Array[SimulcastLayer] = []
+  for tr in part.tracks {
+    if tr.get_number("altGroup") is Some(ag_num) && ag_num.to_int64() == alt_id {
+      guard (Some(tr.to_wire_track(default_ns)) catch { _ => None }) is Some(ft) else {
+        continue
+      }
+      // Enforce same-namespace confinement: ignore cross-namespace tracks inside altGroup ladders.
+      if ft.track_ns != default_ns {
+        continue
+      }
+      let (fallback_br, _, _, _) = infer_simulcast_video_profile(tr.name())
+      let br = match tr.get_number("bitrate") {
+        Some(b) if b > 0.0 => b.to_int64()
+        _ => fallback_br
+      }
+      cands.push({
+        layer_id: tr.name(),
+        track: ft,
+        bitrate_bps: br,
+        max_tid: b'\x07',
+      })
+    }
+  }
+  if cands.length() < 2 {
+    return None
+  }
+  // Sort renditions strictly ascending by `bitrate_bps` (`low -> mid -> high`).
+  for i = 1; i < cands.length(); i = i + 1 {
+    let cur = cands[i]
+    let mut j = i - 1
+    while j >= 0 && cands[j].bitrate_bps > cur.bitrate_bps {
+      cands[j + 1] = cands[j]
+      j -= 1
+    }
+    cands[j + 1] = cur
+  }
+  Some(("room/\{room_id}/\{uid}#alt\{alt_id}", cands))
+}

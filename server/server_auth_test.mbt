@@ -370,3 +370,137 @@ async test "Stage B1: Live MOQT server enforces JWT REGISTER/USE_ALIAS and runti
     rt.stop()
   })
 }
+
+///|
+test "Phase 7: lunacast token CLI mints HS256 & EdDSA room JWTs, bans plaintext CLI secrets, and grants same-room catalog read" {
+  let hs_secret = b"lunacast-token-cli-hs256-secret-32b"
+  // 1. Plaintext `--secret=` flag and path-segment injection in `--sub`/`--room` MUST be rejected!
+  assert_true(
+    @server.mint_room_jwt_from_args(
+      ["--sub=alice", "--room=demo", "--secret=leaked"][:],
+      now_sec=1_700_000_000L,
+      hs256_secret=hs_secret,
+    )
+    is Err(_),
+  )
+  assert_true(
+    @server.mint_room_jwt_from_args(
+      ["--sub=alice/evil", "--room=demo"][:],
+      now_sec=1_700_000_000L,
+      hs256_secret=hs_secret,
+    )
+    is Err(_),
+  )
+  assert_true(
+    @server.mint_room_jwt_from_args(
+      ["--sub=alice", "--room=demo/escape"][:],
+      now_sec=1_700_000_000L,
+      hs256_secret=hs_secret,
+    )
+    is Err(_),
+  )
+
+  // 2. Mint Alice's HS256 room token (`--sub=alice --room=demo --sources=camera,microphone --max-bitrate-bps=900000`).
+  guard @server.mint_room_jwt_from_args(
+      [
+        "--sub=alice", "--room=demo", "--sources=camera,microphone", "--max-bitrate-bps=900000",
+        "--ttl-sec=600", "--gen=3",
+      ][:],
+      now_sec=1_700_000_000L,
+      hs256_secret=hs_secret,
+    )
+    is Ok((alice_tok, _, false)) else {
+    fail("expected HS256 token minting to succeed")
+  }
+  let v_hs = @server.AuthVerifier::new(
+    hs256_secret=hs_secret,
+    required_root="room",
+  )
+  let tok_bytes = @cluster.string_to_utf8_bytes(alice_tok)
+  // Alice CAN publish camera video in `room/demo/alice`, CANNOT publish screen, CANNOT publish as bob!
+  assert_true(
+    v_hs.authorize(
+      PublishTrack,
+      { parts: [b"room", b"demo", b"alice"], },
+      [(0UL, tok_bytes)],
+      [],
+      now_sec=1_700_000_100L,
+      track_name=b"video-720p",
+    )
+    is Allowed(_),
+  )
+  assert_true(
+    v_hs.authorize(
+      PublishTrack,
+      { parts: [b"room", b"demo", b"alice"], },
+      [(0UL, tok_bytes)],
+      [],
+      now_sec=1_700_000_100L,
+      track_name=b"screen",
+    )
+    is Unauthorized(_),
+  )
+  // Alice CAN subscribe to same-room synthesized MSF catalog `lunacast/v1/room/demo/catalog`,
+  // and CANNOT subscribe to another room's catalog `lunacast/v1/room/secret-room/catalog`!
+  assert_true(
+    v_hs.authorize(
+      SubscribeTrack,
+      { parts: [b"lunacast", b"v1", b"room", b"demo"], },
+      [(0UL, tok_bytes)],
+      [],
+      now_sec=1_700_000_100L,
+      track_name=b"catalog",
+    )
+    is Allowed(_),
+  )
+  assert_true(
+    v_hs.authorize(
+      SubscribeTrack,
+      { parts: [b"lunacast", b"v1", b"room", b"secret-room"], },
+      [(0UL, tok_bytes)],
+      [],
+      now_sec=1_700_000_100L,
+      track_name=b"catalog",
+    )
+    is Unauthorized(_),
+  )
+
+  // 3. Mint EdDSA room token and verify against derived 32-byte Ed25519 public key!
+  let ed_seed = Bytes::make(32, b'\x42')
+  let ed_pub = @server.ed25519_public_key_from_seed(ed_seed[:])
+  guard @server.mint_room_jwt_from_args(
+      [
+        "--sub=bob", "--room=demo", "--alg=EdDSA", "--can-publish=false", "--json",
+      ][:],
+      now_sec=1_700_000_000L,
+      ed25519_seed=ed_seed,
+    )
+    is Ok((bob_tok, meta_j, true)) else {
+    fail("expected EdDSA token minting to succeed")
+  }
+  assert_true(meta_j.stringify().contains("ed25519_public_key_hex"))
+  let v_ed = @server.AuthVerifier::new(ed25519_pub=ed_pub, required_root="room")
+  let bob_bytes = @cluster.string_to_utf8_bytes(bob_tok)
+  assert_true(
+    v_ed.authorize(
+      SubscribeTrack,
+      { parts: [b"room", b"demo", b"alice"], },
+      [(0UL, bob_bytes)],
+      [],
+      now_sec=1_700_000_050L,
+      track_name=b"video-180p",
+    )
+    is Allowed(_),
+  )
+  assert_true(
+    v_ed.authorize(
+      PublishTrack,
+      { parts: [b"room", b"demo", b"bob"], },
+      [(0UL, bob_bytes)],
+      [],
+      now_sec=1_700_000_050L,
+      track_name=b"video",
+    )
+    is Unauthorized(_),
+  )
+}

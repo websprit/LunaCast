@@ -2,96 +2,143 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-**LunaCast** is a pure [MoonBit](https://www.moonbitlang.com/) **MoQ (Media over QUIC) Relay & SFU** designed around a strict **Sans-I/O** architecture, targeting sub-second real-time media distribution across Native servers and WebAssembly browser clients.
+**LunaCast** is a pure [MoonBit](https://www.moonbitlang.com/) **MoQ (Media over QUIC) Relay & SFU** engineered around a strict **Sans-I/O** core, targeting sub-second real-time media distribution and conferencing across Native multi-process clusters and WebAssembly (`wasm-gc`) browser clients.
 
-> **Project Status: Alpha (`v0.1.0` — Phase 1–5 Complete, Phase 6 In Planning)**
+> **Project Status: `v0.1.0` — Phases 0–7 Complete**
 >
-> Phases 1–5 (Raw QUIC & WebTransport/H3 ingress, Sans-I/O MOQT `draft-23` + LOC + MSF core, zero-copy Relay engine, and multi-process / multi-node cascade with `meetecho/imquic` cross-stack interop) are implemented and benchmarked. Phase 6 (SFU room layer, browser Wasm SDK, and deployment manifests) is not yet implemented; evaluate against your workload before production deployment.
+> All 21 packages (10 cross-target Sans-I/O packages + 11 Native runtime/cluster/benchmark packages), cross-stack interop against `meetecho/imquic` and headless Google Chrome, live SFU controllers (zero-decryption LOC active speaker, MOQT-native Dynacast, water-filling BWE, IDR-gated `altGroup` Simulcast switching, Room Admin & HMAC Webhooks), the zero-import `wasm-gc` browser SDK (`web/lunacast_wasm.wasm`), and structurally verified Kubernetes / systemd manifests are implemented.
 
 ---
 
 ## Why LunaCast?
 
-- **Built for MoQ, not legacy WebRTC baggage**: Traditional WebRTC SFUs carry five layers of historical complexity (`SDP + ICE + DTLS + SRTP + SCTP`). MoQ (`draft-ietf-moq-transport`) unifies real-time media pub/sub directly over **QUIC** and **WebTransport over HTTP/3**.
-- **One Core, Dual Targets (Native + Wasm)**: By keeping the MOQT wire codec and session state machine strictly Sans-I/O in MoonBit, the same core logic can compile into both a **native server Relay/SFU** and a **compact WebAssembly browser SDK** (paired with `WebTransport` + `WebCodecs`).
-- **Predictable Memory & Ergonomics**: Explores building real-time media infrastructure with MoonBit's algebraic data types, exhaustive pattern matching, structured concurrency, and reference-counted native compilation — without traditional stop-the-world GC pauses or Rust's borrow-checker complexity.
-- **Modular Ecosystem Contribution**: Rather than a monolithic server, LunaCast aims to split reusable building blocks (`webtransport-h3`, `moqt-core`, `moq-relay`) for the MoonBit (`mooncakes.io`) ecosystem.
+- **Built for MoQ, Free of Legacy WebRTC Baggage**: Traditional WebRTC SFUs carry five layers of historical complexity (`SDP + ICE + DTLS + SRTP + SCTP`). LunaCast unifies real-time media pub/sub directly over **QUIC**, **WebTransport over HTTP/3** (`draft-ietf-webtrans-http3-17`), and **WebSocket `QMUX-v1`** fallback using IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**.
+- **One Core, Dual Targets (Native + Wasm-GC)**: Wire codecs, session state machines, LOC fast metadata scanners, MSF catalog aggregators, and SFU schedulers are 100% Sans-I/O MoonBit. The exact same protocol core powers both the **native multi-worker server** and a **~219 KiB zero-host-import `wasm-gc` browser SDK** (`web/lunacast_wasm.wasm`).
+- **Zero-Allocation Hot Path & Bounded Memory**: Media forwarding uses `#valtype` descriptors, `SlotMap` $O(1)$ array indexing, and read-only `BytesView` slice pass-through (**0 steady-state `moonbit_malloc` calls** on Subgroup forwarding, **P50 `52.3 us` / P99 `116.6 us`** 1-to-100 fan-out latency, **`~59.8 KiB / live QUIC conn`**).
+- **E2EE-Compatible Conferencing Intelligence**: Extracts RFC 6464 audio levels and RFC 9626 video frame markings from `LOC` public/immutable properties (`0x0B`) without decrypting media payloads — driving dominant-speaker video priority boosts, MOQT `REQUEST_UPDATE` Dynacast, and atomic cross-track `altGroup` Simulcast cutovers.
+
+---
+
+## Quick Start
+
+### 1. Run Runnable End-to-End Examples
+
+```sh
+# 1) Single-node authenticated SFU + built-in 'lunacast token' JWT minting + MSF Catalog + Mute/Kick
+./examples/01_single_node_jwt_room.sh
+
+# 2) 4-Worker single-port multi-process cluster (--workers=4 --dispatch=pure) + L2 cascade + NAT migration
+./examples/02_cluster_4workers_cascade.sh
+
+# 3) Live Browser WebTransport + WebCodecs Simulcast Room Demo (Alice 180p+360p, Bob 300kbps, Carol uncapped)
+./examples/03_browser_simulcast_demo.sh
+```
+
+### 2. Mint Room JWTs & Launch Manually
+
+Secrets are passed strictly via environment variables or `--*-file` mounts (plaintext secret CLI flags are forbidden):
+
+```sh
+moon build --target native --release cmd/lunacast
+LUNACAST=./_build/native/release/build/cmd/lunacast/lunacast.exe
+
+# Mint an HS256 participant token using the built-in subcommand
+export LUNACAST_AUTH_JWT_SECRET="replace-with-at-least-16-byte-secret"
+ALICE_JWT="$("$LUNACAST" token --sub=alice --room=demo --sources=camera,microphone --ttl-sec=3600)"
+
+# Start a 4-worker standalone node with authenticated Admin HTTP + auto MSF room catalog synthesis
+LUNACAST_CLUSTER_SECRET="$(openssl rand -hex 32)" \
+LUNACAST_CERT_SEED="$(openssl rand -hex 32)" \
+LUNACAST_ADMIN_TOKEN="$(openssl rand -hex 16)" \
+LUNACAST_AUTH_REQUIRED_ROOT="room" \
+"$LUNACAST" \
+  --role=standalone \
+  --dispatch=pure \
+  --workers=4 \
+  --listen=0.0.0.0:4433 \
+  --admin-http=127.0.0.1:8080 \
+  --auto-room-catalog=true
+```
 
 ---
 
 ## Architecture Overview
 
-See [docs/architecture.md](./docs/architecture.md) for the full `v0.1.0` engineering architecture blueprint (hot/cold path separation, `#valtype` zero-allocation forwarding, two-level QUIC-LB CID, multi-OS pure MoonBit / optional Linux eBPF dispatch, and distributed `ClusterDirectory`).
-
-LunaCast separates OS-level I/O from pure protocol and routing logic:
+See [docs/architecture.md](./docs/architecture.md) for the complete `v0.1.0` engineering blueprint.
 
 ```text
 +-----------------------------------------------------------------------+
-| L5: SFU Conference Layer (Room / Auth / Catalog / Simulcast Switching)|
+| L5: SFU Conference Layer (ActiveSpeaker / Dynacast / BWE / Simulcast) |
 +-----------------------------------------------------------------------+
-| L4: MoQ Relay Core (Sans-I/O: Pub/Sub Router / Fan-out / Cache / QoS) |
+| L4: MoQ Relay Core (Sans-I/O: SlotMap / TrackCache / PeerPacer / Trie)|
 +-----------------------------------------------------------------------+
-| L3: MOQT Protocol & Session (Sans-I/O: Native Server + Wasm Browser)  |
-+-----------------------------------+-----------------------------------+
-| L2a: Raw QUIC Ingress / Cascade   | L2b: HTTP/3 + WebTransport        |
-|      (Native & Relay-to-Relay)    |      (Browser Ingress via CONNECT)|
-+-----------------------------------+-----------------------------------+
-| L1: QUIC & TLS 1.3 Transport (moonquic + moontls, ChaCha20 & mTLS)    |
+| L3: MOQT draft-23 + LOC-05 + MSF-02 (Sans-I/O: Native + Wasm-GC Core) |
++-----------------------+-----------------------+-----------------------+
+| L2a: Raw QUIC + mTLS  | L2b: WebTransport/H3  | L2c: WebSocket QMUX-v1|
++-----------------------+-----------------------+-----------------------+
+| L1: QUIC & TLS 1.3 (moonquic + moontls, ChaCha20 priority, 8B CID)    |
 +-----------------------------------------------------------------------+
-| L0: Native UDP Event Loop & Multi-Process Worker Pool                 |
+| L0: Decoupled UDP Driver, 32B Loopback L2 Cascade & Multi-Worker Pool |
 +-----------------------------------------------------------------------+
 ```
 
-### Target Specifications
+### Measured Benchmarks (Apple M4 Pro, `--release`)
 
-- **MOQT**: Tracking IETF [`draft-ietf-moq-transport`](https://datatracker.ietf.org/doc/draft-ietf-moq-transport/) (aligning toward the latest `-23` specification and active interop profiles).
-- **Transport**: Raw QUIC (RFC 9000 / RFC 9221 Datagrams) and **WebTransport over HTTP/3** (Extended `CONNECT` + Capsules) for browser compatibility.
-
----
-
-## Explicit Design Trade-offs
-
-Building a real-time media server in a young language requires facing runtime constraints upfront:
-
-1. **Multi-Process Workers for Multi-Core Scaling**: MoonBit's current native runtime uses a single-threaded cooperative event loop with non-atomic reference counting. LunaCast adopts a **mediasoup-style multi-process worker model** (room-level sharding or `SO_REUSEPORT` routing) to utilize multiple CPU cores while isolating per-worker faults.
-2. **Pluggable Cryptography Boundary**: Pure MoonBit software AEAD makes zero-dependency builds and Wasm reuse straightforward, but lacks direct AES-NI / ARMv8 Crypto acceleration. LunaCast abstracts packet protection behind a pluggable trait so pure MoonBit remains the default while hardware-accelerated backends can be swapped in if benchmarks demand it.
-3. **Zero-Copy Fan-out & Slow-Consumer Isolation**: Upstream media payloads are shared via reference-counted read-only `Bytes` slices across subscribers rather than copied per viewer. Under congestion, per-subscriber queues enforce priority scheduling — preserving audio and issuing `RESET_STREAM` on stale video groups to keep latency bounded.
-4. **Sans-I/O Fuzzing & Verification**: Protocol codecs and state machines live in pure packages, enabling `quickcheck` property/fuzz testing against malformed network packets and exploratory invariant checks with `moonc-prove`.
-
----
-
-## Package Layout
-
-Package dependencies follow a four-layer DAG enforced by [`scripts/check_package_boundaries.py`](./scripts/check_package_boundaries.py) (see [`AGENTS.md`](./AGENTS.md) for engineering rules):
-
-| Package | Role | Target Backends |
+| Metric | Measured Result | Gate |
 | --- | --- | --- |
-| `.`, `cid/`, `webtransport_h3/` | Root metadata, two-level QUIC-LB routing CID & HTTP/3 WebTransport (`draft-17`) | Native, Wasm-GC |
-| `moqt/{wire,session}/`, `loc/`, `msf/` | Sans-I/O MOQT `draft-23` codecs, session state machine, LOC & MSF catalog | Native, Wasm-GC |
-| `relay/` | Zero-copy `RelayEngine`, `TrackCache`, `PeerPacer`, namespace & subscription routing | Native, Wasm-GC |
-| `driver/`, `cluster/`, `cascade/`, `server/` | Native UDP QUIC/mTLS transport, `ClusterDirectory`, L2/L3 cascade, multi-worker runtime | Native |
-| `cmd/lunacast/` | Unified production binary (`--role=standalone\|router\|worker`) | Native |
-| `testkit/`, `bench/`, `bpf/` | Isolated test harness (`MoqtNetClient`), reproducible benchmarks/probes & optional Linux eBPF router | Native / Linux eBPF |
+| 1-to-100 LOC 4 KiB Fan-Out Latency | **P50 `52.3 us` / P99 `116.6 us`** (`55.8 Gbps` slice fan-out) | `< 1 ms` |
+| Steady-State Subgroup Forwarding Heap Allocs | **`0` `moonbit_malloc` calls** (`#valtype` + scratch ring) | `0` |
+| Resident Memory per Live Connection | **`5.87 KiB`** (L4) / **`16.32 KiB`** (Sans-I/O) / **`59.84 KiB`** (Live UDP QUIC) | `< 64 KiB` |
+| Single-Core Encrypted UDP Loopback | **Median `358.2 Mbps` / Max `392.0 Mbps`** (`ChaCha20-Poly1305` `1.12 Gbps`) | `>= 350 Mbps` |
+| Zero-Import `wasm-gc` Browser SDK Binary | **`223,824 B` (~219 KiB)** (`web/lunacast_wasm.wasm`) | Zero host imports |
+
+---
+
+## Package & Directory Layout
+
+Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_package_boundaries.py`](./scripts/check_package_boundaries.py) (see [`AGENTS.md`](./AGENTS.md)):
+
+| Path | Responsibility | Targets |
+| --- | --- | --- |
+| `.`, `cid/`, `webtransport_h3/` | Version metadata, 8B two-level routing CID (`SplitMix64`), HTTP/3 WebTransport (`draft-17` + Chrome compat) | Native, Wasm-GC |
+| `moqt/{wire,session}/`, `loc/`, `msf/` | MOQT `draft-23` wire codecs, session & §8.8 Token Alias FSM, LOC `0x0B` fast metadata, MSF `draft-02` catalog + GZIP | Native, Wasm-GC |
+| `relay/` | Zero-copy `RelayEngine`, TTL + $O(1)$ LRU `TrackCache`, two-level `PeerPacer`, atomic `altGroup` track rebinding | Native, Wasm-GC |
+| `sfu/` | `ActiveSpeakerObserver`, `DynacastController`, water-filling `PeerBandwidthAllocator`, `SimulcastSwitcher`, `RoomManager` | Native, Wasm-GC |
+| `wasm_sdk/` & `web/` | Scalar-ABI `foreign_library` SDK (`LunaClient` + 500 ppm `SlewClock`) & zero-bundler Annex-B WebCodecs Simulcast demo | Wasm-GC / Browser |
+| `driver/`, `cluster/`, `cascade/`, `server/` | UDP QUIC/mTLS driver, `etcd`/`redis`/`gossip`/`standalone` directory, L1/L2/L3 cascade, JWT auth, WS `QMUX-v1`, Room HTTP/Webhooks | Native |
+| `cmd/lunacast/` | Unified production binary (`--role=standalone\|router\|worker` + `lunacast token` subcommand) | Native |
+| `deploy/`, `examples/`, `bpf/`, `bench/`, `testkit/` | K8s/systemd/Windows manifests (`check_deploy_manifests.py`), runnable examples, Linux eBPF `SO_REUSEPORT` router, benchmarks & test client | Native / Ops |
 
 ---
 
 ## Roadmap
 
-- [x] **Phase 0 — Bootstrap**: Repository setup, architectural framing, and bilingual documentation.
-- [x] **Phase 1 — Transport & Throughput Spike**: Audited and benchmarked `moonquic` + `moontls` server handshake, QUIC Datagrams, `RESET_STREAM`, single-core encrypted throughput (`ChaCha20-Poly1305` 1.12 Gbps duplex / 671 Mbps full stack), and UDP loopback (`bench/phase1_probe`).
-- [x] **Phase 2 — WebTransport over HTTP/3**: Implemented server-side WebTransport (`webtransport_h3`, `driver`, `cid`, `bench/wt_echo`) and validated 358 Mbps median UDP downlink plus live Chrome `new WebTransport(...)`.
-- [x] **Phase 3 — Sans-I/O MOQT Core**: Implemented `moqt/{wire,session}` (`draft-23`), `loc`, and `msf`, passing fuzz suites and live cross-stack `meetecho/imquic` interop (Raw QUIC 7/7 + WebTransport 7/7).
-- [x] **Phase 4 — MoQ Relay Engine**: Implemented `relay` zero-copy fan-out (`P99 ~180 us` for 1-to-100), LRU Group cache / `FETCH`, and two-level congestion shedding (`bench/phase4_relay_bench`).
-- [x] **Phase 5 — Multi-Process Cluster & Cascading**: Implemented `cluster` (`etcd`/`redis`/`gossip`/`standalone`), `cascade`, `server`, `cmd/lunacast`, `testkit`, and `bpf/cid_reuseport.c` with mid-flight `SIGKILL` survival and graceful `GOAWAY` drain (`bench/lunacast_bench`).
-- [ ] **Phase 6 — SFU Layer & Browser Wasm SDK**: Room namespace auth, Catalog signaling, Simulcast track switching, and an end-to-end Chrome `WebTransport + WebCodecs` demo.
+- [x] **Phase 0 — Bootstrap**: Repository setup, architectural boundaries, and bilingual blueprints.
+- [x] **Phase 1 — Transport & Throughput Spike**: Benchmarked `moonquic` + `moontls` (`ChaCha20-Poly1305` 1.12 Gbps duplex / 671 Mbps full stack, `bench/phase1_probe`).
+- [x] **Phase 2 — WebTransport over HTTP/3**: Implemented `webtransport_h3`, `driver`, `cid`, and `bench/wt_echo` (358 Mbps median UDP downlink + headless Chrome E2E).
+- [x] **Phase 3 — Sans-I/O MOQT Core**: Implemented `moqt/{wire,session}` (`draft-23`), `loc` (`draft-05`), and `msf` (`draft-02`), passing 100k fuzz cases and `meetecho/imquic` interop (Raw QUIC 7/7 + WebTransport 7/7).
+- [x] **Phase 4 — MoQ Relay Engine**: Implemented zero-copy `RelayEngine`, 64 MiB LRU `TrackCache` / `FETCH`, and two-level `PeerPacer` shedding (`bench/phase4_relay_bench`).
+- [x] **Phase 5 — Multi-Process Cluster & Cascading**: Implemented `cluster` (`etcd`/`redis`/`gossip`/`standalone`), L2 32B Loopback TCP + L3 Raw QUIC mTLS cascade, `SIGKILL` survival, and `GOAWAY` drain (`bench/lunacast_bench`, `bpf/`).
+- [x] **Phase 6 — SFU Layer, Browser Wasm-GC SDK & Deploy Manifests**: Implemented `sfu/`, `wasm_sdk/` (`web/lunacast_wasm.wasm`), `web/` WebTransport + WS `QMUX-v1` + WebCodecs stage, HS256/EdDSA/JWK JWT auth, Room Admin APIs + SSRF-safe HMAC Webhooks, and K8s/systemd manifests.
+- [x] **Phase 7 — True Multi-Track Simulcast, Token CLI & Delivery Polish**: Wired atomic MSF `altGroup` cross-track IDR cutover (`rebind_subscription_track`), built-in `lunacast token` CLI, dual-rendition browser Simulcast with synthetic fallback, and runnable `examples/`.
 
 ---
 
-## Toolchain Requirements
+## Verification & Toolchain
 
-LunaCast targets **MoonBit `v1.0.0-rc1` or later** (macOS Apple Silicon / Linux x86-64 & ARM64).
+LunaCast targets **MoonBit `v1.0.0-rc1` or later** (`moon` CLI) on Linux (`x86_64` / `arm64`) and macOS (`Apple Silicon`). Install `moon` via the [MoonBit Download Guide](https://www.moonbitlang.com/download/).
 
-See the [MoonBit Download Guide](https://www.moonbitlang.com/download/) to install the `moon` CLI toolchain.
+```sh
+python3 scripts/check_package_boundaries.py
+python3 scripts/check_deploy_manifests.py
+make -C bpf selftest
+./scripts/build_web_wasm.sh
+moon check --target native --deny-warn
+moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+moon test --target native
+moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+./scripts/interop_phase2_chrome.sh
+```
 
 ---
 

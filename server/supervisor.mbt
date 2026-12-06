@@ -74,6 +74,9 @@ pub async fn run_multiprocess_cluster(
       cfg.webhook_secret[:],
     )
   }
+  if cfg.auto_room_catalog {
+    child_env["LUNACAST_AUTO_ROOM_CATALOG"] = "true"
+  }
 
   // Zero-TOCTOU port allocation: workers bind `127.0.0.1:0` directly inside their own processes
   // and report their kernel-assigned `(udp_addr, loop_addr)` over the authenticated supervisor

@@ -300,7 +300,7 @@ pub async fn WorkerRuntime::run(
           self.conns.remove(cid)
           self.sess_refs.remove(cid)
         }
-        self.tick_sfu_controllers(now_us)
+        self.tick_sfu_controllers(ctx, now_us)
         self.reap_idle_cascade_pulls(now_ms)
       },
       on_session=(sess, now_us) => {
@@ -344,7 +344,7 @@ pub async fn WorkerRuntime::run(
           self.relay,
           now_us,
           on_local_track_published=tr => {
-            self.on_sfu_track_published(tr, now_us)
+            self.on_sfu_track_published(pc.peer_id, tr, now_us, ctx=Some(ctx))
             self.notify_local_publish(ctx, tr.track_ns)
           },
           on_local_track_unpublished=tr => {
