@@ -267,3 +267,22 @@ test "fuzz: 50,000 arbitrary UDP packets never panic in route_udp_packet" {
   }
   assert_true(routed > 0 && init > 0 && inv > 0)
 }
+
+///|
+test "route_udp_packet deterministically rejects forged inbound Retry packets" {
+  let sec = @cid.CidSecret::new(
+    0x1122_3344_5566_7788UL,
+    config_rotation=b'\x00',
+  )
+  let srv_cid = try! @cid.try_encode_cid(
+    3U.to_uint16(),
+    b'\x02',
+    sec,
+    b"\xAA\xBB\xCC\xDD"[:],
+  )
+  // QUIC v1 Retry (long-header type = 3 -> 0xf0) and QUIC v2 Retry (type = 0 -> 0xc0)
+  let v1_retry = b"\xf0\x00\x00\x00\x01\x08" + srv_cid + b"\x00\x11\x22"
+  let v2_retry = b"\xc0\x6b\x33\x43\xcf\x08" + srv_cid + b"\x00\x11\x22"
+  assert_eq(@cid.route_udp_packet(v1_retry[:], sec), Invalid)
+  assert_eq(@cid.route_udp_packet(v2_retry[:], sec), Invalid)
+}

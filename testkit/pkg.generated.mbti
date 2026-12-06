@@ -2,10 +2,6 @@
 package "websprit/lunacast/testkit"
 
 import {
-  "moonbitlang/async/socket",
-  "moonbitstack/moonquic/conn",
-  "websprit/lunacast/driver",
-  "websprit/lunacast/moqt/session",
   "websprit/lunacast/moqt/wire",
 }
 
@@ -15,24 +11,9 @@ import {
 
 // Types and methods
 pub struct MoqtNetClient {
-  server_addr : @socket.Addr
-  quic : @conn.Client
-  moqt : @session.MoqtSession
-  mut udp : @socket.UdpClient
-  clock : @driver.MonotonicClock
-  rx_buf : FixedArray[Byte]
-  received_objects : Array[(UInt64, UInt64, Bytes)]
-  mut next_bidi_sid : UInt64
-  mut ctrl_sid : UInt64?
-  mut setup_sent : Bool
-  mut established : Bool
-  mut sub_ok_count : Int32
-  mut pub_ok_count : Int32
-  mut req_ok_count : Int32
-  mut last_req_error : UInt64?
-  mut goaway_uri : String?
-  mut closed : Bool
+  // private fields
 }
+pub fn MoqtNetClient::cancel_request_stream(Self, UInt64) -> Bool
 pub fn MoqtNetClient::close(Self) -> Unit
 pub fn MoqtNetClient::close_request_stream(Self, UInt64) -> Bool
 pub async fn MoqtNetClient::connect(String, Bytes, high_throughput? : Bool) -> Self

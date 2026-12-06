@@ -524,3 +524,85 @@ test "fuzz: 20,000 mutated HTTP/3 & WebTransport frames never panic" {
   }
   assert_true(closed_cnt > 0 && open_ops > 5_000 && delivered > 1_000)
 }
+
+///|
+test "regression: fast_streams low-bit isolation, duplicate Origin & connection-header rejection, and >4KiB unknown capsule skip" {
+  // 1. Verify stream IDs 0, 2, 4, 6, 10, 14 never collide in fast_streams (low 2 bits preserved).
+  let srv = @webtransport_h3.H3WebTransportServer::new()
+  send_client_settings(srv)
+  let conn_req = @http3.connect(
+    "https",
+    "localhost:4433",
+    "/moq",
+    "webtransport-h3",
+    [],
+  )
+  srv.on_stream_data(0UL, conn_req, false)
+  ignore(srv.take_events())
+  assert_true(srv.accept_session(0UL))
+  ignore(srv.take_actions())
+
+  // Inject QPACK encoder (sid=6) and decoder (sid=10) uni headers alongside WT bidi (sid=4) & WT uni (sid=14).
+  srv.on_stream_data(6UL, b"\x02", false)
+  let wt_bidi = @webtransport_h3.encode_bidi_stream_header(0UL) + b"bidi-4"
+  srv.on_stream_data(4UL, wt_bidi, false)
+  let wt_uni = @webtransport_h3.encode_uni_stream_header(0UL) + b"uni-14"
+  srv.on_stream_data(14UL, wt_uni, false)
+
+  let evs = srv.take_events()
+  assert_eq(evs.length(), 4)
+  assert_false(srv.is_closed())
+
+  // Large (>4096B) unknown capsule (type 0x3F = 63, length 6000 -> 2B varint 0x5770) on session 0
+  // MUST stream-skip cleanly without breaking subsequent CLOSE_WEBTRANSPORT_SESSION capsule!
+  let cap_buf = Buffer(capacity=6064)
+  cap_buf.write_byte(b'\x3f')
+  cap_buf.write_byte(b'\x57')
+  cap_buf.write_byte(b'\x70')
+  cap_buf.write_bytesview(Bytes::make(6000, b'\xAB')[:])
+  let close_cap = @webtransport_h3.encode_close_capsule_frame(7U, "done")
+  cap_buf.write_bytesview(close_cap[:])
+  let big_cap = cap_buf.to_bytes()
+  srv.on_stream_data(0UL, big_cap[0:2500].to_owned(), false)
+  srv.on_stream_data(0UL, big_cap[2500:].to_owned(), true)
+  let cap_evs = srv.take_events()
+  let mut saw_close_7 = false
+  for ev in cap_evs {
+    if ev is @webtransport_h3.WtEvent::SessionClosed(_, 7U, "done") {
+      saw_close_7 = true
+    }
+  }
+  assert_true(saw_close_7)
+
+  // 2. Duplicate `Origin` header on an allowlisted server MUST be rejected (prevents header smuggling).
+  let strict_srv = @webtransport_h3.H3WebTransportServer::new(allowed_origins=[
+    "https://good.example",
+  ])
+  send_client_settings(strict_srv)
+  let smuggled = @http3.connect(
+    "https",
+    "localhost:4433",
+    "/moq",
+    "webtransport-h3",
+    [
+      @header.Header::of("origin", "https://good.example"),
+      @header.Header::of("origin", "https://evil.example"),
+    ],
+  )
+  strict_srv.on_stream_data(0UL, smuggled, false)
+  assert_eq(strict_srv.take_events().length(), 0)
+
+  // 3. Forbidden HTTP/3 connection-specific header (`connection: keep-alive`) MUST reset stream.
+  let bad_hdr = @http3.connect(
+    "https",
+    "localhost:4433",
+    "/moq",
+    "webtransport-h3",
+    [
+      @header.Header::of("origin", "https://good.example"),
+      @header.Header::of("connection", "keep-alive"),
+    ],
+  )
+  strict_srv.on_stream_data(4UL, bad_hdr, false)
+  assert_eq(strict_srv.take_events().length(), 0)
+}

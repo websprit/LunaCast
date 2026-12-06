@@ -143,6 +143,7 @@ test "relay propagates upstream Subgroup RESET_STREAM to cache and downstream pe
     object_id: 0UL,
     priority: b'\x80',
     default_priority: false,
+    end_of_group: false,
     status: @wire.obj_status_normal,
     properties: b""[:],
     payload_len: 4000,
@@ -469,4 +470,216 @@ test "relay resets open downstream Subgroup stream when upstream switches to a c
   let (h2, _) = (try! @wire.parse_uni_stream_header(w2[:])).unwrap()
   guard h2 is @wire.Subgroup(sh2) else { fail("expected subgroup header") }
   assert_false(sh2.first_object)
+}
+
+///|
+test "regression: multi-chunk mid-object drop resets stream, out-of-order Group 0 FETCH succeeds, FirstObjectId>0 & Datagram EOG" {
+  // 1. P0-5: Multi-chunk object whose first piece already left on wire MUST reset stream when continuation drops!
+  let cfg : @relay.RelayConfig = {
+    ..@relay.RelayConfig::default(),
+    max_pending_bytes_per_peer: 8192,
+  }
+  let pacer = @relay.PeerPacer::new(config=cfg)
+  let tid : @relay.TrackId = { key: { idx: 0, gen: 1U, }, }
+  let route : @relay.SubRoute = {
+    sub: { req_id: 0UL, track: tid, },
+    tx_alias: 1UL,
+    kind: Video,
+    sub_priority: b'\x80',
+    pub_priority: b'\x80',
+    group_order: Descending,
+    delivery_timeout_ms: 0UL,
+  }
+  let piece0 = Bytes::make(4000, b'\x11')
+  assert_eq(
+    pacer.enqueue_routed(
+      {
+        track_id: tid,
+        delivery: @wire.Subgroup,
+        group_id: 1UL,
+        subgroup_id: 0UL,
+        object_id: 0UL,
+        priority: b'\x80',
+        default_priority: false,
+        status: @wire.obj_status_normal,
+        subgroup_first_object: true,
+        subgroup_end_of_group: false,
+        meta: @loc.LocFastMeta::empty(),
+        raw_props: b""[:],
+        payload_len: 14_000,
+        offset: 0,
+        payload: piece0[:],
+        arrival_ms: 10UL,
+      },
+      route,
+      10UL,
+    ),
+    Enqueued,
+  )
+  // Drain piece0 onto the wire (`header_sent == true`, `prev_sent_oid == 0`).
+  guard pacer.poll_next(10UL) is SendSubgroupObject(stream_id=sid0, ..) else {
+    fail("expected piece0 send")
+  }
+  // Inject oversized continuation piece (> 8192 cap) -> DroppedOverCap MUST queue ResetStream(sid0)!
+  let huge_piece = Bytes::make(9000, b'\x22')
+  assert_eq(
+    pacer.enqueue_routed(
+      {
+        track_id: tid,
+        delivery: @wire.Subgroup,
+        group_id: 1UL,
+        subgroup_id: 0UL,
+        object_id: 0UL,
+        priority: b'\x80',
+        default_priority: false,
+        status: @wire.obj_status_normal,
+        subgroup_first_object: false,
+        subgroup_end_of_group: false,
+        meta: @loc.LocFastMeta::empty(),
+        raw_props: b""[:],
+        payload_len: 14_000,
+        offset: 4000,
+        payload: huge_piece[:],
+        arrival_ms: 11UL,
+      },
+      route,
+      11UL,
+    ),
+    DroppedOverCap,
+  )
+  assert_eq(
+    pacer.poll_next(11UL),
+    ResetStream(stream_id=sid0, code=@wire.reset_delivery_timeout),
+  )
+
+  // 2. P0-8: Out-of-order cached `Group 0` + evicted `Group 1` under ascending & descending FETCH!
+  let relay_cfg : @relay.RelayConfig = {
+    ..@relay.RelayConfig::default(),
+    broadcast_track_cache_cap_bytes: 280,
+  }
+  let relay = @relay.RelayEngine::new(config=relay_cfg)
+  let pub_p = relay.add_peer().unwrap()
+  let sub_p = relay.add_peer().unwrap()
+  let tr = mk_track([b"fetch", b"gap"], b"v")
+  ignore(
+    relay.register_publisher(pub_p, tr, 0UL, kind=Video, cache_mode=Windowed),
+  )
+  // Insert Group 1, then Group 2 -> evicts Group 1 (`has_evicted = true, max_evicted_group = 1`),
+  // then late-arriving Group 0 (fits alongside Group 2)!
+  let p60 = Bytes::make(60, b'\x41')
+  ignore(
+    relay.on_object_chunk(pub_p, mk_chunk(0UL, 1UL, 0UL, 0UL, b"", p60), 1UL),
+  )
+  ignore(
+    relay.on_object_chunk(pub_p, mk_chunk(0UL, 2UL, 0UL, 0UL, b"", p60), 2UL),
+  )
+  let p20 = Bytes::make(20, b'\x42')
+  ignore(
+    relay.on_object_chunk(pub_p, mk_chunk(0UL, 0UL, 0UL, 0UL, b"", p20), 3UL),
+  )
+
+  let asc_buf = Buffer()
+  let all_flt : @wire.LocationFilter = {
+    filter_type: @wire.loc_filter_absolute_start,
+    start_group: 0UL,
+    start_object: 0UL,
+    end_group_delta: 0UL,
+    end_object: 0UL,
+  }
+  assert_true(
+    relay.handle_fetch(sub_p, 0UL, tr, all_flt, descending=false, asc_buf)
+    is ServedFromCache(objects_written=2, ..),
+  )
+  let asc_raw = asc_buf.to_bytes()
+  let (_, h_used) = (try! @wire.parse_uni_stream_header(asc_raw[:])).unwrap()
+  let fr_asc = @wire.FetchReader::new(0UL, descending=false)
+  let asc_statuses : Array[UInt64] = []
+  try! fr_asc.feed(asc_raw[h_used:], true, c => asc_statuses.push(c.status))
+  assert_true(asc_statuses.contains(@wire.fetch_end_of_unknown_range))
+
+  let desc_buf = Buffer()
+  assert_true(
+    relay.handle_fetch(sub_p, 2UL, tr, all_flt, descending=true, desc_buf)
+    is ServedFromCache(objects_written=2, ..),
+  )
+  let desc_raw = desc_buf.to_bytes()
+  let (_, dh_used) = (try! @wire.parse_uni_stream_header(desc_raw[:])).unwrap()
+  let fr_desc = @wire.FetchReader::new(2UL, descending=true)
+  let desc_statuses : Array[UInt64] = []
+  try! fr_desc.feed(desc_raw[dh_used:], true, c => desc_statuses.push(c.status))
+  assert_true(desc_statuses.contains(@wire.fetch_end_of_unknown_range))
+
+  // 3. Overflowing LocationFilter (start_group + end_group_delta > u64::MAX) is rejected!
+  let ovf_flt : @wire.LocationFilter = {
+    filter_type: @wire.loc_filter_absolute_group_end,
+    start_group: 0xFFFF_FFFF_FFFF_FFFFUL,
+    start_object: 0UL,
+    end_group_delta: 1UL,
+    end_object: 0UL,
+  }
+  assert_true(
+    relay.handle_fetch(sub_p, 4UL, tr, ovf_flt, Buffer()) is Error(code=c, ..) &&
+    c == @wire.req_err_invalid_range,
+  )
+
+  // 4. FirstObjectId mode with first `object_id = 7` + `end_of_group = true` and Datagram `end_of_group = true`!
+  let tr2 = mk_track([b"eog", b"preserve"], b"cam")
+  ignore(relay.register_publisher(pub_p, tr2, 2UL, kind=Video))
+  assert_true(relay.subscribe(sub_p, 10UL, tr2) is Ok(..))
+  relay.on_subgroup_header(pub_p, {
+    has_properties: true,
+    subgroup_id_mode: @wire.FirstObjectId,
+    end_of_group: true,
+    default_priority: false,
+    first_object: true,
+    track_alias: 2UL,
+    group_id: 5UL,
+    subgroup_id: 0UL,
+    priority: b'\x80',
+  })
+  assert_eq(
+    relay.on_object_chunk(pub_p, mk_chunk(2UL, 5UL, 7UL, 7UL, b"", b"k7"), 50UL),
+    1,
+  )
+  guard relay.poll_peer_next(sub_p, 50UL)
+    is SendSubgroupObject(prefix=pfx7, payload=pay7, ..) else {
+    fail("expected Subgroup object")
+  }
+  let wire7 = join_wire_piece(pfx7, pay7)
+  let (uh7, _) = (try! @wire.parse_uni_stream_header(wire7[:])).unwrap()
+  guard uh7 is @wire.Subgroup(sh7) else { fail("expected Subgroup header") }
+  assert_true(sh7.end_of_group && sh7.first_object && sh7.subgroup_id == 7UL)
+
+  // Datagram with `end_of_group = true` preserves bit 0x02 on output!
+  let dg_ch : @wire.ObjectChunk = {
+    delivery: @wire.Datagram,
+    track_alias: 2UL,
+    request_id: 0UL,
+    group_id: 6UL,
+    subgroup_id: 0UL,
+    object_id: 3UL,
+    priority: b'\x80',
+    default_priority: false,
+    end_of_group: true,
+    status: @wire.obj_status_normal,
+    properties: b""[:],
+    payload_len: 3,
+    offset: 0,
+    data: b"eog"[:],
+  }
+  assert_eq(relay.on_object_chunk(pub_p, dg_ch, 51UL), 1)
+  guard relay.poll_peer_next(sub_p, 51UL) is SendDatagram(dg_out) else {
+    fail("expected SendDatagram")
+  }
+  let out_dg_parsed = (try! @wire.parse_object_datagram(dg_out.to_owned()[:])).unwrap()
+  assert_true(out_dg_parsed.end_of_group)
+
+  // 5. `unsubscribe_tracks` cleans up auto-spawned subscriptions!
+  let watcher = relay.add_peer().unwrap()
+  assert_true(
+    relay.subscribe_tracks(watcher, 20UL, { parts: [b"eog"], }) is Ok(..),
+  )
+  assert_eq(relay.track_subscriber_count(relay.find_track(tr2).unwrap()), 2)
+  assert_true(relay.unsubscribe_tracks(watcher, 20UL))
+  assert_eq(relay.track_subscriber_count(relay.find_track(tr2).unwrap()), 1)
 }

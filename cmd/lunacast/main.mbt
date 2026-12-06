@@ -25,11 +25,22 @@ async fn main {
   @signal.set_global_cancellation_signals([SIGINT, SIGTERM])
   let raw_args = @env.args()
   let exe_path = if raw_args.length() > 0 { raw_args[0] } else { "lunacast" }
+  for i = 1; i < raw_args.length(); i = i + 1 {
+    let a = raw_args[i]
+    if a == "--help" || a == "-h" {
+      println(@server.cli_usage_text())
+      return
+    }
+    if a == "--version" || a == "-V" {
+      println(@server.version_string)
+      return
+    }
+  }
 
   match @server.parse_cli_args(raw_args[:]) {
     Err(msg) => {
-      println("[LunaCast] CLI error: \{msg}")
-      abort(msg)
+      println("[LunaCast] CLI error: \{msg}\nUse --help for usage information.")
+      @env.exit(1)
     }
     Ok(cfg) =>
       match cfg.role {
@@ -77,7 +88,7 @@ async fn main {
           if cfg.worker_addrs.is_empty() {
             let msg = "--role=router requires --worker-addrs=<ip:port,...>"
             println("[LunaCast] CLI error: \{msg}")
-            abort(msg)
+            @env.exit(1)
           }
           let parsed_workers : Array[@socket.Addr] = Array(
             capacity=cfg.worker_addrs.length(),

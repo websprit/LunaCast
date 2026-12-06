@@ -1,1 +1,1 @@
-supported_targets = "native"
+// Cross-target root library package (Native + Wasm-GC).

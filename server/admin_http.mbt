@@ -227,6 +227,7 @@ async fn handle_admin_request(
     let notified = rt.trigger_local_goaway(target_uri, now_us)
     let ub = @cluster.string_to_utf8_bytes(target_uri)
     rt.broadcast_to_siblings(@cascade.loop_op_drain_goaway, ub[:])
+    rt.notify_supervisor_drain(ub[:])
     on_drain_triggered(target_uri)
     let resp : Json = {
       "draining": Json::boolean(true),

@@ -693,3 +693,56 @@ test "fuzz: mutated valid inputs never panic and fail with defined codes" {
   assert_true(ok > 1_000)
   assert_true(failed > 1_000)
 }
+
+///|
+test "regression: payload datagram preserves end_of_group and readers reject trailing objects after EndOfGroup/EndOfTrack" {
+  // 1. Payload-carrying OBJECT_DATAGRAM with END_OF_GROUP (0x02) preserves `end_of_group == true`.
+  let dg_buf = Buffer()
+  @wire.encode_object_datagram(dg_buf, {
+    track_alias: 3UL,
+    group_id: 9UL,
+    object_id: 4UL,
+    priority: Some(b'\x40'),
+    end_of_group: true,
+    status: None,
+    properties: b""[:],
+    payload: b"last-frame"[:],
+  })
+  let parsed_dg = @wire.parse_object_datagram(dg_buf.to_bytes()[:]).unwrap()
+  assert_true(parsed_dg.end_of_group)
+  assert_eq(parsed_dg.data, b"last-frame"[:])
+
+  // 2. SubgroupReader rejects trailing objects after an EndOfGroup status marker.
+  let sh : @wire.SubgroupHeader = {
+    has_properties: false,
+    subgroup_id_mode: Zero,
+    end_of_group: false,
+    default_priority: false,
+    first_object: true,
+    track_alias: 1UL,
+    group_id: 1UL,
+    subgroup_id: 0UL,
+    priority: b'\x80',
+  }
+  let sb = Buffer()
+  let sw = @wire.SubgroupWriter::new(sh)
+  sw.write_object(sb, 0UL, b""[:], b""[:], status=@wire.obj_status_end_of_group)
+  sw.write_object(sb, 1UL, b""[:], b"illegal-after-eog"[:])
+  let sr = @wire.SubgroupReader::new(sh)
+  assert_eq(
+    err_code(() => sr.feed(sb.to_bytes()[:], true, _ => ())),
+    @wire.err_malformed_object,
+  )
+
+  // 3. FetchReader rejects trailing entries after EndOfTrack (0x81).
+  let fb = Buffer()
+  let fw = @wire.FetchWriter::new()
+  fw.write_object(fb, 1UL, Some(0UL), 0UL, b'\x80', b""[:], b"last"[:])
+  fw.write_end(fb, true)
+  @wire.write_varint(fb, @wire.fetch_end_of_group)
+  let fr = @wire.FetchReader::new(0UL, descending=false)
+  assert_eq(
+    err_code(() => fr.feed(fb.to_bytes()[:], true, _ => ())),
+    @wire.err_malformed_object,
+  )
+}

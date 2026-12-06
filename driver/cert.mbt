@@ -61,6 +61,136 @@ pub fn random_cid_secret(
 }
 
 ///|
+/// Parse an IPv4 (`a.b.c.d`) or IPv6 (`::1`, `fe80::1`, `[::1]`) literal into raw RFC 5280
+/// `iPAddress` octets (4 bytes for IPv4, 16 bytes for IPv6). Returns `None` for DNS hostnames.
+fn parse_ip_literal_octets(host : String) -> Bytes? {
+  if host.is_empty() {
+    return None
+  }
+  let clean = if host.has_prefix("[") &&
+    host.has_suffix("]") &&
+    host.length() >= 2 {
+    host[1:host.length() - 1].to_owned()
+  } else {
+    host
+  }
+  // Check IPv4 dotted-quad strictly (`d.d.d.d` with 4 octets 0..255).
+  if !clean.contains(":") {
+    let octets = FixedArray::make(4, b'\x00')
+    let mut part = 0
+    let mut acc = 0
+    let mut digits = 0
+    for ch in clean {
+      let c = ch.to_int()
+      if c == 46 {
+        if digits == 0 || part >= 3 {
+          return None
+        }
+        octets[part] = acc.to_byte()
+        part += 1
+        acc = 0
+        digits = 0
+      } else if c >= 48 && c <= 57 {
+        if digits > 0 && acc == 0 {
+          return None
+        }
+        acc = acc * 10 + (c - 48)
+        if acc > 255 {
+          return None
+        }
+        digits += 1
+      } else {
+        return None
+      }
+    }
+    if part == 3 && digits > 0 {
+      octets[3] = acc.to_byte()
+      return Some(octets.unsafe_reinterpret_as_bytes())
+    }
+    return None
+  }
+  // Parse IPv6 literal (`h16` groups with optional single `::` compression).
+  let head : Array[Int32] = []
+  let tail : Array[Int32] = []
+  let mut seen_double_colon = false
+  let n = clean.length()
+  let mut i = 0
+  while i < n {
+    if i + 1 < n &&
+      clean.code_unit_at(i) == 58 &&
+      clean.code_unit_at(i + 1) == 58 {
+      if seen_double_colon {
+        return None
+      }
+      seen_double_colon = true
+      i += 2
+      if i == n {
+        break
+      }
+    } else if i > 0 {
+      if clean.code_unit_at(i) != 58 {
+        return None
+      }
+      i += 1
+      if i == n {
+        return None
+      }
+    }
+    let mut val = 0
+    let mut hdigits = 0
+    while i < n {
+      let cu = clean.code_unit_at(i).to_int()
+      let d = if cu >= 48 && cu <= 57 {
+        cu - 48
+      } else if cu >= 65 && cu <= 70 {
+        cu - 55
+      } else if cu >= 97 && cu <= 102 {
+        cu - 87
+      } else {
+        -1
+      }
+      if d < 0 {
+        break
+      }
+      if hdigits >= 4 {
+        return None
+      }
+      val = (val << 4) | d
+      hdigits += 1
+      i += 1
+    }
+    if hdigits == 0 {
+      return None
+    }
+    if seen_double_colon {
+      tail.push(val)
+    } else {
+      head.push(val)
+    }
+  }
+  let total_groups = head.length() + tail.length()
+  if seen_double_colon {
+    if total_groups >= 8 {
+      return None
+    }
+  } else if total_groups != 8 {
+    return None
+  }
+  let raw16 = FixedArray::make(16, b'\x00')
+  for k = 0; k < head.length(); k = k + 1 {
+    raw16[k * 2] = ((head[k] >> 8) & 0xFF).to_byte()
+    raw16[k * 2 + 1] = (head[k] & 0xFF).to_byte()
+  }
+  let tail_base = 8 - tail.length()
+  for k = 0; k < tail.length(); k = k + 1 {
+    let g = tail_base + k
+    raw16[g * 2] = ((tail[k] >> 8) & 0xFF).to_byte()
+    raw16[g * 2 + 1] = (tail[k] & 0xFF).to_byte()
+  }
+  Some(raw16.unsafe_reinterpret_as_bytes())
+}
+
+///|
 fn build_ecdsa_self_signed(
   ec_key : @ecdsa.PrivateKey,
   serial_seed : Bytes,
@@ -94,19 +224,37 @@ fn build_ecdsa_self_signed(
 
   // RFC 5280 §4.2.1.6: dNSName MUST NOT hold an IP literal; IP literals belong in iPAddress.
   let san : Array[@x509.GeneralName] = []
-  if host != "" && host != "127.0.0.1" && host != "::1" {
-    san.push(@x509.GeneralName::Dns(host))
+  let ip_set : Array[Bytes] = [b"\x7f\x00\x00\x01"]
+  let push_unique_ip = fn(ip_octets : Bytes) -> Unit {
+    if ip_octets.length() != 4 && ip_octets.length() != 16 {
+      return
+    }
+    for existing in ip_set {
+      if existing == ip_octets {
+        return
+      }
+    }
+    ip_set.push(ip_octets)
+  }
+  if host != "" {
+    match parse_ip_literal_octets(host) {
+      Some(ip_octets) => push_unique_ip(ip_octets)
+      None => san.push(@x509.GeneralName::Dns(host))
+    }
   }
   for d in extra_dns {
     if d != "" && d != host {
-      san.push(@x509.GeneralName::Dns(d))
+      match parse_ip_literal_octets(d) {
+        Some(ip_octets) => push_unique_ip(ip_octets)
+        None => san.push(@x509.GeneralName::Dns(d))
+      }
     }
   }
-  san.push(@x509.GeneralName::Ip(b"\x7f\x00\x00\x01"))
   for ip in extra_ips {
-    if ip.length() == 4 || ip.length() == 16 {
-      san.push(@x509.GeneralName::Ip(ip))
-    }
+    push_unique_ip(ip)
+  }
+  for ip in ip_set {
+    san.push(@x509.GeneralName::Ip(ip))
   }
 
   let eku_list : Array[String] = if allow_client_auth {
@@ -233,9 +381,17 @@ pub fn parse_trusted_certs(raw : BytesView) -> Array[Bytes] raise {
   if is_pem {
     let sb = StringBuilder(capacity=raw.length())
     for i = 0; i < raw.length(); i = i + 1 {
-      sb.write_char(raw[i].to_int().unsafe_to_char())
+      let b = raw[i].to_int()
+      let valid_ascii = b == 9 || b == 10 || b == 13 || (b >= 32 && b <= 126)
+      if !valid_ascii {
+        fail("invalid non-ASCII byte in PEM certificate bundle")
+      }
+      sb.write_char(b.unsafe_to_char())
     }
     let certs = @x509.pems(sb.to_string(), label="CERTIFICATE")
+    if certs.is_empty() {
+      fail("PEM bundle contains no CERTIFICATE blocks")
+    }
     for c in certs {
       ignore(@x509.parse(c[:]))
     }

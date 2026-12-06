@@ -40,7 +40,7 @@ pub(all) suberror CidError {
 ///|
 /// Cluster-wide CID obfuscation key material (supports key rotation via `config_rotation` 0..6).
 #valtype
-pub(all) struct CidSecret {
+pub struct CidSecret {
   config_rotation : Byte
   key : UInt64
 }
@@ -145,16 +145,16 @@ pub fn try_encode_cid(
   let plain_24 = (node_id.to_uint() << 8) | worker_slot.to_uint()
   let obf_24 = plain_24 ^ derive_mask_24(secret.key, nonce32)
 
-  Bytes::from_array([
-    first,
-    ((obf_24 >> 16) & 0xFFU).to_byte(),
-    ((obf_24 >> 8) & 0xFFU).to_byte(),
-    (obf_24 & 0xFFU).to_byte(),
-    ((nonce32 >> 24) & 0xFFU).to_byte(),
-    ((nonce32 >> 16) & 0xFFU).to_byte(),
-    ((nonce32 >> 8) & 0xFFU).to_byte(),
-    (nonce32 & 0xFFU).to_byte(),
-  ])
+  let out = FixedArray::make(8, b'\x00')
+  out[0] = first
+  out[1] = ((obf_24 >> 16) & 0xFFU).to_byte()
+  out[2] = ((obf_24 >> 8) & 0xFFU).to_byte()
+  out[3] = (obf_24 & 0xFFU).to_byte()
+  out[4] = ((nonce32 >> 24) & 0xFFU).to_byte()
+  out[5] = ((nonce32 >> 16) & 0xFFU).to_byte()
+  out[6] = ((nonce32 >> 8) & 0xFFU).to_byte()
+  out[7] = (nonce32 & 0xFFU).to_byte()
+  out.unsafe_reinterpret_as_bytes()
 }
 
 ///|
@@ -272,6 +272,15 @@ pub fn route_udp_packet(
       return Initial
     }
     let pkt_type = (first >> 4) & 0x03
+    // Clients never send Retry packets (QUIC v1 Retry=3, QUIC v2 Retry=0; RFC 9000 §17.2.5).
+    let is_retry = if version == QUIC_V2 {
+      pkt_type == 0
+    } else {
+      pkt_type == 3
+    }
+    if is_retry {
+      return Invalid
+    }
     // QUIC v1: Initial=0, 0-RTT=1; QUIC v2 (RFC 9369): Initial=1, 0-RTT=2.
     let is_initial_or_0rtt = if version == QUIC_V2 {
       pkt_type == 1 || pkt_type == 2
@@ -286,7 +295,7 @@ pub fn route_udp_packet(
       }
       return Initial
     }
-    // Known version Handshake / Retry long packet: MUST carry a valid server CID.
+    // Known version Handshake long packet: MUST carry a valid server CID.
     if dcid_len == cid_len {
       if decode_with_fallback(pkt, 6, secret, prev_secret) is Some(t) {
         return Routed(t)

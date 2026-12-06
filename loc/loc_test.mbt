@@ -122,3 +122,16 @@ test "LOC rejects malformed and duplicate properties" {
     ),
   )
 }
+
+///|
+test "extract_loc_configs rejects duplicate config attributes (0x0D / 0x0F / 0x11)" {
+  // Duplicate VIDEO_CONFIG (0x0D followed by delta 0 -> second 0x0D) MUST raise WireError.
+  let dup_vcfg = hex("0D 02 0164 00 02 0164")
+  let failed = try {
+    ignore(@loc.extract_loc_configs(dup_vcfg[:]))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(failed)
+}

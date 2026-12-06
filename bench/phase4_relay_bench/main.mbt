@@ -90,6 +90,7 @@ fn run_latency_bench(
       object_id: oid,
       priority: b'\x80',
       default_priority: false,
+      end_of_group: false,
       status: @wire.obj_status_normal,
       properties: if oid == 0UL {
         kf_props[:]
@@ -137,6 +138,7 @@ fn run_latency_bench(
       object_id: oid,
       priority: b'\x80',
       default_priority: false,
+      end_of_group: false,
       status: @wire.obj_status_normal,
       properties: if oid == 0UL {
         kf_props[:]
@@ -264,6 +266,7 @@ fn run_rss_probe(num_peers : Int32, full_stack : Bool) -> Unit {
       object_id: f.to_uint64(),
       priority: b'\x80',
       default_priority: false,
+      end_of_group: false,
       status: @wire.obj_status_normal,
       properties: if f == 0 {
         kf_props[:]
@@ -349,6 +352,7 @@ fn run_soak_30min() -> Unit {
       object_id: 0UL,
       priority: b'\x80',
       default_priority: false,
+      end_of_group: false,
       status: @wire.obj_status_normal,
       properties: kf_props[:],
       payload_len: 4096,

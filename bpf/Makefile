@@ -9,7 +9,7 @@ CFLAGS ?= -O2 -Wall -Wextra
 all: cid_reuseport.bpf.o
 
 cid_reuseport.bpf.o: cid_reuseport.c
-	$(CLANG) $(CFLAGS) -target bpf -c $< -o $@
+	$(CLANG) $(CFLAGS) -g -target bpf -c $< -o $@
 
 selftest: cid_reuseport.c
 	$(CLANG) $(CFLAGS) -DLUNACAST_BPF_SELFTEST $< -o cid_selftest && ./cid_selftest && rm -f cid_selftest

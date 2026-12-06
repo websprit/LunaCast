@@ -36,16 +36,16 @@ pub(open) trait ClusterDirectory {
 /// Enforces `max_nodes` and `max_routes`, tracks monotonic revisions, and computes exact
 /// `ClusterDelta` diffs across snapshots or gossip updates.
 pub struct ClusterStateStore {
-  local_node : UInt16
-  max_nodes : Int32
-  max_routes : Int32
-  max_hops : Byte
-  max_pending_deltas : Int32
-  nodes : Array[NodeRecord]
-  routes : Array[RouteOrigin]
-  pending_deltas : Array[ClusterDelta]
-  mut deltas_dropped : UInt64
-  mut next_local_rev : UInt64
+  priv local_node : UInt16
+  priv max_nodes : Int32
+  priv max_routes : Int32
+  priv max_hops : Byte
+  priv max_pending_deltas : Int32
+  priv nodes : Array[NodeRecord]
+  priv routes : Array[RouteOrigin]
+  priv pending_deltas : Array[ClusterDelta]
+  priv mut deltas_dropped : UInt64
+  priv mut next_local_rev : UInt64
 }
 
 ///|
@@ -374,6 +374,11 @@ pub fn ClusterStateStore::take_deltas(
 }
 
 ///|
+pub fn ClusterStateStore::deltas_dropped(self : ClusterStateStore) -> UInt64 {
+  self.deltas_dropped
+}
+
+///|
 pub fn ClusterStateStore::healthy_nodes(
   self : ClusterStateStore,
   now_ms : UInt64,
@@ -421,15 +426,20 @@ pub fn ClusterStateStore::lookup_route_origins(
     if rt.lease_until_ms > 0UL && rt.lease_until_ms <= now_ms {
       continue
     }
-    // Only route to nodes that are not Dead.
-    let mut node_dead = false
+    // Exclude routes from Dead or lease-expired origin nodes (Draining nodes stay reachable
+    // until publishers finish migrating).
+    let mut node_unusable = false
     for j = 0; j < self.nodes.length(); j = j + 1 {
-      if self.nodes[j].node_id == rt.origin_node && self.nodes[j].status == Dead {
-        node_dead = true
+      let nd = self.nodes[j]
+      if nd.node_id == rt.origin_node {
+        if nd.status == Dead ||
+          (nd.lease_until_ms > 0UL && nd.lease_until_ms <= now_ms) {
+          node_unusable = true
+        }
         break
       }
     }
-    if node_dead {
+    if node_unusable {
       continue
     }
     if namespace_is_prefix(rt.namespace_prefix, target_ns) {

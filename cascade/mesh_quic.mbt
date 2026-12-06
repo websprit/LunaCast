@@ -50,8 +50,8 @@ pub fn parse_mesh_setup_options(
 ///|
 /// Deduplicates inter-node `SUBSCRIBE` requests per `(origin_node, track)` on the rendezvous worker.
 pub struct MeshPullTable {
-  entries : Array[(UInt16, @wire.FullTrackName, UInt64, Int32)]
-  max_entries : Int32
+  priv entries : Array[(UInt16, @wire.FullTrackName, UInt64, Int32)]
+  priv max_entries : Int32
 }
 
 ///|
@@ -119,6 +119,11 @@ pub fn MeshPullTable::force_remove(
   None
 }
 
+///|
+pub fn MeshPullTable::length(self : MeshPullTable) -> Int32 {
+  self.entries.length()
+}
+
 // ---------------------------------------------------------------------------
 // Outbound Raw QUIC mTLS Cascade Client (`MeshQuicClient`)
 // ---------------------------------------------------------------------------
@@ -133,22 +138,22 @@ priv struct ActiveMeshSub {
 
 ///|
 pub struct MeshQuicClient {
-  local_node : UInt16
-  remote_addr : @socket.Addr
+  priv local_node : UInt16
+  priv remote_addr : @socket.Addr
   quic_cli : @conn.Client
-  moqt : @session.MoqtSession
-  pull_table : MeshPullTable
+  priv moqt : @session.MoqtSession
+  priv pull_table : MeshPullTable
   /// Maps `(request_stream_id, origin_node, FullTrackName)` while awaiting `SUBSCRIBE_OK`.
   priv pending_subs : Array[(UInt64, UInt16, @wire.FullTrackName)]
   /// Active established upstream subscriptions keyed by `stream_id`.
   priv active_subs : Array[ActiveMeshSub]
-  mut next_bidi_sid : UInt64
-  mut ctrl_sid : UInt64?
-  mut setup_sent : Bool
-  mut peer_node_id : UInt16
-  local_hop_count : Byte
-  mut established : Bool
-  mut closed : Bool
+  priv mut next_bidi_sid : UInt64
+  priv mut ctrl_sid : UInt64?
+  priv mut setup_sent : Bool
+  priv mut peer_node_id : UInt16
+  priv local_hop_count : Byte
+  priv mut established : Bool
+  priv mut closed : Bool
 }
 
 ///|
@@ -240,6 +245,11 @@ pub fn MeshQuicClient::peer_node_id(self : MeshQuicClient) -> UInt16 {
 }
 
 ///|
+pub fn MeshQuicClient::remote_addr(self : MeshQuicClient) -> @socket.Addr {
+  self.remote_addr
+}
+
+///|
 fn MeshQuicClient::flush_moqt_actions(
   self : MeshQuicClient,
   now_us : Int64,
@@ -318,6 +328,7 @@ pub fn MeshQuicClient::unsubscribe_track(
   track : @wire.FullTrackName,
   relay : @relay.RelayEngine,
   mesh_pub_peer : @relay.PeerId,
+  on_downstream~ : (@relay.DownstreamControl) -> Unit = _ => (),
 ) -> Bool {
   if self.pull_table.release(origin_node, track) is None {
     return false
@@ -346,10 +357,10 @@ pub fn MeshQuicClient::unsubscribe_track(
     j += 1
   }
   if alias_opt is Some(a) {
-    ignore(relay.unregister_publisher(mesh_pub_peer, a))
+    relay.unregister_publisher(mesh_pub_peer, a, on_downstream~)
   }
   if sid_opt is Some(sid) && !self.closed {
-    ignore(self.moqt.finish_stream(sid))
+    ignore(self.moqt.cancel_request(sid))
   }
   true
 }
@@ -387,6 +398,7 @@ pub fn MeshQuicClient::step(
   on_ingested~ : (@wire.FullTrackName, @relay.FastObjectRef) -> Unit = (_, _) => {
     ()
   },
+  on_downstream~ : (@relay.DownstreamControl) -> Unit = _ => (),
 ) -> Unit {
   if self.closed {
     return
@@ -544,13 +556,19 @@ pub fn MeshQuicClient::step(
           _ => ()
         }
       @session.StreamMessage(stream_id~, msg~) =>
-        if msg is @wire.ControlMsg::PublishDone(status_code~, ..) {
+        if msg is @wire.ControlMsg::PublishDone(status_code~, reason~, ..) {
           let mut i = 0
           while i < self.active_subs.length() {
             if self.active_subs[i].stream_id == stream_id {
               let sub = self.active_subs.remove(i)
               ignore(self.pull_table.force_remove(sub.origin_node, sub.track))
-              ignore(relay.unregister_publisher(mesh_pub_peer, sub.track_alias))
+              relay.unregister_publisher(
+                mesh_pub_peer,
+                sub.track_alias,
+                status_code~,
+                reason~,
+                on_downstream~,
+              )
               on_pub_done(sub.track, status_code)
               break
             }
@@ -576,7 +594,11 @@ pub fn MeshQuicClient::step(
           if self.active_subs[j].stream_id == stream_id {
             let sub = self.active_subs.remove(j)
             ignore(self.pull_table.force_remove(sub.origin_node, sub.track))
-            ignore(relay.unregister_publisher(mesh_pub_peer, sub.track_alias))
+            relay.unregister_publisher(
+              mesh_pub_peer,
+              sub.track_alias,
+              on_downstream~,
+            )
             on_pub_done(sub.track, @wire.pub_done_track_ended)
             break
           }
@@ -614,6 +636,7 @@ pub fn MeshQuicClient::fail_all_pulls(
     ()
   },
   on_pub_done~ : (@wire.FullTrackName, UInt64) -> Unit = (_, _) => (),
+  on_downstream~ : (@relay.DownstreamControl) -> Unit = _ => (),
 ) -> Unit {
   while !self.pending_subs.is_empty() {
     let (_, onid, tr) = self.pending_subs.remove(0)
@@ -623,8 +646,14 @@ pub fn MeshQuicClient::fail_all_pulls(
   while !self.active_subs.is_empty() {
     let sub = self.active_subs.remove(0)
     ignore(self.pull_table.force_remove(sub.origin_node, sub.track))
-    ignore(relay.unregister_publisher(mesh_pub_peer, sub.track_alias))
-    on_pub_done(sub.track, @wire.pub_done_track_ended)
+    relay.unregister_publisher(
+      mesh_pub_peer,
+      sub.track_alias,
+      status_code=@wire.pub_done_going_away,
+      reason=b"mesh link disconnected",
+      on_downstream~,
+    )
+    on_pub_done(sub.track, @wire.pub_done_going_away)
   }
 }
 

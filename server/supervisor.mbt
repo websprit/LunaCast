@@ -93,14 +93,13 @@ pub async fn run_multiprocess_cluster(
   defer sup_ctrl_srv.close()
   let sup_ctrl_port = sup_ctrl_srv.addr.port()
 
-  let sib_sb = StringBuilder(capacity=(num_w + 1) * 24)
+  let sib_sb = StringBuilder(capacity=num_w * 24)
   for w = 0; w < num_w; w = w + 1 {
     if w > 0 {
       sib_sb.write_char(',')
     }
     sib_sb.write_string("\{w}@127.0.0.1:\{loop_ports[w]}")
   }
-  sib_sb.write_string(",255@127.0.0.1:\{sup_ctrl_port}")
   let sib_arg = sib_sb.to_string()
 
   let router = @cascade.PureCidRouter::new(
@@ -111,8 +110,10 @@ pub async fn run_multiprocess_cluster(
   )
 
   let procs : Array[@process.Process] = Array(capacity=num_w)
+  let mut router_draining = false
   let mut stop_router = false
   defer {
+    router_draining = true
     router.set_draining(true)
     stop_router = true
     sup_ctrl_srv.close()
@@ -143,6 +144,7 @@ pub async fn run_multiprocess_cluster(
           }
           if frame_opt is Some((hdr, _, _)) &&
             hdr.op == @cascade.loop_op_drain_goaway {
+            router_draining = true
             router.set_draining(true)
           }
         },
@@ -166,7 +168,14 @@ pub async fn run_multiprocess_cluster(
 
     let pids : Array[Int32] = Array(capacity=num_w)
     let cancel_h = @process.graceful_cancel(timeout=cfg.drain_grace_ms)
-    for w = 0; w < num_w; w = w + 1 {
+    let spawn_slot = async fn(w : Int32) -> @process.Process {
+      // Worker 0 owns external ClusterDirectory I/O (`etcd` / `redis` / `gossip`) and replicates
+      // remote routes to sibling workers over L2 Loopback, preventing duplicate node_id replay wars!
+      let w_cluster = if w == 0 {
+        cluster_kind_flag(cfg.cluster_kind)
+      } else {
+        "standalone"
+      }
       let child_args : Array[String] = [
         "--role=worker",
         "--dispatch=pure",
@@ -176,8 +185,9 @@ pub async fn run_multiprocess_cluster(
         "--listen=127.0.0.1:\{udp_ports[w]}",
         "--loop-listen=127.0.0.1:\{loop_ports[w]}",
         "--sibling-loops=\{sib_arg}",
+        "--supervisor-ctrl=127.0.0.1:\{sup_ctrl_port}",
         "--proxy-return=127.0.0.1:\{ret_port}",
-        "--cluster=\{cluster_kind_flag(cfg.cluster_kind)}",
+        "--cluster=\{w_cluster}",
         "--mesh-sni=\{cfg.mesh_sni}",
         "--drain-grace-ms=\{cfg.drain_grace_ms}",
       ]
@@ -186,15 +196,15 @@ pub async fn run_multiprocess_cluster(
       } else {
         child_args.push("--public-uri=moqt://\{pub_addr}")
       }
-      if !cfg.cluster_endpoints.is_empty() {
+      if w == 0 && !cfg.cluster_endpoints.is_empty() {
         child_args.push(
           "--cluster-endpoints=\{join_csv(cfg.cluster_endpoints[:])}",
         )
       }
-      if !cfg.gossip_listen_udp.is_empty() && w == 0 {
+      if w == 0 && !cfg.gossip_listen_udp.is_empty() {
         child_args.push("--gossip-listen=\{cfg.gossip_listen_udp}")
       }
-      if !cfg.redis_username.is_empty() {
+      if w == 0 && !cfg.redis_username.is_empty() {
         child_args.push("--redis-username=\{cfg.redis_username}")
       }
       if !cfg.trusted_cert_files.is_empty() {
@@ -217,7 +227,7 @@ pub async fn run_multiprocess_cluster(
       if cfg.high_throughput {
         child_args.push("--high-throughput")
       }
-      let p = @process.spawn(
+      @process.spawn(
         group,
         exe_path[:],
         child_args[:],
@@ -225,6 +235,10 @@ pub async fn run_multiprocess_cluster(
         cancel_handler=cancel_h,
         no_wait=true,
       )
+    }
+
+    for w = 0; w < num_w; w = w + 1 {
+      let p = spawn_slot(w)
       procs.push(p)
       pids.push(p.pid)
     }
@@ -245,8 +259,8 @@ pub async fn run_multiprocess_cluster(
     }
     on_cluster_ready(pub_addr, pids)
 
-    // Health monitor: if a worker process exits unexpectedly, mark its slot offline in
-    // `PureCidRouter` so new Initials avoid it while surviving workers experience 0 disruption!
+    // Health & self-healing monitor: if a worker crashes while not draining, isolate its slot in
+    // `PureCidRouter`, respawn the worker process, and restore traffic once its loopback port binds!
     while !should_stop() {
       for w = 0; w < num_w; w = w + 1 {
         if (Some(procs[w].try_wait()) catch {
@@ -254,6 +268,27 @@ pub async fn run_multiprocess_cluster(
           })
           is Some(Some(_)) {
           router.set_worker_alive(w.to_byte(), false)
+          if !router_draining && !stop_router && !should_stop() {
+            @async.sleep(50)
+            if (Some(spawn_slot(w)) catch {
+                e => if @async.is_being_cancelled() { raise e } else { None }
+              })
+              is Some(restarted) {
+              procs[w] = restarted
+              let target = @socket.Addr::parse("127.0.0.1:\{loop_ports[w]}")
+              for retry = 0; retry < 50; retry = retry + 1 {
+                let c_opt = Some(@socket.Tcp::connect(target)) catch {
+                  e => if @async.is_being_cancelled() { raise e } else { None }
+                }
+                if c_opt is Some(c) {
+                  c.close()
+                  router.set_worker_alive(w.to_byte(), true)
+                  break
+                }
+                @async.sleep(10)
+              }
+            }
+          }
         }
       }
       @async.sleep(25)

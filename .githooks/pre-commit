@@ -36,7 +36,14 @@ printf '%s\n' 'pre-commit: moon check --target native --deny-warn'
 moon check --target native --deny-warn
 
 printf '%s\n' 'pre-commit: moon check --target wasm-gc --deny-warn (Sans-I/O core)'
-moon check --target wasm-gc --deny-warn cid webtransport_h3 moqt/wire moqt/session loc msf relay
+moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay
+
+en_lines=$(wc -l < docs/architecture.md | tr -d ' ')
+zh_lines=$(wc -l < docs/architecture.zh-CN.md | tr -d ' ')
+if [ "$en_lines" != "$zh_lines" ]; then
+  printf 'pre-commit: docs/architecture.md (%s lines) and docs/architecture.zh-CN.md (%s lines) must match.\n' "$en_lines" "$zh_lines" >&2
+  exit 1
+fi
 
 printf '%s\n' 'pre-commit: moon fmt'
 moon fmt

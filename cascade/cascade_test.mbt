@@ -286,6 +286,7 @@ async test "MeshQuicClient cascades MOQT objects over live Raw QUIC mTLS and rej
         object_id: 0UL,
         priority: b'\x80',
         default_priority: false,
+        end_of_group: false,
         status: @wire.obj_status_normal,
         properties: kf_props[:],
         payload_len: 14,

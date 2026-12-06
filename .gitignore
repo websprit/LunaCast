@@ -4,5 +4,8 @@ target/
 target
 .mooncakes/
 .moonagent/
+.repos/
+bpf/*.o
+bpf/cid_selftest
 *.key
 *.pem

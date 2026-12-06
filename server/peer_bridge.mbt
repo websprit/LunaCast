@@ -642,8 +642,9 @@ fn deliver_downstream_ctrl_to_peer(
               value: @wire.Loc({ group: lg, object: lo, }),
             })
           }
+          let wire_rid = target_conn.moqt.next_request_id()
           let pub_msg = @wire.ControlMsg::Publish(
-            request_id=sub_req_id,
+            request_id=wire_rid,
             track~,
             track_alias=tx_alias,
             params~,

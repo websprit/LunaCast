@@ -37,6 +37,8 @@ pub fn H3WebTransportServer::new(
     qpack_dec_seen: false,
     fast_streams: FixedArray::make(FAST_STREAM_SLOTS, None),
     overflow_streams: Map([]),
+    ignored_ring: FixedArray::make(FAST_STREAM_SLOTS, None),
+    ignored_pos: 0,
     request_head_count: 0,
     pending_connects: Map([]),
     awaiting_settings_order: [],
@@ -137,7 +139,45 @@ pub fn H3WebTransportServer::take_actions(
 
 ///|
 fn fast_slot_index(sid : UInt64) -> Int32 {
-  ((sid >> 2) & (FAST_STREAM_SLOTS - 1).to_uint64()).to_int()
+  (sid & (FAST_STREAM_SLOTS - 1).to_uint64()).to_int()
+}
+
+///|
+fn H3WebTransportServer::is_ignored_stream(
+  self : H3WebTransportServer,
+  sid : UInt64,
+) -> Bool {
+  for i = 0; i < FAST_STREAM_SLOTS; i = i + 1 {
+    if self.ignored_ring[i] == Some(sid) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn H3WebTransportServer::mark_ignored_stream(
+  self : H3WebTransportServer,
+  sid : UInt64,
+) -> Unit {
+  self.stream_remove(sid)
+  if self.is_ignored_stream(sid) {
+    return
+  }
+  self.ignored_ring[self.ignored_pos] = Some(sid)
+  self.ignored_pos = (self.ignored_pos + 1) & (FAST_STREAM_SLOTS - 1)
+}
+
+///|
+fn H3WebTransportServer::clear_ignored_stream(
+  self : H3WebTransportServer,
+  sid : UInt64,
+) -> Unit {
+  for i = 0; i < FAST_STREAM_SLOTS; i = i + 1 {
+    if self.ignored_ring[i] == Some(sid) {
+      self.ignored_ring[i] = None
+    }
+  }
 }
 
 ///|
@@ -148,7 +188,11 @@ fn H3WebTransportServer::stream_get(
   let idx = fast_slot_index(sid)
   match self.fast_streams[idx] {
     Some(slot) if slot.sid == sid => Some(slot.state)
-    _ => self.overflow_streams.get(sid)
+    _ =>
+      match self.overflow_streams.get(sid) {
+        Some(st) => Some(st)
+        None => if self.is_ignored_stream(sid) { Some(Ignored) } else { None }
+      }
   }
 }
 
@@ -158,6 +202,11 @@ fn H3WebTransportServer::stream_set(
   sid : UInt64,
   st : StreamState,
 ) -> Unit {
+  if st is Ignored {
+    self.mark_ignored_stream(sid)
+    return
+  }
+  self.clear_ignored_stream(sid)
   let prev_is_head = self.stream_get(sid) is Some(HttpRequestHead(_))
   let next_is_head = st is HttpRequestHead(_)
   if !prev_is_head && next_is_head {
@@ -168,7 +217,10 @@ fn H3WebTransportServer::stream_set(
   let idx = fast_slot_index(sid)
   match self.fast_streams[idx] {
     Some(slot) if slot.sid == sid => slot.state = st
-    None => self.fast_streams[idx] = Some({ sid, state: st, })
+    None => {
+      self.overflow_streams.remove(sid)
+      self.fast_streams[idx] = Some({ sid, state: st, })
+    }
     Some(_) => self.overflow_streams[sid] = st
   }
 }
@@ -178,6 +230,7 @@ fn H3WebTransportServer::stream_remove(
   self : H3WebTransportServer,
   sid : UInt64,
 ) -> Unit {
+  self.clear_ignored_stream(sid)
   let idx = fast_slot_index(sid)
   match self.fast_streams[idx] {
     Some(slot) if slot.sid == sid => {
@@ -185,7 +238,6 @@ fn H3WebTransportServer::stream_remove(
         self.request_head_count -= 1
       }
       self.fast_streams[idx] = None
-      return
     }
     _ => ()
   }
@@ -557,7 +609,11 @@ pub fn H3WebTransportServer::on_stream_data(
     Some(UniControl) => self.feed_control_bytes(data[:], fin)
     Some(UniQpackEncoder) => self.feed_qpack_encoder_bytes(data[:], fin)
     Some(UniQpackDecoder) =>
-      if fin {
+      if data.length() > 0 {
+        self.fail_conn(
+          h3_qpack_decoder_stream_error, "unexpected instructions on QPACK decoder stream with zero dynamic table",
+        )
+      } else if fin {
         self.fail_conn(
           h3_closed_critical_stream, "peer closed QPACK decoder critical stream",
         )
@@ -779,13 +835,14 @@ pub fn H3WebTransportServer::accept_session(
     hdr_buf: b"",
     data_remaining: 0UL,
     skip_remaining: 0UL,
+    capsule_skip_remaining: 0UL,
     capsule_buf: b"",
   }
   self.stream_set(session_id, WtConnectActive(st))
   if pc.rest_bytes.length() > 0 || pc.fin {
     self.feed_connect_capsule_stream(st, pc.rest_bytes[:], pc.fin)
   }
-  true
+  self.active_sessions.contains(session_id)
 }
 
 ///|

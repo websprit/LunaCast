@@ -202,6 +202,7 @@ pub struct RedisDirectory {
   priv username : String
   priv password : String
   priv store : ClusterStateStore
+  priv io_mutex : @async.Semaphore
   priv mut conn : @socket.Tcp?
 }
 
@@ -223,15 +224,26 @@ pub fn RedisDirectory::new(
     username,
     password,
     store: ClusterStateStore::new(local_node~),
+    io_mutex: @async.Semaphore(1),
     conn: None,
   }
 }
 
 ///|
-pub fn RedisDirectory::close(self : RedisDirectory) -> Unit {
+fn RedisDirectory::close_unlocked(self : RedisDirectory) -> Unit {
   if self.conn is Some(c) {
     c.close()
     self.conn = None
+  }
+}
+
+///|
+pub fn RedisDirectory::close(self : RedisDirectory) -> Unit {
+  if self.io_mutex.try_acquire() {
+    defer self.io_mutex.release()
+    self.close_unlocked()
+  } else {
+    self.close_unlocked()
   }
 }
 
@@ -263,6 +275,8 @@ async fn RedisDirectory::exec(
   self : RedisDirectory,
   args : ArrayView[Bytes],
 ) -> RespVal {
+  self.io_mutex.acquire()
+  defer self.io_mutex.release()
   for attempt = 0; attempt < 2; attempt = attempt + 1 {
     let tcp = match self.conn {
       Some(c) => c
@@ -288,7 +302,13 @@ async fn RedisDirectory::exec(
           }
           let auth_wire = encode_resp_command(auth_args[:])
           let w_ok = @async.with_timeout_opt(5000, () => c.write(auth_wire)) catch {
-            e => if @async.is_being_cancelled() { raise e } else { None }
+            e =>
+              if @async.is_being_cancelled() {
+                c.close()
+                raise e
+              } else {
+                None
+              }
           }
           if w_ok is None {
             c.close()
@@ -316,7 +336,13 @@ async fn RedisDirectory::exec(
     }
     let wire = encode_resp_command(args)
     let w_ok = @async.with_timeout_opt(5000, () => tcp.write(wire)) catch {
-      e => if @async.is_being_cancelled() { raise e } else { None }
+      e =>
+        if @async.is_being_cancelled() {
+          self.close_unlocked()
+          raise e
+        } else {
+          None
+        }
     }
     if w_ok is Some(_) {
       let r_res : Result[RespVal, Error] = try {
@@ -336,7 +362,7 @@ async fn RedisDirectory::exec(
         Ok(ErrMsg(msg)) => raise IoFailure("Redis error: \{msg}")
         Ok(val) => return val
         Err(e) => {
-          self.close()
+          self.close_unlocked()
           if @async.is_being_cancelled() {
             raise e
           }
@@ -346,7 +372,7 @@ async fn RedisDirectory::exec(
         }
       }
     } else {
-      self.close()
+      self.close_unlocked()
     }
   }
   raise IoFailure("Redis command execution failed after reconnect")
@@ -522,6 +548,12 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
   let remote_routes : Array[RouteOrigin] = []
   let node_pfx = "\{self.prefix}:node:"
   let route_pfx = "\{self.prefix}:route:"
+  let obs_ttl = default_lease_ttl_ms * 2UL
+  let obs_exp = if obs_ttl > 0xFFFF_FFFF_FFFF_FFFFUL - now_ms {
+    0xFFFF_FFFF_FFFF_FFFFUL
+  } else {
+    now_ms + obs_ttl
+  }
 
   let mut idx = 0
   while idx < keys.length() {
@@ -551,12 +583,22 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
           if kstr.has_prefix(node_pfx) {
             if (Some(decode_node_record(vraw[:])) catch { _ => None })
               is Some(nd) {
-              remote_nodes.push(nd)
+              let bounded_nd = if nd.lease_until_ms == 0UL {
+                { ..nd, lease_until_ms: obs_exp, }
+              } else {
+                nd
+              }
+              remote_nodes.push(bounded_nd)
             }
           } else if kstr.has_prefix(route_pfx) {
             if (Some(decode_route_origin(vraw[:])) catch { _ => None })
               is Some(rt) {
-              remote_routes.push(rt)
+              let bounded_rt = if rt.lease_until_ms == 0UL {
+                { ..rt, lease_until_ms: obs_exp, }
+              } else {
+                rt
+              }
+              remote_routes.push(bounded_rt)
             }
           }
         }
@@ -570,6 +612,7 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
   } else {
     self.store.merge_partial_snapshot(remote_nodes, remote_routes, now_ms)
   }
+  self.store.expire_stale(now_ms)
   self.store.take_deltas()
 }
 

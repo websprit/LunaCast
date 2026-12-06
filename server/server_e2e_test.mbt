@@ -315,8 +315,11 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
       infos.push(r_opt.unwrap())
     }
 
-    // Wait 250ms so all 3 nodes register into EtcdDirectory and sync!
-    @async.sleep(260)
+    // Poll until all 3 nodes register into EtcdDirectory and complete one sync cycle!
+    for _w = 0; _w < 50 && kv_map.length() < 3; _w = _w + 1 {
+      @async.sleep(10)
+    }
+    @async.sleep(220)
 
     let tr = mk_track([b"global", b"stage"], b"video")
     let kf_props = mk_kf_props()
@@ -334,8 +337,11 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
     pub1.send_subgroup_object(0UL, 1UL, 0UL, kf_props[:], b"n1-g1"[:])
     pub1.pump_once(wait_ms=8)
 
-    // Let Node 2 & Node 3 sync the published route from etcd!
-    @async.sleep(260)
+    // Poll until Node 1's route reaches etcd and Node 2 & Node 3 sync it!
+    for _w = 0; _w < 50 && kv_map.length() < 4; _w = _w + 1 {
+      @async.sleep(10)
+    }
+    @async.sleep(220)
 
     // Subscriber connects to Node 2 -> Node 2 pulls from Node 1 over Raw QUIC mTLS!
     let sub_n2 = @testkit.MoqtNetClient::connect(
@@ -584,5 +590,96 @@ async test "REQUEST_UPDATE returns REQUEST_OK, PUBLISH_NAMESPACE closes cleanly,
 
     pub_cli.close()
     sub_cli.close()
+  })
+}
+
+///|
+async test "regression: L2 and L3 cascade pulls reap cleanly to 0 when all downstream subscribers detach" {
+  let cluster_secret = Bytes::make(32, b'\x99')
+  let seed1 = Bytes::make(32, b'\xB1')
+  let seed2 = Bytes::make(32, b'\xB2')
+  let base_tmp = @server.LunaCastConfig::default()
+  let trusted = [
+    @server.derive_mesh_cert({ ..base_tmp, cert_seed: seed1, }).cert_der,
+    @server.derive_mesh_cert({ ..base_tmp, cert_seed: seed2, }).cert_der,
+  ]
+  let shared = @cluster.StandaloneDirectory::new(local_node=1)
+  let shared_dir : &@cluster.ClusterDirectory = shared
+
+  @async.with_task_group(group => {
+    let n1_cfg : @server.LunaCastConfig = {
+      ..base_tmp,
+      node_id: 1,
+      listen_udp: "127.0.0.1:0",
+      mesh_listen_udp: "127.0.0.1:0",
+      cluster_secret,
+      cert_seed: seed1,
+      trusted_cert_ders: trusted,
+    }
+    let n2_cfg : @server.LunaCastConfig = {
+      ..base_tmp,
+      node_id: 2,
+      listen_udp: "127.0.0.1:0",
+      mesh_listen_udp: "127.0.0.1:0",
+      cluster_secret,
+      cert_seed: seed2,
+      trusted_cert_ders: trusted,
+    }
+    let rt1 = @server.WorkerRuntime::new(n1_cfg)
+    let rt2 = @server.WorkerRuntime::new(n2_cfg)
+    let mut i1_opt : @server.WorkerReadyInfo? = None
+    let mut i2_opt : @server.WorkerReadyInfo? = None
+    group.spawn_bg(no_wait=true, () => {
+      rt1.run(on_ready=i => i1_opt = Some(i), shared_dir~)
+    })
+    group.spawn_bg(no_wait=true, () => {
+      rt2.run(on_ready=i => i2_opt = Some(i), shared_dir~)
+    })
+    while i1_opt is None || i2_opt is None {
+      @async.sleep(2)
+    }
+    let i1 = i1_opt.unwrap()
+    let i2 = i2_opt.unwrap()
+    @async.sleep(230)
+
+    let tr = mk_track([b"reap", b"l3"], b"cam")
+    let kf_props = mk_kf_props()
+    let pub1 = @testkit.MoqtNetClient::connect(
+      i1.quic_addr.to_string(),
+      i1.cert_der,
+    )
+    assert_true(pub1.wait_established())
+    assert_true(pub1.publish_track(tr, 0UL))
+    for k = 0; k < 15 && pub1.pub_ok_count() == 0; k = k + 1 {
+      pub1.pump_once(wait_ms=8)
+    }
+    pub1.send_subgroup_object(0UL, 1UL, 0UL, kf_props[:], b"reap-kf"[:])
+    pub1.pump_once(wait_ms=8)
+    @async.sleep(60)
+
+    let sub2 = @testkit.MoqtNetClient::connect(
+      i2.quic_addr.to_string(),
+      i2.cert_der,
+    )
+    assert_true(sub2.wait_established())
+    let sub_bsid = sub2.subscribe_track_with_params(tr, []).unwrap()
+    for k = 0; k < 35 && sub2.sub_ok_count() == 0; k = k + 1 {
+      sub2.pump_once(wait_ms=10)
+    }
+    assert_eq(sub2.sub_ok_count(), 1)
+    assert_eq(rt2.active_cascade_pull_count(), 1)
+
+    // Cancel the sole subscription on Node 2 -> Node 2 MUST reap its outbound L3 pull back to 0!
+    assert_true(sub2.cancel_request_stream(sub_bsid))
+    sub2.pump_once(wait_ms=10)
+    for _w = 0; _w < 40 && rt2.active_cascade_pull_count() > 0; _w = _w + 1 {
+      @async.sleep(15)
+    }
+    assert_eq(rt2.active_cascade_pull_count(), 0)
+    sub2.close()
+
+    pub1.close()
+    rt1.stop()
+    rt2.stop()
   })
 }

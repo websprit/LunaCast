@@ -72,20 +72,12 @@ pub(all) enum ClusterDelta {
 }
 
 pub struct ClusterStateStore {
-  local_node : UInt16
-  max_nodes : Int32
-  max_routes : Int32
-  max_hops : Byte
-  max_pending_deltas : Int32
-  nodes : Array[NodeRecord]
-  routes : Array[RouteOrigin]
-  pending_deltas : Array[ClusterDelta]
-  mut deltas_dropped : UInt64
-  mut next_local_rev : UInt64
+  // private fields
 }
 pub fn ClusterStateStore::alloc_revision(Self, now_ms? : UInt64) -> UInt64
 pub fn ClusterStateStore::delete_node(Self, UInt16, min_revision? : UInt64) -> Bool
 pub fn ClusterStateStore::delete_route(Self, @wire.TrackNamespace, UInt16, min_revision? : UInt64) -> Bool
+pub fn ClusterStateStore::deltas_dropped(Self) -> UInt64
 pub fn ClusterStateStore::expire_stale(Self, UInt64) -> Unit
 pub fn ClusterStateStore::get_node(Self, UInt16, UInt64) -> NodeRecord?
 pub fn ClusterStateStore::healthy_nodes(Self, UInt64) -> Array[NodeRecord]
@@ -150,7 +142,7 @@ pub struct StaticGossipDirectory {
 }
 pub fn StaticGossipDirectory::add_peer(Self, @socket.Addr) -> Unit
 pub fn StaticGossipDirectory::auth_failures(Self) -> UInt64
-pub async fn StaticGossipDirectory::bind(local_node~ : UInt16, bind_addr~ : String, seed_peers~ : Array[String], secret~ : Bytes) -> Self raise ClusterError
+pub async fn StaticGossipDirectory::bind(local_node~ : UInt16, bind_addr~ : String, seed_peers~ : Array[String], secret~ : Bytes) -> Self
 pub fn StaticGossipDirectory::close(Self) -> Unit
 pub fn StaticGossipDirectory::local_addr(Self) -> @socket.Addr
 pub fn StaticGossipDirectory::replay_drops(Self) -> UInt64

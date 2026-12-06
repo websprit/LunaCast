@@ -10,7 +10,7 @@
 ///|
 /// Zero-allocation microsecond monotonic clock backed by OS `CLOCK_MONOTONIC`.
 pub struct MonotonicClock {
-  origin : @bench.Timestamp
+  priv origin : @bench.Timestamp
 }
 
 ///|
@@ -72,10 +72,12 @@ pub(all) struct QuicServerConfig {
   streams_uni : UInt64
   max_datagram_frame_size : UInt64
   tick_interval_ms : Int32
+  /// Maximum concurrent QUIC sessions accepted by this endpoint (`<= 0` disables limit).
+  max_connections : Int32
   /// Optional return address of `PureCidRouter` when running behind `--dispatch=pure` multi-worker proxy.
   proxy_return_addr : @socket.Addr?
   /// Optional domain-separated authentication key for `PureCidRouter` UDP proxy envelopes.
-  /// When non-empty, both sides attach and verify an 8-byte truncated HMAC-SHA256 tag.
+  /// When non-empty, both sides attach and verify a 16-byte full-payload HMAC-SHA256 tag.
   proxy_auth_key : Bytes
   /// Optional pre-configured `@tls.Server` (e.g. mTLS `Ask::Required` for inter-node mesh).
   custom_tls_server : @tls.Server?
@@ -110,6 +112,7 @@ pub fn QuicServerConfig::default(
     streams_uni: 32UL,
     max_datagram_frame_size: 1200UL,
     tick_interval_ms: 10,
+    max_connections: 16_384,
     proxy_return_addr: None,
     proxy_auth_key: b"",
     custom_tls_server: None,
@@ -117,7 +120,7 @@ pub fn QuicServerConfig::default(
 }
 
 ///|
-fn proxy_hmac_tag8(
+fn proxy_hmac_tag16(
   auth_key : BytesView,
   hdr : BytesView,
   pkt : BytesView,
@@ -133,34 +136,34 @@ fn proxy_hmac_tag8(
       kbuf[i] = auth_key[i]
     }
   }
-  let inner = Buffer(capacity=64 + hdr.length() + 20)
+  // Authenticate the ENTIRE address header AND ENTIRE inner UDP payload (never a prefix sample).
+  let inner = Buffer(capacity=64 + hdr.length() + pkt.length() + 4)
   for i = 0; i < 64; i = i + 1 {
     inner.write_byte((kbuf[i].to_int() ^ 0x36).to_byte())
   }
   inner.write_bytesview(hdr)
-  let sample_len = if pkt.length() < 16 { pkt.length() } else { 16 }
-  inner.write_bytesview(pkt[0:sample_len])
   let plen = pkt.length()
   inner.write_byte(((plen >> 24) & 0xFF).to_byte())
   inner.write_byte(((plen >> 16) & 0xFF).to_byte())
   inner.write_byte(((plen >> 8) & 0xFF).to_byte())
   inner.write_byte((plen & 0xFF).to_byte())
+  inner.write_bytesview(pkt)
   let h1 = @sha2.hash(inner.to_bytes()[:], kind=@sha2.Kind::Sha256)
   let outer = Buffer(capacity=96)
   for i = 0; i < 64; i = i + 1 {
     outer.write_byte((kbuf[i].to_int() ^ 0x5C).to_byte())
   }
   outer.write_bytesview(h1[:])
-  @sha2.hash(outer.to_bytes()[:], kind=@sha2.Kind::Sha256)[0:8].to_owned()
+  @sha2.hash(outer.to_bytes()[:], kind=@sha2.Kind::Sha256)[0:16].to_owned()
 }
 
 ///|
-fn ct_eq8(a : BytesView, b : BytesView) -> Bool {
-  if a.length() != 8 || b.length() != 8 {
+fn ct_eq16(a : BytesView, b : BytesView) -> Bool {
+  if a.length() != 16 || b.length() != 16 {
     return false
   }
   let mut diff = 0
-  for i = 0; i < 8; i = i + 1 {
+  for i = 0; i < 16; i = i + 1 {
     diff = diff | (a.unsafe_get(i).to_int() ^ b.unsafe_get(i).to_int())
   }
   diff == 0
@@ -182,9 +185,8 @@ pub fn addr_eq(a : @socket.Addr, b : @socket.Addr) -> Bool {
 
 ///|
 /// Compact IPv4 / variable IPv6 transparent UDP proxy envelope used between `PureCidRouter`
-/// (`--dispatch=pure`) and local Worker UDP sockets. When `auth_key` is non-empty, appends an
-/// 8-byte constant-time verified HMAC-SHA256 tag (`kind = 0x14 / 0x16`) preventing spoofing or
-/// UDP reflection abuse.
+/// (`--dispatch=pure`) and local Worker UDP sockets. When `auth_key` is non-empty, appends a
+/// 16-byte constant-time verified full-payload HMAC-SHA256 tag (`kind = 0x14 / 0x16`).
 pub fn encode_udp_proxy_envelope(
   peer : @socket.Addr,
   pkt : BytesView,
@@ -194,7 +196,7 @@ pub fn encode_udp_proxy_envelope(
   if !peer.is_ipv6() {
     let ip = peer.ip()
     let port = peer.port()
-    let hdr_len = if authed { 18 } else { 10 }
+    let hdr_len = if authed { 26 } else { 10 }
     let hdr_arr = FixedArray::make(10, b'\x00')
     hdr_arr[0] = b'\x4C' // 'L'
     hdr_arr[1] = b'\x55' // 'U'
@@ -212,8 +214,8 @@ pub fn encode_udp_proxy_envelope(
       arr[i] = hdr_bytes.unsafe_get(i)
     }
     if authed {
-      let tag = proxy_hmac_tag8(auth_key, hdr_bytes[:], pkt)
-      for i = 0; i < 8; i = i + 1 {
+      let tag = proxy_hmac_tag16(auth_key, hdr_bytes[:], pkt)
+      for i = 0; i < 16; i = i + 1 {
         arr[10 + i] = tag[i]
       }
     }
@@ -235,11 +237,11 @@ pub fn encode_udp_proxy_envelope(
     hdr_buf.write_bytesview(addr_bytes[:])
     let hdr_bytes = hdr_buf.to_bytes()
     let buf = Buffer(
-      capacity=hdr_bytes.length() + (if authed { 8 } else { 0 }) + pkt.length(),
+      capacity=hdr_bytes.length() + (if authed { 16 } else { 0 }) + pkt.length(),
     )
     buf.write_bytesview(hdr_bytes[:])
     if authed {
-      let tag = proxy_hmac_tag8(auth_key, hdr_bytes[:], pkt)
+      let tag = proxy_hmac_tag16(auth_key, hdr_bytes[:], pkt)
       buf.write_bytesview(tag[:])
     }
     buf.write_bytesview(pkt)
@@ -264,13 +266,13 @@ pub fn decode_udp_proxy_envelope(
     if require_auth && !is_authed {
       return None
     }
-    let hdr_len = if is_authed { 18 } else { 10 }
+    let hdr_len = if is_authed { 26 } else { 10 }
     if raw.length() < hdr_len {
       return None
     }
     if is_authed && require_auth {
-      let expected = proxy_hmac_tag8(auth_key, raw[0:10], raw[18:])
-      if !ct_eq8(expected[:], raw[10:18]) {
+      let expected = proxy_hmac_tag16(auth_key, raw[0:10], raw[26:])
+      if !ct_eq16(expected[:], raw[10:26]) {
         return None
       }
     }
@@ -287,23 +289,30 @@ pub fn decode_udp_proxy_envelope(
       return None
     }
     let alen = raw.unsafe_get(3).to_int()
-    let tag_len = if is_authed { 8 } else { 0 }
+    if alen <= 0 || alen > 128 {
+      return None
+    }
+    let tag_len = if is_authed { 16 } else { 0 }
     if 4 + alen + tag_len > raw.length() {
       return None
     }
     if is_authed && require_auth {
-      let expected = proxy_hmac_tag8(
+      let expected = proxy_hmac_tag16(
         auth_key,
         raw[0:4 + alen],
-        raw[4 + alen + 8:],
+        raw[4 + alen + 16:],
       )
-      if !ct_eq8(expected[:], raw[4 + alen:4 + alen + 8]) {
+      if !ct_eq16(expected[:], raw[4 + alen:4 + alen + 16]) {
         return None
       }
     }
     let sb = StringBuilder(capacity=alen)
     for i = 0; i < alen; i = i + 1 {
-      sb.write_char(raw.unsafe_get(4 + i).to_int().unsafe_to_char())
+      let b = raw.unsafe_get(4 + i).to_int()
+      if b < 0x20 || b > 0x7E {
+        return None
+      }
+      sb.write_char(b.unsafe_to_char())
     }
     let addr_opt = Some(@socket.Addr::parse(sb.to_string()[:])) catch {
       _ => None
@@ -344,9 +353,9 @@ pub fn QuicServerConfig::high_throughput(
 ///|
 /// Quota-aware allocator for server-initiated streams (`1, 5, 9...` for bidi; `3, 7, 11...` for uni).
 pub struct ServerStreamAlloc {
-  is_uni : Bool
-  mut next_seq : UInt64
-  mut max_streams : UInt64
+  priv is_uni : Bool
+  priv mut next_seq : UInt64
+  priv mut max_streams : UInt64
 }
 
 ///|
@@ -381,7 +390,7 @@ pub fn ServerStreamAlloc::try_open(self : ServerStreamAlloc) -> UInt64? {
 ///|
 /// Backwards-compatible alias for server-initiated bidirectional stream allocation.
 pub struct ServerBidiAlloc {
-  inner : ServerStreamAlloc
+  priv inner : ServerStreamAlloc
 }
 
 ///|
@@ -405,12 +414,34 @@ pub fn ServerBidiAlloc::try_open_bidi(self : ServerBidiAlloc) -> UInt64? {
 }
 
 ///|
+fn socket_addr_token_bytes(addr : @socket.Addr) -> Bytes {
+  if !addr.is_ipv6() {
+    let ip = addr.ip()
+    let port = addr.port()
+    let out = FixedArray::make(6, b'\x00')
+    out[0] = ((ip >> 24) & 0xFFU).to_byte()
+    out[1] = ((ip >> 16) & 0xFFU).to_byte()
+    out[2] = ((ip >> 8) & 0xFFU).to_byte()
+    out[3] = (ip & 0xFFU).to_byte()
+    out[4] = ((port >> 8) & 0xFF).to_byte()
+    out[5] = (port & 0xFF).to_byte()
+    out.unsafe_reinterpret_as_bytes()
+  } else {
+    let s = addr.to_string()
+    let b = Buffer(capacity=s.length())
+    b.write_string_utf8(s[:])
+    b.to_bytes()
+  }
+}
+
+///|
 /// Build a `@conn.Endpoint[A]` wired with LunaCast's 8-byte routing CID generator
 /// and ChaCha20-first TLS 1.3 server config. Verifies OS CSPRNG health before creating the endpoint.
 pub fn[A] build_quic_endpoint(
   cfg : QuicServerConfig,
   cert : ServerCert,
   rand~ : (Int32) -> Bytes = system_rand,
+  address? : (A) -> Bytes,
 ) -> @conn.Endpoint[A] raise {
   ignore(crypto_rand(1))
   let safe_stream_data = if cfg.initial_max_stream_data_bytes > 1_048_576UL {
@@ -438,9 +469,13 @@ pub fn[A] build_quic_endpoint(
     worker_slot=cfg.worker_slot,
     secret=cfg.cid_secret,
   )
-  @conn.Endpoint::server(quic_cfg, tls_srv, rand~, cid=() => {
-    cid_gen.generate(rand)
-  })
+  @conn.Endpoint::server(
+    quic_cfg,
+    tls_srv,
+    rand~,
+    cid=() => cid_gen.generate(rand),
+    address?,
+  )
 }
 
 ///|
@@ -553,7 +588,11 @@ pub async fn run_quic_udp_server(
   should_stop~ : () -> Bool = () => false,
   stats? : DriverStats,
 ) -> Unit {
-  let endpoint : @conn.Endpoint[@socket.Addr] = build_quic_endpoint(cfg, cert)
+  let endpoint : @conn.Endpoint[@socket.Addr] = build_quic_endpoint(
+    cfg,
+    cert,
+    address=socket_addr_token_bytes,
+  )
   let udp_srv = @socket.UdpServer(
     @socket.Addr::parse(cfg.bind_addr),
     reuse_port_lb=cfg.reuse_port_lb,
@@ -571,6 +610,34 @@ pub async fn run_quic_udp_server(
   let clock = MonotonicClock::start()
   let mut cached_wall_sec = @async.now() / 1000L
   let auth_key = cfg.proxy_auth_key[:]
+  let tx_lock = @async.Semaphore(1)
+  let mut shutdown_done = false
+  let graceful_shutdown = async fn() -> Unit {
+    if shutdown_done {
+      return
+    }
+    shutdown_done = true
+    if !srv_closed {
+      tx_lock.acquire()
+      defer tx_lock.release()
+      if !srv_closed {
+        let us = clock.now_us()
+        on_shutdown(endpoint, us)
+        ignore(
+          drain_endpoint_out(
+            endpoint,
+            udp_srv,
+            clock,
+            max_burst=512,
+            proxy_return_addr?=cfg.proxy_return_addr,
+            proxy_auth_key=auth_key,
+            stats?,
+          ),
+        )
+      }
+    }
+    close_srv()
+  }
 
   let tx_wake = @async.Queue(kind=Unbounded)
   let mut tx_active = false
@@ -583,73 +650,90 @@ pub async fn run_quic_udp_server(
 
   let run_loop = async fn() -> Unit {
     @async.with_task_group() <| group => {
-      // Dedicated TX + RFC 9002 pacing coroutine (sole writer to `udp_srv.sendto`)
+      // Dedicated TX + RFC 9002 pacing coroutine
       group.spawn_bg(no_wait=true) <| () => {
         while !should_stop() {
           let _ = tx_wake.get() catch {
             e => if @async.is_being_cancelled() { raise e } else { break }
           }
           if should_stop() {
-            ignore(
-              drain_endpoint_out(
-                endpoint,
-                udp_srv,
-                clock,
-                max_burst=256,
-                proxy_return_addr?=cfg.proxy_return_addr,
-                proxy_auth_key=auth_key,
-                stats?,
-              ),
-            )
-            close_srv()
             break
           }
+          let mut spin_budget = 0
           while !should_stop() {
-            let sent = drain_endpoint_out(
-              endpoint,
-              udp_srv,
-              clock,
-              max_burst=64,
-              proxy_return_addr?=cfg.proxy_return_addr,
-              proxy_auth_key=auth_key,
-              stats?,
-            )
+            let sent = {
+              tx_lock.acquire()
+              defer tx_lock.release()
+              if srv_closed {
+                0
+              } else {
+                drain_endpoint_out(
+                  endpoint,
+                  udp_srv,
+                  clock,
+                  max_burst=64,
+                  proxy_return_addr?=cfg.proxy_return_addr,
+                  proxy_auth_key=auth_key,
+                  stats?,
+                )
+              }
+            }
             if sent >= 64 {
+              spin_budget = 0
               continue
             }
             let now = clock.now_us()
             match earliest_paced_us(endpoint, now) {
               Some(next_us) =>
-                if next_us - now <= 1_000L {
+                if next_us - now <= 1_000L && spin_budget < 2 {
+                  spin_budget += 1
                   @async.pause()
                 } else {
+                  spin_budget = 0
                   @async.sleep(1)
                 }
               None => break
             }
           }
           tx_active = false
+          if should_stop() || srv_closed {
+            break
+          }
           let now_after = clock.now_us()
-          let late = endpoint.poll_out(now_after) catch {
-            _ => {
-              if stats is Some(st) {
-                st.poll_out_errors += 1UL
-              }
+          let late = {
+            tx_lock.acquire()
+            defer tx_lock.release()
+            if srv_closed {
               None
+            } else {
+              endpoint.poll_out(now_after) catch {
+                _ => {
+                  if stats is Some(st) {
+                    st.poll_out_errors += 1UL
+                  }
+                  None
+                }
+              }
             }
           }
           match late {
             Some((pkt, to)) => {
-              send_udp_packet(
-                udp_srv,
-                pkt,
-                to,
-                cfg.proxy_return_addr,
-                auth_key,
-                stats,
-              )
-              if stats is Some(st) {
-                st.packets_out += 1UL
+              {
+                tx_lock.acquire()
+                defer tx_lock.release()
+                if !srv_closed {
+                  send_udp_packet(
+                    udp_srv,
+                    pkt,
+                    to,
+                    cfg.proxy_return_addr,
+                    auth_key,
+                    stats,
+                  )
+                  if stats is Some(st) {
+                    st.packets_out += 1UL
+                  }
+                }
               }
               kick_tx()
             }
@@ -658,25 +742,10 @@ pub async fn run_quic_udp_server(
                 kick_tx()
               }
           }
-          if should_stop() {
-            ignore(
-              drain_endpoint_out(
-                endpoint,
-                udp_srv,
-                clock,
-                max_burst=256,
-                proxy_return_addr?=cfg.proxy_return_addr,
-                proxy_auth_key=auth_key,
-                stats?,
-              ),
-            )
-            close_srv()
-            break
-          }
         }
       }
 
-      // Background timer loop for QUIC PTO, periodic `on_drain`, and graceful `should_stop` wakeup
+      // Background timer loop for QUIC PTO, periodic `on_drain`, and graceful `should_stop` flush+wakeup
       let tick_ms = if cfg.tick_interval_ms < 1 {
         1
       } else {
@@ -685,6 +754,9 @@ pub async fn run_quic_udp_server(
       group.spawn_bg(no_wait=true) <| () => {
         while !should_stop() {
           @async.sleep(tick_ms)
+          if should_stop() {
+            break
+          }
           cached_wall_sec = @async.now() / 1000L
           let us = clock.now_us()
           endpoint.tick(us)
@@ -695,8 +767,8 @@ pub async fn run_quic_udp_server(
           kick_tx()
         }
         kick_tx()
-        @async.pause()
-        close_srv()
+        @async.protect_from_cancel(() => graceful_shutdown())
+        group.return_immediately(())
       }
 
       // Hot path UDP receive loop (64 KiB reusable buffer; never runs O(N) on_drain per packet)
@@ -728,6 +800,14 @@ pub async fn run_quic_udp_server(
           }
           None => (Bytes::from_array(rbuf[:n]), from)
         }
+        // Shed new Long-Header Initial floods once `max_connections` is reached.
+        if cfg.max_connections > 0 &&
+          endpoint.conns.length() >= cfg.max_connections &&
+          pkt.length() > 0 &&
+          (pkt[0].to_int() & 0x80) != 0 &&
+          @cid.route_udp_packet(pkt[:], cfg.cid_secret) is @cid.Initial {
+          continue
+        }
         let us = clock.now_us()
         if stats is Some(st) {
           st.packets_in += 1UL
@@ -745,30 +825,13 @@ pub async fn run_quic_udp_server(
         }
         kick_tx()
         if should_stop() {
-          @async.pause()
-          close_srv()
           break
         }
       }
     }
   }
 
-  defer (if !srv_closed {
-    @async.protect_from_cancel(() => {
-      let us = clock.now_us()
-      on_shutdown(endpoint, us)
-      ignore(
-        drain_endpoint_out(
-          endpoint,
-          udp_srv,
-          clock,
-          max_burst=512,
-          proxy_return_addr?=cfg.proxy_return_addr,
-          proxy_auth_key=auth_key,
-          stats?,
-        ),
-      )
-    })
-  })
+  defer @async.protect_from_cancel(() => graceful_shutdown())
   run_loop()
+  @async.protect_from_cancel(() => graceful_shutdown())
 }

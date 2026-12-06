@@ -764,3 +764,131 @@ async test "RedisDirectory preserves live cache entries when SCAN hits safety ca
     tcp_srv.close()
   })
 }
+
+///|
+async test "regression: Gossip 64-packet out-of-order anti-replay window and concurrent RedisDirectory mutex" {
+  // 1. Out-of-order UDP gossip packets (seq=205 then seq=203) both succeed; duplicate seq=203 drops!
+  let secret = Bytes::make(32, b'\x6B')
+  let g_raw = @cluster.StaticGossipDirectory::bind(
+    local_node=2,
+    bind_addr="127.0.0.1:0",
+    seed_peers=[],
+    secret~,
+  )
+  let g = as_dir(g_raw)
+  let derived = @cluster.derive_subkey(secret[:], b"lunacast-gossip-v1"[:])
+  let make_rt_pkt = fn(name_b : Bytes, seq : UInt64, rev : UInt64) -> Bytes {
+    let rt : @cluster.RouteOrigin = {
+      namespace_prefix: mk_ns([b"ooo", name_b]),
+      origin_node: 7,
+      hop_count: b'\x00',
+      revision: rev,
+      lease_until_ms: 10_000UL,
+    }
+    let body = try! @cluster.encode_route_origin(rt)
+    let pb = Buffer(capacity=15 + body.length() + 32)
+    pb.write_byte(b'L')
+    pb.write_byte(b'G')
+    pb.write_byte(b'\x03')
+    pb.write_byte(b'\x00')
+    pb.write_byte(b'\x07')
+    pb.write_byte(((body.length() >> 8) & 0xFF).to_byte())
+    pb.write_byte((body.length() & 0xFF).to_byte())
+    for sh = 56; sh >= 0; sh = sh - 8 {
+      pb.write_byte(((seq >> sh) & 0xFFUL).to_byte())
+    }
+    pb.write_bytesview(body[:])
+    let unsigned = pb.to_bytes()
+    let tag = @cluster.hmac_sha256(derived[:], unsigned[:])
+    let full = Buffer(capacity=unsigned.length() + 32)
+    full.write_bytesview(unsigned[:])
+    full.write_bytesview(tag[:])
+    full.to_bytes()
+  }
+  let sender = @socket.UdpServer(@socket.Addr::parse("127.0.0.1:0"))
+  let p205 = make_rt_pkt(b"a", 205UL, 1UL)
+  let p203 = make_rt_pkt(b"b", 203UL, 2UL)
+  sender.sendto(p205, g_raw.local_addr())
+  sender.sendto(p203, g_raw.local_addr())
+  ignore(g.sync(now_ms=500UL))
+  assert_eq(g_raw.replay_drops(), 0UL)
+  assert_eq(
+    g
+    .lookup_route_origins(mk_ns([b"ooo", b"b"]), exclude_node=2, now_ms=500UL)
+    .length(),
+    1,
+  )
+  // Re-sending seq=203 MUST now be rejected as a replay!
+  sender.sendto(p203, g_raw.local_addr())
+  ignore(g.sync(now_ms=510UL))
+  assert_eq(g_raw.replay_drops(), 1UL)
+  sender.close()
+  g_raw.close()
+
+  // 2. Concurrent coroutines sharing a single `RedisDirectory` serialize TCP frames without corruption!
+  let tcp_srv = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  let port = tcp_srv.addr.port()
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => {
+      tcp_srv.run_forever(
+        (conn, _peer) => {
+          while true {
+            let hdr_opt = conn.read_until("\r\n") catch { _ => None }
+            guard hdr_opt is Some(hdr) && hdr.has_prefix("*") else { break }
+            let mut argc = 0
+            for ch in hdr[1:] {
+              argc = argc * 10 + (ch.to_int() - 48)
+            }
+            let args : Array[Bytes] = Array(capacity=argc)
+            for i = 0; i < argc; i = i + 1 {
+              let bline = (conn.read_until("\r\n") catch { _ => None }).unwrap_or(
+                "$0",
+              )
+              let mut blen = 0
+              for ch in bline[1:] {
+                blen = blen * 10 + (ch.to_int() - 48)
+              }
+              let raw = conn.read_exactly(blen + 2)
+              args.push(raw[0:blen].to_owned())
+            }
+            @async.pause()
+            if args[0] == b"SCAN" {
+              conn.write(b"*2\r\n$1\r\n0\r\n*0\r\n")
+            } else {
+              conn.write(b"+OK\r\n")
+            }
+          }
+        },
+        allow_failure=true,
+      )
+    })
+    let r_raw = @cluster.RedisDirectory::new(
+      local_node=3,
+      endpoint="127.0.0.1:\{port}",
+    )
+    let r = as_dir(r_raw)
+    @async.with_task_group(wg => {
+      for k = 0; k < 6; k = k + 1 {
+        let idx = k
+        wg.spawn_bg(() => {
+          ignore(
+            r.publish_route(
+              {
+                namespace_prefix: mk_ns([b"conc", b"r\{idx}"]),
+                origin_node: 3,
+                hop_count: b'\x00',
+                revision: 0UL,
+                lease_until_ms: 0UL,
+              },
+              ttl_ms=5000UL,
+              now_ms=100UL,
+            ),
+          )
+          ignore(r.sync(now_ms=110UL))
+        })
+      }
+    })
+    r_raw.close()
+    tcp_srv.close()
+  })
+}

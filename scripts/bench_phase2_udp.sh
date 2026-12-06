@@ -20,6 +20,19 @@ echo "Runs: ${RUNS} x 32 MiB (2-proc loopback, MTU=1280B, ChaCha20-Poly1305)"
 moon build --release --target native bench/phase2_udp_bench
 BIN="${ROOT}/_build/native/release/build/bench/phase2_udp_bench/phase2_udp_bench.exe"
 
+SRV_PID=""
+LOG=""
+cleanup() {
+  if [[ -n "${SRV_PID}" ]] && kill -0 "${SRV_PID}" 2>/dev/null; then
+    kill -TERM "${SRV_PID}" 2>/dev/null || true
+    wait "${SRV_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${LOG}" && -f "${LOG}" ]]; then
+    rm -f "${LOG}"
+  fi
+}
+trap cleanup EXIT INT TERM
+
 RESULTS=()
 for i in $(seq 1 "${RUNS}"); do
   PORT=$((BASE_PORT + i))
@@ -34,7 +47,9 @@ for i in $(seq 1 "${RUNS}"); do
   done
   OUT="$("${BIN}" client "${PORT}")"
   wait "${SRV_PID}" 2>/dev/null || true
+  SRV_PID=""
   rm -f "${LOG}"
+  LOG=""
   MBPS="$(echo "${OUT}" | awk -F= '/^BENCH_MBPS=/{print $2}')"
   echo "Run ${i}: ${MBPS} Mbps"
   RESULTS+=("${MBPS}")

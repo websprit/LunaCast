@@ -66,6 +66,47 @@ async fn build_directory(
 }
 
 ///|
+async fn WorkerRuntime::broadcast_dir_delta_to_siblings(
+  self : WorkerRuntime,
+  delta : @cluster.ClusterDelta,
+) -> Unit {
+  match delta {
+    NodeChanged(nd) =>
+      if nd.node_id != self.cfg.node_id {
+        if (Some(@cluster.encode_node_record(nd)) catch { _ => None })
+          is Some(raw) {
+          self.broadcast_to_siblings(@cascade.loop_op_dir_node_upsert, raw[:])
+        }
+      }
+    NodeExpired(nid) =>
+      if nid != self.cfg.node_id {
+        self.broadcast_to_siblings(
+          @cascade.loop_op_dir_node_remove,
+          b""[:],
+          track_slot=nid.to_uint(),
+        )
+      }
+    RoutePublished(rt) =>
+      if rt.origin_node != self.cfg.node_id {
+        if (Some(@cluster.encode_route_origin(rt)) catch { _ => None })
+          is Some(raw) {
+          self.broadcast_to_siblings(@cascade.loop_op_dir_route_upsert, raw[:])
+        }
+      }
+    RouteWithdrawn(namespace_prefix~, origin_node~) =>
+      if origin_node != self.cfg.node_id {
+        if encode_ns_body(namespace_prefix) is Some(nb) {
+          self.broadcast_to_siblings(
+            @cascade.loop_op_dir_route_withdraw,
+            nb[:],
+            track_slot=origin_node.to_uint(),
+          )
+        }
+      }
+  }
+}
+
+///|
 /// Coroutine C: Publish/withdraw announcements to siblings + `ClusterDirectory` sync.
 async fn WorkerRuntime::run_directory_sync_loop(
   self : WorkerRuntime,
@@ -103,6 +144,27 @@ async fn WorkerRuntime::run_directory_sync_loop(
         },
       )
     }
+    // Drain sibling-proxied external namespace announcements on Worker 0.
+    while true {
+      let ext_opt = ctx.pending_ext_ns_announces.try_get() catch { _ => None }
+      guard ext_opt is Some(ns) else { break }
+      let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
+      ignore(
+        ctx.dir.publish_route(
+          {
+            namespace_prefix: ns,
+            origin_node: self.cfg.node_id,
+            hop_count: b'\x00',
+            revision: 0UL,
+            lease_until_ms: 0UL,
+          },
+          ttl_ms=@cluster.default_lease_ttl_ms,
+          now_ms~,
+        ) catch {
+          e => if @async.is_being_cancelled() { raise e } else { false }
+        },
+      )
+    }
     // Drain immediate namespace withdrawals.
     while true {
       let w_opt = ctx.pending_ns_withdraws.try_get() catch { _ => None }
@@ -110,8 +172,20 @@ async fn WorkerRuntime::run_directory_sync_loop(
       if encode_ns_body(ns) is Some(nb) {
         self.broadcast_to_siblings(@cascade.loop_op_unpub_ns, nb[:])
       }
-      ctx.dir.withdraw_route(ns, self.cfg.node_id) catch {
-        e => if @async.is_being_cancelled() { raise e } else { () }
+      if !self.has_any_sibling_ns(ns) {
+        ctx.dir.withdraw_route(ns, self.cfg.node_id) catch {
+          e => if @async.is_being_cancelled() { raise e } else { () }
+        }
+      }
+    }
+    // Drain sibling-proxied external namespace withdrawals on Worker 0.
+    while true {
+      let ew_opt = ctx.pending_ext_ns_withdraws.try_get() catch { _ => None }
+      guard ew_opt is Some(ns) else { break }
+      if !self.has_remaining_local_ns(ns) && !self.has_any_sibling_ns(ns) {
+        ctx.dir.withdraw_route(ns, self.cfg.node_id) catch {
+          e => if @async.is_being_cancelled() { raise e } else { () }
+        }
       }
     }
     let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
@@ -156,11 +230,14 @@ async fn WorkerRuntime::run_directory_sync_loop(
           }
         }
       }
-      ignore(
-        ctx.dir.sync(now_ms~) catch {
-          e => if @async.is_being_cancelled() { raise e } else { [] }
-        },
-      )
+      let deltas = ctx.dir.sync(now_ms~) catch {
+        e => if @async.is_being_cancelled() { raise e } else { [] }
+      }
+      if self.cfg.worker_slot == b'\x00' && self.cfg.workers > 1 {
+        for d in deltas {
+          self.broadcast_dir_delta_to_siblings(d)
+        }
+      }
     }
   }
 }
@@ -212,11 +289,13 @@ async fn WorkerRuntime::run_l3_mesh_server(
       }
       for cid in dead {
         if self.mesh_conns.get(cid) is Some(pc) {
+          self.mesh_peer_to_cid.remove(pc.peer_id)
           self.cleanup_dead_peer(ctx, pc, now_us)
         }
         self.mesh_conns.remove(cid)
         self.mesh_sess_refs.remove(cid)
       }
+      self.reap_idle_cascade_pulls(now_ms)
     },
     on_session=(sess, now_us) => {
       let pc = match self.mesh_conns.get(sess.cid) {
@@ -228,6 +307,7 @@ async fn WorkerRuntime::run_l3_mesh_server(
           }
           let c = ActivePeerConn::new(pid, is_mesh=true)
           self.mesh_conns[sess.cid] = c
+          self.mesh_peer_to_cid[pid] = sess.cid
           c
         }
       }
@@ -254,10 +334,25 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
   mesh_ep : String,
   hop_count : Byte,
   nq : @async.Queue[(UInt16, @wire.FullTrackName)],
+  unsub_q : @async.Queue[@wire.FullTrackName],
   mesh_node_queues : Map[UInt16, @async.Queue[(UInt16, @wire.FullTrackName)]],
+  mesh_unsub_queues : Map[UInt16, @async.Queue[@wire.FullTrackName]],
   trusted_mesh_certs : Array[Bytes],
 ) -> Unit {
-  defer mesh_node_queues.remove(origin_node)
+  let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
+  let deliver_dc = fn(dc : @relay.DownstreamControl) {
+    deliver_downstream_ctrl_to_peer(dc, ctx.clock.now_us(), find_conn)
+  }
+  defer {
+    mesh_node_queues.remove(origin_node)
+    mesh_unsub_queues.remove(origin_node)
+    while (nq.try_get() catch { _ => None }) is Some((_, tr)) {
+      self.active_l3_pulls.remove(@relay.encode_track_key(tr))
+      self.fail_all_cascade_waits(
+        ctx, tr, @wire.req_err_internal_error, b"mesh origin worker exited",
+      )
+    }
+  }
   let cli_opt = Some(
     @cascade.MeshQuicClient::connect(
       local_node=self.cfg.node_id,
@@ -270,40 +365,40 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
   ) catch {
     _ => None
   }
-  guard cli_opt is Some(mcli) else {
-    while (nq.try_get() catch { _ => None }) is Some((_, tr)) {
-      self.fail_all_cascade_waits(
-        ctx, tr, @wire.req_err_internal_error, b"mesh client connect failed",
-      )
-    }
-    return
-  }
+  guard cli_opt is Some(mcli) else { return }
   let u_opt = Some(@socket.UdpClient(@socket.Addr::parse(mesh_ep[:]))) catch {
     _ => None
   }
-  guard u_opt is Some(udp_cli) else {
-    while (nq.try_get() catch { _ => None }) is Some((_, tr)) {
+  guard u_opt is Some(udp_cli) else { return }
+  defer udp_cli.close()
+  let queued_before_est : Array[(UInt16, @wire.FullTrackName)] = []
+  defer {
+    while !queued_before_est.is_empty() {
+      let (_, tr) = queued_before_est.remove(0)
+      self.active_l3_pulls.remove(@relay.encode_track_key(tr))
       self.fail_all_cascade_waits(
-        ctx, tr, @wire.req_err_internal_error, b"mesh UDP dial failed",
+        ctx, tr, @wire.req_err_internal_error, b"mesh link closed before setup",
       )
     }
-    return
-  }
-  defer udp_cli.close()
-  defer mcli.fail_all_pulls(self.relay, self.mesh_pub_peer, on_sub_error=(
-    tr,
-    code,
-    msg,
-  ) => {
-    self.fail_all_cascade_waits(
-      ctx,
-      tr,
-      code,
-      @cluster.string_to_utf8_bytes(msg),
+    mcli.fail_all_pulls(
+      self.relay,
+      self.mesh_pub_peer,
+      on_sub_error=(tr, code, msg) => {
+        self.active_l3_pulls.remove(@relay.encode_track_key(tr))
+        self.fail_all_cascade_waits(
+          ctx,
+          tr,
+          code,
+          @cluster.string_to_utf8_bytes(msg),
+        )
+      },
+      on_pub_done=(tr, _) => {
+        self.active_l3_pulls.remove(@relay.encode_track_key(tr))
+      },
+      on_downstream=deliver_dc,
     )
-  })
+  }
 
-  let queued_before_est : Array[(UInt16, @wire.FullTrackName)] = []
   let rbuf = FixedArray::make(65536, b'\x00')
   let on_sub_ok = fn(
     _tr : @wire.FullTrackName,
@@ -313,6 +408,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     self.wake_all_rendezvous(ctx, ctx.clock.now_us())
   }
   let on_sub_error = fn(tr : @wire.FullTrackName, code : UInt64, msg : String) {
+    self.active_l3_pulls.remove(@relay.encode_track_key(tr))
     self.fail_all_cascade_waits(
       ctx,
       tr,
@@ -320,14 +416,41 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
       @cluster.string_to_utf8_bytes(msg),
     )
   }
+  let on_pub_done = fn(tr : @wire.FullTrackName, _code : UInt64) {
+    self.active_l3_pulls.remove(@relay.encode_track_key(tr))
+  }
   let on_ingested = fn(tr : @wire.FullTrackName, fobj : @relay.FastObjectRef) {
     self.push_to_sibling_sinks(tr, fobj)
   }
 
   while !self.stop_flag && !mcli.is_closed() {
+    while (unsub_q.try_get() catch { _ => None }) is Some(utr) {
+      let mut removed_queued = false
+      let mut qi = 0
+      while qi < queued_before_est.length() {
+        if queued_before_est[qi].1 == utr {
+          ignore(queued_before_est.remove(qi))
+          removed_queued = true
+          break
+        }
+        qi += 1
+      }
+      if !removed_queued {
+        ignore(
+          mcli.unsubscribe_track(
+            origin_node,
+            utr,
+            self.relay,
+            self.mesh_pub_peer,
+            on_downstream=deliver_dc,
+          ),
+        )
+      }
+    }
     while (nq.try_get() catch { _ => None }) is Some(item) {
       if mcli.is_established() {
         if !mcli.subscribe_track(item.0, item.1) {
+          self.active_l3_pulls.remove(@relay.encode_track_key(item.1))
           self.fail_all_cascade_waits(
             ctx,
             item.1,
@@ -347,12 +470,15 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
       us,
       on_sub_ok~,
       on_sub_error~,
+      on_pub_done~,
       on_ingested~,
+      on_downstream=deliver_dc,
     )
     if mcli.is_established() && !queued_before_est.is_empty() {
       while !queued_before_est.is_empty() {
         let (onid, tr) = queued_before_est.remove(0)
         if !mcli.subscribe_track(onid, tr) {
+          self.active_l3_pulls.remove(@relay.encode_track_key(tr))
           self.fail_all_cascade_waits(
             ctx, tr, @wire.req_err_internal_error, b"mesh subscribe rejected",
           )
@@ -364,7 +490,9 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
         ctx.clock.now_us(),
         on_sub_ok~,
         on_sub_error~,
+        on_pub_done~,
         on_ingested~,
+        on_downstream=deliver_dc,
       )
     }
     for pkt in mcli.quic_cli.poll_out(ctx.clock.now_us()) {
@@ -386,7 +514,9 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
         ctx.clock.now_us(),
         on_sub_ok~,
         on_sub_error~,
+        on_pub_done~,
         on_ingested~,
+        on_downstream=deliver_dc,
       )
     }
   }
@@ -405,8 +535,15 @@ async fn WorkerRuntime::run_l3_mesh_puller(
     UInt16,
     @async.Queue[(UInt16, @wire.FullTrackName)],
   ] = Map([])
+  let mesh_unsub_queues : Map[UInt16, @async.Queue[@wire.FullTrackName]] = Map([])
   while !self.stop_flag {
-    let mreq_opt = @async.with_timeout_opt(100, () => {
+    while (self.pending_mesh_unsubs.try_get() catch { _ => None })
+          is Some((u_origin, u_track)) {
+      if mesh_unsub_queues.get(u_origin) is Some(uq) {
+        ignore(uq.try_put(u_track) catch { _ => false })
+      }
+    }
+    let mreq_opt = @async.with_timeout_opt(40, () => {
       self.pending_mesh_reqs.get()
     }) catch {
       e => if @async.is_being_cancelled() { raise e } else { None }
@@ -420,11 +557,16 @@ async fn WorkerRuntime::run_l3_mesh_puller(
         let nq : @async.Queue[(UInt16, @wire.FullTrackName)] = @async.Queue(
           kind=Blocking(internal_queue_cap),
         )
+        let uq : @async.Queue[@wire.FullTrackName] = @async.Queue(
+          kind=Blocking(internal_queue_cap),
+        )
         ignore(nq.try_put((origin_node, track)) catch { _ => false })
         mesh_node_queues[origin_node] = nq
+        mesh_unsub_queues[origin_node] = uq
         group.spawn_bg(no_wait=true, () => {
           self.run_l3_mesh_origin_worker(
-            ctx, origin_node, mesh_ep, hop_count, nq, mesh_node_queues, trusted_mesh_certs,
+            ctx, origin_node, mesh_ep, hop_count, nq, uq, mesh_node_queues, mesh_unsub_queues,
+            trusted_mesh_certs,
           )
         })
       }

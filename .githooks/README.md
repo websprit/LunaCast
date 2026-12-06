@@ -7,7 +7,8 @@ The tracked pre-commit hook runs these checks in strict fail-fast order:
 ```sh
 python3 scripts/check_package_boundaries.py
 moon check --target native --deny-warn
-moon check --target wasm-gc --deny-warn cid webtransport_h3 moqt/wire moqt/session loc msf relay
+moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay
+# plus docs/architecture.md <-> docs/architecture.zh-CN.md line-count parity check
 moon fmt
 moon info --target native
 ```

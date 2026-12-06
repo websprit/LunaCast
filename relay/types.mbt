@@ -15,7 +15,7 @@ pub let invalid_slot : Int32 = -1
 ///|
 /// Generational dense handle preventing ABA access after slot reuse.
 #valtype
-#derive(Eq, Debug)
+#derive(Eq, Hash, Debug)
 pub(all) struct SlotKey {
   idx : Int32
   gen : UInt32
@@ -34,7 +34,7 @@ pub fn SlotKey::is_valid(self : SlotKey) -> Bool {
 ///|
 /// Dense generational handle identifying an active Track inside `RelayEngine`.
 #valtype
-#derive(Eq, Debug)
+#derive(Eq, Hash, Debug)
 pub(all) struct TrackId {
   key : SlotKey
 }
@@ -57,7 +57,7 @@ pub fn TrackId::index(self : TrackId) -> Int32 {
 ///|
 /// Dense generational handle identifying a connected peer session inside `RelayEngine`.
 #valtype
-#derive(Eq, Debug)
+#derive(Eq, Hash, Debug)
 pub(all) struct PeerId {
   key : SlotKey
 }
@@ -535,12 +535,10 @@ pub fn resolve_location_filter(
       end_full_group: false,
     })
   } else if filter.filter_type == @wire.loc_filter_absolute_group_end {
-    let end_group = if 0xFFFF_FFFF_FFFF_FFFFUL - filter.start_group <
-      filter.end_group_delta {
-      0xFFFF_FFFF_FFFF_FFFFUL
-    } else {
-      filter.start_group + filter.end_group_delta
+    if 0xFFFF_FFFF_FFFF_FFFFUL - filter.start_group < filter.end_group_delta {
+      return None
     }
+    let end_group = filter.start_group + filter.end_group_delta
     Some({
       has_start: true,
       start_group: filter.start_group,
@@ -551,12 +549,10 @@ pub fn resolve_location_filter(
       end_full_group: true,
     })
   } else if filter.filter_type == @wire.loc_filter_absolute_range {
-    let end_group = if 0xFFFF_FFFF_FFFF_FFFFUL - filter.start_group <
-      filter.end_group_delta {
-      0xFFFF_FFFF_FFFF_FFFFUL
-    } else {
-      filter.start_group + filter.end_group_delta
+    if 0xFFFF_FFFF_FFFF_FFFFUL - filter.start_group < filter.end_group_delta {
+      return None
     }
+    let end_group = filter.start_group + filter.end_group_delta
     if end_group == filter.start_group &&
       filter.end_object < filter.start_object {
       return None

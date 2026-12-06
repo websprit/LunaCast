@@ -693,3 +693,97 @@ test "fuzz: mostly-valid and mutated stream traffic never panics" {
   assert_true(ops_while_open > 10_000)
   assert_true(delivered > 1_000)
 }
+
+///|
+test "regression: ref-counted shared tx_alias, FirstObjectId>0 SubgroupFinished, >1024 IdWindow, and duplicate Setup option" {
+  let cli = @session.MoqtSession::new(Client, max_request_streams=16)
+  let srv = @session.MoqtSession::new(Server, max_request_streams=16)
+  handshake(cli, srv)
+  ignore(cli.take_events())
+  ignore(srv.take_events())
+
+  // 1. Two concurrent subscriptions for the SAME track share `tx_alias = 7` on `srv`.
+  //    Closing subscription 0 MUST NOT revoke `tx_alias = 7` while subscription 4 remains live!
+  subscribe(cli, srv, 0UL, 7UL)
+  let rid2 = cli.next_request_id()
+  assert_true(
+    cli.send_request(
+      4UL,
+      Subscribe(request_id=rid2, track=track(b"video"), params=[]),
+    ),
+  )
+  ignore(pump(cli, srv))
+  ignore(srv.take_events())
+  assert_true(srv.respond_subscribe_ok(4UL, 7UL))
+  ignore(pump(srv, cli))
+  ignore(cli.take_events())
+
+  assert_true(cli.finish_stream(0UL))
+  assert_true(srv.finish_stream(0UL))
+  ignore(pump(cli, srv))
+  ignore(pump(srv, cli))
+  ignore(srv.take_events())
+  ignore(cli.take_events())
+  // `tx_alias = 7` MUST still be claimed by `srv` for subscription 4 (binding a different track to 7 fails)!
+  let rid3 = cli.next_request_id()
+  assert_true(
+    cli.send_request(
+      8UL,
+      Subscribe(request_id=rid3, track=track(b"audio"), params=[]),
+    ),
+  )
+  ignore(pump(cli, srv))
+  ignore(srv.take_events())
+  assert_false(srv.respond_subscribe_ok(8UL, 7UL))
+
+  // 2. FirstObjectId mode where first object has `object_id = 5` MUST report `subgroup_id == 5` in `SubgroupFinished`!
+  let fhdr : @wire.SubgroupHeader = {
+    has_properties: false,
+    subgroup_id_mode: FirstObjectId,
+    end_of_group: true,
+    default_priority: false,
+    first_object: true,
+    track_alias: 7UL,
+    group_id: 3UL,
+    subgroup_id: 5UL,
+    priority: b'\x80',
+  }
+  let fbuf = Buffer()
+  let fw = @wire.SubgroupWriter::new(fhdr)
+  fw.write_header(fbuf)
+  fw.write_object(fbuf, 5UL, b""[:], b"obj5"[:])
+  cli.on_uni_stream_data(7UL, fbuf.to_bytes()[:], true, noop)
+  let mut saw_sg5 = false
+  for ev in cli.take_events() {
+    if ev is @session.SubgroupFinished(subgroup_id=5UL, end_of_group=true, ..) {
+      saw_sg5 = true
+    }
+  }
+  assert_true(saw_sg5)
+
+  // 3. Peer Request ID jump across 2000 slots (> old 1024-bit window, within 8192-bit window) succeeds!
+  let hi_cli = @session.MoqtSession::new(Client)
+  let hi_srv = @session.MoqtSession::new(Server)
+  handshake(hi_cli, hi_srv)
+  let hi_sub = try! @wire.encode_control_msg(
+    Subscribe(request_id=4000UL, track=track(b"video"), params=[]),
+  )
+  hi_srv.on_bidi_stream_data(0UL, hi_sub[:], false)
+  let lo_sub = try! @wire.encode_control_msg(
+    Subscribe(request_id=2UL, track=track(b"video"), params=[]),
+  )
+  hi_srv.on_bidi_stream_data(4UL, lo_sub[:], false)
+  assert_eq(hi_srv.state(), Established)
+
+  // 4. Duplicate Setup Option key closes session with `err_protocol_violation` / `err_invalid_parameter`.
+  let bad_srv = @session.MoqtSession::new(Server)
+  // Manually craft SETUP (AF 00) with two identical even option keys (0x08 followed by delta 0x00):
+  // Type AF00, Len 0004 -> AF 00 04 08 02 00 04
+  bad_srv.on_uni_stream_data(
+    2UL,
+    b"\xAF\x00\x04\x08\x02\x00\x04"[:],
+    false,
+    noop,
+  )
+  assert_true(bad_srv.state() is Closed(_))
+}

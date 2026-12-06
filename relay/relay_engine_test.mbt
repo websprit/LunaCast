@@ -24,6 +24,7 @@ fn mk_chunk(
     object_id,
     priority,
     default_priority: false,
+    end_of_group: status == @wire.obj_status_end_of_group,
     status,
     properties: props[:],
     payload_len: data.length(),
@@ -349,6 +350,7 @@ test "relay streams 180 KiB multi-chunk keyframe live and via Late-Join under 12
       object_id: 0UL,
       priority: b'\x80',
       default_priority: false,
+      end_of_group: false,
       status: @wire.obj_status_normal,
       properties: if i == 0 {
         props[:]

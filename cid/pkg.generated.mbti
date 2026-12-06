@@ -41,7 +41,7 @@ pub fn CidGenerator::new(node_id~ : UInt16, worker_slot~ : Byte, secret~ : CidSe
 pub fn CidGenerator::rotate(Self, CidSecret) -> Unit
 pub fn CidGenerator::try_generate(Self, (Int32) -> Bytes) -> Bytes raise CidError
 
-pub(all) struct CidSecret {
+pub struct CidSecret {
   config_rotation : Byte
   key : UInt64
 }

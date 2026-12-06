@@ -33,14 +33,57 @@ let gossip_max_relative_ttl_ms : UInt64 = 3_600_000UL
 let gossip_hdr_bytes : Int32 = 15
 
 ///|
+/// RFC 6479-style 64-packet sliding anti-replay window tolerating UDP packet reordering while
+/// deterministically rejecting duplicate or stale (>63 behind `max_seq`) packets.
+#valtype
+priv struct SeqWindow {
+  max_seq : UInt64
+  bits : UInt64
+}
+
+///|
+fn accept_gossip_seq(prev : SeqWindow?, seq : UInt64) -> SeqWindow? {
+  if seq == 0UL {
+    return None
+  }
+  match prev {
+    None => Some({ max_seq: seq, bits: 1UL, })
+    Some(w) =>
+      if seq > w.max_seq {
+        let shift = seq - w.max_seq
+        let new_bits = if shift >= 64UL {
+          1UL
+        } else {
+          (w.bits << shift.to_int()) | 1UL
+        }
+        Some({ max_seq: seq, bits: new_bits, })
+      } else if seq == w.max_seq {
+        None
+      } else {
+        let diff = w.max_seq - seq
+        if diff >= 64UL {
+          None
+        } else {
+          let mask = 1UL << diff.to_int()
+          if (w.bits & mask) != 0UL {
+            None
+          } else {
+            Some({ max_seq: w.max_seq, bits: w.bits | mask, })
+          }
+        }
+      }
+  }
+}
+
+///|
 pub struct StaticGossipDirectory {
   priv sock : @socket.UdpServer
   priv peers : Array[@socket.Addr]
   priv secret : Bytes
   priv store : ClusterStateStore
   priv rx_scratch : FixedArray[Byte]
-  /// Bounded per-sender monotonic sequence tracker preventing packet replay attacks.
-  priv sender_seqs : Map[UInt16, UInt64]
+  /// Bounded per-sender 64-packet sliding sequence tracker preventing packet replay attacks.
+  priv sender_seqs : Map[UInt16, SeqWindow]
   priv mut tx_seq : UInt64
   priv mut auth_failures : UInt64
   priv mut replay_drops : UInt64
@@ -52,7 +95,7 @@ pub async fn StaticGossipDirectory::bind(
   bind_addr~ : String,
   seed_peers~ : Array[String],
   secret~ : Bytes,
-) -> StaticGossipDirectory raise ClusterError {
+) -> StaticGossipDirectory {
   if secret.length() < 16 {
     raise InvalidConfig("StaticGossipDirectory secret must be >= 16 bytes")
   }
@@ -235,12 +278,16 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
     return
   }
   let seq = read_u64_be(pkt, 7) catch { _ => return }
-  if self.sender_seqs.get(sender_node) is Some(prev_seq) && seq <= prev_seq {
-    self.replay_drops += 1UL
-    return
-  }
-  if self.sender_seqs.contains(sender_node) || self.sender_seqs.length() < 1024 {
-    self.sender_seqs[sender_node] = seq
+  match accept_gossip_seq(self.sender_seqs.get(sender_node), seq) {
+    Some(next_win) =>
+      if self.sender_seqs.contains(sender_node) ||
+        self.sender_seqs.length() < 1024 {
+        self.sender_seqs[sender_node] = next_win
+      }
+    None => {
+      self.replay_drops += 1UL
+      return
+    }
   }
   // Authenticated non-replayed peer: learn return address for symmetric anti-entropy.
   self.add_peer(from_addr)
@@ -350,7 +397,21 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
         } else {
           default_ttl_ms
         }
-        let enc_opt = Some(encode_route_origin({ ..rt, lease_until_ms: rem, })) catch {
+        // Preserve origin-announced data-plane `hop_count` across gossip anti-entropy pulls so
+        // control-plane relaying does not artificially inflate cascade hop counts.
+        let wire_hop = if rt.origin_node != self.store.local_node &&
+          rt.hop_count > b'\x00' {
+          (rt.hop_count.to_int() - 1).to_byte()
+        } else {
+          rt.hop_count
+        }
+        let enc_opt = Some(
+          encode_route_origin({
+            ..rt,
+            hop_count: wire_hop,
+            lease_until_ms: rem,
+          }),
+        ) catch {
           _ => None
         }
         if enc_opt is Some(encoded) &&
@@ -421,7 +482,8 @@ pub impl ClusterDirectory for StaticGossipDirectory with fn remove_node(
   self,
   node_id,
 ) {
-  let rev = self.store.alloc_revision()
+  let now_ms = (@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64()
+  let rev = self.store.alloc_revision(now_ms~)
   let b = Buffer(capacity=10)
   let u = node_id.to_int()
   b.write_byte(((u >> 8) & 0xFF).to_byte())
@@ -469,7 +531,8 @@ pub impl ClusterDirectory for StaticGossipDirectory with fn withdraw_route(
   ns,
   origin_node,
 ) {
-  let rev = self.store.alloc_revision()
+  let now_ms = (@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64()
+  let rev = self.store.alloc_revision(now_ms~)
   let dummy : RouteOrigin = {
     namespace_prefix: ns,
     origin_node,
@@ -507,6 +570,25 @@ pub impl ClusterDirectory for StaticGossipDirectory with fn sync(self, now_ms~) 
     }
   }
   self.store.expire_stale(now_ms)
+  // Reclaim anti-replay state for expired nodes when map grows beyond live node count.
+  if self.sender_seqs.length() > self.store.nodes.length() + 64 {
+    let live_ids : Map[UInt16, Bool] = Map(
+      [],
+      capacity=self.store.nodes.length(),
+    )
+    for i = 0; i < self.store.nodes.length(); i = i + 1 {
+      live_ids[self.store.nodes[i].node_id] = true
+    }
+    let stale_senders : Array[UInt16] = []
+    for k, _ in self.sender_seqs {
+      if !live_ids.contains(k) {
+        stale_senders.push(k)
+      }
+    }
+    for i = 0; i < stale_senders.length(); i = i + 1 {
+      self.sender_seqs.remove(stale_senders[i])
+    }
+  }
   self.store.take_deltas()
 }
 

@@ -12,23 +12,23 @@ let max_client_received_objects : Int32 = 65_536
 
 ///|
 pub struct MoqtNetClient {
-  server_addr : @socket.Addr
-  quic : @conn.Client
-  moqt : @session.MoqtSession
-  mut udp : @socket.UdpClient
-  clock : @driver.MonotonicClock
-  rx_buf : FixedArray[Byte]
-  received_objects : Array[(UInt64, UInt64, Bytes)]
-  mut next_bidi_sid : UInt64
-  mut ctrl_sid : UInt64?
-  mut setup_sent : Bool
-  mut established : Bool
-  mut sub_ok_count : Int32
-  mut pub_ok_count : Int32
-  mut req_ok_count : Int32
-  mut last_req_error : UInt64?
-  mut goaway_uri : String?
-  mut closed : Bool
+  priv server_addr : @socket.Addr
+  priv quic : @conn.Client
+  priv moqt : @session.MoqtSession
+  priv mut udp : @socket.UdpClient
+  priv clock : @driver.MonotonicClock
+  priv rx_buf : FixedArray[Byte]
+  priv received_objects : Array[(UInt64, UInt64, Bytes)]
+  priv mut next_bidi_sid : UInt64
+  priv mut ctrl_sid : UInt64?
+  priv mut setup_sent : Bool
+  priv mut established : Bool
+  priv mut sub_ok_count : Int32
+  priv mut pub_ok_count : Int32
+  priv mut req_ok_count : Int32
+  priv mut last_req_error : UInt64?
+  priv mut goaway_uri : String?
+  priv mut closed : Bool
 }
 
 ///|
@@ -202,11 +202,14 @@ fn MoqtNetClient::flush_moqt(self : MoqtNetClient) -> Unit {
         }
         self.quic.write(sid, bytes, fin~)
       }
+      @session.ResetStream(sid, code) => self.quic.sender.abandon(sid, code)
+      @session.StopSending(sid, code) =>
+        self.quic.sender.queue_control(StopSending(id=sid, error_code=code))
+      @session.ReleaseStream(sid) => self.quic.streams.release(sid)
       @session.CloseSession(code, _) => {
         self.quic.close(code, b"", self.clock.now_us(), application=true)
         self.closed = true
       }
-      _ => ()
     }
   }
 }
@@ -268,6 +271,17 @@ pub fn MoqtNetClient::close_request_stream(
   bsid : UInt64,
 ) -> Bool {
   let ok = self.moqt.finish_stream(bsid)
+  self.flush_moqt()
+  ok
+}
+
+///|
+/// Cancel an active request stream (`RESET_STREAM` + `STOP_SENDING`, `draft-23` §6.4.2.3).
+pub fn MoqtNetClient::cancel_request_stream(
+  self : MoqtNetClient,
+  bsid : UInt64,
+) -> Bool {
+  let ok = self.moqt.cancel_request(bsid)
   self.flush_moqt()
   ok
 }

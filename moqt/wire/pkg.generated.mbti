@@ -444,6 +444,7 @@ pub(all) struct ObjectChunk {
   object_id : UInt64
   priority : Byte
   default_priority : Bool
+  end_of_group : Bool
   status : UInt64
   properties : BytesView
   payload_len : Int32
@@ -489,6 +490,7 @@ pub struct SubgroupReader {
   // private fields
 }
 pub fn SubgroupReader::buffered(Self) -> Int32
+pub fn SubgroupReader::effective_subgroup_id(Self) -> UInt64
 pub fn SubgroupReader::feed(Self, BytesView, Bool, (ObjectChunk) -> Unit) -> Unit raise WireError
 pub fn SubgroupReader::last_object_id(Self) -> UInt64?
 pub fn SubgroupReader::new(SubgroupHeader, max_properties? : Int32) -> Self

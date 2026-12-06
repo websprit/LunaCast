@@ -31,9 +31,15 @@ if [[ -z "$IMQUIC_EXAMPLES_DIR" || ! -x "$IMQUIC_EXAMPLES_DIR/imquic-moq-interop
   exit 1
 fi
 
-if [[ -z "${DYLD_LIBRARY_PATH:-}" ]]; then
-  LOCAL_LIB="$(cd "$IMQUIC_EXAMPLES_DIR/../../local_deps/lib" 2>/dev/null && pwd || true)"
-  export DYLD_LIBRARY_PATH="${LOCAL_LIB:+$LOCAL_LIB:}/opt/homebrew/opt/openssl@3/lib"
+LOCAL_LIB="$(cd "$IMQUIC_EXAMPLES_DIR/../../local_deps/lib" 2>/dev/null && pwd || true)"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if [[ -z "${DYLD_LIBRARY_PATH:-}" ]]; then
+    export DYLD_LIBRARY_PATH="${LOCAL_LIB:+$LOCAL_LIB:}/opt/homebrew/opt/openssl@3/lib"
+  fi
+else
+  if [[ -z "${LD_LIBRARY_PATH:-}" && -n "${LOCAL_LIB}" ]]; then
+    export LD_LIBRARY_PATH="${LOCAL_LIB}"
+  fi
 fi
 
 moon build --target native --release cmd/lunacast >/dev/null

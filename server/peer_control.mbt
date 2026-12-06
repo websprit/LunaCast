@@ -69,7 +69,7 @@ fn ActivePeerConn::tick_upstream_pulls(
   while i < self.upstream_pulls.length() {
     if now_ms >= self.upstream_pulls[i].deadline_ms {
       let pull = self.upstream_pulls.remove(i)
-      ignore(self.moqt.finish_stream(pull.srv_bsid))
+      ignore(self.moqt.cancel_request(pull.srv_bsid))
       closed_any = true
       fail_upstream_pull(
         pull, @wire.req_err_timeout, b"upstream subscribe timed out", relay, now_us,
@@ -167,7 +167,7 @@ fn ActivePeerConn::execute_subscribe_once(
           while i < up_conn.upstream_pulls.length() {
             if up_conn.upstream_pulls[i].track_id == tid {
               let pull = up_conn.upstream_pulls.remove(i)
-              ignore(up_conn.moqt.finish_stream(pull.srv_bsid))
+              ignore(up_conn.moqt.cancel_request(pull.srv_bsid))
               up_conn.flush_moqt(up_sess, now_us)
               break
             }
@@ -333,7 +333,7 @@ fn ActivePeerConn::dispatch_moqt_events(
       while i < up_conn.upstream_pulls.length() {
         if up_conn.upstream_pulls[i].track_id == tid {
           let pull = up_conn.upstream_pulls.remove(i)
-          ignore(up_conn.moqt.finish_stream(pull.srv_bsid))
+          ignore(up_conn.moqt.cancel_request(pull.srv_bsid))
           up_conn.flush_moqt(up_sess, now_us)
           break
         }

@@ -17,7 +17,23 @@ priv struct SiblingSubSink {
   track : @wire.FullTrackName
   track_slot : UInt32
   tx_queue : @async.Queue[Bytes]
+  mut queued_frames : Int32
   mut active : Bool
+}
+
+///|
+priv struct ActiveL2Pull {
+  track : @wire.FullTrackName
+  tcp : @socket.Tcp
+  opened_ms : UInt64
+  mut unsub_requested : Bool
+}
+
+///|
+priv struct ActiveL3Pull {
+  track : @wire.FullTrackName
+  origin_node : UInt16
+  opened_ms : UInt64
 }
 
 ///|
@@ -26,6 +42,8 @@ priv struct WorkerRunCtx {
   clock : @driver.MonotonicClock
   pending_ns_announces : @async.Queue[@wire.TrackNamespace]
   pending_ns_withdraws : @async.Queue[@wire.TrackNamespace]
+  pending_ext_ns_announces : @async.Queue[@wire.TrackNamespace]
+  pending_ext_ns_withdraws : @async.Queue[@wire.TrackNamespace]
   mut bound_quic_addr : @socket.Addr?
   mut bound_mesh_addr : @socket.Addr?
 }
@@ -80,9 +98,13 @@ pub struct WorkerRuntime {
   priv mesh_pub_peer : @relay.PeerId
   priv conns : Map[Bytes, ActivePeerConn]
   priv sess_refs : Map[Bytes, @conn.Session[@socket.Addr]]
+  priv peer_to_cid : Map[@relay.PeerId, Bytes]
   priv mesh_conns : Map[Bytes, ActivePeerConn]
   priv mesh_sess_refs : Map[Bytes, @conn.Session[@socket.Addr]]
+  priv mesh_peer_to_cid : Map[@relay.PeerId, Bytes]
   priv loop_pulls : @cascade.LoopPullTable
+  priv active_l2_pulls : Map[Bytes, ActiveL2Pull]
+  priv active_l3_pulls : Map[Bytes, ActiveL3Pull]
   priv pending_loop_reqs : @async.Queue[(Byte, UInt32, @wire.FullTrackName)]
   priv sibling_loops : Array[(Byte, String)]
   priv sibling_ns_owners : Array[(@wire.TrackNamespace, Byte)]
@@ -90,9 +112,11 @@ pub struct WorkerRuntime {
   priv pending_mesh_reqs : @async.Queue[
     (UInt16, String, Byte, @wire.FullTrackName),
   ]
+  priv pending_mesh_unsubs : @async.Queue[(UInt16, @wire.FullTrackName)]
   priv local_published_ns : Array[@wire.TrackNamespace]
   priv mut virtual_alias_seq : UInt64
   priv mut loop_sub_req_seq : UInt64
+  priv mut last_cascade_reap_ms : UInt64
   priv mut draining : Bool
   priv mut drain_target_uri : String
   priv mut stop_flag : Bool
@@ -128,17 +152,23 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     mesh_pub_peer,
     conns: Map([]),
     sess_refs: Map([]),
+    peer_to_cid: Map([]),
     mesh_conns: Map([]),
     mesh_sess_refs: Map([]),
+    mesh_peer_to_cid: Map([]),
     loop_pulls: @cascade.LoopPullTable::new(),
+    active_l2_pulls: Map([]),
+    active_l3_pulls: Map([]),
     pending_loop_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
     sibling_loops,
     sibling_ns_owners: [],
     sibling_sinks: [],
     pending_mesh_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
+    pending_mesh_unsubs: @async.Queue(kind=Blocking(internal_queue_cap)),
     local_published_ns: [],
     virtual_alias_seq: 10_000UL,
     loop_sub_req_seq: 1UL,
+    last_cascade_reap_ms: 0UL,
     draining: false,
     drain_target_uri: "",
     stop_flag: false,
@@ -168,6 +198,12 @@ pub fn WorkerRuntime::is_draining(self : WorkerRuntime) -> Bool {
 ///|
 pub fn WorkerRuntime::stop(self : WorkerRuntime) -> Unit {
   self.stop_flag = true
+}
+
+///|
+/// Return the total count of active outbound L2 + L3 cascade track pulls on this worker.
+pub fn WorkerRuntime::active_cascade_pull_count(self : WorkerRuntime) -> Int32 {
+  self.active_l2_pulls.length() + self.active_l3_pulls.length()
 }
 
 ///|
@@ -242,6 +278,19 @@ fn WorkerRuntime::remove_sibling_ns(
 }
 
 ///|
+fn WorkerRuntime::has_any_sibling_ns(
+  self : WorkerRuntime,
+  ns : @wire.TrackNamespace,
+) -> Bool {
+  for i = 0; i < self.sibling_ns_owners.length(); i = i + 1 {
+    if self.sibling_ns_owners[i].0 == ns {
+      return true
+    }
+  }
+  false
+}
+
+///|
 fn WorkerRuntime::find_sibling_owner(
   self : WorkerRuntime,
   target_ns : @wire.TrackNamespace,
@@ -293,18 +342,15 @@ fn WorkerRuntime::find_conn_by_peer(
   self : WorkerRuntime,
   target_pid : @relay.PeerId,
 ) -> (ActivePeerConn, @conn.Session[@socket.Addr])? {
-  for cid, pc in self.conns {
-    if pc.peer_id == target_pid {
-      if self.sess_refs.get(cid) is Some(s) {
-        return Some((pc, s))
-      }
+  if self.peer_to_cid.get(target_pid) is Some(cid) {
+    if self.conns.get(cid) is Some(pc) && self.sess_refs.get(cid) is Some(s) {
+      return Some((pc, s))
     }
   }
-  for cid, pc in self.mesh_conns {
-    if pc.peer_id == target_pid {
-      if self.mesh_sess_refs.get(cid) is Some(s) {
-        return Some((pc, s))
-      }
+  if self.mesh_peer_to_cid.get(target_pid) is Some(cid) {
+    if self.mesh_conns.get(cid) is Some(pc) &&
+      self.mesh_sess_refs.get(cid) is Some(s) {
+      return Some((pc, s))
     }
   }
   None
@@ -393,6 +439,78 @@ fn WorkerRuntime::fail_all_cascade_waits(
 }
 
 ///|
+fn WorkerRuntime::has_cascade_consumers(
+  self : WorkerRuntime,
+  track : @wire.FullTrackName,
+) -> Bool {
+  if self.relay.has_active_subs(track) {
+    return true
+  }
+  for _, s in self.sibling_sinks {
+    if s.active && s.track == track {
+      return true
+    }
+  }
+  for _, pc in self.conns {
+    if !pc.closed {
+      for rv in pc.pending_rendezvous {
+        if rv.track == track {
+          return true
+        }
+      }
+    }
+  }
+  for _, pc in self.mesh_conns {
+    if !pc.closed {
+      for rv in pc.pending_rendezvous {
+        if rv.track == track {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Reclaim idle L2 Loopback and L3 Mesh upstream pulls once all local and sibling consumers detach.
+fn WorkerRuntime::reap_idle_cascade_pulls(
+  self : WorkerRuntime,
+  now_ms : UInt64,
+) -> Unit {
+  if self.active_l2_pulls.is_empty() && self.active_l3_pulls.is_empty() {
+    return
+  }
+  if now_ms < self.last_cascade_reap_ms ||
+    now_ms - self.last_cascade_reap_ms < 50UL {
+    return
+  }
+  self.last_cascade_reap_ms = now_ms
+  for _, l2 in self.active_l2_pulls {
+    if !l2.unsub_requested &&
+      now_ms >= l2.opened_ms &&
+      now_ms - l2.opened_ms >= 80UL &&
+      !self.has_cascade_consumers(l2.track) {
+      l2.unsub_requested = true
+      l2.tcp.close()
+    }
+  }
+  let idle_l3 : Array[(Bytes, UInt16, @wire.FullTrackName)] = []
+  for tkey, l3 in self.active_l3_pulls {
+    if now_ms >= l3.opened_ms &&
+      now_ms - l3.opened_ms >= 80UL &&
+      !self.has_cascade_consumers(l3.track) {
+      idle_l3.push((tkey, l3.origin_node, l3.track))
+    }
+  }
+  for item in idle_l3 {
+    let (tkey, onid, tr) = item
+    self.active_l3_pulls.remove(tkey)
+    ignore(self.pending_mesh_unsubs.try_put((onid, tr)) catch { _ => false })
+  }
+}
+
+///|
 /// Deduplicated L2/L3 subscription miss handler: NEVER registers a premature empty TrackHub
 /// before the upstream sibling or remote node confirms the track exists (§7.5)!
 fn WorkerRuntime::handle_sub_miss(
@@ -400,6 +518,16 @@ fn WorkerRuntime::handle_sub_miss(
   ctx : WorkerRunCtx,
   track : @wire.FullTrackName,
 ) -> Bool {
+  let tkey = @relay.encode_track_key(track)
+  // Fast idempotence guard: if an L2 or L3 pull is already active or in-flight for `track`,
+  // NEVER re-acquire `loop_pulls` or push duplicate requests on `tick_rendezvous` retries!
+  if self.relay.is_publisher_bound(track) ||
+    self.loop_pulls.has_track(track) ||
+    self.active_l2_pulls.contains(tkey) ||
+    self.active_l3_pulls.contains(tkey) {
+    return true
+  }
+
   // 1. Check intra-node sibling workers first (Level 2: 32B Loopback TCP, 0 crypto).
   let target_sibling = self.find_sibling_owner(track.track_ns)
   if target_sibling is Some(owner_slot) && owner_slot != self.cfg.worker_slot {
@@ -458,14 +586,19 @@ fn WorkerRuntime::handle_sub_miss(
       } else {
         (orig.hop_count.to_int() + 1).to_byte()
       }
-      ignore(
-        self.pending_mesh_reqs.try_put(
-          (orig.origin_node, nd.mesh_addr, next_hop, track),
-        ) catch {
-          _ => false
-        },
-      )
-      return true
+      let put_ok = self.pending_mesh_reqs.try_put(
+        (orig.origin_node, nd.mesh_addr, next_hop, track),
+      ) catch {
+        _ => false
+      }
+      if put_ok {
+        self.active_l3_pulls[tkey] = {
+          track,
+          origin_node: orig.origin_node,
+          opened_ms: now_ms,
+        }
+        return true
+      }
     }
   }
   false
@@ -547,319 +680,4 @@ fn WorkerRuntime::cleanup_dead_peer(
   for tr in pc.published_tracks {
     self.remove_local_ns_if_unused(tr.track_ns, ctx.pending_ns_withdraws)
   }
-}
-
-///|
-/// Run this worker's complete event loop (QUIC/WebTransport media server + L2 Loopback TCP server &
-/// puller + optional L3 Raw QUIC mTLS mesh server & puller + ClusterDirectory control coroutine +
-/// optional authenticated Admin HTTP server + OS `SIGTERM` graceful `GOAWAY` drain).
-pub async fn WorkerRuntime::run(
-  self : WorkerRuntime,
-  on_ready~ : (WorkerReadyInfo) -> Unit = _ => (),
-  on_drain_triggered~ : (String) -> Unit = _ => (),
-  shared_dir? : &@cluster.ClusterDirectory,
-) -> Unit {
-  if self.cfg.dispatch == Ebpf && !self.cfg.ebpf_fallback_pure {
-    raise Failure::Failure(
-      "--dispatch=ebpf requires Linux kernel CAP_BPF SO_ATTACH_REUSEPORT_EBPF; pass --ebpf-fallback=true to use pure dispatcher",
-    )
-  }
-
-  let trusted_mesh_certs = load_trusted_peer_certs(
-    self.cfg,
-    self.mesh_cert.cert_der,
-  )
-  let (dir, gossip_opt) : (
-    &@cluster.ClusterDirectory,
-    @cluster.StaticGossipDirectory?,
-  ) = match shared_dir {
-    Some(d) => (d, None)
-    None => build_directory(self.cfg)
-  }
-  defer (if gossip_opt is Some(g) { g.close() })
-
-  let cid_secret = cid_secret_from_cluster_secret(self.cfg.cluster_secret[:])
-  let proxy_auth_key = proxy_auth_key_from_cluster_secret(
-    self.cfg.cluster_secret[:],
-  )
-  let proxy_ret_opt : @socket.Addr? = if self.cfg.proxy_return_udp.is_empty() {
-    None
-  } else {
-    Some(@socket.Addr::parse(self.cfg.proxy_return_udp[:]))
-  }
-
-  let base_qcfg = if self.cfg.high_throughput {
-    @driver.QuicServerConfig::high_throughput(
-      bind_addr=self.cfg.listen_udp,
-      node_id=self.cfg.node_id,
-      worker_slot=self.cfg.worker_slot,
-      cid_secret~,
-    )
-  } else {
-    @driver.QuicServerConfig::default(
-      bind_addr=self.cfg.listen_udp,
-      node_id=self.cfg.node_id,
-      worker_slot=self.cfg.worker_slot,
-      cid_secret~,
-    )
-  }
-  let quic_cfg : @driver.QuicServerConfig = {
-    ..base_qcfg,
-    alpn: ["moqt-23", "h3"],
-    proxy_return_addr: proxy_ret_opt,
-    proxy_auth_key: if proxy_ret_opt is Some(_) {
-      proxy_auth_key
-    } else {
-      b""
-    },
-  }
-
-  let loop_srv = @socket.TcpServer(
-    @socket.Addr::parse(self.cfg.loop_listen_tcp[:]),
-    reuse_addr=true,
-  )
-  defer loop_srv.close()
-  let loop_bound_addr = loop_srv.addr
-
-  let admin_srv_opt : @http.Server? = if self.cfg.admin_http.is_empty() {
-    None
-  } else {
-    Some(
-      @http.Server(@socket.Addr::parse(self.cfg.admin_http[:]), reuse_addr=true),
-    )
-  }
-  defer (if admin_srv_opt is Some(asrv) { asrv.close() })
-
-  let ctx : WorkerRunCtx = {
-    dir,
-    clock: @driver.MonotonicClock::start(),
-    pending_ns_announces: @async.Queue(kind=Blocking(internal_queue_cap)),
-    pending_ns_withdraws: @async.Queue(kind=Blocking(internal_queue_cap)),
-    bound_quic_addr: None,
-    bound_mesh_addr: None,
-  }
-  let need_mesh = !self.cfg.mesh_listen_udp.is_empty()
-  let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
-  let find_pull = fn(tid : @relay.TrackId) {
-    self.find_inflight_pull_by_track(tid)
-  }
-
-  // Graceful OS `SIGTERM` / cancellation handler: mark draining in directory even on cancel!
-  defer @async.protect_from_cancel(() => {
-    let now_us = ctx.clock.now_us()
-    let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-    if !self.draining {
-      self.draining = true
-      ignore(
-        dir.mark_node_draining(self.cfg.node_id, now_ms~) catch {
-          _ => None
-        },
-      )
-    }
-  })
-
-  @async.with_task_group(group => {
-    // Watchdog to close auxiliary listeners on stop.
-    group.spawn_bg(no_wait=true, () => {
-      while !self.stop_flag {
-        @async.sleep(20)
-      }
-      loop_srv.close()
-      if admin_srv_opt is Some(asrv) {
-        asrv.close()
-      }
-    })
-
-    // Coroutine A: Level 2 Intra-Node Loopback TCP Server.
-    group.spawn_bg(no_wait=true, () => {
-      self.run_l2_loop_server(ctx, loop_srv, on_drain_triggered)
-    })
-
-    // Coroutine B: Level 2 Outbound Loopback Puller.
-    group.spawn_bg(no_wait=true, () => self.run_l2_loop_puller(ctx, group))
-
-    // Coroutine C: Sibling announcements + `ClusterDirectory` sync.
-    group.spawn_bg(no_wait=true, allow_failure=true, () => {
-      self.run_directory_sync_loop(ctx, gossip_opt)
-    })
-
-    // Coroutine D: Level 3 Dedicated Raw QUIC mTLS Mesh Server (`--mesh-listen`).
-    if need_mesh {
-      group.spawn_bg(no_wait=true, () => {
-        self.run_l3_mesh_server(ctx, cid_secret, trusted_mesh_certs)
-      })
-    }
-
-    // Coroutine E: Level 3 Outbound Raw QUIC mTLS Puller.
-    group.spawn_bg(no_wait=true, () => {
-      self.run_l3_mesh_puller(ctx, group, trusted_mesh_certs)
-    })
-
-    // Coroutine F: Authenticated Admin / Observability & Graceful Drain HTTP Server (`--admin-http`).
-    if admin_srv_opt is Some(asrv) {
-      group.spawn_bg(no_wait=true, () => {
-        asrv.run_forever(
-          (req, body_reader, conn) => {
-            handle_admin_request(
-              self,
-              dir,
-              ctx.clock,
-              req,
-              body_reader,
-              conn,
-              on_drain_triggered,
-            )
-          },
-          allow_failure=true,
-          max_connections=32,
-        )
-      })
-    }
-
-    // Wait briefly if `--mesh-listen` was requested so `bound_mesh_addr` is populated before `on_ready`.
-    if need_mesh {
-      for _w = 0; _w < 50 && ctx.bound_mesh_addr is None; _w = _w + 1 {
-        @async.sleep(2)
-      }
-    }
-
-    // Main QUIC/WebTransport + MOQT `RelayEngine` Server Loop (with `SIGTERM` graceful GOAWAY hook)!
-    @driver.run_quic_udp_server(
-      quic_cfg,
-      self.cert,
-      on_ready=qaddr => {
-        ctx.bound_quic_addr = Some(qaddr)
-        let a_addr = match admin_srv_opt {
-          Some(s) => Some(s.addr)
-          None => None
-        }
-        on_ready({
-          node_id: self.cfg.node_id,
-          worker_slot: self.cfg.worker_slot,
-          quic_addr: qaddr,
-          mesh_addr: ctx.bound_mesh_addr,
-          loop_addr: loop_bound_addr,
-          admin_addr: a_addr,
-          cert_sha256_hex: self.cert.sha256_hex,
-          cert_der: self.cert.cert_der,
-          mesh_cert_der: self.mesh_cert.cert_der,
-        })
-      },
-      should_stop=() => self.stop_flag,
-      on_shutdown=(_ep, now_us) => {
-        let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-        let target_uri = if !self.drain_target_uri.is_empty() {
-          self.drain_target_uri
-        } else {
-          dir
-          .pick_goaway_uri(
-            draining_node=self.cfg.node_id,
-            session_seed=now_ms,
-            now_ms~,
-          )
-          .unwrap_or("")
-        }
-        ignore(self.trigger_local_goaway(target_uri, now_us))
-        on_drain_triggered(target_uri)
-      },
-      on_drain=(ep, now_us) => {
-        let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-        let now_ms_i64 = now_us / 1000L
-        let dead : Array[Bytes] = []
-        for cid, pc in self.conns {
-          if !ep.conns.contains(cid) || pc.closed {
-            dead.push(cid)
-            continue
-          }
-          if ep.conns.get(cid) is Some(s) {
-            if pc.is_wt && pc.wt is Some(wt_srv) {
-              if wt_srv.expire_early_streams(now_ms_i64) > 0 {
-                pc.flush_wt(s, now_us)
-              }
-            }
-            pc.moqt.on_timer(now_ms)
-            pc.flush_moqt(s, now_us)
-            pc.tick_rendezvous(
-              s,
-              self.relay,
-              now_us,
-              on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
-              find_conn_by_peer=find_conn,
-              find_inflight_pull_by_track=find_pull,
-            )
-            pc.pump_media_out(s, self.relay, now_ms)
-          }
-        }
-        for cid in dead {
-          if self.conns.get(cid) is Some(pc) {
-            self.cleanup_dead_peer(ctx, pc, now_us)
-          }
-          self.conns.remove(cid)
-          self.sess_refs.remove(cid)
-        }
-      },
-      on_session=(sess, now_us) => {
-        let pc = match self.conns.get(sess.cid) {
-          Some(c) => c
-          None => {
-            if self.draining {
-              sess.close(
-                @wire.err_goaway_timeout,
-                b"",
-                now_us,
-                application=true,
-              )
-              return
-            }
-            guard self.relay.add_peer() is Some(pid) else {
-              sess.close(
-                @wire.err_internal_error,
-                b"",
-                now_us,
-                application=true,
-              )
-              return
-            }
-            let c = ActivePeerConn::new(
-              pid,
-              is_mesh=false,
-              allowed_origins=self.cfg.allowed_origins,
-              require_origin=self.cfg.require_origin,
-            )
-            self.conns[sess.cid] = c
-            c
-          }
-        }
-        self.sess_refs[sess.cid] = sess
-        pc.on_quic_session_wake(
-          sess,
-          self.cfg.node_id,
-          self.relay,
-          now_us,
-          on_local_track_published=tr => {
-            self.notify_local_publish(ctx, tr.track_ns)
-          },
-          on_local_track_unpublished=tr => {
-            self.remove_local_ns_if_unused(
-              tr.track_ns,
-              ctx.pending_ns_withdraws,
-            )
-          },
-          on_local_ns_published=ns => self.notify_local_publish(ctx, ns),
-          on_local_ns_unpublished=ns => {
-            self.remove_local_ns_if_unused(ns, ctx.pending_ns_withdraws)
-          },
-          on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
-          on_object_ingested=(tr, fobj) => self.push_to_sibling_sinks(tr, fobj),
-          on_subgroup_finished=(tr_name, gid, sgid, eog) => {
-            self.broadcast_subgroup_ctl_to_sinks(
-              tr_name, @cascade.loop_op_subgroup_fin, gid, sgid, eog,
-            )
-          },
-          find_conn_by_peer=find_conn,
-          find_inflight_pull_by_track=find_pull,
-        )
-      },
-    )
-  })
 }

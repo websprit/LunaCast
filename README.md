@@ -4,9 +4,9 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a pure [MoonBit](https://www.moonbitlang.com/) **MoQ (Media over QUIC) Relay & SFU** designed around a strict **Sans-I/O** architecture, targeting sub-second real-time media distribution across Native servers and WebAssembly browser clients.
 
-> **Project Status: Pre-Alpha / Early Bootstrap**
+> **Project Status: Alpha (`v0.1.0` — Phase 1–5 Complete, Phase 6 In Planning)**
 >
-> This repository is at the initial bootstrap and architecture stage. Core transport verification and protocol implementation are not yet complete, and **LunaCast is not ready for production use**.
+> Phases 1–5 (Raw QUIC & WebTransport/H3 ingress, Sans-I/O MOQT `draft-23` + LOC + MSF core, zero-copy Relay engine, and multi-process / multi-node cascade with `meetecho/imquic` cross-stack interop) are implemented and benchmarked. Phase 6 (SFU room layer, browser Wasm SDK, and deployment manifests) is not yet implemented; evaluate against your workload before production deployment.
 
 ---
 
@@ -36,7 +36,7 @@ LunaCast separates OS-level I/O from pure protocol and routing logic:
 | L2a: Raw QUIC Ingress / Cascade   | L2b: HTTP/3 + WebTransport        |
 |      (Native & Relay-to-Relay)    |      (Browser Ingress via CONNECT)|
 +-----------------------------------+-----------------------------------+
-| L1: QUIC & TLS 1.3 Transport (evaluating moonquic + moontls)          |
+| L1: QUIC & TLS 1.3 Transport (moonquic + moontls, ChaCha20 & mTLS)    |
 +-----------------------------------------------------------------------+
 | L0: Native UDP Event Loop & Multi-Process Worker Pool                 |
 +-----------------------------------------------------------------------+
@@ -66,9 +66,9 @@ Package dependencies follow a four-layer DAG enforced by [`scripts/check_package
 
 | Package | Role | Target Backends |
 | --- | --- | --- |
-| `cid/`, `webtransport_h3/` | Two-level QUIC-LB routing CID & HTTP/3 WebTransport (`draft-17`) | Native, Wasm-GC |
+| `.`, `cid/`, `webtransport_h3/` | Root metadata, two-level QUIC-LB routing CID & HTTP/3 WebTransport (`draft-17`) | Native, Wasm-GC |
 | `moqt/{wire,session}/`, `loc/`, `msf/` | Sans-I/O MOQT `draft-23` codecs, session state machine, LOC & MSF catalog | Native, Wasm-GC |
-| `relay/` | Zero-copy `RelayEngine`, `TrackCache`, `GroupPacer`, namespace & subscription routing | Native, Wasm-GC |
+| `relay/` | Zero-copy `RelayEngine`, `TrackCache`, `PeerPacer`, namespace & subscription routing | Native, Wasm-GC |
 | `driver/`, `cluster/`, `cascade/`, `server/` | Native UDP QUIC/mTLS transport, `ClusterDirectory`, L2/L3 cascade, multi-worker runtime | Native |
 | `cmd/lunacast/` | Unified production binary (`--role=standalone\|router\|worker`) | Native |
 | `testkit/`, `bench/`, `bpf/` | Isolated test harness (`MoqtNetClient`), reproducible benchmarks/probes & optional Linux eBPF router | Native / Linux eBPF |

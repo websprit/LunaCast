@@ -41,6 +41,7 @@ pub(all) struct LunaCastConfig {
   mesh_sni : String
   loop_listen_tcp : String
   sibling_loops : Array[(Byte, String)]
+  supervisor_ctrl_tcp : String
   proxy_return_udp : String
   admin_http : String
   admin_token : String
@@ -201,6 +202,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     mesh_sni: "localhost",
     loop_listen_tcp: "127.0.0.1:0",
     sibling_loops: [],
+    supervisor_ctrl_tcp: "",
     proxy_return_udp: "",
     admin_http: "",
     admin_token: admin_tok,
@@ -245,6 +247,7 @@ pub fn parse_cli_args(
   let mut mesh_sni = base.mesh_sni
   let mut loop_listen_tcp = base.loop_listen_tcp
   let mut sibling_loops = base.sibling_loops
+  let mut supervisor_ctrl_tcp = base.supervisor_ctrl_tcp
   let mut proxy_return_udp = base.proxy_return_udp
   let mut admin_http = base.admin_http
   let mut admin_token = base.admin_token
@@ -385,6 +388,7 @@ pub fn parse_cli_args(
           Ok(parsed) => sibling_loops = parsed
           Err(msg) => return Err(msg)
         }
+      "supervisor-ctrl" => supervisor_ctrl_tcp = val.to_owned()
       "proxy-return" => proxy_return_udp = val.to_owned()
       "admin-http" => admin_http = val.to_owned()
       "admin-token" => admin_token = val.to_owned()
@@ -459,6 +463,7 @@ pub fn parse_cli_args(
     mesh_sni,
     loop_listen_tcp,
     sibling_loops,
+    supervisor_ctrl_tcp,
     proxy_return_udp,
     admin_http,
     admin_token,
@@ -476,6 +481,29 @@ pub fn parse_cli_args(
     require_origin,
     high_throughput,
   })
+}
+
+///|
+pub let version_string : String = "lunacast 0.1.0 (draft-ietf-moq-transport-23)"
+
+///|
+pub fn cli_usage_text() -> String {
+  "Usage: lunacast [OPTIONS]\n\n" +
+  "Core options:\n" +
+  "  --role=standalone|worker|router   Server role (default: standalone)\n" +
+  "  --dispatch=pure|ebpf              Packet dispatch mode (default: pure)\n" +
+  "  --node-id=<1..65535>              Cluster node ID (default: 1)\n" +
+  "  --workers=<1..256>                Worker count in standalone mode (default: 1)\n" +
+  "  --listen=<ip:port>                Client QUIC/WebTransport UDP bind address\n" +
+  "  --public-uri=<uri>                Advertised public URI for GOAWAY migration\n" +
+  "  --mesh-listen=<ip:port>           Inter-node mTLS Raw QUIC UDP bind address\n" +
+  "  --admin-http=<ip:port>            Authenticated HTTP admin/metrics bind address\n" +
+  "  --cluster=standalone|etcd|redis|gossip\n" +
+  "  --cluster-endpoints=<ep1,ep2,...> Directory endpoints or gossip seed peers\n" +
+  "  --allowed-origins=<o1,o2,...>     WebTransport Origin allowlist\n" +
+  "  --high-throughput                 Enable benchmark QUIC flow-control profile\n" +
+  "  -h, --help                        Print this help message and exit\n" +
+  "  -V, --version                     Print version string and exit"
 }
 
 ///|

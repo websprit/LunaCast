@@ -1,0 +1,544 @@
+///|
+fn scan_loc_fast_meta(props : BytesView) -> @loc.LocFastMeta {
+  if props.length() == 0 {
+    return @loc.LocFastMeta::empty()
+  }
+  @loc.parse_loc_properties(props) catch {
+    _ => @loc.LocFastMeta::empty()
+  }
+}
+
+///|
+/// Register upstream `SubgroupHeader` metadata so `FIRST_OBJECT` and `END_OF_GROUP` bits
+/// transfer verbatim even when the first object in a Subgroup has `object_id > 0` (`LOC-05` §4.3).
+pub fn RelayEngine::on_subgroup_header(
+  self : RelayEngine,
+  pub_peer : PeerId,
+  hdr : @wire.SubgroupHeader,
+) -> Unit {
+  guard self.peers.get(pub_peer.key) is Some(peer_state) else { return }
+  let tid = peer_state.lookup_rx_track(hdr.track_alias)
+  if tid.is_valid() {
+    if self.tracks.get(tid.key) is Some(hub) &&
+      (!hub.publisher_bound || hub.publisher_peer != pub_peer) {
+      return
+    }
+  }
+  let is_first_obj_mode = hdr.subgroup_id_mode == @wire.FirstObjectId
+  let prev_idx = if is_first_obj_mode {
+    -1
+  } else {
+    peer_state.find_rx_subgroup_idx(
+      hdr.track_alias,
+      hdr.group_id,
+      hdr.subgroup_id,
+    )
+  }
+  let switched_upstream_stream = !is_first_obj_mode &&
+    (
+      (prev_idx >= 0 && peer_state.rx_subgroups[prev_idx].has_seen_obj) ||
+      !hdr.first_object
+    )
+  peer_state.upsert_rx_subgroup({
+    track_alias: hdr.track_alias,
+    group_id: hdr.group_id,
+    subgroup_id: hdr.subgroup_id,
+    is_first_obj_mode,
+    first_object_flag: hdr.first_object,
+    end_of_group_flag: hdr.end_of_group,
+    has_seen_obj: false,
+    cur_object_id: 0UL,
+    cur_meta: @loc.LocFastMeta::empty(),
+  })
+  // §11.3.2: Even if QUIC reorders a new continuation Subgroup stream ahead of the old stream's
+  // RESET_STREAM, never splice objects from a different upstream Subgroup stream onto an open
+  // downstream stream!
+  if switched_upstream_stream &&
+    tid.is_valid() &&
+    self.tracks.get(tid.key) is Some(hub) {
+    for i = 0; i < hub.subs.length(); i = i + 1 {
+      let sub = hub.subs[i]
+      if self.peers.get(sub.peer_id.key) is Some(sp) {
+        sp.pacer.notify_subgroup_gap(
+          { req_id: sub.req_id, track: tid, },
+          hdr.group_id,
+          hdr.subgroup_id,
+        )
+      }
+    }
+  }
+}
+
+///|
+fn RelayEngine::dispatch_object_piece(
+  self : RelayEngine,
+  tid : TrackId,
+  hub : TrackHub,
+  obj : FastObjectRef,
+  now_ms : UInt64,
+) -> Int32 {
+  if obj.is_first_piece() {
+    hub.objects_in += 1UL
+    self.total_objects_in += 1UL
+  }
+  let plen64 = if obj.payload.length() > 0 {
+    obj.payload.length().to_uint64()
+  } else {
+    0UL
+  }
+  hub.bytes_in += plen64
+  self.total_bytes_in += plen64
+
+  ignore(hub.cache.insert(obj))
+
+  let eff_pub_prio = if obj.default_priority {
+    hub.default_priority
+  } else {
+    obj.priority
+  }
+  let mut fanned = 0
+  let subs = hub.subs
+  for i = 0; i < subs.length(); i = i + 1 {
+    let sub = subs[i]
+    let sub_key : SubKey = { req_id: sub.req_id, track: tid, }
+    if sub.paused || !sub.range.matches(obj.group_id, obj.object_id) {
+      // §11.3.2: If an open Subgroup stream omits an object due to pause or narrowed filter,
+      // notify the pacer so resumption resets and opens a fresh Subgroup stream!
+      if obj.is_first_piece() &&
+        obj.delivery == @wire.Subgroup &&
+        self.peers.get(sub.peer_id.key) is Some(sp) {
+        sp.pacer.notify_subgroup_gap(sub_key, obj.group_id, obj.subgroup_id)
+      }
+      continue
+    }
+    if self.peers.get(sub.peer_id.key) is Some(sub_peer) {
+      let route : SubRoute = {
+        sub: sub_key,
+        tx_alias: sub.tx_alias,
+        kind: hub.kind,
+        sub_priority: sub.sub_priority,
+        pub_priority: eff_pub_prio,
+        group_order: sub.group_order,
+        delivery_timeout_ms: sub.delivery_timeout_ms,
+      }
+      let outcome = sub_peer.pacer.enqueue_routed(obj, route, now_ms)
+      if outcome == Enqueued && obj.is_first_piece() {
+        fanned += 1
+      }
+    }
+  }
+  if fanned > 0 {
+    hub.objects_fanned_out += fanned.to_uint64()
+    self.total_objects_fanned_out += fanned.to_uint64()
+  }
+  fanned
+}
+
+///|
+/// Direct hot-path entry point accepting a pre-resolved `#valtype FastObjectRef`.
+pub fn RelayEngine::on_fast_object(
+  self : RelayEngine,
+  obj : FastObjectRef,
+  now_ms : UInt64,
+) -> Int32 {
+  guard self.tracks.get(obj.track_id.key) is Some(hub) else { return 0 }
+  self.dispatch_object_piece(obj.track_id, hub, obj, now_ms)
+}
+
+///|
+/// Streaming zero-copy hot-path entry point wired straight to `MoqtSession::on_uni_stream_data`
+/// and `MoqtSession::on_datagram`. Never reassembles payloads in Relay; forwards each chunk
+/// straight through `PeerPacer`.
+pub fn RelayEngine::on_object_chunk(
+  self : RelayEngine,
+  pub_peer : PeerId,
+  chunk : @wire.ObjectChunk,
+  now_ms : UInt64,
+  on_ingested~ : (@wire.FullTrackName, FastObjectRef) -> Unit = (_, _) => (),
+) -> Int32 {
+  guard self.peers.get(pub_peer.key) is Some(peer_state) else { return 0 }
+  let tid = peer_state.lookup_rx_track(chunk.track_alias)
+  if !tid.is_valid() {
+    return 0
+  }
+  guard self.tracks.get(tid.key) is Some(hub) else { return 0 }
+  if !hub.publisher_bound || hub.publisher_peer != pub_peer {
+    return 0
+  }
+
+  let is_first = chunk.is_first()
+  let mut sg_first_obj = is_first && chunk.object_id == 0UL
+  let mut sg_eog = false
+  let mut meta = @loc.LocFastMeta::empty()
+
+  if chunk.delivery == @wire.Subgroup {
+    let cidx = peer_state.find_rx_subgroup_idx(
+      chunk.track_alias,
+      chunk.group_id,
+      chunk.subgroup_id,
+    )
+    if is_first {
+      meta = scan_loc_fast_meta(chunk.properties)
+      if cidx >= 0 && !peer_state.rx_subgroups[cidx].has_seen_obj {
+        let prev = peer_state.rx_subgroups[cidx]
+        sg_first_obj = prev.first_object_flag
+        sg_eog = prev.end_of_group_flag
+        peer_state.rx_subgroups[cidx] = {
+          ..prev,
+          has_seen_obj: true,
+          cur_object_id: chunk.object_id,
+          cur_meta: meta,
+        }
+      } else {
+        // Check if this first object resolves a pending `FirstObjectId`-mode `SubgroupHeader`
+        // whose `subgroup_id` was still 0 at header arrival time (e.g. first `object_id = K > 0`).
+        let pidx = peer_state.find_pending_first_obj_subgroup_idx(
+          chunk.track_alias,
+          chunk.group_id,
+        )
+        if pidx >= 0 {
+          let pending = peer_state.rx_subgroups.remove(pidx)
+          let existing_idx = peer_state.find_rx_subgroup_idx(
+            chunk.track_alias,
+            chunk.group_id,
+            chunk.subgroup_id,
+          )
+          let switched = (
+              existing_idx >= 0 &&
+              peer_state.rx_subgroups[existing_idx].has_seen_obj
+            ) ||
+            !pending.first_object_flag
+          if switched {
+            for i = 0; i < hub.subs.length(); i = i + 1 {
+              let sub = hub.subs[i]
+              if self.peers.get(sub.peer_id.key) is Some(sp) {
+                sp.pacer.notify_subgroup_gap(
+                  { req_id: sub.req_id, track: tid, },
+                  chunk.group_id,
+                  chunk.subgroup_id,
+                )
+              }
+            }
+          }
+          sg_first_obj = pending.first_object_flag
+          sg_eog = pending.end_of_group_flag
+          peer_state.upsert_rx_subgroup({
+            track_alias: chunk.track_alias,
+            group_id: chunk.group_id,
+            subgroup_id: chunk.subgroup_id,
+            is_first_obj_mode: false,
+            first_object_flag: pending.first_object_flag,
+            end_of_group_flag: pending.end_of_group_flag,
+            has_seen_obj: true,
+            cur_object_id: chunk.object_id,
+            cur_meta: meta,
+          })
+        } else if cidx >= 0 {
+          let prev = peer_state.rx_subgroups[cidx]
+          sg_first_obj = false
+          sg_eog = prev.end_of_group_flag
+          peer_state.rx_subgroups[cidx] = {
+            ..prev,
+            has_seen_obj: true,
+            cur_object_id: chunk.object_id,
+            cur_meta: meta,
+          }
+        } else {
+          // Implicit first object on subgroup when `on_subgroup_header` was not called separately.
+          sg_first_obj = true
+          peer_state.upsert_rx_subgroup({
+            track_alias: chunk.track_alias,
+            group_id: chunk.group_id,
+            subgroup_id: chunk.subgroup_id,
+            is_first_obj_mode: false,
+            first_object_flag: true,
+            end_of_group_flag: chunk.end_of_group,
+            has_seen_obj: true,
+            cur_object_id: chunk.object_id,
+            cur_meta: meta,
+          })
+        }
+      }
+    } else if cidx >= 0 &&
+      peer_state.rx_subgroups[cidx].cur_object_id == chunk.object_id {
+      meta = peer_state.rx_subgroups[cidx].cur_meta
+      sg_eog = peer_state.rx_subgroups[cidx].end_of_group_flag
+    }
+  } else {
+    sg_eog = chunk.end_of_group
+    if is_first {
+      meta = scan_loc_fast_meta(chunk.properties)
+    }
+  }
+
+  let obj : FastObjectRef = {
+    track_id: tid,
+    delivery: chunk.delivery,
+    group_id: chunk.group_id,
+    subgroup_id: chunk.subgroup_id,
+    object_id: chunk.object_id,
+    priority: chunk.priority,
+    default_priority: chunk.default_priority,
+    status: chunk.status,
+    subgroup_first_object: sg_first_obj,
+    subgroup_end_of_group: sg_eog,
+    meta,
+    raw_props: chunk.properties,
+    payload_len: chunk.payload_len,
+    offset: chunk.offset,
+    payload: chunk.data,
+    arrival_ms: now_ms,
+  }
+  on_ingested(hub.full_name, obj)
+  self.dispatch_object_piece(tid, hub, obj, now_ms)
+}
+
+///|
+/// Propagate upstream Subgroup `FIN` (`MoqtSession::SubgroupFinished`) to `TrackCache` AND
+/// every subscribed `PeerPacer` so downstream Subgroup streams receive FIN and free stream slots!
+pub fn RelayEngine::on_subgroup_finished(
+  self : RelayEngine,
+  pub_peer : PeerId,
+  track_alias : UInt64,
+  group_id : UInt64,
+  end_of_group : Bool,
+  subgroup_id~ : UInt64 = 0UL,
+  now_ms~ : UInt64 = 0UL,
+) -> Unit {
+  guard self.peers.get(pub_peer.key) is Some(peer_state) else { return }
+  let cidx = peer_state.find_rx_subgroup_idx(track_alias, group_id, subgroup_id)
+  if cidx >= 0 {
+    ignore(peer_state.rx_subgroups.remove(cidx))
+  } else if subgroup_id == 0UL {
+    let pidx = peer_state.find_pending_first_obj_subgroup_idx(
+      track_alias, group_id,
+    )
+    if pidx >= 0 {
+      ignore(peer_state.rx_subgroups.remove(pidx))
+    }
+  }
+  let tid = peer_state.lookup_rx_track(track_alias)
+  if !tid.is_valid() {
+    return
+  }
+  guard self.tracks.get(tid.key) is Some(hub) else { return }
+  if !hub.publisher_bound || hub.publisher_peer != pub_peer {
+    return
+  }
+  if end_of_group {
+    hub.cache.mark_group_complete(group_id)
+  }
+  for i = 0; i < hub.subs.length(); i = i + 1 {
+    let sub = hub.subs[i]
+    if self.peers.get(sub.peer_id.key) is Some(sp) {
+      sp.pacer.finish_subgroup(
+        { req_id: sub.req_id, track: tid, },
+        group_id,
+        subgroup_id,
+        now_ms,
+      )
+    }
+  }
+}
+
+///|
+/// Propagate an upstream Subgroup `RESET_STREAM` to `TrackCache` (aborting any partial cache
+/// entry) and to every subscribed downstream `PeerPacer` (§11.3.2).
+pub fn RelayEngine::on_upstream_stream_reset(
+  self : RelayEngine,
+  pub_peer : PeerId,
+  track_alias : UInt64,
+  group_id : UInt64,
+  subgroup_id : UInt64,
+  code~ : UInt64 = @wire.reset_delivery_timeout,
+) -> Unit {
+  guard self.peers.get(pub_peer.key) is Some(peer_state) else { return }
+  let cidx = peer_state.find_rx_subgroup_idx(track_alias, group_id, subgroup_id)
+  if cidx >= 0 {
+    ignore(peer_state.rx_subgroups.remove(cidx))
+  } else if subgroup_id == 0UL {
+    let pidx = peer_state.find_pending_first_obj_subgroup_idx(
+      track_alias, group_id,
+    )
+    if pidx >= 0 {
+      ignore(peer_state.rx_subgroups.remove(pidx))
+    }
+  }
+  let tid = peer_state.lookup_rx_track(track_alias)
+  if !tid.is_valid() {
+    return
+  }
+  guard self.tracks.get(tid.key) is Some(hub) else { return }
+  if !hub.publisher_bound || hub.publisher_peer != pub_peer {
+    return
+  }
+  hub.cache.abort_subgroup(group_id, subgroup_id)
+  for i = 0; i < hub.subs.length(); i = i + 1 {
+    let sub = hub.subs[i]
+    if self.peers.get(sub.peer_id.key) is Some(sp) {
+      sp.pacer.abort_subgroup(
+        { req_id: sub.req_id, track: tid, },
+        group_id,
+        subgroup_id,
+        code,
+      )
+    }
+  }
+}
+
+///|
+fn RelayEngine::pump_peer_replays(
+  self : RelayEngine,
+  peer : PeerId,
+  p : PeerState,
+  now_ms : UInt64,
+) -> Unit {
+  for i = 0; i < p.subs.length(); i = i + 1 {
+    if p.staged_replay_subs <= 0 {
+      break
+    }
+    let tid = p.subs[i].track_id
+    let rid = p.subs[i].req_id
+    if self.tracks.get(tid.key) is Some(hub) {
+      for j = 0; j < hub.subs.length(); j = j + 1 {
+        let b = hub.subs[j]
+        if b.peer_id == peer &&
+          b.req_id == rid &&
+          !b.paused &&
+          b.staged_head < b.staged_replays.length() {
+          ignore(pump_staged_replays(tid, hub.kind, hub.cache, b, p, now_ms))
+          break
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Zero-closure, strictly zero-allocation hot-path pull of the next wire action for `peer`.
+///
+/// **Lifetime contract**: `SendSubgroupObject.prefix` and `SendDatagram` borrow `peer`'s internal
+/// `PeerPacer` scratch buffer and remain valid only until the next `poll_peer_next` / `drain_peer`
+/// call on the same `peer`.
+pub fn RelayEngine::poll_peer_next(
+  self : RelayEngine,
+  peer : PeerId,
+  now_ms : UInt64,
+) -> PacerOp {
+  guard self.peers.get(peer.key) is Some(p) else { return Idle }
+  if p.staged_replay_subs > 0 &&
+    p.pacer.queued_bytes() * 2 <= p.pacer.max_pending_bytes {
+    self.pump_peer_replays(peer, p, now_ms)
+  }
+  p.pacer.poll_next(now_ms)
+}
+
+///|
+/// Callback-based batch drain wrapper over `poll_peer_next`.
+pub fn RelayEngine::drain_peer(
+  self : RelayEngine,
+  peer : PeerId,
+  now_ms : UInt64,
+  max_ops : Int32,
+  on_op : (PacerOp) -> Unit,
+) -> Int32 {
+  guard self.peers.get(peer.key) is Some(p) else { return 0 }
+  let mut emitted = 0
+  while emitted < max_ops {
+    if p.staged_replay_subs > 0 &&
+      p.pacer.queued_bytes() * 2 <= p.pacer.max_pending_bytes {
+      self.pump_peer_replays(peer, p, now_ms)
+    }
+    match p.pacer.poll_next(now_ms) {
+      Idle => break
+      op => {
+        on_op(op)
+        emitted += 1
+      }
+    }
+  }
+  emitted
+}
+
+///|
+pub fn RelayEngine::on_peer_stream_acked(
+  self : RelayEngine,
+  peer : PeerId,
+  stream_id : UInt64,
+  acked_bytes : Int32,
+) -> Unit {
+  guard self.peers.get(peer.key) is Some(p) else { return }
+  p.pacer.on_stream_acked(stream_id, acked_bytes)
+}
+
+///|
+/// Serve a `FETCH` request (`draft-23` §3.2) from local `GroupCache`, or report `CacheMiss`.
+pub fn RelayEngine::handle_fetch(
+  self : RelayEngine,
+  peer : PeerId,
+  req_id : UInt64,
+  track : @wire.FullTrackName,
+  filter : @wire.LocationFilter,
+  descending~ : Bool = false,
+  buf : Buffer,
+) -> FetchResult {
+  if @wire.is_reserved_dot_namespace(track.track_ns) {
+    return Error(
+      code=@wire.req_err_does_not_exist,
+      reason="reserved '.' namespace is forbidden",
+    )
+  }
+  if !self.peers.contains(peer.key) {
+    return Error(code=@wire.req_err_internal_error, reason="unknown peer")
+  }
+  // §3.2: Relative filters (0x01, 0x05) are illegal in FETCH regardless of cache hit/miss!
+  if filter.filter_type == @wire.loc_filter_relative_start ||
+    filter.filter_type == @wire.loc_filter_next_object {
+    return Error(
+      code=@wire.req_err_invalid_range,
+      reason="FETCH forbids relative LOCATION_FILTER",
+    )
+  }
+  guard self.find_track(track) is Some(tid) else {
+    let upstream = self.find_upstream_publisher(track.track_ns, peer)
+    if upstream.is_valid() {
+      return CacheMiss(track_id=TrackId::invalid(), upstream_peer=upstream)
+    }
+    return Error(
+      code=@wire.req_err_does_not_exist,
+      reason="unknown track for FETCH",
+    )
+  }
+  guard self.tracks.get(tid.key) is Some(hub) else {
+    return Error(code=@wire.req_err_internal_error, reason="missing track hub")
+  }
+  if hub.cache.mode() == Disabled &&
+    hub.publisher_peer.is_valid() &&
+    hub.publisher_peer != peer {
+    return CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
+  }
+  let res : Result[Int32, @wire.WireError] = Ok(
+    hub.cache.encode_fetch_stream(req_id, filter, descending, buf),
+  ) catch {
+    e => Err(e)
+  }
+  match res {
+    Ok(n) =>
+      if n > 0 || hub.publisher_bound {
+        ServedFromCache(track_id=tid, objects_written=n)
+      } else if hub.publisher_peer.is_valid() && hub.publisher_peer != peer {
+        buf.reset()
+        CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
+      } else {
+        ServedFromCache(track_id=tid, objects_written=n)
+      }
+    Err(e) => {
+      let req_code = if e.code() == @wire.req_err_invalid_range {
+        @wire.req_err_invalid_range
+      } else {
+        @wire.req_err_internal_error
+      }
+      Error(code=req_code, reason="FETCH range/filter error")
+    }
+  }
+}

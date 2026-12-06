@@ -288,13 +288,14 @@ fn check_full_track(m : Map[String, Json]) -> Unit raise MsfError {
 pub fn MsfTrack::from_fields(
   fields : Map[String, Json],
 ) -> MsfTrack raise MsfError {
-  check_full_track(fields)
-  { fields, }
+  let copy_map = fields.copy()
+  check_full_track(copy_map)
+  { fields: copy_map, }
 }
 
 ///|
 pub fn MsfTrack::fields(self : MsfTrack) -> Map[String, Json] {
-  self.fields
+  self.fields.copy()
 }
 
 ///|
@@ -479,15 +480,44 @@ fn check_catalog_tracks(tracks : Array[MsfTrack]) -> Unit raise MsfError {
       Some(Array(items)) =>
         for it in items {
           let matches = match it {
-            String(s) => tracks.iter().filter(fn(o) { o.name() == s }).count()
-            Number(n, ..) => {
-              let groups : Array[Double] = []
-              for o in tracks {
-                if o.get_number("renderGroup") is Some(g) && !groups.contains(g) {
-                  groups.push(g)
+            String(s) =>
+              if s == t.name() {
+                0
+              } else {
+                let same_ns = tracks
+                  .iter()
+                  .filter(fn(o) {
+                    o.track_ns() == t.track_ns() && o.name() == s
+                  })
+                  .count()
+                if same_ns > 0 {
+                  same_ns
+                } else {
+                  tracks.iter().filter(fn(o) { o.name() == s }).count()
                 }
               }
-              groups.iter().filter(fn(g) { g == n }).count()
+            Number(n, ..) => {
+              let same_ns_groups : Array[Double] = []
+              let all_groups : Array[Double] = []
+              for o in tracks {
+                if o.get_number("renderGroup") is Some(g) {
+                  if o.track_ns() == t.track_ns() && !same_ns_groups.contains(g) {
+                    same_ns_groups.push(g)
+                  }
+                  if !all_groups.contains(g) {
+                    all_groups.push(g)
+                  }
+                }
+              }
+              let ns_cnt = same_ns_groups
+                .iter()
+                .filter(fn(g) { g == n })
+                .count()
+              if ns_cnt > 0 {
+                ns_cnt
+              } else {
+                all_groups.iter().filter(fn(g) { g == n }).count()
+              }
             }
             _ => 0
           }
@@ -519,7 +549,7 @@ pub fn MsfCatalog::new(
 
 ///|
 pub fn MsfCatalog::tracks(self : MsfCatalog) -> Array[MsfTrack] {
-  self.tracks
+  self.tracks.copy()
 }
 
 ///|
@@ -754,7 +784,7 @@ pub fn apply_delta(cat : MsfCatalog, d : MsfDelta) -> MsfCatalog raise MsfError 
         }
       Remove(rs) =>
         for r in rs {
-          match find_parent(tracks, r) {
+          match find_track(tracks, r) {
             Some(i) => ignore(tracks.remove(i))
             None => raise MsfError("remove: unknown track `\{r.name}`")
           }

@@ -8,7 +8,6 @@ import {
   "websprit/lunacast/cid",
   "websprit/lunacast/driver",
   "websprit/lunacast/loc",
-  "websprit/lunacast/moqt/session",
   "websprit/lunacast/moqt/wire",
   "websprit/lunacast/relay",
 }
@@ -51,6 +50,14 @@ pub let loop_op_auth_accept : Byte
 pub let loop_op_auth_challenge : Byte
 
 pub let loop_op_auth_response : Byte
+
+pub let loop_op_dir_node_remove : Byte
+
+pub let loop_op_dir_node_upsert : Byte
+
+pub let loop_op_dir_route_upsert : Byte
+
+pub let loop_op_dir_route_withdraw : Byte
 
 pub let loop_op_drain_goaway : Byte
 
@@ -124,13 +131,13 @@ pub(all) struct LoopHeader {
 }
 
 pub struct LoopPullTable {
-  entries : Array[(@wire.FullTrackName, Byte, UInt32, Int32)]
-  max_entries : Int32
-  mut next_slot : UInt32
+  // private fields
 }
 pub fn LoopPullTable::acquire(Self, @wire.FullTrackName, Byte) -> (UInt32, Bool)?
 pub fn LoopPullTable::clear_worker(Self, Byte) -> Array[UInt32]
 pub fn LoopPullTable::find_track_by_slot(Self, UInt32) -> @wire.FullTrackName?
+pub fn LoopPullTable::has_track(Self, @wire.FullTrackName) -> Bool
+pub fn LoopPullTable::length(Self) -> Int32
 pub fn LoopPullTable::new(max_entries? : Int32) -> Self
 pub fn LoopPullTable::release(Self, @wire.FullTrackName, owner_worker? : Byte) -> (Byte, UInt32)?
 
@@ -143,49 +150,29 @@ pub fn LoopRxStreamTracker::decode_to_fast_object(Self, @relay.TrackId, LoopHead
 pub fn LoopRxStreamTracker::new() -> Self
 
 pub struct MeshPullTable {
-  entries : Array[(UInt16, @wire.FullTrackName, UInt64, Int32)]
-  max_entries : Int32
+  // private fields
 }
 pub fn MeshPullTable::acquire(Self, UInt16, @wire.FullTrackName, () -> UInt64) -> (UInt64, Bool)?
 pub fn MeshPullTable::force_remove(Self, UInt16, @wire.FullTrackName) -> UInt64?
+pub fn MeshPullTable::length(Self) -> Int32
 pub fn MeshPullTable::new(max_entries? : Int32) -> Self
 pub fn MeshPullTable::release(Self, UInt16, @wire.FullTrackName) -> UInt64?
 
 pub struct MeshQuicClient {
-  local_node : UInt16
-  remote_addr : @socket.Addr
   quic_cli : @conn.Client
-  moqt : @session.MoqtSession
-  pull_table : MeshPullTable
-  mut next_bidi_sid : UInt64
-  mut ctrl_sid : UInt64?
-  mut setup_sent : Bool
-  mut peer_node_id : UInt16
-  local_hop_count : Byte
-  mut established : Bool
-  mut closed : Bool
   // private fields
 }
 pub fn MeshQuicClient::connect(local_node~ : UInt16, hop_count? : Byte, remote_endpoint~ : String, local_cert~ : @driver.ServerCert, trusted_peer_certs~ : ArrayView[Bytes], server_name? : String) -> Self raise
-pub fn MeshQuicClient::fail_all_pulls(Self, @relay.RelayEngine, @relay.PeerId, on_sub_error? : (@wire.FullTrackName, UInt64, String) -> Unit, on_pub_done? : (@wire.FullTrackName, UInt64) -> Unit) -> Unit
+pub fn MeshQuicClient::fail_all_pulls(Self, @relay.RelayEngine, @relay.PeerId, on_sub_error? : (@wire.FullTrackName, UInt64, String) -> Unit, on_pub_done? : (@wire.FullTrackName, UInt64) -> Unit, on_downstream? : (@relay.DownstreamControl) -> Unit) -> Unit
 pub fn MeshQuicClient::is_closed(Self) -> Bool
 pub fn MeshQuicClient::is_established(Self) -> Bool
 pub fn MeshQuicClient::peer_node_id(Self) -> UInt16
-pub fn MeshQuicClient::step(Self, @relay.RelayEngine, @relay.PeerId, Int64, on_sub_ok? : (@wire.FullTrackName, UInt64, @wire.Location?) -> Unit, on_sub_error? : (@wire.FullTrackName, UInt64, String) -> Unit, on_pub_done? : (@wire.FullTrackName, UInt64) -> Unit, on_ingested? : (@wire.FullTrackName, @relay.FastObjectRef) -> Unit) -> Unit
+pub fn MeshQuicClient::remote_addr(Self) -> @socket.Addr
+pub fn MeshQuicClient::step(Self, @relay.RelayEngine, @relay.PeerId, Int64, on_sub_ok? : (@wire.FullTrackName, UInt64, @wire.Location?) -> Unit, on_sub_error? : (@wire.FullTrackName, UInt64, String) -> Unit, on_pub_done? : (@wire.FullTrackName, UInt64) -> Unit, on_ingested? : (@wire.FullTrackName, @relay.FastObjectRef) -> Unit, on_downstream? : (@relay.DownstreamControl) -> Unit) -> Unit
 pub fn MeshQuicClient::subscribe_track(Self, UInt16, @wire.FullTrackName) -> Bool
-pub fn MeshQuicClient::unsubscribe_track(Self, UInt16, @wire.FullTrackName, @relay.RelayEngine, @relay.PeerId) -> Bool
+pub fn MeshQuicClient::unsubscribe_track(Self, UInt16, @wire.FullTrackName, @relay.RelayEngine, @relay.PeerId, on_downstream? : (@relay.DownstreamControl) -> Unit) -> Bool
 
 pub struct PureCidRouter {
-  local_node : UInt16
-  mut secret : @cid.CidSecret
-  mut prev_secret : @cid.CidSecret?
-  proxy_auth_key : Bytes
-  worker_addrs : Array[@socket.Addr]
-  worker_alive : FixedArray[Bool]
-  mut affinity_cursor : Int32
-  mut rr_cursor : Int32
-  mut draining : Bool
-  stats : CidRouterStats
   // private fields
 }
 pub fn PureCidRouter::classify_client_packet(Self, BytesView, @socket.Addr) -> @socket.Addr?

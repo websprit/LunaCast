@@ -24,6 +24,7 @@ import sys
 MODULE_NAME = "websprit/lunacast"
 
 SANS_IO_PACKAGES = {
+    "",
     "cid",
     "webtransport_h3",
     "moqt/wire",
@@ -211,14 +212,14 @@ def main() -> int:
 
     # 4. Verify Sans-I/O packages do not restrict supported_targets to native-only.
     for pkg in sorted(SANS_IO_PACKAGES):
-        pkg_file = root / pkg / "moon.pkg"
+        pkg_file = (root / pkg / "moon.pkg") if pkg else (root / "moon.pkg")
         if not pkg_file.exists():
-            failures.append(f"Missing moon.pkg for Sans-I/O package {pkg}")
+            failures.append(f"Missing moon.pkg for Sans-I/O package {label(pkg)}")
             continue
         text = pkg_file.read_text(encoding="utf-8")
         if 'supported_targets = "native"' in text:
             failures.append(
-                f"Sans-I/O package {pkg} must not pin supported_targets = \"native\""
+                f"Sans-I/O package {label(pkg)} must not pin supported_targets = \"native\""
             )
 
     if failures:

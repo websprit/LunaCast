@@ -24,33 +24,22 @@ fn u64_to_hex(v : UInt64) -> String {
 }
 
 ///|
-fn write_varint_checked(buf : Buffer, v : UInt64) -> Bool {
-  if v > MAX_VARINT {
-    return false
-  }
-  @quic.write(buf, v)
-  true
-}
-
-///|
 /// Encode prefix for a server-initiated WebTransport unidirectional stream (`0x54` + `session_id`).
+/// Masks `session_id` to the 62-bit QUIC varint domain so encoding never panics.
 pub fn encode_uni_stream_header(session_id : UInt64) -> Bytes {
   let buf = Buffer(capacity=10)
   @quic.write(buf, uni_type_webtransport)
-  if !write_varint_checked(buf, session_id) {
-    abort("session_id exceeds 62-bit QUIC varint")
-  }
+  @quic.write(buf, session_id & MAX_VARINT)
   buf.to_bytes()
 }
 
 ///|
 /// Encode prefix for a server-initiated WebTransport bidirectional stream (`0x41` + `session_id`).
+/// Masks `session_id` to the 62-bit QUIC varint domain so encoding never panics.
 pub fn encode_bidi_stream_header(session_id : UInt64) -> Bytes {
   let buf = Buffer(capacity=10)
   @quic.write(buf, bidi_frame_webtransport_stream)
-  if !write_varint_checked(buf, session_id) {
-    abort("session_id exceeds 62-bit QUIC varint")
-  }
+  @quic.write(buf, session_id & MAX_VARINT)
   buf.to_bytes()
 }
 
@@ -59,9 +48,7 @@ pub fn encode_bidi_stream_header(session_id : UInt64) -> Bytes {
 pub fn encode_datagram(session_id : UInt64, payload : BytesView) -> Bytes {
   let qsid = session_id / 4UL
   let buf = Buffer(capacity=8 + payload.length())
-  if !write_varint_checked(buf, qsid) {
-    abort("quarter_stream_id exceeds 62-bit QUIC varint")
-  }
+  @quic.write(buf, qsid)
   buf.write_bytesview(payload)
   buf.to_bytes()
 }

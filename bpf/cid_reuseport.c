@@ -188,6 +188,11 @@ static __attribute__((always_inline)) int lc_classify_quic_hdr(
     }
 
     uint8_t pkt_type = (uint8_t)((first >> 4) & 0x03U);
+    int is_retry = (version == LC_QUIC_V2) ? (pkt_type == 0U) : (pkt_type == 3U);
+    if (is_retry) {
+        // Clients never send Retry packets (RFC 9000 §17.2.5 / RFC 9369 §3.2).
+        return LC_ACT_DROP;
+    }
     int is_initial_or_0rtt = (version == LC_QUIC_V2)
         ? (pkt_type == 1U || pkt_type == 2U)
         : (pkt_type == 0U || pkt_type == 1U);
@@ -195,7 +200,7 @@ static __attribute__((always_inline)) int lc_classify_quic_hdr(
         return cfg->draining ? LC_ACT_DROP : LC_ACT_INITIAL;
     }
 
-    // Known-version Handshake / Retry: MUST carry a valid server CID.
+    // Known-version Handshake: MUST carry a valid server CID.
     if (dcid_len != 8U) {
         return LC_ACT_DROP;
     }
@@ -277,11 +282,14 @@ int lunacast_select_worker(struct sk_reuseport_md *reuse_md) {
         return SK_DROP;
     }
 
-    // LC_ACT_INITIAL: probe up to 8 slots starting from hash to skip dead workers cleanly.
+    // LC_ACT_INITIAL: bounded linear probe across all configured workers (up to LC_MAX_WORKERS=256)
+    // so >8 consecutive offline slots never blackhole client Initials.
     uint32_t wcnt = (uint32_t)cfg->worker_count;
     uint32_t base = reuse_md->hash % wcnt;
-    #pragma unroll
-    for (uint32_t step = 0; step < 8U; step++) {
+    for (uint32_t step = 0; step < LC_MAX_WORKERS; step++) {
+        if (step >= wcnt) {
+            break;
+        }
         uint32_t slot = (base + step) % wcnt;
         if (lc_worker_is_alive(cfg, slot)) {
             if (bpf_sk_select_reuseport(reuse_md, &lunacast_worker_socks, &slot, 0) == 0) {
@@ -384,7 +392,13 @@ int main(void) {
     udp_v2[LC_UDP_HDR_LEN + 3] = 0; udp_v2[LC_UDP_HDR_LEN + 4] = 0;
     assert(lc_selftest_udp_frame(udp_v2, sizeof(udp_v2), &cfg, &out_worker) == LC_ACT_DROP);
 
-    // 6. Alive-mask bounds & tampered CID rejected
+    // 6. Inbound forged Retry packet (QUIC v1 type=3 -> 0xF0) MUST be dropped even with valid CID
+    uint8_t udp_retry[LC_UDP_HDR_LEN + 20];
+    memcpy(udp_retry, udp_init, sizeof(udp_retry));
+    udp_retry[LC_UDP_HDR_LEN + 0] = 0xF0U;
+    assert(lc_selftest_udp_frame(udp_retry, sizeof(udp_retry), &cfg, &out_worker) == LC_ACT_DROP);
+
+    // 7. Alive-mask bounds & tampered CID rejected
     assert(lc_worker_is_alive(&cfg, 3U) == 1);
     assert(lc_worker_is_alive(&cfg, 4U) == 0);
     cid[2] ^= 0x01U;

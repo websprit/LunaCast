@@ -57,7 +57,11 @@ fn H3WebTransportServer::classify_uni_stream(
     }
     self.qpack_dec_seen = true
     self.stream_set(sid, UniQpackDecoder)
-    if fin {
+    if view[tlen:].length() > 0 {
+      self.fail_conn(
+        h3_qpack_decoder_stream_error, "unexpected instructions on QPACK decoder stream with zero dynamic table",
+      )
+    } else if fin {
       self.fail_conn(
         h3_closed_critical_stream, "peer closed QPACK decoder stream",
       )
@@ -107,6 +111,7 @@ fn H3WebTransportServer::classify_uni_stream(
     self.retire_stream(sid)
   } else {
     self.stream_set(sid, Ignored)
+    self.push_action(StopSending(sid, h3_stream_creation_error))
   }
 }
 
@@ -234,6 +239,7 @@ fn H3WebTransportServer::parse_http_request_head(
       let mut path : String? = None
       let mut protocol : String? = None
       let mut origin = ""
+      let mut saw_origin = false
       let mut draft02 = false
       let mut saw_regular = false
       let regular : Array[@header.Header] = []
@@ -242,6 +248,13 @@ fn H3WebTransportServer::parse_http_request_head(
         if name.length() == 0 || has_uppercase_ascii(name) {
           self.reset_bidi_stream(sid, h3_message_error, fin)
           return
+        }
+        for vch in value {
+          let vc = vch.to_int()
+          if vc == 0 || vc == 10 || vc == 13 {
+            self.reset_bidi_stream(sid, h3_message_error, fin)
+            return
+          }
         }
         if name.has_prefix(":") {
           if saw_regular {
@@ -292,7 +305,22 @@ fn H3WebTransportServer::parse_http_request_head(
           }
         } else {
           saw_regular = true
+          // RFC 9114 §4.2: connection-specific header fields are forbidden in HTTP/3.
+          if name == "connection" ||
+            name == "transfer-encoding" ||
+            name == "upgrade" ||
+            name == "keep-alive" ||
+            name == "proxy-connection" ||
+            (name == "te" && value != "trailers") {
+            self.reset_bidi_stream(sid, h3_message_error, fin)
+            return
+          }
           if name == "origin" {
+            if saw_origin {
+              self.reset_bidi_stream(sid, h3_message_error, fin)
+              return
+            }
+            saw_origin = true
             origin = value
           } else if name == "sec-webtransport-http3-draft02" {
             draft02 = true
@@ -315,10 +343,17 @@ fn H3WebTransportServer::parse_http_request_head(
       let proto = protocol.unwrap_or("")
       if m == "CONNECT" &&
         (proto == "webtransport-h3" || proto == "webtransport") {
-        let sc = scheme.unwrap_or("")
-        let au = authority.unwrap_or("")
-        let pa = path.unwrap_or("")
-        if sc != "https" || au == "" || pa == "" {
+        // RFC 9114 §4.3.1 / RFC 9220 §3: Extended CONNECT MUST include :scheme, :authority, :path.
+        guard scheme is Some(sc) &&
+          authority is Some(au) &&
+          path is Some(pa) &&
+          sc != "" &&
+          au != "" &&
+          pa != "" else {
+          self.reset_bidi_stream(sid, h3_message_error, fin)
+          return
+        }
+        if sc != "https" {
           self.reject_http_stream(sid, "400", fin)
           return
         }
@@ -503,6 +538,7 @@ fn H3WebTransportServer::feed_connect_capsule_stream(
     if st.hdr_buf.length() > 0 ||
       st.data_remaining > 0UL ||
       st.skip_remaining > 0UL ||
+      st.capsule_skip_remaining > 0UL ||
       st.capsule_buf.length() > 0 {
       self.active_sessions.remove(st.session_id)
       self.teardown_session_children(st.session_id)
@@ -525,7 +561,18 @@ fn H3WebTransportServer::feed_capsule_bytes(
   st : ConnectStreamState,
   chunk : BytesView,
 ) -> Bool {
-  if st.capsule_buf.length() + chunk.length() > max_capsule_bytes * 2 {
+  let mut cursor = chunk
+  if st.capsule_skip_remaining > 0UL {
+    let avail = cursor.length().to_uint64()
+    if avail <= st.capsule_skip_remaining {
+      st.capsule_skip_remaining -= avail
+      return true
+    }
+    let skip_n = st.capsule_skip_remaining.to_int()
+    st.capsule_skip_remaining = 0UL
+    cursor = cursor[skip_n:]
+  }
+  if st.capsule_buf.length() + cursor.length() > max_capsule_bytes * 2 {
     self.terminate_active_session(
       st.session_id,
       0U,
@@ -534,7 +581,7 @@ fn H3WebTransportServer::feed_capsule_bytes(
     )
     return false
   }
-  st.capsule_buf = concat_bytes(st.capsule_buf, chunk)
+  st.capsule_buf = concat_bytes(st.capsule_buf, cursor)
   let mut off = 0
   let n = st.capsule_buf.length()
   while off < n {
@@ -544,6 +591,18 @@ fn H3WebTransportServer::feed_capsule_bytes(
       None => break
     }
     if clen > max_capsule_bytes.to_uint64() {
+      if ctype != capsule_close_wt_session && ctype != capsule_drain_wt_session {
+        // RFC 9297 §3.2: stream-skip unknown oversized capsules instead of killing the session.
+        let body_in_buf = (view.length() - hlen).to_uint64()
+        if body_in_buf >= clen {
+          off += hlen + clen.to_int()
+          continue
+        } else {
+          st.capsule_skip_remaining = clen - body_in_buf
+          st.capsule_buf = b""
+          return true
+        }
+      }
       self.terminate_active_session(
         st.session_id,
         0U,

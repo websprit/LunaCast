@@ -288,6 +288,7 @@ priv struct ConnectStreamState {
   mut hdr_buf : Bytes
   mut data_remaining : UInt64
   mut skip_remaining : UInt64
+  mut capsule_skip_remaining : UInt64
   mut capsule_buf : Bytes
 }
 
@@ -340,6 +341,8 @@ pub struct H3WebTransportServer {
   priv mut qpack_dec_seen : Bool
   priv fast_streams : FixedArray[FastStreamSlot?]
   priv overflow_streams : Map[UInt64, StreamState]
+  priv ignored_ring : FixedArray[UInt64?]
+  priv mut ignored_pos : Int32
   priv mut request_head_count : Int32
   priv pending_connects : Map[UInt64, PendingConnect]
   priv awaiting_settings_order : Array[UInt64]

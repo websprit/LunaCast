@@ -3,7 +3,6 @@ package "websprit/lunacast/driver"
 
 import {
   "moonbitlang/async/socket",
-  "moonbitlang/core/bench",
   "moonbitlang/core/debug",
   "moonbitstack/mooncred/x509",
   "moonbitstack/moonquic/conn",
@@ -18,7 +17,7 @@ pub fn build_mtls_client(ServerCert, ArrayView[Bytes], alpn? : Array[String]) ->
 
 pub fn build_mtls_server(ServerCert, ArrayView[Bytes], alpn? : Array[String]) -> @tls.Server raise
 
-pub fn[A] build_quic_endpoint(QuicServerConfig, ServerCert, rand? : (Int32) -> Bytes) -> @conn.Endpoint[A] raise
+pub fn[A] build_quic_endpoint(QuicServerConfig, ServerCert, rand? : (Int32) -> Bytes, address? : (A) -> Bytes) -> @conn.Endpoint[A] raise
 
 pub fn build_tls_client(ArrayView[Bytes], alpn? : Array[String]) -> @tls.Client raise
 
@@ -64,7 +63,7 @@ pub(all) struct DriverStats {
 pub fn DriverStats::new() -> Self
 
 pub struct MonotonicClock {
-  origin : @bench.Timestamp
+  // private fields
 }
 pub fn MonotonicClock::now_us(Self) -> Int64
 pub fn MonotonicClock::start() -> Self
@@ -85,6 +84,7 @@ pub(all) struct QuicServerConfig {
   streams_uni : UInt64
   max_datagram_frame_size : UInt64
   tick_interval_ms : Int32
+  max_connections : Int32
   proxy_return_addr : @socket.Addr?
   proxy_auth_key : Bytes
   custom_tls_server : @tls.Server?
@@ -93,7 +93,7 @@ pub fn QuicServerConfig::default(bind_addr? : String, node_id? : UInt16, worker_
 pub fn QuicServerConfig::high_throughput(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise
 
 pub struct ServerBidiAlloc {
-  inner : ServerStreamAlloc
+  // private fields
 }
 pub fn ServerBidiAlloc::new(initial_max_streams? : UInt64) -> Self
 pub fn ServerBidiAlloc::try_open_bidi(Self) -> UInt64?
@@ -109,9 +109,7 @@ pub(all) struct ServerCert {
 }
 
 pub struct ServerStreamAlloc {
-  is_uni : Bool
-  mut next_seq : UInt64
-  mut max_streams : UInt64
+  // private fields
 }
 pub fn ServerStreamAlloc::new(is_uni? : Bool, initial_max_streams? : UInt64) -> Self
 pub fn ServerStreamAlloc::try_open(Self) -> UInt64?

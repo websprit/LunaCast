@@ -302,16 +302,42 @@ pub fn parse_loc_properties(props : BytesView) -> LocFastMeta raise LocError {
 
 ///|
 /// Zero-copy lookup of the configuration properties (`0x0D`, `0x0F`, `0x11`).
+/// Rejects duplicate configuration property entries per `draft-ietf-moq-loc-05`.
 pub fn extract_loc_configs(props : BytesView) -> LocConfigRefs raise LocError {
   let mut video_config = props[0:0]
   let mut audio_config = props[0:0]
   let mut codec_string = props[0:0]
-  @wire.each_kvp(props, @wire.err_malformed_object, fn(k, _iv, bv) {
+  let mut saw_vc = false
+  let mut saw_ac = false
+  let mut saw_cs = false
+  @wire.each_kvp(props, @wire.err_malformed_object, fn(
+    k,
+    _iv,
+    bv,
+  ) raise @wire.WireError {
     if k == prop_video_config {
+      if saw_vc {
+        raise @wire.WireError(
+          @wire.err_malformed_object, "duplicate LOC Video Config property",
+        )
+      }
+      saw_vc = true
       video_config = bv
     } else if k == prop_audio_config {
+      if saw_ac {
+        raise @wire.WireError(
+          @wire.err_malformed_object, "duplicate LOC Audio Config property",
+        )
+      }
+      saw_ac = true
       audio_config = bv
     } else if k == prop_codec_string {
+      if saw_cs {
+        raise @wire.WireError(
+          @wire.err_malformed_object, "duplicate LOC Codec String property",
+        )
+      }
+      saw_cs = true
       codec_string = bv
     }
   }) catch {

@@ -10,6 +10,7 @@ pub struct EtcdDirectory {
   priv mut active_ep_idx : Int32
   priv mut lease_id : String
   priv mut last_ttl_sec : Int64
+  priv mut last_keepalive_ms : UInt64
 }
 
 ///|
@@ -45,6 +46,7 @@ pub fn EtcdDirectory::new(
     active_ep_idx: 0,
     lease_id: "",
     last_ttl_sec: 0L,
+    last_keepalive_ms: 0UL,
   }
 }
 
@@ -142,6 +144,8 @@ async fn EtcdDirectory::post_json(
 async fn EtcdDirectory::ensure_lease(
   self : EtcdDirectory,
   ttl_ms : UInt64,
+  now_ms~ : UInt64 = 0UL,
+  force_keepalive~ : Bool = true,
 ) -> String {
   let ttl_sec = if ttl_ms == 0UL {
     10L
@@ -154,14 +158,26 @@ async fn EtcdDirectory::ensure_lease(
     }
   }
   if !self.lease_id.is_empty() && self.last_ttl_sec == ttl_sec {
+    // Coalesce burst route publications when the lease was recently renewed.
+    if !force_keepalive &&
+      now_ms > 0UL &&
+      self.last_keepalive_ms > 0UL &&
+      now_ms >= self.last_keepalive_ms &&
+      (now_ms - self.last_keepalive_ms) * 3UL < ttl_ms {
+      return self.lease_id
+    }
     let ka_req : Json = { "ID": Json::string(self.lease_id) }
     let ka_ok = Some(self.post_json("/v3/lease/keepalive", ka_req)) catch {
       e => if @async.is_being_cancelled() { raise e } else { None }
     }
     if ka_ok is Some(ka_json) && etcd_keepalive_alive(ka_json) {
+      if now_ms > 0UL {
+        self.last_keepalive_ms = now_ms
+      }
       return self.lease_id
     }
     self.lease_id = ""
+    self.last_keepalive_ms = 0UL
   }
   let grant_req : Json = { "TTL": Json::string(ttl_sec.to_string()) }
   let resp = self.post_json("/v3/lease/grant", grant_req)
@@ -171,13 +187,18 @@ async fn EtcdDirectory::ensure_lease(
         if !id_str.is_empty() && id_str != "0" {
           self.lease_id = id_str
           self.last_ttl_sec = ttl_sec
+          self.last_keepalive_ms = now_ms
           return id_str
         }
-      Some(Number(id_num, ..)) => {
-        let id_str = id_num.to_int64().to_string()
-        if id_str != "0" {
+      Some(Number(id_num, repr~)) => {
+        let id_str = match repr {
+          Some(raw) => raw
+          None => id_num.to_int64().to_string()
+        }
+        if !id_str.is_empty() && id_str != "0" {
           self.lease_id = id_str
           self.last_ttl_sec = ttl_sec
+          self.last_keepalive_ms = now_ms
           return id_str
         }
       }
@@ -231,7 +252,11 @@ pub impl ClusterDirectory for EtcdDirectory with fn register_or_renew_node(
     rec.revision
   }
   let stamped : NodeRecord = { ..rec, revision: rev, lease_until_ms: 0UL, }
-  let lease = if ttl_ms > 0UL { self.ensure_lease(ttl_ms) } else { "" }
+  let lease = if ttl_ms > 0UL {
+    self.ensure_lease(ttl_ms, now_ms~, force_keepalive=true)
+  } else {
+    ""
+  }
   let key = "\{self.prefix}nodes/\{rec.node_id}"
   self.kv_put(key, encode_node_record(stamped), lease)
   let local_exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
@@ -304,7 +329,11 @@ pub impl ClusterDirectory for EtcdDirectory with fn publish_route(
     rt.revision
   }
   let stamped : RouteOrigin = { ..rt, revision: rev, lease_until_ms: 0UL, }
-  let lease = if ttl_ms > 0UL { self.ensure_lease(ttl_ms) } else { "" }
+  let lease = if ttl_ms > 0UL {
+    self.ensure_lease(ttl_ms, now_ms~, force_keepalive=false)
+  } else {
+    ""
+  }
   let suffix = route_kv_suffix(rt.namespace_prefix, rt.origin_node)
   self.kv_put(
     "\{self.prefix}routes/\{suffix}",
@@ -335,17 +364,40 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
   let remote_routes : Array[RouteOrigin] = []
   let nodes_pfx = "\{self.prefix}nodes/"
   let routes_pfx = "\{self.prefix}routes/"
+  let obs_ttl = default_lease_ttl_ms * 2UL
+  let obs_exp = if obs_ttl > 0xFFFF_FFFF_FFFF_FFFFUL - now_ms {
+    0xFFFF_FFFF_FFFF_FFFFUL
+  } else {
+    now_ms + obs_ttl
+  }
+  let mut snap_rev = ""
   let mut complete = false
   for page = 0; page < 64; page = page + 1 {
-    let req : Json = {
-      "key": Json::string(base64_encode(cursor_key[:])),
-      "range_end": Json::string(base64_encode(end_key[:])),
-      "limit": Json::string(page_limit.to_string()),
+    let req : Json = if snap_rev.is_empty() {
+      {
+        "key": Json::string(base64_encode(cursor_key[:])),
+        "range_end": Json::string(base64_encode(end_key[:])),
+        "limit": Json::string(page_limit.to_string()),
+      }
+    } else {
+      {
+        "key": Json::string(base64_encode(cursor_key[:])),
+        "range_end": Json::string(base64_encode(end_key[:])),
+        "limit": Json::string(page_limit.to_string()),
+        "revision": Json::string(snap_rev),
+      }
     }
     let resp = self.post_json("/v3/kv/range", req)
     let mut last_key : Bytes? = None
     let mut has_more = false
     if resp is Object(obj) {
+      if snap_rev.is_empty() &&
+        obj.get("header") is Some(Object(hdr)) &&
+        hdr.get("revision") is Some(String(rv)) &&
+        !rv.is_empty() &&
+        rv != "0" {
+        snap_rev = rv
+      }
       if obj.get("more") is Some(True) {
         has_more = true
       }
@@ -365,12 +417,22 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
             if kstr.has_prefix(nodes_pfx) {
               if (Some(decode_node_record(vraw[:])) catch { _ => None })
                 is Some(nd) {
-                remote_nodes.push(nd)
+                let bounded_nd = if nd.lease_until_ms == 0UL {
+                  { ..nd, lease_until_ms: obs_exp, }
+                } else {
+                  nd
+                }
+                remote_nodes.push(bounded_nd)
               }
             } else if kstr.has_prefix(routes_pfx) {
               if (Some(decode_route_origin(vraw[:])) catch { _ => None })
                 is Some(rt) {
-                remote_routes.push(rt)
+                let bounded_rt = if rt.lease_until_ms == 0UL {
+                  { ..rt, lease_until_ms: obs_exp, }
+                } else {
+                  rt
+                }
+                remote_routes.push(bounded_rt)
               }
             }
           }
@@ -391,6 +453,7 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
   } else {
     self.store.merge_partial_snapshot(remote_nodes, remote_routes, now_ms)
   }
+  self.store.expire_stale(now_ms)
   self.store.take_deltas()
 }
 

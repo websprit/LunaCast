@@ -7,18 +7,19 @@ LunaCast (`websprit/lunacast`) is a pure MoonBit Media over QUIC (`draft-ietf-mo
 Top-level packages follow a strict four-layer dependency DAG enforced by [`scripts/check_package_boundaries.py`](scripts/check_package_boundaries.py):
 
 1. **Sans-I/O Cross-Target Core (Native + Wasm-GC, zero I/O / async / socket deps)**:
-   - `cid/` — 8-byte two-level routing CID (SipHash-2-4, bit-for-bit isomorphic with `bpf/cid_reuseport.c`)
+   - `.` — Root module metadata & version helpers (`lunacast.mbt`)
+   - `cid/` — 8-byte two-level routing CID (`SplitMix64`, bit-for-bit isomorphic with `bpf/cid_reuseport.c`)
    - `webtransport_h3/` — HTTP/3 & WebTransport server state machine (`constants.mbt`, `h3_wire.mbt`, `wt_capsule.mbt`, `wt_server.mbt`)
-   - `moqt/wire/` — MOQT `draft-23` wire codecs, varints, control messages, subgroup & datagram framing
-   - `moqt/session/` — MOQT `draft-23` session state machine (request/stream lifecycle, ALPN/setup, timers)
+   - `moqt/wire/` — MOQT `draft-23` wire codecs, varints, control messages, subgroup & datagram framing (`varint.mbt`, `wire_{types,codec}.mbt`, `data_{subgroup,fetch_dg}.mbt`)
+   - `moqt/session/` — MOQT `draft-23` session state machine (`session_{state,streams,requests}.mbt`)
    - `loc/` — Low Overhead Media Container (`draft-ietf-moq-loc`) fast metadata parser/encoder
    - `msf/` — MOQ Streaming Format (`draft-ietf-moq-msf`) catalog codec
-   - `relay/` — Zero-copy `RelayEngine`, `TrackCache`, `GroupPacer`, subscription & namespace routing
+   - `relay/` — Zero-copy `RelayEngine`, `TrackCache`, `PeerPacer`, subscription & namespace routing (`types.mbt`, `trie.mbt`, `cache_{store,query}.mbt`, `pacer_{state,sched}.mbt`, `engine_{state,publish,subscribe,media}.mbt`)
 2. **Native Transport, Directory & Runtime Layer (`supported_targets = "native"`)**:
-   - `driver/` — `moonquic` + `moontls` UDP server, deterministic P-256 / mTLS certs, proxy return path
+   - `driver/` — `moonquic` + `moontls` UDP server, deterministic P-256 / mTLS certs, 16B HMAC proxy return path
    - `cluster/` — `ClusterDirectory` trait (`directory.mbt`, `types.mbt`, `etcd.mbt`, `redis.mbt`, `gossip.mbt`)
-   - `cascade/` — Level-1 CID UDP router, Level-2 32B HMAC Loopback TCP cascade, Level-3 Raw QUIC mTLS mesh client
-   - `server/` — Unified node runtime (`config.mbt`, `worker_node.mbt`, `peer_bridge.mbt`, `peer_control.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `admin_http.mbt`, `supervisor.mbt`)
+   - `cascade/` — Level-1 CID UDP router, Level-2 32B HMAC Loopback TCP cascade (`loop_{frame,stream}.mbt`), Level-3 Raw QUIC mTLS mesh client
+   - `server/` — Unified node runtime (`config.mbt`, `worker_{node,loop}.mbt`, `peer_bridge.mbt`, `peer_control.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `admin_http.mbt`, `supervisor.mbt`)
 3. **Production Executable**:
    - `cmd/lunacast/` — Unified single binary (`--role=standalone|router|worker`). Never pull `testkit` or `bench/*` into its transitive production dependency closure.
 4. **Test Harness, Benchmarks & eBPF**:
@@ -41,13 +42,13 @@ Top-level packages follow a strict four-layer dependency DAG enforced by [`scrip
 python3 scripts/check_package_boundaries.py
 make -C bpf selftest
 moon fix --target native
-moon fix --target wasm-gc cid webtransport_h3 moqt/wire moqt/session loc msf relay
+moon fix --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay
 moon fmt
 moon info --target native
 moon check --target native --deny-warn
-moon check --target wasm-gc --deny-warn cid webtransport_h3 moqt/wire moqt/session loc msf relay
+moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay
 moon test --target native
-moon test --target wasm-gc cid webtransport_h3 moqt/wire moqt/session loc msf relay
+moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay
 ```
 
 Enable the local pre-commit hook via:

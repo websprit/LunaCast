@@ -201,3 +201,65 @@ async test "MonotonicClock and run_quic_udp_server clean external shutdown witho
   assert_true(bound is Some(_))
   assert_eq(stats.recv_errors, 0UL)
 }
+
+///|
+async test "regression: full-payload HMAC envelope rejects tail tamper, IPv6/IPv4 SANs parse, and should_stop fires on_shutdown" {
+  // 1. Tampering byte 48 (beyond first 16 bytes) of UDP proxy payload MUST be rejected!
+  let peer = @socket.Addr::parse("127.0.0.1:9443")
+  let auth_key = Bytes::make(32, b'\x5C')
+  let payload = Bytes::make(64, b'\xAA')
+  let env = @driver.encode_udp_proxy_envelope(
+    peer,
+    payload[:],
+    auth_key=auth_key[:],
+  )
+  assert_true(
+    @driver.decode_udp_proxy_envelope(env[:], auth_key=auth_key[:]) is Some(_),
+  )
+
+  let tampered = FixedArray::make(env.length(), b'\x00')
+  for i = 0; i < env.length(); i = i + 1 {
+    tampered[i] = env[i]
+  }
+  tampered[env.length() - 5] = b'\xFF'
+  let tampered_bytes = tampered.unsafe_reinterpret_as_bytes()
+  assert_true(
+    @driver.decode_udp_proxy_envelope(tampered_bytes[:], auth_key=auth_key[:])
+    is None,
+  )
+
+  // 2. Arbitrary IPv6 (`::1`) and private IPv4 (`10.20.30.40`) hosts produce valid X.509 certificates!
+  let v6_cert = @driver.generate_ephemeral_cert(host="::1", valid_days=5)
+  ignore(@x509.parse(v6_cert.cert_der[:]))
+  let lan_cert = @driver.generate_ephemeral_cert(
+    host="10.20.30.40",
+    valid_days=5,
+  )
+  ignore(@x509.parse(lan_cert.cert_der[:]))
+
+  // 3. `should_stop() -> true` MUST execute `on_shutdown` before closing `udp_srv`!
+  let cfg : @driver.QuicServerConfig = {
+    ..@driver.QuicServerConfig::default(bind_addr="127.0.0.1:0"),
+    tick_interval_ms: 5,
+  }
+  let mut ready = false
+  let mut stop = false
+  let mut shutdown_calls = 0
+  @async.with_task_group(group => {
+    group.spawn_bg(() => {
+      @driver.run_quic_udp_server(
+        cfg,
+        v6_cert,
+        on_ready=_ => ready = true,
+        on_session=(_, _) => (),
+        on_shutdown=(_, _) => shutdown_calls += 1,
+        should_stop=() => stop,
+      )
+    })
+    while !ready {
+      @async.sleep(2)
+    }
+    stop = true
+  })
+  assert_eq(shutdown_calls, 1)
+}

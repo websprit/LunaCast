@@ -270,3 +270,57 @@ test "room aggregator emits minimal deltas and rejects cross-publisher conflicts
     _ => fail("expected remove")
   }
 }
+
+///|
+test "regression: multi-publisher same-named video+depends snapshots cleanly and Remove stays namespace-scoped" {
+  let agg = @msf.CatalogAggregator::new()
+  let alice_json =
+    #|{
+    #|  "version": "draft-02",
+    #|  "tracks": [
+    #|    {"name": "video", "namespace": "room/alice", "packaging": "loc", "isLive": true, "role": "video", "codec": "avc1.64001f", "bitrate": 500000, "framerate": 30},
+    #|    {"name": "hd", "namespace": "room/alice", "packaging": "loc", "isLive": true, "role": "video", "codec": "avc1.64001f", "bitrate": 1500000, "framerate": 30, "depends": ["video"]}
+    #|  ]
+    #|}
+  let bob_json =
+    #|{
+    #|  "version": "draft-02",
+    #|  "tracks": [
+    #|    {"name": "video", "namespace": "room/bob", "packaging": "loc", "isLive": true, "role": "video", "codec": "avc1.64001f", "bitrate": 500000, "framerate": 30},
+    #|    {"name": "hd", "namespace": "room/bob", "packaging": "loc", "isLive": true, "role": "video", "codec": "avc1.64001f", "bitrate": 1500000, "framerate": 30, "depends": ["video"]}
+    #|  ]
+    #|}
+  let alice_cat = independent(alice_json)
+  let bob_cat = independent(bob_json)
+  ignore(agg.upsert_publisher("alice", alice_cat.tracks(), 100L))
+  ignore(agg.upsert_publisher("bob", bob_cat.tracks(), 101L))
+  let snap = agg.snapshot(102L)
+  assert_eq(snap.tracks().length(), 4)
+  assert_eq(independent(@msf.encode_catalog(snap)).tracks().length(), 4)
+
+  // Removing `room/charlie` "video" via delta MUST NOT remove `room/alice` or `room/bob` "video".
+  let bad_rm_json =
+    #|{
+    #|  "generatedAt": 103,
+    #|  "deltaUpdate": [{"op": "remove", "tracks": [{"name": "video", "namespace": "room/charlie"}]}]
+    #|}
+  let delta_doc = match @msf.decode_catalog(bad_rm_json) {
+    Delta(d) => d
+    Independent(_) => fail("expected delta")
+  }
+  let missing_rm = try {
+    ignore(@msf.apply_delta(snap, delta_doc))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(missing_rm)
+
+  // Self-dependency MUST be rejected.
+  let self_dep_json =
+    #|{
+    #|  "version": "draft-02",
+    #|  "tracks": [{"name": "v", "namespace": "r", "packaging": "loc", "isLive": true, "depends": ["v"]}]
+    #|}
+  assert_true(expect_invalid(self_dep_json))
+}
