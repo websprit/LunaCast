@@ -2,7 +2,7 @@
 fn new_lane(sid : UInt64, is_local : Bool, max_body : Int32) -> ReqLane {
   {
     sid,
-    reader: @wire.ControlReader::new(max_body~),
+    reader: @wire.ControlReader::new(max_control_message_size=max_body),
     local_initiated: is_local,
     kind: 0UL,
     track: None,
@@ -449,7 +449,7 @@ fn MoqtSession::on_responder_msg(
         }
         lane.fetch_ids.clear()
         if lane.tx_alias is Some(a) {
-          self.tx_aliases.remove(a)
+          self.release_tx_alias(a)
           lane.tx_alias = None
         }
       }

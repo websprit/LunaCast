@@ -76,8 +76,21 @@ test "parse_cli_args enforces bounds and couples allowed-origins to require-orig
   assert_true(parse_cli_args(["--workers=257"][:]) is Err(_))
   assert_true(parse_cli_args(["--worker-slot=256"][:]) is Err(_))
   assert_true(parse_cli_args(["--drain-grace-ms=300001"][:]) is Err(_))
-  assert_true(parse_cli_args(["--cluster-secret=00112233"][:]) is Err(_))
-  assert_true(parse_cli_args(["--cert-seed=00112233"][:]) is Err(_))
+  // Sensitive secrets MUST NEVER be accepted on the command line (Major 3)!
+  assert_true(
+    parse_cli_args(["--cluster-secret=00112233445566778899aabbccddeeff"][:])
+    is Err(_),
+  )
+  assert_true(
+    parse_cli_args(
+      [
+        "--cert-seed=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+      ][:],
+    )
+    is Err(_),
+  )
+  assert_true(parse_cli_args(["--admin-token=topsecret"][:]) is Err(_))
+  assert_true(parse_cli_args(["--redis-password=topsecret"][:]) is Err(_))
   assert_true(parse_cli_args(["--role=bogus"][:]) is Err(_))
   assert_true(parse_cli_args(["--dispatch=bogus"][:]) is Err(_))
   assert_true(parse_cli_args(["--cluster=bogus"][:]) is Err(_))
@@ -99,9 +112,39 @@ test "domain-separated KDF derives distinct CID, proxy, public-cert, and mesh-ce
   assert_true(proxy_hi != cid_sec.key)
 
   let base = LunaCastConfig::default()
-  let cfg : LunaCastConfig = { ..base, cert_seed: secret, }
+  let cfg = base.with_overrides(cert_seed=secret)
   let pub_cert = derive_public_cert(cfg)
   let mesh_cert = derive_mesh_cert(cfg)
-  assert_true(pub_cert.cert_der != mesh_cert.cert_der)
-  assert_true(pub_cert.sha256_hex != mesh_cert.sha256_hex)
+  assert_true(pub_cert.cert_der() != mesh_cert.cert_der())
+  assert_true(pub_cert.sha256_hex() != mesh_cert.sha256_hex())
+
+  // `LunaCastConfig::with_overrides` rejects invalid domain invariants.
+  let bad_nid = try {
+    ignore(base.with_overrides(node_id=0))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(bad_nid)
+  let bad_workers = try {
+    ignore(base.with_overrides(workers=0))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(bad_workers)
+  let bad_sec = try {
+    ignore(base.with_overrides(cluster_secret=b"short"))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(bad_sec)
+  let bad_seed = try {
+    ignore(base.with_overrides(cert_seed=b"not32bytes"))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(bad_seed)
 }

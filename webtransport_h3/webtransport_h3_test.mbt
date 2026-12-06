@@ -313,9 +313,9 @@ test "strict RFC 9114/9204/draft-17 error codes, QPACK encoder check, session_id
   assert_eq(s1.take_events().length(), 0)
   assert_eq(s1.take_actions().length(), 0)
 
-  // 2. Non-client-bidi session_id (e.g., 1UL) on 0x54 uni stream -> H3_ID_ERROR
+  // 2. Non-client-bidi session_id (e.g., 1UL -> raw wire varint(0x54)=0x4054 + varint(1)=0x01) -> H3_ID_ERROR
   let s2 = @webtransport_h3.H3WebTransportServer::new()
-  s2.on_stream_data(6UL, @webtransport_h3.encode_uni_stream_header(1UL), false)
+  s2.on_stream_data(6UL, b"\x40\x54\x01", false)
   assert_true(s2.is_closed())
   assert_true(
     s2
@@ -605,4 +605,41 @@ test "regression: fast_streams low-bit isolation, duplicate Origin & connection-
   )
   strict_srv.on_stream_data(4UL, bad_hdr, false)
   assert_eq(strict_srv.take_events().length(), 0)
+}
+
+///|
+test "regression: WebTransport wire encoders reject non-client-bidi and >62-bit session IDs without masking" {
+  assert_true(@webtransport_h3.is_valid_wt_session_id(0UL))
+  assert_true(@webtransport_h3.is_valid_wt_session_id(4UL))
+  assert_true(@webtransport_h3.is_valid_wt_session_id(0x3FFF_FFFF_FFFF_FFFCUL))
+  assert_false(@webtransport_h3.is_valid_wt_session_id(1UL))
+  assert_false(@webtransport_h3.is_valid_wt_session_id(2UL))
+  assert_false(@webtransport_h3.is_valid_wt_session_id(3UL))
+  assert_false(@webtransport_h3.is_valid_wt_session_id(1UL << 62))
+  assert_false(@webtransport_h3.is_valid_wt_session_id(0xFFFF_FFFF_FFFF_FFFCUL))
+
+  let bad_ids = [1UL, 2UL, 3UL, 1UL << 62, 0xFFFF_FFFF_FFFF_FFFCUL]
+  for bad in bad_ids {
+    let u_rejected = try {
+      ignore(@webtransport_h3.encode_uni_stream_header(bad))
+      false
+    } catch {
+      @webtransport_h3.InvalidSessionId(got) => got == bad
+    }
+    assert_true(u_rejected)
+    let b_rejected = try {
+      ignore(@webtransport_h3.encode_bidi_stream_header(bad))
+      false
+    } catch {
+      @webtransport_h3.InvalidSessionId(got) => got == bad
+    }
+    assert_true(b_rejected)
+    let d_rejected = try {
+      ignore(@webtransport_h3.encode_datagram(bad, b"x"[:]))
+      false
+    } catch {
+      @webtransport_h3.InvalidSessionId(got) => got == bad
+    }
+    assert_true(d_rejected)
+  }
 }

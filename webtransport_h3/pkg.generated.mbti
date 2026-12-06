@@ -15,15 +15,15 @@ pub let capsule_drain_wt_session : UInt64
 
 pub let default_early_timeout_ms : Int64
 
-pub fn encode_bidi_stream_header(UInt64) -> Bytes
+pub fn encode_bidi_stream_header(UInt64) -> Bytes raise WtWireError
 
 pub fn encode_close_capsule_frame(UInt32, String) -> Bytes
 
-pub fn encode_datagram(UInt64, BytesView) -> Bytes
+pub fn encode_datagram(UInt64, BytesView) -> Bytes raise WtWireError
 
 pub fn encode_drain_capsule_frame() -> Bytes
 
-pub fn encode_uni_stream_header(UInt64) -> Bytes
+pub fn encode_uni_stream_header(UInt64) -> Bytes raise WtWireError
 
 pub let h3_closed_critical_stream : UInt64
 
@@ -52,6 +52,8 @@ pub let h3_request_rejected : UInt64
 pub let h3_settings_error : UInt64
 
 pub let h3_stream_creation_error : UInt64
+
+pub fn is_valid_wt_session_id(UInt64) -> Bool
 
 pub let setting_enable_connect_protocol : UInt64
 
@@ -98,6 +100,10 @@ pub let wt_requirements_not_met : UInt64
 pub let wt_session_gone : UInt64
 
 // Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror WtWireError {
+  InvalidSessionId(UInt64)
+}
 
 // Types and methods
 pub struct H3WebTransportServer {

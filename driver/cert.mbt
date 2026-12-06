@@ -3,13 +3,39 @@
 /// `serverCertificateHashes`, strict OS CSPRNG wrappers, and ChaCha20-first TLS 1.3 config.
 
 ///|
-pub(all) struct ServerCert {
-  cert_der : Bytes
-  priv_key : @x509.PrivateKey
-  sha256_bytes : Bytes
-  sha256_hex : String
-  not_before : Int64
-  not_after : Int64
+/// Opaque server certificate bundle keeping `priv_key` strictly encapsulated inside `driver`.
+pub struct ServerCert {
+  priv cert_der : Bytes
+  priv priv_key : @x509.PrivateKey
+  priv sha256_bytes : Bytes
+  priv sha256_hex : String
+  priv not_before : Int64
+  priv not_after : Int64
+}
+
+///|
+pub fn ServerCert::cert_der(self : ServerCert) -> Bytes {
+  self.cert_der
+}
+
+///|
+pub fn ServerCert::sha256_bytes(self : ServerCert) -> Bytes {
+  self.sha256_bytes
+}
+
+///|
+pub fn ServerCert::sha256_hex(self : ServerCert) -> String {
+  self.sha256_hex
+}
+
+///|
+pub fn ServerCert::not_before(self : ServerCert) -> Int64 {
+  self.not_before
+}
+
+///|
+pub fn ServerCert::not_after(self : ServerCert) -> Int64 {
+  self.not_after
 }
 
 ///|

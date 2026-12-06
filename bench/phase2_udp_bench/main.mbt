@@ -185,7 +185,7 @@ async fn bench_inproc_echo(
     guard srv_addr is Some(bound_addr) else { return }
     let udp_cli = @socket.UdpClient(bound_addr)
     defer udp_cli.close()
-    let client = make_client(cert.cert_der, client_quic_cfg_from(cfg))
+    let client = make_client(cert.cert_der(), client_quic_cfg_from(cfg))
     let flush_cli = start_client_tx_driver(group, client, udp_cli, clock, () =>
       done)
 
@@ -291,7 +291,7 @@ async fn bench_inproc_uni_downlink(
     guard srv_addr is Some(bound_addr) else { return }
     let udp_cli = @socket.UdpClient(bound_addr)
     defer udp_cli.close()
-    let client = make_client(cert.cert_der, client_quic_cfg_from(cfg))
+    let client = make_client(cert.cert_der(), client_quic_cfg_from(cfg))
     let flush_cli = start_client_tx_driver(group, client, udp_cli, clock, () =>
       done)
 
@@ -377,7 +377,7 @@ async fn run_dedicated_client(port : String, total_bytes : Int32) -> Unit {
   let srv_cfg = @driver.QuicServerConfig::high_throughput()
   let udp_cli = @socket.UdpClient(@socket.Addr::parse("127.0.0.1:\{port}"))
   defer udp_cli.close()
-  let client = make_client(cert.cert_der, client_quic_cfg_from(srv_cfg))
+  let client = make_client(cert.cert_der(), client_quic_cfg_from(srv_cfg))
   let clock = @driver.MonotonicClock::start()
   let mut done = false
   let mut cli_rx = 0
@@ -437,7 +437,7 @@ async fn main {
   }
   println("=== LunaCast Phase 2: High-Throughput UDP QUIC Driver Benchmark ===")
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=10)
-  println("  Cert: ECDSA P-256 (<=14d) SHA-256=\{cert.sha256_hex}")
+  println("  Cert: ECDSA P-256 (<=14d) SHA-256=\{cert.sha256_hex()}")
   bench_inproc_echo(cert, 4_194_304)
   bench_inproc_uni_downlink(cert, 16_777_216)
   println("=== Benchmark Completed ===")

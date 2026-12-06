@@ -237,9 +237,9 @@ async fn main {
     abort("expected 64-char hex cert seed")
   }
   let base_cfg = @server.LunaCastConfig::default()
-  let cert = @server.derive_public_cert({ ..base_cfg, cert_seed: seed, })
+  let cert = @server.derive_public_cert(base_cfg.with_overrides(cert_seed=seed))
   if mode == "e2e-4w" {
-    run_e2e_4w(server_ep, cert.cert_der)
+    run_e2e_4w(server_ep, cert.cert_der())
   } else if mode == "rss-clients" {
     let cnt = if args.length() >= 5 {
       parse_int_arg(args[4][:], 100)
@@ -251,7 +251,7 @@ async fn main {
     } else {
       600
     }
-    run_rss_clients(server_ep, cert.cert_der, cnt, hold)
+    run_rss_clients(server_ep, cert.cert_der(), cnt, hold)
   } else {
     abort("unknown mode: \{mode}")
   }

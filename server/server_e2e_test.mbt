@@ -49,12 +49,12 @@ test "BPF cid_reuseport.c vector matches MoonBit cid bit-for-bit and CLI flags p
     "--high-throughput",
   ])
   guard cli_res is Ok(cfg) else { fail("CLI parse failed") }
-  assert_eq(cfg.node_id, 3)
-  assert_eq(cfg.workers, 4)
-  assert_eq(cfg.dispatch, Pure)
-  assert_eq(cfg.cluster_kind, EtcdDir)
-  assert_eq(cfg.cluster_endpoints.length(), 2)
-  assert_true(cfg.high_throughput)
+  assert_eq(cfg.node_id(), 3)
+  assert_eq(cfg.workers(), 4)
+  assert_eq(cfg.dispatch(), Pure)
+  assert_eq(cfg.cluster_kind(), EtcdDir)
+  assert_eq(cfg.cluster_endpoints().length(), 2)
+  assert_true(cfg.high_throughput())
 }
 
 ///|
@@ -77,21 +77,20 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
   @async.with_task_group(group => {
     for w = 0; w < 4; w = w + 1 {
       let base = @server.LunaCastConfig::default()
-      let wcfg : @server.LunaCastConfig = {
-        ..base,
-        role: Worker,
-        dispatch: Pure,
-        node_id: 1,
-        workers: 4,
-        worker_slot: w.to_byte(),
-        listen_udp: "127.0.0.1:0",
-        loop_listen_tcp: "127.0.0.1:0",
-        proxy_return_udp: "127.0.0.1:\{ret_port}",
-        cluster_secret,
-        cert_seed,
-      }
+      let wcfg = base.with_overrides(
+        role=Worker,
+        dispatch=Pure,
+        node_id=1,
+        workers=4,
+        worker_slot=w.to_byte(),
+        listen_udp="127.0.0.1:0",
+        loop_listen_tcp="127.0.0.1:0",
+        proxy_return_udp="127.0.0.1:\{ret_port}",
+        cluster_secret~,
+        cert_seed~,
+      )
       let rt = @server.WorkerRuntime::new(wcfg)
-      cert_der = rt.cert().cert_der
+      cert_der = rt.cert().cert_der()
       workers.push(rt)
       let mut ready_opt : @server.WorkerReadyInfo? = None
       group.spawn_bg(no_wait=true, () => {
@@ -219,8 +218,8 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
   let trusted_mesh_ders : Array[Bytes] = []
   for seed in node_seeds {
     let tmp_base = @server.LunaCastConfig::default()
-    let mc = @server.derive_mesh_cert({ ..tmp_base, cert_seed: seed, })
-    trusted_mesh_ders.push(mc.cert_der)
+    let mc = @server.derive_mesh_cert(tmp_base.with_overrides(cert_seed=seed))
+    trusted_mesh_ders.push(mc.cert_der())
   }
 
   // Shared live HTTP etcd v3 gateway backing all 3 nodes!
@@ -292,19 +291,18 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
     for idx = 0; idx < 3; idx = idx + 1 {
       let nid = (idx + 1).to_uint16()
       let base = @server.LunaCastConfig::default()
-      let ncfg : @server.LunaCastConfig = {
-        ..base,
-        node_id: nid,
-        listen_udp: "127.0.0.1:0",
-        mesh_listen_udp: "127.0.0.1:0",
-        admin_http: "127.0.0.1:0",
-        admin_token: admin_tok,
-        cluster_kind: EtcdDir,
-        cluster_endpoints: [etcd_ep],
-        cluster_secret,
-        cert_seed: node_seeds[idx],
-        trusted_cert_ders: trusted_mesh_ders,
-      }
+      let ncfg = base.with_overrides(
+        node_id=nid,
+        listen_udp="127.0.0.1:0",
+        mesh_listen_udp="127.0.0.1:0",
+        admin_http="127.0.0.1:0",
+        admin_token=admin_tok,
+        cluster_kind=EtcdDir,
+        cluster_endpoints=[etcd_ep],
+        cluster_secret~,
+        cert_seed=node_seeds[idx],
+        trusted_cert_ders=trusted_mesh_ders,
+      )
       let rt = @server.WorkerRuntime::new(ncfg)
       nodes.push(rt)
       let mut r_opt : @server.WorkerReadyInfo? = None
@@ -439,7 +437,7 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
 async test "RENDEZVOUS_TIMEOUT (§9.19.6): expires with TIMEOUT (0x2), rejects invalid params immediately, and wakes on late publisher" {
   @async.with_task_group(group => {
     let base = @server.LunaCastConfig::default()
-    let cfg : @server.LunaCastConfig = { ..base, listen_udp: "127.0.0.1:0", }
+    let cfg = base.with_overrides(listen_udp="127.0.0.1:0")
     let rt = @server.WorkerRuntime::new(cfg)
     let mut r_opt : @server.WorkerReadyInfo? = None
     group.spawn_bg(no_wait=true, () => rt.run(on_ready=i => r_opt = Some(i)))
@@ -536,7 +534,7 @@ async test "RENDEZVOUS_TIMEOUT (§9.19.6): expires with TIMEOUT (0x2), rejects i
 async test "REQUEST_UPDATE returns REQUEST_OK, PUBLISH_NAMESPACE closes cleanly, and task cancel (SIGTERM path) emits GOAWAY" {
   @async.with_task_group(group => {
     let base = @server.LunaCastConfig::default()
-    let cfg : @server.LunaCastConfig = { ..base, listen_udp: "127.0.0.1:0", }
+    let cfg = base.with_overrides(listen_udp="127.0.0.1:0")
     let rt = @server.WorkerRuntime::new(cfg)
     let mut r_opt : @server.WorkerReadyInfo? = None
     let srv_task = group.spawn(() => rt.run(on_ready=i => r_opt = Some(i)))
@@ -600,31 +598,29 @@ async test "regression: L2 and L3 cascade pulls reap cleanly to 0 when all downs
   let seed2 = Bytes::make(32, b'\xB2')
   let base_tmp = @server.LunaCastConfig::default()
   let trusted = [
-    @server.derive_mesh_cert({ ..base_tmp, cert_seed: seed1, }).cert_der,
-    @server.derive_mesh_cert({ ..base_tmp, cert_seed: seed2, }).cert_der,
+    @server.derive_mesh_cert(base_tmp.with_overrides(cert_seed=seed1)).cert_der(),
+    @server.derive_mesh_cert(base_tmp.with_overrides(cert_seed=seed2)).cert_der(),
   ]
   let shared = @cluster.StandaloneDirectory::new(local_node=1)
   let shared_dir : &@cluster.ClusterDirectory = shared
 
   @async.with_task_group(group => {
-    let n1_cfg : @server.LunaCastConfig = {
-      ..base_tmp,
-      node_id: 1,
-      listen_udp: "127.0.0.1:0",
-      mesh_listen_udp: "127.0.0.1:0",
-      cluster_secret,
-      cert_seed: seed1,
-      trusted_cert_ders: trusted,
-    }
-    let n2_cfg : @server.LunaCastConfig = {
-      ..base_tmp,
-      node_id: 2,
-      listen_udp: "127.0.0.1:0",
-      mesh_listen_udp: "127.0.0.1:0",
-      cluster_secret,
-      cert_seed: seed2,
-      trusted_cert_ders: trusted,
-    }
+    let n1_cfg = base_tmp.with_overrides(
+      node_id=1,
+      listen_udp="127.0.0.1:0",
+      mesh_listen_udp="127.0.0.1:0",
+      cluster_secret~,
+      cert_seed=seed1,
+      trusted_cert_ders=trusted,
+    )
+    let n2_cfg = base_tmp.with_overrides(
+      node_id=2,
+      listen_udp="127.0.0.1:0",
+      mesh_listen_udp="127.0.0.1:0",
+      cluster_secret~,
+      cert_seed=seed2,
+      trusted_cert_ders=trusted,
+    )
     let rt1 = @server.WorkerRuntime::new(n1_cfg)
     let rt2 = @server.WorkerRuntime::new(n2_cfg)
     let mut i1_opt : @server.WorkerReadyInfo? = None
@@ -682,4 +678,23 @@ async test "regression: L2 and L3 cascade pulls reap cleanly to 0 when all downs
     rt1.stop()
     rt2.stop()
   })
+}
+
+///|
+async test "regression: supervisor fails closed without firing on_cluster_ready when worker spawn fails" {
+  let base = @server.LunaCastConfig::default()
+  let cfg = base.with_overrides(workers=2, listen_udp="127.0.0.1:0")
+  let mut ready_fired = 0
+  let failed = try {
+    @server.run_multiprocess_cluster(
+      "/nonexistent/lunacast_missing_worker_binary",
+      cfg,
+      on_cluster_ready=(_, _) => ready_fired += 1,
+    )
+    false
+  } catch {
+    e => if @async.is_being_cancelled() { raise e } else { true }
+  }
+  assert_true(failed)
+  assert_eq(ready_fired, 0)
 }

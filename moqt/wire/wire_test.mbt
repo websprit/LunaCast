@@ -746,3 +746,27 @@ test "regression: payload datagram preserves end_of_group and readers reject tra
     @wire.err_malformed_object,
   )
 }
+
+///|
+test "regression: ControlReader::new enforces protocol 65535 floor while with_local_budget enforces tight local caps" {
+  let big_name = Bytes::make(200, b'a')
+  let msg = try! @wire.encode_control_msg(
+    Subscribe(
+      request_id=0UL,
+      track={ track_ns: { parts: [b"ns"], }, name: big_name, },
+      params=[],
+    ),
+  )
+  // `ControlReader::new` lifts sub-65535 inputs up to `min_max_control_message_bytes` (65535).
+  let proto_r = @wire.ControlReader::new(max_control_message_size=64)
+  let mut decoded = 0
+  proto_r.feed(msg[:], false, _ => decoded += 1)
+  assert_eq(decoded, 1)
+
+  // `ControlReader::with_local_budget` enforces explicit sub-65535 local parsing budgets.
+  let tight_r = @wire.ControlReader::with_local_budget(32)
+  assert_eq(
+    err_code(() => tight_r.feed(msg[:], false, _ => ())),
+    @wire.err_field_length_exceeded,
+  )
+}

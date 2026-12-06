@@ -115,6 +115,23 @@ async fn WorkerRuntime::notify_supervisor_drain(
 }
 
 ///|
+async fn WorkerRuntime::notify_supervisor_ready(
+  self : WorkerRuntime,
+  quic_addr : @socket.Addr,
+  loop_addr : @socket.Addr,
+) -> Unit {
+  if !self.cfg.supervisor_ctrl_tcp.is_empty() {
+    let payload = @cluster.string_to_utf8_bytes("\{quic_addr}|\{loop_addr}")
+    self.send_l2_ctrl_frame(
+      self.cfg.supervisor_ctrl_tcp,
+      @cascade.loop_op_worker_ready,
+      self.cfg.worker_slot.to_uint(),
+      payload[:],
+    )
+  }
+}
+
+///|
 fn WorkerRuntime::push_to_sibling_sinks(
   self : WorkerRuntime,
   tr_name : @wire.FullTrackName,
@@ -307,6 +324,15 @@ async fn WorkerRuntime::handle_l2_loop_conn(
     let uri = @cluster.decode_utf8_strict(body[:]) catch { _ => "" }
     ignore(self.trigger_local_goaway(uri, ctx.clock.now_us()))
     on_drain_triggered(uri)
+  } else if hdr.op == @cascade.loop_op_set_siblings {
+    if (Some(@cluster.decode_utf8_strict(body[:])) catch { _ => None })
+      is Some(sib_str) {
+      if parse_sibling_loops(sib_str[:]) is Ok(entries) {
+        for entry in entries {
+          self.register_sibling_loop(entry.0, entry.1)
+        }
+      }
+    }
   } else if hdr.op == @cascade.loop_op_sub_track {
     let tr_opt = Some(@cascade.decode_track_name_body(body[:])) catch {
       _ => None

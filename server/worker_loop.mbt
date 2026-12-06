@@ -16,7 +16,7 @@ pub async fn WorkerRuntime::run(
 
   let trusted_mesh_certs = load_trusted_peer_certs(
     self.cfg,
-    self.mesh_cert.cert_der,
+    self.mesh_cert.cert_der(),
   )
   let (dir, gossip_opt) : (
     &@cluster.ClusterDirectory,
@@ -174,12 +174,29 @@ pub async fn WorkerRuntime::run(
       }
     }
 
+    let sup_ready_q : @async.Queue[@socket.Addr] = @async.Queue(
+      kind=Blocking(1),
+    )
+    if !self.cfg.supervisor_ctrl_tcp.is_empty() {
+      group.spawn_bg(no_wait=true, () => {
+        let qaddr_opt = Some(sup_ready_q.get()) catch {
+          e => if @async.is_being_cancelled() { raise e } else { None }
+        }
+        if qaddr_opt is Some(qa) {
+          self.notify_supervisor_ready(qa, loop_bound_addr)
+        }
+      })
+    }
+
     // Main QUIC/WebTransport + MOQT `RelayEngine` Server Loop (with `SIGTERM` graceful GOAWAY hook)!
     @driver.run_quic_udp_server(
       quic_cfg,
       self.cert,
       on_ready=qaddr => {
         ctx.bound_quic_addr = Some(qaddr)
+        if !self.cfg.supervisor_ctrl_tcp.is_empty() {
+          ignore(sup_ready_q.try_put(qaddr) catch { _ => false })
+        }
         let a_addr = match admin_srv_opt {
           Some(s) => Some(s.addr)
           None => None
@@ -191,9 +208,9 @@ pub async fn WorkerRuntime::run(
           mesh_addr: ctx.bound_mesh_addr,
           loop_addr: loop_bound_addr,
           admin_addr: a_addr,
-          cert_sha256_hex: self.cert.sha256_hex,
-          cert_der: self.cert.cert_der,
-          mesh_cert_der: self.mesh_cert.cert_der,
+          cert_sha256_hex: self.cert.sha256_hex(),
+          cert_der: self.cert.cert_der(),
+          mesh_cert_der: self.mesh_cert.cert_der(),
         })
       },
       should_stop=() => self.stop_flag,

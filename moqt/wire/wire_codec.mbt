@@ -770,10 +770,28 @@ pub struct ControlReader {
 }
 
 ///|
+/// Construct a protocol-compliant control/request stream reader (`draft-23` §5.1.1 enforces
+/// `MAX_CONTROL_MESSAGE_SIZE >= 65535`). Values below `min_max_control_message_bytes` are raised
+/// to the protocol floor; use `ControlReader::with_local_budget` only for explicit local sub-64KiB
+/// parsing caps.
 pub fn ControlReader::new(
-  max_body~ : Int32 = default_max_control_message_bytes,
+  max_control_message_size~ : Int32 = default_max_control_message_bytes,
 ) -> ControlReader {
-  let clamped = if max_body < 64 { 64 } else { max_body }
+  let clamped = if max_control_message_size < default_max_control_message_bytes {
+    default_max_control_message_bytes
+  } else {
+    max_control_message_size
+  }
+  { carry: Buffer(capacity=0), max_body: clamped, }
+}
+
+///|
+/// Construct a `ControlReader` with an explicit local byte budget (`>= 1`), decoupled from the
+/// wire-negotiated `MAX_CONTROL_MESSAGE_SIZE` protocol minimum (`65535`).
+pub fn ControlReader::with_local_budget(
+  local_max_body_bytes : Int32,
+) -> ControlReader {
+  let clamped = if local_max_body_bytes < 1 { 1 } else { local_max_body_bytes }
   { carry: Buffer(capacity=0), max_body: clamped, }
 }
 

@@ -65,6 +65,12 @@ pub let loop_op_dir_route_upsert : Byte = b'\x0F'
 pub let loop_op_dir_route_withdraw : Byte = b'\x10'
 
 ///|
+pub let loop_op_worker_ready : Byte = b'\x11'
+
+///|
+pub let loop_op_set_siblings : Byte = b'\x12'
+
+///|
 pub let loop_flag_first_piece : Byte = b'\x01'
 
 ///|

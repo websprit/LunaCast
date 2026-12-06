@@ -169,10 +169,14 @@ fn ActivePeerConn::open_app_uni_stream(
 ) -> (UInt64, Int32) {
   let qsid = sess.open_uni()
   if self.is_wt && self.wt_session_id is Some(wt_sid) {
-    let hdr = @webtransport_h3.encode_uni_stream_header(wt_sid)
-    let hdr_len = hdr.length()
-    sess.write(qsid, hdr, fin=false)
-    return (qsid, hdr_len)
+    if (Some(@webtransport_h3.encode_uni_stream_header(wt_sid)) catch {
+        _ => None
+      })
+      is Some(hdr) {
+      let hdr_len = hdr.length()
+      sess.write(qsid, hdr, fin=false)
+      return (qsid, hdr_len)
+    }
   }
   (qsid, 0)
 }
@@ -182,13 +186,22 @@ fn ActivePeerConn::open_app_bidi_stream(
   self : ActivePeerConn,
   sess : @conn.Session[@socket.Addr],
 ) -> UInt64? {
-  guard self.bidi_alloc.try_open_bidi() is Some(qsid) else { return None }
-  if self.is_wt && self.wt is Some(wt_srv) && self.wt_session_id is Some(wt_sid) {
+  if self.is_wt {
+    guard self.wt is Some(wt_srv) && self.wt_session_id is Some(wt_sid) else {
+      return None
+    }
+    guard (Some(@webtransport_h3.encode_bidi_stream_header(wt_sid)) catch {
+        _ => None
+      })
+      is Some(hdr) else {
+      return None
+    }
+    guard self.bidi_alloc.try_open_bidi() is Some(qsid) else { return None }
     ignore(wt_srv.register_server_bidi_stream(wt_sid, qsid))
-    let hdr = @webtransport_h3.encode_bidi_stream_header(wt_sid)
     sess.write(qsid, hdr, fin=false)
+    return Some(qsid)
   }
-  Some(qsid)
+  self.bidi_alloc.try_open_bidi()
 }
 
 ///|
@@ -327,12 +340,12 @@ fn ActivePeerConn::pump_media_out(
       SendDatagram(dg_view) => {
         ops += 1
         if self.is_wt {
-          if self.wt_session_id is Some(wsid) {
-            ignore(
-              sess.send_datagram(
-                @webtransport_h3.encode_datagram(wsid, dg_view),
-              ),
-            )
+          if self.wt_session_id is Some(wsid) &&
+            (Some(@webtransport_h3.encode_datagram(wsid, dg_view)) catch {
+              _ => None
+            })
+            is Some(wt_dg) {
+            ignore(sess.send_datagram(wt_dg))
           }
         } else {
           ignore(sess.send_datagram(dg_view.to_owned()))

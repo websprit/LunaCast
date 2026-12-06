@@ -67,6 +67,8 @@ pub let loop_op_ping : Byte
 
 pub let loop_op_pub_ns : Byte
 
+pub let loop_op_set_siblings : Byte
+
 pub let loop_op_sub_track : Byte
 
 pub let loop_op_subgroup_fin : Byte
@@ -76,6 +78,8 @@ pub let loop_op_subgroup_reset : Byte
 pub let loop_op_unpub_ns : Byte
 
 pub let loop_op_unsub_track : Byte
+
+pub let loop_op_worker_ready : Byte
 
 pub fn pack_loc_flags16(@loc.LocFastMeta) -> UInt16
 

@@ -134,7 +134,7 @@ async fn handle_admin_request(
         st.total_objects_fanned_out.to_double(),
       ),
       "cache_bytes": Json::number(st.cache_bytes_used.to_double()),
-      "cert_sha256": Json::string(rt.cert.sha256_hex),
+      "cert_sha256": Json::string(rt.cert.sha256_hex()),
     }
     conn.send_response(200, "OK", extra_headers=hdrs)
     conn.write(body)

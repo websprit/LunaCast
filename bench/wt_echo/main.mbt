@@ -132,15 +132,16 @@ fn handle_wt_event(
         if !flush_wt_actions(sess, ctx.wt, now_us) {
           return false
         }
-        if ctx.bidi_alloc.try_open_bidi() is Some(srv_bidi) {
+        if (Some(@webtransport_h3.encode_bidi_stream_header(req.session_id)) catch {
+            _ => None
+          })
+          is Some(prefix) &&
+          ctx.bidi_alloc.try_open_bidi() is Some(srv_bidi) {
           ignore(ctx.wt.register_server_bidi_stream(req.session_id, srv_bidi))
           ctx.server_bidi_accum[srv_bidi] = {
             session_id: req.session_id,
             buf: Buffer(capacity=64),
           }
-          let prefix = @webtransport_h3.encode_bidi_stream_header(
-            req.session_id,
-          )
           let msg = Buffer(capacity=prefix.length() + 17)
           msg.write_bytesview(prefix[:])
           msg.write_bytesview(b"SERVER_INIT_HELLO"[:])
@@ -196,9 +197,12 @@ fn handle_wt_event(
         if fin {
           let payload = entry.buf.to_bytes()
           ctx.uni_accum.remove(sid)
-          if ctx.uni_alloc.try_open() is Some(_) {
+          if (Some(@webtransport_h3.encode_uni_stream_header(session_id)) catch {
+              _ => None
+            })
+            is Some(hdr) &&
+            ctx.uni_alloc.try_open() is Some(_) {
             let out_sid = sess.open_uni()
-            let hdr = @webtransport_h3.encode_uni_stream_header(session_id)
             let out = Buffer(capacity=hdr.length() + 9 + payload.length())
             out.write_bytesview(hdr[:])
             out.write_bytesview(b"UNI_ECHO:"[:])
@@ -213,11 +217,12 @@ fn handle_wt_event(
       ctx.server_bidi_accum.remove(sid)
     }
     @webtransport_h3.WtEvent::Datagram(session_id, payload) =>
-      ignore(
-        sess.send_datagram(
-          @webtransport_h3.encode_datagram(session_id, payload),
-        ),
-      )
+      if (Some(@webtransport_h3.encode_datagram(session_id, payload)) catch {
+          _ => None
+        })
+        is Some(wt_dg) {
+        ignore(sess.send_datagram(wt_dg))
+      }
     @webtransport_h3.WtEvent::SessionDraining(session_id) =>
       println("[WT] Session draining sid=\{session_id}")
     @webtransport_h3.WtEvent::SessionClosed(session_id, code, reason) => {
@@ -481,9 +486,9 @@ async fn main {
   ]
 
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=10)
-  let hash_js = format_hash_js_array(cert.sha256_bytes)
+  let hash_js = format_hash_js_array(cert.sha256_bytes())
   println("=== LunaCast Phase 2: WebTransport over HTTP/3 Echo Server ===")
-  println("  Cert: ECDSA P-256 (10d) SHA-256 hex=\{cert.sha256_hex}")
+  println("  Cert: ECDSA P-256 (10d) SHA-256 hex=\{cert.sha256_hex()}")
 
   let cfg : @driver.QuicServerConfig = {
     ..@driver.QuicServerConfig::default(bind_addr="127.0.0.1:\{udp_port}"),

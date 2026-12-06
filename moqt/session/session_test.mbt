@@ -787,3 +787,82 @@ test "regression: ref-counted shared tx_alias, FirstObjectId>0 SubgroupFinished,
   )
   assert_true(bad_srv.state() is Closed(_))
 }
+
+///|
+test "regression: REQUEST_ERROR on one shared-alias Publish decrements refs instead of wiping live tx_alias" {
+  let cli = @session.MoqtSession::new(Client, max_request_streams=16)
+  let srv = @session.MoqtSession::new(Server, max_request_streams=16)
+  handshake(cli, srv)
+  ignore(cli.take_events())
+  ignore(srv.take_events())
+
+  // Open two concurrent `Publish` requests for `video` sharing `track_alias = 9` on `cli`.
+  let r1 = cli.next_request_id()
+  assert_true(
+    cli.send_request(
+      0UL,
+      Publish(
+        request_id=r1,
+        track=track(b"video"),
+        track_alias=9UL,
+        params=[],
+        track_properties=[],
+      ),
+    ),
+  )
+  let r2 = cli.next_request_id()
+  assert_true(
+    cli.send_request(
+      4UL,
+      Publish(
+        request_id=r2,
+        track=track(b"video"),
+        track_alias=9UL,
+        params=[],
+        track_properties=[],
+      ),
+    ),
+  )
+  ignore(pump(cli, srv))
+  ignore(srv.take_events())
+
+  // Server accepts stream 0 (`RequestOk`) and rejects stream 4 (`RequestError`).
+  assert_true(srv.respond_ok(0UL))
+  assert_true(srv.respond_error(4UL, @wire.req_err_unauthorized))
+  ignore(pump(srv, cli))
+  ignore(cli.take_events())
+
+  // `tx_alias = 9` MUST still be owned by `video` on `cli` (attempting to bind `audio` to 9 MUST fail)!
+  let r3 = cli.next_request_id()
+  assert_false(
+    cli.send_request(
+      8UL,
+      Publish(
+        request_id=r3,
+        track=track(b"audio"),
+        track_alias=9UL,
+        params=[],
+        track_properties=[],
+      ),
+    ),
+  )
+
+  // Once stream 0 finishes (`send_publish_done`), `tx_alias = 9` drops to 0 refs and can be reused.
+  assert_true(cli.send_publish_done(0UL, 0UL, 0UL))
+  assert_true(srv.finish_stream(0UL))
+  ignore(pump(cli, srv))
+  ignore(pump(srv, cli))
+  let r4 = cli.next_request_id()
+  assert_true(
+    cli.send_request(
+      8UL,
+      Publish(
+        request_id=r4,
+        track=track(b"audio"),
+        track_alias=9UL,
+        params=[],
+        track_properties=[],
+      ),
+    ),
+  )
+}

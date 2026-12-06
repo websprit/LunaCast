@@ -27,39 +27,107 @@ pub(all) enum DirectoryKind {
 }
 
 ///|
-pub(all) struct LunaCastConfig {
-  role : ServerRole
-  dispatch : DispatchMode
-  ebpf_fallback_pure : Bool
-  node_id : UInt16
-  workers : Int32
-  worker_slot : Byte
-  listen_udp : String
-  worker_addrs : Array[String]
-  public_uri : String
-  mesh_listen_udp : String
-  mesh_sni : String
-  loop_listen_tcp : String
-  sibling_loops : Array[(Byte, String)]
-  supervisor_ctrl_tcp : String
-  proxy_return_udp : String
-  admin_http : String
-  admin_token : String
-  drain_grace_ms : Int32
-  cluster_kind : DirectoryKind
-  cluster_endpoints : Array[String]
-  gossip_listen_udp : String
-  redis_username : String
-  redis_password : String
-  cluster_secret : Bytes
-  cert_seed : Bytes
+/// Validated server configuration keeping runtime secrets (`cluster_secret`, `cert_seed`,
+/// `admin_token`, `redis_password`) strictly private to the `server` package.
+pub struct LunaCastConfig {
+  priv role : ServerRole
+  priv dispatch : DispatchMode
+  priv ebpf_fallback_pure : Bool
+  priv node_id : UInt16
+  priv workers : Int32
+  priv worker_slot : Byte
+  priv listen_udp : String
+  priv worker_addrs : Array[String]
+  priv public_uri : String
+  priv mesh_listen_udp : String
+  priv mesh_sni : String
+  priv loop_listen_tcp : String
+  priv sibling_loops : Array[(Byte, String)]
+  priv supervisor_ctrl_tcp : String
+  priv proxy_return_udp : String
+  priv admin_http : String
+  priv admin_token : String
+  priv admin_token_file : String
+  priv drain_grace_ms : Int32
+  priv cluster_kind : DirectoryKind
+  priv cluster_endpoints : Array[String]
+  priv gossip_listen_udp : String
+  priv redis_username : String
+  priv redis_password : String
+  priv redis_password_file : String
+  priv cluster_secret : Bytes
+  priv cluster_secret_file : String
+  priv cert_seed : Bytes
+  priv cert_seed_file : String
   /// PEM/DER public certificate files of trusted cluster mesh peers (NEVER private keys/seeds).
-  trusted_cert_files : Array[String]
+  priv trusted_cert_files : Array[String]
   /// In-memory DER public certificates of trusted cluster mesh peers (used by tests & API callers).
-  trusted_cert_ders : Array[Bytes]
-  allowed_origins : Array[String]
-  require_origin : Bool
-  high_throughput : Bool
+  priv trusted_cert_ders : Array[Bytes]
+  priv allowed_origins : Array[String]
+  priv require_origin : Bool
+  priv high_throughput : Bool
+}
+
+///|
+pub fn LunaCastConfig::role(self : LunaCastConfig) -> ServerRole {
+  self.role
+}
+
+///|
+pub fn LunaCastConfig::dispatch(self : LunaCastConfig) -> DispatchMode {
+  self.dispatch
+}
+
+///|
+pub fn LunaCastConfig::node_id(self : LunaCastConfig) -> UInt16 {
+  self.node_id
+}
+
+///|
+pub fn LunaCastConfig::workers(self : LunaCastConfig) -> Int32 {
+  self.workers
+}
+
+///|
+pub fn LunaCastConfig::worker_slot(self : LunaCastConfig) -> Byte {
+  self.worker_slot
+}
+
+///|
+pub fn LunaCastConfig::listen_udp(self : LunaCastConfig) -> String {
+  self.listen_udp
+}
+
+///|
+pub fn LunaCastConfig::worker_addrs(self : LunaCastConfig) -> Array[String] {
+  self.worker_addrs.copy()
+}
+
+///|
+pub fn LunaCastConfig::allowed_origins(self : LunaCastConfig) -> Array[String] {
+  self.allowed_origins.copy()
+}
+
+///|
+pub fn LunaCastConfig::require_origin(self : LunaCastConfig) -> Bool {
+  self.require_origin
+}
+
+///|
+pub fn LunaCastConfig::cluster_kind(self : LunaCastConfig) -> DirectoryKind {
+  self.cluster_kind
+}
+
+///|
+pub fn LunaCastConfig::cluster_endpoints(
+  self : LunaCastConfig,
+) -> Array[String] {
+  self.cluster_endpoints.copy()
+}
+
+///|
+pub fn LunaCastConfig::high_throughput(self : LunaCastConfig) -> Bool {
+  self.high_throughput
 }
 
 ///|
@@ -206,19 +274,146 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     proxy_return_udp: "",
     admin_http: "",
     admin_token: admin_tok,
+    admin_token_file: "",
     drain_grace_ms: 3000,
     cluster_kind: StandaloneDir,
     cluster_endpoints: [],
     gossip_listen_udp: "127.0.0.1:0",
     redis_username: "",
     redis_password: "",
+    redis_password_file: "",
     cluster_secret: secret,
+    cluster_secret_file: "",
     cert_seed,
+    cert_seed_file: "",
     trusted_cert_files: [],
     trusted_cert_ders: [],
     allowed_origins: [],
     require_origin: false,
     high_throughput: false,
+  }
+}
+
+///|
+/// Construct a modified `LunaCastConfig` while enforcing all domain invariants (`node_id >= 1`,
+/// `workers` in `1..256`, `drain_grace_ms` in `0..300_000`, `cluster_secret >= 16 B`,
+/// `cert_seed == 32 B`, and defensive array copies).
+pub fn LunaCastConfig::with_overrides(
+  self : LunaCastConfig,
+  role? : ServerRole,
+  dispatch? : DispatchMode,
+  ebpf_fallback_pure? : Bool,
+  node_id? : UInt16,
+  workers? : Int32,
+  worker_slot? : Byte,
+  listen_udp? : String,
+  worker_addrs? : Array[String],
+  public_uri? : String,
+  mesh_listen_udp? : String,
+  mesh_sni? : String,
+  loop_listen_tcp? : String,
+  sibling_loops? : Array[(Byte, String)],
+  supervisor_ctrl_tcp? : String,
+  proxy_return_udp? : String,
+  admin_http? : String,
+  admin_token? : String,
+  drain_grace_ms? : Int32,
+  cluster_kind? : DirectoryKind,
+  cluster_endpoints? : Array[String],
+  gossip_listen_udp? : String,
+  redis_username? : String,
+  redis_password? : String,
+  cluster_secret? : Bytes,
+  cert_seed? : Bytes,
+  trusted_cert_files? : Array[String],
+  trusted_cert_ders? : Array[Bytes],
+  allowed_origins? : Array[String],
+  require_origin? : Bool,
+  high_throughput? : Bool,
+) -> LunaCastConfig raise {
+  let nid = node_id.unwrap_or(self.node_id)
+  if nid == 0 {
+    raise Failure::Failure("node_id must be in 1..65535")
+  }
+  let w = workers.unwrap_or(self.workers)
+  if w < 1 || w > 256 {
+    raise Failure::Failure("workers must be in 1..256")
+  }
+  let dg = drain_grace_ms.unwrap_or(self.drain_grace_ms)
+  if dg < 0 || dg > 300_000 {
+    raise Failure::Failure("drain_grace_ms must be in 0..300000")
+  }
+  let cs = cluster_secret.unwrap_or(self.cluster_secret)
+  if cs.length() < 16 {
+    raise Failure::Failure("cluster_secret must be >= 16 bytes")
+  }
+  let seed = cert_seed.unwrap_or(self.cert_seed)
+  if seed.length() != 32 {
+    raise Failure::Failure("cert_seed must be 32 bytes")
+  }
+  let next_origins = match allowed_origins {
+    Some(arr) => arr.copy()
+    None => self.allowed_origins.copy()
+  }
+  let next_req_origin = match require_origin {
+    Some(ro) => ro
+    None =>
+      if allowed_origins is Some(_) && !next_origins.is_empty() {
+        true
+      } else {
+        self.require_origin
+      }
+  }
+  {
+    role: role.unwrap_or(self.role),
+    dispatch: dispatch.unwrap_or(self.dispatch),
+    ebpf_fallback_pure: ebpf_fallback_pure.unwrap_or(self.ebpf_fallback_pure),
+    node_id: nid,
+    workers: w,
+    worker_slot: worker_slot.unwrap_or(self.worker_slot),
+    listen_udp: listen_udp.unwrap_or(self.listen_udp),
+    worker_addrs: match worker_addrs {
+      Some(a) => a.copy()
+      None => self.worker_addrs.copy()
+    },
+    public_uri: public_uri.unwrap_or(self.public_uri),
+    mesh_listen_udp: mesh_listen_udp.unwrap_or(self.mesh_listen_udp),
+    mesh_sni: mesh_sni.unwrap_or(self.mesh_sni),
+    loop_listen_tcp: loop_listen_tcp.unwrap_or(self.loop_listen_tcp),
+    sibling_loops: match sibling_loops {
+      Some(a) => a.copy()
+      None => self.sibling_loops.copy()
+    },
+    supervisor_ctrl_tcp: supervisor_ctrl_tcp.unwrap_or(self.supervisor_ctrl_tcp),
+    proxy_return_udp: proxy_return_udp.unwrap_or(self.proxy_return_udp),
+    admin_http: admin_http.unwrap_or(self.admin_http),
+    admin_token: admin_token.unwrap_or(self.admin_token),
+    admin_token_file: self.admin_token_file,
+    drain_grace_ms: dg,
+    cluster_kind: cluster_kind.unwrap_or(self.cluster_kind),
+    cluster_endpoints: match cluster_endpoints {
+      Some(a) => a.copy()
+      None => self.cluster_endpoints.copy()
+    },
+    gossip_listen_udp: gossip_listen_udp.unwrap_or(self.gossip_listen_udp),
+    redis_username: redis_username.unwrap_or(self.redis_username),
+    redis_password: redis_password.unwrap_or(self.redis_password),
+    redis_password_file: self.redis_password_file,
+    cluster_secret: cs,
+    cluster_secret_file: self.cluster_secret_file,
+    cert_seed: seed,
+    cert_seed_file: self.cert_seed_file,
+    trusted_cert_files: match trusted_cert_files {
+      Some(a) => a.copy()
+      None => self.trusted_cert_files.copy()
+    },
+    trusted_cert_ders: match trusted_cert_ders {
+      Some(a) => a.copy()
+      None => self.trusted_cert_ders.copy()
+    },
+    allowed_origins: next_origins,
+    require_origin: next_req_origin,
+    high_throughput: high_throughput.unwrap_or(self.high_throughput),
   }
 }
 
@@ -251,21 +446,39 @@ pub fn parse_cli_args(
   let mut proxy_return_udp = base.proxy_return_udp
   let mut admin_http = base.admin_http
   let mut admin_token = base.admin_token
+  let mut admin_token_file = base.admin_token_file
   let mut drain_grace_ms = base.drain_grace_ms
   let mut cluster_kind = base.cluster_kind
   let mut cluster_endpoints = base.cluster_endpoints
   let mut gossip_listen_udp = base.gossip_listen_udp
   let mut redis_username = base.redis_username
   let mut redis_password = base.redis_password
+  let mut redis_password_file = base.redis_password_file
   let mut cluster_secret = base.cluster_secret
+  let mut cluster_secret_file = base.cluster_secret_file
   let mut cert_seed = base.cert_seed
+  let mut cert_seed_file = base.cert_seed_file
   let mut trusted_cert_files = base.trusted_cert_files
   let mut allowed_origins = base.allowed_origins
   let mut require_origin = base.require_origin
   let mut require_origin_explicit = false
   let mut high_throughput = base.high_throughput
 
-  // 1. Ingest sensitive configuration from environment variables (never exposed in argv).
+  // 1. Ingest sensitive configuration from environment variables or *_FILE paths (never CLI argv).
+  if @env.get_env_var("LUNACAST_CLUSTER_SECRET_FILE") is Some(p) &&
+    !p.is_empty() {
+    cluster_secret_file = p
+  }
+  if @env.get_env_var("LUNACAST_CERT_SEED_FILE") is Some(p) && !p.is_empty() {
+    cert_seed_file = p
+  }
+  if @env.get_env_var("LUNACAST_ADMIN_TOKEN_FILE") is Some(p) && !p.is_empty() {
+    admin_token_file = p
+  }
+  if @env.get_env_var("LUNACAST_REDIS_PASSWORD_FILE") is Some(p) &&
+    !p.is_empty() {
+    redis_password_file = p
+  }
   if @env.get_env_var("LUNACAST_CLUSTER_SECRET") is Some(env_sec) &&
     !env_sec.is_empty() {
     match decode_hex_bytes(env_sec[:]) {
@@ -391,7 +604,12 @@ pub fn parse_cli_args(
       "supervisor-ctrl" => supervisor_ctrl_tcp = val.to_owned()
       "proxy-return" => proxy_return_udp = val.to_owned()
       "admin-http" => admin_http = val.to_owned()
-      "admin-token" => admin_token = val.to_owned()
+      "admin-token-file" =>
+        if !val.is_empty() {
+          admin_token_file = val.to_owned()
+        } else {
+          return Err("--admin-token-file must not be empty")
+        }
       "drain-grace-ms" =>
         match parse_u32_simple(val) {
           Some(ms) if ms >= 0 && ms <= 300_000 => drain_grace_ms = ms
@@ -414,27 +632,28 @@ pub fn parse_cli_args(
       "cluster-endpoints" => cluster_endpoints = split_csv(val)
       "gossip-listen" => gossip_listen_udp = val.to_owned()
       "redis-username" => redis_username = val.to_owned()
-      "redis-password" => redis_password = val.to_owned()
-      "cluster-secret" =>
-        match decode_hex_bytes(val) {
-          Some(b) =>
-            if b.length() >= 16 {
-              cluster_secret = b
-            } else {
-              return Err("--cluster-secret must decode to >= 16 bytes")
-            }
-          None => return Err("invalid hex in --cluster-secret")
+      "redis-password-file" =>
+        if !val.is_empty() {
+          redis_password_file = val.to_owned()
+        } else {
+          return Err("--redis-password-file must not be empty")
         }
-      "cert-seed" =>
-        match decode_hex_bytes(val) {
-          Some(b) =>
-            if b.length() == 32 {
-              cert_seed = b
-            } else {
-              return Err("--cert-seed must decode to 32 bytes (64 hex chars)")
-            }
-          None => return Err("invalid hex in --cert-seed")
+      "cluster-secret-file" =>
+        if !val.is_empty() {
+          cluster_secret_file = val.to_owned()
+        } else {
+          return Err("--cluster-secret-file must not be empty")
         }
+      "cert-seed-file" =>
+        if !val.is_empty() {
+          cert_seed_file = val.to_owned()
+        } else {
+          return Err("--cert-seed-file must not be empty")
+        }
+      "admin-token" | "redis-password" | "cluster-secret" | "cert-seed" =>
+        return Err(
+          "--\{key} is forbidden on the command line to prevent process argv exposure; set LUNACAST_* environment variable or --\{key}-file=<path>",
+        )
       "trusted-cert-files" => trusted_cert_files = split_csv(val)
       "allowed-origins" => allowed_origins = split_csv(val)
       "require-origin" => {
@@ -467,19 +686,137 @@ pub fn parse_cli_args(
     proxy_return_udp,
     admin_http,
     admin_token,
+    admin_token_file,
     drain_grace_ms,
     cluster_kind,
     cluster_endpoints,
     gossip_listen_udp,
     redis_username,
     redis_password,
+    redis_password_file,
     cluster_secret,
+    cluster_secret_file,
     cert_seed,
+    cert_seed_file,
     trusted_cert_files,
     trusted_cert_ders: [],
     allowed_origins,
     require_origin,
     high_throughput,
+  })
+}
+
+///|
+fn trim_ascii_whitespace(s : String) -> StringView {
+  let mut start = 0
+  let mut end = s.length()
+  while start < end {
+    let c = s.code_unit_at(start).to_int()
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      start += 1
+    } else {
+      break
+    }
+  }
+  while end > start {
+    let c = s.code_unit_at(end - 1).to_int()
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      end -= 1
+    } else {
+      break
+    }
+  }
+  s[start:end]
+}
+
+///|
+async fn read_trimmed_secret_file(path : String) -> Result[String, String] {
+  let text_opt = Some(@fs.read_file(path).text()) catch {
+    e => if @async.is_being_cancelled() { raise e } else { None }
+  }
+  guard text_opt is Some(raw) else {
+    return Err("failed to read secret file: \{path}")
+  }
+  let trimmed = trim_ascii_whitespace(raw).to_owned()
+  if trimmed.is_empty() {
+    return Err("secret file is empty: \{path}")
+  }
+  Ok(trimmed)
+}
+
+///|
+/// Resolve any configured `*_file` secret paths (Kubernetes / systemd mounted secrets) into memory.
+pub async fn LunaCastConfig::resolve_secret_files(
+  self : LunaCastConfig,
+) -> Result[LunaCastConfig, String] {
+  let mut cluster_secret = self.cluster_secret
+  let mut cert_seed = self.cert_seed
+  let mut admin_token = self.admin_token
+  let mut redis_password = self.redis_password
+  if !self.cluster_secret_file.is_empty() {
+    match read_trimmed_secret_file(self.cluster_secret_file) {
+      Ok(hex_s) =>
+        match decode_hex_bytes(hex_s[:]) {
+          Some(b) if b.length() >= 16 => cluster_secret = b
+          _ =>
+            return Err(
+              "cluster_secret_file (\{self.cluster_secret_file}) must contain valid hex >= 16 bytes",
+            )
+        }
+      Err(msg) => return Err(msg)
+    }
+  }
+  if !self.cert_seed_file.is_empty() {
+    match read_trimmed_secret_file(self.cert_seed_file) {
+      Ok(hex_s) =>
+        match decode_hex_bytes(hex_s[:]) {
+          Some(b) if b.length() == 32 => cert_seed = b
+          _ =>
+            return Err(
+              "cert_seed_file (\{self.cert_seed_file}) must contain valid 64-char hex (32 bytes)",
+            )
+        }
+      Err(msg) => return Err(msg)
+    }
+  }
+  if !self.admin_token_file.is_empty() {
+    match read_trimmed_secret_file(self.admin_token_file) {
+      Ok(tok) => admin_token = tok
+      Err(msg) => return Err(msg)
+    }
+  }
+  if !self.redis_password_file.is_empty() {
+    match read_trimmed_secret_file(self.redis_password_file) {
+      Ok(pw) => redis_password = pw
+      Err(msg) => return Err(msg)
+    }
+  }
+  Ok({ ..self, cluster_secret, cert_seed, admin_token, redis_password, })
+}
+
+///|
+/// Run the standalone `--role=router` UDP CID front-end using the encapsulated `cluster_secret`.
+pub async fn run_standalone_router(
+  cfg : LunaCastConfig,
+  on_ready~ : (@socket.Addr, @socket.Addr, Int32) -> Unit = (_, _, _) => (),
+) -> Unit {
+  let parsed_workers : Array[@socket.Addr] = Array(
+    capacity=cfg.worker_addrs.length(),
+  )
+  for wa in cfg.worker_addrs {
+    parsed_workers.push(@socket.Addr::parse(wa[:]))
+  }
+  let secret = cid_secret_from_cluster_secret(cfg.cluster_secret[:])
+  let proxy_auth_key = proxy_auth_key_from_cluster_secret(cfg.cluster_secret[:])
+  let router = @cascade.PureCidRouter::new(
+    local_node=cfg.node_id,
+    secret~,
+    worker_addrs=parsed_workers,
+    proxy_auth_key~,
+  )
+  defer router.set_draining(true)
+  router.run(public_bind_addr=cfg.listen_udp, on_ready=(pub_a, ret_a) => {
+    on_ready(pub_a, ret_a, parsed_workers.length())
   })
 }
 

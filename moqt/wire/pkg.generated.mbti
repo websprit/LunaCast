@@ -364,7 +364,8 @@ pub struct ControlReader {
 }
 pub fn ControlReader::buffered(Self) -> Int32
 pub fn ControlReader::feed(Self, BytesView, Bool, (ControlMsg) -> Unit raise WireError) -> Unit raise WireError
-pub fn ControlReader::new(max_body? : Int32) -> Self
+pub fn ControlReader::new(max_control_message_size? : Int32) -> Self
+pub fn ControlReader::with_local_budget(Int32) -> Self
 
 pub(all) struct DatagramObject {
   track_alias : UInt64

@@ -24,28 +24,57 @@ fn u64_to_hex(v : UInt64) -> String {
 }
 
 ///|
+/// Wire encoding error for invalid WebTransport session identifiers.
+#derive(Eq, Debug)
+pub(all) suberror WtWireError {
+  InvalidSessionId(UInt64)
+}
+
+///|
+/// Return whether `session_id` is a valid client-initiated bidirectional QUIC stream ID within
+/// the 62-bit varint domain (`session_id <= MAX_VARINT` and `session_id % 4 == 0`, draft-17 §3.3).
+pub fn is_valid_wt_session_id(session_id : UInt64) -> Bool {
+  session_id <= MAX_VARINT && (session_id & 3UL) == 0UL
+}
+
+///|
 /// Encode prefix for a server-initiated WebTransport unidirectional stream (`0x54` + `session_id`).
-/// Masks `session_id` to the 62-bit QUIC varint domain so encoding never panics.
-pub fn encode_uni_stream_header(session_id : UInt64) -> Bytes {
+/// Rejects out-of-range or non-client-bidi `session_id` values instead of silently masking them.
+pub fn encode_uni_stream_header(session_id : UInt64) -> Bytes raise WtWireError {
+  if !is_valid_wt_session_id(session_id) {
+    raise InvalidSessionId(session_id)
+  }
   let buf = Buffer(capacity=10)
   @quic.write(buf, uni_type_webtransport)
-  @quic.write(buf, session_id & MAX_VARINT)
+  @quic.write(buf, session_id)
   buf.to_bytes()
 }
 
 ///|
 /// Encode prefix for a server-initiated WebTransport bidirectional stream (`0x41` + `session_id`).
-/// Masks `session_id` to the 62-bit QUIC varint domain so encoding never panics.
-pub fn encode_bidi_stream_header(session_id : UInt64) -> Bytes {
+/// Rejects out-of-range or non-client-bidi `session_id` values instead of silently masking them.
+pub fn encode_bidi_stream_header(
+  session_id : UInt64,
+) -> Bytes raise WtWireError {
+  if !is_valid_wt_session_id(session_id) {
+    raise InvalidSessionId(session_id)
+  }
   let buf = Buffer(capacity=10)
   @quic.write(buf, bidi_frame_webtransport_stream)
-  @quic.write(buf, session_id & MAX_VARINT)
+  @quic.write(buf, session_id)
   buf.to_bytes()
 }
 
 ///|
 /// Encode an HTTP/3 WebTransport datagram (`Varint(session_id / 4) + payload`).
-pub fn encode_datagram(session_id : UInt64, payload : BytesView) -> Bytes {
+/// Rejects out-of-range or non-client-bidi `session_id` values instead of truncating bits.
+pub fn encode_datagram(
+  session_id : UInt64,
+  payload : BytesView,
+) -> Bytes raise WtWireError {
+  if !is_valid_wt_session_id(session_id) {
+    raise InvalidSessionId(session_id)
+  }
   let qsid = session_id / 4UL
   let buf = Buffer(capacity=8 + payload.length())
   @quic.write(buf, qsid)
@@ -213,12 +242,6 @@ fn is_forbidden_on_request_stream(ftype : UInt64) -> Bool {
   ftype == h3_frame_push_promise ||
   ftype == h3_frame_goaway ||
   ftype == h3_frame_max_push_id
-}
-
-///|
-fn is_valid_wt_session_id(session_id : UInt64) -> Bool {
-  // WebTransport session IDs are client-initiated bidirectional stream IDs (RFC 9000 §2.1).
-  (session_id & 3UL) == 0UL
 }
 
 ///|

@@ -4,7 +4,6 @@ package "websprit/lunacast/driver"
 import {
   "moonbitlang/async/socket",
   "moonbitlang/core/debug",
-  "moonbitstack/mooncred/x509",
   "moonbitstack/moonquic/conn",
   "moonbitstack/moontls/tls",
   "websprit/lunacast/cid",
@@ -99,14 +98,14 @@ pub fn ServerBidiAlloc::new(initial_max_streams? : UInt64) -> Self
 pub fn ServerBidiAlloc::try_open_bidi(Self) -> UInt64?
 pub fn ServerBidiAlloc::update_max_streams(Self, UInt64) -> Unit
 
-pub(all) struct ServerCert {
-  cert_der : Bytes
-  priv_key : @x509.PrivateKey
-  sha256_bytes : Bytes
-  sha256_hex : String
-  not_before : Int64
-  not_after : Int64
+pub struct ServerCert {
+  // private fields
 }
+pub fn ServerCert::cert_der(Self) -> Bytes
+pub fn ServerCert::not_after(Self) -> Int64
+pub fn ServerCert::not_before(Self) -> Int64
+pub fn ServerCert::sha256_bytes(Self) -> Bytes
+pub fn ServerCert::sha256_hex(Self) -> String
 
 pub struct ServerStreamAlloc {
   // private fields

@@ -265,7 +265,7 @@ async test "MeshQuicClient cascades MOQT objects over live Raw QUIC mTLS and rej
     Bytes::make(32, b'\xEE')[:],
     host="localhost",
   )
-  let trusted = [cert_node1.cert_der, cert_node2.cert_der]
+  let trusted = [cert_node1.cert_der(), cert_node2.cert_der()]
   let secret = @cid.CidSecret::new(0x5566_7788_99AA_BBCCUL)
 
   let relay1 = @relay.RelayEngine::new()
@@ -691,7 +691,7 @@ async test "PureCidRouter blocks forged return reflection, IPv6 affinity collisi
 async test "MeshQuicClient fails closed when peer SETUP omits mandatory OriginNodeId option" {
   let cert_srv = @driver.generate_ephemeral_mesh_cert(host="localhost")
   let cert_cli = @driver.generate_ephemeral_mesh_cert(host="localhost")
-  let trusted = [cert_srv.cert_der, cert_cli.cert_der]
+  let trusted = [cert_srv.cert_der(), cert_cli.cert_der()]
   let secret = @cid.CidSecret::new(0x1357_9BDF_2468_ACE0UL)
   let srv_cfg = @cascade.build_mesh_quic_server_config(
     bind_addr="127.0.0.1:0",

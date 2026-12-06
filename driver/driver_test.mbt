@@ -13,9 +13,9 @@ test "bytes_to_hex, CSPRNG random_cid_secret, and IP-literal SAN compliance" {
   assert_eq(cfg.streams_uni, 32UL)
 
   let ip_cert = @driver.generate_ephemeral_cert(host="127.0.0.1", valid_days=10)
-  assert_eq(ip_cert.sha256_bytes.length(), 32)
-  assert_eq(ip_cert.sha256_hex.length(), 64)
-  let span = ip_cert.not_after - ip_cert.not_before
+  assert_eq(ip_cert.sha256_bytes().length(), 32)
+  assert_eq(ip_cert.sha256_hex().length(), 64)
+  let span = ip_cert.not_after() - ip_cert.not_before()
   assert_true(span > 0L && span <= 14L * 86400L)
 }
 
@@ -64,7 +64,7 @@ test "server-initiated bidi stream round-trip, 8B routing CID, and >16 stream re
   ).params()
   params.push({ kind: @conn.Kind::InitialScid, value: scid, })
 
-  let roots = @x509.Roots::new(certs=[cert.cert_der][:])
+  let roots = @x509.Roots::new(certs=[cert.cert_der()][:])
   let tls_cli = @tls.Client::new(roots, alpn=["moqt-23"])
   let wall_now = @async.now() / 1000L
   let quic_cfg : @conn.Config = {
@@ -230,12 +230,12 @@ async test "regression: full-payload HMAC envelope rejects tail tamper, IPv6/IPv
 
   // 2. Arbitrary IPv6 (`::1`) and private IPv4 (`10.20.30.40`) hosts produce valid X.509 certificates!
   let v6_cert = @driver.generate_ephemeral_cert(host="::1", valid_days=5)
-  ignore(@x509.parse(v6_cert.cert_der[:]))
+  ignore(@x509.parse(v6_cert.cert_der()[:]))
   let lan_cert = @driver.generate_ephemeral_cert(
     host="10.20.30.40",
     valid_days=5,
   )
-  ignore(@x509.parse(lan_cert.cert_der[:]))
+  ignore(@x509.parse(lan_cert.cert_der()[:]))
 
   // 3. `should_stop() -> true` MUST execute `on_shutdown` before closing `udp_srv`!
   let cfg : @driver.QuicServerConfig = {

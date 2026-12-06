@@ -29,6 +29,8 @@ pub fn proxy_auth_key_from_cluster_secret(BytesView) -> Bytes
 
 pub async fn run_multiprocess_cluster(String, LunaCastConfig, on_cluster_ready? : (@socket.Addr, Array[Int32]) -> Unit, should_stop? : () -> Bool) -> Unit
 
+pub async fn run_standalone_router(LunaCastConfig, on_ready? : (@socket.Addr, @socket.Addr, Int32) -> Unit) -> Unit
+
 pub let version_string : String
 
 // Errors
@@ -48,39 +50,24 @@ pub(all) enum DispatchMode {
   Ebpf
 }
 
-pub(all) struct LunaCastConfig {
-  role : ServerRole
-  dispatch : DispatchMode
-  ebpf_fallback_pure : Bool
-  node_id : UInt16
-  workers : Int32
-  worker_slot : Byte
-  listen_udp : String
-  worker_addrs : Array[String]
-  public_uri : String
-  mesh_listen_udp : String
-  mesh_sni : String
-  loop_listen_tcp : String
-  sibling_loops : Array[(Byte, String)]
-  supervisor_ctrl_tcp : String
-  proxy_return_udp : String
-  admin_http : String
-  admin_token : String
-  drain_grace_ms : Int32
-  cluster_kind : DirectoryKind
-  cluster_endpoints : Array[String]
-  gossip_listen_udp : String
-  redis_username : String
-  redis_password : String
-  cluster_secret : Bytes
-  cert_seed : Bytes
-  trusted_cert_files : Array[String]
-  trusted_cert_ders : Array[Bytes]
-  allowed_origins : Array[String]
-  require_origin : Bool
-  high_throughput : Bool
+pub struct LunaCastConfig {
+  // private fields
 }
+pub fn LunaCastConfig::allowed_origins(Self) -> Array[String]
+pub fn LunaCastConfig::cluster_endpoints(Self) -> Array[String]
+pub fn LunaCastConfig::cluster_kind(Self) -> DirectoryKind
 pub fn LunaCastConfig::default() -> Self raise
+pub fn LunaCastConfig::dispatch(Self) -> DispatchMode
+pub fn LunaCastConfig::high_throughput(Self) -> Bool
+pub fn LunaCastConfig::listen_udp(Self) -> String
+pub fn LunaCastConfig::node_id(Self) -> UInt16
+pub fn LunaCastConfig::require_origin(Self) -> Bool
+pub async fn LunaCastConfig::resolve_secret_files(Self) -> Result[Self, String]
+pub fn LunaCastConfig::role(Self) -> ServerRole
+pub fn LunaCastConfig::with_overrides(Self, role? : ServerRole, dispatch? : DispatchMode, ebpf_fallback_pure? : Bool, node_id? : UInt16, workers? : Int32, worker_slot? : Byte, listen_udp? : String, worker_addrs? : Array[String], public_uri? : String, mesh_listen_udp? : String, mesh_sni? : String, loop_listen_tcp? : String, sibling_loops? : Array[(Byte, String)], supervisor_ctrl_tcp? : String, proxy_return_udp? : String, admin_http? : String, admin_token? : String, drain_grace_ms? : Int32, cluster_kind? : DirectoryKind, cluster_endpoints? : Array[String], gossip_listen_udp? : String, redis_username? : String, redis_password? : String, cluster_secret? : Bytes, cert_seed? : Bytes, trusted_cert_files? : Array[String], trusted_cert_ders? : Array[Bytes], allowed_origins? : Array[String], require_origin? : Bool, high_throughput? : Bool) -> Self raise
+pub fn LunaCastConfig::worker_addrs(Self) -> Array[String]
+pub fn LunaCastConfig::worker_slot(Self) -> Byte
+pub fn LunaCastConfig::workers(Self) -> Int32
 
 #derive(Eq, @debug.Debug)
 pub(all) enum ServerRole {

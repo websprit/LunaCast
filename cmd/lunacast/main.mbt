@@ -42,10 +42,17 @@ async fn main {
       println("[LunaCast] CLI error: \{msg}\nUse --help for usage information.")
       @env.exit(1)
     }
-    Ok(cfg) =>
-      match cfg.role {
+    Ok(parsed_cfg) => {
+      let cfg = match parsed_cfg.resolve_secret_files() {
+        Ok(c) => c
+        Err(msg) => {
+          println("[LunaCast] Secret file error: \{msg}")
+          @env.exit(1)
+        }
+      }
+      match cfg.role() {
         Standalone =>
-          if cfg.workers <= 1 {
+          if cfg.workers() <= 1 {
             let worker = @server.WorkerRuntime::new(cfg)
             worker.run(on_ready=info => {
               let mesh_s = match info.mesh_addr {
@@ -62,13 +69,13 @@ async fn main {
             })
           } else {
             let cert = @server.derive_public_cert(cfg)
-            let sha_hex = cert.sha256_hex
+            let sha_hex = cert.sha256_hex()
             @server.run_multiprocess_cluster(exe_path, cfg, on_cluster_ready=(
               pub_addr,
               pids,
             ) => {
               println(
-                "LUNACAST_READY mode=multiprocess node=\{cfg.node_id} workers=\{cfg.workers} listen=\{pub_addr} worker_pids=\{format_pids(pids[:])} cert_sha256=\{sha_hex}",
+                "LUNACAST_READY mode=multiprocess node=\{cfg.node_id()} workers=\{cfg.workers()} listen=\{pub_addr} worker_pids=\{format_pids(pids[:])} cert_sha256=\{sha_hex}",
               )
             })
           }
@@ -85,36 +92,18 @@ async fn main {
           })
         }
         Router => {
-          if cfg.worker_addrs.is_empty() {
+          if cfg.worker_addrs().is_empty() {
             let msg = "--role=router requires --worker-addrs=<ip:port,...>"
             println("[LunaCast] CLI error: \{msg}")
             @env.exit(1)
           }
-          let parsed_workers : Array[@socket.Addr] = Array(
-            capacity=cfg.worker_addrs.length(),
-          )
-          for wa in cfg.worker_addrs {
-            parsed_workers.push(@socket.Addr::parse(wa[:]))
-          }
-          let secret = @server.cid_secret_from_cluster_secret(
-            cfg.cluster_secret[:],
-          )
-          let proxy_auth_key = @server.proxy_auth_key_from_cluster_secret(
-            cfg.cluster_secret[:],
-          )
-          let router = @cascade.PureCidRouter::new(
-            local_node=cfg.node_id,
-            secret~,
-            worker_addrs=parsed_workers,
-            proxy_auth_key~,
-          )
-          defer router.set_draining(true)
-          router.run(public_bind_addr=cfg.listen_udp, on_ready=(pub_a, ret_a) => {
+          @server.run_standalone_router(cfg, on_ready=(pub_a, ret_a, n_w) => {
             println(
-              "LUNACAST_ROUTER_READY node=\{cfg.node_id} listen=\{pub_a} return=\{ret_a} workers=\{parsed_workers.length()}",
+              "LUNACAST_ROUTER_READY node=\{cfg.node_id()} listen=\{pub_a} return=\{ret_a} workers=\{n_w}",
             )
           })
         }
       }
+    }
   }
 }
