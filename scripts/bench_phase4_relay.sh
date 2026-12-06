@@ -13,8 +13,8 @@ else
 fi
 echo "Moon: $(moon version)"
 
-moon build --release --target native cmd/phase4_relay_bench
-BIN="_build/native/release/build/cmd/phase4_relay_bench/phase4_relay_bench.exe"
+moon build --release --target native bench/phase4_relay_bench
+BIN="_build/native/release/build/bench/phase4_relay_bench/phase4_relay_bench.exe"
 
 echo ""
 echo "--- 1. 1-to-100 Fan-Out Latency (n=${RUNS} runs, 3000 objects x 100 subs x 4 KiB, zero-closure poll_peer_next) ---"

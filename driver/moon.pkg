@@ -1,0 +1,16 @@
+import {
+  "moonbitlang/core/bench",
+  "moonbitlang/async",
+  "moonbitlang/async/socket",
+  "moonbitstack/mooncrypt/hash/sha2",
+  "moonbitstack/mooncrypt/sign/ecdsa",
+  "moonbitstack/mooncred/x509",
+  "moonbitstack/moonseed",
+  "moonbitstack/moonseed/system",
+  "moonbitstack/moontls/record",
+  "moonbitstack/moontls/tls",
+  "moonbitstack/moonquic/conn",
+  "websprit/lunacast/cid",
+}
+
+supported_targets = "native"

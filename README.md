@@ -60,27 +60,30 @@ Building a real-time media server in a young language requires facing runtime co
 
 ---
 
-## Planned Package Layout
+## Package Layout
 
-| Component | Role | Target Backends |
+Package dependencies follow a four-layer DAG enforced by [`scripts/check_package_boundaries.py`](./scripts/check_package_boundaries.py) (see [`AGENTS.md`](./AGENTS.md) for engineering rules):
+
+| Package | Role | Target Backends |
 | --- | --- | --- |
-| `webtransport-h3` | HTTP/3 Extended `CONNECT`, WebTransport streams, datagrams, and capsules | Native |
-| `moqt-core` | Sans-I/O MOQT wire codec, incremental subgroup parser, and session state machine | Native, Wasm |
-| `moq-relay` | Pub/Sub router, subscription deduplication, ring Group cache, priority/drop scheduler | Native |
-| `lunacast-sfu` | Room & token auth, Catalog track discovery, simulcast/layer switching, multi-worker runner | Native |
-| `lunacast-wasm` | Browser SDK binding `moqt-core` to WebTransport and WebCodecs | Wasm / JS |
+| `cid/`, `webtransport_h3/` | Two-level QUIC-LB routing CID & HTTP/3 WebTransport (`draft-17`) | Native, Wasm-GC |
+| `moqt/{wire,session}/`, `loc/`, `msf/` | Sans-I/O MOQT `draft-23` codecs, session state machine, LOC & MSF catalog | Native, Wasm-GC |
+| `relay/` | Zero-copy `RelayEngine`, `TrackCache`, `GroupPacer`, namespace & subscription routing | Native, Wasm-GC |
+| `driver/`, `cluster/`, `cascade/`, `server/` | Native UDP QUIC/mTLS transport, `ClusterDirectory`, L2/L3 cascade, multi-worker runtime | Native |
+| `cmd/lunacast/` | Unified production binary (`--role=standalone\|router\|worker`) | Native |
+| `testkit/`, `bench/`, `bpf/` | Isolated test harness (`MoqtNetClient`), reproducible benchmarks/probes & optional Linux eBPF router | Native / Linux eBPF |
 
 ---
 
 ## Roadmap
 
 - [x] **Phase 0 — Bootstrap**: Repository setup, architectural framing, and bilingual documentation.
-- [x] **Phase 1 — Transport & Throughput Spike**: Audit and benchmark `moonquic` + `moontls` server handshake, QUIC Datagrams, `RESET_STREAM`, single-core encrypted throughput (`ChaCha20-Poly1305` 1.12 Gbps duplex / 671 Mbps full stack), and UDP loopback (`cmd/phase1_probe`).
-- [ ] **Phase 2 — WebTransport over HTTP/3**: Implement server-side WebTransport over `moonhttp/http3` and validate direct connections from Chrome `new WebTransport(...)`.
-- [ ] **Phase 3 — Sans-I/O MOQT Core**: Implement control messages, streaming Subgroup/Datagram codecs, session state machine, `quickcheck` fuzzing, and cross-implementation interop tests.
-- [ ] **Phase 4 — MoQ Relay Engine**: Subscription deduplication, zero-copy fan-out, late-join Group cache / `FETCH`, and congestion-aware group dropping.
-- [ ] **Phase 5 — SFU Layer & Browser Wasm SDK**: Room namespace auth, Catalog signaling, Simulcast track switching, and an end-to-end Chrome `WebTransport + WebCodecs` demo.
-- [ ] **Phase 6 — Scaling & Observability**: Multi-process worker orchestration, Relay-to-Relay cascading, Prometheus metrics, and automated load-testing bots.
+- [x] **Phase 1 — Transport & Throughput Spike**: Audited and benchmarked `moonquic` + `moontls` server handshake, QUIC Datagrams, `RESET_STREAM`, single-core encrypted throughput (`ChaCha20-Poly1305` 1.12 Gbps duplex / 671 Mbps full stack), and UDP loopback (`bench/phase1_probe`).
+- [x] **Phase 2 — WebTransport over HTTP/3**: Implemented server-side WebTransport (`webtransport_h3`, `driver`, `cid`, `bench/wt_echo`) and validated 358 Mbps median UDP downlink plus live Chrome `new WebTransport(...)`.
+- [x] **Phase 3 — Sans-I/O MOQT Core**: Implemented `moqt/{wire,session}` (`draft-23`), `loc`, and `msf`, passing fuzz suites and live cross-stack `meetecho/imquic` interop (Raw QUIC 7/7 + WebTransport 7/7).
+- [x] **Phase 4 — MoQ Relay Engine**: Implemented `relay` zero-copy fan-out (`P99 ~180 us` for 1-to-100), LRU Group cache / `FETCH`, and two-level congestion shedding (`bench/phase4_relay_bench`).
+- [x] **Phase 5 — Multi-Process Cluster & Cascading**: Implemented `cluster` (`etcd`/`redis`/`gossip`/`standalone`), `cascade`, `server`, `cmd/lunacast`, `testkit`, and `bpf/cid_reuseport.c` with mid-flight `SIGKILL` survival and graceful `GOAWAY` drain (`bench/lunacast_bench`).
+- [ ] **Phase 6 — SFU Layer & Browser Wasm SDK**: Room namespace auth, Catalog signaling, Simulcast track switching, and an end-to-end Chrome `WebTransport + WebCodecs` demo.
 
 ---
 

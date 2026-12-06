@@ -2,7 +2,7 @@
 // LunaCast Optional Linux Kernel Accelerator (`--dispatch=ebpf`):
 // Loop-free `SO_ATTACH_REUSEPORT_EBPF` (`BPF_PROG_TYPE_SK_REUSEPORT`) program
 // decoding LunaCast's 8-byte two-level routing CID (`NodeId + WorkerSlotId`) in O(1)
-// instructions, bit-for-bit isomorphic with `src/cid/cid.mbt`.
+// instructions, bit-for-bit isomorphic with `cid/cid.mbt`.
 //
 // Important Linux sk_reuseport ABI rule:
 // `bpf_skb_load_bytes(reuse_md, offset, ...)` starts at the L4 UDP header (8 bytes),
@@ -117,7 +117,7 @@ static __attribute__((always_inline)) int lc_try_decode_cfg(
     return 0;
 }
 
-// Pure verifier-safe QUIC packet classifier isomorphic with `src/cid/cid.mbt::route_udp_packet`
+// Pure verifier-safe QUIC packet classifier isomorphic with `cid/cid.mbt::route_udp_packet`
 // (`allow_routed_initial = false`):
 // - Accepts the first `quic_len` bytes AFTER the 8-byte UDP header (up to 14 bytes).
 // - Short header: never rejects RFC 9287 `grease_quic_bit` (`0x40 == 0`); requires valid 8B CID.

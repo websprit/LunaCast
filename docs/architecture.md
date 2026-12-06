@@ -57,7 +57,7 @@ flowchart LR
 2. **No Per-Packet Intermediate `Array` Allocations**: Do not allocate `Array[TransportEvent]`, `Array[TransportAction]`, or `Array[ObjectProperty]` per packet; scan stream chunks in place with a cursor and push directly into `TrackHub::on_object_slice(...)`.
 3. **Wire Pass-Through (No Decode-Then-Re-Encode)**:
    - Incoming MOQT `ObjectProperties` and media `Payload` byte spans remain untouched and immutable;
-   - The reader performs a **read-only scan** to populate a **24-byte `#valtype struct LocFastMeta`** (`timescale`, `timestamp`, packed frame-marking/audio-level bits) with **0 heap allocations**; the MOQT readers themselves only expose zero-copy `ObjectChunk` views, and `src/loc` parses properties on demand;
+   - The reader performs a **read-only scan** to populate a **24-byte `#valtype struct LocFastMeta`** (`timescale`, `timestamp`, packed frame-marking/audio-level bits) with **0 heap allocations**; the MOQT readers themselves only expose zero-copy `ObjectChunk` views, and `loc` parses properties on demand;
    - When fanning out to 100 subscribers, Relay writes the original `raw_props` + `payload` byte slices straight into downstream subgroup streams, eliminating 100% of redundant property re-encoding.
 4. **Zero String or `Map[Bytes, ...]` Lookups on the Hot Path**:
    - `FullTrackName` is resolved once through `NamespaceTrie` during control-plane `PUBLISH` / `SUBSCRIBE` to assign dense integer handles **`TrackId(Int32)`** and **`SessionId(Int32)`**;
@@ -72,7 +72,7 @@ flowchart LR
      len : Int32
    }
 
-   ///| LOC fast metadata (24 bytes, scalars only; `src/loc` parses it on demand)
+   ///| LOC fast metadata (24 bytes, scalars only; `loc` parses it on demand)
    #valtype
    pub(all) struct LocFastMeta {
      timescale : UInt64
@@ -84,7 +84,7 @@ flowchart LR
    #valtype
    pub(all) struct ObjectChunk {
      delivery : Delivery     // Subgroup | Datagram | Fetch
-     track_alias : UInt64    // `src/relay` maps it to TrackId(Int32) (Phase 4)
+     track_alias : UInt64    // `relay` maps it to TrackId(Int32) (Phase 4)
      request_id : UInt64     // Fetch streams only
      group_id : UInt64
      subgroup_id : UInt64
@@ -233,7 +233,7 @@ flowchart TD
   - **Level 1 (Mild Congestion)**: skips `Discardable=1` / higher `TID` non-reference frames without stalling the GOP or causing decoder artifacts (rotating any open Subgroup stream with `FIRST_OBJECT=0` per `draft-23` §11.3.2);
   - **Level 2 (Severe Congestion: newer keyframe group arrived while stale video group lags beyond limit or queue hits `128 KiB`)**: issues `RESET_STREAM(DELIVERY_TIMEOUT)` on the stale stream and jumps straight to the newest group's `Object 0`.
 - **MSF Catalog (`draft-ietf-moq-msf-02`)**: independent catalogs (`version: "draft-02"`) and `deltaUpdate` operations (`add` / `remove` / `clone` / `update`); aggregates room track `["lunacast", "v1", "room", room_id]` / `"catalog"` (JSON, `packaging: "loc"`, `renderGroup` for A/V sync, `altGroup` for simulcast renditions switched seamlessly on `Independent=1` group boundaries).
-- **Single-Core Browser Wasm SDK (`src/wasm_sdk`)**: compiles `src/moqt` + `src/loc` + `src/msf` directly to `wasm-gc` with thin MoonBit `extern "js"` bindings over browser `WebTransport` and `WebCodecs`, keeping SDK sources 100% `.mbt`.
+- **Single-Core Browser Wasm SDK (`wasm_sdk`)**: compiles `moqt` + `loc` + `msf` directly to `wasm-gc` with thin MoonBit `extern "js"` bindings over browser `WebTransport` and `WebCodecs`, keeping SDK sources 100% `.mbt`.
 
 ---
 
@@ -256,6 +256,8 @@ flowchart TD
 ```text
 LunaCast/
 ├── moon.mod                          # websprit/lunacast (Apache-2.0)
+├── AGENTS.md                         # Repository engineering & package-boundary rules
+├── .githooks/                        # Local pre-commit guard (boundaries + dual-target check + fmt + info)
 ├── docs/
 │   ├── architecture.md               # Architecture blueprint (English)
 │   └── architecture.zh-CN.md         # Architecture blueprint (Simplified Chinese)
@@ -266,33 +268,35 @@ LunaCast/
 │   ├── k8s/                          # hostNetwork + PDB + Graceful Drain manifests
 │   ├── systemd/                      # Linux bare-metal / VM units and sysctl UDP tuning
 │   └── windows/                      # Post-MVP extension slot: Windows Server service templates
-├── src/
-│   ├── cid/                          # Done: Private two-level 8B routing CID codec (32-bit Nonce, v1/v2 0-RTT, Native + Wasm)
-│   ├── webtransport_h3/              # Done: L2b WebTransport over HTTP/3 (draft-17 + Chrome compat, Native + Wasm)
-│   ├── moqt/                         # Done: L3 draft-23 Sans-I/O core (vi64, pre-SETUP buffer, Native + Wasm)
-│   │   ├── wire/                     # Control messages / Message Parameters / Subgroup + Fetch readers / datagrams
-│   │   └── session/                  # Control, request and data stream state machine, TrackAlias, bounded buffers
-│   ├── loc/                          # Done: L4.5 draft-ietf-moq-loc-05 #valtype LocFastMeta (Native + Wasm)
-│   ├── msf/                          # Done: L4.5 draft-ietf-moq-msf-02 catalog + room aggregation (Native + Wasm)
-│   ├── relay/                        # Done: L4 Int32 SlotMap / NamespaceTrie / TrackHub / LRU GroupCache / TwoLevelPacer (Native + Wasm)
-│   ├── cluster/                      # Done: Seam 5 ClusterDirectory (etcd / redis / gossip / standalone + HRW + HopLimit)
-│   ├── cascade/                      # Done: L2 32B Loopback TCP + pure CID router + L3 Raw QUIC mTLS cascade
-│   ├── server/                       # Done: Dual-stack ActivePeerConn (RENDEZVOUS_TIMEOUT), WorkerRuntime, multi-proc supervisor
-│   ├── sfu/                          # L5: Room / JwtAuthPolicy / ActiveSpeaker / SimulcastSwitcher
-│   ├── driver/                       # Done: L0 Decoupled RX/TX UDP driver, mTLS 1.3, proxy envelope, strict CSPRNG, P-256 certs
-│   └── wasm_sdk/                     # Browser Wasm export layer (reuses moqt + loc + msf)
-├── scripts/
-│   ├── bench_phase2_udp.sh           # Reproducible multi-run Phase 2 UDP throughput benchmark harness
-│   ├── bench_phase4_relay.sh         # Reproducible Phase 4 1-to-100 latency, OS RSS, and 64 MiB soak harness
-│   ├── bench_phase5_cluster.sh       # Reproducible Phase 5 4-Worker SIGKILL + port migration + 100-conn live QUIC RSS harness
-│   └── interop_phase5_imquic.sh      # Reproducible cross-stack MOQT draft-23 interop suite against meetecho/imquic
+├── cid/                              # Done: Private two-level 8B routing CID codec (32-bit Nonce, v1/v2 0-RTT, Native + Wasm)
+├── webtransport_h3/                  # Done: L2b WebTransport over HTTP/3 (draft-17 + Chrome compat, Native + Wasm)
+├── moqt/                             # Done: L3 draft-23 Sans-I/O core (vi64, pre-SETUP buffer, Native + Wasm)
+│   ├── wire/                         # Control messages / Message Parameters / Subgroup + Fetch readers / datagrams
+│   └── session/                      # Control, request and data stream state machine, TrackAlias, bounded buffers
+├── loc/                              # Done: L4.5 draft-ietf-moq-loc-05 #valtype LocFastMeta (Native + Wasm)
+├── msf/                              # Done: L4.5 draft-ietf-moq-msf-02 catalog + room aggregation (Native + Wasm)
+├── relay/                            # Done: L4 Int32 SlotMap / NamespaceTrie / TrackHub / LRU GroupCache / TwoLevelPacer (Native + Wasm)
+├── driver/                           # Done: L0 Decoupled RX/TX UDP driver, mTLS 1.3, proxy envelope, strict CSPRNG, P-256 certs
+├── cluster/                          # Done: Seam 5 ClusterDirectory (etcd / redis / gossip / standalone + HRW + HopLimit)
+├── cascade/                          # Done: L2 32B Loopback TCP + pure CID router + L3 Raw QUIC mTLS cascade
+├── server/                           # Done: Dual-stack ActivePeerConn (RENDEZVOUS_TIMEOUT), WorkerRuntime, multi-proc supervisor
+├── testkit/                          # Done: Reusable Native QUIC/MOQT test client (isolated from production closure)
+├── sfu/                              # L5: Room / JwtAuthPolicy / ActiveSpeaker / SimulcastSwitcher
+├── wasm_sdk/                         # Browser Wasm export layer (reuses moqt + loc + msf)
 ├── cmd/
+│   └── lunacast/                     # Done: Unified single binary (--role=worker|router|standalone, --workers=N)
+├── bench/
 │   ├── phase1_probe/                 # Done: Phase 1 transport & crypto throughput probe
 │   ├── phase2_udp_bench/             # Done: Phase 2 single-core / 2-proc UDP throughput benchmark
 │   ├── phase4_relay_bench/           # Done: Phase 4 1-to-100 fan-out latency, 1000-peer RSS, and 64 MiB cap soak benchmark
 │   ├── wt_echo/                      # Done: Phase 2 WebTransport over HTTP/3 echo + Chrome E2E harness
-│   ├── lunacast/                     # Done: Unified single binary (--role=worker|router|standalone, --workers=N)
 │   └── lunacast_bench/               # Done: Automated multi-connection port-migration & live QUIC RSS load bot
+├── scripts/
+│   ├── check_package_boundaries.py   # Machine-checked package DAG & Sans-I/O / testkit boundary guard
+│   ├── bench_phase2_udp.sh           # Reproducible multi-run Phase 2 UDP throughput benchmark harness
+│   ├── bench_phase4_relay.sh         # Reproducible Phase 4 1-to-100 latency, OS RSS, and 64 MiB soak harness
+│   ├── bench_phase5_cluster.sh       # Reproducible Phase 5 4-Worker SIGKILL + port migration + 100-conn live QUIC RSS harness
+│   └── interop_phase5_imquic.sh      # Reproducible cross-stack MOQT draft-23 interop suite against meetecho/imquic
 └── web/                              # Chrome WebTransport + WebCodecs + lunacast_wasm conferencing demo
 ```
 
@@ -304,9 +308,9 @@ Every phase must pass both functional and hard performance/memory thresholds bef
 
 | Phase | Core Deliverables | Functional + Performance / Memory Gate |
 | --- | --- | --- |
-| **Phase 1 (Done)** | Dependency audit + `cmd/phase1_probe` | Pure MoonBit `ChaCha20` **1.12 Gbps**, full QUIC stack **671 Mbps**, Datagram & `RESET_STREAM` verified ✅ |
-| **Phase 2 (Hardened, browser CI pending)** | `src/driver` + `src/cid` + `src/webtransport_h3` (`draft-17` + Chrome compat) + `cmd/wt_echo` + `scripts/bench_phase2_udp.sh` | 1. Reproducible 3-run `scripts/bench_phase2_udp.sh` (Apple M4 Pro, Darwin arm64, 2-proc loopback, 1280B MTU, ChaCha20, `high_throughput` profile): **min 351.57 / median 358.22 / max 392.01 Mbps**, clearing the $\ge 350$ Mbps gate ✅;<br>2. Native (42/42) and Wasm-GC (38/38) suites green under `--deny-warn`; 50,000 mutated CID packets + 20,000 mutated WebTransport/H3 streams pass with 0 panics; strict CSPRNG, safe default windows (`256 KiB` / `64 KiB`), Origin check, and `draft-17` SETTINGS/CLOSE rules active ✅;<br>3. Earlier manual Chrome `new WebTransport(...)` run passed handshake, Bidi/Uni echo, 150-stream burst, Datagram, server Bidi (`sid=1`), and `CLOSE` Capsule ✅; automated headless Chrome E2E script and `moonquic` `RESET_STREAM_AT` support remain pending ⏳ |
-| **Phase 3 (Done, Linux CI pending)** | `src/moqt/{wire,session}` (`draft-23`) + `src/loc` + `src/msf` | 1. Native (macOS) and Wasm-GC builds and tests green under `--deny-warn` and `moon fix` ✅; Linux CI ⏳ (Windows slot reserved post-MVP);<br>2. Data readers deliver zero-copy `#valtype ObjectChunk` without payload reassembly, and Phase 4 C codegen audit confirms 0 `moonbit_malloc` calls on steady-state forwarding ✅;<br>3. Full `draft-23` §8.1 `vi64` Table 4 vectors, 100,000 mutated wire inputs, 20,000 session ops (0 panics), plus live cross-stack MOQT `draft-23` interop against `meetecho/imquic` (Raw QUIC 7/7 + WebTransport 7/7 + Subgroup/Datagram/WT-QUIC bridge) ✅ |
-| **Phase 4 (Done, 30-min soak pending)** | `src/relay` (`SlotMap` / `NamespaceTrie` / `GroupCache` / `PeerPacer` / `RelayEngine`) + `cmd/phase4_relay_bench` + `scripts/bench_phase4_relay.sh` | 1. Reproducible 3-run `scripts/bench_phase4_relay.sh` (Apple M4 Pro, 1-to-100 x 4 KiB LOC objects, 300k deliveries/run): **P50 `86.0~90.4 us`, P99 `178.3~183.0 us`** (`< 1 ms` gate by 5.5x) at `33.8~35.8 Gbps` zero-copy fan-out with **0 steady-state `moonbit_malloc` calls**; OS Max RSS delta **`5.84 KiB / peer`** (L4), **`11.58 KiB / conn`** (Sans-I/O stack), and **`~46.72 KiB / live UDP QUIC conn`** (`< 64 KiB` gate) ✅;<br>2. 20% packet-loss slow peer triggers Level 1 (`Discardable`/high-`TID` skip with §11.3.2 Subgroup reset+reopen) and Level 2 (`RESET_STREAM(DELIVERY_TIMEOUT=0x2)`) under the `128 KiB` queue cap, keeping 100% audio survival and 0 drops on healthy peers ✅;<br>3. 54,000 distinct 4 KiB frames (216 MiB across 80 windowed tracks) stay under the 64 MiB cap via $O(1)$ intrusive LRU (`66,963,072 B <= 67,108,864 B`, OS Max RSS `90.55 MiB`); 30-min wall-clock soak remains pending ⏳ |
-| **Phase 5 (Done on macOS, Linux kernel eBPF attach pending)** | `src/cluster` + `src/cascade` + `src/server` + `cmd/lunacast` + `cmd/lunacast_bench` + `bpf/cid_reuseport.c` + `scripts/{bench_phase5_cluster,interop_phase5_imquic}.sh` | 1. **Pure MoonBit mode (`--workers=4 --dispatch=pure`)**: OS multi-process supervisor passes all secrets via environment variables (0 secrets in worker `argv`), authenticates loopback UDP proxy envelopes with 8B HMAC, and passes **mid-flight Group-10 `SIGKILL (-9)`** on Worker 3 plus **18 live client UDP port migrations** with 0 drops across all 6/6 surviving subscribers (`30/30` groups each, `198` objects total); 100 live UDP `moonquic` + TLS 1.3 + `MoqtSession` + `RelayEngine` sessions consume **`~52.32 KiB / conn`** (`5,024 -> 10,256 KiB` OS RSS, `< 64 KiB` gate) ✅;<br>2. **Live Cross-Stack MOQT `draft-23` Interop (`meetecho/imquic` C/`picoquic`)**: passes **7/7 Raw QUIC (`moqt://`)** + **7/7 WebTransport (`https://`)** `moq-interop-runner` cases (including RFC 8941 `"moqt-23"` negotiation, `RENDEZVOUS_TIMEOUT` §9.19.6 & `announce-subscribe`), plus live Subgroup+GREASE+Properties, Datagram, WebTransport-to-RawQUIC bridging, and 4-Worker multi-process pub/sub ✅;<br>3. **Cluster Directory, Zero-Shared-Key mTLS & Graceful Drain**: all 4 adapters (`etcd` v3 HTTP, `Redis` RESP2 `SCAN+MGET`, `StaticGossip` anti-replay HMAC-SHA256, `Standalone`) + 3-node public-cert-only Raw QUIC mutual-TLS 1.3 cascade + Bearer-authenticated `POST /drain` & `SIGTERM` cancellation -> `GOAWAY(new_session_uri)` hot migration pass Native (99/99) & Wasm-GC (74/74) suites under `--deny-warn` & `moon fix` ✅; `bpf/cid_reuseport.c` passes `clang -O2 -Wall -Wextra` UDP-header-aware CID isomorphism self-test on Darwin, while live `SO_ATTACH_REUSEPORT_EBPF` kernel attach awaits a Linux `CAP_BPF` host ⏳ |
-| **Phase 6** | `src/sfu` + `src/wasm_sdk` + `web/` + `deploy/` | 1. Multi-tab Chrome conferencing over `WebCodecs + WebTransport + lunacast_wasm` using MSF + LOC;<br>2. Zero-decryption active speaker via LOC `Audio Level` + glitch-free `altGroup` simulcast switching |
+| **Phase 1 (Done)** | Dependency audit + `bench/phase1_probe` | Pure MoonBit `ChaCha20` **1.12 Gbps**, full QUIC stack **671 Mbps**, Datagram & `RESET_STREAM` verified ✅ |
+| **Phase 2 (Hardened, browser CI pending)** | `driver` + `cid` + `webtransport_h3` (`draft-17` + Chrome compat) + `bench/wt_echo` + `scripts/bench_phase2_udp.sh` | 1. Reproducible 3-run `scripts/bench_phase2_udp.sh` (Apple M4 Pro, Darwin arm64, 2-proc loopback, 1280B MTU, ChaCha20, `high_throughput` profile): **min 351.57 / median 358.22 / max 392.01 Mbps**, clearing the $\ge 350$ Mbps gate ✅;<br>2. Native (42/42) and Wasm-GC (38/38) suites green under `--deny-warn`; 50,000 mutated CID packets + 20,000 mutated WebTransport/H3 streams pass with 0 panics; strict CSPRNG, safe default windows (`256 KiB` / `64 KiB`), Origin check, and `draft-17` SETTINGS/CLOSE rules active ✅;<br>3. Earlier manual Chrome `new WebTransport(...)` run passed handshake, Bidi/Uni echo, 150-stream burst, Datagram, server Bidi (`sid=1`), and `CLOSE` Capsule ✅; automated headless Chrome E2E script and `moonquic` `RESET_STREAM_AT` support remain pending ⏳ |
+| **Phase 3 (Done, Linux CI pending)** | `moqt/{wire,session}` (`draft-23`) + `loc` + `msf` | 1. Native (macOS) and Wasm-GC builds and tests green under `--deny-warn` and `moon fix` ✅; Linux CI ⏳ (Windows slot reserved post-MVP);<br>2. Data readers deliver zero-copy `#valtype ObjectChunk` without payload reassembly, and Phase 4 C codegen audit confirms 0 `moonbit_malloc` calls on steady-state forwarding ✅;<br>3. Full `draft-23` §8.1 `vi64` Table 4 vectors, 100,000 mutated wire inputs, 20,000 session ops (0 panics), plus live cross-stack MOQT `draft-23` interop against `meetecho/imquic` (Raw QUIC 7/7 + WebTransport 7/7 + Subgroup/Datagram/WT-QUIC bridge) ✅ |
+| **Phase 4 (Done, 30-min soak pending)** | `relay` (`SlotMap` / `NamespaceTrie` / `GroupCache` / `PeerPacer` / `RelayEngine`) + `bench/phase4_relay_bench` + `scripts/bench_phase4_relay.sh` | 1. Reproducible 3-run `scripts/bench_phase4_relay.sh` (Apple M4 Pro, 1-to-100 x 4 KiB LOC objects, 300k deliveries/run): **P50 `86.0~90.4 us`, P99 `178.3~183.0 us`** (`< 1 ms` gate by 5.5x) at `33.8~35.8 Gbps` zero-copy fan-out with **0 steady-state `moonbit_malloc` calls**; OS Max RSS delta **`5.84 KiB / peer`** (L4), **`11.58 KiB / conn`** (Sans-I/O stack), and **`~46.72 KiB / live UDP QUIC conn`** (`< 64 KiB` gate) ✅;<br>2. 20% packet-loss slow peer triggers Level 1 (`Discardable`/high-`TID` skip with §11.3.2 Subgroup reset+reopen) and Level 2 (`RESET_STREAM(DELIVERY_TIMEOUT=0x2)`) under the `128 KiB` queue cap, keeping 100% audio survival and 0 drops on healthy peers ✅;<br>3. 54,000 distinct 4 KiB frames (216 MiB across 80 windowed tracks) stay under the 64 MiB cap via $O(1)$ intrusive LRU (`66,963,072 B <= 67,108,864 B`, OS Max RSS `90.55 MiB`); 30-min wall-clock soak remains pending ⏳ |
+| **Phase 5 (Done on macOS, Linux kernel eBPF attach pending)** | `cluster` + `cascade` + `server` + `testkit` + `cmd/lunacast` + `bench/lunacast_bench` + `bpf/cid_reuseport.c` + `scripts/{check_package_boundaries.py,bench_phase5_cluster.sh,interop_phase5_imquic.sh}` | 1. **Pure MoonBit mode (`--workers=4 --dispatch=pure`)**: OS multi-process supervisor passes all secrets via environment variables (0 secrets in worker `argv`), authenticates loopback UDP proxy envelopes with 8B HMAC, and passes **mid-flight Group-10 `SIGKILL (-9)`** on Worker 3 plus **18 live client UDP port migrations** with 0 drops across all 6/6 surviving subscribers (`30/30` groups each, `198` objects total); 100 live UDP `moonquic` + TLS 1.3 + `MoqtSession` + `RelayEngine` sessions consume **`~52.32 KiB / conn`** (`5,024 -> 10,256 KiB` OS RSS, `< 64 KiB` gate) ✅;<br>2. **Live Cross-Stack MOQT `draft-23` Interop (`meetecho/imquic` C/`picoquic`)**: passes **7/7 Raw QUIC (`moqt://`)** + **7/7 WebTransport (`https://`)** `moq-interop-runner` cases (including RFC 8941 `"moqt-23"` negotiation, `RENDEZVOUS_TIMEOUT` §9.19.6 & `announce-subscribe`), plus live Subgroup+GREASE+Properties, Datagram, WebTransport-to-RawQUIC bridging, and 4-Worker multi-process pub/sub ✅;<br>3. **Cluster Directory, Zero-Shared-Key mTLS, Graceful Drain & Package Guard**: all 4 adapters (`etcd` v3 HTTP, `Redis` RESP2 `SCAN+MGET`, `StaticGossip` anti-replay HMAC-SHA256, `Standalone`) + 3-node public-cert-only Raw QUIC mutual-TLS 1.3 cascade + Bearer-authenticated `POST /drain` & `SIGTERM` cancellation -> `GOAWAY(new_session_uri)` hot migration + 19-package boundary guard pass Native (116/116) & Wasm-GC (74/74) suites under `--deny-warn` & `moon fix` ✅; `bpf/cid_reuseport.c` passes `clang -O2 -Wall -Wextra` UDP-header-aware CID isomorphism self-test on Darwin, while live `SO_ATTACH_REUSEPORT_EBPF` kernel attach awaits a Linux `CAP_BPF` host ⏳ |
+| **Phase 6** | `sfu` + `wasm_sdk` + `web/` + `deploy/` | 1. Multi-tab Chrome conferencing over `WebCodecs + WebTransport + lunacast_wasm` using MSF + LOC;<br>2. Zero-decryption active speaker via LOC `Audio Level` + glitch-free `altGroup` simulcast switching |

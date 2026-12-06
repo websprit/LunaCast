@@ -1,0 +1,57 @@
+# LunaCast Repository Guidelines
+
+LunaCast (`websprit/lunacast`) is a pure MoonBit Media over QUIC (`draft-ietf-moq-transport-23`) Relay & SFU targeting both Native (server, multi-process cluster, benchmarks) and Wasm-GC (Sans-I/O protocol & relay core).
+
+## Package Architecture & Boundaries
+
+Top-level packages follow a strict four-layer dependency DAG enforced by [`scripts/check_package_boundaries.py`](scripts/check_package_boundaries.py):
+
+1. **Sans-I/O Cross-Target Core (Native + Wasm-GC, zero I/O / async / socket deps)**:
+   - `cid/` — 8-byte two-level routing CID (SipHash-2-4, bit-for-bit isomorphic with `bpf/cid_reuseport.c`)
+   - `webtransport_h3/` — HTTP/3 & WebTransport server state machine (`constants.mbt`, `h3_wire.mbt`, `wt_capsule.mbt`, `wt_server.mbt`)
+   - `moqt/wire/` — MOQT `draft-23` wire codecs, varints, control messages, subgroup & datagram framing
+   - `moqt/session/` — MOQT `draft-23` session state machine (request/stream lifecycle, ALPN/setup, timers)
+   - `loc/` — Low Overhead Media Container (`draft-ietf-moq-loc`) fast metadata parser/encoder
+   - `msf/` — MOQ Streaming Format (`draft-ietf-moq-msf`) catalog codec
+   - `relay/` — Zero-copy `RelayEngine`, `TrackCache`, `GroupPacer`, subscription & namespace routing
+2. **Native Transport, Directory & Runtime Layer (`supported_targets = "native"`)**:
+   - `driver/` — `moonquic` + `moontls` UDP server, deterministic P-256 / mTLS certs, proxy return path
+   - `cluster/` — `ClusterDirectory` trait (`directory.mbt`, `types.mbt`, `etcd.mbt`, `redis.mbt`, `gossip.mbt`)
+   - `cascade/` — Level-1 CID UDP router, Level-2 32B HMAC Loopback TCP cascade, Level-3 Raw QUIC mTLS mesh client
+   - `server/` — Unified node runtime (`config.mbt`, `worker_node.mbt`, `peer_bridge.mbt`, `peer_control.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `admin_http.mbt`, `supervisor.mbt`)
+3. **Production Executable**:
+   - `cmd/lunacast/` — Unified single binary (`--role=standalone|router|worker`). Never pull `testkit` or `bench/*` into its transitive production dependency closure.
+4. **Test Harness, Benchmarks & eBPF**:
+   - `testkit/` — Native QUIC/MOQT network test client (`MoqtNetClient`). Allowed only in `for "test"` imports and `bench/*`.
+   - `bench/` — Reproducible benchmarks & probes (`phase1_probe`, `phase2_udp_bench`, `phase4_relay_bench`, `wt_echo`, `lunacast_bench`).
+   - `bpf/` — Linux `SO_ATTACH_REUSEPORT_EBPF` C program & host selftest (`make -C bpf selftest`).
+
+## Coding & Review Standards
+
+- **Keep `.mbti` surfaces tight**: Mark internal helpers, types, and runtime state fields `priv` so `pkg.generated.mbti` exposes only deliberate cross-package contracts. Test private internals via `*_wbtest.mbt` white-box tests rather than widening `pub`.
+- **Keep files focused**: Avoid letting single implementation files grow past ~1,000 lines; split cohesive concerns across sibling files within the same package (`etcd.mbt`/`redis.mbt`/`gossip.mbt`, `peer_bridge.mbt`/`peer_control.mbt`, etc.) without fragmenting hot-path packages unnecessarily.
+- **Avoid macOS `sockaddr_in.sin_len` pitfalls**: Never compare `@socket.Addr` with raw `==` (macOS `recvfrom` populates `sin_len` differently from `Addr::parse`). Use `driver.addr_eq` / `gossip_addr_eq`.
+- **Preserve MOQT subgroup causal ordering**: Always invoke `on_subgroup_header` synchronously before `on_object` when feeding unidirectional streams into `MoqtSession`.
+- **Cancellation & error hygiene**: Never swallow `@async` cancellations; re-raise when `@async.is_being_cancelled()` is true, and prefer `defer` over catch-and-rethrow (`[0092] fragile_catch_all`).
+- **Dual-language docs parity**: Keep `docs/architecture.md` and `docs/architecture.zh-CN.md` strictly synchronized in content and line count (`wc -l`).
+
+## Required Verification Before Commit
+
+```sh
+python3 scripts/check_package_boundaries.py
+make -C bpf selftest
+moon fix --target native
+moon fix --target wasm-gc cid webtransport_h3 moqt/wire moqt/session loc msf relay
+moon fmt
+moon info --target native
+moon check --target native --deny-warn
+moon check --target wasm-gc --deny-warn cid webtransport_h3 moqt/wire moqt/session loc msf relay
+moon test --target native
+moon test --target wasm-gc cid webtransport_h3 moqt/wire moqt/session loc msf relay
+```
+
+Enable the local pre-commit hook via:
+
+```sh
+git config --local core.hooksPath .githooks
+```

@@ -1,0 +1,434 @@
+///|
+/// `EtcdDirectory` — etcd v3 HTTP/JSON gRPC-Gateway `ClusterDirectory` adapter
+/// (`/v3/lease/*`, `/v3/kv/*`, multi-endpoint failover, strict base64 KV decoding).
+
+///|
+pub struct EtcdDirectory {
+  priv endpoints : Array[String]
+  priv prefix : String
+  priv store : ClusterStateStore
+  priv mut active_ep_idx : Int32
+  priv mut lease_id : String
+  priv mut last_ttl_sec : Int64
+}
+
+///|
+pub fn EtcdDirectory::new(
+  local_node~ : UInt16,
+  endpoints~ : Array[String],
+  prefix~ : String = "/lunacast/v1/",
+) -> EtcdDirectory raise ClusterError {
+  if endpoints.is_empty() {
+    raise InvalidConfig("EtcdDirectory requires at least one HTTP endpoint")
+  }
+  let clean_eps : Array[String] = Array(capacity=endpoints.length())
+  for i = 0; i < endpoints.length(); i = i + 1 {
+    let ep = endpoints[i]
+    if ep.is_empty() {
+      continue
+    }
+    let trimmed = if ep.has_suffix("/") {
+      ep[0:ep.length() - 1].to_owned()
+    } else {
+      ep
+    }
+    clean_eps.push(trimmed)
+  }
+  if clean_eps.is_empty() {
+    raise InvalidConfig("EtcdDirectory endpoints are all empty")
+  }
+  let norm_prefix = if prefix.has_suffix("/") { prefix } else { "\{prefix}/" }
+  {
+    endpoints: clean_eps,
+    prefix: norm_prefix,
+    store: ClusterStateStore::new(local_node~),
+    active_ep_idx: 0,
+    lease_id: "",
+    last_ttl_sec: 0L,
+  }
+}
+
+///|
+fn prefix_range_end_bytes(prefix_utf8 : Bytes) -> Bytes {
+  let n = prefix_utf8.length()
+  let buf = Buffer(capacity=n)
+  let mut incremented = false
+  let mut idx = n - 1
+  while idx >= 0 {
+    if prefix_utf8[idx] != b'\xFF' {
+      for k = 0; k < idx; k = k + 1 {
+        buf.write_byte(prefix_utf8[k])
+      }
+      buf.write_byte((prefix_utf8[idx].to_int() + 1).to_byte())
+      incremented = true
+      break
+    }
+    idx -= 1
+  }
+  if !incremented {
+    return b"\x00"
+  }
+  buf.to_bytes()
+}
+
+///|
+fn parse_positive_ttl_field(j : Json) -> Int64 {
+  match j {
+    String(s) => parse_decimal_int64(s[:]) catch { _ => 0L }
+    Number(n, ..) => n.to_int64()
+    _ => 0L
+  }
+}
+
+///|
+fn etcd_keepalive_alive(resp : Json) -> Bool {
+  if resp is Object(root) {
+    if root.get("error") is Some(_) {
+      return false
+    }
+    if root.get("result") is Some(Object(res)) {
+      if res.get("TTL") is Some(t) {
+        return parse_positive_ttl_field(t) > 0L
+      }
+      return false
+    }
+    if root.get("TTL") is Some(t) {
+      return parse_positive_ttl_field(t) > 0L
+    }
+  }
+  false
+}
+
+///|
+fn increment_key_bytes(k : Bytes) -> Bytes {
+  let out = FixedArray::make(k.length() + 1, b'\x00')
+  for i = 0; i < k.length(); i = i + 1 {
+    out[i] = k[i]
+  }
+  out.unsafe_reinterpret_as_bytes()
+}
+
+///|
+async fn EtcdDirectory::post_json(
+  self : EtcdDirectory,
+  path : String,
+  payload : Json,
+) -> Json {
+  let n = self.endpoints.length()
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([
+    (@http.CaseInsensitiveString("content-type"), "application/json"),
+  ])
+  for attempt = 0; attempt < n; attempt = attempt + 1 {
+    let idx = (self.active_ep_idx + attempt) % n
+    let url = "\{self.endpoints[idx]}\{path}"
+    let res = @async.with_timeout_opt(5000, () => {
+      @http.post(url, payload, headers~)
+    }) catch {
+      e => if @async.is_being_cancelled() { raise e } else { None }
+    }
+    if res is Some((resp, body_data)) && resp.code >= 200 && resp.code < 300 {
+      self.active_ep_idx = idx
+      let parsed = Some(body_data.json()) catch { _ => None }
+      match parsed {
+        Some(j) => return j
+        None => raise WireMalformed("etcd gateway returned invalid JSON")
+      }
+    }
+  }
+  raise IoFailure("all etcd endpoints failed for \{path}")
+}
+
+///|
+async fn EtcdDirectory::ensure_lease(
+  self : EtcdDirectory,
+  ttl_ms : UInt64,
+) -> String {
+  let ttl_sec = if ttl_ms == 0UL {
+    10L
+  } else {
+    let s = (ttl_ms / 1000UL).reinterpret_as_int64()
+    if s < 1L {
+      1L
+    } else {
+      s
+    }
+  }
+  if !self.lease_id.is_empty() && self.last_ttl_sec == ttl_sec {
+    let ka_req : Json = { "ID": Json::string(self.lease_id) }
+    let ka_ok = Some(self.post_json("/v3/lease/keepalive", ka_req)) catch {
+      e => if @async.is_being_cancelled() { raise e } else { None }
+    }
+    if ka_ok is Some(ka_json) && etcd_keepalive_alive(ka_json) {
+      return self.lease_id
+    }
+    self.lease_id = ""
+  }
+  let grant_req : Json = { "TTL": Json::string(ttl_sec.to_string()) }
+  let resp = self.post_json("/v3/lease/grant", grant_req)
+  if resp is Object(obj) {
+    match obj.get("ID") {
+      Some(String(id_str)) =>
+        if !id_str.is_empty() && id_str != "0" {
+          self.lease_id = id_str
+          self.last_ttl_sec = ttl_sec
+          return id_str
+        }
+      Some(Number(id_num, ..)) => {
+        let id_str = id_num.to_int64().to_string()
+        if id_str != "0" {
+          self.lease_id = id_str
+          self.last_ttl_sec = ttl_sec
+          return id_str
+        }
+      }
+      _ => ()
+    }
+  }
+  raise WireMalformed("etcd /v3/lease/grant missing valid ID")
+}
+
+///|
+async fn EtcdDirectory::kv_put(
+  self : EtcdDirectory,
+  key_str : String,
+  val_bytes : Bytes,
+  lease_id : String,
+) -> Unit {
+  let kb64 = base64_encode(string_to_utf8_bytes(key_str)[:])
+  let vb64 = base64_encode(val_bytes[:])
+  let req : Json = if lease_id.is_empty() {
+    { "key": Json::string(kb64), "value": Json::string(vb64) }
+  } else {
+    {
+      "key": Json::string(kb64),
+      "value": Json::string(vb64),
+      "lease": Json::string(lease_id),
+    }
+  }
+  ignore(self.post_json("/v3/kv/put", req))
+}
+
+///|
+async fn EtcdDirectory::kv_delete(
+  self : EtcdDirectory,
+  key_str : String,
+) -> Unit {
+  let kb64 = base64_encode(string_to_utf8_bytes(key_str)[:])
+  let req : Json = { "key": Json::string(kb64) }
+  ignore(self.post_json("/v3/kv/deleterange", req))
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn register_or_renew_node(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rec.revision
+  }
+  let stamped : NodeRecord = { ..rec, revision: rev, lease_until_ms: 0UL, }
+  let lease = if ttl_ms > 0UL { self.ensure_lease(ttl_ms) } else { "" }
+  let key = "\{self.prefix}nodes/\{rec.node_id}"
+  self.kv_put(key, encode_node_record(stamped), lease)
+  let local_exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  ignore(self.store.upsert_node({ ..stamped, lease_until_ms: local_exp, }))
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn mark_node_draining(
+  self,
+  node_id,
+  now_ms~,
+) {
+  guard self.store.get_node(node_id, now_ms) is Some(cur) else { return None }
+  let updated : NodeRecord = {
+    ..cur,
+    status: Draining,
+    revision: self.store.alloc_revision(now_ms~),
+    lease_until_ms: 0UL,
+  }
+  let key = "\{self.prefix}nodes/\{node_id}"
+  self.kv_put(key, encode_node_record(updated), self.lease_id)
+  ignore(
+    self.store.upsert_node({ ..updated, lease_until_ms: cur.lease_until_ms, }),
+  )
+  Some(updated)
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn remove_node(self, node_id) {
+  self.kv_delete("\{self.prefix}nodes/\{node_id}")
+  let owned_routes : Array[String] = []
+  for rt in self.store.routes {
+    if rt.origin_node == node_id {
+      owned_routes.push(
+        "\{self.prefix}routes/\{route_kv_suffix(rt.namespace_prefix, node_id)}",
+      )
+    }
+  }
+  for rk in owned_routes {
+    self.kv_delete(rk) catch {
+      e => if @async.is_being_cancelled() { raise e } else { () }
+    }
+  }
+  if node_id == self.store.local_node && !self.lease_id.is_empty() {
+    let lid = self.lease_id
+    self.lease_id = ""
+    let rev_req : Json = { "ID": Json::string(lid) }
+    ignore(
+      self.post_json("/v3/lease/revoke", rev_req) catch {
+        e => if @async.is_being_cancelled() { raise e } else { Json::null() }
+      },
+    )
+  }
+  ignore(self.store.delete_node(node_id))
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn publish_route(
+  self,
+  rt,
+  ttl_ms~,
+  now_ms~,
+) {
+  if @wire.is_reserved_dot_namespace(rt.namespace_prefix) {
+    return false
+  }
+  let rev = if rt.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rt.revision
+  }
+  let stamped : RouteOrigin = { ..rt, revision: rev, lease_until_ms: 0UL, }
+  let lease = if ttl_ms > 0UL { self.ensure_lease(ttl_ms) } else { "" }
+  let suffix = route_kv_suffix(rt.namespace_prefix, rt.origin_node)
+  self.kv_put(
+    "\{self.prefix}routes/\{suffix}",
+    encode_route_origin(stamped),
+    lease,
+  )
+  let local_exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  self.store.upsert_route({ ..stamped, lease_until_ms: local_exp, })
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn withdraw_route(
+  self,
+  ns,
+  origin_node,
+) {
+  let suffix = route_kv_suffix(ns, origin_node)
+  self.kv_delete("\{self.prefix}routes/\{suffix}")
+  ignore(self.store.delete_route(ns, origin_node))
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
+  let mut cursor_key = string_to_utf8_bytes(self.prefix)
+  let end_key = prefix_range_end_bytes(cursor_key)
+  let page_limit = 512
+  let remote_nodes : Array[NodeRecord] = []
+  let remote_routes : Array[RouteOrigin] = []
+  let nodes_pfx = "\{self.prefix}nodes/"
+  let routes_pfx = "\{self.prefix}routes/"
+  let mut complete = false
+  for page = 0; page < 64; page = page + 1 {
+    let req : Json = {
+      "key": Json::string(base64_encode(cursor_key[:])),
+      "range_end": Json::string(base64_encode(end_key[:])),
+      "limit": Json::string(page_limit.to_string()),
+    }
+    let resp = self.post_json("/v3/kv/range", req)
+    let mut last_key : Bytes? = None
+    let mut has_more = false
+    if resp is Object(obj) {
+      if obj.get("more") is Some(True) {
+        has_more = true
+      }
+      if obj.get("kvs") is Some(Array(kvs)) {
+        for i = 0; i < kvs.length(); i = i + 1 {
+          if kvs[i] is Object(kv) &&
+            kv.get("key") is Some(String(kb64)) &&
+            kv.get("value") is Some(String(vb64)) {
+            let kraw_opt = Some(base64_decode(kb64[:])) catch { _ => None }
+            let vraw_opt = Some(base64_decode(vb64[:])) catch { _ => None }
+            guard kraw_opt is Some(kraw) && vraw_opt is Some(vraw) else {
+              continue
+            }
+            last_key = Some(kraw)
+            let kstr_opt = Some(decode_utf8_strict(kraw[:])) catch { _ => None }
+            guard kstr_opt is Some(kstr) else { continue }
+            if kstr.has_prefix(nodes_pfx) {
+              if (Some(decode_node_record(vraw[:])) catch { _ => None })
+                is Some(nd) {
+                remote_nodes.push(nd)
+              }
+            } else if kstr.has_prefix(routes_pfx) {
+              if (Some(decode_route_origin(vraw[:])) catch { _ => None })
+                is Some(rt) {
+                remote_routes.push(rt)
+              }
+            }
+          }
+        }
+      }
+    }
+    if !has_more {
+      complete = true
+      break
+    }
+    match last_key {
+      Some(lk) => cursor_key = increment_key_bytes(lk)
+      None => break
+    }
+  }
+  if complete {
+    self.store.reconcile_snapshot(remote_nodes, remote_routes, now_ms)
+  } else {
+    self.store.merge_partial_snapshot(remote_nodes, remote_routes, now_ms)
+  }
+  self.store.take_deltas()
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn healthy_nodes(self, now_ms~) {
+  self.store.healthy_nodes(now_ms)
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn get_node(
+  self,
+  node_id,
+  now_ms~,
+) {
+  self.store.get_node(node_id, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn lookup_route_origins(
+  self,
+  ns,
+  exclude_node~,
+  now_ms~,
+) {
+  self.store.lookup_route_origins(ns, exclude_node, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn pick_goaway_uri(
+  self,
+  draining_node~,
+  session_seed~,
+  now_ms~,
+) {
+  select_migration_target(
+    self.store.nodes[:],
+    draining_node,
+    session_seed,
+    now_ms,
+  )
+}

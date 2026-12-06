@@ -1,0 +1,5 @@
+import {
+  "websprit/lunacast/moqt/wire",
+}
+
+supported_targets = "all"

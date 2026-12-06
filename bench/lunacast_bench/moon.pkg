@@ -1,0 +1,14 @@
+import {
+  "moonbitlang/core/bench",
+  "moonbitlang/core/env",
+  "moonbitlang/async",
+  "moonbitlang/async/stdio",
+  "websprit/lunacast/loc",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/server",
+  "websprit/lunacast/testkit",
+}
+
+pkgtype(kind: "executable")
+
+supported_targets = "native"

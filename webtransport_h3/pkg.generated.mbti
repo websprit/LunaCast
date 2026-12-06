@@ -1,0 +1,173 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "websprit/lunacast/webtransport_h3"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitstack/moonhttp/header",
+}
+
+// Values
+pub let bidi_frame_webtransport_stream : UInt64
+
+pub let capsule_close_wt_session : UInt64
+
+pub let capsule_drain_wt_session : UInt64
+
+pub let default_early_timeout_ms : Int64
+
+pub fn encode_bidi_stream_header(UInt64) -> Bytes
+
+pub fn encode_close_capsule_frame(UInt32, String) -> Bytes
+
+pub fn encode_datagram(UInt64, BytesView) -> Bytes
+
+pub fn encode_drain_capsule_frame() -> Bytes
+
+pub fn encode_uni_stream_header(UInt64) -> Bytes
+
+pub let h3_closed_critical_stream : UInt64
+
+pub fn h3_code_to_wt_app(UInt64) -> UInt32?
+
+pub let h3_excessive_load : UInt64
+
+pub let h3_frame_error : UInt64
+
+pub let h3_frame_unexpected : UInt64
+
+pub let h3_id_error : UInt64
+
+pub let h3_message_error : UInt64
+
+pub let h3_missing_settings : UInt64
+
+pub let h3_qpack_decoder_stream_error : UInt64
+
+pub let h3_qpack_decompression_failed : UInt64
+
+pub let h3_qpack_encoder_stream_error : UInt64
+
+pub let h3_request_rejected : UInt64
+
+pub let h3_settings_error : UInt64
+
+pub let h3_stream_creation_error : UInt64
+
+pub let setting_enable_connect_protocol : UInt64
+
+pub let setting_enable_webtransport_draft02 : UInt64
+
+pub let setting_h3_datagram : UInt64
+
+pub let setting_qpack_blocked_streams : UInt64
+
+pub let setting_qpack_max_table_capacity : UInt64
+
+pub let setting_wt_enabled : UInt64
+
+pub let setting_wt_initial_max_data : UInt64
+
+pub let setting_wt_initial_max_streams_bidi : UInt64
+
+pub let setting_wt_initial_max_streams_uni : UInt64
+
+pub let setting_wt_max_sessions_draft07 : UInt64
+
+pub let setting_wt_max_sessions_draft13 : UInt64
+
+pub let uni_type_control : UInt64
+
+pub let uni_type_push : UInt64
+
+pub let uni_type_qpack_decoder : UInt64
+
+pub let uni_type_qpack_encoder : UInt64
+
+pub let uni_type_webtransport : UInt64
+
+pub let wt_alpn_error : UInt64
+
+pub fn wt_app_code_to_h3(UInt32) -> UInt64
+
+pub let wt_buffered_stream_rejected : UInt64
+
+pub let wt_flow_control_error : UInt64
+
+pub let wt_requirements_not_met : UInt64
+
+pub let wt_session_gone : UInt64
+
+// Errors
+
+// Types and methods
+pub struct H3WebTransportServer {
+  max_sessions : UInt64
+  // private fields
+}
+pub fn H3WebTransportServer::accept_session(Self, UInt64, extra_headers? : Array[@header.Header]) -> Bool
+pub fn H3WebTransportServer::active_session_count(Self) -> Int32
+pub fn H3WebTransportServer::close_session(Self, UInt64, error_code? : UInt32, reason? : String) -> Bool
+pub fn H3WebTransportServer::drain_session(Self, UInt64) -> Bool
+pub fn H3WebTransportServer::expire_early_streams(Self, Int64, timeout_ms? : Int64) -> Int32
+pub fn H3WebTransportServer::has_session(Self, UInt64) -> Bool
+pub fn H3WebTransportServer::is_closed(Self) -> Bool
+pub fn H3WebTransportServer::new(max_sessions? : UInt64, allowed_origins? : Array[String], require_origin? : Bool, max_pending_connects? : Int32, max_request_heads? : Int32) -> Self
+pub fn H3WebTransportServer::on_datagram(Self, Bytes) -> Unit
+pub fn H3WebTransportServer::on_stream_data(Self, UInt64, Bytes, Bool, now_ms? : Int64) -> Unit
+pub fn H3WebTransportServer::on_stream_reset(Self, UInt64, UInt64) -> Unit
+pub fn H3WebTransportServer::peer_settings(Self) -> PeerH3Settings?
+pub fn H3WebTransportServer::pending_connect_count(Self) -> Int32
+pub fn H3WebTransportServer::register_server_bidi_stream(Self, UInt64, UInt64) -> Bool
+pub fn H3WebTransportServer::reject_session(Self, UInt64, status? : String) -> Bool
+pub fn H3WebTransportServer::server_init_streams(Self) -> Array[Bytes]
+pub fn H3WebTransportServer::take_actions(Self) -> Array[WtAction]
+pub fn H3WebTransportServer::take_events(Self) -> Array[WtEvent]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PeerH3Settings {
+  enable_connect_protocol : Bool
+  h3_datagram : Bool
+  wt_enabled : Bool
+  wt_max_sessions : UInt64
+  wt_draft02 : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SessionRequest {
+  session_id : UInt64
+  protocol : String
+  path : String
+  authority : String
+  origin : String
+  draft02 : Bool
+  headers : Array[@header.Header]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum WtAction {
+  WriteStream(UInt64, Bytes, Bool)
+  StopSending(UInt64, UInt64)
+  ResetStream(UInt64, UInt64)
+  ReleaseStream(UInt64)
+  CloseConnection(UInt64, String)
+}
+
+#derive(Eq)
+pub(all) enum WtEvent {
+  PeerSettings(PeerH3Settings)
+  SessionRequest(SessionRequest)
+  UniStreamOpened(UInt64, UInt64)
+  BidiStreamOpened(UInt64, UInt64)
+  ClientUniData(UInt64, UInt64, BytesView, Bool)
+  ClientBidiData(UInt64, UInt64, BytesView, Bool)
+  ServerBidiData(UInt64, UInt64, BytesView, Bool)
+  StreamReset(UInt64, UInt64, UInt64)
+  Datagram(UInt64, BytesView)
+  SessionDraining(UInt64)
+  SessionClosed(UInt64, UInt32, String)
+  ProtocolError(UInt64, String)
+}
+
+// Type aliases
+
+// Traits

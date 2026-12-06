@@ -1,0 +1,10 @@
+import {
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/loc",
+}
+
+import {
+  "websprit/lunacast/moqt/session",
+} for "test"
+
+supported_targets = "all"

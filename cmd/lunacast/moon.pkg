@@ -2,8 +2,8 @@ import {
   "moonbitlang/core/env",
   "moonbitlang/async/signal",
   "moonbitlang/async/socket",
-  "websprit/lunacast/src/cascade",
-  "websprit/lunacast/src/server",
+  "websprit/lunacast/cascade",
+  "websprit/lunacast/server",
 }
 
 pkgtype(kind: "executable")

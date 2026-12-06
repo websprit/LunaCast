@@ -1,0 +1,616 @@
+// ===========================================================================
+// Adapter 3: RedisDirectory (RESP2 over TCP, SCAN + MGET, zero `KEYS *`)
+// ===========================================================================
+
+///|
+let max_resp_bulk_len : Int32 = 65_536
+
+///|
+let max_resp_array_len : Int32 = 20_000
+
+///|
+priv enum RespVal {
+  OkScalar
+  ErrMsg(String)
+  Bulk(Bytes?)
+  Arr(Array[RespVal])
+}
+
+///|
+fn parse_decimal_int64(s : StringView) -> Int64 raise ClusterError {
+  if s.length() == 0 {
+    raise WireMalformed("empty RESP integer")
+  }
+  let mut neg = false
+  let mut idx = 0
+  let mut digits = 0
+  let mut acc = 0L
+  for ch in s {
+    let c = ch.to_int()
+    if idx == 0 && c == 45 {
+      neg = true
+      idx += 1
+      continue
+    }
+    if c < 48 || c > 57 {
+      raise WireMalformed("non-digit in RESP integer")
+    }
+    let d = (c - 48).to_int64()
+    if acc > (9_223_372_036_854_775_807L - d) / 10L {
+      raise WireMalformed("RESP integer overflow")
+    }
+    acc = acc * 10L + d
+    digits += 1
+    idx += 1
+  }
+  if digits == 0 {
+    raise WireMalformed("lone minus sign in RESP integer")
+  }
+  if neg {
+    -acc
+  } else {
+    acc
+  }
+}
+
+///|
+fn split_host_port(endpoint : String) -> (String, Int32) raise ClusterError {
+  let n = endpoint.length()
+  if n == 0 {
+    raise InvalidConfig("empty Redis endpoint")
+  }
+  // Bracketed IPv6: `[::1]:6379`
+  if endpoint.has_prefix("[") {
+    let mut close_idx = -1
+    for i = 1; i < n; i = i + 1 {
+      if endpoint.code_unit_at(i) == 93 {
+        close_idx = i
+        break
+      }
+    }
+    if close_idx < 0 ||
+      close_idx + 2 >= n ||
+      endpoint.code_unit_at(close_idx + 1) != 58 {
+      raise InvalidConfig("invalid bracketed IPv6 endpoint: \{endpoint}")
+    }
+    let host = endpoint[1:close_idx].to_owned()
+    let p64 = parse_decimal_int64(endpoint[close_idx + 2:])
+    if p64 < 1L || p64 > 65535L {
+      raise InvalidConfig("invalid port in endpoint: \{endpoint}")
+    }
+    return (host, p64.to_int())
+  }
+  let mut colon = -1
+  for i = n - 1; i >= 0; i = i - 1 {
+    if endpoint.code_unit_at(i) == 58 {
+      colon = i
+      break
+    }
+  }
+  if colon <= 0 || colon + 1 >= n {
+    raise InvalidConfig("invalid host:port endpoint: \{endpoint}")
+  }
+  let host = endpoint[0:colon].to_owned()
+  let p64 = parse_decimal_int64(endpoint[colon + 1:])
+  if p64 < 1L || p64 > 65535L {
+    raise InvalidConfig("invalid port in endpoint: \{endpoint}")
+  }
+  (host, p64.to_int())
+}
+
+///|
+fn encode_resp_command(args : ArrayView[Bytes]) -> Bytes {
+  let buf = Buffer(capacity=128)
+  buf.write_byte(b'*')
+  buf.write_string_utf8(args.length().to_string()[:])
+  buf.write_bytesview(b"\r\n"[:])
+  for i = 0; i < args.length(); i = i + 1 {
+    let a = args[i]
+    buf.write_byte(b'$')
+    buf.write_string_utf8(a.length().to_string()[:])
+    buf.write_bytesview(b"\r\n"[:])
+    buf.write_bytesview(a[:])
+    buf.write_bytesview(b"\r\n"[:])
+  }
+  buf.to_bytes()
+}
+
+///|
+async fn read_resp_line_bounded(tcp : @socket.Tcp) -> String {
+  let line_opt = tcp.read_until("\r\n") catch {
+    e =>
+      if @async.is_being_cancelled() {
+        raise e
+      } else {
+        raise IoFailure("socket error reading RESP line")
+      }
+  }
+  guard line_opt is Some(line) && line.length() >= 1 else {
+    raise IoFailure("unexpected EOF reading RESP line")
+  }
+  if line.length() > max_resp_bulk_len {
+    raise CapacityExceeded("RESP header line exceeds 64 KiB cap")
+  }
+  line
+}
+
+///|
+async fn read_resp_val(tcp : @socket.Tcp, depth : Int32) -> RespVal {
+  if depth > 4 {
+    raise WireMalformed("RESP nesting depth exceeded")
+  }
+  let line = read_resp_line_bounded(tcp)
+  let tag = line[0].to_int()
+  let rest = line[1:]
+  match tag {
+    43 => OkScalar // '+'
+    45 => ErrMsg(rest.to_owned()) // '-'
+    58 => {
+      // ':'
+      ignore(parse_decimal_int64(rest))
+      OkScalar
+    }
+    36 => {
+      // '$'
+      let n64 = parse_decimal_int64(rest)
+      if n64 < 0L {
+        return Bulk(None)
+      }
+      if n64 > max_resp_bulk_len.to_int64() {
+        raise CapacityExceeded("RESP bulk string exceeds 64 KiB cap")
+      }
+      let n = n64.to_int()
+      let raw = tcp.read_exactly(n + 2) catch {
+        e =>
+          if @async.is_being_cancelled() {
+            raise e
+          } else {
+            raise WireMalformed("truncated RESP bulk payload")
+          }
+      }
+      if raw.length() != n + 2 || raw[n] != b'\r' || raw[n + 1] != b'\n' {
+        raise WireMalformed("malformed RESP bulk CRLF")
+      }
+      Bulk(Some(raw[0:n].to_owned()))
+    }
+    42 => {
+      // '*'
+      let cnt64 = parse_decimal_int64(rest)
+      if cnt64 < 0L {
+        return Arr([])
+      }
+      if cnt64 > max_resp_array_len.to_int64() {
+        raise CapacityExceeded("RESP array length exceeds safety cap")
+      }
+      let cnt = cnt64.to_int()
+      let items : Array[RespVal] = Array(capacity=cnt)
+      for i = 0; i < cnt; i = i + 1 {
+        items.push(read_resp_val(tcp, depth + 1))
+      }
+      Arr(items)
+    }
+    _ => raise WireMalformed("unknown RESP type byte")
+  }
+}
+
+///|
+pub struct RedisDirectory {
+  priv host : String
+  priv port : Int32
+  priv mut resolved_addr : @socket.Addr?
+  priv prefix : String
+  priv username : String
+  priv password : String
+  priv store : ClusterStateStore
+  priv mut conn : @socket.Tcp?
+}
+
+///|
+pub fn RedisDirectory::new(
+  local_node~ : UInt16,
+  endpoint~ : String,
+  prefix~ : String = "lunacast:v1",
+  username~ : String = "",
+  password~ : String = "",
+) -> RedisDirectory raise ClusterError {
+  let (host, port) = split_host_port(endpoint)
+  let resolved_addr = Some(@socket.Addr::parse(endpoint[:])) catch { _ => None }
+  {
+    host,
+    port,
+    resolved_addr,
+    prefix,
+    username,
+    password,
+    store: ClusterStateStore::new(local_node~),
+    conn: None,
+  }
+}
+
+///|
+pub fn RedisDirectory::close(self : RedisDirectory) -> Unit {
+  if self.conn is Some(c) {
+    c.close()
+    self.conn = None
+  }
+}
+
+///|
+async fn RedisDirectory::resolve_endpoint(
+  self : RedisDirectory,
+) -> @socket.Addr {
+  if self.resolved_addr is Some(a) {
+    return a
+  }
+  let a = @async.with_timeout(5000, () => {
+    @socket.Addr::resolve(self.host, port=self.port)
+  }) catch {
+    e =>
+      if @async.is_being_cancelled() {
+        raise e
+      } else {
+        raise IoFailure(
+          "failed to resolve Redis host \{self.host}:\{self.port}",
+        )
+      }
+  }
+  self.resolved_addr = Some(a)
+  a
+}
+
+///|
+async fn RedisDirectory::exec(
+  self : RedisDirectory,
+  args : ArrayView[Bytes],
+) -> RespVal {
+  for attempt = 0; attempt < 2; attempt = attempt + 1 {
+    let tcp = match self.conn {
+      Some(c) => c
+      None => {
+        let addr = self.resolve_endpoint()
+        let c = @async.with_timeout(5000, () => @socket.Tcp::connect(addr)) catch {
+          e =>
+            if @async.is_being_cancelled() {
+              raise e
+            } else {
+              raise IoFailure("failed to connect to Redis \{addr}")
+            }
+        }
+        if !self.password.is_empty() {
+          let auth_args : Array[Bytes] = if self.username.is_empty() {
+            [b"AUTH", string_to_utf8_bytes(self.password)]
+          } else {
+            [
+              b"AUTH",
+              string_to_utf8_bytes(self.username),
+              string_to_utf8_bytes(self.password),
+            ]
+          }
+          let auth_wire = encode_resp_command(auth_args[:])
+          let w_ok = @async.with_timeout_opt(5000, () => c.write(auth_wire)) catch {
+            e => if @async.is_being_cancelled() { raise e } else { None }
+          }
+          if w_ok is None {
+            c.close()
+            raise IoFailure("failed writing AUTH to Redis")
+          }
+          let auth_reply = {
+            errdefer c.close()
+            @async.with_timeout(5000, () => read_resp_val(c, 0)) catch {
+              e =>
+                if @async.is_being_cancelled() {
+                  raise e
+                } else {
+                  raise IoFailure("Redis AUTH reply timed out or failed")
+                }
+            }
+          }
+          if auth_reply is ErrMsg(msg) {
+            c.close()
+            raise AuthFailed("Redis AUTH rejected: \{msg}")
+          }
+        }
+        self.conn = Some(c)
+        c
+      }
+    }
+    let wire = encode_resp_command(args)
+    let w_ok = @async.with_timeout_opt(5000, () => tcp.write(wire)) catch {
+      e => if @async.is_being_cancelled() { raise e } else { None }
+    }
+    if w_ok is Some(_) {
+      let r_res : Result[RespVal, Error] = try {
+        let v = @async.with_timeout(5000, () => read_resp_val(tcp, 0)) catch {
+          e =>
+            if @async.is_being_cancelled() {
+              raise e
+            } else {
+              raise IoFailure("Redis read timeout or socket error")
+            }
+        }
+        Ok(v)
+      } catch {
+        e => Err(e)
+      }
+      match r_res {
+        Ok(ErrMsg(msg)) => raise IoFailure("Redis error: \{msg}")
+        Ok(val) => return val
+        Err(e) => {
+          self.close()
+          if @async.is_being_cancelled() {
+            raise e
+          }
+          if e is CapacityExceeded(m) {
+            raise CapacityExceeded(m)
+          }
+        }
+      }
+    } else {
+      self.close()
+    }
+  }
+  raise IoFailure("Redis command execution failed after reconnect")
+}
+
+///|
+async fn RedisDirectory::set_key(
+  self : RedisDirectory,
+  key : String,
+  val : Bytes,
+  ttl_ms : UInt64,
+) -> Unit {
+  let kbytes = string_to_utf8_bytes(key)
+  if ttl_ms > 0UL {
+    let args : Array[Bytes] = [
+      b"SET",
+      kbytes,
+      val,
+      b"PX",
+      string_to_utf8_bytes(ttl_ms.to_string()),
+    ]
+    ignore(self.exec(args[:]))
+  } else {
+    let args : Array[Bytes] = [b"SET", kbytes, val]
+    ignore(self.exec(args[:]))
+  }
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn register_or_renew_node(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rec.revision
+  }
+  let stamped : NodeRecord = { ..rec, revision: rev, lease_until_ms: 0UL, }
+  self.set_key(
+    "\{self.prefix}:node:\{rec.node_id}",
+    encode_node_record(stamped),
+    ttl_ms,
+  )
+  let exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  ignore(self.store.upsert_node({ ..stamped, lease_until_ms: exp, }))
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn mark_node_draining(
+  self,
+  node_id,
+  now_ms~,
+) {
+  guard self.store.get_node(node_id, now_ms) is Some(cur) else { return None }
+  let updated : NodeRecord = {
+    ..cur,
+    status: Draining,
+    revision: self.store.alloc_revision(now_ms~),
+    lease_until_ms: 0UL,
+  }
+  let rem_ttl = if cur.lease_until_ms > now_ms {
+    cur.lease_until_ms - now_ms
+  } else {
+    default_lease_ttl_ms
+  }
+  self.set_key(
+    "\{self.prefix}:node:\{node_id}",
+    encode_node_record(updated),
+    rem_ttl,
+  )
+  ignore(
+    self.store.upsert_node({ ..updated, lease_until_ms: now_ms + rem_ttl, }),
+  )
+  Some(updated)
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn remove_node(self, node_id) {
+  let del_keys : Array[Bytes] = [
+    b"DEL",
+    string_to_utf8_bytes("\{self.prefix}:node:\{node_id}"),
+  ]
+  for rt in self.store.routes {
+    if rt.origin_node == node_id {
+      del_keys.push(
+        string_to_utf8_bytes(
+          "\{self.prefix}:route:\{route_kv_suffix(rt.namespace_prefix, node_id)}",
+        ),
+      )
+    }
+  }
+  ignore(self.exec(del_keys[:]))
+  ignore(self.store.delete_node(node_id))
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn publish_route(
+  self,
+  rt,
+  ttl_ms~,
+  now_ms~,
+) {
+  if @wire.is_reserved_dot_namespace(rt.namespace_prefix) {
+    return false
+  }
+  let rev = if rt.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rt.revision
+  }
+  let stamped : RouteOrigin = { ..rt, revision: rev, lease_until_ms: 0UL, }
+  let suffix = route_kv_suffix(rt.namespace_prefix, rt.origin_node)
+  self.set_key(
+    "\{self.prefix}:route:\{suffix}",
+    encode_route_origin(stamped),
+    ttl_ms,
+  )
+  let exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  self.store.upsert_route({ ..stamped, lease_until_ms: exp, })
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn withdraw_route(
+  self,
+  ns,
+  origin_node,
+) {
+  let suffix = route_kv_suffix(ns, origin_node)
+  let args : Array[Bytes] = [
+    b"DEL",
+    string_to_utf8_bytes("\{self.prefix}:route:\{suffix}"),
+  ]
+  ignore(self.exec(args[:]))
+  ignore(self.store.delete_route(ns, origin_node))
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
+  let match_pat = string_to_utf8_bytes("\{self.prefix}:*")
+  let keys : Array[Bytes] = []
+  let max_keys = self.store.max_nodes + self.store.max_routes
+  let mut cursor = b"0"
+  let mut rounds = 0
+  let mut scan_complete = false
+  while rounds < 1024 && keys.length() < max_keys {
+    rounds += 1
+    let scan_args : Array[Bytes] = [
+      b"SCAN", cursor, b"MATCH", match_pat, b"COUNT", b"256",
+    ]
+    let reply = self.exec(scan_args[:])
+    guard reply is Arr(top) &&
+      top.length() == 2 &&
+      top[0] is Bulk(Some(next_cur)) &&
+      top[1] is Arr(found) else {
+      raise WireMalformed("malformed Redis SCAN reply")
+    }
+    for i = 0; i < found.length(); i = i + 1 {
+      if found[i] is Bulk(Some(kb)) && keys.length() < max_keys {
+        keys.push(kb)
+      }
+    }
+    if next_cur == b"0" {
+      scan_complete = true
+      break
+    }
+    cursor = next_cur
+  }
+
+  let remote_nodes : Array[NodeRecord] = []
+  let remote_routes : Array[RouteOrigin] = []
+  let node_pfx = "\{self.prefix}:node:"
+  let route_pfx = "\{self.prefix}:route:"
+
+  let mut idx = 0
+  while idx < keys.length() {
+    let batch_end = if idx + 128 < keys.length() {
+      idx + 128
+    } else {
+      keys.length()
+    }
+    let mget_args : Array[Bytes] = Array(capacity=1 + (batch_end - idx))
+    mget_args.push(b"MGET")
+    for k = idx; k < batch_end; k = k + 1 {
+      mget_args.push(keys[k])
+    }
+    let vals_reply = self.exec(mget_args[:])
+    if vals_reply is Arr(vals) {
+      let take = if vals.length() < batch_end - idx {
+        vals.length()
+      } else {
+        batch_end - idx
+      }
+      for j = 0; j < take; j = j + 1 {
+        if vals[j] is Bulk(Some(vraw)) {
+          let kstr_opt = Some(decode_utf8_strict(keys[idx + j][:])) catch {
+            _ => None
+          }
+          guard kstr_opt is Some(kstr) else { continue }
+          if kstr.has_prefix(node_pfx) {
+            if (Some(decode_node_record(vraw[:])) catch { _ => None })
+              is Some(nd) {
+              remote_nodes.push(nd)
+            }
+          } else if kstr.has_prefix(route_pfx) {
+            if (Some(decode_route_origin(vraw[:])) catch { _ => None })
+              is Some(rt) {
+              remote_routes.push(rt)
+            }
+          }
+        }
+      }
+    }
+    idx = batch_end
+  }
+
+  if scan_complete {
+    self.store.reconcile_snapshot(remote_nodes, remote_routes, now_ms)
+  } else {
+    self.store.merge_partial_snapshot(remote_nodes, remote_routes, now_ms)
+  }
+  self.store.take_deltas()
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn healthy_nodes(
+  self,
+  now_ms~,
+) {
+  self.store.healthy_nodes(now_ms)
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn get_node(
+  self,
+  node_id,
+  now_ms~,
+) {
+  self.store.get_node(node_id, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn lookup_route_origins(
+  self,
+  ns,
+  exclude_node~,
+  now_ms~,
+) {
+  self.store.lookup_route_origins(ns, exclude_node, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn pick_goaway_uri(
+  self,
+  draining_node~,
+  session_seed~,
+  now_ms~,
+) {
+  select_migration_target(
+    self.store.nodes[:],
+    draining_node,
+    session_seed,
+    now_ms,
+  )
+}

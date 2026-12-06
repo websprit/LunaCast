@@ -1,0 +1,114 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "websprit/lunacast/server"
+
+import {
+  "moonbitlang/async/socket",
+  "moonbitlang/core/debug",
+  "websprit/lunacast/cid",
+  "websprit/lunacast/cluster",
+  "websprit/lunacast/driver",
+  "websprit/lunacast/relay",
+}
+
+// Values
+pub fn cid_secret_from_cluster_secret(BytesView, config_rotation? : Byte) -> @cid.CidSecret
+
+pub fn decode_hex_bytes(StringView) -> Bytes?
+
+pub fn derive_mesh_cert(LunaCastConfig) -> @driver.ServerCert raise
+
+pub fn derive_public_cert(LunaCastConfig) -> @driver.ServerCert raise
+
+pub fn encode_hex_bytes(BytesView) -> String
+
+pub fn parse_cli_args(ArrayView[String]) -> Result[LunaCastConfig, String]
+
+pub fn proxy_auth_key_from_cluster_secret(BytesView) -> Bytes
+
+pub async fn run_multiprocess_cluster(String, LunaCastConfig, on_cluster_ready? : (@socket.Addr, Array[Int32]) -> Unit, should_stop? : () -> Bool) -> Unit
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum DirectoryKind {
+  StandaloneDir
+  EtcdDir
+  RedisDir
+  GossipDir
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DispatchMode {
+  Pure
+  Ebpf
+}
+
+pub(all) struct LunaCastConfig {
+  role : ServerRole
+  dispatch : DispatchMode
+  ebpf_fallback_pure : Bool
+  node_id : UInt16
+  workers : Int32
+  worker_slot : Byte
+  listen_udp : String
+  worker_addrs : Array[String]
+  public_uri : String
+  mesh_listen_udp : String
+  mesh_sni : String
+  loop_listen_tcp : String
+  sibling_loops : Array[(Byte, String)]
+  proxy_return_udp : String
+  admin_http : String
+  admin_token : String
+  drain_grace_ms : Int32
+  cluster_kind : DirectoryKind
+  cluster_endpoints : Array[String]
+  gossip_listen_udp : String
+  redis_username : String
+  redis_password : String
+  cluster_secret : Bytes
+  cert_seed : Bytes
+  trusted_cert_files : Array[String]
+  trusted_cert_ders : Array[Bytes]
+  allowed_origins : Array[String]
+  require_origin : Bool
+  high_throughput : Bool
+}
+pub fn LunaCastConfig::default() -> Self raise
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ServerRole {
+  Standalone
+  Router
+  Worker
+}
+
+pub(all) struct WorkerReadyInfo {
+  node_id : UInt16
+  worker_slot : Byte
+  quic_addr : @socket.Addr
+  mesh_addr : @socket.Addr?
+  loop_addr : @socket.Addr
+  admin_addr : @socket.Addr?
+  cert_sha256_hex : String
+  cert_der : Bytes
+  mesh_cert_der : Bytes
+}
+
+pub struct WorkerRuntime {
+  // private fields
+}
+pub fn WorkerRuntime::cert(Self) -> @driver.ServerCert
+pub fn WorkerRuntime::is_draining(Self) -> Bool
+pub fn WorkerRuntime::mesh_cert(Self) -> @driver.ServerCert
+pub fn WorkerRuntime::new(LunaCastConfig) -> Self raise
+pub fn WorkerRuntime::register_sibling_loop(Self, Byte, String) -> Unit
+pub fn WorkerRuntime::relay(Self) -> @relay.RelayEngine
+pub async fn WorkerRuntime::run(Self, on_ready? : (WorkerReadyInfo) -> Unit, on_drain_triggered? : (String) -> Unit, shared_dir? : &@cluster.ClusterDirectory) -> Unit
+pub fn WorkerRuntime::stop(Self) -> Unit
+pub fn WorkerRuntime::trigger_local_goaway(Self, String, Int64) -> Int32
+
+// Type aliases
+
+// Traits

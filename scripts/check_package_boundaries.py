@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Machine-checked package boundary guard for LunaCast (websprit/lunacast).
+
+Validates the full MoonBit package dependency graph via `moon tree --package --json`:
+1. Every local package must be explicitly classified in `ALLOWED_LOCAL_DEPS`.
+2. Production (`source`) local edges must stay within the explicit allowlist.
+3. Sans-I/O cross-target packages (`cid`, `webtransport_h3`, `moqt/wire`,
+   `moqt/session`, `loc`, `msf`, `relay`) must never depend on native I/O
+   crates (`moonbitlang/async`, `moonquic`, `moontls`, `mooncred`, `moonseed`)
+   or native/server/testkit/bench packages — including in tests — and must not
+   pin `supported_targets = "native"`.
+4. `testkit` may only be imported via test edges or from `bench/*`; no
+   production package or `cmd/lunacast` may pull `testkit` or `bench/*` into
+   its transitive production closure.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+
+MODULE_NAME = "websprit/lunacast"
+
+SANS_IO_PACKAGES = {
+    "cid",
+    "webtransport_h3",
+    "moqt/wire",
+    "moqt/session",
+    "loc",
+    "msf",
+    "relay",
+}
+
+FORBIDDEN_SANS_IO_EXT_MODULES = {
+    "moonbitlang/async",
+    "moonbitstack/moonquic",
+    "moonbitstack/moontls",
+    "moonbitstack/mooncred",
+    "moonbitstack/moonseed",
+}
+
+# Explicit production (`source`) local dependency allowlist for every package.
+ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
+    "": set(),
+    # Layer 1 — Sans-I/O cross-target core (Native + Wasm-GC)
+    "cid": set(),
+    "webtransport_h3": set(),
+    "moqt/wire": set(),
+    "moqt/session": {"moqt/wire"},
+    "loc": {"moqt/wire"},
+    "msf": {"moqt/wire"},
+    "relay": {"loc", "moqt/wire"},
+    # Layer 2 — Native transport, directory, cascade & server runtime
+    "driver": {"cid"},
+    "cluster": {"moqt/wire"},
+    "cascade": {
+        "cid",
+        "cluster",
+        "driver",
+        "loc",
+        "moqt/session",
+        "moqt/wire",
+        "relay",
+    },
+    "server": {
+        "cascade",
+        "cid",
+        "cluster",
+        "driver",
+        "moqt/session",
+        "moqt/wire",
+        "relay",
+        "webtransport_h3",
+    },
+    # Layer 3 — Production CLI binary
+    "cmd/lunacast": {"cascade", "server"},
+    # Layer 4 — Test harness & benchmark/probe tools (never in production closure)
+    "testkit": {"cluster", "driver", "moqt/session", "moqt/wire"},
+    "bench/phase1_probe": set(),
+    "bench/phase2_udp_bench": {"driver"},
+    "bench/phase4_relay_bench": {
+        "loc",
+        "moqt/session",
+        "moqt/wire",
+        "relay",
+        "webtransport_h3",
+    },
+    "bench/wt_echo": {"driver", "webtransport_h3"},
+    "bench/lunacast_bench": {"loc", "moqt/wire", "server", "testkit"},
+}
+
+
+def label(rel: str) -> str:
+    return rel if rel else "(root)"
+
+
+def main() -> int:
+    root = pathlib.Path(__file__).resolve().parent.parent
+    raw = subprocess.check_output(
+        ["moon", "tree", "--package", "--json"],
+        cwd=root,
+        text=True,
+    )
+    graph = json.loads(raw)
+    if graph.get("status") != "success":
+        print(f"moon tree failed: {graph.get('error')}", file=sys.stderr)
+        return 1
+    if graph.get("version") not in (2, 3):
+        print(
+            f"Unsupported moon tree schema version: {graph.get('version')}",
+            file=sys.stderr,
+        )
+        return 1
+
+    nodes = graph["nodes"]
+    local_ids = {
+        nid for nid in graph["root"] if nodes[nid]["module"] == MODULE_NAME
+    }
+    failures: list[str] = []
+
+    # 1. Every local package must be classified.
+    for nid in sorted(local_ids, key=lambda i: nodes[i]["rel"]):
+        rel = nodes[nid]["rel"]
+        if rel not in ALLOWED_LOCAL_DEPS:
+            failures.append(f"Unclassified local package: {label(rel)}")
+
+    # 2. Check direct edges.
+    for edge in graph["edges"]:
+        src_id = edge["from"]
+        dst_id = edge["to"]
+        if src_id not in local_ids:
+            continue
+        src_rel = nodes[src_id]["rel"]
+        dst_node = nodes[dst_id]
+        dst_rel = dst_node["rel"]
+        dst_mod = dst_node["module"]
+        is_prod = "source" in edge["kinds"]
+
+        # 2a. Production local allowlist.
+        if dst_id in local_ids and is_prod:
+            allowed = ALLOWED_LOCAL_DEPS.get(src_rel, set())
+            if dst_rel not in allowed:
+                failures.append(
+                    f"{label(src_rel)} must not import {label(dst_rel)} in production"
+                )
+
+        # 2b. `bench/*` must never be imported by any other package (even in tests).
+        if dst_id in local_ids and dst_rel.startswith("bench/"):
+            failures.append(
+                f"{label(src_rel)} must not import benchmark package {dst_rel}"
+            )
+
+        # 2c. `testkit` must never be imported in production outside `bench/*`.
+        if (
+            dst_id in local_ids
+            and dst_rel == "testkit"
+            and is_prod
+            and not src_rel.startswith("bench/")
+        ):
+            failures.append(
+                f"{label(src_rel)} must not import testkit in production"
+            )
+
+        # 2d. `testkit` itself must stay decoupled from `server` / `cascade` / `cmd/*`.
+        if src_rel == "testkit" and dst_id in local_ids:
+            if dst_rel in {"server", "cascade"} or dst_rel.startswith(
+                ("cmd/", "bench/")
+            ):
+                failures.append(
+                    f"testkit must not depend on {label(dst_rel)}"
+                )
+
+        # 2e. Sans-I/O cross-target packages must stay pure (even in tests).
+        if src_rel in SANS_IO_PACKAGES:
+            if dst_mod in FORBIDDEN_SANS_IO_EXT_MODULES:
+                failures.append(
+                    f"Sans-I/O package {src_rel} must not depend on native module {dst_mod}"
+                )
+            if dst_id in local_ids and dst_rel not in SANS_IO_PACKAGES:
+                failures.append(
+                    f"Sans-I/O package {src_rel} must not depend on non-Sans-I/O package {label(dst_rel)}"
+                )
+
+    # 3. Verify `cmd/lunacast` full transitive production closure.
+    entry_ids = [nid for nid in local_ids if nodes[nid]["rel"] == "cmd/lunacast"]
+    if len(entry_ids) != 1:
+        failures.append("Expected exactly one `cmd/lunacast` entrypoint package")
+    else:
+        visited: set[int] = set()
+        stack = [entry_ids[0]]
+        prod_adj: dict[int, list[int]] = {}
+        for edge in graph["edges"]:
+            if "source" in edge["kinds"]:
+                prod_adj.setdefault(edge["from"], []).append(edge["to"])
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if cur in local_ids:
+                rel = nodes[cur]["rel"]
+                if rel == "testkit" or rel.startswith("bench/"):
+                    failures.append(
+                        f"Production binary cmd/lunacast must not transitively include {rel}"
+                    )
+            for nxt in prod_adj.get(cur, ()):
+                if nxt not in visited:
+                    stack.append(nxt)
+
+    # 4. Verify Sans-I/O packages do not restrict supported_targets to native-only.
+    for pkg in sorted(SANS_IO_PACKAGES):
+        pkg_file = root / pkg / "moon.pkg"
+        if not pkg_file.exists():
+            failures.append(f"Missing moon.pkg for Sans-I/O package {pkg}")
+            continue
+        text = pkg_file.read_text(encoding="utf-8")
+        if 'supported_targets = "native"' in text:
+            failures.append(
+                f"Sans-I/O package {pkg} must not pin supported_targets = \"native\""
+            )
+
+    if failures:
+        print("Package boundary violations detected:", file=sys.stderr)
+        for item in failures:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Package boundaries verified for {len(local_ids)} packages "
+        f"({len(SANS_IO_PACKAGES)} Sans-I/O cross-target + "
+        f"{len(local_ids) - len(SANS_IO_PACKAGES)} native/bin/bench/testkit)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

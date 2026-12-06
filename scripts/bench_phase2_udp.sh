@@ -17,8 +17,8 @@ fi
 echo "Moon: $(moon version | head -n 1)"
 echo "Runs: ${RUNS} x 32 MiB (2-proc loopback, MTU=1280B, ChaCha20-Poly1305)"
 
-moon build --release --target native cmd/phase2_udp_bench
-BIN="${ROOT}/_build/native/release/build/cmd/phase2_udp_bench/phase2_udp_bench.exe"
+moon build --release --target native bench/phase2_udp_bench
+BIN="${ROOT}/_build/native/release/build/bench/phase2_udp_bench/phase2_udp_bench.exe"
 
 RESULTS=()
 for i in $(seq 1 "${RUNS}"); do

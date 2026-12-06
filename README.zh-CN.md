@@ -60,27 +60,30 @@ LunaCast 将操作系统 I/O 与纯协议/路由逻辑彻底解耦：
 
 ---
 
-## 规划中的模块拆分
+## 仓库包布局
 
-| 模块 | 职责说明 | 目标后端 |
+包依赖遵循四层有向无环图，由 [`scripts/check_package_boundaries.py`](./scripts/check_package_boundaries.py) 强制校验（完整工程规范见 [`AGENTS.md`](./AGENTS.md)）：
+
+| 包目录 | 职责说明 | 目标后端 |
 | --- | --- | --- |
-| `webtransport-h3` | 基于 HTTP/3 的 Extended `CONNECT`、WebTransport 流/数据报解复用与 Capsule 协议 | Native |
-| `moqt-core` | 纯 Sans-I/O MOQT 编解码、增量 Subgroup 解析器与会话状态机 | Native、Wasm |
-| `moq-relay` | Pub/Sub 路由表、订阅汇聚、环形 Group 缓存、Late-Join / `FETCH` 与拥塞裁剪 | Native |
-| `lunacast-sfu` | 房间命名空间鉴权、Catalog 轨道发现、Simulcast 切层策略与多 Worker 调度 | Native |
-| `lunacast-wasm` | 浏览器端 SDK，将 `moqt-core` 桥接至浏览器 `WebTransport` 与 `WebCodecs` | Wasm / JS |
+| `cid/`、`webtransport_h3/` | 两级 QUIC-LB 路由 CID 编解码与 HTTP/3 WebTransport（`draft-17`） | Native、Wasm-GC |
+| `moqt/{wire,session}/`、`loc/`、`msf/` | 纯 Sans-I/O MOQT `draft-23` 编解码、会话状态机、LOC 与 MSF 目录 | Native、Wasm-GC |
+| `relay/` | 零拷贝 `RelayEngine`、`TrackCache`、`GroupPacer`、命名空间与订阅路由 | Native、Wasm-GC |
+| `driver/`、`cluster/`、`cascade/`、`server/` | Native UDP QUIC/mTLS 传输、`ClusterDirectory`、L2/L3 级联与多进程节点运行时 | Native |
+| `cmd/lunacast/` | 统一单二进制生产服务端入口（`--role=standalone\|router\|worker`） | Native |
+| `testkit/`、`bench/`、`bpf/` | 与生产闭包隔离的测试客户端（`MoqtNetClient`）、基准/探针程序与可选 Linux eBPF 路由 | Native / Linux eBPF |
 
 ---
 
 ## 开发路线图（Roadmap）
 
 - [x] **Phase 0 — 项目初始化**：仓库搭建、架构边界定义与中英文文档。
-- [x] **Phase 1 — 传输层地基验证与压测**：完成 `moonquic` + `moontls` + `moonhttp/http3` 源码与 API 审计、QUIC Datagram / `RESET_STREAM` 验证与单核实测（`ChaCha20-Poly1305` 1.12 Gbps 双工 / 671 Mbps 全栈，见 `cmd/phase1_probe`）。
-- [ ] **Phase 2 — WebTransport over HTTP/3**：基于 `moonhttp/http3` 实现服务端 WebTransport，跑通 Chrome 原生 `new WebTransport(...)` 直连收发流与数据报。
-- [ ] **Phase 3 — Sans-I/O MOQT 协议核**：实现控制消息、增量式 Subgroup/Datagram 编解码、会话状态机、`quickcheck` 模糊测试及外部 MoQ 实现互操作验证。
-- [ ] **Phase 4 — MoQ Relay 转发引擎**：实现订阅汇聚、零拷贝扇出、环形 Group 缓存与 `FETCH`、慢端隔离和按优先级丢帧。
-- [ ] **Phase 5 — SFU 会议层与浏览器 Wasm SDK**：补齐房间鉴权、Catalog 轨道目录、Simulcast 切层，并提供 Chrome `WebTransport + WebCodecs` 端到端实时音视频 Demo。
-- [ ] **Phase 6 — 多核扩展、集群级联与可观测性**：多进程 Worker 编排、Relay-to-Relay 级联、Prometheus 指标导出与自动化压测工具。
+- [x] **Phase 1 — 传输层地基验证与压测**：完成 `moonquic` + `moontls` + `moonhttp/http3` 源码与 API 审计、QUIC Datagram / `RESET_STREAM` 验证与单核实测（`ChaCha20-Poly1305` 1.12 Gbps 双工 / 671 Mbps 全栈，见 `bench/phase1_probe`）。
+- [x] **Phase 2 — WebTransport over HTTP/3**：实现 `webtransport_h3`、`driver`、`cid` 与 `bench/wt_echo`，中位 UDP 下行吞吐 358 Mbps，跑通真实 Chrome `new WebTransport(...)`。
+- [x] **Phase 3 — Sans-I/O MOQT 协议核**：实现 `moqt/{wire,session}`（`draft-23`）、`loc` 与 `msf`，通过模糊测试与 `meetecho/imquic` 真实跨栈互操作（Raw QUIC 7/7 + WebTransport 7/7）。
+- [x] **Phase 4 — MoQ Relay 转发引擎**：实现 `relay` 零拷贝扇出（1 推 100 `P99 ~180 us`）、LRU Group 缓存 / `FETCH` 与两级拥塞裁剪（`bench/phase4_relay_bench`）。
+- [x] **Phase 5 — 多进程集群与跨机级联**：实现 `cluster`（`etcd`/`redis`/`gossip`/`standalone`）、`cascade`、`server`、`cmd/lunacast`、`testkit` 与 `bpf/cid_reuseport.c`，通过中途 `SIGKILL` 容灾与 `GOAWAY` 优雅排空压测（`bench/lunacast_bench`）。
+- [ ] **Phase 6 — SFU 会议层与浏览器 Wasm SDK**：补齐房间鉴权、Catalog 轨道目录、Simulcast 切层，并提供 Chrome `WebTransport + WebCodecs` 端到端实时音视频 Demo。
 
 ---
 

@@ -1,0 +1,26 @@
+# Git Hooks
+
+## Pre-commit Hook
+
+The tracked pre-commit hook runs these checks in strict fail-fast order:
+
+```sh
+python3 scripts/check_package_boundaries.py
+moon check --target native --deny-warn
+moon check --target wasm-gc --deny-warn cid webtransport_h3 moqt/wire moqt/session loc msf relay
+moon fmt
+moon info --target native
+```
+
+### Enable Locally
+
+Git does not activate repository hooks automatically on clone. Enable them once per clone:
+
+```sh
+chmod +x .githooks/pre-commit
+git config --local core.hooksPath .githooks
+```
+
+### Index Safety
+
+Stage all tracked changes and new MoonBit inputs before running `git commit`. The hook rejects unstaged tracked diffs and untracked `.mbt` / `.mbti` / `moon.pkg` / `moon.mod` files both before and after running `moon fmt` / `moon info`. If formatting or `.mbti` generation modifies any file, the commit stops so you can inspect and stage the update explicitly.

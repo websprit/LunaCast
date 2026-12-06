@@ -1,0 +1,879 @@
+///|
+/// Per-Connection Dual-Stack Bridge (`ActivePeerConn`):
+/// Wires both Raw QUIC (`ALPN = "moqt-23"`) and Browser WebTransport over HTTP/3 (`ALPN = "h3"`)
+/// directly to `MoqtSession` + `RelayEngine` with:
+/// - Zero intermediate object reassembly (`on_uni_stream_data` / `on_datagram` -> `on_object_chunk`)
+/// - Exact `SubgroupHeaderReceived` -> `relay.on_subgroup_header` propagation (preserving `FIRST_OBJECT`/`END_OF_GROUP`)
+/// - Real QUIC send-buffer watermark feedback (`sess.buffered(qsid)` -> `on_peer_stream_acked`)
+/// - Server-initiated upstream `SUBSCRIBE` on bidi streams (`1, 5, 9...`) with strict waiter deferral (§7.5)
+/// - Compliant `FETCH`, `PUBLISH_DONE`, `REQUEST_UPDATE`, `SUBSCRIBE_TRACKS` (`InitiatePublish`),
+///   `NAMESPACE`/`NAMESPACE_DONE`, `RENDEZVOUS_TIMEOUT`, and dual MOQT `GOAWAY` + WT `DRAIN`
+
+///|
+let max_out_uni_per_conn : Int32 = 256
+
+///|
+let max_req_streams_per_conn : Int32 = 256
+
+///|
+let max_upstream_pulls_per_conn : Int32 = 128
+
+///|
+let max_rendezvous_per_conn : Int32 = 32
+
+///|
+let max_published_per_conn : Int32 = 128
+
+///|
+let upstream_pull_timeout_ms : UInt64 = 10_000UL
+
+///|
+/// Discriminated lifecycle tag for every active bidirectional MOQT request stream on a peer.
+priv enum SubStreamKind {
+  SubSubscribe(UInt64)
+  SubTracks(UInt64)
+  SubNamespace(UInt64, @wire.TrackNamespace)
+  PubTrack(@wire.FullTrackName, UInt64)
+  PubNamespace(@wire.TrackNamespace)
+}
+
+///|
+priv struct OutUniTrack {
+  pacer_sid : UInt64
+  quic_sid : UInt64
+  mut unacked_bytes : Int32
+  mut fin_written : Bool
+}
+
+///|
+priv struct PendingRendezvous {
+  stream_id : UInt64
+  request_id : UInt64
+  track : @wire.FullTrackName
+  params : Array[@wire.MessageParam]
+  deadline_ms : UInt64
+  is_cascade_wait : Bool
+}
+
+///|
+priv struct UpstreamPull {
+  srv_bsid : UInt64
+  track_id : @relay.TrackId
+  track : @wire.FullTrackName
+  deadline_ms : UInt64
+  waiters : Array[(@relay.PeerId, UInt64, UInt64, UInt64)]
+}
+
+///|
+priv struct ActivePeerConn {
+  peer_id : @relay.PeerId
+  is_mesh : Bool
+  allowed_origins : Array[String]
+  require_origin : Bool
+  mut is_wt : Bool
+  mut transport_bound : Bool
+  mut wt_session_id : UInt64?
+  mut wt : @webtransport_h3.H3WebTransportServer?
+  mut moqt : @session.MoqtSession
+  mut ctrl_sid : UInt64?
+  bidi_alloc : @driver.ServerBidiAlloc
+  out_uni : Array[OutUniTrack]
+  /// Bounded `(stream_id, SubStreamKind)` table tracking every open bidi request stream.
+  req_streams : Array[(UInt64, SubStreamKind)]
+  /// Active upstream `SUBSCRIBE` pulls initiated by Relay toward a `PublishNamespace` publisher.
+  upstream_pulls : Array[UpstreamPull]
+  /// Bounded list of downstream `SUBSCRIBE` requests waiting under `RENDEZVOUS_TIMEOUT` (§9.19.6)
+  /// or asynchronous L2/L3 cascade pull setup.
+  pending_rendezvous : Array[PendingRendezvous]
+  published_prefixes : Array[@wire.TrackNamespace]
+  published_tracks : Array[@wire.FullTrackName]
+  /// Reusable hot-path scratch buffers avoiding per-wake / per-object allocations.
+  deferred_bidi : Array[(UInt64, Bytes, Bool)]
+  wt_deferred_bidi : Array[(UInt64, Bytes, Bool)]
+  tx_scratch : Buffer
+  mut goaway_sent : Bool
+  mut closed : Bool
+}
+
+///|
+fn ActivePeerConn::new(
+  peer_id : @relay.PeerId,
+  is_mesh~ : Bool = false,
+  allowed_origins~ : Array[String] = [],
+  require_origin~ : Bool = false,
+) -> ActivePeerConn {
+  {
+    peer_id,
+    is_mesh,
+    allowed_origins,
+    require_origin,
+    is_wt: false,
+    transport_bound: false,
+    wt_session_id: None,
+    wt: None,
+    moqt: @session.MoqtSession::new(
+      Server,
+      transport=NativeQuic,
+      max_data_streams=64,
+      max_request_streams=32,
+      implementation=b"lunacast/0.1.0",
+    ),
+    ctrl_sid: None,
+    bidi_alloc: @driver.ServerBidiAlloc::new(initial_max_streams=64UL),
+    out_uni: [],
+    req_streams: [],
+    upstream_pulls: [],
+    pending_rendezvous: [],
+    published_prefixes: [],
+    published_tracks: [],
+    deferred_bidi: [],
+    wt_deferred_bidi: [],
+    tx_scratch: Buffer(capacity=4096),
+    goaway_sent: false,
+    closed: false,
+  }
+}
+
+///|
+/// Return the server-initiated bidi stream ID if this peer currently has an in-flight upstream
+/// `SUBSCRIBE` for `track_id` awaiting `SUBSCRIBE_OK`.
+fn ActivePeerConn::find_inflight_pull(
+  self : ActivePeerConn,
+  track_id : @relay.TrackId,
+) -> UInt64? {
+  for pull in self.upstream_pulls {
+    if pull.track_id == track_id {
+      return Some(pull.srv_bsid)
+    }
+  }
+  None
+}
+
+///|
+fn ActivePeerConn::write_app_stream(
+  _self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+  sid : UInt64,
+  data : BytesView,
+  fin : Bool,
+) -> Unit {
+  sess.write(sid, data.to_owned(), fin~)
+}
+
+///|
+/// Open an application unidirectional stream, prepending the WebTransport stream header when
+/// running over HTTP/3. Returns `(quic_sid, wt_header_bytes_written)`.
+fn ActivePeerConn::open_app_uni_stream(
+  self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+) -> (UInt64, Int32) {
+  let qsid = sess.open_uni()
+  if self.is_wt && self.wt_session_id is Some(wt_sid) {
+    let hdr = @webtransport_h3.encode_uni_stream_header(wt_sid)
+    let hdr_len = hdr.length()
+    sess.write(qsid, hdr, fin=false)
+    return (qsid, hdr_len)
+  }
+  (qsid, 0)
+}
+
+///|
+fn ActivePeerConn::open_app_bidi_stream(
+  self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+) -> UInt64? {
+  guard self.bidi_alloc.try_open_bidi() is Some(qsid) else { return None }
+  if self.is_wt && self.wt is Some(wt_srv) && self.wt_session_id is Some(wt_sid) {
+    ignore(wt_srv.register_server_bidi_stream(wt_sid, qsid))
+    let hdr = @webtransport_h3.encode_bidi_stream_header(wt_sid)
+    sess.write(qsid, hdr, fin=false)
+  }
+  Some(qsid)
+}
+
+///|
+fn ActivePeerConn::send_server_setup(
+  self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+  local_node : UInt16,
+) -> Unit {
+  if self.ctrl_sid is Some(_) {
+    return
+  }
+  let (csid, _) = self.open_app_uni_stream(sess)
+  self.ctrl_sid = Some(csid)
+  // Private cascade Setup Options (`0x100` / `0x102`) are emitted ONLY on inter-node mTLS mesh
+  // ports, never on public client-facing ports (draft-23 §9.4).
+  let extra_options = if self.is_mesh {
+    @cascade.build_mesh_setup_options(local_node, b'\x00')
+  } else {
+    []
+  }
+  if (Some(self.moqt.build_setup(extra_options~)) catch { _ => None })
+    is Some(setup_bytes) {
+    sess.write(csid, setup_bytes, fin=false)
+  }
+}
+
+///|
+fn ActivePeerConn::flush_wt(
+  self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+  now_us : Int64,
+) -> Unit {
+  guard self.wt is Some(wt_srv) else { return }
+  for act in wt_srv.take_actions() {
+    match act {
+      @webtransport_h3.WtAction::WriteStream(sid, data, fin) =>
+        sess.write(sid, data, fin~)
+      @webtransport_h3.WtAction::StopSending(sid, code) => sess.stop(sid, code)
+      @webtransport_h3.WtAction::ResetStream(sid, code) => sess.reset(sid, code)
+      @webtransport_h3.WtAction::ReleaseStream(sid) => sess.release(sid)
+      @webtransport_h3.WtAction::CloseConnection(code, _reason) => {
+        sess.close(code, b"", now_us, application=true)
+        self.closed = true
+      }
+    }
+  }
+}
+
+///|
+fn ActivePeerConn::flush_moqt(
+  self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+  now_us : Int64,
+) -> Unit {
+  for act in self.moqt.take_actions() {
+    match act {
+      @session.WriteControl(bytes) => {
+        let csid = match self.ctrl_sid {
+          Some(s) => s
+          None => {
+            let (s, _) = self.open_app_uni_stream(sess)
+            self.ctrl_sid = Some(s)
+            s
+          }
+        }
+        sess.write(csid, bytes, fin=false)
+      }
+      @session.WriteStream(sid, bytes, fin) =>
+        self.write_app_stream(sess, sid, bytes[:], fin)
+      @session.ResetStream(sid, code) => {
+        let wire_code = if self.is_wt {
+          @webtransport_h3.wt_app_code_to_h3(code.to_uint())
+        } else {
+          code
+        }
+        sess.reset(sid, wire_code)
+      }
+      @session.StopSending(sid, code) => {
+        let wire_code = if self.is_wt {
+          @webtransport_h3.wt_app_code_to_h3(code.to_uint())
+        } else {
+          code
+        }
+        sess.stop(sid, wire_code)
+      }
+      @session.ReleaseStream(sid) => sess.release(sid)
+      @session.CloseSession(code, reason) => {
+        if self.is_wt &&
+          self.wt is Some(wt_srv) &&
+          self.wt_session_id is Some(wsid) {
+          ignore(wt_srv.close_session(wsid, error_code=code.to_uint(), reason~))
+          self.flush_wt(sess, now_us)
+        } else {
+          sess.close(code, b"", now_us, application=true)
+        }
+        self.closed = true
+      }
+    }
+  }
+}
+
+///|
+/// Reconcile `sess.buffered(quic_sid)` against `OutUniTrack.unacked_bytes` and pump ready objects
+/// out of `RelayEngine::poll_peer_next` into `sess`!
+fn ActivePeerConn::pump_media_out(
+  self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+  relay : @relay.RelayEngine,
+  now_ms : UInt64,
+) -> Unit {
+  if self.closed || self.moqt.state() != @session.Established {
+    return
+  }
+  // 1. Feed back real QUIC send-buffer drain progress to `PeerPacer`!
+  let mut idx = 0
+  while idx < self.out_uni.length() {
+    let slot = self.out_uni[idx]
+    let cur_buf = sess.buffered(slot.quic_sid).to_int()
+    if cur_buf < slot.unacked_bytes {
+      let drained = slot.unacked_bytes - cur_buf
+      slot.unacked_bytes = cur_buf
+      relay.on_peer_stream_acked(self.peer_id, slot.pacer_sid, drained)
+    }
+    if slot.fin_written && slot.unacked_bytes == 0 {
+      ignore(self.out_uni.remove(idx))
+    } else {
+      idx += 1
+    }
+  }
+
+  // 2. Pull zero-alloc `PacerOp`s from `RelayEngine` and emit onto QUIC / WebTransport!
+  let mut ops = 0
+  while ops < 64 {
+    match relay.poll_peer_next(self.peer_id, now_ms) {
+      Idle => break
+      SendDatagram(dg_view) => {
+        ops += 1
+        if self.is_wt {
+          if self.wt_session_id is Some(wsid) {
+            ignore(
+              sess.send_datagram(
+                @webtransport_h3.encode_datagram(wsid, dg_view),
+              ),
+            )
+          }
+        } else {
+          ignore(sess.send_datagram(dg_view.to_owned()))
+        }
+      }
+      ResetStream(stream_id=psid, code~) => {
+        ops += 1
+        let mut s_i = 0
+        while s_i < self.out_uni.length() {
+          if self.out_uni[s_i].pacer_sid == psid {
+            let slot = self.out_uni.remove(s_i)
+            let wire_code = if self.is_wt {
+              @webtransport_h3.wt_app_code_to_h3(code.to_uint())
+            } else {
+              code
+            }
+            sess.reset(slot.quic_sid, wire_code)
+            break
+          }
+          s_i += 1
+        }
+      }
+      SendSubgroupObject(stream_id=psid, prefix~, payload~, fin~) => {
+        ops += 1
+        let mut slot_idx = -1
+        for k = 0; k < self.out_uni.length(); k = k + 1 {
+          if self.out_uni[k].pacer_sid == psid {
+            slot_idx = k
+            break
+          }
+        }
+        if slot_idx < 0 {
+          if self.out_uni.length() >= max_out_uni_per_conn {
+            continue
+          }
+          let (qsid, hdr_bytes) = self.open_app_uni_stream(sess)
+          self.out_uni.push({
+            pacer_sid: psid,
+            quic_sid: qsid,
+            unacked_bytes: hdr_bytes,
+            fin_written: false,
+          })
+          slot_idx = self.out_uni.length() - 1
+        }
+        let slot = self.out_uni[slot_idx]
+        let total_w = prefix.length() + payload.length()
+        if prefix.length() > 0 && payload.length() > 0 {
+          self.tx_scratch.reset()
+          self.tx_scratch.write_bytesview(prefix)
+          self.tx_scratch.write_bytesview(payload)
+          sess.write(slot.quic_sid, self.tx_scratch.to_bytes(), fin~)
+        } else if prefix.length() > 0 {
+          sess.write(slot.quic_sid, prefix.to_owned(), fin~)
+        } else {
+          sess.write(slot.quic_sid, payload.to_owned(), fin~)
+        }
+        if fin {
+          slot.fin_written = true
+        }
+        let cur_buf = sess.buffered(slot.quic_sid).to_int()
+        let prev_unacked = slot.unacked_bytes
+        let expected_unacked = prev_unacked + total_w
+        if cur_buf < expected_unacked {
+          relay.on_peer_stream_acked(
+            self.peer_id,
+            psid,
+            expected_unacked - cur_buf,
+          )
+          slot.unacked_bytes = cur_buf
+        } else {
+          slot.unacked_bytes = expected_unacked
+        }
+        if slot.fin_written && slot.unacked_bytes == 0 {
+          ignore(self.out_uni.remove(slot_idx))
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Issue MOQT `GOAWAY(new_session_uri)` AND (if WebTransport) `DRAIN_WEBTRANSPORT_SESSION` Capsule!
+fn ActivePeerConn::send_graceful_drain(
+  self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+  new_uri : String,
+  now_us : Int64,
+) -> Unit {
+  if self.closed || self.goaway_sent {
+    return
+  }
+  self.goaway_sent = true
+  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  let uri_bytes = @cluster.string_to_utf8_bytes(new_uri)
+  if self.moqt.state() == @session.Established {
+    ignore(
+      self.moqt.send_goaway(
+        now_ms~,
+        new_session_uri=uri_bytes,
+        timeout_ms=10_000UL,
+      ),
+    )
+    self.flush_moqt(sess, now_us)
+  }
+  if self.is_wt && self.wt is Some(wt_srv) && self.wt_session_id is Some(wsid) {
+    if wt_srv.drain_session(wsid) {
+      self.flush_wt(sess, now_us)
+    }
+  }
+}
+
+///|
+fn bytes_contains(haystack : BytesView, needle : BytesView) -> Bool {
+  let n = needle.length()
+  if n == 0 {
+    return true
+  }
+  if haystack.length() < n {
+    return false
+  }
+  let limit = haystack.length() - n
+  for i = 0; i <= limit; i = i + 1 {
+    let mut matched = true
+    for j = 0; j < n; j = j + 1 {
+      if haystack.unsafe_get(i + j) != needle.unsafe_get(j) {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Check whether WebTransport `wt-available-protocols` header (if present) includes `"moqt-23"`.
+fn wt_client_offers_moqt23(headers : ArrayView[@header.Header]) -> Bool {
+  let mut saw_header = false
+  for h in headers {
+    if h.name == b"wt-available-protocols" {
+      saw_header = true
+      if bytes_contains(h.value[:], b"moqt-23"[:]) {
+        return true
+      }
+    }
+  }
+  // If header omitted (legacy/interop client), accept by default and advertise `"moqt-23"`.
+  !saw_header
+}
+
+///|
+fn ActivePeerConn::remove_req_stream(
+  self : ActivePeerConn,
+  stream_id : UInt64,
+) -> SubStreamKind? {
+  let mut i = 0
+  while i < self.req_streams.length() {
+    let (sid, kind) = self.req_streams[i]
+    if sid == stream_id {
+      ignore(self.req_streams.remove(i))
+      return Some(kind)
+    }
+    i += 1
+  }
+  None
+}
+
+///|
+fn ActivePeerConn::find_req_stream(
+  self : ActivePeerConn,
+  stream_id : UInt64,
+) -> SubStreamKind? {
+  for entry in self.req_streams {
+    if entry.0 == stream_id {
+      return Some(entry.1)
+    }
+  }
+  None
+}
+
+///|
+fn ActivePeerConn::remove_published_track(
+  self : ActivePeerConn,
+  track : @wire.FullTrackName,
+) -> Unit {
+  let mut i = 0
+  while i < self.published_tracks.length() {
+    if self.published_tracks[i] == track {
+      ignore(self.published_tracks.remove(i))
+      return
+    }
+    i += 1
+  }
+}
+
+///|
+fn ActivePeerConn::remove_published_prefix(
+  self : ActivePeerConn,
+  prefix : @wire.TrackNamespace,
+) -> Unit {
+  let mut i = 0
+  while i < self.published_prefixes.length() {
+    if self.published_prefixes[i] == prefix {
+      ignore(self.published_prefixes.remove(i))
+      return
+    }
+    i += 1
+  }
+}
+
+///|
+fn deliver_ns_notify_to_peer(
+  note : @relay.NamespaceNotify,
+  now_us : Int64,
+  find_conn_by_peer : (@relay.PeerId) -> (
+    ActivePeerConn,
+    @conn.Session[@socket.Addr],
+  )?,
+) -> Unit {
+  match note {
+    @relay.Announced(peer~, request_id~, suffix~) =>
+      if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
+        for entry in target_conn.req_streams {
+          if entry.1 is SubNamespace(rid, _) && rid == request_id {
+            ignore(
+              target_conn.moqt.send_namespace_msg(
+                entry.0,
+                @wire.ControlMsg::Namespace(suffix~, params=[]),
+              ),
+            )
+            target_conn.flush_moqt(target_sess, now_us)
+            break
+          }
+        }
+      }
+    @relay.Done(peer~, request_id~, suffix~) =>
+      if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
+        for entry in target_conn.req_streams {
+          if entry.1 is SubNamespace(rid, _) && rid == request_id {
+            ignore(
+              target_conn.moqt.send_namespace_msg(
+                entry.0,
+                @wire.ControlMsg::NamespaceDone(suffix~),
+              ),
+            )
+            target_conn.flush_moqt(target_sess, now_us)
+            break
+          }
+        }
+      }
+  }
+}
+
+///|
+/// Public helper routing `RelayEngine::DownstreamControl` (`PublishDone` & `InitiatePublish`)
+/// to the target peer's `MoqtSession` and flushing QUIC output.
+fn deliver_downstream_ctrl_to_peer(
+  dc : @relay.DownstreamControl,
+  now_us : Int64,
+  find_conn_by_peer : (@relay.PeerId) -> (
+    ActivePeerConn,
+    @conn.Session[@socket.Addr],
+  )?,
+) -> Unit {
+  match dc {
+    @relay.PublishDone(peer~, req_id~, status_code~, stream_count~, reason~) =>
+      if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
+        for entry in target_conn.req_streams {
+          if entry.1 is SubSubscribe(rid) && rid == req_id {
+            ignore(
+              target_conn.moqt.send_publish_done(
+                entry.0,
+                status_code,
+                stream_count,
+                reason~,
+              ),
+            )
+            target_conn.flush_moqt(target_sess, now_us)
+            break
+          }
+        }
+      }
+    @relay.InitiatePublish(
+      peer~,
+      subscribe_tracks_req_id~,
+      sub_req_id~,
+      track~,
+      tx_alias~,
+      largest~,
+    ) =>
+      if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
+        if target_conn.req_streams.length() >= max_req_streams_per_conn {
+          return
+        }
+        if target_conn.open_app_bidi_stream(target_sess) is Some(srv_bsid) {
+          let params : Array[@wire.MessageParam] = [
+            {
+              ptype: @wire.param_subscribe_tracks_id,
+              value: @wire.VarInt(subscribe_tracks_req_id),
+            },
+          ]
+          if largest is Some((lg, lo)) {
+            params.push({
+              ptype: @wire.param_largest_object,
+              value: @wire.Loc({ group: lg, object: lo, }),
+            })
+          }
+          let pub_msg = @wire.ControlMsg::Publish(
+            request_id=sub_req_id,
+            track~,
+            track_alias=tx_alias,
+            params~,
+            track_properties=[],
+          )
+          if target_conn.moqt.send_request(srv_bsid, pub_msg) {
+            target_conn.req_streams.push((srv_bsid, SubSubscribe(sub_req_id)))
+            target_conn.flush_moqt(target_sess, now_us)
+          }
+        }
+      }
+  }
+}
+
+///|
+/// Process incoming QUIC stream/datagram events on `sess` and dispatch MOQT control/media into
+/// `relay`, invoking callbacks when tracks/namespaces are published/unpublished locally or missed
+/// locally (so L2 Loopback TCP and L3 mTLS Mesh hooks can pull seamlessly).
+fn ActivePeerConn::on_quic_session_wake(
+  self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+  local_node : UInt16,
+  relay : @relay.RelayEngine,
+  now_us : Int64,
+  on_local_track_published~ : (@wire.FullTrackName) -> Unit = _ => (),
+  on_local_track_unpublished~ : (@wire.FullTrackName) -> Unit = _ => (),
+  on_local_ns_published~ : (@wire.TrackNamespace) -> Unit = _ => (),
+  on_local_ns_unpublished~ : (@wire.TrackNamespace) -> Unit = _ => (),
+  on_local_sub_miss~ : (@wire.FullTrackName) -> Bool = _ => false,
+  on_object_ingested~ : (@wire.FullTrackName, @relay.FastObjectRef) -> Unit = (
+    _,
+    _,
+  ) => (),
+  on_subgroup_finished~ : (@wire.FullTrackName, UInt64, UInt64, Bool) -> Unit = (
+    _,
+    _,
+    _,
+    _,
+  ) => (),
+  find_conn_by_peer~ : (@relay.PeerId) -> (
+    ActivePeerConn,
+    @conn.Session[@socket.Addr],
+  )? = _ => None,
+  find_inflight_pull_by_track~ : (@relay.TrackId) -> (ActivePeerConn, UInt64)? = _ => {
+    None
+  },
+) -> Unit {
+  if self.closed {
+    return
+  }
+  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  let now_ms_i64 = now_us / 1000L
+  self.moqt.on_timer(now_ms)
+
+  // 1. Bind transport mode (`"moqt-23"` vs `"h3"`) on first post-handshake wake.
+  if !self.transport_bound {
+    guard sess.alpn() is Some(alpn_str) else { return }
+    self.transport_bound = true
+    if alpn_str == "h3" {
+      if self.is_mesh {
+        // Inter-node mesh ingress strictly requires Raw QUIC `"moqt-23"`.
+        sess.close(0x0178UL, b"", now_us)
+        self.closed = true
+        return
+      }
+      self.is_wt = true
+      let wt_srv = @webtransport_h3.H3WebTransportServer::new(
+        max_sessions=1UL,
+        allowed_origins=self.allowed_origins,
+        require_origin=self.require_origin,
+      )
+      for payload in wt_srv.server_init_streams() {
+        let hsid = sess.open_uni()
+        sess.write(hsid, payload, fin=false)
+      }
+      self.wt = Some(wt_srv)
+      self.moqt = @session.MoqtSession::new(
+        Server,
+        transport=WebTransport,
+        max_data_streams=64,
+        max_request_streams=32,
+        implementation=b"lunacast/0.1.0",
+      )
+    } else if alpn_str == "moqt-23" {
+      self.is_wt = false
+      self.send_server_setup(sess, local_node)
+    } else {
+      sess.close(0x0178UL, b"", now_us)
+      self.closed = true
+      return
+    }
+  }
+
+  let ingest_chunk = fn(ch : @wire.ObjectChunk) -> Unit {
+    ignore(
+      relay.on_object_chunk(
+        self.peer_id,
+        ch,
+        now_ms,
+        on_ingested=on_object_ingested,
+      ),
+    )
+  }
+
+  let on_sg_hdr = fn(hdr : @wire.SubgroupHeader) -> Unit {
+    relay.on_subgroup_header(self.peer_id, hdr)
+  }
+
+  // 2. Drain QUIC events -> feed unidirectional streams (`SETUP`!) BEFORE bidirectional streams.
+  self.deferred_bidi.clear()
+  for qev in sess.take_events() {
+    match qev {
+      @conn.Event::Connected => ()
+      @conn.Event::Readable(sid) => {
+        let data = sess.read(sid)
+        let fin = sess.finished(sid)
+        if data.length() == 0 && !fin {
+          continue
+        }
+        if self.is_wt {
+          if self.wt is Some(wt_srv) {
+            wt_srv.on_stream_data(sid, data, fin, now_ms=now_ms_i64)
+          }
+        } else {
+          let is_uni = (sid & 0x2UL) != 0UL
+          if is_uni {
+            self.moqt.on_uni_stream_data(
+              sid,
+              data[:],
+              fin,
+              ingest_chunk,
+              on_subgroup_header=on_sg_hdr,
+            )
+          } else {
+            self.deferred_bidi.push((sid, data, fin))
+          }
+        }
+      }
+      @conn.Event::Reset(sid, code) =>
+        if self.is_wt {
+          if self.wt is Some(wt_srv) {
+            wt_srv.on_stream_reset(sid, code)
+          }
+        } else {
+          self.moqt.on_stream_reset(sid)
+        }
+      @conn.Event::Stopped(sid, _code) =>
+        if !self.is_wt {
+          self.moqt.on_stop_sending(sid)
+        } else if self.wt_session_id is Some(wsid) &&
+          sid != wsid &&
+          sid != 2UL &&
+          sid != 6UL &&
+          sid != 10UL {
+          self.moqt.on_stop_sending(sid)
+        }
+      @conn.Event::Datagram =>
+        for dg in sess.take_datagrams() {
+          if self.is_wt {
+            if self.wt is Some(wt_srv) {
+              wt_srv.on_datagram(dg)
+            }
+          } else {
+            self.moqt.on_datagram(dg[:], ingest_chunk)
+          }
+        }
+      @conn.Event::Closed(_) => self.closed = true
+    }
+  }
+  for item in self.deferred_bidi {
+    let (bsid, bdata, bfin) = item
+    self.moqt.on_bidi_stream_data(bsid, bdata[:], bfin)
+  }
+
+  // 3. If WebTransport, pump `WtEvent`s into `MoqtSession` (uni streams before bidi streams).
+  if self.is_wt && self.wt is Some(wt_srv) {
+    self.wt_deferred_bidi.clear()
+    for wev in wt_srv.take_events() {
+      match wev {
+        @webtransport_h3.WtEvent::SessionRequest(req) =>
+          if !wt_client_offers_moqt23(req.headers[:]) {
+            ignore(wt_srv.reject_session(req.session_id, status="406"))
+            self.flush_wt(sess, now_us)
+          } else {
+            // RFC 8941 String structured header (`draft-ietf-webtrans-http3-17` §3.3).
+            let extra : Array[@header.Header] = [
+              @header.Header::of("wt-protocol", "\"moqt-23\""),
+            ]
+            if wt_srv.accept_session(req.session_id, extra_headers=extra) {
+              self.wt_session_id = Some(req.session_id)
+              self.flush_wt(sess, now_us)
+              self.send_server_setup(sess, local_node)
+            }
+          }
+        @webtransport_h3.WtEvent::ClientUniData(_wsid, sid, view, fin) =>
+          self.moqt.on_uni_stream_data(
+            sid,
+            view,
+            fin,
+            ingest_chunk,
+            on_subgroup_header=on_sg_hdr,
+          )
+        @webtransport_h3.WtEvent::ClientBidiData(_wsid, sid, view, fin) =>
+          self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
+        @webtransport_h3.WtEvent::ServerBidiData(_wsid, sid, view, fin) =>
+          self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
+        @webtransport_h3.WtEvent::StreamReset(_wsid, sid, _code) =>
+          self.moqt.on_stream_reset(sid)
+        @webtransport_h3.WtEvent::Datagram(_wsid, view) =>
+          self.moqt.on_datagram(view, ingest_chunk)
+        @webtransport_h3.WtEvent::SessionClosed(_, _, _) => self.closed = true
+        _ => ()
+      }
+    }
+    for item in self.wt_deferred_bidi {
+      let (bsid, bdata, bfin) = item
+      self.moqt.on_bidi_stream_data(bsid, bdata[:], bfin)
+    }
+    self.flush_wt(sess, now_us)
+  }
+
+  self.dispatch_moqt_events(
+    sess, local_node, relay, now_us, now_ms, on_local_track_published, on_local_track_unpublished,
+    on_local_ns_published, on_local_ns_unpublished, on_local_sub_miss, on_subgroup_finished,
+    find_conn_by_peer, find_inflight_pull_by_track,
+  )
+  if self.closed {
+    return
+  }
+
+  self.flush_moqt(sess, now_us)
+  self.pump_media_out(sess, relay, now_ms)
+}

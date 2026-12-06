@@ -1,0 +1,204 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "websprit/lunacast/cascade"
+
+import {
+  "moonbitlang/async/socket",
+  "moonbitlang/core/debug",
+  "moonbitstack/moonquic/conn",
+  "websprit/lunacast/cid",
+  "websprit/lunacast/driver",
+  "websprit/lunacast/loc",
+  "websprit/lunacast/moqt/session",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/relay",
+}
+
+// Values
+pub fn build_mesh_quic_server_config(bind_addr~ : String, node_id~ : UInt16, worker_slot~ : Byte, cid_secret~ : @cid.CidSecret, local_cert~ : @driver.ServerCert, trusted_peer_certs~ : ArrayView[Bytes]) -> @driver.QuicServerConfig raise
+
+pub fn build_mesh_setup_options(UInt16, Byte) -> Array[@wire.KeyValuePair]
+
+pub fn decode_loop_header(BytesView) -> LoopHeader raise CascadeError
+
+pub fn decode_track_name_body(BytesView) -> @wire.FullTrackName raise CascadeError
+
+pub fn encode_loop_frame(LoopHeader, BytesView, BytesView) -> Bytes raise CascadeError
+
+pub fn encode_loop_header_into(FixedArray[Byte], LoopHeader) -> Unit
+
+pub fn encode_object_to_loop_frames(UInt32, @relay.FastObjectRef, Array[Bytes]) -> Unit raise CascadeError
+
+pub fn encode_track_name_body(@wire.FullTrackName) -> Bytes raise CascadeError
+
+pub let loop_flag_datagram : Byte
+
+pub let loop_flag_default_prio : Byte
+
+pub let loop_flag_first_piece : Byte
+
+pub let loop_flag_large_total : Byte
+
+pub let loop_flag_last_piece : Byte
+
+pub let loop_flag_sg_eog : Byte
+
+pub let loop_flag_sg_first_obj : Byte
+
+pub let loop_header_bytes : Int32
+
+pub let loop_op_auth_accept : Byte
+
+pub let loop_op_auth_challenge : Byte
+
+pub let loop_op_auth_response : Byte
+
+pub let loop_op_drain_goaway : Byte
+
+pub let loop_op_object_slice : Byte
+
+pub let loop_op_ping : Byte
+
+pub let loop_op_pub_ns : Byte
+
+pub let loop_op_sub_track : Byte
+
+pub let loop_op_subgroup_fin : Byte
+
+pub let loop_op_subgroup_reset : Byte
+
+pub let loop_op_unpub_ns : Byte
+
+pub let loop_op_unsub_track : Byte
+
+pub fn pack_loc_flags16(@loc.LocFastMeta) -> UInt16
+
+pub fn parse_mesh_setup_options(ArrayView[@wire.KeyValuePair]) -> (UInt16, Byte)?
+
+pub async fn perform_loop_client_handshake(@socket.Tcp, Byte, BytesView, timeout_ms? : Int32) -> Byte
+
+pub async fn perform_loop_server_handshake(@socket.Tcp, Byte, BytesView, timeout_ms? : Int32) -> Byte
+
+pub async fn read_loop_frame(@socket.Tcp) -> (LoopHeader, Bytes, Bytes)
+
+pub let setup_opt_hop_count : UInt64
+
+pub let setup_opt_origin_node : UInt64
+
+pub fn unpack_loc_flags16(UInt16) -> @loc.LocFastMeta
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror CascadeError {
+  InvalidHeader(String)
+  HandshakeFailed(String)
+  IoClosed(String)
+  ProtocolError(String)
+}
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct CidRouterStats {
+  mut routed_packets : UInt64
+  mut initial_packets : UInt64
+  mut return_packets : UInt64
+  mut dropped_invalid : UInt64
+  mut dropped_draining_initial : UInt64
+  mut dropped_dead_worker : UInt64
+  mut dropped_untrusted_return : UInt64
+}
+pub fn CidRouterStats::new() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LoopHeader {
+  op : Byte
+  flags : Byte
+  track_slot : UInt32
+  group_id : UInt64
+  subgroup_id : UInt32
+  object_id : UInt32
+  priority : Byte
+  status_byte : Byte
+  loc_flags16 : UInt16
+  props_len : UInt16
+  payload_len : UInt16
+}
+
+pub struct LoopPullTable {
+  entries : Array[(@wire.FullTrackName, Byte, UInt32, Int32)]
+  max_entries : Int32
+  mut next_slot : UInt32
+}
+pub fn LoopPullTable::acquire(Self, @wire.FullTrackName, Byte) -> (UInt32, Bool)?
+pub fn LoopPullTable::clear_worker(Self, Byte) -> Array[UInt32]
+pub fn LoopPullTable::find_track_by_slot(Self, UInt32) -> @wire.FullTrackName?
+pub fn LoopPullTable::new(max_entries? : Int32) -> Self
+pub fn LoopPullTable::release(Self, @wire.FullTrackName, owner_worker? : Byte) -> (Byte, UInt32)?
+
+pub struct LoopRxStreamTracker {
+  // private fields
+}
+pub fn LoopRxStreamTracker::clear_subgroup(Self, UInt32, UInt64, UInt32) -> Unit
+pub fn LoopRxStreamTracker::clear_track(Self, UInt32) -> Unit
+pub fn LoopRxStreamTracker::decode_to_fast_object(Self, @relay.TrackId, LoopHeader, Bytes, Bytes, UInt64) -> @relay.FastObjectRef raise CascadeError
+pub fn LoopRxStreamTracker::new() -> Self
+
+pub struct MeshPullTable {
+  entries : Array[(UInt16, @wire.FullTrackName, UInt64, Int32)]
+  max_entries : Int32
+}
+pub fn MeshPullTable::acquire(Self, UInt16, @wire.FullTrackName, () -> UInt64) -> (UInt64, Bool)?
+pub fn MeshPullTable::force_remove(Self, UInt16, @wire.FullTrackName) -> UInt64?
+pub fn MeshPullTable::new(max_entries? : Int32) -> Self
+pub fn MeshPullTable::release(Self, UInt16, @wire.FullTrackName) -> UInt64?
+
+pub struct MeshQuicClient {
+  local_node : UInt16
+  remote_addr : @socket.Addr
+  quic_cli : @conn.Client
+  moqt : @session.MoqtSession
+  pull_table : MeshPullTable
+  mut next_bidi_sid : UInt64
+  mut ctrl_sid : UInt64?
+  mut setup_sent : Bool
+  mut peer_node_id : UInt16
+  local_hop_count : Byte
+  mut established : Bool
+  mut closed : Bool
+  // private fields
+}
+pub fn MeshQuicClient::connect(local_node~ : UInt16, hop_count? : Byte, remote_endpoint~ : String, local_cert~ : @driver.ServerCert, trusted_peer_certs~ : ArrayView[Bytes], server_name? : String) -> Self raise
+pub fn MeshQuicClient::fail_all_pulls(Self, @relay.RelayEngine, @relay.PeerId, on_sub_error? : (@wire.FullTrackName, UInt64, String) -> Unit, on_pub_done? : (@wire.FullTrackName, UInt64) -> Unit) -> Unit
+pub fn MeshQuicClient::is_closed(Self) -> Bool
+pub fn MeshQuicClient::is_established(Self) -> Bool
+pub fn MeshQuicClient::peer_node_id(Self) -> UInt16
+pub fn MeshQuicClient::step(Self, @relay.RelayEngine, @relay.PeerId, Int64, on_sub_ok? : (@wire.FullTrackName, UInt64, @wire.Location?) -> Unit, on_sub_error? : (@wire.FullTrackName, UInt64, String) -> Unit, on_pub_done? : (@wire.FullTrackName, UInt64) -> Unit, on_ingested? : (@wire.FullTrackName, @relay.FastObjectRef) -> Unit) -> Unit
+pub fn MeshQuicClient::subscribe_track(Self, UInt16, @wire.FullTrackName) -> Bool
+pub fn MeshQuicClient::unsubscribe_track(Self, UInt16, @wire.FullTrackName, @relay.RelayEngine, @relay.PeerId) -> Bool
+
+pub struct PureCidRouter {
+  local_node : UInt16
+  mut secret : @cid.CidSecret
+  mut prev_secret : @cid.CidSecret?
+  proxy_auth_key : Bytes
+  worker_addrs : Array[@socket.Addr]
+  worker_alive : FixedArray[Bool]
+  mut affinity_cursor : Int32
+  mut rr_cursor : Int32
+  mut draining : Bool
+  stats : CidRouterStats
+  // private fields
+}
+pub fn PureCidRouter::classify_client_packet(Self, BytesView, @socket.Addr) -> @socket.Addr?
+pub fn PureCidRouter::is_draining(Self) -> Bool
+pub fn PureCidRouter::is_trusted_worker_addr(Self, @socket.Addr) -> Bool
+pub fn PureCidRouter::new(local_node~ : UInt16, secret~ : @cid.CidSecret, worker_addrs~ : Array[@socket.Addr], prev_secret? : @cid.CidSecret, proxy_auth_key? : Bytes) -> Self
+pub fn PureCidRouter::rotate_secret(Self, @cid.CidSecret) -> Unit
+pub async fn PureCidRouter::run(Self, public_bind_addr~ : String, return_bind_addr? : String, on_ready? : (@socket.Addr, @socket.Addr) -> Unit, should_stop? : () -> Bool) -> Unit
+pub fn PureCidRouter::set_draining(Self, Bool) -> Unit
+pub fn PureCidRouter::set_worker_alive(Self, Byte, Bool) -> Unit
+pub fn PureCidRouter::stats(Self) -> CidRouterStats
+pub fn PureCidRouter::update_worker_addr(Self, Byte, @socket.Addr) -> Unit
+
+// Type aliases
+
+// Traits

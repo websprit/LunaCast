@@ -1,6 +1,0 @@
-import {
-  "moonbitlang/core/json",
-  "websprit/lunacast/src/moqt/wire",
-}
-
-supported_targets = "all"

@@ -1,0 +1,14 @@
+import {
+  "moonbitlang/async",
+  "moonbitlang/async/socket",
+  "moonbitstack/moonquic/conn",
+  "websprit/lunacast/cid",
+  "websprit/lunacast/cluster",
+  "websprit/lunacast/driver",
+  "websprit/lunacast/loc",
+  "websprit/lunacast/moqt/session",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/relay",
+}
+
+supported_targets = "native"

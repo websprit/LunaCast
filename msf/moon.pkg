@@ -1,0 +1,6 @@
+import {
+  "moonbitlang/core/json",
+  "websprit/lunacast/moqt/wire",
+}
+
+supported_targets = "all"

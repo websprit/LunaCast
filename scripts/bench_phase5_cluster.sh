@@ -11,10 +11,10 @@ fi
 echo "Moon: $(moon version)"
 
 moon build --release --target native cmd/lunacast
-moon build --release --target native cmd/lunacast_bench
+moon build --release --target native bench/lunacast_bench
 
 LUNACAST="_build/native/release/build/cmd/lunacast/lunacast.exe"
-BENCH="_build/native/release/build/cmd/lunacast_bench/lunacast_bench.exe"
+BENCH="_build/native/release/build/bench/lunacast_bench/lunacast_bench.exe"
 
 SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 SEED="7777777777777777777777777777777777777777777777777777777777777777"

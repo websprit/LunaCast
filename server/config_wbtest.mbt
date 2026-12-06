@@ -1,0 +1,107 @@
+///|
+/// White-box unit tests for `server/config.mbt` internal parsers, bounds validation, and KDF isolation.
+
+///|
+test "parse_u32_simple validates digits and Int32 upper bound" {
+  assert_eq(parse_u32_simple("0"[:]), Some(0))
+  assert_eq(parse_u32_simple("42"[:]), Some(42))
+  assert_eq(parse_u32_simple("2147483647"[:]), Some(2_147_483_647))
+  assert_eq(parse_u32_simple("2147483648"[:]), None)
+  assert_eq(parse_u32_simple("99999999999"[:]), None)
+  assert_eq(parse_u32_simple(""[:]), None)
+  assert_eq(parse_u32_simple("-1"[:]), None)
+  assert_eq(parse_u32_simple("12a3"[:]), None)
+}
+
+///|
+test "split_csv ignores empty segments and preserves order" {
+  assert_eq(split_csv(""[:]), [])
+  assert_eq(split_csv(",,,"[:]), [])
+  assert_eq(split_csv("a,b,c"[:]), ["a", "b", "c"])
+  assert_eq(split_csv(",alpha,,beta,"[:]), ["alpha", "beta"])
+}
+
+///|
+test "parse_sibling_loops parses valid slots and rejects malformed entries" {
+  match parse_sibling_loops("0@127.0.0.1:9000,255@[::1]:9001"[:]) {
+    Ok(items) => {
+      assert_eq(items.length(), 2)
+      assert_eq(items[0], (b'\x00', "127.0.0.1:9000"))
+      assert_eq(items[1], (b'\xFF', "[::1]:9001"))
+    }
+    Err(msg) => fail("unexpected error: \{msg}")
+  }
+  assert_true(parse_sibling_loops("bad-no-at"[:]) is Err(_))
+  assert_true(parse_sibling_loops("@127.0.0.1:9000"[:]) is Err(_))
+  assert_true(parse_sibling_loops("0@"[:]) is Err(_))
+  assert_true(parse_sibling_loops("256@127.0.0.1:9000"[:]) is Err(_))
+  assert_true(parse_sibling_loops("x@127.0.0.1:9000"[:]) is Err(_))
+}
+
+///|
+test "hex codec roundtrips mixed case and rejects invalid inputs" {
+  let raw = b"\x00\x0a\x5b\xde\xff"
+  let enc = encode_hex_bytes(raw[:])
+  assert_eq(enc, "000a5bdeff")
+  assert_eq(decode_hex_bytes("000A5bDeFF"[:]), Some(raw))
+  assert_eq(decode_hex_bytes(""[:]), None)
+  assert_eq(decode_hex_bytes("abc"[:]), None)
+  assert_eq(decode_hex_bytes("zz"[:]), None)
+  assert_eq(decode_hex_bytes("0g"[:]), None)
+}
+
+///|
+test "parse_cli_args enforces bounds and couples allowed-origins to require-origin" {
+  // Supplying `--allowed-origins` without `--require-origin` automatically enables origin enforcement.
+  match
+    parse_cli_args(["--allowed-origins=https://a.example,https://b.example"][:]) {
+    Ok(cfg) => {
+      assert_eq(cfg.allowed_origins, ["https://a.example", "https://b.example"])
+      assert_true(cfg.require_origin)
+    }
+    Err(msg) => fail("unexpected error: \{msg}")
+  }
+  // Explicit `--require-origin=false` overrides the automatic default.
+  match
+    parse_cli_args(
+      ["--allowed-origins=https://a.example", "--require-origin=false"][:],
+    ) {
+    Ok(cfg) => assert_false(cfg.require_origin)
+    Err(msg) => fail("unexpected error: \{msg}")
+  }
+  // Reject invalid bounds, secrets, and unknown flags.
+  assert_true(parse_cli_args(["--node-id=0"][:]) is Err(_))
+  assert_true(parse_cli_args(["--node-id=65536"][:]) is Err(_))
+  assert_true(parse_cli_args(["--workers=0"][:]) is Err(_))
+  assert_true(parse_cli_args(["--workers=257"][:]) is Err(_))
+  assert_true(parse_cli_args(["--worker-slot=256"][:]) is Err(_))
+  assert_true(parse_cli_args(["--drain-grace-ms=300001"][:]) is Err(_))
+  assert_true(parse_cli_args(["--cluster-secret=00112233"][:]) is Err(_))
+  assert_true(parse_cli_args(["--cert-seed=00112233"][:]) is Err(_))
+  assert_true(parse_cli_args(["--role=bogus"][:]) is Err(_))
+  assert_true(parse_cli_args(["--dispatch=bogus"][:]) is Err(_))
+  assert_true(parse_cli_args(["--cluster=bogus"][:]) is Err(_))
+  assert_true(parse_cli_args(["--unknown-flag=1"][:]) is Err(_))
+  assert_true(parse_cli_args(["--missing-equals"][:]) is Err(_))
+}
+
+///|
+test "domain-separated KDF derives distinct CID, proxy, public-cert, and mesh-cert keys" {
+  let secret = Bytes::make(32, b'\x42')
+  let cid_sec = cid_secret_from_cluster_secret(secret[:])
+  let proxy_key = proxy_auth_key_from_cluster_secret(secret[:])
+  assert_eq(proxy_key.length(), 32)
+  // First 8 bytes of proxy key MUST differ from the 64-bit CID secret key.
+  let mut proxy_hi = 0UL
+  for i = 0; i < 8; i = i + 1 {
+    proxy_hi = (proxy_hi << 8) | proxy_key.unsafe_get(i).to_uint64()
+  }
+  assert_true(proxy_hi != cid_sec.key)
+
+  let base = LunaCastConfig::default()
+  let cfg : LunaCastConfig = { ..base, cert_seed: secret, }
+  let pub_cert = derive_public_cert(cfg)
+  let mesh_cert = derive_mesh_cert(cfg)
+  assert_true(pub_cert.cert_der != mesh_cert.cert_der)
+  assert_true(pub_cert.sha256_hex != mesh_cert.sha256_hex)
+}

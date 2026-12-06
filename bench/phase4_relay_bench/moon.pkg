@@ -1,0 +1,13 @@
+import {
+  "moonbitlang/core/bench",
+  "moonbitlang/core/env",
+  "websprit/lunacast/webtransport_h3",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/moqt/session",
+  "websprit/lunacast/loc",
+  "websprit/lunacast/relay",
+}
+
+pkgtype(kind: "executable")
+
+supported_targets = "native"
