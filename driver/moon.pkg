@@ -10,6 +10,7 @@ import {
   "moonbitstack/moontls/record",
   "moonbitstack/moontls/tls",
   "moonbitstack/moonquic/conn",
+  "moonbitstack/moonquic/frame",
   "websprit/lunacast/cid",
 }
 

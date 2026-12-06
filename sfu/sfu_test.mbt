@@ -117,6 +117,15 @@ test "SFU Dynacast enforces 0ms wakeup, exponential keyframe seeding, 4s pause d
   assert_true(dc.tick(18_999UL).is_empty())
   assert_eq(dc.tick(19_000UL), [PauseUpstream(track=hd)])
   assert_true(dc.is_paused(hd))
+
+  // Newly published zero-viewer rendition (`on_track_published` with count=0) MUST start unpaused
+  // and emit `PauseUpstream` after the 4s debounce even if no viewer ever subscribed!
+  let sd = mk_tr([b"room", b"r1", b"alice"], b"video_sd")
+  assert_true(dc.on_track_published(sd, 0, 20_000UL).is_empty())
+  assert_false(dc.is_paused(sd))
+  assert_true(dc.tick(23_999UL).is_empty())
+  assert_eq(dc.tick(24_000UL), [PauseUpstream(track=sd)])
+  assert_true(dc.is_paused(sd))
 }
 
 ///|
@@ -502,4 +511,130 @@ test "SimulcastSwitcher: has_pending_track, watched_tracks, group_count, and on_
   ignore(sw.remove_group("cam", dc, 350UL))
   assert_eq(sw.group_count(), 0)
   assert_true(sw.watched_tracks().is_empty())
+}
+
+///|
+test "SFU RoomManager isolates H.264/H.265 altGroups, preserves monotonic catalog group_id across recreate, and enforces screen/share bounds" {
+  let rm = @sfu.RoomManager::new()
+  let full_caps : @sfu.ParticipantCapabilities = {
+    can_publish_sources: [],
+    hidden: false,
+    recorder: false,
+    is_admin: false,
+  }
+
+  ignore(
+    rm.auto_register_published_track(
+      "hd", "alice", "video-360p", full_caps, 100UL,
+    ),
+  )
+  ignore(
+    rm.auto_register_published_track(
+      "hd", "alice", "video-1080p", full_caps, 110UL,
+    ),
+  )
+  ignore(
+    rm.auto_register_published_track(
+      "hd", "alice", "video-360p-h265", full_caps, 115UL,
+    ),
+  )
+  ignore(
+    rm.auto_register_published_track(
+      "hd", "alice", "video-720p-h265", full_caps, 120UL,
+    ),
+  )
+  let last_upd = rm.auto_register_published_track(
+    "hd", "alice", "screen-1080p", full_caps, 130UL,
+  )
+
+  // H.264 camera tracks (`altGroup=1`) MUST be isolated from H.265 camera tracks (`altGroup=11`)!
+  match rm.resolve_alt_group_layers("hd", "alice", "video-1080p") {
+    Some((ag_h264, layers)) => {
+      assert_eq(ag_h264, "room/hd/alice#alt1")
+      assert_eq(layers.length(), 2)
+      assert_eq(layers[0].layer_id, "video-360p")
+      assert_eq(layers[1].layer_id, "video-1080p")
+    }
+    None => fail("expected H.264 camera simulcast altGroup layers")
+  }
+  match rm.resolve_alt_group_layers("hd", "alice", "video-720p-h265") {
+    Some((ag_hevc, layers)) => {
+      assert_eq(ag_hevc, "room/hd/alice#alt11")
+      assert_eq(layers.length(), 2)
+      assert_eq(layers[0].layer_id, "video-360p-h265")
+      assert_eq(layers[1].layer_id, "video-720p-h265")
+    }
+    None => fail("expected H.265 camera simulcast altGroup layers")
+  }
+  assert_true(
+    rm.resolve_alt_group_layers("hd", "alice", "screen-1080p") is None,
+  )
+
+  guard last_upd is Some(upd) else { fail("expected catalog publish update") }
+  let prev_gid = upd.group_id
+  let doc = try! @msf.decode_catalog_bytes(upd.snapshot_json[:])
+  guard doc is Independent(cat) else {
+    fail("expected independent catalog snapshot")
+  }
+  let codecs : Map[String, String] = Map([])
+  for tr in cat.tracks() {
+    if tr.get_string("codec") is Some(c) {
+      codecs[tr.name()] = c
+    }
+  }
+  assert_eq(codecs.get("video-360p"), Some("avc1.42001f"))
+  assert_eq(codecs.get("video-1080p"), Some("avc1.420028"))
+  assert_eq(codecs.get("video-720p-h265"), Some("hev1.1.6.L120.B0"))
+  assert_eq(codecs.get("screen-1080p"), Some("avc1.420028"))
+
+  // Empty-room destroy + recreate MUST strictly advance `group_id` above `prev_gid`!
+  let leave_upd = rm.remove_participant("hd", "alice", 200UL).unwrap()
+  assert_true(leave_upd.group_id > prev_gid)
+  let rejoin_upd = rm
+    .auto_register_published_track(
+      "hd", "alice", "video-720p", full_caps, 250UL,
+    )
+    .unwrap()
+  assert_true(rejoin_upd.group_id > leave_upd.group_id)
+
+  // `can_publish_sources` MUST block `screen`/`share` under `camera` only, and allow `screen` under `screen`!
+  let cam_only : @sfu.ParticipantCapabilities = {
+    can_publish_sources: ["camera"],
+    hidden: false,
+    recorder: false,
+    is_admin: false,
+  }
+  assert_true(
+    rm.auto_register_published_track(
+      "hd", "bob", "screen-1080p", cam_only, 300UL,
+    )
+    is None,
+  )
+  assert_true(
+    rm.auto_register_published_track("hd", "bob", "desk-share", cam_only, 305UL)
+    is None,
+  )
+  assert_true(
+    rm.auto_register_published_track("hd", "bob", "video-720p", cam_only, 310UL)
+    is Some(_),
+  )
+
+  let screen_only : @sfu.ParticipantCapabilities = {
+    can_publish_sources: ["screen"],
+    hidden: false,
+    recorder: false,
+    is_admin: false,
+  }
+  assert_true(
+    rm.auto_register_published_track(
+      "hd", "carol", "video-720p", screen_only, 320UL,
+    )
+    is None,
+  )
+  assert_true(
+    rm.auto_register_published_track(
+      "hd", "carol", "screen-1080p", screen_only, 325UL,
+    )
+    is Some(_),
+  )
 }

@@ -414,3 +414,601 @@ test "Batch 2B: LunaClient enforces §8.8 Auth Alias confirmation, emits DELETE 
   assert_eq(cli.active_data_streams(), 0)
   assert_eq(cli.rx_partial_buffered_bytes(), 0)
 }
+
+///|
+test "Wasm SDK: unpublish_track emits PUBLISH_DONE+FIN and unsubscribe_track cancels subscription cleanly" {
+  let cli = @wasm_sdk.LunaClient::new(transport=WebTransport)
+  let srv = @session.MoqtSession::new(Server, transport=WebTransport)
+  let cli_setup = try! cli.start_handshake()
+  ignore(cli.take_actions())
+  srv.on_uni_stream_data(2UL, cli_setup[:], false, _ => ())
+  let srv_setup = try! srv.build_setup()
+  cli.on_uni_data(3UL, srv_setup[:], false)
+  ignore(cli.take_actions())
+  ignore(cli.take_events())
+
+  // Publish `screen` track and accept on server.
+  let screen_tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"meet1", b"alice"], },
+    name: b"screen",
+  }
+  let pub_sid = cli.publish_track(screen_tr, 7UL).unwrap()
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == pub_sid {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  for ev in srv.take_events() {
+    if ev is RequestReceived(stream_id~, ..) {
+      assert_true(srv.respond_ok(stream_id))
+    }
+  }
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  assert_true(cli.take_events().contains(PublishAccepted(stream_id=pub_sid)))
+
+  // Unpublish `screen` -> MUST emit `WriteStream(fin=true)` carrying `PUBLISH_DONE`!
+  assert_true(cli.unpublish_track(pub_sid))
+  let mut saw_pub_done_fin = false
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == pub_sid && fin {
+      saw_pub_done_fin = true
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  assert_true(saw_pub_done_fin)
+  let mut srv_saw_done = false
+  for ev in srv.take_events() {
+    if ev is StreamMessage(stream_id~, msg=@wire.ControlMsg::PublishDone(..)) &&
+      stream_id == pub_sid {
+      srv_saw_done = true
+    }
+  }
+  assert_true(srv_saw_done)
+
+  // Subscribe then unsubscribe -> MUST emit `ResetStream` on client bidi stream!
+  let sub_sid = cli.subscribe_track(screen_tr).unwrap()
+  ignore(cli.take_actions())
+  assert_true(cli.unsubscribe_track(sub_sid))
+  let mut saw_reset = false
+  for a in cli.take_actions() {
+    if a is ResetStream(stream_id~, ..) && stream_id == sub_sid {
+      saw_reset = true
+    }
+  }
+  assert_true(saw_reset)
+}
+
+///|
+test "LunaClient ignores stale out-of-order MSF catalog snapshots from older QUIC groups" {
+  let cli = @wasm_sdk.LunaClient::new(transport=WebTransport)
+  let srv = @session.MoqtSession::new(Server, transport=WebTransport)
+  let cli_setup = try! cli.start_handshake()
+  ignore(cli.take_actions())
+  srv.on_uni_stream_data(2UL, cli_setup[:], false, _ => ())
+  let srv_setup = try! srv.build_setup()
+  cli.on_uni_data(3UL, srv_setup[:], false)
+  ignore(cli.take_actions())
+  ignore(cli.take_events())
+
+  let cat_sid = cli.subscribe_room_catalog(b"meet1").unwrap()
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == cat_sid {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  assert_true(srv.respond_subscribe_ok(cat_sid, 99UL))
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  ignore(cli.take_events())
+
+  let mk_cat_stream = fn(
+    group_id : UInt64,
+    tracks : Array[@msf.MsfTrack],
+  ) -> Bytes {
+    let cat = try! @msf.MsfCatalog::new(
+      tracks,
+      generated_at_ms=group_id.reinterpret_as_int64(),
+    )
+    let payload = @msf.encode_catalog_bytes(Independent(cat), gzip=false)
+    let hdr : @wire.SubgroupHeader = {
+      has_properties: false,
+      subgroup_id_mode: @wire.Zero,
+      end_of_group: true,
+      default_priority: false,
+      first_object: true,
+      track_alias: 99UL,
+      group_id,
+      subgroup_id: 0UL,
+      priority: b'\x10',
+    }
+    let out = Buffer(capacity=64 + payload.length())
+    @wire.encode_subgroup_header(out, hdr)
+    let sw = @wire.SubgroupWriter::new(hdr)
+    try! sw.write_object(out, 0UL, b""[:], payload[:])
+    out.to_bytes()
+  }
+
+  let tr_vid = try! @msf.MsfTrack::video(
+    "video-720p",
+    codec="avc1.420028",
+    bitrate=1_200_000L,
+    framerate=24.0,
+    track_ns="room/meet1/bob",
+    width=1280L,
+    height=720L,
+  )
+  let tr_aud = try! @msf.MsfTrack::audio(
+    "audio",
+    codec="opus",
+    bitrate=48_000L,
+    samplerate=48_000L,
+    channel_config="1",
+    track_ns="room/meet1/bob",
+  )
+
+  // Newer group 6 (2 tracks) arrives first.
+  cli.on_uni_data(7UL, mk_cat_stream(6UL, [tr_vid, tr_aud])[:], true)
+  let evs6 = cli.take_events()
+  assert_eq(evs6.length(), 1)
+  guard evs6[0] is CatalogUpdated(tracks6) else {
+    fail("expected CatalogUpdated")
+  }
+  assert_eq(tracks6.length(), 2)
+
+  // Stale out-of-order group 4 (1 track, missing audio) arrives later -> MUST be ignored!
+  cli.on_uni_data(11UL, mk_cat_stream(4UL, [tr_vid])[:], true)
+  assert_true(cli.take_events().is_empty())
+
+  // Newer group 7 (empty after leave) advances normally!
+  cli.on_uni_data(15UL, mk_cat_stream(7UL, [])[:], true)
+  let evs7 = cli.take_events()
+  assert_eq(evs7.length(), 1)
+  guard evs7[0] is CatalogUpdated(tracks7) else {
+    fail("expected CatalogUpdated")
+  }
+  assert_true(tracks7.is_empty())
+}
+
+///|
+test "LunaClient handles 1-RTT unpublish before REQUEST_OK, tracks exact PUBLISH_DONE stream_count, and acks >8 REQUEST_UPDATEs" {
+  let cli = @wasm_sdk.LunaClient::new(transport=WebTransport)
+  let srv = @session.MoqtSession::new(Server, transport=WebTransport)
+  let cli_setup = try! cli.start_handshake()
+  ignore(cli.take_actions())
+  srv.on_uni_stream_data(2UL, cli_setup[:], false, _ => ())
+  let srv_setup = try! srv.build_setup()
+  cli.on_uni_data(3UL, srv_setup[:], false)
+  ignore(cli.take_actions())
+  ignore(cli.take_events())
+
+  // 1. 1-RTT unpublish BEFORE server `REQUEST_OK` arrives MUST fall back to `ResetStream`!
+  let scr_tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"m1", b"alice"], },
+    name: b"screen",
+  }
+  let early_sid = cli.publish_track(scr_tr, 10UL).unwrap()
+  ignore(cli.take_actions())
+  assert_true(cli.unpublish_track(early_sid))
+  let mut saw_early_reset = false
+  for a in cli.take_actions() {
+    if a is ResetStream(stream_id~, ..) && stream_id == early_sid {
+      saw_early_reset = true
+    }
+  }
+  assert_true(saw_early_reset)
+
+  // 2. Accepted publish track acks >8 server `REQUEST_UPDATE`s and reports exact `stream_count=3`.
+  let cam_tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"m1", b"alice"], },
+    name: b"video-720p",
+  }
+  let pub_sid = cli.publish_track(cam_tr, 11UL).unwrap()
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == pub_sid {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  for ev in srv.take_events() {
+    if ev is RequestReceived(stream_id~, ..) {
+      assert_true(srv.respond_ok(stream_id))
+    }
+  }
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  ignore(cli.take_events())
+
+  // Server sends 12 `REQUEST_UPDATE`s (> MAX_REQUEST_UPDATES = 8); client MUST ack every one!
+  for step = 0; step < 12; step = step + 1 {
+    let paused_byte : Byte = if step % 2 == 0 { b'\x00' } else { b'\x01' }
+    let upd_rid = srv.send_request_update(pub_sid, [
+      { ptype: @wire.param_paused, value: @wire.U8(paused_byte), },
+    ])
+    assert_true(upd_rid is Some(_))
+    for a in srv.take_actions() {
+      if a is WriteStream(sid, data, fin) {
+        cli.on_bidi_data(sid, data[:], fin)
+      }
+    }
+    for ca in cli.take_actions() {
+      if ca is WriteStream(stream_id~, data~, fin~) {
+        srv.on_bidi_stream_data(stream_id, data[:], fin)
+      }
+    }
+    ignore(srv.take_events())
+  }
+
+  // Emit 3 media Subgroup streams on `track_alias=11`, then `unpublish_track` -> `stream_count == 3UL`!
+  for g = 1UL; g <= 3UL; g = g + 1UL {
+    ignore(
+      try! cli.publish_loc_frame(11UL, g, 0UL, b"idr"[:], is_keyframe=true),
+    )
+  }
+  ignore(cli.take_actions())
+  assert_true(cli.unpublish_track(pub_sid))
+  for ca in cli.take_actions() {
+    if ca is WriteStream(stream_id~, data~, fin~) && stream_id == pub_sid {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  let mut observed_sc : UInt64? = None
+  for ev in srv.take_events() {
+    if ev
+      is StreamMessage(
+        stream_id~,
+        msg=@wire.ControlMsg::PublishDone(stream_count~, ..),
+      ) &&
+      stream_id == pub_sid {
+      observed_sc = Some(stream_count)
+    }
+  }
+  assert_eq(observed_sc, Some(3UL))
+}
+
+///|
+test "Round 2: LunaClient separates TrackEnded from RequestRejected, isolates per-publisher SlewClock, and gates post-unpublish/rejected frames" {
+  let cli = @wasm_sdk.LunaClient::new(
+    transport=WebTransport,
+    target_buffer_ms=60L,
+  )
+  let srv = @session.MoqtSession::new(Server, transport=WebTransport)
+  let cli_setup = try! cli.start_handshake()
+  ignore(cli.take_actions())
+  srv.on_uni_stream_data(2UL, cli_setup[:], false, _ => ())
+  let srv_setup = try! srv.build_setup()
+  cli.on_uni_data(3UL, srv_setup[:], false)
+  ignore(cli.take_actions())
+  ignore(cli.take_events())
+
+  // 1. `REQUEST_ERROR(TIMEOUT = 2)` -> `RequestRejected(code=2)`, whereas `PUBLISH_DONE(TRACK_ENDED = 2)` -> `TrackEnded(status_code=2)`!
+  let cat_tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"lunacast", b"v1", b"room", b"r2"], },
+    name: b"catalog",
+  }
+  let timeout_sid = cli.subscribe_track(cat_tr).unwrap()
+  let alice_aud_tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"r2", b"alice"], },
+    name: b"audio",
+  }
+  let bob_vid_tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"r2", b"bob"], },
+    name: b"video-720p",
+  }
+  let sub_alice = cli.subscribe_track(alice_aud_tr).unwrap()
+  let sub_bob = cli.subscribe_track(bob_vid_tr).unwrap()
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  ignore(srv.take_events())
+  assert_true(
+    srv.respond_error(timeout_sid, @wire.req_err_timeout, reason=b"timed out"),
+  )
+  assert_true(srv.respond_subscribe_ok(sub_alice, 31UL))
+  assert_true(srv.respond_subscribe_ok(sub_bob, 32UL))
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  let init_evs = cli.take_events()
+  assert_true(
+    init_evs.contains(
+      RequestRejected(
+        stream_id=timeout_sid,
+        code=@wire.req_err_timeout,
+        reason=b"timed out",
+      ),
+    ),
+  )
+
+  // 2. Per-publisher `SharedSyncPlayhead` isolation:
+  // Alice's audio clock is at 100s (`100_000_000us`), Bob's video clock is at 5s (`5_000_000us`).
+  // Bob's delta frame MUST NOT be dropped as `DropLate` due to Alice's clock offset!
+  let mk_loc_uni = fn(
+    alias_id : UInt64,
+    gid : UInt64,
+    oid : UInt64,
+    ts_us : UInt64,
+    is_kf : Bool,
+    is_aud : Bool,
+  ) -> Bytes {
+    let tmp = @wasm_sdk.LunaClient::new()
+    if is_aud {
+      try! tmp.publish_loc_frame(
+        alias_id,
+        gid,
+        oid,
+        b"opus"[:],
+        timestamp_us=ts_us,
+        is_keyframe=true,
+        audio_level_dbov=b'\x20',
+      )
+    } else {
+      try! tmp.publish_loc_frame(
+        alias_id,
+        gid,
+        oid,
+        b"h264"[:],
+        timestamp_us=ts_us,
+        is_keyframe=is_kf,
+      )
+    }
+  }
+  cli.on_uni_data(
+    7UL,
+    mk_loc_uni(31UL, 1UL, 0UL, 100_000_000UL, true, true)[:],
+    true,
+    now_local_us=10_000_000L,
+  )
+  cli.on_uni_data(
+    11UL,
+    mk_loc_uni(32UL, 1UL, 0UL, 5_000_000UL, true, false)[:],
+    true,
+    now_local_us=10_002_000L,
+  )
+  cli.on_uni_data(
+    15UL,
+    mk_loc_uni(32UL, 1UL, 1UL, 5_040_000UL, false, false)[:],
+    true,
+    now_local_us=10_042_000L,
+  )
+  let media_evs = cli.take_events()
+  let mut bob_delta_rendered = false
+  for ev in media_evs {
+    if ev is MediaFrame(f) && f.track == bob_vid_tr && !f.is_keyframe {
+      assert_true(f.schedule is RenderAt(..))
+      bob_delta_rendered = true
+    }
+  }
+  assert_true(bob_delta_rendered)
+
+  // Server gracefully ends Alice's subscription with `PUBLISH_DONE(TRACK_ENDED = 2)` -> `TrackEnded`!
+  assert_true(
+    srv.send_publish_done(
+      sub_alice,
+      @wire.pub_done_track_ended,
+      1UL,
+      reason=b"ended",
+    ),
+  )
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  let end_evs = cli.take_events()
+  assert_true(
+    end_evs.contains(
+      TrackEnded(
+        stream_id=sub_alice,
+        status_code=@wire.pub_done_track_ended,
+        reason=b"ended",
+      ),
+    ),
+  )
+
+  // 3. Rejected `PUBLISH` (e.g., unauthorized `screen`) MUST prevent `publish_loc_frame` from emitting orphan uni streams!
+  let scr_tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"r2", b"charlie"], },
+    name: b"screen",
+  }
+  let pub_sid = cli.publish_track(scr_tr, 55UL).unwrap()
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == pub_sid {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  ignore(srv.take_events())
+  assert_true(
+    srv.respond_error(pub_sid, @wire.req_err_unauthorized, reason=b"denied"),
+  )
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  ignore(cli.take_events())
+  ignore(cli.take_actions())
+  ignore(
+    try! cli.publish_loc_frame(
+      55UL,
+      1UL,
+      0UL,
+      b"orphan-idr"[:],
+      is_keyframe=true,
+    ),
+  )
+  assert_true(cli.take_actions().is_empty())
+}
+
+///|
+test "Round 4 regression: PublisherUpdateRequested (PAUSED + NEW_GROUP_REQUEST), subscription update RequestOk guard, and UTF-8 playhead isolation" {
+  let cli = @wasm_sdk.LunaClient::new()
+  let srv = @session.MoqtSession::new(Server, transport=WebTransport)
+  let cli_setup = try! cli.start_handshake()
+  ignore(cli.take_actions())
+  srv.on_uni_stream_data(2UL, cli_setup[:], false, _ => ())
+  cli.on_uni_data(3UL, try! srv.build_setup()[:], false)
+  ignore(srv.take_events())
+  ignore(cli.take_actions())
+  ignore(cli.take_events())
+
+  // 1. Publish a video track -> initial `RequestOk` emits `PublishAccepted` once.
+  let vid_tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"r4", b"alice"], },
+    name: b"video-720p",
+  }
+  let pub_sid = cli.publish_track(vid_tr, 10UL).unwrap()
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == pub_sid {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  ignore(srv.take_events())
+  assert_true(srv.respond_ok(pub_sid))
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  assert_eq(cli.take_events(), [PublishAccepted(stream_id=pub_sid)])
+
+  // 2. Server sends `REQUEST_UPDATE(PAUSED=0, NEW_GROUP_REQUEST=0)` -> `PublisherUpdateRequested`!
+  assert_true(
+    srv.send_request_update(pub_sid, [
+      { ptype: @wire.param_paused, value: @wire.U8(b'\x00'), },
+      { ptype: @wire.param_new_group_request, value: @wire.VarInt(0UL), },
+    ])
+    is Some(_),
+  )
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  assert_eq(cli.take_events(), [
+    PublisherUpdateRequested(
+      stream_id=pub_sid,
+      paused=Some(false),
+      request_keyframe=true,
+    ),
+  ])
+  ignore(cli.take_actions())
+
+  // 3. Subscription `update_subscription_pause` `RequestOk` MUST NOT emit a spurious `PublishAccepted`!
+  let sub_tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"r4", b"bob"], },
+    name: b"video-180p",
+  }
+  let sub_sid = cli.subscribe_track(sub_tr).unwrap()
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == sub_sid {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  ignore(srv.take_events())
+  assert_true(srv.respond_subscribe_ok(sub_sid, 22UL))
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  ignore(cli.take_events())
+  assert_true(cli.update_subscription_pause(sub_sid, true))
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) && stream_id == sub_sid {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  ignore(srv.take_events())
+  assert_true(srv.respond_ok(sub_sid))
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  assert_true(cli.take_events().is_empty())
+
+  // 4. Non-ASCII UTF-8 participant namespaces (`"张三"` vs `"李四"`) MUST isolate `SharedSyncPlayhead`!
+  let zs_aud : @wire.FullTrackName = {
+    track_ns: {
+      parts: [
+        b"room", b"\xe4\xbc\x9a\xe8\xae\xae1", b"\xe5\xbc\xa0\xe4\xb8\x89",
+      ],
+    },
+    name: b"audio",
+  }
+  let ls_vid : @wire.FullTrackName = {
+    track_ns: {
+      parts: [
+        b"room", b"\xe4\xbc\x9a\xe8\xae\xae1", b"\xe6\x9d\x8e\xe5\x9b\x9b",
+      ],
+    },
+    name: b"video-720p",
+  }
+  let s_zs = cli.subscribe_track(zs_aud).unwrap()
+  let s_ls = cli.subscribe_track(ls_vid).unwrap()
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  ignore(srv.take_events())
+  assert_true(srv.respond_subscribe_ok(s_zs, 41UL))
+  assert_true(srv.respond_subscribe_ok(s_ls, 42UL))
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  ignore(cli.take_events())
+
+  let tmp_pub = @wasm_sdk.LunaClient::new()
+  let zs_pkt = try! tmp_pub.publish_loc_frame(
+    41UL,
+    1UL,
+    0UL,
+    b"opus"[:],
+    timestamp_us=120_000_000UL,
+    is_keyframe=true,
+    audio_level_dbov=b'\x25',
+  )
+  let ls_kf = try! tmp_pub.publish_loc_frame(
+    42UL,
+    1UL,
+    0UL,
+    b"h264"[:],
+    timestamp_us=3_000_000UL,
+    is_keyframe=true,
+  )
+  let ls_delta = try! tmp_pub.publish_loc_frame(
+    42UL,
+    1UL,
+    1UL,
+    b"h264"[:],
+    timestamp_us=3_040_000UL,
+    is_keyframe=false,
+  )
+  cli.on_uni_data(7UL, zs_pkt[:], true, now_local_us=20_000_000L)
+  cli.on_uni_data(11UL, ls_kf[:], true, now_local_us=20_002_000L)
+  cli.on_uni_data(15UL, ls_delta[:], true, now_local_us=20_042_000L)
+  let mut saw_ls_delta_render = false
+  for ev in cli.take_events() {
+    if ev is MediaFrame(f) && f.track == ls_vid && !f.is_keyframe {
+      assert_true(f.schedule is RenderAt(..))
+      saw_ls_delta_render = true
+    }
+  }
+  assert_true(saw_ls_delta_render)
+}

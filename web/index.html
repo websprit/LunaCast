@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
   <title>LunaCast — MOQT draft-23 + WebTransport / WebCodecs Simulcast SFU</title>
   <style>
     :root {
@@ -22,6 +23,7 @@
     .row { display: flex; gap: 8px; margin-top: 14px; }
     button { flex: 1; padding: 9px 12px; border-radius: 8px; border: 0; cursor: pointer; font-weight: 600; background: var(--accent); color: #fff; }
     button.sec { background: #222c40; color: var(--fg); }
+    button:focus-visible, input:focus-visible, select:focus-visible, pre:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
     video, canvas { width: 100%; aspect-ratio: 16/9; background: #05070c; border-radius: 10px; border: 1px solid var(--border); }
     .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
@@ -63,8 +65,8 @@
       <label>Optional JWT Token (HS256 / EdDSA)</label>
       <input id="jwt" placeholder="leave empty in open dev mode" />
       <div class="row">
-        <button id="btnConnect">Join Room</button>
-        <button id="btnDisconnect" class="sec">Leave</button>
+        <button id="btnConnect" type="button">Join Room</button>
+        <button id="btnDisconnect" type="button" class="sec">Leave</button>
       </div>
       <div class="metrics">
         <div class="stat"><div class="k">Core</div><div id="mEngine" class="v">-</div></div>
@@ -75,7 +77,7 @@
         <div class="stat"><div class="k">Catalog</div><div id="mTracks" class="v">0</div></div>
       </div>
       <label style="margin-top:14px;">Room MSF Catalog &amp; Event Log</label>
-      <pre id="log"></pre>
+      <pre id="log" tabindex="0" role="region" aria-label="Session event log"></pre>
     </section>
 
     <section class="card">

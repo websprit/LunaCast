@@ -331,11 +331,12 @@ pub fn RelayEngine::register_publisher(
       prev_tid, peer, @wire.pub_done_track_ended, b"alias rebound", on_downstream,
     )
   }
-  if !pub_state.bind_rx_alias(
-      rx_alias,
-      tid,
-      self.config.max_published_tracks_per_peer,
-    ) {
+  let max_pub = if pub_state.is_internal {
+    self.config.max_tracks
+  } else {
+    self.config.max_published_tracks_per_peer
+  }
+  if !pub_state.bind_rx_alias(rx_alias, tid, max_pub) {
     self.maybe_gc_track(tid)
     return None
   }

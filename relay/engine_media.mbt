@@ -446,6 +446,16 @@ pub fn RelayEngine::poll_peer_next(
 }
 
 ///|
+/// Drain a queued 0-byte `ResetStream` for `peer` even while token-bucket rate-capped.
+pub fn RelayEngine::poll_peer_reset_only(
+  self : RelayEngine,
+  peer : PeerId,
+) -> PacerOp {
+  guard self.peers.get(peer.key) is Some(p) else { return Idle }
+  p.pacer.poll_reset_only()
+}
+
+///|
 /// Callback-based batch drain wrapper over `poll_peer_next`.
 pub fn RelayEngine::drain_peer(
   self : RelayEngine,

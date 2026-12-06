@@ -1,0 +1,509 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>LunaCast Meeting — MOQT draft-23 Browser Video Conference</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0a0f1a;
+      --surface: #121a2a;
+      --surface-2: #182338;
+      --border: #25334d;
+      --fg: #e8eef8;
+      --muted: #8fa3c0;
+      --accent: #4f86ff;
+      --accent-hover: #6797ff;
+      --ok: #2ecc71;
+      --warn: #f5a623;
+      --danger: #e5484d;
+      --danger-hover: #f25a5f;
+      scrollbar-color: #36496b #0e1523;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-block-size: 100dvb;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    body {
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      align-items: safe center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-block: 12px;
+      padding-inline: 20px;
+      background: var(--surface);
+      border-block-end: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }
+    .brand small {
+      font-weight: 500;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .header-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      align-items: safe center;
+      gap: 8px;
+    }
+    .pill {
+      font-size: 12px;
+      padding-block: 4px;
+      padding-inline: 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ok {
+      background: rgba(46, 204, 113, 0.14);
+      border-color: rgba(46, 204, 113, 0.45);
+      color: var(--ok);
+    }
+    .pill.warn {
+      background: rgba(245, 166, 35, 0.14);
+      border-color: rgba(245, 166, 35, 0.45);
+      color: var(--warn);
+    }
+    main {
+      padding: 18px;
+      min-block-size: 0;
+      display: grid;
+      place-items: stretch;
+    }
+
+    /* Pre-join Lobby */
+    .lobby {
+      inline-size: min(520px, 100%);
+      margin: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+    }
+    .lobby h1 {
+      margin: 0 0 6px;
+      font-size: 20px;
+    }
+    .lobby p {
+      margin: 0 0 16px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .field-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+    }
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    input, select {
+      inline-size: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0b111e;
+      color: var(--fg);
+      font-size: 14px;
+    }
+    details.advanced {
+      margin-block-start: 14px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(10, 15, 26, 0.55);
+    }
+    details.advanced summary {
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--muted);
+      user-select: none;
+    }
+    details.advanced .field-grid {
+      margin-block-start: 10px;
+    }
+    .hint {
+      margin-block-start: 12px;
+      font-size: 12px;
+      color: var(--muted);
+      background: rgba(79, 134, 255, 0.08);
+      border: 1px solid rgba(79, 134, 255, 0.25);
+      border-radius: 8px;
+      padding: 9px 11px;
+      line-height: 1.45;
+    }
+    .err-banner {
+      margin-block-start: 12px;
+      font-size: 12px;
+      color: #ffd3d5;
+      background: rgba(229, 72, 77, 0.16);
+      border: 1px solid rgba(229, 72, 77, 0.5);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+
+    /* Meeting Stage */
+    .meeting-shell {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 14px;
+      min-block-size: 0;
+    }
+    .meeting-shell.with-log {
+      grid-template-columns: minmax(0, 1fr) 320px;
+    }
+    @media (max-width: 900px) {
+      .meeting-shell.with-log {
+        grid-template-columns: 1fr;
+      }
+    }
+    .stage-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+      align-content: start;
+    }
+    .tile {
+      position: relative;
+      background: #060911;
+      border: 2px solid var(--border);
+      border-radius: 14px;
+      overflow: clip;
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .tile.speaking {
+      border-color: var(--ok);
+      box-shadow: 0 0 0 2px rgba(46, 204, 113, 0.28);
+    }
+    .tile.screen-tile {
+      grid-column: 1 / -1;
+      border-color: rgba(79, 134, 255, 0.65);
+    }
+    .tile video, .tile canvas {
+      display: block;
+      inline-size: 100%;
+      aspect-ratio: 16 / 9;
+      background: #05080f;
+      object-fit: cover;
+    }
+    .tile.screen-tile video, .tile.screen-tile canvas {
+      max-block-size: 56dvb;
+      object-fit: contain;
+    }
+    .tile-overlay {
+      position: absolute;
+      inset-inline: 10px;
+      inset-block-end: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .tile-tag {
+      background: rgba(8, 12, 22, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 8px;
+      padding: 4px 9px;
+      font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .tile-sub {
+      background: rgba(8, 12, 22, 0.72);
+      border-radius: 6px;
+      padding: 3px 7px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .dot {
+      inline-size: 8px;
+      block-size: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.live { background: var(--ok); }
+    .dot.muted { background: var(--danger); }
+
+    .log-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-block-size: 74dvb;
+    }
+    .log-panel h3 {
+      margin: 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .stats-mini {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      font-size: 11px;
+    }
+    .stats-mini div {
+      background: #0c1220;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 8px;
+    }
+    .stats-mini b {
+      display: block;
+      font-size: 13px;
+      color: var(--fg);
+      margin-block-start: 2px;
+    }
+    pre#log {
+      margin: 0;
+      flex: 1 1 auto;
+      overflow-y: auto;
+      scrollbar-gutter: stable;
+      overscroll-behavior: contain;
+      font-size: 11px;
+      line-height: 1.45;
+      background: #090e18;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      color: #a9bdd9;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Bottom Control Dock */
+    footer.controls {
+      position: sticky;
+      inset-block-end: 0;
+      z-index: 10;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      align-items: safe center;
+      justify-content: center;
+      gap: 10px;
+      padding-block: 12px;
+      padding-inline: 16px;
+      background: var(--surface);
+      border-block-start: 1px solid var(--border);
+    }
+    button {
+      padding-block: 9px;
+      padding-inline: 15px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--fg);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    button:hover:not(:disabled) {
+      background: #22314e;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+    button.active {
+      background: rgba(46, 204, 113, 0.18);
+      border-color: rgba(46, 204, 113, 0.55);
+      color: #b7f5cf;
+    }
+    button.off {
+      background: rgba(229, 72, 77, 0.16);
+      border-color: rgba(229, 72, 77, 0.5);
+      color: #ffccd0;
+    }
+    button.danger {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #fff;
+    }
+    button.danger:hover:not(:disabled) {
+      background: var(--danger-hover);
+    }
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    summary:focus-visible,
+    pre#log:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>LunaCast Meeting</span>
+      <small>MOQT draft-23 · Wasm-GC · WebCodecs AV + Screen</small>
+    </div>
+    <div class="header-meta">
+      <span id="badgeRoom" class="pill" hidden>Room: -</span>
+      <span id="badgePeers" class="pill" aria-live="polite" hidden>Participants: 1</span>
+      <span id="badgeTransport" class="pill" aria-live="polite">Disconnected</span>
+      <button id="btnCopyInvite" type="button" hidden>Copy Room Link</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="lobbyPanel" class="lobby">
+      <h1>Join Video Meeting</h1>
+      <p>
+        Peer-to-peer-feel multi-party SFU meeting over LunaCast MOQT <code>draft-23</code>.
+        Enter any room ID and display name — a scoped room JWT is minted automatically by the local dev server.
+      </p>
+      <form id="joinForm">
+        <div class="field-grid">
+          <label class="field">
+            Room ID
+            <input id="roomInput" name="room" value="standup" required pattern="[A-Za-z0-9_-]{1,32}" autocomplete="off" />
+          </label>
+          <label class="field">
+            Your UID / Name
+            <input id="uidInput" name="uid" value="" required pattern="[A-Za-z0-9_-]{1,32}" autocomplete="off" />
+          </label>
+          <label id="accessCodeField" class="field" hidden>
+            Room Access Code
+            <input id="accessCodeInput" type="password" autocomplete="off" placeholder="Required by server" />
+          </label>
+        </div>
+
+        <details class="advanced">
+          <summary>Connection &amp; Bandwidth Options</summary>
+          <div class="field-grid">
+            <label class="field">
+              Transport
+              <select id="transportSelect">
+                <option value="auto">Auto (WebTransport -&gt; WS QMUX)</option>
+                <option value="wt">WebTransport (HTTP/3 QUIC)</option>
+                <option value="ws">WebSocket QMUX-v1 (/ws)</option>
+              </select>
+            </label>
+            <label class="field">
+              Video Quality
+              <select id="videoModeSelect">
+                <option value="720p" selected>HD 720p Simulcast (360p + 720p)</option>
+                <option value="1080p">Full HD 1080p Simulcast (360p + 1080p)</option>
+                <option value="360p">SD 360p Simulcast (180p + 360p)</option>
+                <option value="single720">Single Layer (720p)</option>
+                <option value="single1080">Single Layer (1080p)</option>
+              </select>
+            </label>
+            <label class="field">
+              Video Codec
+              <select id="codecSelect">
+                <option value="h264" selected>H.264 (avc1.420028 · Universal)</option>
+                <option value="h265">H.265 / HEVC (HW probe + H.264 fallback)</option>
+              </select>
+            </label>
+            <label class="field">
+              Bitrate Cap (bps, 0 = uncapped)
+              <input id="maxBitrateInput" type="number" min="0" max="20000000" step="50000" value="0" />
+            </label>
+            <label class="field">
+              WebTransport URL
+              <input id="wtUrlInput" value="https://127.0.0.1:4433/moq" />
+            </label>
+            <label class="field">
+              Admin / WS URL
+              <input id="adminUrlInput" value="http://127.0.0.1:8080" />
+            </label>
+          </div>
+        </details>
+
+        <div class="hint">
+          Tips: Open two or more tabs to test a multi-party call. Use headphones (or click <b>Mute Speaker</b>)
+          when testing on the same machine to prevent acoustic feedback. Missing camera/mic falls back to
+          synthetic test media automatically.
+        </div>
+        <div id="lobbyError" class="err-banner" role="alert" hidden></div>
+
+        <div style="margin-block-start:16px; display:flex; gap:10px;">
+          <button id="btnJoin" type="submit" class="primary" style="flex:1;">Join Meeting</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="meetingPanel" class="meeting-shell" hidden>
+      <div id="stageGrid" class="stage-grid">
+        <article id="localTile" class="tile">
+          <video id="localVideo" autoplay muted playsinline aria-label="Local camera preview"></video>
+          <div class="tile-overlay">
+            <span class="tile-tag">
+              <span id="localMicDot" class="dot live"></span>
+              <span id="localLabel">You</span>
+            </span>
+            <span id="localMeta" class="tile-sub">Simulcast</span>
+          </div>
+        </article>
+      </div>
+
+      <aside id="logPanel" class="log-panel" hidden>
+        <h3>Session Telemetry &amp; Catalog Log</h3>
+        <div class="stats-mini">
+          <div>Video RX<b id="statVideoRx">0</b></div>
+          <div>Audio RX<b id="statAudioRx">0</b></div>
+          <div>Screen RX<b id="statScreenRx">0</b></div>
+          <div>Clock Slew<b id="statSlew">0.0 ms</b></div>
+        </div>
+        <pre id="log" tabindex="0" role="region" aria-label="Session telemetry log"></pre>
+      </aside>
+    </section>
+  </main>
+
+  <footer id="controlBar" class="controls" hidden>
+    <button id="btnToggleMic" type="button" class="active" aria-pressed="true">Mic: On</button>
+    <button id="btnToggleCam" type="button" class="active" aria-pressed="true">Cam: On</button>
+    <button id="btnToggleScreen" type="button" aria-pressed="false">Share Screen</button>
+    <button id="btnToggleSpeaker" type="button" class="active" aria-pressed="true">Speaker: On</button>
+    <button id="btnToggleLog" type="button" aria-expanded="false" aria-controls="logPanel">Log</button>
+    <button id="btnLeave" type="button" class="danger">Leave</button>
+  </footer>
+
+  <script type="module" src="./meeting.js"></script>
+</body>
+</html>

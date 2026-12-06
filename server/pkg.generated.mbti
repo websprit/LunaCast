@@ -31,7 +31,7 @@ pub fn derive_mesh_cert(LunaCastConfig) -> @driver.ServerCert raise
 
 pub fn derive_node_id_from_identity(StringView) -> UInt16?
 
-pub fn derive_public_cert(LunaCastConfig) -> @driver.ServerCert raise
+pub fn derive_public_cert(LunaCastConfig, serial_epoch? : UInt64) -> @driver.ServerCert raise
 
 pub fn ed25519_public_key_from_seed(BytesView) -> Bytes
 
@@ -127,6 +127,7 @@ pub fn AuthVerifier::authorize(Self, AuthAction, @wire.TrackNamespace, Array[(UI
 pub fn AuthVerifier::from_jwk(StringView, required_root? : String, leeway_sec? : Int64) -> Result[Self, String]
 pub fn AuthVerifier::is_enabled(Self) -> Bool
 pub fn AuthVerifier::new(hs256_secret? : Bytes, ed25519_pub? : Bytes, required_root? : String, leeway_sec? : Int64) -> Self
+pub fn AuthVerifier::next_revocation_gen(Self, String) -> Int64
 pub fn AuthVerifier::revoke_jti(Self, String) -> Unit
 pub fn AuthVerifier::revoke_subject_below(Self, String, Int64) -> Unit
 
@@ -205,7 +206,7 @@ pub fn WorkerRuntime::new(LunaCastConfig) -> Self raise
 pub fn WorkerRuntime::peer_auth_claims(Self, @relay.PeerId) -> AuthClaims?
 pub fn WorkerRuntime::peer_last_bwe_bps(Self, @relay.PeerId) -> Int64
 pub fn WorkerRuntime::publish_room_catalog_update(Self, @sfu.CatalogPublishUpdate, UInt64) -> Unit
-pub fn WorkerRuntime::register_sibling_loop(Self, Byte, String) -> Unit
+pub fn WorkerRuntime::register_sibling_loop(Self, Byte, String, now_ms? : UInt64) -> Unit
 pub fn WorkerRuntime::relay(Self) -> @relay.RelayEngine
 pub fn WorkerRuntime::room_manager(Self) -> @sfu.RoomManager
 pub async fn WorkerRuntime::run(Self, on_ready? : (WorkerReadyInfo) -> Unit, on_drain_triggered? : (String) -> Unit, shared_dir? : &@cluster.ClusterDirectory) -> Unit

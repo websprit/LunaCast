@@ -14,14 +14,14 @@ Top-level packages follow a strict four-layer dependency DAG enforced by [`scrip
    - `moqt/session/` — MOQT `draft-23` session state machine & Token Alias cache (`session_{state,streams,requests,auth}.mbt`)
    - `loc/` — Low Overhead Media Container (`draft-ietf-moq-loc-05`) fast metadata parser/encoder (`IMMUTABLE_PROPERTIES 0x0B`, `timestamp_us`, RFC 9626/6464)
    - `msf/` — MOQ Streaming Format (`draft-ietf-moq-msf-02`) catalog codec, GZIP (`0x78`), and `CatalogAggregator` (`msf.mbt`, `msf_wire.mbt`)
-   - `relay/` — Zero-copy `RelayEngine`, `TrackCache` (TTL + LRU), `PeerPacer`, subscription & namespace routing (`types.mbt`, `trie.mbt`, `cache_{store,query}.mbt`, `pacer_{state,sched}.mbt`, `engine_{state,publish,subscribe,media,query}.mbt`)
+   - `relay/` — Zero-copy `RelayEngine`, `TrackCache` (TTL + LRU), `PeerPacer`, subscription & namespace routing (`types.mbt`, `trie.mbt`, `cache_{store,query}.mbt`, `pacer_{rings,state,sched}.mbt`, `engine_{state,publish,subscribe,media,query}.mbt`)
    - `sfu/` — Sans-I/O conferencing intelligence: `ActiveSpeakerObserver`, `DynacastController`, `PeerBandwidthAllocator`, `SimulcastSwitcher`, `RoomManager` (`active_speaker.mbt`, `dynacast.mbt`, `allocator.mbt`, `switcher.mbt`, `room.mbt`)
-   - `wasm_sdk/` — Cross-target Wasm-GC `foreign_library` SDK reusing `moqt` + `loc` + `msf` with 500 ppm `SlewClock`, `SharedSyncPlayhead`, and scalar browser ABI (`sync_clock.mbt`, `client.mbt`, `wasm_bridge.mbt` -> `web/lunacast_wasm.wasm`)
+   - `wasm_sdk/` — Cross-target Wasm-GC `foreign_library` SDK reusing `moqt` + `loc` + `msf` with 500 ppm `SlewClock`, `SharedSyncPlayhead`, and scalar browser ABI (`sync_clock.mbt`, `client{,_streams}.mbt`, `wasm_bridge.mbt` -> `web/lunacast_wasm.wasm`)
 2. **Native Transport, Directory & Runtime Layer (`supported_targets = "native"`)**:
    - `driver/` — `moonquic` + `moontls` UDP server, deterministic P-256 / mTLS certs, 16B HMAC proxy return path
    - `cluster/` — `ClusterDirectory` trait (`directory.mbt`, `types.mbt`, `etcd.mbt`, `redis.mbt`, `gossip.mbt`)
    - `cascade/` — Level-1 CID UDP router, Level-2 32B HMAC Loopback TCP cascade (`loop_{frame,stream}.mbt`), Level-3 Raw QUIC mTLS mesh client
-   - `server/` — Unified node runtime (`async_util.mbt`, `config{,_parse}.mbt`, `auth.mbt`, `token_cli.mbt`, `worker_{node,loop}.mbt`, `peer_{bridge,control,subscribe,upstream}.mbt`, `ws_qmux{,_wire}.mbt`, `sfu_{runtime,scheduler}.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `admin_http.mbt`, `supervisor.mbt`)
+   - `server/` — Unified node runtime (`async_util.mbt`, `config{,_parse}.mbt`, `auth.mbt`, `token_cli.mbt`, `worker_{node,loop}.mbt`, `peer_{bridge,control,subscribe,upstream}.mbt`, `ws_qmux{,_wire,_ctrl}.mbt`, `sfu_{runtime,scheduler,room_sync}.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `admin_http.mbt`, `supervisor.mbt`)
 3. **Production Executable**:
    - `cmd/lunacast/` — Unified single binary (`--role=standalone|router|worker`). Never pull `testkit` or `bench/*` into its transitive production dependency closure.
 4. **Test Harness, Benchmarks & eBPF**:

@@ -235,6 +235,7 @@ priv struct TrackHub {
 /// Per-peer relay state: hash-free `rx_alias -> TrackId` lookup + `PeerPacer`.
 priv struct PeerState {
   pacer : PeerPacer
+  is_internal : Bool
   rx_alias_fast : FixedArray[TrackId]
   /// Sorted flat array of `(rx_alias, TrackId)` for `rx_alias >= 256` (zero `Map` on hot path).
   rx_alias_extra : Array[(UInt64, TrackId)]
@@ -248,9 +249,14 @@ priv struct PeerState {
 }
 
 ///|
-fn PeerState::new(config : RelayConfig, is_server_side : Bool) -> PeerState {
+fn PeerState::new(
+  config : RelayConfig,
+  is_server_side : Bool,
+  is_internal : Bool,
+) -> PeerState {
   {
     pacer: PeerPacer::new(config~, is_server_side~),
+    is_internal,
     rx_alias_fast: FixedArray::make(fast_rx_alias_slots, TrackId::invalid()),
     rx_alias_extra: [],
     published_bindings: [],
@@ -510,8 +516,10 @@ pub fn RelayEngine::config(self : RelayEngine) -> RelayConfig {
 pub fn RelayEngine::add_peer(
   self : RelayEngine,
   is_server_side~ : Bool = true,
+  is_internal~ : Bool = false,
 ) -> PeerId? {
-  match self.peers.insert(PeerState::new(self.config, is_server_side)) {
+  match
+    self.peers.insert(PeerState::new(self.config, is_server_side, is_internal)) {
     None => None
     Some(key) => Some({ key, })
   }

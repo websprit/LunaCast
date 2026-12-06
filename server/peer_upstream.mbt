@@ -72,6 +72,13 @@ fn fail_upstream_pull(
     @conn.Session[@socket.Addr],
   )?,
   details~ : Array[@wire.KeyValuePair] = [],
+  on_ws_pull_err~ : (
+    @relay.PeerId,
+    UInt64,
+    UInt64,
+    Bytes,
+    Array[@wire.KeyValuePair],
+  ) -> Unit = (_, _, _, _, _) => (),
 ) -> Unit {
   for w in pull.waiters {
     let (w_peer, w_sid, w_req, _w_alias, _inc_props) = w
@@ -80,6 +87,8 @@ fn fail_upstream_pull(
       ignore(w_conn.remove_req_stream(w_sid))
       ignore(w_conn.moqt.respond_error(w_sid, error_code, reason~, details~))
       w_conn.flush_moqt(w_sess, now_us)
+    } else {
+      on_ws_pull_err(w_peer, w_sid, error_code, reason, details)
     }
   }
 }
@@ -538,6 +547,7 @@ fn deliver_ns_notify_to_peer(
     ActivePeerConn,
     @conn.Session[@socket.Addr],
   )?,
+  on_ws_ns~ : (@relay.NamespaceNotify) -> Unit = _ => (),
 ) -> Unit {
   match note {
     @relay.Announced(peer~, request_id~, suffix~) =>
@@ -554,6 +564,8 @@ fn deliver_ns_notify_to_peer(
             break
           }
         }
+      } else {
+        on_ws_ns(note)
       }
     @relay.Done(peer~, request_id~, suffix~) =>
       if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
@@ -569,6 +581,8 @@ fn deliver_ns_notify_to_peer(
             break
           }
         }
+      } else {
+        on_ws_ns(note)
       }
   }
 }
@@ -583,6 +597,7 @@ fn deliver_downstream_ctrl_to_peer(
     ActivePeerConn,
     @conn.Session[@socket.Addr],
   )?,
+  on_ws_dc~ : (@relay.DownstreamControl) -> Unit = _ => (),
 ) -> Unit {
   match dc {
     @relay.PublishDone(peer~, req_id~, status_code~, stream_count~, reason~) =>
@@ -601,6 +616,8 @@ fn deliver_downstream_ctrl_to_peer(
             break
           }
         }
+      } else {
+        on_ws_dc(dc)
       }
     @relay.InitiatePublish(
       peer~,
@@ -685,6 +702,8 @@ fn deliver_downstream_ctrl_to_peer(
             break
           }
         }
+      } else {
+        on_ws_dc(dc)
       }
   }
 }
@@ -700,12 +719,24 @@ fn ActivePeerConn::fail_all_upstream_pulls(
     ActivePeerConn,
     @conn.Session[@socket.Addr],
   )?,
+  on_ws_pull_err~ : (
+    @relay.PeerId,
+    UInt64,
+    UInt64,
+    Bytes,
+    Array[@wire.KeyValuePair],
+  ) -> Unit = (_, _, _, _, _) => (),
 ) -> Unit {
   while !self.upstream_pulls.is_empty() {
     let pull = self.upstream_pulls.remove(0)
     fail_upstream_pull(
-      pull, @wire.req_err_internal_error, b"upstream publisher disconnected", relay,
-      now_us, find_conn_by_peer,
+      pull,
+      @wire.req_err_internal_error,
+      b"upstream publisher disconnected",
+      relay,
+      now_us,
+      find_conn_by_peer,
+      on_ws_pull_err~,
     )
   }
   while !self.upstream_fetches.is_empty() {

@@ -82,6 +82,7 @@ pub(all) enum SessionEvent {
   RequestClosed(stream_id~ : UInt64, complete~ : Bool)
   SubgroupHeaderReceived(stream_id~ : UInt64, hdr~ : @wire.SubgroupHeader)
   SubgroupFinished(stream_id~ : UInt64, track_alias~ : UInt64, group_id~ : UInt64, subgroup_id~ : UInt64, last_object_id~ : UInt64?, end_of_group~ : Bool)
+  SubgroupReset(stream_id~ : UInt64, track_alias~ : UInt64, group_id~ : UInt64, subgroup_id~ : UInt64)
   FetchFinished(stream_id~ : UInt64, request_id~ : UInt64)
 }
 

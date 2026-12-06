@@ -570,9 +570,24 @@ pub fn MoqtSession::on_stream_reset(self : MoqtSession, sid : UInt64) -> Unit {
           @wire.err_closed_control_stream, "peer reset the control stream",
         )
       }
-      if self.uni_get(sid) is Some(_) {
+      if self.uni_get(sid) is Some(slot) {
+        let sub_info = match slot.lane {
+          SubgroupData(r) =>
+            Some((r.hdr.track_alias, r.hdr.group_id, r.effective_subgroup_id()))
+          _ => None
+        }
         self.uni_remove(sid)
         self.act(ReleaseStream(sid))
+        if sub_info is Some((ta, gid, sgid)) {
+          self.emit(
+            SubgroupReset(
+              stream_id=sid,
+              track_alias=ta,
+              group_id=gid,
+              subgroup_id=sgid,
+            ),
+          )
+        }
       }
     } else {
       self.drop_pre_setup_stream(sid)

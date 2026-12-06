@@ -63,8 +63,16 @@ pub(all) struct WorkerReadyInfo {
 }
 
 ///|
+/// Fixed 5-day quantization bucket (`432,000` seconds) ensuring all multi-worker processes derive
+/// bit-identical `cert_der` and rotate in lockstep well inside W3C WebTransport's 14-day ceiling!
+let public_cert_bucket_sec : Int64 = 432_000L
+
+///|
 /// Derive this node's public client-facing ECDSA P-256 certificate using a domain-separated seed.
-pub fn derive_public_cert(cfg : LunaCastConfig) -> @driver.ServerCert raise {
+pub fn derive_public_cert(
+  cfg : LunaCastConfig,
+  serial_epoch~ : UInt64 = 0UL,
+) -> @driver.ServerCert raise {
   let pub_seed = @cluster.derive_subkey(
     cfg.cert_seed[:],
     b"lunacast-public-cert-v1"[:],
@@ -73,6 +81,7 @@ pub fn derive_public_cert(cfg : LunaCastConfig) -> @driver.ServerCert raise {
     pub_seed[:],
     host="localhost",
     valid_days=10,
+    serial_epoch~,
   )
 }
 
@@ -85,14 +94,17 @@ pub fn derive_mesh_cert(cfg : LunaCastConfig) -> @driver.ServerCert raise {
     b"lunacast-mesh-cert-v1"[:],
   )
   let sni = if cfg.mesh_sni.is_empty() { "localhost" } else { cfg.mesh_sni }
-  @driver.generate_mesh_mtls_cert(mesh_seed[:], host=sni, valid_days=10)
+  @driver.generate_mesh_mtls_cert(mesh_seed[:], host=sni, valid_days=3650)
 }
 
 ///|
 pub struct WorkerRuntime {
   priv cfg : LunaCastConfig
   priv auth : AuthVerifier
-  priv cert : @driver.ServerCert
+  priv mut cert : @driver.ServerCert
+  priv public_tls_server : @driver.RotatingTlsServer
+  priv mut cert_last_rotate_ms : UInt64
+  priv mut cert_rotation_seq : UInt64
   priv mesh_cert : @driver.ServerCert
   priv relay : @relay.RelayEngine
   priv loop_pub_peer : @relay.PeerId
@@ -108,6 +120,8 @@ pub struct WorkerRuntime {
   priv parsed_room_catalogs : Map[String, (UInt64, @msf.MsfCatalog)]
   priv mut last_sfu_tick_ms : UInt64
   priv room_catalog_aliases : Map[String, UInt64]
+  priv room_catalog_empty_since : Map[String, UInt64]
+  priv pending_room_syncs : @async.Queue[Bytes]
   priv webhook_queue : @async.Queue[(String, @sfu.WebhookEvent)]
   priv conns : Map[Bytes, ActivePeerConn]
   priv sess_refs : Map[Bytes, @conn.Session[@socket.Addr]]
@@ -121,6 +135,7 @@ pub struct WorkerRuntime {
   priv pending_loop_reqs : @async.Queue[(Byte, UInt32, @wire.FullTrackName)]
   priv sibling_loops : Array[(Byte, String)]
   priv sibling_ns_owners : Array[(@wire.TrackNamespace, Byte)]
+  priv sibling_room_tracks : Array[(Byte, String, String, String)]
   priv sibling_sinks : Map[Bytes, Array[SiblingSubSink]]
   priv mut sibling_sink_count : Int32
   priv l2_ctrl_conns : Map[String, @socket.Tcp]
@@ -138,24 +153,28 @@ pub struct WorkerRuntime {
   priv mut drain_target_uri : String
   priv mut stop_flag : Bool
   priv mut active_ws_conns : Int32
-  priv ws_peers : Map[@relay.PeerId, (String, Int64, (UInt64) -> Unit)]
+  priv ws_peers : Map[@relay.PeerId, ActiveWsPeer]
 }
 
 ///|
 pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
+  let init_bucket = (@async.now() / 1000L / public_cert_bucket_sec).reinterpret_as_uint64()
   let cert = derive_public_cert(cfg)
+  let public_tls_server = @driver.RotatingTlsServer::new(cert, alpn=[
+    "moqt-23", "h3",
+  ])
   let mesh_cert = derive_mesh_cert(cfg)
   let relay = @relay.RelayEngine::new()
-  guard relay.add_peer() is Some(loop_pub_peer) else {
+  guard relay.add_peer(is_internal=true) is Some(loop_pub_peer) else {
     raise Failure::Failure("failed allocating internal loop_pub_peer")
   }
-  guard relay.add_peer() is Some(loop_sub_peer) else {
+  guard relay.add_peer(is_internal=true) is Some(loop_sub_peer) else {
     raise Failure::Failure("failed allocating internal loop_sub_peer")
   }
-  guard relay.add_peer() is Some(mesh_pub_peer) else {
+  guard relay.add_peer(is_internal=true) is Some(mesh_pub_peer) else {
     raise Failure::Failure("failed allocating internal mesh_pub_peer")
   }
-  guard relay.add_peer() is Some(sfu_pub_peer) else {
+  guard relay.add_peer(is_internal=true) is Some(sfu_pub_peer) else {
     raise Failure::Failure("failed allocating internal sfu_pub_peer")
   }
   let sibling_loops : Array[(Byte, String)] = Array(
@@ -173,6 +192,9 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     cfg,
     auth,
     cert,
+    public_tls_server,
+    cert_last_rotate_ms: 0UL,
+    cert_rotation_seq: init_bucket,
     mesh_cert,
     relay,
     loop_pub_peer,
@@ -188,6 +210,8 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     parsed_room_catalogs: Map([]),
     last_sfu_tick_ms: 0UL,
     room_catalog_aliases: Map([]),
+    room_catalog_empty_since: Map([]),
+    pending_room_syncs: @async.Queue(kind=Blocking(internal_queue_cap)),
     webhook_queue: @async.Queue(kind=Blocking(internal_queue_cap)),
     conns: Map([]),
     sess_refs: Map([]),
@@ -201,6 +225,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     pending_loop_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
     sibling_loops,
     sibling_ns_owners: [],
+    sibling_room_tracks: [],
     sibling_sinks: Map([]),
     sibling_sink_count: 0,
     l2_ctrl_conns: Map([]),
@@ -251,14 +276,33 @@ pub fn WorkerRuntime::peer_auth_claims(
   self : WorkerRuntime,
   peer_id : @relay.PeerId,
 ) -> AuthClaims? {
-  match self.peer_to_cid.get(peer_id) {
-    Some(cid) =>
-      match self.conns.get(cid) {
-        Some(pc) => pc.last_claims
-        None => None
-      }
-    None => None
+  if self.peer_to_cid.get(peer_id) is Some(cid) &&
+    self.conns.get(cid) is Some(pc) {
+    return pc.last_claims
   }
+  if self.ws_peers.get(peer_id) is Some(wp) {
+    return wp.last_claims
+  }
+  None
+}
+
+///|
+fn WorkerRuntime::deliver_dc_any(
+  self : WorkerRuntime,
+  dc : @relay.DownstreamControl,
+  now_us : Int64,
+) -> Unit {
+  let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
+  deliver_downstream_ctrl_to_peer(dc, now_us, find_conn, on_ws_dc=ws_dc => {
+    let target_peer = match ws_dc {
+      @relay.PublishDone(peer~, ..)
+      | @relay.PublishStateChanged(peer~, ..)
+      | @relay.InitiatePublish(peer~, ..) => peer
+    }
+    if self.ws_peers.get(target_peer) is Some(wp) {
+      (wp.dc_fn)(ws_dc)
+    }
+  })
 }
 
 ///|
@@ -282,6 +326,7 @@ pub fn WorkerRuntime::register_sibling_loop(
   self : WorkerRuntime,
   slot : Byte,
   addr : String,
+  now_ms~ : UInt64 = 0UL,
 ) -> Unit {
   if slot == self.cfg.worker_slot || addr.is_empty() {
     return
@@ -296,7 +341,7 @@ pub fn WorkerRuntime::register_sibling_loop(
         old_tcp.close()
         self.l2_ctrl_conns.remove(old_addr)
       }
-      // Purge stale namespace ownership records from a restarted/replaced sibling slot.
+      // Purge stale namespace & room-track ownership records from a restarted/replaced sibling slot.
       let mut k = 0
       while k < self.sibling_ns_owners.length() {
         if self.sibling_ns_owners[k].1 == slot {
@@ -305,6 +350,7 @@ pub fn WorkerRuntime::register_sibling_loop(
           k += 1
         }
       }
+      self.purge_restarted_sibling_rooms(slot, now_ms)
       self.sibling_loops[i] = (slot, addr)
       ignore(
         self.pending_sibling_resync.try_put((slot, addr)) catch {
@@ -504,6 +550,9 @@ fn WorkerRuntime::fanout_external_ns_event(
   }
   emit_on_map(self.conns, self.sess_refs)
   emit_on_map(self.mesh_conns, self.mesh_sess_refs)
+  for _, wp in self.ws_peers {
+    (wp.ext_ns_fn)(ns, is_announce)
+  }
 }
 
 ///|
@@ -541,6 +590,7 @@ pub fn WorkerRuntime::trigger_local_goaway(
   new_uri : String,
   now_us : Int64,
 ) -> Int32 {
+  let was_draining = self.draining
   self.draining = true
   self.drain_target_uri = new_uri
   let mut notified = 0
@@ -549,6 +599,9 @@ pub fn WorkerRuntime::trigger_local_goaway(
       pconn.send_graceful_drain(sess, new_uri, now_us)
       notified += 1
     }
+  }
+  if !was_draining {
+    notified += self.ws_peers.length()
   }
   notified
 }
@@ -610,6 +663,30 @@ fn WorkerRuntime::has_remaining_local_ns(
       }
     }
   }
+  for _, wp in self.ws_peers {
+    for p in wp.published_prefixes {
+      if p == ns {
+        return true
+      }
+    }
+    for t in wp.published_tracks {
+      if t.track_ns == ns {
+        return true
+      }
+    }
+  }
+  if !self.room_catalog_aliases.is_empty() {
+    for rid, _ in self.room_catalog_aliases {
+      if self.rooms.has_room(rid) {
+        let rid_b = @cluster.string_to_utf8_bytes(rid)
+        if (Some(@msf.room_catalog_track(rid_b)) catch { _ => None })
+          is Some(ctr) &&
+          ctr.track_ns == ns {
+          return true
+        }
+      }
+    }
+  }
   false
 }
 
@@ -652,6 +729,18 @@ fn WorkerRuntime::fail_all_cascade_waits(
       pc.fail_cascade_wait(s, tr, code, reason, now_us)
     }
   }
+  for _, wp in self.ws_peers {
+    let mut i = 0
+    while i < wp.pending_rendezvous.length() {
+      let rv = wp.pending_rendezvous[i]
+      if rv.is_cascade_wait && rv.track == tr {
+        ignore(wp.pending_rendezvous.remove(i))
+        (wp.cascade_err_fn)(rv.stream_id, code, reason)
+      } else {
+        i += 1
+      }
+    }
+  }
 }
 
 ///|
@@ -688,6 +777,16 @@ fn WorkerRuntime::has_cascade_consumers(
         if rv.track == track {
           return true
         }
+      }
+    }
+  }
+  for _, wp in self.ws_peers {
+    if wp.switcher.has_pending_track(track) {
+      return true
+    }
+    for rv in wp.pending_rendezvous {
+      if rv.track == track {
+        return true
       }
     }
   }
@@ -815,104 +914,4 @@ fn WorkerRuntime::handle_sub_miss(
     }
   }
   false
-}
-
-///|
-fn WorkerRuntime::wake_all_rendezvous(
-  self : WorkerRuntime,
-  ctx : WorkerRunCtx,
-  now_us : Int64,
-) -> Unit {
-  let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
-  let find_pull = fn(tid : @relay.TrackId) {
-    self.find_inflight_pull_by_track(tid)
-  }
-  for cid, pc in self.conns {
-    if self.sess_refs.get(cid) is Some(s) {
-      pc.tick_rendezvous(
-        s,
-        self.relay,
-        now_us,
-        on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
-        find_conn_by_peer=find_conn,
-        find_inflight_pull_by_track=find_pull,
-      )
-    }
-  }
-  for cid, pc in self.mesh_conns {
-    if self.mesh_sess_refs.get(cid) is Some(s) {
-      pc.tick_rendezvous(
-        s,
-        self.relay,
-        now_us,
-        on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
-        find_conn_by_peer=find_conn,
-        find_inflight_pull_by_track=find_pull,
-      )
-    }
-  }
-}
-
-///|
-fn WorkerRuntime::notify_local_publish(
-  self : WorkerRuntime,
-  ctx : WorkerRunCtx,
-  ns : @wire.TrackNamespace,
-) -> Unit {
-  self.wake_all_rendezvous(ctx, ctx.clock.now_us())
-  for existing in self.local_published_ns {
-    if existing == ns {
-      return
-    }
-  }
-  if self.local_published_ns.length() < 4096 {
-    self.local_published_ns.push(ns)
-  }
-  ignore(ctx.pending_ns_announces.try_put(ns) catch { _ => false })
-}
-
-///|
-fn WorkerRuntime::cleanup_dead_peer(
-  self : WorkerRuntime,
-  ctx : WorkerRunCtx,
-  pc : ActivePeerConn,
-  now_us : Int64,
-) -> Unit {
-  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-  let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
-  for sact in pc.switcher.clear(self.dynacast, now_ms) {
-    if sact is @sfu.Dynacast(dact) {
-      self.dispatch_dynacast_action(dact, now_us)
-    }
-  }
-  self.clear_peer_switcher_watches(pc.peer_id)
-  pc.bwe.clear()
-  pc.fail_all_upstream_pulls(self.relay, now_us, find_conn)
-  ignore(
-    self.relay.remove_peer(
-      pc.peer_id,
-      on_notify=note => deliver_ns_notify_to_peer(note, now_us, find_conn),
-      on_downstream=dc => deliver_downstream_ctrl_to_peer(dc, now_us, find_conn),
-    ),
-  )
-  for pfx in pc.published_prefixes {
-    self.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
-  }
-  for tr in pc.published_tracks {
-    self.on_sfu_track_unpublished(tr, now_ms)
-    self.close_sibling_sinks_for_track(tr)
-    self.remove_local_ns_if_unused(tr.track_ns, ctx.pending_ns_withdraws)
-  }
-}
-
-///|
-fn WorkerRuntime::close_l2_ctrl_conns(self : WorkerRuntime) -> Unit {
-  let keys : Array[String] = []
-  for k, tcp in self.l2_ctrl_conns {
-    tcp.close()
-    keys.push(k)
-  }
-  for k in keys {
-    self.l2_ctrl_conns.remove(k)
-  }
 }

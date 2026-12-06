@@ -32,13 +32,17 @@ pub fn[A] earliest_paced_us(@conn.Endpoint[A], Int64) -> Int64?
 
 pub fn encode_udp_proxy_envelope(@socket.Addr, BytesView, auth_key? : BytesView) -> Bytes
 
-pub fn generate_deterministic_p256_cert(BytesView, host? : String, valid_days? : Int32) -> ServerCert raise
+pub fn generate_deterministic_p256_cert(BytesView, host? : String, valid_days? : Int32, serial_epoch? : UInt64, bucket_sec? : Int64) -> ServerCert raise
 
 pub fn generate_ephemeral_cert(host? : String, valid_days? : Int32) -> ServerCert raise
 
 pub fn generate_ephemeral_mesh_cert(host? : String, extra_dns? : Array[String], extra_ips? : Array[Bytes], valid_days? : Int32) -> ServerCert raise
 
 pub fn generate_mesh_mtls_cert(BytesView, host? : String, extra_dns? : Array[String], extra_ips? : Array[Bytes], valid_days? : Int32) -> ServerCert raise
+
+pub fn maybe_queue_client_keepalive(@conn.Client, Int64, interval_us? : Int64) -> Bool
+
+pub fn[A] maybe_queue_session_keepalive(@conn.Session[A], Int64, interval_us? : Int64) -> Bool
 
 pub fn parse_trusted_certs(BytesView) -> Array[Bytes] raise
 
@@ -90,6 +94,13 @@ pub(all) struct QuicServerConfig {
 }
 pub fn QuicServerConfig::default(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise
 pub fn QuicServerConfig::high_throughput(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise
+
+pub struct RotatingTlsServer {
+  // private fields
+}
+pub fn RotatingTlsServer::new(ServerCert, alpn? : Array[String]) -> Self raise
+pub fn RotatingTlsServer::replace_leaf_cert(Self, ServerCert) -> Unit
+pub fn RotatingTlsServer::tls_server(Self) -> @tls.Server
 
 pub struct ServerBidiAlloc {
   // private fields

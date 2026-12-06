@@ -75,6 +75,7 @@ priv struct ActivePeerConn {
   mut max_bitrate_bps : Int64
   mut rate_tokens_bytes : Int64
   mut rate_last_ms : UInt64
+  mut last_keepalive_ms : UInt64
   allowed_origins : Array[String]
   require_origin : Bool
   mut is_wt : Bool
@@ -122,6 +123,7 @@ fn ActivePeerConn::new(
     max_bitrate_bps: 0L,
     rate_tokens_bytes: 0L,
     rate_last_ms: 0UL,
+    last_keepalive_ms: 0UL,
     allowed_origins,
     require_origin,
     is_wt: false,
@@ -371,6 +373,29 @@ fn ActivePeerConn::pump_media_out(
       self.rate_last_ms = now_ms
     }
     if self.rate_tokens_bytes <= 0L {
+      let mut r_ops = 0
+      while r_ops < 32 {
+        match relay.poll_peer_reset_only(self.peer_id) {
+          ResetStream(stream_id=psid, code~) => {
+            r_ops += 1
+            let mut s_i = 0
+            while s_i < self.out_uni.length() {
+              if self.out_uni[s_i].pacer_sid == psid {
+                let slot = self.out_uni.remove(s_i)
+                let wire_code = if self.is_wt {
+                  @webtransport_h3.wt_app_code_to_h3(code.to_uint())
+                } else {
+                  code
+                }
+                sess.reset(slot.quic_sid, wire_code)
+                break
+              }
+              s_i += 1
+            }
+          }
+          _ => break
+        }
+      }
       return
     }
   }
@@ -428,7 +453,15 @@ fn ActivePeerConn::pump_media_out(
         }
         if slot_idx < 0 {
           if self.out_uni.length() >= max_out_uni_per_conn {
-            continue
+            let evicted = self.out_uni.remove(0)
+            let wire_code = if self.is_wt {
+              @webtransport_h3.wt_app_code_to_h3(
+                @wire.reset_delivery_timeout.to_uint(),
+              )
+            } else {
+              @wire.reset_delivery_timeout
+            }
+            sess.reset(evicted.quic_sid, wire_code)
           }
           let (qsid, hdr_bytes) = self.open_app_uni_stream(sess)
           self.out_uni.push({
@@ -710,6 +743,25 @@ fn ActivePeerConn::on_quic_session_wake(
   query_external_ns_suffixes~ : (@wire.TrackNamespace, UInt64) -> Array[
     @wire.TrackNamespace,
   ] = (_, _) => [],
+  on_subgroup_reset~ : (@wire.FullTrackName, UInt64, UInt64) -> Unit = (_, _, _) => {
+    ()
+  },
+  on_ws_dc~ : (@relay.DownstreamControl) -> Unit = _ => (),
+  on_ws_ns~ : (@relay.NamespaceNotify) -> Unit = _ => (),
+  on_ws_pull_ok~ : (
+    @relay.PeerId,
+    UInt64,
+    UInt64,
+    Array[@wire.MessageParam],
+    Array[@wire.KeyValuePair],
+  ) -> Unit = (_, _, _, _, _) => (),
+  on_ws_pull_err~ : (
+    @relay.PeerId,
+    UInt64,
+    UInt64,
+    Bytes,
+    Array[@wire.KeyValuePair],
+  ) -> Unit = (_, _, _, _, _) => (),
 ) -> Unit {
   if self.closed {
     return
@@ -743,7 +795,7 @@ fn ActivePeerConn::on_quic_session_wake(
       self.moqt = @session.MoqtSession::new(
         Server,
         transport=WebTransport,
-        max_data_streams=64,
+        max_data_streams=128,
         max_request_streams=32,
         implementation=b"lunacast/0.1.0",
       )
@@ -909,6 +961,11 @@ fn ActivePeerConn::on_quic_session_wake(
     find_conn_by_peer,
     find_inflight_pull_by_track,
     query_external_ns_suffixes~,
+    on_subgroup_reset~,
+    on_ws_dc~,
+    on_ws_ns~,
+    on_ws_pull_ok~,
+    on_ws_pull_err~,
   )
   if self.closed {
     return

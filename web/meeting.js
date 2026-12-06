@@ -1,0 +1,2310 @@
+// LunaCast Minimal Closed-Loop Browser Video Meeting (`web/meeting.js`).
+// Runs MOQT `draft-23`, LOC-05 (Frame Marking + RFC 6464 Audio Level), MSF Catalog diffing,
+// and 500 ppm `SlewClock` inside `web/lunacast_wasm.wasm` via `web/lunacast_client.js`.
+// Supports multi-party bidirectional Camera Simulcast (720p/1080p/360p, H.264 + optional H.265),
+// Opus 48kHz Audio, dynamic 1080p Screen Share (`screen` track publish / PUBLISH_DONE unpublish),
+// LAN multi-machine HTTPS (`certSha256` + same-origin `/ws` QMUX fallback), and clean leave/rejoin.
+
+import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
+
+const $ = (id) => document.getElementById(id);
+
+const AUDIO_SAMPLE_RATE = 48_000;
+const AUDIO_CHANNELS = 1;
+const AUDIO_FRAME_SAMPLES = 960; // 20 ms @ 48 kHz
+const MAX_ENCODER_QUEUE = 4;
+const H264_CODEC = "avc1.420028";
+const H265_CODEC = "hev1.1.6.L120.B0";
+const SPEAKING_DBOV_THRESHOLD = 55; // <= 55 dBov attenuation (louder than -55 dBov)
+
+const VIDEO_PROFILES = {
+  "720p": {
+    captureW: 1280,
+    captureH: 720,
+    badge: "360p + 720p",
+    renditions: [
+      { name: "video-360p", alias: 0n, w: 640, h: 360, bps: 500_000 },
+      { name: "video-720p", alias: 1n, w: 1280, h: 720, bps: 1_500_000 },
+    ],
+  },
+  "1080p": {
+    captureW: 1920,
+    captureH: 1080,
+    badge: "360p + 1080p",
+    renditions: [
+      { name: "video-360p", alias: 0n, w: 640, h: 360, bps: 500_000 },
+      { name: "video-1080p", alias: 1n, w: 1920, h: 1080, bps: 2_500_000 },
+    ],
+  },
+  "360p": {
+    captureW: 640,
+    captureH: 360,
+    badge: "180p + 360p",
+    renditions: [
+      { name: "video-180p", alias: 0n, w: 320, h: 180, bps: 180_000 },
+      { name: "video-360p", alias: 1n, w: 640, h: 360, bps: 650_000 },
+    ],
+  },
+  single720: {
+    captureW: 1280,
+    captureH: 720,
+    badge: "720p",
+    renditions: [{ name: "video-720p", alias: 0n, w: 1280, h: 720, bps: 1_500_000 }],
+  },
+  single1080: {
+    captureW: 1920,
+    captureH: 1080,
+    badge: "1080p",
+    renditions: [{ name: "video-1080p", alias: 0n, w: 1920, h: 1080, bps: 2_500_000 }],
+  },
+};
+
+// Monotonic lifecycle epoch fencing async `joinMeeting` / `leaveMeeting` / `startScreenShare`.
+let sessionEpoch = 0;
+let lifecycleChain = Promise.resolve();
+let session = null;
+let pendingSession = null;
+let sessionClockOriginMs = 0;
+let catalogStreamId = null;
+let catalogRetryTimer = null;
+let subRetryTimer = null;
+const subRetryCounts = new Map();
+let latestCatalogTracks = [];
+let fallbackCamFrameTimer = null;
+let fallbackScreenFrameTimer = null;
+let localSpeakTimer = null;
+let copyInviteTimer = null;
+let currentRoom = "";
+let currentUid = "";
+let selfNs = "";
+let transportLabel = "-";
+
+// Server-discovered defaults & dirty tracking so manual Advanced URL edits are never clobbered.
+let wtInputDirty = false;
+let adminInputDirty = false;
+let serverWsUrl = "";
+let serverCertSha256 = "";
+
+let localMediaStream = null;
+let synthVideoTimer = null;
+let synthAudioTimer = null;
+let localVideoEncoders = [];
+let localAudioEncoder = null;
+let localPublishedStreams = []; // { streamId, alias, name, kind }
+let nextPublishAlias = 10n;
+let forceCameraKeyframe = false;
+
+let micEnabled = true;
+let camEnabled = true;
+let speakerEnabled = true;
+let audioUsingSynthetic = false;
+let activeVideoCodec = H264_CODEC;
+let activeCodecChoice = "h264";
+
+// Dynamic screen share state with monotonic operation fence (`screenOpSeq`) & transition task.
+let screenActive = false;
+let screenBusy = false;
+let screenOpSeq = 0;
+let screenStartTask = null;
+let screenCancelRequested = false;
+let screenStream = null;
+let screenSynthTimer = null;
+let screenEncoder = null;
+let screenPubStreamId = null;
+let screenForceKeyframe = false;
+let screenDynacastPaused = false;
+let screenTileEl = null;
+
+// Web Audio playback context & master gain.
+let audioCtx = null;
+let masterGain = null;
+
+// Remote state keyed by `uid` and `subKey` / `trackKey`.
+const activeSubs = new Map(); // subKey -> { streamId, uid, kind, name, bitrate, codec, trackKey }
+const remoteParticipants = new Map(); // uid -> participant holder
+const remoteScreens = new Map(); // uid -> screen holder
+const trackKeyToSubKind = new Map(); // "room/r/u/name" -> { uid, kind, codec, channels }
+
+let catalogReconcileRunning = false;
+let pendingCatalogUpdate = null;
+
+// Telemetry counters (including real WebCodecs output frame counts for automated Chrome E2E).
+const stats = {
+  rxVideoFrames: 0,
+  rxAudioFrames: 0,
+  rxScreenFrames: 0,
+  decodedVideoFrames: 0,
+  decodedAudioFrames: 0,
+  decodedScreenFrames: 0,
+  txVideoFrames: 0,
+  txAudioFrames: 0,
+  txScreenFrames: 0,
+};
+
+function resetStats() {
+  stats.rxVideoFrames = 0;
+  stats.rxAudioFrames = 0;
+  stats.rxScreenFrames = 0;
+  stats.decodedVideoFrames = 0;
+  stats.decodedAudioFrames = 0;
+  stats.decodedScreenFrames = 0;
+  stats.txVideoFrames = 0;
+  stats.txAudioFrames = 0;
+  stats.txScreenFrames = 0;
+}
+
+function log(msg) {
+  const ts = new Date().toISOString().slice(11, 23);
+  const el = $("log");
+  if (el) {
+    el.textContent = `[${ts}] ${msg}\n` + el.textContent.slice(0, 8000);
+  }
+}
+
+function showLobbyError(msg) {
+  const el = $("lobbyError");
+  if (!el) return;
+  if (!msg) {
+    el.hidden = true;
+    el.textContent = "";
+  } else {
+    el.hidden = false;
+    el.textContent = msg;
+  }
+}
+
+function updateParticipantCount() {
+  const count = 1 + remoteParticipants.size;
+  $("badgePeers").textContent = `Participants: ${count}`;
+}
+
+function defaultUid() {
+  const suffix = Math.floor(100 + Math.random() * 900);
+  return `user-${suffix}`;
+}
+
+async function initLobbyDefaults() {
+  if (!window.isSecureContext) {
+    showLobbyError(
+      "Insecure origin detected: browsers disable Camera, Screen Share, WebCodecs, and WebTransport over plain HTTP on LAN IPs. Open this page via https://<LAN-IP>:<port>/meeting.html instead.",
+    );
+  }
+  const q = new URLSearchParams(location.search);
+  try {
+    const resp = await fetch("/api/config", { cache: "no-store" });
+    if (resp.ok) {
+      const cfg = await resp.json();
+      if (cfg.wtUrl && !q.get("wt")) $("wtUrlInput").value = cfg.wtUrl;
+      if (cfg.adminUrl && !q.get("admin")) $("adminUrlInput").value = cfg.adminUrl;
+      if (cfg.wsUrl) serverWsUrl = cfg.wsUrl;
+      if (cfg.certSha256) serverCertSha256 = cfg.certSha256;
+      if (cfg.defaultRoom && !q.get("room")) $("roomInput").value = cfg.defaultRoom;
+      if (cfg.requiresAccessCode && $("accessCodeField")) {
+        $("accessCodeField").hidden = false;
+      }
+    }
+  } catch {
+    // Static hosting without dev server: keep form defaults.
+  }
+  if (q.get("room")) $("roomInput").value = q.get("room");
+  $("uidInput").value = q.get("uid") || defaultUid();
+  if (q.get("mode")) $("transportSelect").value = q.get("mode");
+  if (q.get("wt")) {
+    $("wtUrlInput").value = q.get("wt");
+    wtInputDirty = true;
+  }
+  if (q.get("admin")) {
+    $("adminUrlInput").value = q.get("admin");
+    adminInputDirty = true;
+  }
+  if (q.get("rate")) $("maxBitrateInput").value = q.get("rate");
+  if (q.get("vmode")) $("videoModeSelect").value = q.get("vmode");
+  if (q.get("codec") && $("codecSelect")) $("codecSelect").value = q.get("codec");
+  if (q.get("code") && $("accessCodeInput")) {
+    $("accessCodeInput").value = q.get("code");
+    if ($("accessCodeField")) $("accessCodeField").hidden = false;
+  }
+}
+
+function normalizeDecoderCodec(rawCodec, trackName = "") {
+  const c = (rawCodec || "").trim();
+  const n = (trackName || "").toLowerCase();
+  if (c.startsWith("hev1.") || c.startsWith("hvc1.") || n.includes("h265") || n.includes("hevc")) {
+    if (c.startsWith("hev1.")) return c;
+    if (c.startsWith("hvc1.")) return `hev1.${c.slice(5)}`;
+    return H265_CODEC;
+  }
+  return H264_CODEC;
+}
+
+async function resolveEncoderCodec(requestedChoice, width, height, bitrate, framerate) {
+  if (requestedChoice !== "h265" || typeof VideoEncoder === "undefined") {
+    return H264_CODEC;
+  }
+  if (typeof VideoEncoder.isConfigSupported === "function") {
+    try {
+      const probe = await VideoEncoder.isConfigSupported({
+        codec: H265_CODEC,
+        width,
+        height,
+        bitrate,
+        framerate,
+        latencyMode: "realtime",
+        hardwareAcceleration: "prefer-hardware",
+        hevc: { format: "annexb" },
+      });
+      if (probe && probe.supported) {
+        return H265_CODEC;
+      }
+    } catch {
+      // Fall through to H.264 fallback.
+    }
+  }
+  log("H.265/HEVC hardware VideoEncoder unavailable on this device; falling back to H.264");
+  return H264_CODEC;
+}
+
+async function mintDevToken(room, uid, maxBitrateBps, accessCode = "") {
+  const payload = { room, uid, maxBitrateBps };
+  if (accessCode) payload.accessCode = accessCode;
+  const resp = await fetch("/api/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok || !body.token) {
+    throw new Error(body.error || `Token endpoint returned HTTP ${resp.status}`);
+  }
+  return body;
+}
+
+// =============================================================================
+// Web Audio Playback + RFC 6464 Audio Level Helper
+// =============================================================================
+
+function ensureAudioContext(tryResume = false) {
+  if (audioCtx) {
+    if (tryResume && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  }
+  const Ctor = window.AudioContext || window.webkitAudioContext;
+  if (!Ctor) return null;
+  audioCtx = new Ctor({ sampleRate: AUDIO_SAMPLE_RATE });
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = speakerEnabled ? 1.0 : 0.0;
+  masterGain.connect(audioCtx.destination);
+  if (tryResume && audioCtx.state === "suspended") {
+    audioCtx.resume().catch(() => {});
+  }
+  return audioCtx;
+}
+
+function computeRfc6464Dbov(samples) {
+  if (!samples || samples.length === 0) return 0x7f;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    sumSq += s * s;
+  }
+  const rms = Math.sqrt(sumSq / samples.length);
+  if (rms <= 1e-6) return 0x7f;
+  const dbov = Math.min(127, Math.max(0, Math.round(-20 * Math.log10(rms))));
+  const vad = dbov <= SPEAKING_DBOV_THRESHOLD ? 0x80 : 0x00;
+  return (vad | (dbov & 0x7f)) & 0xff;
+}
+
+function isSpeakingByte(dbovByte) {
+  if (dbovByte === null || dbovByte === undefined) return false;
+  const vad = (dbovByte & 0x80) !== 0;
+  const level = dbovByte & 0x7f;
+  return vad && level <= SPEAKING_DBOV_THRESHOLD;
+}
+
+function flashSpeakingTile(tileEl, timerHolder) {
+  if (!tileEl) return;
+  tileEl.classList.add("speaking");
+  if (timerHolder.speakTimer) clearTimeout(timerHolder.speakTimer);
+  timerHolder.speakTimer = setTimeout(() => {
+    tileEl.classList.remove("speaking");
+    timerHolder.speakTimer = null;
+  }, 450);
+}
+
+// =============================================================================
+// Remote Decoders (Per-Track Isolated VideoDecoder + AudioDecoder with Continuity Gate)
+// =============================================================================
+
+function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_CODEC, isScreen = false) {
+  const slot = {
+    decoder: null,
+    codec: initialCodec || H264_CODEC,
+    awaitingKeyframe: true,
+    needsRebuild: true,
+    unsupported: false,
+    failStreak: 0,
+    curTrackName: "",
+    curGroupId: -1n,
+    nextObjectId: 0n,
+    lastKeyframeTsUs: -1n,
+    lastKeyframeLen: -1,
+    closed: false,
+  };
+
+  const checkSupport = async (codecToCheck) => {
+    if (typeof VideoDecoder === "undefined" || typeof VideoDecoder.isConfigSupported !== "function") {
+      return;
+    }
+    const isHevc = codecToCheck.startsWith("hev") || codecToCheck.startsWith("hvc");
+    if (!isHevc) return;
+    try {
+      const res = await VideoDecoder.isConfigSupported({
+        codec: codecToCheck,
+        hardwareAcceleration: "prefer-hardware",
+      });
+      if (!slot.closed && slot.codec === codecToCheck && (!res || !res.supported)) {
+        slot.unsupported = true;
+        if (metaEl) metaEl.textContent = "Unsupported: H.265";
+        log(`VideoDecoder (${label}): H.265 hardware decode unsupported on this device`);
+      }
+    } catch {
+      // Defer to runtime configure().
+    }
+  };
+
+  const configure = () => {
+    if (slot.closed || slot.unsupported) return false;
+    if (slot.decoder && slot.decoder.state !== "closed") {
+      try { slot.decoder.close(); } catch {}
+    }
+    if (typeof VideoDecoder === "undefined") return false;
+    const dec = new VideoDecoder({
+      output: (frame) => {
+        try {
+          slot.failStreak = 0;
+          if (isScreen) stats.decodedScreenFrames += 1;
+          else stats.decodedVideoFrames += 1;
+          const tag = slot.codec.startsWith("hev") || slot.codec.startsWith("hvc") ? "H.265" : "H.264";
+          if (metaEl) metaEl.textContent = `${frame.codedWidth}×${frame.codedHeight} · ${tag}`;
+          if (canvas.width !== frame.codedWidth || canvas.height !== frame.codedHeight) {
+            canvas.width = frame.codedWidth;
+            canvas.height = frame.codedHeight;
+          }
+          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        } finally {
+          frame.close();
+        }
+      },
+      error: (e) => {
+        try { if (dec.state !== "closed") dec.close(); } catch {}
+        if (slot.decoder === dec) {
+          slot.failStreak += 1;
+          slot.needsRebuild = true;
+          slot.awaitingKeyframe = true;
+          if (slot.failStreak >= 3) {
+            slot.unsupported = true;
+            if (metaEl) metaEl.textContent = `Unsupported: ${slot.codec}`;
+            log(`VideoDecoder (${label}, ${slot.codec}) halted after repeated decode failures: ${e.message}`);
+          } else {
+            log(`VideoDecoder (${label}, ${slot.codec}) error: ${e.message}; awaiting next keyframe`);
+          }
+        }
+      },
+    });
+    const isHevc = slot.codec.startsWith("hev") || slot.codec.startsWith("hvc");
+    try {
+      dec.configure({
+        codec: slot.codec,
+        hardwareAcceleration: isHevc ? "prefer-hardware" : "no-preference",
+      });
+    } catch (e) {
+      log(`VideoDecoder (${label}) cannot configure ${slot.codec}: ${e.message}`);
+      if (metaEl) metaEl.textContent = `Unsupported: ${slot.codec}`;
+      try { if (dec.state !== "closed") dec.close(); } catch {}
+      slot.decoder = null;
+      slot.unsupported = true;
+      return false;
+    }
+    slot.decoder = dec;
+    slot.needsRebuild = false;
+    slot.awaitingKeyframe = true;
+    return true;
+  };
+
+  checkSupport(slot.codec);
+  configure();
+
+  slot.resetContinuity = () => {
+    slot.awaitingKeyframe = true;
+    slot.curTrackName = "";
+    slot.curGroupId = -1n;
+    slot.nextObjectId = 0n;
+    slot.lastKeyframeTsUs = -1n;
+    slot.lastKeyframeLen = -1;
+  };
+
+  slot.setCodec = (nextCodec) => {
+    const norm = nextCodec || H264_CODEC;
+    if (norm !== slot.codec) {
+      slot.codec = norm;
+      slot.unsupported = false;
+      slot.failStreak = 0;
+      slot.needsRebuild = true;
+      slot.resetContinuity();
+      checkSupport(norm);
+    }
+  };
+
+  slot.onDroppedFrame = (ev) => {
+    const trName = (ev.track && ev.track.name) || "";
+    if (!ev.isKeyframe && trName === slot.curTrackName && ev.groupId === slot.curGroupId) {
+      slot.awaitingKeyframe = true;
+    }
+  };
+
+  slot.decode = (ev) => {
+    if (slot.closed || slot.unsupported || typeof VideoDecoder === "undefined" || ev.payload.length === 0) {
+      return;
+    }
+    const trName = (ev.track && ev.track.name) || "";
+    if (ev.isKeyframe) {
+      // Only ignore exact duplicate keyframes or backward (<5s) out-of-order late keyframes;
+      // same-timestamp Simulcast cutover IDRs (`payload.length` or `groupId` differs across
+      // renditions) and remote F5 rejoins are accepted immediately so SPS/PPS refreshes cleanly!
+      const isExactDupKeyframe =
+        ev.groupId === slot.curGroupId &&
+        ev.timestampUs === slot.lastKeyframeTsUs &&
+        ev.payload.length === slot.lastKeyframeLen;
+      if (
+        trName === slot.curTrackName &&
+        slot.curGroupId >= 0n &&
+        ev.groupId <= slot.curGroupId &&
+        slot.lastKeyframeTsUs >= 0n &&
+        (isExactDupKeyframe ||
+          (ev.timestampUs < slot.lastKeyframeTsUs &&
+            slot.lastKeyframeTsUs - ev.timestampUs < 5_000_000n))
+      ) {
+        return;
+      }
+      if (slot.needsRebuild || !slot.decoder || slot.decoder.state !== "configured") {
+        if (!configure()) return;
+      }
+      slot.curTrackName = trName;
+      slot.curGroupId = ev.groupId;
+      slot.nextObjectId = ev.objectId + 1n;
+      slot.lastKeyframeTsUs = ev.timestampUs;
+      slot.lastKeyframeLen = ev.payload.length;
+      slot.awaitingKeyframe = false;
+    } else {
+      // Enforce strict single-GOP reference chain continuity across out-of-order QUIC uni streams!
+      if (slot.awaitingKeyframe || trName !== slot.curTrackName || ev.groupId !== slot.curGroupId) {
+        return;
+      }
+      if (ev.objectId !== slot.nextObjectId) {
+        slot.awaitingKeyframe = true;
+        return;
+      }
+      slot.nextObjectId = ev.objectId + 1n;
+    }
+    if (slot.decoder && slot.decoder.state === "configured") {
+      try {
+        slot.decoder.decode(
+          new EncodedVideoChunk({
+            type: ev.isKeyframe ? "key" : "delta",
+            timestamp: Number(ev.timestampUs),
+            data: ev.payload,
+          }),
+        );
+      } catch (e) {
+        log(`VideoDecoder (${label}) threw: ${e.message}; resetting`);
+        try { if (slot.decoder.state !== "closed") slot.decoder.close(); } catch {}
+        slot.needsRebuild = true;
+        slot.awaitingKeyframe = true;
+      }
+    }
+  };
+
+  slot.close = () => {
+    slot.closed = true;
+    if (slot.decoder && slot.decoder.state !== "closed") {
+      try { slot.decoder.close(); } catch {}
+    }
+    slot.decoder = null;
+  };
+  return slot;
+}
+
+function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
+  const slot = {
+    decoder: null,
+    channels: initialChannels === 2 ? 2 : 1,
+    nextPlayTime: 0,
+    lastGroupId: -1n,
+    lastTimestampUs: -1n,
+    needsRebuild: true,
+    closed: false,
+  };
+  const configure = () => {
+    if (slot.closed) return false;
+    if (slot.decoder && slot.decoder.state !== "closed") {
+      try { slot.decoder.close(); } catch {}
+    }
+    if (typeof AudioDecoder === "undefined") return false;
+    const dec = new AudioDecoder({
+      output: (audioData) => {
+        try {
+          stats.decodedAudioFrames += 1;
+          const ctx = ensureAudioContext(false);
+          if (!ctx || !masterGain || ctx.state !== "running") return;
+          const frames = audioData.numberOfFrames;
+          const sr = audioData.sampleRate || AUDIO_SAMPLE_RATE;
+          const chCount = Math.min(2, Math.max(1, audioData.numberOfChannels || 1));
+          const buf = ctx.createBuffer(chCount, frames, sr);
+          const tmp = new Float32Array(frames);
+          for (let ch = 0; ch < chCount; ch++) {
+            audioData.copyTo(tmp, { planeIndex: ch, format: "f32-planar" });
+            buf.getChannelData(ch).set(tmp);
+          }
+          const now = ctx.currentTime;
+          if (slot.nextPlayTime > now + 0.25) {
+            return;
+          }
+          if (slot.nextPlayTime < now + 0.015) {
+            slot.nextPlayTime = now + 0.04;
+          }
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(masterGain);
+          src.start(slot.nextPlayTime);
+          slot.nextPlayTime += frames / sr;
+        } catch {
+          // Ignore transient layout mismatches during teardown.
+        } finally {
+          audioData.close();
+        }
+      },
+      error: (e) => {
+        log(`AudioDecoder (${label}) error: ${e.message}; will rebuild`);
+        try { if (dec.state !== "closed") dec.close(); } catch {}
+        if (slot.decoder === dec) slot.needsRebuild = true;
+      },
+    });
+    try {
+      dec.configure({
+        codec: "opus",
+        sampleRate: AUDIO_SAMPLE_RATE,
+        numberOfChannels: slot.channels,
+      });
+    } catch {
+      try { if (dec.state !== "closed") dec.close(); } catch {}
+      slot.decoder = null;
+      return false;
+    }
+    slot.decoder = dec;
+    slot.needsRebuild = false;
+    return true;
+  };
+  configure();
+
+  slot.resetContinuity = () => {
+    slot.lastGroupId = -1n;
+    slot.lastTimestampUs = -1n;
+    slot.nextPlayTime = 0;
+  };
+
+  slot.setChannels = (ch) => {
+    const norm = ch === 2 ? 2 : 1;
+    if (norm !== slot.channels) {
+      slot.channels = norm;
+      slot.needsRebuild = true;
+      slot.resetContinuity();
+    }
+  };
+
+  slot.decode = (ev) => {
+    if (slot.closed || typeof AudioDecoder === "undefined" || ev.payload.length === 0) return;
+    if (ev.groupId <= slot.lastGroupId) {
+      const restarted =
+        (ev.groupId <= 8n && slot.lastGroupId > 16n) ||
+        (slot.lastTimestampUs >= 0n && ev.timestampUs + 2_000_000n < slot.lastTimestampUs);
+      if (!restarted) return;
+      slot.resetContinuity();
+    }
+    slot.lastGroupId = ev.groupId;
+    slot.lastTimestampUs = ev.timestampUs;
+    if (slot.needsRebuild || !slot.decoder || slot.decoder.state !== "configured") {
+      if (!configure()) return;
+    }
+    if (slot.decoder && slot.decoder.state === "configured") {
+      try {
+        slot.decoder.decode(
+          new EncodedAudioChunk({
+            type: "key",
+            timestamp: Number(ev.timestampUs),
+            data: ev.payload,
+          }),
+        );
+      } catch {
+        slot.needsRebuild = true;
+      }
+    }
+  };
+
+  slot.close = () => {
+    slot.closed = true;
+    if (slot.decoder && slot.decoder.state !== "closed") {
+      try { slot.decoder.close(); } catch {}
+    }
+    slot.decoder = null;
+  };
+  return slot;
+}
+
+// =============================================================================
+// Remote Participant & Screen Share DOM Lifecycle
+// =============================================================================
+
+function getOrCreateRemoteParticipant(uid, videoCodec = H264_CODEC, audioChannels = AUDIO_CHANNELS) {
+  let p = remoteParticipants.get(uid);
+  if (p) {
+    if (videoCodec) p.videoSlot.setCodec(videoCodec);
+    if (audioChannels) p.audioSlot.setChannels(audioChannels);
+    return p;
+  }
+
+  const tileEl = document.createElement("article");
+  tileEl.className = "tile";
+  tileEl.dataset.uid = uid;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 640;
+  canvas.height = 360;
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", `Video stream for ${uid}`);
+  const ctx = canvas.getContext("2d");
+
+  const overlay = document.createElement("div");
+  overlay.className = "tile-overlay";
+
+  const tag = document.createElement("span");
+  tag.className = "tile-tag";
+  const dotEl = document.createElement("span");
+  dotEl.className = "dot live";
+  const labelEl = document.createElement("span");
+  labelEl.textContent = uid;
+  tag.appendChild(dotEl);
+  tag.appendChild(labelEl);
+
+  const metaEl = document.createElement("span");
+  metaEl.className = "tile-sub";
+  metaEl.textContent = "Connecting…";
+
+  overlay.appendChild(tag);
+  overlay.appendChild(metaEl);
+  tileEl.appendChild(canvas);
+  tileEl.appendChild(overlay);
+  $("stageGrid").appendChild(tileEl);
+
+  p = {
+    uid,
+    tileEl,
+    canvas,
+    ctx,
+    labelEl,
+    metaEl,
+    dotEl,
+    videoSlot: createVideoDecoderSlot(canvas, ctx, metaEl, `${uid}/video`, videoCodec || H264_CODEC, false),
+    audioSlot: createAudioDecoderSlot(`${uid}/audio`, audioChannels || AUDIO_CHANNELS),
+    speakTimer: null,
+  };
+  remoteParticipants.set(uid, p);
+  updateParticipantCount();
+  return p;
+}
+
+function removeRemoteParticipant(uid) {
+  const p = remoteParticipants.get(uid);
+  if (!p) return;
+  if (p.speakTimer) clearTimeout(p.speakTimer);
+  p.videoSlot.close();
+  p.audioSlot.close();
+  p.tileEl.remove();
+  remoteParticipants.delete(uid);
+  updateParticipantCount();
+  log(`Participant left: ${uid}`);
+}
+
+function getOrCreateRemoteScreen(uid, videoCodec = H264_CODEC) {
+  let s = remoteScreens.get(uid);
+  if (s) {
+    if (videoCodec) s.videoSlot.setCodec(videoCodec);
+    return s;
+  }
+
+  const tileEl = document.createElement("article");
+  tileEl.className = "tile screen-tile";
+  tileEl.dataset.screenUid = uid;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 1280;
+  canvas.height = 720;
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", `Shared screen from ${uid}`);
+  const ctx = canvas.getContext("2d");
+
+  const overlay = document.createElement("div");
+  overlay.className = "tile-overlay";
+  const tag = document.createElement("span");
+  tag.className = "tile-tag";
+  tag.textContent = `Screen Share · ${uid}`;
+  const metaEl = document.createElement("span");
+  metaEl.className = "tile-sub";
+  metaEl.textContent = "1080p";
+
+  overlay.appendChild(tag);
+  overlay.appendChild(metaEl);
+  tileEl.appendChild(canvas);
+  tileEl.appendChild(overlay);
+
+  const grid = $("stageGrid");
+  grid.insertBefore(tileEl, grid.firstChild);
+
+  s = {
+    uid,
+    tileEl,
+    canvas,
+    ctx,
+    metaEl,
+    videoSlot: createVideoDecoderSlot(canvas, ctx, metaEl, `${uid}/screen`, videoCodec || H264_CODEC, true),
+  };
+  remoteScreens.set(uid, s);
+  return s;
+}
+
+function removeRemoteScreen(uid) {
+  const s = remoteScreens.get(uid);
+  if (!s) return;
+  s.videoSlot.close();
+  s.tileEl.remove();
+  remoteScreens.delete(uid);
+  log(`Screen share stopped: ${uid}`);
+}
+
+// =============================================================================
+// MSF Catalog Diffing (Serialized & Epoch-Safe)
+// =============================================================================
+
+function classifyTrack(tr) {
+  const name = (tr.name || "").toLowerCase();
+  if (name.includes("audio") || name.includes("mic")) {
+    return "audio";
+  }
+  if (name.includes("screen") || name.includes("share")) {
+    return "screen";
+  }
+  return "video";
+}
+
+function parseUidFromNs(nsStr) {
+  const parts = (nsStr || "").split("/").filter(Boolean);
+  if (parts.length >= 3 && parts[0] === "room") return parts[2];
+  return parts[parts.length - 1] || "remote";
+}
+
+function enqueueCatalogReconcile(activeSess, tracks) {
+  latestCatalogTracks = tracks;
+  pendingCatalogUpdate = { activeSess, tracks };
+  if (catalogReconcileRunning) return;
+  catalogReconcileRunning = true;
+  (async () => {
+    try {
+      while (pendingCatalogUpdate) {
+        const next = pendingCatalogUpdate;
+        pendingCatalogUpdate = null;
+        if (next.activeSess !== session) break;
+        await reconcileCatalogTracks(next.activeSess, next.tracks);
+      }
+    } catch (e) {
+      log(`Catalog error: ${e.message}`);
+    } finally {
+      catalogReconcileRunning = false;
+    }
+  })();
+}
+
+async function reconcileCatalogTracks(activeSess, tracks) {
+  if (activeSess !== session) return;
+  const desired = new Map();
+  const bestVideoByAlt = new Map();
+  const liveNamesByAlt = new Map();
+
+  for (const tr of tracks) {
+    if (!tr || !tr.namespace || !tr.name || tr.namespace === selfNs) continue;
+    const uid = parseUidFromNs(tr.namespace);
+    const kind = classifyTrack(tr);
+    const vCodec = kind === "audio" ? null : normalizeDecoderCodec(tr.codec, tr.name);
+    const aChannels = kind === "audio" && String(tr.channelConfig) === "2" ? 2 : 1;
+    if (kind === "video" && tr.altGroup !== undefined && tr.altGroup !== null) {
+      const agKey = `${tr.namespace}#alt${tr.altGroup}`;
+      let nameSet = liveNamesByAlt.get(agKey);
+      if (!nameSet) {
+        nameSet = new Set();
+        liveNamesByAlt.set(agKey, nameSet);
+      }
+      nameSet.add(tr.name);
+      const prev = bestVideoByAlt.get(agKey);
+      if (!prev || (Number(tr.bitrate) || 0) >= (Number(prev.bitrate) || 0)) {
+        bestVideoByAlt.set(agKey, tr);
+      }
+      trackKeyToSubKind.set(`${tr.namespace}/${tr.name}`, { uid, kind: "video", codec: vCodec, channels: 1 });
+    } else {
+      const subKey = `${tr.namespace}/${tr.name}`;
+      desired.set(subKey, {
+        nsParts: tr.namespace.split("/").filter(Boolean),
+        name: tr.name,
+        bitrate: Number(tr.bitrate) || 0,
+        uid,
+        kind,
+        codec: vCodec,
+        channels: aChannels,
+        trackKey: subKey,
+      });
+      trackKeyToSubKind.set(subKey, { uid, kind, codec: vCodec, channels: aChannels });
+    }
+  }
+
+  for (const [agKey, tr] of bestVideoByAlt.entries()) {
+    const uid = parseUidFromNs(tr.namespace);
+    desired.set(agKey, {
+      nsParts: tr.namespace.split("/").filter(Boolean),
+      name: tr.name,
+      bitrate: Number(tr.bitrate) || 0,
+      uid,
+      kind: "video",
+      codec: normalizeDecoderCodec(tr.codec, tr.name),
+      channels: 1,
+      trackKey: `${tr.namespace}/${tr.name}`,
+    });
+  }
+
+  // 1. Unsubscribe tracks removed from catalog, missing from live altGroup, or changed on WS QMUX.
+  for (const [subKey, sub] of Array.from(activeSubs.entries())) {
+    const nextD = desired.get(subKey);
+    const altSet = liveNamesByAlt.get(subKey);
+    const subTrackGoneFromAlt = Boolean(altSet && !altSet.has(sub.name));
+    const wsChanged =
+      Boolean(nextD) &&
+      activeSess.transportKind === "ws" &&
+      sub.kind === "video" &&
+      nextD.name !== sub.name;
+    if (!nextD || subTrackGoneFromAlt || wsChanged) {
+      activeSubs.delete(subKey);
+      if (sub.streamId !== null && activeSess === session) {
+        activeSess.unsubscribeTrack(sub.streamId).catch(() => {});
+      }
+      if (!nextD && sub.kind === "screen") {
+        // Only remove remote screen tile if no other screen sub remains for this uid.
+        let hasOtherScreen = false;
+        for (const rem of desired.values()) {
+          if (rem.kind === "screen" && rem.uid === sub.uid) hasOtherScreen = true;
+        }
+        if (!hasOtherScreen) removeRemoteScreen(sub.uid);
+      }
+    } else if (nextD && nextD.codec && nextD.codec !== sub.codec) {
+      sub.codec = nextD.codec;
+      if (sub.kind === "screen") getOrCreateRemoteScreen(sub.uid, nextD.codec);
+      else if (sub.kind === "video") getOrCreateRemoteParticipant(sub.uid, nextD.codec, 1);
+    }
+  }
+
+  const activeUids = new Set();
+  for (const d of desired.values()) {
+    if (d.kind === "video" || d.kind === "audio") activeUids.add(d.uid);
+  }
+  for (const uid of Array.from(remoteParticipants.keys())) {
+    if (!activeUids.has(uid)) removeRemoteParticipant(uid);
+  }
+
+  // 2. Subscribe to newly discovered tracks (fenced on `activeSess === session` across every await).
+  for (const [subKey, d] of desired.entries()) {
+    if (activeSess !== session) return;
+    if (activeSubs.has(subKey)) continue;
+    if (d.kind === "screen") {
+      const s = getOrCreateRemoteScreen(d.uid, d.codec || H264_CODEC);
+      s.videoSlot.resetContinuity();
+    } else {
+      const p = getOrCreateRemoteParticipant(
+        d.uid,
+        d.kind === "video" ? d.codec || H264_CODEC : undefined,
+        d.kind === "audio" ? d.channels : undefined,
+      );
+      if (d.kind === "video") p.videoSlot.resetContinuity();
+      else if (d.kind === "audio") p.audioSlot.resetContinuity();
+    }
+    const entry = {
+      streamId: null,
+      uid: d.uid,
+      kind: d.kind,
+      name: d.name,
+      bitrate: d.bitrate,
+      codec: d.codec,
+      trackKey: d.trackKey,
+    };
+    activeSubs.set(subKey, entry);
+    log(`Subscribing ${d.kind}: ${d.uid}/${d.name}`);
+    try {
+      const sid = await activeSess.subscribeTrack(d.nsParts, d.name, { rendezvousMs: 5000 });
+      if (activeSess !== session) return;
+      if (activeSubs.get(subKey) === entry) {
+        entry.streamId = sid;
+        subRetryCounts.delete(d.trackKey);
+      } else if (sid !== null && sid !== undefined) {
+        activeSess.unsubscribeTrack(sid).catch(() => {});
+      }
+    } catch (e) {
+      if (activeSubs.get(subKey) === entry) {
+        activeSubs.delete(subKey);
+      }
+      if (activeSess !== session) return;
+      log(`Subscribe ${d.uid}/${d.name} failed: ${e.message}`);
+    }
+  }
+}
+
+// =============================================================================
+// Local Capture, Synthetic Fallbacks & WebCodecs Encoding (Backpressured & Leak-Free)
+// =============================================================================
+
+function createSyntheticVideoStream(uid, labelPrefix = "LunaCast", w = 640, h = 360, fps = 24) {
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  let tick = 0;
+  const draw = () => {
+    tick += 1;
+    const hue = (tick * 5 + uid.length * 47) % 360;
+    ctx.fillStyle = labelPrefix === "Screen" ? "#111b2e" : "#0b1322";
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = `hsl(${hue}, 72%, 52%)`;
+    const barW = Math.floor(w * 0.2);
+    const barX = (tick * 7) % (w - barW);
+    ctx.fillRect(barX, Math.floor(h * 0.2), barW, Math.floor(h * 0.5));
+    ctx.fillStyle = "#f1f5f9";
+    ctx.font = `bold ${Math.round(h * 0.08)}px ui-monospace, monospace`;
+    ctx.fillText(`${labelPrefix} · ${uid}`, 24, Math.round(h * 0.14));
+    ctx.font = `${Math.round(h * 0.055)}px ui-monospace, monospace`;
+    ctx.fillText(`frame #${tick} · ${new Date().toISOString().slice(11, 23)}`, 24, h - 24);
+  };
+  draw();
+  const timer = setInterval(draw, Math.round(1000 / fps));
+  return { stream: c.captureStream(fps), timer };
+}
+
+function sessionNowUs() {
+  return Math.max(0, Math.round((performance.now() - sessionClockOriginMs) * 1000));
+}
+
+/**
+ * Align hardware/synthetic media capture timestamps (`VideoFrame.timestamp`, `AudioData.timestamp`)
+ * onto a single monotonic per-session microsecond timeline so a participant's camera, microphone,
+ * and dynamically started screen share never diverge across independent driver clock domains.
+ */
+function createCaptureTimestampNormalizer() {
+  let offsetUs = null;
+  let lastOutUs = 0;
+  return (rawTimestampUs) => {
+    const nowRelUs = sessionNowUs();
+    const raw = Number.isFinite(rawTimestampUs) ? Math.round(rawTimestampUs) : nowRelUs;
+    if (offsetUs === null) {
+      offsetUs = nowRelUs - raw;
+    }
+    let aligned = raw + offsetUs;
+    if (Math.abs(aligned - nowRelUs) > 1_000_000) {
+      offsetUs = nowRelUs - raw;
+      aligned = nowRelUs;
+    }
+    if (aligned < lastOutUs) aligned = lastOutUs;
+    lastOutUs = aligned;
+    return aligned;
+  };
+}
+
+function openVideoEncoder(
+  activeSess,
+  alias,
+  width,
+  height,
+  bitrate,
+  framerate,
+  label,
+  isScreen = false,
+  codec = H264_CODEC,
+  tsNormalizer = null,
+  onBackpressureDrop = null,
+) {
+  let groupId = 1n;
+  let objectId = 0n;
+  const normTs = tsNormalizer || createCaptureTimestampNormalizer();
+  const enc = new VideoEncoder({
+    output: (chunk) => {
+      if (session !== activeSess) return;
+      const isKf = chunk.type === "key";
+      if (isKf) {
+        groupId += 1n;
+        objectId = 0n;
+      } else {
+        objectId += 1n;
+      }
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      const alignedTsUs = normTs(chunk.timestamp);
+      activeSess
+        .publishLocFrame({
+          trackAlias: alias,
+          groupId,
+          objectId,
+          payload: data,
+          timestampUs: BigInt(alignedTsUs),
+          isKeyframe: isKf,
+          endOfGroup: false,
+          priority: isKf ? 0x20 : 0x80,
+        })
+        .then((res) => {
+          if (res && res.sent === false) {
+            if (onBackpressureDrop) onBackpressureDrop();
+          } else if (isScreen) {
+            stats.txScreenFrames += 1;
+          } else {
+            stats.txVideoFrames += 1;
+          }
+        })
+        .catch(() => {});
+    },
+    error: (e) => log(`VideoEncoder (${label}, ${codec}) error: ${e.message}`),
+  });
+  const isHevc = codec.startsWith("hev") || codec.startsWith("hvc");
+  const cfg = {
+    codec,
+    width,
+    height,
+    bitrate,
+    framerate,
+    latencyMode: "realtime",
+    hardwareAcceleration: isHevc ? "prefer-hardware" : "no-preference",
+  };
+  if (isHevc) cfg.hevc = { format: "annexb" };
+  else cfg.avc = { format: "annexb" };
+  enc.configure(cfg);
+  return enc;
+}
+
+async function acquireCameraAndMic(uid, idealW = 1280, idealH = 720) {
+  let stream = null;
+  let synTimer = null;
+  const audioConstraints = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: { ideal: 1 },
+    sampleRate: { ideal: AUDIO_SAMPLE_RATE },
+  };
+  const videoConstraints = {
+    width: { ideal: idealW },
+    height: { ideal: idealH },
+    frameRate: { ideal: 24 },
+  };
+
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: videoConstraints,
+        audio: audioConstraints,
+      });
+    } catch {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: false,
+        });
+        log("Microphone unavailable; using silent synthetic Opus fallback");
+      } catch {
+        try {
+          // Desktop / Mac mini without webcam: preserve real hardware microphone!
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: false,
+            audio: audioConstraints,
+          });
+          log("Camera unavailable; keeping real microphone + synthetic video fallback");
+        } catch (e) {
+          log(`Camera/mic unavailable (${e.message}); using synthetic AV fallback`);
+        }
+      }
+    }
+  }
+  if (!stream || stream.getVideoTracks().length === 0) {
+    const syn = createSyntheticVideoStream(uid, "Camera", idealW, idealH, 24);
+    synTimer = syn.timer;
+    if (!stream) {
+      stream = syn.stream;
+    } else {
+      stream.addTrack(syn.stream.getVideoTracks()[0]);
+    }
+  }
+  const usingSynthAudio = stream.getAudioTracks().length === 0;
+  return { stream, synTimer, usingSynthAudio };
+}
+
+function createLinearResamplerTo48k(channels) {
+  let fracPos = 0;
+  const prevSample = new Float32Array(channels);
+  let hasPrev = false;
+  return (srcPlanar, srcFrames, srcRate) => {
+    if (srcRate === AUDIO_SAMPLE_RATE || srcFrames === 0) {
+      return { packed: null, frames: srcFrames };
+    }
+    const step = srcRate / AUDIO_SAMPLE_RATE;
+    if (!hasPrev) {
+      for (let ch = 0; ch < channels; ch++) {
+        prevSample[ch] = srcPlanar[ch][0] || 0;
+      }
+      hasPrev = true;
+      fracPos = 0;
+    }
+    const maxOut = Math.ceil((srcFrames + 1) / step) + 2;
+    const outCols = Array.from({ length: channels }, () => new Float32Array(maxOut));
+    let outIdx = 0;
+    // 1-sample delayed cross-frame linear interpolation: `fracPos` stays in `[-1, srcFrames - 1)`
+    // so `i0 + 1` is ALWAYS in `[0, srcFrames - 1]` without zero-order boundary clamping clicks!
+    while (fracPos < srcFrames - 1) {
+      const i0 = Math.floor(fracPos);
+      const alpha = fracPos - i0;
+      for (let ch = 0; ch < channels; ch++) {
+        const col = srcPlanar[ch];
+        const s0 = i0 < 0 ? prevSample[ch] : col[i0];
+        const s1 = col[i0 + 1];
+        outCols[ch][outIdx] = s0 + (s1 - s0) * alpha;
+      }
+      outIdx += 1;
+      fracPos += step;
+    }
+    for (let ch = 0; ch < channels; ch++) {
+      prevSample[ch] = srcPlanar[ch][srcFrames - 1];
+    }
+    fracPos -= srcFrames;
+    const packed = new Float32Array(outIdx * channels);
+    for (let ch = 0; ch < channels; ch++) {
+      packed.set(outCols[ch].subarray(0, outIdx), ch * outIdx);
+    }
+    return { packed, frames: outIdx };
+  };
+}
+
+async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMode, codecChoice = "h264") {
+  const profile = VIDEO_PROFILES[videoMode] || VIDEO_PROFILES["720p"];
+  const acquired = await acquireCameraAndMic(uid, profile.captureW, profile.captureH);
+  if (sessionEpoch !== myEpoch || session !== activeSess) {
+    if (acquired.synTimer) clearInterval(acquired.synTimer);
+    acquired.stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+
+  localMediaStream = acquired.stream;
+  localMediaStream.getVideoTracks().forEach((t) => { t.enabled = camEnabled; });
+  localMediaStream.getAudioTracks().forEach((t) => { t.enabled = micEnabled; });
+  synthVideoTimer = acquired.synTimer;
+  audioUsingSynthetic = acquired.usingSynthAudio;
+  $("localVideo").srcObject = localMediaStream;
+  $("localLabel").textContent = `${uid} (You)`;
+
+  // 1. Publish Camera Video (highest bitrate rendition first so initial catalog carries HD!)
+  if (typeof VideoEncoder !== "undefined") {
+    const top = profile.renditions[profile.renditions.length - 1];
+    const chosenCodec = await resolveEncoderCodec(codecChoice, top.w, top.h, top.bps, 24);
+    if (sessionEpoch !== myEpoch || session !== activeSess) return;
+
+    activeVideoCodec = chosenCodec;
+    const isHevc = activeVideoCodec === H265_CODEC;
+    $("localMeta").textContent = `${profile.badge} · ${isHevc ? "H.265" : "H.264"}`;
+
+    const camTsNorm = createCaptureTimestampNormalizer();
+    const orderedRenditions = [...profile.renditions].reverse();
+    for (const r of orderedRenditions) {
+      const trName = isHevc ? `${r.name}-h265` : r.name;
+      const sid = await activeSess.publishTrack(["room", roomId, uid], trName, r.alias);
+      if (sessionEpoch !== myEpoch || session !== activeSess) return;
+      localPublishedStreams.push({ streamId: sid, alias: r.alias, name: trName, kind: "video" });
+      const item = {
+        ...r,
+        streamId: sid,
+        name: trName,
+        needsKeyframe: true,
+        encodedCount: 0,
+        enc: null,
+      };
+      item.enc = openVideoEncoder(
+        activeSess,
+        r.alias,
+        r.w,
+        r.h,
+        r.bps,
+        24,
+        trName,
+        false,
+        activeVideoCodec,
+        camTsNorm,
+        () => {
+          item.needsKeyframe = true;
+        },
+      );
+      localVideoEncoders.push(item);
+    }
+
+    const encodeCameraFrameAcrossLayers = (frame) => {
+      if (forceCameraKeyframe) {
+        for (const item of localVideoEncoders) {
+          item.needsKeyframe = true;
+        }
+        forceCameraKeyframe = false;
+      }
+      for (const item of localVideoEncoders) {
+        if (
+          !item.dynacastPaused &&
+          item.enc &&
+          item.enc.state === "configured" &&
+          item.enc.encodeQueueSize <= MAX_ENCODER_QUEUE
+        ) {
+          const kf = item.needsKeyframe || item.encodedCount % 36 === 0;
+          item.needsKeyframe = false;
+          item.encodedCount += 1;
+          item.enc.encode(frame, { keyFrame: kf });
+        }
+      }
+    };
+
+    const vTrack = localMediaStream.getVideoTracks()[0];
+    if (vTrack && typeof MediaStreamTrackProcessor !== "undefined") {
+      const processor = new MediaStreamTrackProcessor({ track: vTrack });
+      const reader = processor.readable.getReader();
+      (async () => {
+        try {
+          while (sessionEpoch === myEpoch && session === activeSess) {
+            const { value: frame, done } = await reader.read();
+            if (done || !frame) break;
+            try {
+              if (camEnabled) {
+                encodeCameraFrameAcrossLayers(frame);
+              }
+            } finally {
+              frame.close();
+            }
+          }
+        } catch {
+          // Track closed on leave.
+        } finally {
+          reader.cancel().catch(() => {});
+        }
+      })();
+    } else if (vTrack && typeof VideoFrame !== "undefined") {
+      const vidEl = $("localVideo");
+      fallbackCamFrameTimer = setInterval(() => {
+        if (sessionEpoch !== myEpoch || session !== activeSess || !camEnabled || !vidEl || vidEl.readyState < 2) {
+          return;
+        }
+        let frame = null;
+        try {
+          frame = new VideoFrame(vidEl, { timestamp: sessionNowUs() });
+          encodeCameraFrameAcrossLayers(frame);
+        } catch {
+          // Video element not yet ready for frame grab.
+        } finally {
+          if (frame) frame.close();
+        }
+      }, 42);
+    }
+  } else {
+    log("WebCodecs VideoEncoder unavailable; video publishing disabled");
+  }
+
+  // 2. Publish Microphone Audio (Opus @ 48 kHz + linear resampler for 44.1k/96k hardware mics)
+  if (typeof AudioEncoder !== "undefined") {
+    const aTrack = localMediaStream.getAudioTracks()[0];
+    const aSettings = aTrack && aTrack.getSettings ? aTrack.getSettings() : {};
+    const encChannels = aSettings.channelCount === 2 ? 2 : 1;
+    const audioTrackName = encChannels === 2 ? "audio-stereo" : "audio";
+    const audioAlias = 2n;
+
+    const audioSid = await activeSess.publishTrack(["room", roomId, uid], audioTrackName, audioAlias);
+    if (sessionEpoch !== myEpoch || session !== activeSess) return;
+    localPublishedStreams.push({ streamId: audioSid, alias: audioAlias, name: audioTrackName, kind: "audio" });
+
+    let audioGroup = 1n;
+    let lastDbov = 0x7f;
+    const publishedChannels = encChannels;
+    const micTsNorm = createCaptureTimestampNormalizer();
+
+    const createAndConfigureAudioEnc = (ch) => {
+      const enc = new AudioEncoder({
+        output: (chunk) => {
+          if (session !== activeSess) return;
+          const data = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(data);
+          audioGroup += 1n;
+          const alignedTsUs = micTsNorm(chunk.timestamp);
+          activeSess
+            .publishLocFrame({
+              trackAlias: audioAlias,
+              groupId: audioGroup,
+              objectId: 0n,
+              payload: data,
+              timestampUs: BigInt(alignedTsUs),
+              isKeyframe: true,
+              endOfGroup: true,
+              priority: 0x10,
+              audioLevelDbov: lastDbov,
+            })
+            .then((res) => {
+              if (!res || res.sent !== false) {
+                stats.txAudioFrames += 1;
+              }
+            })
+            .catch(() => {});
+        },
+        error: (e) => log(`AudioEncoder error: ${e.message}`),
+      });
+      enc.configure({
+        codec: "opus",
+        sampleRate: AUDIO_SAMPLE_RATE,
+        numberOfChannels: ch,
+        bitrate: ch === 2 ? 64_000 : 48_000,
+      });
+      return enc;
+    };
+
+    localAudioEncoder = createAndConfigureAudioEnc(publishedChannels);
+
+    if (aTrack && typeof MediaStreamTrackProcessor !== "undefined") {
+      const aProc = new MediaStreamTrackProcessor({ track: aTrack });
+      const aReader = aProc.readable.getReader();
+      const localSpeakHolder = {
+        get speakTimer() { return localSpeakTimer; },
+        set speakTimer(v) { localSpeakTimer = v; },
+      };
+      const resampler = createLinearResamplerTo48k(publishedChannels);
+      let resampledTsUs = sessionNowUs();
+      (async () => {
+        try {
+          while (sessionEpoch === myEpoch && session === activeSess) {
+            const { value: aData, done } = await aReader.read();
+            if (done || !aData) break;
+            try {
+              if (micEnabled) {
+                const actualCh = Math.min(2, Math.max(1, aData.numberOfChannels || 1));
+                const actualSr = aData.sampleRate || AUDIO_SAMPLE_RATE;
+                if (!localAudioEncoder || localAudioEncoder.state !== "configured") {
+                  try {
+                    if (localAudioEncoder && localAudioEncoder.state !== "closed") {
+                      localAudioEncoder.close();
+                    }
+                    localAudioEncoder = createAndConfigureAudioEnc(publishedChannels);
+                  } catch {
+                    // Skip frame if encoder rebuild fails.
+                  }
+                }
+                if (
+                  localAudioEncoder &&
+                  localAudioEncoder.state === "configured" &&
+                  localAudioEncoder.encodeQueueSize <= MAX_ENCODER_QUEUE
+                ) {
+                  const frames = aData.numberOfFrames;
+                  const rawPlanes = Array.from({ length: actualCh }, () => new Float32Array(frames));
+                  try {
+                    for (let ch = 0; ch < actualCh; ch++) {
+                      aData.copyTo(rawPlanes[ch], { planeIndex: ch, format: "f32-planar" });
+                    }
+                  } catch {
+                    // Leave zero-filled on layout mismatch.
+                  }
+                  // Keep encoded Opus channel count strictly locked to `publishedChannels`
+                  // (`audio` = mono, `audio-stereo` = stereo) so decoder & MSF catalog never diverge!
+                  let targetPlanes = rawPlanes;
+                  if (publishedChannels === 1 && actualCh >= 2) {
+                    const mono = new Float32Array(frames);
+                    const c0 = rawPlanes[0];
+                    const c1 = rawPlanes[1];
+                    for (let i = 0; i < frames; i++) mono[i] = (c0[i] + c1[i]) * 0.5;
+                    targetPlanes = [mono];
+                  } else if (publishedChannels === 2 && actualCh === 1) {
+                    targetPlanes = [rawPlanes[0], rawPlanes[0]];
+                  }
+                  lastDbov = computeRfc6464Dbov(targetPlanes[0]);
+                  if (isSpeakingByte(lastDbov)) {
+                    flashSpeakingTile($("localTile"), localSpeakHolder);
+                  }
+                  if (actualSr === AUDIO_SAMPLE_RATE && actualCh === publishedChannels) {
+                    localAudioEncoder.encode(aData);
+                  } else if (typeof AudioData !== "undefined") {
+                    if (actualSr === AUDIO_SAMPLE_RATE) {
+                      const packed = new Float32Array(frames * publishedChannels);
+                      for (let ch = 0; ch < publishedChannels; ch++) {
+                        packed.set(targetPlanes[ch], ch * frames);
+                      }
+                      const adMatched = new AudioData({
+                        format: "f32-planar",
+                        sampleRate: AUDIO_SAMPLE_RATE,
+                        numberOfFrames: frames,
+                        numberOfChannels: publishedChannels,
+                        timestamp: Number.isFinite(aData.timestamp) ? aData.timestamp : sessionNowUs(),
+                        data: packed,
+                      });
+                      try {
+                        localAudioEncoder.encode(adMatched);
+                      } finally {
+                        adMatched.close();
+                      }
+                    } else {
+                      const rs = resampler(targetPlanes, frames, actualSr);
+                      if (rs.frames > 0 && rs.packed) {
+                        const ad48 = new AudioData({
+                          format: "f32-planar",
+                          sampleRate: AUDIO_SAMPLE_RATE,
+                          numberOfFrames: rs.frames,
+                          numberOfChannels: publishedChannels,
+                          timestamp: resampledTsUs,
+                          data: rs.packed,
+                        });
+                        try {
+                          resampledTsUs += Math.round((rs.frames * 1_000_000) / AUDIO_SAMPLE_RATE);
+                          localAudioEncoder.encode(ad48);
+                        } finally {
+                          ad48.close();
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            } finally {
+              aData.close();
+            }
+          }
+        } catch {
+          // Audio track ended.
+        } finally {
+          aReader.cancel().catch(() => {});
+        }
+      })();
+    } else if (typeof AudioData !== "undefined") {
+      // Headless / no-microphone fallback: emit near-silent (-77 dBov, VAD=0) 20ms PCM frames so real
+      // Opus packets flow without audible hum or false active-speaker dominance!
+      let tsUs = sessionNowUs();
+      let phase = 0;
+      const pcm = new Float32Array(AUDIO_FRAME_SAMPLES * publishedChannels);
+      synthAudioTimer = setInterval(() => {
+        if (
+          sessionEpoch !== myEpoch ||
+          session !== activeSess ||
+          !micEnabled ||
+          !localAudioEncoder ||
+          localAudioEncoder.state !== "configured" ||
+          localAudioEncoder.encodeQueueSize > MAX_ENCODER_QUEUE
+        ) {
+          return;
+        }
+        for (let i = 0; i < AUDIO_FRAME_SAMPLES; i++) {
+          const s = Math.sin(phase) * 0.0002;
+          pcm[i] = s;
+          if (publishedChannels === 2) pcm[AUDIO_FRAME_SAMPLES + i] = s;
+          phase += (2 * Math.PI * 330) / AUDIO_SAMPLE_RATE;
+        }
+        lastDbov = computeRfc6464Dbov(pcm.subarray(0, AUDIO_FRAME_SAMPLES));
+        const ad = new AudioData({
+          format: "f32-planar",
+          sampleRate: AUDIO_SAMPLE_RATE,
+          numberOfFrames: AUDIO_FRAME_SAMPLES,
+          numberOfChannels: publishedChannels,
+          timestamp: tsUs,
+          data: pcm,
+        });
+        try {
+          tsUs += 20_000;
+          localAudioEncoder.encode(ad);
+        } finally {
+          ad.close();
+        }
+      }, 20);
+    }
+  } else {
+    log("WebCodecs AudioEncoder unavailable; audio publishing disabled");
+  }
+}
+
+// =============================================================================
+// Dynamic Screen Share (Mutex-Guarded & Epoch-Safe)
+// =============================================================================
+
+async function startScreenShare(forceSynthetic = false) {
+  if (!session || screenActive || screenBusy) return;
+  if (typeof VideoEncoder === "undefined") {
+    log("VideoEncoder unavailable; cannot share screen");
+    return;
+  }
+  const myEpoch = sessionEpoch;
+  const myOp = ++screenOpSeq;
+  const activeSess = session;
+  screenBusy = true;
+  screenCancelRequested = false;
+  $("btnToggleScreen").disabled = true;
+
+  const task = (async () => {
+    let stream = null;
+    let localSynTimer = null;
+    let publishedSid = null;
+
+    try {
+      if (!forceSynthetic && navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 15 } },
+            audio: false,
+          });
+        } catch (e) {
+          log(`Screen share cancelled or unavailable (${e.message})`);
+          return;
+        }
+      } else {
+        const syn = createSyntheticVideoStream(currentUid, "Screen", 1920, 1080, 15);
+        localSynTimer = syn.timer;
+        stream = syn.stream;
+      }
+
+      if (sessionEpoch !== myEpoch || screenOpSeq !== myOp || session !== activeSess || screenCancelRequested) {
+        if (localSynTimer) clearInterval(localSynTimer);
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      const vTrack = stream.getVideoTracks()[0];
+      const settings = vTrack.getSettings ? vTrack.getSettings() : {};
+      const w = Math.min(1920, Math.max(320, (settings.width || 1920) & ~1));
+      const h = Math.min(1080, Math.max(180, (settings.height || 1080) & ~1));
+      const scrCodec = await resolveEncoderCodec(activeCodecChoice, w, h, 1_800_000, 15);
+
+      if (sessionEpoch !== myEpoch || screenOpSeq !== myOp || session !== activeSess || screenCancelRequested) {
+        if (localSynTimer) clearInterval(localSynTimer);
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      const alias = nextPublishAlias;
+      nextPublishAlias += 1n;
+      const scrTrackName = scrCodec === H265_CODEC ? "screen-h265" : "screen";
+      publishedSid = await activeSess.publishTrack(["room", currentRoom, currentUid], scrTrackName, alias);
+
+      if (sessionEpoch !== myEpoch || screenOpSeq !== myOp || session !== activeSess || screenCancelRequested) {
+        if (localSynTimer) clearInterval(localSynTimer);
+        stream.getTracks().forEach((t) => t.stop());
+        if (publishedSid !== null && publishedSid !== undefined) {
+          await activeSess.unpublishTrack(publishedSid).catch(() => {});
+        }
+        return;
+      }
+
+      let screenNeedsKeyframe = true;
+      screenDynacastPaused = false;
+      const scrTsNorm = createCaptureTimestampNormalizer();
+      screenStream = stream;
+      screenSynthTimer = localSynTimer;
+      screenPubStreamId = publishedSid;
+      screenActive = true;
+      screenEncoder = openVideoEncoder(
+        activeSess,
+        alias,
+        w,
+        h,
+        1_800_000,
+        15,
+        scrTrackName,
+        true,
+        scrCodec,
+        scrTsNorm,
+        () => {
+          screenNeedsKeyframe = true;
+        },
+      );
+
+      const tileEl = document.createElement("article");
+      tileEl.className = "tile screen-tile";
+      const vid = document.createElement("video");
+      vid.autoplay = true;
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.srcObject = stream;
+      const overlay = document.createElement("div");
+      overlay.className = "tile-overlay";
+      const tagSpan = document.createElement("span");
+      tagSpan.className = "tile-tag";
+      tagSpan.textContent = "Your Screen Share";
+      const subSpan = document.createElement("span");
+      subSpan.className = "tile-sub";
+      subSpan.textContent = `${w}×${h}`;
+      overlay.appendChild(tagSpan);
+      overlay.appendChild(subSpan);
+      tileEl.appendChild(vid);
+      tileEl.appendChild(overlay);
+      const grid = $("stageGrid");
+      grid.insertBefore(tileEl, grid.firstChild);
+      screenTileEl = tileEl;
+
+      syncControlButtons();
+      log(`Started screen share (${w}×${h}, alias=${alias})`);
+
+      vTrack.onended = () => {
+        stopScreenShare().catch(() => {});
+      };
+
+      if (typeof MediaStreamTrackProcessor !== "undefined") {
+        const proc = new MediaStreamTrackProcessor({ track: vTrack });
+        const reader = proc.readable.getReader();
+        let frameCount = 0;
+        (async () => {
+          try {
+            while (sessionEpoch === myEpoch && session === activeSess && screenActive) {
+              const { value: frame, done } = await reader.read();
+              if (done || !frame) break;
+              try {
+                if (
+                  !screenDynacastPaused &&
+                  screenEncoder &&
+                  screenEncoder.state === "configured" &&
+                  screenEncoder.encodeQueueSize <= MAX_ENCODER_QUEUE
+                ) {
+                  const kf = screenNeedsKeyframe || screenForceKeyframe || frameCount % 30 === 0;
+                  screenNeedsKeyframe = false;
+                  screenForceKeyframe = false;
+                  screenEncoder.encode(frame, { keyFrame: kf });
+                  frameCount += 1;
+                }
+              } finally {
+                frame.close();
+              }
+            }
+          } catch {
+            // Screen track stopped.
+          } finally {
+            reader.cancel().catch(() => {});
+          }
+        })();
+      } else if (typeof VideoFrame !== "undefined") {
+        let frameCount = 0;
+        fallbackScreenFrameTimer = setInterval(() => {
+          if (sessionEpoch !== myEpoch || session !== activeSess || !screenActive || vid.readyState < 2) {
+            return;
+          }
+          let frame = null;
+          try {
+            if (screenDynacastPaused) return;
+            frame = new VideoFrame(vid, { timestamp: sessionNowUs() });
+            if (
+              screenEncoder &&
+              screenEncoder.state === "configured" &&
+              screenEncoder.encodeQueueSize <= MAX_ENCODER_QUEUE
+            ) {
+              const kf = screenNeedsKeyframe || screenForceKeyframe || frameCount % 30 === 0;
+              screenNeedsKeyframe = false;
+              screenForceKeyframe = false;
+              screenEncoder.encode(frame, { keyFrame: kf });
+              frameCount += 1;
+            }
+          } catch {
+            // Video element not yet ready.
+          } finally {
+            if (frame) frame.close();
+          }
+        }, 67);
+      }
+    } finally {
+      if (screenStartTask === task) {
+        screenStartTask = null;
+      }
+      if (screenOpSeq === myOp && sessionEpoch === myEpoch) {
+        screenBusy = false;
+        $("btnToggleScreen").disabled = false;
+      }
+    }
+  })();
+
+  screenStartTask = task;
+  return task;
+}
+
+async function stopScreenShare() {
+  screenOpSeq += 1;
+  screenCancelRequested = true;
+  if (screenStartTask) {
+    const inflight = screenStartTask;
+    screenStartTask = null;
+    await inflight.catch(() => {});
+  }
+  if (fallbackScreenFrameTimer) {
+    clearInterval(fallbackScreenFrameTimer);
+    fallbackScreenFrameTimer = null;
+  }
+  screenBusy = false;
+  if ($("btnToggleScreen")) $("btnToggleScreen").disabled = false;
+  if (!screenActive) return;
+  screenActive = false;
+  screenDynacastPaused = false;
+  if (screenSynthTimer) {
+    clearInterval(screenSynthTimer);
+    screenSynthTimer = null;
+  }
+  if (screenEncoder) {
+    try { if (screenEncoder.state !== "closed") screenEncoder.close(); } catch {}
+    screenEncoder = null;
+  }
+  if (screenStream) {
+    screenStream.getTracks().forEach((t) => t.stop());
+    screenStream = null;
+  }
+  if (screenTileEl) {
+    screenTileEl.remove();
+    screenTileEl = null;
+  }
+  const sid = screenPubStreamId;
+  screenPubStreamId = null;
+  syncControlButtons();
+  if (sid !== null && sid !== undefined && session) {
+    await session.unpublishTrack(sid).catch(() => {});
+  }
+  log("Stopped screen share (PUBLISH_DONE sent)");
+}
+
+// =============================================================================
+// Meeting Join / Leave Lifecycle (Epoch-Fenced)
+// =============================================================================
+
+function isNonRetryableMoqtError(code) {
+  return code === 1n || code === 3n || code === 4n || code === 5n || code === 0x12n;
+}
+
+function scheduleCatalogResubscribe(targetSess, targetEpoch, roomId, delayMs = 600) {
+  if (catalogRetryTimer) {
+    clearTimeout(catalogRetryTimer);
+    catalogRetryTimer = null;
+  }
+  catalogRetryTimer = setTimeout(() => {
+    catalogRetryTimer = null;
+    if (session !== targetSess || sessionEpoch !== targetEpoch || catalogStreamId !== null) {
+      return;
+    }
+    targetSess
+      .subscribeRoomCatalog(roomId)
+      .then((sid) => {
+        if (session === targetSess && sessionEpoch === targetEpoch) {
+          catalogStreamId = sid;
+        }
+      })
+      .catch(() => {
+        if (session === targetSess && sessionEpoch === targetEpoch) {
+          scheduleCatalogResubscribe(targetSess, targetEpoch, roomId, Math.min(5000, delayMs * 2));
+        }
+      });
+  }, delayMs);
+}
+
+async function cleanupCurrentSessionResources() {
+  if (pendingSession && pendingSession !== session) {
+    const inflight = pendingSession;
+    pendingSession = null;
+    inflight.close({ notify: false });
+  }
+  await stopScreenShare();
+
+  if (catalogRetryTimer) { clearTimeout(catalogRetryTimer); catalogRetryTimer = null; }
+  if (subRetryTimer) { clearTimeout(subRetryTimer); subRetryTimer = null; }
+  if (localSpeakTimer) { clearTimeout(localSpeakTimer); localSpeakTimer = null; }
+  if (copyInviteTimer) { clearTimeout(copyInviteTimer); copyInviteTimer = null; }
+  subRetryCounts.clear();
+  catalogStreamId = null;
+  latestCatalogTracks = [];
+  screenDynacastPaused = false;
+
+  if (fallbackCamFrameTimer) { clearInterval(fallbackCamFrameTimer); fallbackCamFrameTimer = null; }
+  if (synthVideoTimer) { clearInterval(synthVideoTimer); synthVideoTimer = null; }
+  if (synthAudioTimer) { clearInterval(synthAudioTimer); synthAudioTimer = null; }
+
+  for (const item of localVideoEncoders) {
+    try { if (item.enc && item.enc.state !== "closed") item.enc.close(); } catch {}
+  }
+  localVideoEncoders = [];
+  if (localAudioEncoder) {
+    try { if (localAudioEncoder.state !== "closed") localAudioEncoder.close(); } catch {}
+    localAudioEncoder = null;
+  }
+  const pubsToClose = localPublishedStreams;
+  localPublishedStreams = [];
+  nextPublishAlias = 10n;
+
+  if (localMediaStream) {
+    localMediaStream.getTracks().forEach((t) => t.stop());
+    localMediaStream = null;
+  }
+  if ($("localVideo")) $("localVideo").srcObject = null;
+  if ($("localTile")) $("localTile").classList.remove("speaking");
+
+  for (const uid of Array.from(remoteParticipants.keys())) removeRemoteParticipant(uid);
+  for (const uid of Array.from(remoteScreens.keys())) removeRemoteScreen(uid);
+  activeSubs.clear();
+  trackKeyToSubKind.clear();
+  pendingCatalogUpdate = null;
+
+  if (session) {
+    const old = session;
+    session = null;
+    if (!old.closed && pubsToClose.length > 0) {
+      for (const pub of pubsToClose) {
+        if (pub.streamId !== null && pub.streamId !== undefined) {
+          await old.unpublishTrack(pub.streamId).catch(() => {});
+        }
+      }
+    }
+    old.close({ notify: false });
+  }
+  if (audioCtx && audioCtx.state === "running") {
+    audioCtx.suspend().catch(() => {});
+  }
+  transportLabel = "-";
+
+  $("meetingPanel").hidden = true;
+  $("controlBar").hidden = true;
+  $("lobbyPanel").hidden = false;
+  $("badgeRoom").hidden = true;
+  $("badgePeers").hidden = true;
+  $("btnCopyInvite").hidden = true;
+  $("badgeTransport").textContent = "Disconnected";
+  $("badgeTransport").className = "pill";
+}
+
+function runSerializedCleanup() {
+  lifecycleChain = lifecycleChain.then(() => cleanupCurrentSessionResources()).catch(() => {});
+  return lifecycleChain;
+}
+
+async function leaveMeeting({ preserveError = false } = {}) {
+  sessionEpoch += 1;
+  screenBusy = false;
+  $("btnToggleScreen").disabled = false;
+  $("btnJoin").disabled = false;
+  if (!preserveError) showLobbyError("");
+  await runSerializedCleanup();
+}
+
+async function joinMeeting(overrides = {}) {
+  const myEpoch = ++sessionEpoch;
+  showLobbyError("");
+
+  const room = (overrides.room || $("roomInput").value || "").trim();
+  const uid = (overrides.uid || $("uidInput").value || "").trim();
+  const mode = overrides.mode || $("transportSelect").value || "auto";
+  const videoMode = overrides.videoMode || $("videoModeSelect").value || "720p";
+  const codecChoice = overrides.codec || ($("codecSelect") && $("codecSelect").value) || "h264";
+  const maxBitrateBps = Number(overrides.maxBitrateBps ?? $("maxBitrateInput").value) || 0;
+  const accessCode = overrides.accessCode ?? ($("accessCodeInput") ? $("accessCodeInput").value : "");
+
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(room) || !/^[A-Za-z0-9_-]{1,32}$/.test(uid)) {
+    showLobbyError("Room ID and UID must match [A-Za-z0-9_-]{1,32}.");
+    return;
+  }
+
+  $("btnJoin").disabled = true;
+  ensureAudioContext(true);
+
+  let newSess = null;
+  try {
+    await runSerializedCleanup();
+    if (sessionEpoch !== myEpoch) return;
+
+    const customWtTarget = Boolean(overrides.wtUrl) || wtInputDirty;
+    let jwt = overrides.jwt || "";
+    let wtUrl = overrides.wtUrl || $("wtUrlInput").value.trim();
+    let adminUrl = overrides.adminUrl || $("adminUrlInput").value.trim();
+    let wsUrl = overrides.wsUrl || (adminInputDirty ? "" : serverWsUrl);
+    // Never pin local dev-server `certSha256` against a custom/WebPKI-CA `wtUrl` unless explicitly requested!
+    let certHex = overrides.certSha256 || (customWtTarget ? "" : serverCertSha256);
+
+    if (!jwt) {
+      const minted = await mintDevToken(room, uid, maxBitrateBps, accessCode);
+      if (sessionEpoch !== myEpoch) return;
+      jwt = minted.token;
+      if (minted.certSha256) serverCertSha256 = minted.certSha256;
+      if (!overrides.wtUrl && !wtInputDirty && minted.wtUrl) wtUrl = minted.wtUrl;
+      if (!overrides.adminUrl && !adminInputDirty && minted.adminUrl) adminUrl = minted.adminUrl;
+      if (!overrides.wsUrl && !adminInputDirty && minted.wsUrl) wsUrl = minted.wsUrl;
+      if (!overrides.certSha256 && !customWtTarget) certHex = minted.certSha256 || "";
+    }
+
+    let serverCertHashBytes = null;
+    if (certHex) {
+      try {
+        serverCertHashBytes = hexToCertBytes(certHex);
+      } catch {
+        serverCertHashBytes = null;
+      }
+    }
+
+    currentRoom = room;
+    currentUid = uid;
+    selfNs = `room/${room}/${uid}`;
+    sessionClockOriginMs = performance.now();
+    activeCodecChoice = codecChoice;
+    activeVideoCodec = H264_CODEC;
+    micEnabled = true;
+    camEnabled = true;
+    forceCameraKeyframe = true;
+    resetStats();
+
+    newSess = new LunaCastSession({
+      wasmUrl: "./lunacast_wasm.wasm",
+      authJwt: jwt,
+      targetBufferMs: 60,
+      onClose: (reason) => {
+        if (session === newSess) {
+          const expectedAfterLeave = sessionEpoch + 1;
+          leaveMeeting({ preserveError: true }).then(() => {
+            if (sessionEpoch === expectedAfterLeave && session === null) {
+              showLobbyError(`Disconnected from meeting (${reason || "session closed"}).`);
+            }
+          });
+        }
+      },
+      onEvent: (ev) => {
+        if (session !== newSess) return;
+        if (ev.type === "Connected") {
+          log("MOQT draft-23 handshake established");
+        } else if (ev.type === "CatalogUpdated") {
+          log(`Catalog (${ev.tracks.length} tracks)`);
+          enqueueCatalogReconcile(newSess, ev.tracks);
+        } else if (ev.type === "PublisherUpdateRequested") {
+          if (screenPubStreamId !== null && ev.streamId === screenPubStreamId) {
+            if (ev.paused !== null) {
+              screenDynacastPaused = ev.paused;
+            }
+            if (ev.requestKeyframe || ev.paused === false) {
+              screenForceKeyframe = true;
+            }
+          } else {
+            for (const item of localVideoEncoders) {
+              if (item.streamId === ev.streamId) {
+                if (ev.paused !== null) {
+                  item.dynacastPaused = ev.paused;
+                }
+                if (ev.requestKeyframe || ev.paused === false) {
+                  item.needsKeyframe = true;
+                }
+              }
+            }
+          }
+        } else if (ev.type === "TrackEnded") {
+          log(`Track ended sid=${ev.streamId} status=${ev.statusCode}: ${ev.reason}`);
+          if (catalogStreamId !== null && ev.streamId === catalogStreamId) {
+            catalogStreamId = null;
+            scheduleCatalogResubscribe(newSess, myEpoch, room, 500);
+          } else {
+            // Publisher sent `PUBLISH_DONE`: remove finished subscription & screen tile cleanly
+            // WITHOUT re-subscribing against stale `latestCatalogTracks`!
+            for (const [subKey, sub] of Array.from(activeSubs.entries())) {
+              if (sub.streamId === ev.streamId) {
+                activeSubs.delete(subKey);
+                if (sub.kind === "screen") {
+                  let hasOtherScreen = false;
+                  for (const rem of activeSubs.values()) {
+                    if (rem.kind === "screen" && rem.uid === sub.uid) hasOtherScreen = true;
+                  }
+                  if (!hasOtherScreen) removeRemoteScreen(sub.uid);
+                }
+              }
+            }
+          }
+        } else if (ev.type === "RequestRejected") {
+          log(`Request rejected sid=${ev.streamId} code=${ev.code}: ${ev.reason}`);
+          if (catalogStreamId !== null && ev.streamId === catalogStreamId) {
+            catalogStreamId = null;
+            if (!isNonRetryableMoqtError(ev.code)) {
+              scheduleCatalogResubscribe(newSess, myEpoch, room, 800);
+            }
+          } else if (screenPubStreamId !== null && ev.streamId === screenPubStreamId) {
+            log(`Screen share publish rejected by server (code=${ev.code})`);
+            stopScreenShare().catch(() => {});
+          } else {
+            let matchedLocalPub = false;
+            for (let i = localPublishedStreams.length - 1; i >= 0; i--) {
+              const pub = localPublishedStreams[i];
+              if (pub.streamId === ev.streamId) {
+                matchedLocalPub = true;
+                localPublishedStreams.splice(i, 1);
+                if (pub.kind === "audio" && localAudioEncoder) {
+                  try { if (localAudioEncoder.state !== "closed") localAudioEncoder.close(); } catch {}
+                  localAudioEncoder = null;
+                } else {
+                  for (let j = localVideoEncoders.length - 1; j >= 0; j--) {
+                    if (localVideoEncoders[j].streamId === ev.streamId) {
+                      try {
+                        if (localVideoEncoders[j].enc && localVideoEncoders[j].enc.state !== "closed") {
+                          localVideoEncoders[j].enc.close();
+                        }
+                      } catch {}
+                      localVideoEncoders.splice(j, 1);
+                    }
+                  }
+                }
+              }
+            }
+            if (!matchedLocalPub) {
+              let shouldRetrySub = false;
+              for (const [subKey, sub] of Array.from(activeSubs.entries())) {
+                if (sub.streamId === ev.streamId) {
+                  activeSubs.delete(subKey);
+                  if (!isNonRetryableMoqtError(ev.code)) {
+                    const prevTries = subRetryCounts.get(sub.trackKey) || 0;
+                    if (prevTries < 3) {
+                      subRetryCounts.set(sub.trackKey, prevTries + 1);
+                      shouldRetrySub = true;
+                    }
+                  }
+                }
+              }
+              if (shouldRetrySub && latestCatalogTracks.length > 0 && !subRetryTimer) {
+                subRetryTimer = setTimeout(() => {
+                  subRetryTimer = null;
+                  if (session === newSess && sessionEpoch === myEpoch && latestCatalogTracks.length > 0) {
+                    enqueueCatalogReconcile(newSess, latestCatalogTracks);
+                  }
+                }, 600);
+              }
+            }
+          }
+        } else if (ev.type === "MediaFrame") {
+          const offMs = Number(newSess.clockOffsetUs()) / 1000;
+          if ($("statSlew")) $("statSlew").textContent = `${offMs.toFixed(1)} ms`;
+          if (!ev.track) return;
+
+          const nsStr = (ev.track.namespace || []).join("/");
+          const trName = ev.track.name || "";
+          const tk = `${nsStr}/${trName}`;
+          const mapped = trackKeyToSubKind.get(tk) || {
+            uid: parseUidFromNs(nsStr),
+            kind: classifyTrack({ name: trName }),
+            codec: normalizeDecoderCodec("", trName),
+            channels: trName.includes("stereo") ? 2 : 1,
+          };
+          if (mapped.uid === currentUid) return;
+
+          if (mapped.kind === "audio") {
+            stats.rxAudioFrames += 1;
+            if ($("statAudioRx")) $("statAudioRx").textContent = String(stats.rxAudioFrames);
+            const p = getOrCreateRemoteParticipant(mapped.uid, undefined, mapped.channels);
+            p.audioSlot.decode(ev);
+            if (isSpeakingByte(ev.audioLevelDbov)) {
+              flashSpeakingTile(p.tileEl, p);
+            }
+          } else if (mapped.kind === "screen") {
+            const s = getOrCreateRemoteScreen(mapped.uid, mapped.codec || H264_CODEC);
+            if (ev.schedule.kind === "DropLate") {
+              s.videoSlot.onDroppedFrame(ev);
+              return;
+            }
+            stats.rxScreenFrames += 1;
+            if ($("statScreenRx")) $("statScreenRx").textContent = String(stats.rxScreenFrames);
+            s.videoSlot.decode(ev);
+          } else {
+            const p = getOrCreateRemoteParticipant(mapped.uid, mapped.codec || H264_CODEC, undefined);
+            if (ev.schedule.kind === "DropLate") {
+              p.videoSlot.onDroppedFrame(ev);
+              return;
+            }
+            stats.rxVideoFrames += 1;
+            if ($("statVideoRx")) $("statVideoRx").textContent = String(stats.rxVideoFrames);
+            p.videoSlot.decode(ev);
+          }
+        }
+      },
+    });
+
+    pendingSession = newSess;
+    const info = await newSess.connect({
+      mode,
+      wtUrl,
+      adminUrl,
+      wsUrl,
+      serverCertHashBytes,
+    });
+    if (pendingSession === newSess) pendingSession = null;
+    if (sessionEpoch !== myEpoch) {
+      newSess.close({ notify: false });
+      return;
+    }
+
+    session = newSess;
+    transportLabel = info.transport === "webtransport" ? "WebTransport" : "WS QMUX-v1";
+
+    $("lobbyPanel").hidden = true;
+    $("meetingPanel").hidden = false;
+    $("controlBar").hidden = false;
+    $("badgeRoom").hidden = false;
+    $("badgeRoom").textContent = `Room: ${room}`;
+    $("badgePeers").hidden = false;
+    $("btnCopyInvite").hidden = false;
+    $("badgeTransport").textContent = `${transportLabel} (${info.protocol})`;
+    $("badgeTransport").className = "pill ok";
+    updateParticipantCount();
+    syncControlButtons();
+
+    await startLocalMediaPublish(myEpoch, newSess, room, uid, videoMode, codecChoice);
+    if (sessionEpoch !== myEpoch || session !== newSess) return;
+
+    try {
+      catalogStreamId = await newSess.subscribeRoomCatalog(room);
+    } catch {
+      if (sessionEpoch === myEpoch && session === newSess) {
+        scheduleCatalogResubscribe(newSess, myEpoch, room, 600);
+      }
+    }
+    if (sessionEpoch !== myEpoch || session !== newSess) return;
+
+    log(`Joined room "${room}" as "${uid}" via ${transportLabel} (${activeVideoCodec})`);
+  } catch (e) {
+    if (pendingSession === newSess) pendingSession = null;
+    if (newSess && session !== newSess) {
+      newSess.close({ notify: false });
+    }
+    if (sessionEpoch === myEpoch) {
+      await runSerializedCleanup();
+      showLobbyError(`Failed to join meeting: ${e.message}`);
+    }
+  } finally {
+    if (sessionEpoch === myEpoch) {
+      $("btnJoin").disabled = false;
+    }
+  }
+}
+
+function syncControlButtons() {
+  $("btnToggleMic").textContent = micEnabled ? "Mic: On" : "Mic: Muted";
+  $("btnToggleMic").className = micEnabled ? "active" : "off";
+  $("btnToggleMic").setAttribute("aria-pressed", String(micEnabled));
+  $("localMicDot").className = micEnabled ? "dot live" : "dot muted";
+
+  $("btnToggleCam").textContent = camEnabled ? "Cam: On" : "Cam: Off";
+  $("btnToggleCam").className = camEnabled ? "active" : "off";
+  $("btnToggleCam").setAttribute("aria-pressed", String(camEnabled));
+
+  $("btnToggleScreen").textContent = screenActive ? "Stop Share" : "Share Screen";
+  $("btnToggleScreen").classList.toggle("active", screenActive);
+  $("btnToggleScreen").setAttribute("aria-pressed", String(screenActive));
+
+  $("btnToggleSpeaker").textContent = speakerEnabled ? "Speaker: On" : "Speaker: Muted";
+  $("btnToggleSpeaker").className = speakerEnabled ? "active" : "off";
+  $("btnToggleSpeaker").setAttribute("aria-pressed", String(speakerEnabled));
+}
+
+// =============================================================================
+// UI Event Bindings & E2E Inspection Hook
+// =============================================================================
+
+$("wtUrlInput").addEventListener("input", () => { wtInputDirty = true; });
+$("adminUrlInput").addEventListener("input", () => { adminInputDirty = true; });
+
+$("joinForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  joinMeeting();
+});
+
+$("btnToggleMic").addEventListener("click", () => {
+  ensureAudioContext(true);
+  micEnabled = !micEnabled;
+  if (localMediaStream) {
+    localMediaStream.getAudioTracks().forEach((t) => { t.enabled = micEnabled; });
+  }
+  syncControlButtons();
+});
+
+$("btnToggleCam").addEventListener("click", () => {
+  ensureAudioContext(true);
+  camEnabled = !camEnabled;
+  if (camEnabled) forceCameraKeyframe = true;
+  if (localMediaStream) {
+    localMediaStream.getVideoTracks().forEach((t) => { t.enabled = camEnabled; });
+  }
+  syncControlButtons();
+});
+
+$("btnToggleScreen").addEventListener("click", () => {
+  ensureAudioContext(true);
+  if (screenActive) {
+    stopScreenShare().catch(() => {});
+  } else {
+    startScreenShare(false).catch((e) => log(`Screen share error: ${e.message}`));
+  }
+});
+
+$("btnToggleSpeaker").addEventListener("click", () => {
+  ensureAudioContext(true);
+  speakerEnabled = !speakerEnabled;
+  if (masterGain) masterGain.gain.value = speakerEnabled ? 1.0 : 0.0;
+  syncControlButtons();
+});
+
+$("btnToggleLog").addEventListener("click", () => {
+  const panel = $("logPanel");
+  const show = panel.hidden;
+  panel.hidden = !show;
+  $("btnToggleLog").setAttribute("aria-pressed", String(show));
+  $("meetingPanel").classList.toggle("with-log", show);
+});
+
+$("btnCopyInvite").addEventListener("click", async () => {
+  const url = `${location.origin}${location.pathname}?room=${encodeURIComponent(currentRoom)}`;
+  try {
+    await navigator.clipboard.writeText(url);
+    $("btnCopyInvite").textContent = "Copied!";
+    if (copyInviteTimer) clearTimeout(copyInviteTimer);
+    copyInviteTimer = setTimeout(() => {
+      copyInviteTimer = null;
+      if ($("btnCopyInvite")) $("btnCopyInvite").textContent = "Copy Room Link";
+    }, 1400);
+  } catch {
+    log(`Room invite URL: ${url}`);
+  }
+});
+
+$("btnLeave").addEventListener("click", () => {
+  leaveMeeting().catch(() => {});
+});
+
+window.addEventListener("beforeunload", () => {
+  if (session) session.close({ notify: false });
+});
+
+window.__lunacastMeeting = {
+  join: (opts) => joinMeeting(opts),
+  leave: () => leaveMeeting(),
+  startScreenShare: (synthetic = false) => startScreenShare(synthetic),
+  stopScreenShare: () => stopScreenShare(),
+  snapshot: () => ({
+    joined: session !== null,
+    room: currentRoom,
+    uid: currentUid,
+    transport: transportLabel,
+    videoCodec: activeVideoCodec,
+    screenActive,
+    audioUsingSynthetic,
+    remoteParticipants: Array.from(remoteParticipants.keys()),
+    remoteScreens: Array.from(remoteScreens.keys()),
+    stats: { ...stats },
+  }),
+};
+
+initLobbyDefaults();

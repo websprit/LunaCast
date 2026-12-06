@@ -41,6 +41,10 @@ pub fn lunacast_client_subscribe_room_catalog(Int32) -> Int64
 
 pub fn lunacast_client_subscribe_track(Int32, Int32, Int32) -> Int64
 
+pub fn lunacast_client_unpublish_track(Int32, Int64) -> Int32
+
+pub fn lunacast_client_unsubscribe_track(Int32, Int64) -> Int32
+
 pub fn lunacast_client_update_pause(Int32, Int64, Int32, Int32) -> Int32
 
 pub fn lunacast_in_push_byte(Int32) -> Unit
@@ -74,6 +78,8 @@ pub(all) enum ClientEvent {
   PublishAccepted(stream_id~ : UInt64)
   SubscribeAccepted(stream_id~ : UInt64, track_alias~ : UInt64)
   RequestRejected(stream_id~ : UInt64, code~ : UInt64, reason~ : Bytes)
+  TrackEnded(stream_id~ : UInt64, status_code~ : UInt64, reason~ : Bytes)
+  PublisherUpdateRequested(stream_id~ : UInt64, paused~ : Bool?, request_keyframe~ : Bool)
   CatalogUpdated(Array[@msf.MsfTrack])
   MediaFrame(DecodedMediaFrame)
   Goaway(new_session_uri~ : Bytes, timeout_ms~ : UInt64)
@@ -113,6 +119,8 @@ pub fn LunaClient::subscribe_room_catalog(Self, Bytes) -> UInt64?
 pub fn LunaClient::subscribe_track(Self, @wire.FullTrackName, paused? : Bool, rendezvous_timeout_ms? : UInt64) -> UInt64?
 pub fn LunaClient::take_actions(Self) -> Array[ClientAction]
 pub fn LunaClient::take_events(Self) -> Array[ClientEvent]
+pub fn LunaClient::unpublish_track(Self, UInt64, status_code? : UInt64, stream_count? : UInt64, reason? : Bytes) -> Bool
+pub fn LunaClient::unsubscribe_track(Self, UInt64) -> Bool
 pub fn LunaClient::update_subscription_pause(Self, UInt64, Bool, request_keyframe? : Bool) -> Bool
 
 #derive(Eq, @debug.Debug)

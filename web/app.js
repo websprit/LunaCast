@@ -245,10 +245,13 @@ async function startLocalPublish(session, roomId, uid, pubMode) {
       : [{ name: "video", alias: 0n, w: 640, h: 360, bps: 750_000 }];
 
   for (const r of renditions) {
-    await session.publishTrack(["room", roomId, uid], r.name, r.alias);
+    const pubSid = await session.publishTrack(["room", roomId, uid], r.name, r.alias);
     subscribedTrackKeys.add(`room/${roomId}/${uid}/${r.name}`);
     encoders.push({
       ...r,
+      streamId: pubSid,
+      dynacastPaused: false,
+      needsKeyframe: true,
       enc: openRenditionEncoder(session, r.alias, r.w, r.h, r.bps, r.name),
     });
   }
@@ -264,9 +267,11 @@ async function startLocalPublish(session, roomId, uid, pubMode) {
         while (activeSession === session) {
           const { value: frame, done } = await reader.read();
           if (done || !frame) break;
-          const forceKf = frameCount % 36 === 0;
+          const periodicKf = frameCount % 36 === 0;
           for (const item of encoders) {
-            if (item.enc.state === "configured") {
+            if (!item.dynacastPaused && item.enc.state === "configured") {
+              const forceKf = periodicKf || item.needsKeyframe;
+              item.needsKeyframe = false;
               item.enc.encode(frame, { keyFrame: forceKf });
             }
           }
@@ -354,6 +359,13 @@ $("btnConnect").onclick = async () => {
             `MSF Catalog (${ev.tracks.length} tracks): ${ev.tracks.map((t) => `${t.namespace}/${t.name}`).join(", ")}`,
           );
           handleCatalogTracks(session, selfNs, ev.tracks);
+        } else if (ev.type === "PublisherUpdateRequested") {
+          for (const item of encoders) {
+            if (item.streamId === ev.streamId) {
+              if (ev.paused !== null) item.dynacastPaused = ev.paused;
+              if (ev.requestKeyframe || ev.paused === false) item.needsKeyframe = true;
+            }
+          }
         } else if (ev.type === "Goaway") {
           log(`GOAWAY received -> migrate to ${ev.newSessionUri} (timeout=${ev.timeoutMs}ms)`);
         } else if (ev.type === "MediaFrame") {

@@ -15,13 +15,6 @@ pub fn TrackCache::insert(self : TrackCache, obj : FastObjectRef) -> Bool {
       0 {
       self.largest = ObjLocation::some(obj.group_id, obj.object_id)
     }
-    let is_kf = obj.status == @wire.obj_status_normal &&
-      is_keyframe_object(obj.meta, obj.subgroup_id, obj.object_id)
-    if is_kf &&
-      (!self.has_keyframe || obj.group_id >= self.latest_keyframe_group) {
-      self.has_keyframe = true
-      self.latest_keyframe_group = obj.group_id
-    }
   }
 
   if self.mode == Disabled || self.cap_bytes <= 0L {
@@ -248,10 +241,20 @@ pub fn TrackCache::each_latest_keyframe_group(
     let g = self.groups.get(idx)
     if g.has_keyframe && !g.objects.is_empty() {
       let mut emitted = 0
+      let mut seen_live_kf = false
       for i = 0; i < g.objects.length(); i = i + 1 {
         let o = g.objects[i]
         if self.is_object_expired(o.arrival_ms, now_ms) {
+          if seen_live_kf {
+            break
+          }
           continue
+        }
+        if !seen_live_kf {
+          if !is_keyframe_object(o.meta, o.subgroup_id, o.object_id) {
+            continue
+          }
+          seen_live_kf = true
         }
         on_obj(o)
         emitted += 1

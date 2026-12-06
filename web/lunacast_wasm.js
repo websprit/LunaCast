@@ -36,6 +36,17 @@ function toI64BigInt(v, clampNonNegative = false) {
   return BigInt.asIntN(64, b);
 }
 
+function requireStreamIdI64(v) {
+  if (typeof v === "bigint") {
+    if (v < 0n) throw new TypeError("streamId BigInt must be non-negative");
+    return BigInt.asIntN(64, v);
+  }
+  if (typeof v === "number" && Number.isInteger(v) && v >= 0) {
+    return BigInt.asIntN(64, BigInt(v));
+  }
+  throw new TypeError(`Invalid MOQT streamId: ${String(v)}`);
+}
+
 function encodeTrackNameLE(nsParts, trackName) {
   const encodedParts = nsParts.map((p) => (typeof p === "string" ? te.encode(p) : p));
   const nameBytes = typeof trackName === "string" ? te.encode(trackName) : trackName;
@@ -205,6 +216,21 @@ function decodeEventsTLV(u8) {
       if (off + len > u8.length) break;
       const newSessionUri = td.decode(u8.subarray(off, off + len)); off += len;
       events.push({ type: "Goaway", timeoutMs, newSessionUri });
+    } else if (tag === 8) {
+      if (off + 20 > u8.length) break;
+      const streamId = readU64LE(u8, off); off += 8;
+      const statusCode = readU64LE(u8, off); off += 8;
+      const len = readU32LE(u8, off); off += 4;
+      if (off + len > u8.length) break;
+      const reason = td.decode(u8.subarray(off, off + len)); off += len;
+      events.push({ type: "TrackEnded", streamId, statusCode, reason });
+    } else if (tag === 9) {
+      if (off + 10 > u8.length) break;
+      const streamId = readU64LE(u8, off); off += 8;
+      const pByte = u8[off++];
+      const reqKf = u8[off++] !== 0;
+      const paused = pByte === 0xff ? null : pByte !== 0;
+      events.push({ type: "PublisherUpdateRequested", streamId, paused, requestKeyframe: reqKf });
     } else {
       break;
     }
@@ -312,12 +338,26 @@ export class WasmLunaClient {
     return sid;
   }
 
+  unpublishTrack(streamId) {
+    this._ensureOpen();
+    if (typeof this.mod.e.lunacast_client_unpublish_track !== "function") return false;
+    return this.mod.e.lunacast_client_unpublish_track(this.handle, requireStreamIdI64(streamId)) === 1;
+  }
+
+  unsubscribeTrack(streamId) {
+    this._ensureOpen();
+    if (typeof this.mod.e.lunacast_client_unsubscribe_track !== "function") return false;
+    return (
+      this.mod.e.lunacast_client_unsubscribe_track(this.handle, requireStreamIdI64(streamId)) === 1
+    );
+  }
+
   updatePause(streamId, paused, requestKeyframe = false) {
     this._ensureOpen();
     return (
       this.mod.e.lunacast_client_update_pause(
         this.handle,
-        toI64BigInt(streamId, true),
+        requireStreamIdI64(streamId),
         paused ? 1 : 0,
         requestKeyframe ? 1 : 0,
       ) === 1
@@ -334,6 +374,7 @@ export class WasmLunaClient {
     endOfGroup = true,
     priority = 0x80,
     audioLevelDbov = null,
+    returnWire = true,
   }) {
     this._ensureOpen();
     this.mod.stageIn(payload);
@@ -352,7 +393,7 @@ export class WasmLunaClient {
       audioLevelDbov !== null && audioLevelDbov !== undefined ? audioLevelDbov & 0xff : 0,
     );
     if (len < 0) throw new Error("lunacast_client_publish_loc_frame failed");
-    return this.mod.readOut();
+    return returnWire ? this.mod.readOut() : null;
   }
 
   onBidiData(streamId, bytes, fin = false) {

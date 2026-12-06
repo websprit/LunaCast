@@ -11,3 +11,5 @@ bpf/ebpf_attach_check
 web/lunacast_wasm.wasm
 *.key
 *.pem
+__pycache__/
+*.py[cod]

@@ -61,6 +61,7 @@ pub async fn WorkerRuntime::run(
     } else {
       b""
     },
+    custom_tls_server: Some(self.public_tls_server.tls_server()),
   }
 
   let loop_srv = @socket.TcpServer(
@@ -278,6 +279,12 @@ pub async fn WorkerRuntime::run(
               }
             }
             pc.moqt.on_timer(now_ms)
+            if pc.last_keepalive_ms == 0UL ||
+              now_ms >= pc.last_keepalive_ms + 10_000UL {
+              if @driver.maybe_queue_session_keepalive(s, now_us) {
+                pc.last_keepalive_ms = now_ms
+              }
+            }
             pc.flush_moqt(s, now_us)
             pc.tick_rendezvous(
               s,
@@ -300,6 +307,20 @@ pub async fn WorkerRuntime::run(
         }
         self.tick_sfu_controllers(ctx, now_us)
         self.reap_idle_cascade_pulls(now_ms)
+        self.reap_empty_room_catalogs(ctx, now_us)
+        if self.cert_last_rotate_ms == 0UL ||
+          now_ms >= self.cert_last_rotate_ms + 1_000UL {
+          self.cert_last_rotate_ms = now_ms
+          let cur_bucket = (@async.now() / 1000L / public_cert_bucket_sec).reinterpret_as_uint64()
+          if cur_bucket != self.cert_rotation_seq {
+            if (Some(derive_public_cert(self.cfg)) catch { _ => None })
+              is Some(fresh_cert) {
+              self.public_tls_server.replace_leaf_cert(fresh_cert)
+              self.cert = fresh_cert
+              self.cert_rotation_seq = cur_bucket
+            }
+          }
+        }
       },
       on_session=(sess, now_us) => {
         let pc = match self.conns.get(sess.cid) {
@@ -370,10 +391,23 @@ pub async fn WorkerRuntime::run(
               tr_name, @cascade.loop_op_subgroup_fin, gid, sgid, eog,
             )
           },
+          on_subgroup_reset=(tr_name, gid, sgid) => {
+            self.broadcast_subgroup_ctl_to_sinks(
+              tr_name, @cascade.loop_op_subgroup_reset, gid, sgid, false,
+            )
+          },
           find_conn_by_peer=find_conn,
           find_inflight_pull_by_track=find_pull,
           query_external_ns_suffixes=(pfx, ms) => {
             self.query_external_ns_suffixes(ctx, pfx, ms)
+          },
+          on_ws_dc=dc => self.deliver_dc_any(dc, now_us),
+          on_ws_ns=note => self.deliver_ns_any(note, now_us),
+          on_ws_pull_ok=(peer, sid, alias_id, ok_p, tprops) => {
+            self.deliver_pull_ok_any(peer, sid, alias_id, ok_p, tprops)
+          },
+          on_ws_pull_err=(peer, sid, code, reason, details) => {
+            self.deliver_pull_err_any(peer, sid, code, reason, details)
           },
         )
       },

@@ -197,6 +197,7 @@ pub fn PeerPacer::notify_subgroup_gap(Self, SubKey, UInt64, UInt64) -> Unit
 pub fn PeerPacer::on_stream_acked(Self, UInt64, Int32) -> Unit
 pub fn PeerPacer::pending_reset_count(Self) -> Int32
 pub fn PeerPacer::poll_next(Self, UInt64) -> PacerOp
+pub fn PeerPacer::poll_reset_only(Self) -> PacerOp
 pub fn PeerPacer::queued_bytes(Self) -> Int32
 pub fn PeerPacer::queued_objects(Self) -> Int32
 pub fn PeerPacer::reset_track_watermarks(Self, TrackId) -> Unit
@@ -233,7 +234,7 @@ pub struct RelayEngine {
   // private fields
 }
 pub fn RelayEngine::active_unpaused_subscribers(Self, @wire.FullTrackName) -> Int32
-pub fn RelayEngine::add_peer(Self, is_server_side? : Bool) -> PeerId?
+pub fn RelayEngine::add_peer(Self, is_server_side? : Bool, is_internal? : Bool) -> PeerId?
 pub fn RelayEngine::config(Self) -> RelayConfig
 pub fn RelayEngine::drain_peer(Self, PeerId, UInt64, Int32, (PacerOp) -> Unit) -> Int32
 pub fn RelayEngine::find_track(Self, @wire.FullTrackName) -> TrackId?
@@ -257,6 +258,7 @@ pub fn RelayEngine::on_upstream_publish_state_notify(Self, @wire.FullTrackName, 
 pub fn RelayEngine::on_upstream_stream_reset(Self, PeerId, UInt64, UInt64, UInt64, code? : UInt64) -> Unit
 pub fn RelayEngine::peer_stats(Self, PeerId) -> PacerStats?
 pub fn RelayEngine::poll_peer_next(Self, PeerId, UInt64) -> PacerOp
+pub fn RelayEngine::poll_peer_reset_only(Self, PeerId) -> PacerOp
 pub fn RelayEngine::publish_namespace(Self, PeerId, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool
 pub fn RelayEngine::query_track_status(Self, @wire.FullTrackName) -> (UInt64, UInt64)??
 pub fn RelayEngine::rebind_subscription_track(Self, PeerId, UInt64, @wire.FullTrackName, on_upstream? : (UpstreamAction) -> Unit) -> Bool

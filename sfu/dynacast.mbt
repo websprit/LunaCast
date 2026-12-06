@@ -119,6 +119,21 @@ fn DynacastController::reconcile_demand(
 }
 
 ///|
+/// Register a freshly published track as initially active (`upstream_paused = false`) so zero-viewer
+/// Simulcast layers and solo room participants arm the 4s pause debounce timer cleanly!
+pub fn DynacastController::on_track_published(
+  self : DynacastController,
+  track : @wire.FullTrackName,
+  count : Int32,
+  now_ms : UInt64,
+) -> Array[DynacastAction] {
+  let st = self.get_or_init(track)
+  st.upstream_paused = false
+  st.subscriber_count = if count < 0 { 0 } else { count }
+  self.reconcile_demand(st, now_ms)
+}
+
+///|
 /// Update the active unpaused subscriber count for `track` and immediately trigger 0ms wakeup on
 /// `0 -> >0` or arm the 3–5s pause debounce timer on `>0 -> 0`.
 pub fn DynacastController::set_subscriber_count(

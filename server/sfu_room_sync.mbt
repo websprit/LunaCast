@@ -1,0 +1,352 @@
+///|
+/// Multi-Worker Room State Aggregation & WebSocket SFU Subscriber Scheduling (`server/sfu_room_sync.mbt`):
+/// - Synchronizes room track registrations/removals across L2 sibling workers via `loop_op_room_sync`
+///   so Worker 0 serves a complete, non-split-brain MSF catalog and Admin `/rooms` / `/kick` / `/mute`
+/// - Forwards cross-worker Simulcast `SeedKeyframe` requests to the origin worker holding the publisher
+/// - Runs water-filling BWE & IDR-gated `SimulcastSwitcher` for WebSocket `QMUX-v1` subscribers
+
+///|
+fn WorkerRuntime::snapshot_local_room_syncs(
+  self : WorkerRuntime,
+) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  if !self.cfg.auto_room_catalog {
+    return out
+  }
+  let push_peer_track = fn(
+    peer_id : @relay.PeerId,
+    tr : @wire.FullTrackName,
+  ) -> Unit {
+    if is_system_reserved_namespace(tr.track_ns) {
+      return
+    }
+    guard parse_room_participant_ns(tr.track_ns) is Some((room_id, uid)) &&
+      (Some(@cluster.decode_utf8_strict(tr.name[:])) catch { _ => None })
+      is Some(tname) else {
+      return
+    }
+    let (caps, gen) : (@sfu.ParticipantCapabilities, Int64) = match
+      self.peer_auth_claims(peer_id) {
+      Some(cl) =>
+        (
+          {
+            can_publish_sources: cl.can_publish_sources,
+            hidden: cl.hidden,
+            recorder: cl.recorder,
+            is_admin: false,
+          },
+          cl.generation,
+        )
+      None => (@sfu.ParticipantCapabilities::standard(), 1L)
+    }
+    let src_json : Array[Json] = []
+    for s in caps.can_publish_sources {
+      src_json.push(Json::string(s))
+    }
+    let obj : Json = {
+      "op": Json::string("pub"),
+      "room": Json::string(room_id),
+      "uid": Json::string(uid),
+      "track": Json::string(tname),
+      "gen": Json::number(gen.to_double()),
+      "sources": Json::array(src_json),
+      "hidden": Json::boolean(caps.hidden),
+      "recorder": Json::boolean(caps.recorder),
+    }
+    out.push(@cluster.string_to_utf8_bytes(obj.stringify()))
+  }
+  for _, pc in self.conns {
+    if !pc.closed {
+      for tr in pc.published_tracks {
+        push_peer_track(pc.peer_id, tr)
+      }
+    }
+  }
+  for _, wp in self.ws_peers {
+    for tr in wp.published_tracks {
+      push_peer_track(wp.peer_id, tr)
+    }
+  }
+  out
+}
+
+///|
+fn WorkerRuntime::record_sibling_room_track(
+  self : WorkerRuntime,
+  peer_slot : Byte,
+  room_id : String,
+  uid : String,
+  tname : String,
+) -> Unit {
+  for entry in self.sibling_room_tracks {
+    if entry.0 == peer_slot &&
+      entry.1 == room_id &&
+      entry.2 == uid &&
+      entry.3 == tname {
+      return
+    }
+  }
+  if self.sibling_room_tracks.length() < 8192 {
+    self.sibling_room_tracks.push((peer_slot, room_id, uid, tname))
+  }
+}
+
+///|
+fn WorkerRuntime::remove_sibling_room_track(
+  self : WorkerRuntime,
+  peer_slot : Byte,
+  room_id : String,
+  uid : String,
+  tname : String,
+) -> Unit {
+  let mut i = 0
+  while i < self.sibling_room_tracks.length() {
+    let e = self.sibling_room_tracks[i]
+    if e.0 == peer_slot && e.1 == room_id && e.2 == uid && e.3 == tname {
+      ignore(self.sibling_room_tracks.remove(i))
+      return
+    }
+    i += 1
+  }
+}
+
+///|
+/// Purge all room tracks previously synced from a crashed/restarted sibling worker `slot`,
+/// updating Worker 0's authoritative MSF room catalogs and firing `room_finished` webhooks cleanly.
+fn WorkerRuntime::purge_restarted_sibling_rooms(
+  self : WorkerRuntime,
+  slot : Byte,
+  now_ms : UInt64,
+) -> Unit {
+  let mut i = 0
+  while i < self.sibling_room_tracks.length() {
+    if self.sibling_room_tracks[i].0 == slot {
+      let (_, room_id, uid, tname) = self.sibling_room_tracks.remove(i)
+      if self.rooms.auto_unregister_published_track(room_id, uid, tname, now_ms)
+        is Some(upd) {
+        if self.cfg.worker_slot == b'\x00' {
+          self.publish_room_catalog_update(upd, now_ms)
+          self.enqueue_pending_room_webhooks()
+        }
+      }
+    } else {
+      i += 1
+    }
+  }
+}
+
+///|
+fn WorkerRuntime::apply_incoming_room_sync(
+  self : WorkerRuntime,
+  ctx : WorkerRunCtx,
+  peer_slot : Byte,
+  raw : BytesView,
+  now_us : Int64,
+) -> Unit {
+  let txt = @cluster.decode_utf8_strict(raw) catch { _ => return }
+  guard (Some(@json.parse(txt[:])) catch { _ => None }) is Some(Object(obj)) else {
+    return
+  }
+  let op = json_str_field(obj, "op")
+  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  if op == "keyframe" {
+    let ns_str = json_str_field(obj, "ns")
+    let tname = json_str_field(obj, "track")
+    if !ns_str.is_empty() &&
+      !tname.is_empty() &&
+      (Some(@msf.namespace_from_string(ns_str)) catch { _ => None })
+      is Some(ns_wire) {
+      let tr : @wire.FullTrackName = {
+        track_ns: ns_wire,
+        name: @cluster.string_to_utf8_bytes(tname),
+      }
+      self.dispatch_dynacast_action(
+        @sfu.SeedKeyframe(track=tr, attempt=0),
+        now_us,
+        forward_l2=false,
+      )
+    }
+    return
+  }
+  if !self.cfg.auto_room_catalog {
+    return
+  }
+  let room_id = json_str_field(obj, "room")
+  let uid = json_str_field(obj, "uid")
+  let tname = json_str_field(obj, "track")
+  if room_id.is_empty() || uid.is_empty() || tname.is_empty() {
+    return
+  }
+  if op == "pub" {
+    self.record_sibling_room_track(peer_slot, room_id, uid, tname)
+    let caps : @sfu.ParticipantCapabilities = {
+      can_publish_sources: json_str_list_field(obj, "sources"),
+      hidden: json_bool_field(obj, "hidden"),
+      recorder: json_bool_field(obj, "recorder"),
+      is_admin: false,
+    }
+    let gen = json_i64_field(obj, "gen").unwrap_or(1L)
+    if self.rooms.auto_register_published_track(
+        room_id,
+        uid,
+        tname,
+        caps,
+        now_ms,
+        token_generation=gen,
+      )
+      is Some(upd) {
+      if self.cfg.worker_slot == b'\x00' {
+        self.publish_room_catalog_update(upd, now_ms)
+        self.enqueue_pending_room_webhooks()
+        self.notify_local_publish(ctx, upd.catalog_track.track_ns)
+        self.wake_all_rendezvous(ctx, now_us)
+      }
+    }
+  } else if op == "unpub" {
+    self.remove_sibling_room_track(peer_slot, room_id, uid, tname)
+    if self.rooms.auto_unregister_published_track(room_id, uid, tname, now_ms)
+      is Some(upd) {
+      if self.cfg.worker_slot == b'\x00' {
+        self.publish_room_catalog_update(upd, now_ms)
+        self.enqueue_pending_room_webhooks()
+      }
+    }
+  }
+}
+
+///|
+fn WorkerRuntime::apply_ws_switch_action(
+  self : WorkerRuntime,
+  wp : ActiveWsPeer,
+  sact : @sfu.SwitchAction,
+  now_us : Int64,
+  ctx~ : WorkerRunCtx? = None,
+) -> Unit {
+  match sact {
+    @sfu.Dynacast(dact) => self.dispatch_dynacast_action(dact, now_us)
+    @sfu.OverlapSubscribe(target_track~, ..) => {
+      if ctx is Some(c) && self.relay.find_track(target_track) is None {
+        ignore(self.handle_sub_miss(c, target_track))
+      }
+      self.dispatch_dynacast_action(
+        @sfu.SeedKeyframe(track=target_track, attempt=0),
+        now_us,
+      )
+    }
+    @sfu.CommitSwitch(old_track=Some(old_tr), new_track~, ..) =>
+      if old_tr != new_track && old_tr.track_ns == new_track.track_ns {
+        let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+        let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
+        let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
+          dispatch_upstream_action(uact, now_us, now_ms, find_conn)
+        }
+        for entry in wp.req_streams {
+          if entry.1 is SubSubscribe(req_id) &&
+            self.relay.subscription_track(wp.peer_id, req_id) == Some(old_tr) {
+            ignore(
+              self.relay.rebind_subscription_track(
+                wp.peer_id,
+                req_id,
+                new_track,
+                on_upstream=handle_upstream,
+              ),
+            )
+            break
+          }
+        }
+      }
+    @sfu.CommitSwitch(old_track=None, ..) | @sfu.AbortOverlap(..) => ()
+  }
+}
+
+///|
+fn WorkerRuntime::tick_ws_sfu_subscribers(
+  self : WorkerRuntime,
+  ctx : WorkerRunCtx,
+  now_us : Int64,
+  now_ms : UInt64,
+) -> Unit {
+  for _, wp in self.ws_peers {
+    let ws_cong : @sfu.TransportCongestion = {
+      pacing_rate_bps: 25_000_000L,
+      cwnd_bytes: 262_144L,
+      in_flight_bytes: 0L,
+      rtt_ms: 20L,
+      pto_count: 0,
+      jwt_rate_cap_bps: wp.max_bitrate_bps,
+    }
+    let mut audio_reserved = 0L
+    let demands : Array[@sfu.VideoTrackDemand] = []
+    let active_ags : Array[String] = []
+    let sub_lookup : Array[
+      (String, UInt64, @relay.TrackId, @wire.FullTrackName),
+    ] = []
+    let mut ui_idx = 0
+    for entry in wp.req_streams {
+      if entry.1 is SubSubscribe(req_id) &&
+        self.relay.subscription_track(wp.peer_id, req_id) is Some(sub_tr) {
+        if is_system_reserved_namespace(sub_tr.track_ns) {
+          continue
+        }
+        if is_audio_track_name(sub_tr.name) {
+          audio_reserved += 64_000L
+          continue
+        }
+        guard self.relay.find_track(sub_tr) is Some(tid) else { continue }
+        let (part_id, is_dom) = match
+          parse_room_participant_ns(sub_tr.track_ns) {
+          Some((rid, uid)) => (uid, self.dominant_speaker(rid) == Some(uid))
+          None => ("", false)
+        }
+        let (ag, layers) = self.resolve_simulcast_demand_layers(sub_tr)
+        if active_ags.contains(ag) {
+          continue
+        }
+        active_ags.push(ag)
+        demands.push({
+          alt_group: ag,
+          participant_id: part_id,
+          is_active_speaker: is_dom,
+          is_screen_share: is_screen_share_track_name(sub_tr.name),
+          ui_priority: ui_idx,
+          layers,
+        })
+        sub_lookup.push((ag, req_id, tid, sub_tr))
+        ui_idx += 1
+      }
+    }
+    for
+      sact in wp.switcher.prune_groups_not_in(active_ags, self.dynacast, now_ms) {
+      self.apply_ws_switch_action(wp, sact, now_us, ctx=Some(ctx))
+    }
+    let allocs = wp.bwe.allocate(ws_cong, audio_reserved, demands, now_ms)
+    for alloc in allocs {
+      for item in sub_lookup {
+        let (ag, req_id, tid, cur_sub_tr) = item
+        if ag == alloc.alt_group {
+          self.relay.set_subscription_max_tid(
+            wp.peer_id,
+            req_id,
+            tid,
+            alloc.max_tid,
+          )
+          if wp.switcher.active_track(ag) is None {
+            ignore(
+              wp.switcher.request_switch(ag, cur_sub_tr, self.dynacast, now_ms),
+            )
+          }
+          if alloc.target_track is Some(ttr) {
+            for
+              sact in wp.switcher.request_switch(ag, ttr, self.dynacast, now_ms) {
+              self.apply_ws_switch_action(wp, sact, now_us, ctx=Some(ctx))
+            }
+          }
+          break
+        }
+      }
+    }
+    for sact in wp.switcher.tick(self.dynacast, now_ms) {
+      self.apply_ws_switch_action(wp, sact, now_us, ctx=Some(ctx))
+    }
+  }
+}

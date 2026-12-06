@@ -84,10 +84,14 @@ fn WorkerRuntime::resolve_alt_group_from_cached_catalog(
   }
   let target_ns_str = "room/\{room_id}/\{uid}"
   let mut matched_alt : Int64? = None
+  let mut target_family = @sfu.codec_family_tag(tname)
   for tr in cat.tracks() {
     if tr.track_ns() == Some(target_ns_str) && tr.name() == tname {
       if tr.get_number("altGroup") is Some(ag_num) {
         matched_alt = Some(ag_num.to_int64())
+      }
+      if tr.get_string("codec") is Some(c) {
+        target_family = @sfu.codec_family_tag(c)
       }
       break
     }
@@ -101,6 +105,13 @@ fn WorkerRuntime::resolve_alt_group_from_cached_catalog(
     if tr.track_ns() == Some(target_ns_str) &&
       tr.get_number("altGroup") is Some(ag_num) &&
       ag_num.to_int64() == alt_id {
+      let cand_family = match tr.get_string("codec") {
+        Some(c) => @sfu.codec_family_tag(c)
+        None => @sfu.codec_family_tag(tr.name())
+      }
+      if cand_family != target_family {
+        continue
+      }
       let tr_wire = tr.to_wire_track(ns_wire) catch { _ => continue }
       let br = match tr.get_number("bitrate") {
         Some(v) if v > 0.0 => v.to_int64()
@@ -164,6 +175,9 @@ fn WorkerRuntime::resolve_simulcast_demand_layers(
       let sname = @cluster.decode_utf8_strict(sib.name[:]) catch {
         _ => continue
       }
+      if @sfu.codec_family_tag(sname) != @sfu.codec_family_tag(tname) {
+        continue
+      }
       let (br, _, _, _) = @sfu.infer_simulcast_video_profile(sname)
       cands.push({
         layer_id: sname,
@@ -182,7 +196,7 @@ fn WorkerRuntime::resolve_simulcast_demand_layers(
         }
         cands[j + 1] = cur
       }
-      let alt_id = if is_scr { 2 } else { 1 }
+      let (_, _, _, alt_id) = @sfu.infer_simulcast_video_profile(tname)
       return ("room/\{room_id}/\{uid}#alt\{alt_id}", cands)
     }
   }
@@ -225,19 +239,35 @@ pub fn WorkerRuntime::peer_last_bwe_bps(
 ) -> Int64 {
   if self.peer_to_cid.get(peer_id) is Some(cid) &&
     self.conns.get(cid) is Some(pc) {
-    pc.bwe.last_budget_bps()
-  } else {
-    0L
+    return pc.bwe.last_budget_bps()
   }
+  if self.ws_peers.get(peer_id) is Some(wp) {
+    return wp.bwe.last_budget_bps()
+  }
+  0L
+}
+
+///|
+fn WorkerRuntime::enqueue_room_sync_json(
+  self : WorkerRuntime,
+  obj : Json,
+) -> Unit {
+  if self.cfg.workers <= 1 {
+    return
+  }
+  let raw = @cluster.string_to_utf8_bytes(obj.stringify())
+  ignore(self.pending_room_syncs.try_put(raw) catch { _ => false })
 }
 
 ///|
 /// Deliver one `DynacastAction` as an upstream MOQT `REQUEST_UPDATE` on the publisher's `PubTrack`
-/// bidirectional stream (if published locally on this worker).
+/// bidirectional stream (QUIC/WebTransport or WebSocket `QMUX-v1`), forwarding keyframe seed
+/// requests across L2 siblings when the publisher resides on another worker core.
 fn WorkerRuntime::dispatch_dynacast_action(
   self : WorkerRuntime,
   act : @sfu.DynacastAction,
   now_us : Int64,
+  forward_l2~ : Bool = true,
 ) -> Unit {
   let target_track = match act {
     @sfu.ResumeUpstream(track~, ..)
@@ -259,6 +289,25 @@ fn WorkerRuntime::dispatch_dynacast_action(
         return
       }
     }
+  }
+  for _, wp in self.ws_peers {
+    if wp.published_tracks.contains(target_track) {
+      (wp.dynacast_upd_fn)(target_track, params)
+      return
+    }
+  }
+  if forward_l2 &&
+    self.cfg.workers > 1 &&
+    !(act is @sfu.PauseUpstream(..)) &&
+    (Some(@cluster.decode_utf8_strict(target_track.name[:])) catch {
+      _ => None
+    })
+    is Some(tname) {
+    self.enqueue_room_sync_json({
+      "op": Json::string("keyframe"),
+      "ns": Json::string(format_namespace_slash(target_track.track_ns)),
+      "track": Json::string(tname),
+    })
   }
 }
 
@@ -361,18 +410,36 @@ fn WorkerRuntime::on_sfu_track_published(
             token_generation=gen,
           )
           is Some(upd) {
-          self.publish_room_catalog_update(upd, now_ms)
-          self.enqueue_pending_room_webhooks()
-          if ctx is Some(c) {
-            self.notify_local_publish(c, upd.catalog_track.track_ns)
-            self.wake_all_rendezvous(c, now_us)
+          if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
+            self.publish_room_catalog_update(upd, now_ms)
+            self.enqueue_pending_room_webhooks()
+            if ctx is Some(c) {
+              self.notify_local_publish(c, upd.catalog_track.track_ns)
+              self.wake_all_rendezvous(c, now_us)
+            }
+          }
+          if self.cfg.workers > 1 {
+            let src_json : Array[Json] = []
+            for s in caps.can_publish_sources {
+              src_json.push(Json::string(s))
+            }
+            self.enqueue_room_sync_json({
+              "op": Json::string("pub"),
+              "room": Json::string(room_id),
+              "uid": Json::string(uid),
+              "track": Json::string(tname),
+              "gen": Json::number(gen.to_double()),
+              "sources": Json::array(src_json),
+              "hidden": Json::boolean(caps.hidden),
+              "recorder": Json::boolean(caps.recorder),
+            })
           }
         }
       }
     }
   }
-  let sub_cnt = self.relay.active_unpaused_subscribers(track)
-  for act in self.dynacast.set_subscriber_count(track, sub_cnt, now_ms) {
+  let sub_cnt = self.total_downstream_demand(track)
+  for act in self.dynacast.on_track_published(track, sub_cnt, now_ms) {
     self.dispatch_dynacast_action(act, now_us)
   }
 }
@@ -455,6 +522,11 @@ fn WorkerRuntime::on_sfu_track_unpublished(
       self.sync_peer_switcher_watches(pc)
     }
   }
+  for _, wp in self.ws_peers {
+    wp.bwe.remove_group(ag)
+    ignore(wp.switcher.remove_group(ag, self.dynacast, now_ms))
+    ignore(wp.switcher.remove_track(track, self.dynacast, now_ms))
+  }
   self.switcher_tid_cache.clear()
   if self.cfg.auto_room_catalog {
     if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) &&
@@ -462,8 +534,18 @@ fn WorkerRuntime::on_sfu_track_unpublished(
       is Some(tname) {
       if self.rooms.auto_unregister_published_track(room_id, uid, tname, now_ms)
         is Some(upd) {
-        self.publish_room_catalog_update(upd, now_ms)
-        self.enqueue_pending_room_webhooks()
+        if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
+          self.publish_room_catalog_update(upd, now_ms)
+          self.enqueue_pending_room_webhooks()
+        }
+        if self.cfg.workers > 1 {
+          self.enqueue_room_sync_json({
+            "op": Json::string("unpub"),
+            "room": Json::string(room_id),
+            "uid": Json::string(uid),
+            "track": Json::string(tname),
+          })
+        }
       }
     }
   }
@@ -521,6 +603,25 @@ fn WorkerRuntime::on_sfu_media_ingested(
   }
   if is_kf {
     self.dynacast.on_keyframe_observed(track)
+  }
+  if !self.ws_peers.is_empty() {
+    for _, wp in self.ws_peers {
+      if !is_kf || !wp.switcher.has_pending_switches() {
+        wp.switcher.update_active_track_ts(track, fobj.meta)
+        continue
+      }
+      ignore(
+        wp.switcher.on_track_object_meta_each(
+          track,
+          fobj.meta,
+          self.dynacast,
+          now_ms,
+          sact => self.apply_ws_switch_action(wp, sact, now_us),
+          group_id=fobj.group_id,
+          object_id=fobj.object_id,
+        ),
+      )
+    }
   }
   // O(1) TrackId-indexed hot path: skips all unrelated connections completely; steady-state
   // frames (non-keyframe or no pending overlap switch) call `update_active_track_ts` directly
@@ -608,6 +709,21 @@ fn WorkerRuntime::tick_sfu_controllers(
           }
         }
       }
+      for _, wp in self.ws_peers {
+        for entry in wp.req_streams {
+          if entry.1 is SubSubscribe(req_id) &&
+            self.relay.subscription_track(wp.peer_id, req_id) ==
+            Some(upd.video_track) {
+            ignore(
+              self.relay.set_subscription_priority(
+                wp.peer_id,
+                req_id,
+                upd.priority,
+              ),
+            )
+          }
+        }
+      }
     }
   }
 
@@ -620,7 +736,18 @@ fn WorkerRuntime::tick_sfu_controllers(
       if is_system_reserved_namespace(tr.track_ns) {
         continue
       }
-      let cnt = self.relay.active_unpaused_subscribers(tr)
+      let cnt = self.total_downstream_demand(tr)
+      for act in self.dynacast.set_subscriber_count(tr, cnt, now_ms) {
+        self.dispatch_dynacast_action(act, now_us)
+      }
+    }
+  }
+  for _, wp in self.ws_peers {
+    for tr in wp.published_tracks {
+      if is_system_reserved_namespace(tr.track_ns) {
+        continue
+      }
+      let cnt = self.total_downstream_demand(tr)
       for act in self.dynacast.set_subscriber_count(tr, cnt, now_ms) {
         self.dispatch_dynacast_action(act, now_us)
       }
@@ -731,4 +858,5 @@ fn WorkerRuntime::tick_sfu_controllers(
       self.sync_peer_switcher_watches(pc)
     }
   }
+  self.tick_ws_sfu_subscribers(ctx, now_us, now_ms)
 }

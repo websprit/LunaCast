@@ -251,7 +251,7 @@ pub(all) enum CacheMode {
 pub(all) struct RelayConfig {
   /// Worker-wide global GroupCache cap in bytes (default 64 MiB).
   global_cache_cap_bytes : Int64
-  /// Default per-track cache cap for video tracks in SFU mode (default 256 KiB).
+  /// Default per-track cache cap for video tracks in SFU mode (512 KiB + 1 KiB header headroom).
   video_track_cache_cap_bytes : Int32
   /// Optional per-track cache cap for broadcast windowed tracks (default 1 MiB).
   broadcast_track_cache_cap_bytes : Int32
@@ -291,7 +291,7 @@ pub(all) struct RelayConfig {
 pub fn RelayConfig::default() -> RelayConfig {
   {
     global_cache_cap_bytes: 64L * 1024L * 1024L,
-    video_track_cache_cap_bytes: 262_144,
+    video_track_cache_cap_bytes: 525_312,
     broadcast_track_cache_cap_bytes: 1_048_576,
     audio_cache_enabled: false,
     max_pending_bytes_per_peer: 131_072,

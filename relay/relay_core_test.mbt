@@ -825,3 +825,74 @@ test "pacer datagram in-place view round-trips through wire parse_object_datagra
   assert_eq(parsed.properties.to_owned(), props)
   assert_eq(parsed.data.to_owned(), b"opus-frame")
 }
+
+///|
+test "TrackCache preserves has_keyframe with MAX_CACHE_DURATION and reconciles on eviction" {
+  let budget = @relay.GlobalCacheBudget::new(65536L)
+  let tid : @relay.TrackId = { key: { idx: 7, gen: 1U, }, }
+  let c_kf = @relay.TrackCache::new(tid, KeyframeOnly, 512, 64, budget)
+  c_kf.set_max_cache_duration_ms(60_000UL)
+
+  // Oversized keyframe rejected by reserve_room MUST NOT set has_keyframe = true.
+  assert_false(
+    c_kf.insert(
+      mk_fast_obj(tid, 1UL, 0UL, 0UL, b"", make_payload(600, b'\x41'), 500UL),
+    ),
+  )
+  assert_false(c_kf.has_keyframe())
+  assert_eq(c_kf.latest_keyframe_group(), None)
+
+  // First valid keyframe on empty cache with MAX_CACHE_DURATION > 0 and arrival_ms > 0
+  // MUST retain has_keyframe = true (regression for pre-insert purge_expired_groups reset).
+  assert_true(
+    c_kf.insert(mk_fast_obj(tid, 2UL, 0UL, 0UL, b"", b"msf-catalog-v1", 550UL)),
+  )
+  assert_true(c_kf.has_keyframe())
+  assert_eq(c_kf.latest_keyframe_group(), Some(2UL))
+  let replayed : Array[Bytes] = []
+  assert_eq(
+    c_kf.each_latest_keyframe_group(
+      fn(o) { replayed.push(o.payload) },
+      now_ms=560UL,
+    ),
+    1,
+  )
+  assert_eq(replayed, [b"msf-catalog-v1"])
+
+  // Half-expired group where oid=0 keyframe expired past MAX_CACHE_DURATION while trailing delta
+  // oid=1 has NOT yet expired MUST NOT emit orphan delta frames without a live keyframe!
+  let c_half = @relay.TrackCache::new(tid, KeyframeOnly, 512, 64, budget)
+  c_half.set_max_cache_duration_ms(1_000UL)
+  assert_true(
+    c_half.insert(mk_fast_obj(tid, 5UL, 0UL, 0UL, b"", b"idr", 100UL)),
+  )
+  assert_true(
+    c_half.insert(mk_fast_obj(tid, 5UL, 0UL, 1UL, b"", b"delta", 900UL)),
+  )
+  let orphan_out : Array[Bytes] = []
+  assert_eq(
+    c_half.each_latest_keyframe_group(
+      fn(o) { orphan_out.push(o.payload) },
+      now_ms=1_200UL,
+    ),
+    0,
+  )
+  assert_eq(orphan_out, [])
+
+  // Windowed cache evicting its sole keyframe group behind a delta-only group clears has_keyframe.
+  let c_win = @relay.TrackCache::new(tid, Windowed, 280, 64, budget)
+  assert_true(
+    c_win.insert(
+      mk_fast_obj(tid, 10UL, 0UL, 0UL, b"", make_payload(120, b'\x11'), 100UL),
+    ),
+  )
+  assert_true(c_win.has_keyframe())
+  assert_eq(c_win.latest_keyframe_group(), Some(10UL))
+  assert_true(
+    c_win.insert(
+      mk_fast_obj(tid, 11UL, 0UL, 1UL, b"", make_payload(120, b'\x22'), 110UL),
+    ),
+  )
+  assert_false(c_win.has_keyframe())
+  assert_eq(c_win.latest_keyframe_group(), None)
+}

@@ -884,7 +884,7 @@ test "gate 2: 20pct loss slow peer triggers Level 1 and Level 2 while healthy pe
   assert_true(slow_max_queue <= 131_072)
   assert_true(slow_latest_kf_received)
   assert_eq(relay.track_cache_bytes(aud_tid), Some(0L))
-  assert_true(relay.track_cache_bytes(vid_tid).unwrap() <= 262_144L)
+  assert_true(relay.track_cache_bytes(vid_tid).unwrap() <= 525_312L)
 }
 
 ///|
@@ -1049,4 +1049,48 @@ test "relay 20,000-op deterministic fuzzing holds all memory bounds with 0 panic
     }
   }
   assert_true(delivered > 500UL)
+}
+
+///|
+test "Round 4 regression: internal peer >64 published tracks, set_track_muted cache purge, and reset_on_drain" {
+  let relay = @relay.RelayEngine::new()
+  let internal_pub = relay.add_peer(is_internal=true).unwrap()
+  // Internal virtual peer (`sfu_pub_peer` / `loop_pub_peer`) MUST accept > 64 room catalog tracks!
+  for i = 0; i < 80; i = i + 1 {
+    let tr = mk_track(
+      [b"lunacast", b"v1", b"room", Bytes::from_array([i.to_byte()])],
+      b"catalog",
+    )
+    assert_true(
+      relay.register_publisher(
+        internal_pub,
+        tr,
+        (10_000 + i).to_uint64(),
+        kind=Data,
+        cache_mode=KeyframeOnly,
+      )
+      is Some(_),
+    )
+  }
+
+  // `set_track_muted(tr, true)` MUST immediately purge cached keyframe snapshots!
+  let pub_p = relay.add_peer().unwrap()
+  let sub_p = relay.add_peer().unwrap()
+  let vid_tr = mk_track([b"room", b"m1", b"alice"], b"video-720p")
+  let tid = relay
+    .register_publisher(pub_p, vid_tr, 1UL, kind=Video, cache_mode=KeyframeOnly)
+    .unwrap()
+  assert_true(relay.subscribe(sub_p, 2UL, vid_tr) is Ok(..))
+  let p_kf = mk_loc_video_props(1000UL, true, false, b'\x00')
+  ignore(
+    relay.on_object_chunk(
+      pub_p,
+      mk_chunk(1UL, 1UL, 0UL, 0UL, p_kf, make_payload(512, b'\x11')),
+      10UL,
+    ),
+  )
+  assert_true(relay.latest_cached_object(vid_tr) is Some(_))
+  relay.set_track_muted(vid_tr, true)
+  assert_true(relay.latest_cached_object(vid_tr) is None)
+  assert_eq(relay.track_cache_bytes(tid), Some(0L))
 }

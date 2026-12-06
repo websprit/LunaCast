@@ -322,6 +322,36 @@ pub fn lunacast_client_subscribe_room_catalog(handle : Int32) -> Int64 {
 }
 
 ///|
+/// Send `PUBLISH_DONE` + FIN on a locally published track stream (`1` on success, `0` otherwise).
+#export_name("lunacast_client_unpublish_track")
+pub fn lunacast_client_unpublish_track(
+  handle : Int32,
+  stream_id : Int64,
+) -> Int32 {
+  guard get_client(handle) is Some(cli) else { return 0 }
+  if cli.unpublish_track(stream_id.reinterpret_as_uint64()) {
+    1
+  } else {
+    0
+  }
+}
+
+///|
+/// Cancel an active remote subscription stream cleanly (`1` on success, `0` otherwise).
+#export_name("lunacast_client_unsubscribe_track")
+pub fn lunacast_client_unsubscribe_track(
+  handle : Int32,
+  stream_id : Int64,
+) -> Int32 {
+  guard get_client(handle) is Some(cli) else { return 0 }
+  if cli.unsubscribe_track(stream_id.reinterpret_as_uint64()) {
+    1
+  } else {
+    0
+  }
+}
+
+///|
 /// Send `REQUEST_UPDATE` (`PAUSED` + optional `NEW_GROUP_REQUEST`) on an active subscription.
 #export_name("lunacast_client_update_pause")
 pub fn lunacast_client_update_pause(
@@ -559,6 +589,24 @@ pub fn lunacast_client_poll_events(handle : Int32) -> Int32 {
         write_u64_le(buf, code)
         write_u32_le(buf, reason.length())
         buf.write_bytesview(reason[:])
+      }
+      TrackEnded(stream_id~, status_code~, reason~) => {
+        buf.write_byte(b'\x08')
+        write_u64_le(buf, stream_id)
+        write_u64_le(buf, status_code)
+        write_u32_le(buf, reason.length())
+        buf.write_bytesview(reason[:])
+      }
+      PublisherUpdateRequested(stream_id~, paused~, request_keyframe~) => {
+        buf.write_byte(b'\x09')
+        write_u64_le(buf, stream_id)
+        let p_code : Byte = match paused {
+          None => b'\xFF'
+          Some(false) => b'\x00'
+          Some(true) => b'\x01'
+        }
+        buf.write_byte(p_code)
+        buf.write_byte(if request_keyframe { b'\x01' } else { b'\x00' })
       }
       CatalogUpdated(tracks) => {
         let jarr : Array[@json.Json] = Array(capacity=tracks.length())

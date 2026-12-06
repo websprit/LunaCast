@@ -10,6 +10,26 @@ pub fn RelayEngine::set_track_muted(
 ) -> Unit {
   let tkey = encode_track_key(track)
   if muted {
+    if !self.muted_tracks.contains(tkey) && self.muted_tracks.length() >= 4096 {
+      let stale : Array[Bytes] = []
+      for k, _ in self.muted_tracks {
+        if !self.track_index.contains(k) {
+          stale.push(k)
+          if stale.length() >= 512 {
+            break
+          }
+        }
+      }
+      if stale.is_empty() {
+        for k, _ in self.muted_tracks {
+          stale.push(k)
+          break
+        }
+      }
+      for k in stale {
+        self.muted_tracks.remove(k)
+      }
+    }
     self.muted_tracks[tkey] = true
   } else {
     self.muted_tracks.remove(tkey)
@@ -17,6 +37,22 @@ pub fn RelayEngine::set_track_muted(
   if self.track_index.get(tkey) is Some(tid) &&
     self.tracks.get(tid.key) is Some(hub) {
     hub.muted = muted
+    if muted {
+      // Purge cached pre-mute keyframes and abort/reset any queued downstream streams immediately!
+      hub.cache.clear()
+      for sb in hub.subs {
+        sb.staged_replays.clear()
+        sb.staged_head = 0
+        if self.peers.get(sb.peer_id.key) is Some(ps) {
+          ignore(
+            ps.pacer.clear_subscription(
+              { req_id: sb.req_id, track: tid, },
+              code=@wire.reset_delivery_timeout,
+            ),
+          )
+        }
+      }
+    }
   }
 }
 

@@ -152,6 +152,7 @@ pub struct MeshQuicClient {
   priv mut setup_sent : Bool
   priv mut peer_node_id : UInt16
   priv local_hop_count : Byte
+  priv mut last_keepalive_ms : UInt64
   priv mut established : Bool
   priv mut closed : Bool
 }
@@ -168,6 +169,7 @@ pub fn MeshQuicClient::connect(
   let remote_addr = @socket.Addr::parse(remote_endpoint[:])
   let quic_cfg : @conn.Config = {
     ..@conn.Config::default(),
+    idle_timeout: 60_000_000L,
     max_datagram: 1280L,
     max_frame: 1180UL,
     max_ack_delay: 10_000L,
@@ -180,7 +182,7 @@ pub fn MeshQuicClient::connect(
   let scid = @driver.crypto_rand(8)
   let dcid = @driver.crypto_rand(8)
   let params = @conn.Limits::new(
-    idle_timeout=30_000UL,
+    idle_timeout=60_000UL,
     data=quic_cfg.initial_max_data,
     stream_data_bidi_local=quic_cfg.initial_max_stream_data,
     stream_data_bidi_remote=quic_cfg.initial_max_stream_data,
@@ -223,6 +225,7 @@ pub fn MeshQuicClient::connect(
     setup_sent: false,
     peer_node_id: 0,
     local_hop_count: hop_count,
+    last_keepalive_ms: 0UL,
     established: false,
     closed: false,
   }
@@ -411,6 +414,15 @@ pub fn MeshQuicClient::step(
   }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   self.moqt.on_timer(now_ms)
+  if self.established &&
+    (
+      self.last_keepalive_ms == 0UL ||
+      now_ms >= self.last_keepalive_ms + 10_000UL
+    ) {
+    if @driver.maybe_queue_client_keepalive(self.quic_cli, now_us) {
+      self.last_keepalive_ms = now_ms
+    }
+  }
   if self.quic_cli.is_connected() && !self.setup_sent {
     if self.quic_cli.alpn().unwrap_or("") != "moqt-23" {
       self.quic_cli.close(0x0178UL, b"", now_us)

@@ -13,7 +13,7 @@
 ## 为什么做 LunaCast？
 
 - **原生面向 MoQ，摆脱传统 WebRTC 历史包袱**：传统 WebRTC SFU 背负 `SDP + ICE + DTLS + SRTP + SCTP` 五层历史复杂度；LunaCast 基于 IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**，直接将实时媒体发布/订阅统一在 **QUIC**、**WebTransport over HTTP/3**（`draft-ietf-webtrans-http3-17`）与 **WebSocket `QMUX-v1`** 多路复用降级通道之上。
-- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 219 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
+- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 232 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
 - **零堆分配热路径与确定性低内存**：媒体转发采用 `#valtype` 栈值描述符、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传——稳态 Subgroup 转发 **`0` 次 `moonbit_malloc`**，1 推 100 扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**，在线真实 UDP QUIC 全栈常驻内存仅 **`~59.8 KiB / conn`**。
 - **原生兼容端到端加密（E2EE）的会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人视频提权、MOQT `REQUEST_UPDATE` Dynacast 启停以及 `altGroup` 关键帧边界零黑屏跨轨切层。
 
@@ -32,6 +32,9 @@
 
 # 3) 浏览器 WebTransport + WebCodecs 双流 Simulcast 实时会议室 (打印 Alice/Bob/Carol 预填链接)
 ./examples/03_browser_simulcast_demo.sh
+
+# 4) 局域网 HTTPS 多方互动视频会议室 (H.264/H.265 + Opus、屏幕共享、主讲人高亮、闭麦/踢人)
+./examples/04_browser_meeting_demo.sh
 ```
 
 ### 2. 手动签发房间 JWT 并启动服务
@@ -90,7 +93,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 | 稳态 Subgroup 转发热路径堆分配 | **`0` 次 `moonbit_malloc`**（`#valtype` + 环形槽位复用） | `0` |
 | 单活跃连接常驻内存增量（OS RSS） | **`5.87 KiB`**（L4）/ **`16.32 KiB`**（Sans-I/O）/ **`59.84 KiB`**（真实 UDP QUIC） | `< 64 KiB` |
 | 单核加密 UDP 回环吞吐 | **中位 `358.2 Mbps` / 峰值 `392.0 Mbps`**（`ChaCha20-Poly1305` `1.12 Gbps`） | `>= 350 Mbps` |
-| 零宿主导入 `wasm-gc` 浏览器 SDK 体积 | **`223,824 B`（约 219 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 |
+| 零宿主导入 `wasm-gc` 浏览器 SDK 体积 | **`237,408 B`（约 232 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 |
 
 ---
 

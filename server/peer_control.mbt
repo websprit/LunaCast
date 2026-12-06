@@ -27,12 +27,31 @@ fn ActivePeerConn::dispatch_moqt_events(
   query_external_ns_suffixes~ : (@wire.TrackNamespace, UInt64) -> Array[
     @wire.TrackNamespace,
   ] = (_, _) => [],
+  on_subgroup_reset~ : (@wire.FullTrackName, UInt64, UInt64) -> Unit = (_, _, _) => {
+    ()
+  },
+  on_ws_dc~ : (@relay.DownstreamControl) -> Unit = _ => (),
+  on_ws_ns~ : (@relay.NamespaceNotify) -> Unit = _ => (),
+  on_ws_pull_ok~ : (
+    @relay.PeerId,
+    UInt64,
+    UInt64,
+    Array[@wire.MessageParam],
+    Array[@wire.KeyValuePair],
+  ) -> Unit = (_, _, _, _, _) => (),
+  on_ws_pull_err~ : (
+    @relay.PeerId,
+    UInt64,
+    UInt64,
+    Bytes,
+    Array[@wire.KeyValuePair],
+  ) -> Unit = (_, _, _, _, _) => (),
 ) -> Unit {
   let deliver_ns_notify = fn(note : @relay.NamespaceNotify) -> Unit {
-    deliver_ns_notify_to_peer(note, now_us, find_conn_by_peer)
+    deliver_ns_notify_to_peer(note, now_us, find_conn_by_peer, on_ws_ns~)
   }
   let deliver_downstream_ctrl = fn(dc : @relay.DownstreamControl) -> Unit {
-    deliver_downstream_ctrl_to_peer(dc, now_us, find_conn_by_peer)
+    deliver_downstream_ctrl_to_peer(dc, now_us, find_conn_by_peer, on_ws_dc~)
   }
   let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
     dispatch_upstream_action(uact, now_us, now_ms, find_conn_by_peer)
@@ -491,6 +510,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                     now_us,
                     find_conn_by_peer,
                     details=[@wire.encode_unsupported_property_detail(bad_prop)],
+                    on_ws_pull_err~,
                   )
                   break
                 }
@@ -526,12 +546,8 @@ fn ActivePeerConn::dispatch_moqt_events(
                 }
                 for w in pull.waiters {
                   let (w_peer, w_sid, _w_req, w_alias, w_inc_props) = w
+                  let wtprops = if w_inc_props { track_properties } else { [] }
                   if find_conn_by_peer(w_peer) is Some((w_conn, w_sess)) {
-                    let wtprops = if w_inc_props {
-                      track_properties
-                    } else {
-                      []
-                    }
                     ignore(
                       w_conn.moqt.respond_subscribe_ok(
                         w_sid,
@@ -541,6 +557,8 @@ fn ActivePeerConn::dispatch_moqt_events(
                       ),
                     )
                     w_conn.flush_moqt(w_sess, now_us)
+                  } else {
+                    on_ws_pull_ok(w_peer, w_sid, w_alias, ok_params, wtprops)
                   }
                 }
                 break
@@ -616,6 +634,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                   now_us,
                   find_conn_by_peer,
                   details~,
+                  on_ws_pull_err~,
                 )
                 break
               }
@@ -675,8 +694,13 @@ fn ActivePeerConn::dispatch_moqt_events(
           if self.upstream_pulls[ui].srv_bsid == stream_id {
             let pull = self.upstream_pulls.remove(ui)
             fail_upstream_pull(
-              pull, @wire.req_err_internal_error, b"upstream subscribe stream closed",
-              relay, now_us, find_conn_by_peer,
+              pull,
+              @wire.req_err_internal_error,
+              b"upstream subscribe stream closed",
+              relay,
+              now_us,
+              find_conn_by_peer,
+              on_ws_pull_err~,
             )
             break
           }
@@ -762,6 +786,18 @@ fn ActivePeerConn::dispatch_moqt_events(
         )
         if self.moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
           on_subgroup_finished(tr_name, group_id, subgroup_id, end_of_group)
+        }
+      }
+      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, ..) => {
+        relay.on_upstream_stream_reset(
+          self.peer_id,
+          track_alias,
+          group_id,
+          subgroup_id,
+          code=@wire.reset_delivery_timeout,
+        )
+        if self.moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
+          on_subgroup_reset(tr_name, group_id, subgroup_id)
         }
       }
       _ => ()

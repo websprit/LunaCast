@@ -95,11 +95,28 @@ priv struct RoomState {
 pub struct RoomManager {
   priv rooms : Map[String, RoomState]
   priv webhooks : Array[WebhookEvent]
+  /// Monotonic catalog `group_id` floor across room destroy/recreate cycles so returning or
+  /// lingering subscribers never see a regressed `(group_id, object_id)` on the same room catalog.
+  priv mut catalog_seq_floor : UInt64
 }
 
 ///|
 pub fn RoomManager::new() -> RoomManager {
-  { rooms: Map([]), webhooks: [], }
+  { rooms: Map([]), webhooks: [], catalog_seq_floor: 0UL, }
+}
+
+///|
+pub fn RoomManager::has_room(self : RoomManager, room_id : String) -> Bool {
+  self.rooms.contains(room_id)
+}
+
+///|
+pub fn RoomManager::room_ids(self : RoomManager) -> Array[String] {
+  let out : Array[String] = []
+  for rid, _ in self.rooms {
+    out.push(rid)
+  }
+  out
 }
 
 ///|
@@ -162,7 +179,7 @@ fn RoomManager::get_or_create_room(
     catalog_track: ctrack,
     aggregator: @msf.CatalogAggregator::new(),
     participants: Map([]),
-    catalog_group_seq: 0UL,
+    catalog_group_seq: self.catalog_seq_floor,
     webhook_url: "",
   }
   self.rooms[room_id] = r
@@ -274,6 +291,34 @@ pub fn RoomManager::join_participant(
 }
 
 ///|
+/// Canonical track source role classifier shared by JWT auth (`server/auth.mbt`) and SFU room
+/// governance (`can_publish_sources`): `"microphone"` | `"screen"` | `"camera"`.
+pub fn classify_track_source_role(name : String) -> String {
+  let low = name.to_lower()
+  if low.contains("audio") || low.contains("mic") {
+    "microphone"
+  } else if low.contains("screen") || low.contains("share") {
+    "screen"
+  } else {
+    "camera"
+  }
+}
+
+///|
+/// Return canonical video codec family tag (`"hevc"` | `"avc"`) from an MSF codec string or track name.
+pub fn codec_family_tag(codec_or_name : String) -> String {
+  let low = codec_or_name.to_lower()
+  if low.has_prefix("hev1.") ||
+    low.has_prefix("hvc1.") ||
+    low.contains("h265") ||
+    low.contains("hevc") {
+    "hevc"
+  } else {
+    "avc"
+  }
+}
+
+///|
 fn source_allowed(
   caps : ParticipantCapabilities,
   track : @msf.MsfTrack,
@@ -282,24 +327,27 @@ fn source_allowed(
     return true
   }
   let role_str = match track.get_string("role") {
-    Some(r) => r
+    Some(r) => {
+      let rl = r.to_lower()
+      if rl == "video" || rl == "audio" {
+        classify_track_source_role(track.name())
+      } else {
+        rl
+      }
+    }
     None =>
       if track.get_string("packaging") == Some("loc") {
-        if track.name().contains("audio") || track.name().contains("mic") {
-          "microphone"
-        } else if track.name().contains("screen") {
-          "screen"
-        } else {
-          "camera"
-        }
+        classify_track_source_role(track.name())
       } else {
         "data"
       }
   }
-  for allowed in caps.can_publish_sources {
-    if allowed == role_str ||
-      (allowed == "camera" && role_str == "video") ||
-      (allowed == "microphone" && role_str == "audio") {
+  for raw_allowed in caps.can_publish_sources {
+    let allowed = raw_allowed.to_lower()
+    if allowed == "*" ||
+      allowed == role_str ||
+      (allowed == "video" && role_str == "camera") ||
+      (allowed == "audio" && role_str == "microphone") {
       return true
     }
   }
@@ -343,6 +391,9 @@ pub fn RoomManager::upsert_participant_tracks(
         @msf.MsfError(msg) => return Err("catalog snapshot failed: \{msg}")
       }
       r.catalog_group_seq += 1UL
+      if r.catalog_group_seq > self.catalog_seq_floor {
+        self.catalog_seq_floor = r.catalog_group_seq
+      }
       let snap_bytes = @msf.encode_catalog_bytes(Independent(snap))
       let delta_bytes = @msf.encode_catalog_bytes(Delta(delta))
       self.push_webhook({
@@ -398,6 +449,9 @@ pub fn RoomManager::remove_participant(
         _ => return None
       }
       r.catalog_group_seq += 1UL
+      if r.catalog_group_seq > self.catalog_seq_floor {
+        self.catalog_seq_floor = r.catalog_group_seq
+      }
       Some({
         room_id,
         catalog_track: r.catalog_track,
@@ -507,18 +561,15 @@ pub fn RoomManager::resolve_participant_tracks(
       out.push(ft)
     }
   }
-  push_uniq({
-    track_ns: {
-      parts: [b"room", string_to_utf8(room_id), string_to_utf8(uid)],
-    },
-    name: string_to_utf8(track_name),
-  })
+  let default_ns : @wire.TrackNamespace = {
+    parts: [b"room", string_to_utf8(room_id), string_to_utf8(uid)],
+  }
+  if !track_name.is_empty() {
+    push_uniq({ track_ns: default_ns, name: string_to_utf8(track_name), })
+  }
   if self.rooms.get(room_id) is Some(r) && r.participants.get(uid) is Some(part) {
-    let default_ns : @wire.TrackNamespace = {
-      parts: [b"room", string_to_utf8(room_id), string_to_utf8(uid)],
-    }
     for tr in part.tracks {
-      if tr.name() == track_name {
+      if track_name.is_empty() || tr.name() == track_name {
         if (Some(tr.to_wire_track(default_ns)) catch { _ => None }) is Some(ft) {
           push_uniq(ft)
         }
@@ -615,10 +666,16 @@ pub fn infer_simulcast_video_profile(
   track_name : String,
 ) -> (Int64, Int64, Int64, Int64) {
   let low = track_name.to_lower()
-  let alt_id = if low == "screen" ||
-    low.has_prefix("screen") ||
-    low.contains("share") {
-    2L
+  let is_hevc = codec_family_tag(low) == "hevc"
+  let is_scr = classify_track_source_role(low) == "screen"
+  let alt_id = if is_scr {
+    if is_hevc {
+      12L
+    } else {
+      2L
+    }
+  } else if is_hevc {
+    11L
   } else {
     1L
   }
@@ -639,6 +696,8 @@ pub fn infer_simulcast_video_profile(
     low.has_suffix("-f") ||
     low.has_suffix("_f") {
     (1_200_000L, 1280L, 720L, alt_id)
+  } else if is_scr {
+    (1_800_000L, 1920L, 1080L, alt_id)
   } else {
     (800_000L, 640L, 360L, alt_id)
   }
@@ -672,17 +731,15 @@ pub fn RoomManager::auto_register_published_track(
   }
   let ns_str = "room/\{room_id}/\{uid}"
   let low = track_name.to_lower()
-  let is_audio = low == "audio" ||
-    low == "mic" ||
-    low == "microphone" ||
-    low.has_prefix("audio")
+  let is_audio = classify_track_source_role(low) == "microphone"
   let new_mt = if is_audio {
+    let is_stereo = low.contains("stereo") || low.contains("2ch")
     @msf.MsfTrack::audio(
       track_name,
       codec="opus",
-      bitrate=64_000L,
+      bitrate=if is_stereo { 64_000L } else { 48_000L },
       samplerate=48_000L,
-      channel_config="2",
+      channel_config=if is_stereo { "2" } else { "1" },
       track_ns=ns_str,
       render_group=1L,
     ) catch {
@@ -690,9 +747,16 @@ pub fn RoomManager::auto_register_published_track(
     }
   } else {
     let (br, w, h, alt_id) = infer_simulcast_video_profile(track_name)
+    let vid_codec = if low.contains("h265") || low.contains("hevc") {
+      "hev1.1.6.L120.B0"
+    } else if w >= 1920L || h >= 1080L {
+      "avc1.420028"
+    } else {
+      "avc1.42001f"
+    }
     @msf.MsfTrack::video(
       track_name,
-      codec="avc1.42001f",
+      codec=vid_codec,
       bitrate=br,
       framerate=24.0,
       track_ns=ns_str,
@@ -760,10 +824,14 @@ pub fn RoomManager::resolve_alt_group_layers(
     parts: [b"room", string_to_utf8(room_id), string_to_utf8(uid)],
   }
   let mut target_alt : Int64? = None
+  let mut target_family = codec_family_tag(track_name)
   for tr in part.tracks {
     if tr.name() == track_name {
       if tr.get_number("altGroup") is Some(ag_num) {
         target_alt = Some(ag_num.to_int64())
+      }
+      if tr.get_string("codec") is Some(c) {
+        target_family = codec_family_tag(c)
       }
       break
     }
@@ -772,6 +840,13 @@ pub fn RoomManager::resolve_alt_group_layers(
   let cands : Array[SimulcastLayer] = []
   for tr in part.tracks {
     if tr.get_number("altGroup") is Some(ag_num) && ag_num.to_int64() == alt_id {
+      let cand_family = match tr.get_string("codec") {
+        Some(c) => codec_family_tag(c)
+        None => codec_family_tag(tr.name())
+      }
+      if cand_family != target_family {
+        continue
+      }
       guard (Some(tr.to_wire_track(default_ns)) catch { _ => None }) is Some(ft) else {
         continue
       }

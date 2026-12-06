@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""
+Headless Chrome Multi-Scenario Video Meeting End-to-End Verification (`web/meeting.html`).
+
+Zero third-party Python dependencies (uses Chrome `--remote-debugging-pipe` CDP).
+Exercises the full local & multi-machine LAN HTTPS meeting stack end-to-end:
+  1. Pluggable `--tls-cert` / `--tls-key` HTTPS on `0.0.0.0` (with physical LAN IP SANs),
+     same-origin `certSha256` delivery, and `/ws` `QMUX-v1` reverse proxy to `127.0.0.1`.
+  2. Cross-transport two-party call: Alice joins via LAN/HTTPS WebTransport (`1080p` Simulcast),
+     Bob joins via same-origin `wss://.../ws` QMUX proxy (`720p` Simulcast); both verify real
+     WebCodecs `decodedVideoFrames >= 2` and `decodedAudioFrames >= 2`.
+  3. Dynamic 1080p Screen Share over WebTransport -> SFU -> WSS QMUX (`decodedScreenFrames >= 1`),
+     followed by `stopScreenShare()` (`PUBLISH_DONE`) removing Bob's remote screen tile.
+  4. Full empty-room teardown + Rejoin (`alice` & `bob` both leave room `standup` so `RoomManager`
+     destroys the room, then both rejoin `standup` and rediscover each other via monotonic catalog).
+  5. Live zero-downtime TLS certificate hot-reload when `--tls-cert` / `--tls-key` are renewed on disk.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR / "scripts"))
+sys.path.insert(0, str(ROOT_DIR / "examples"))
+
+from e2e_chrome_webtransport import (  # noqa: E402
+    find_chrome_binary,
+    terminate_proc,
+)
+from meeting_dev_server import detect_lan_ipv4, generate_openssl_self_signed  # noqa: E402
+
+
+def pick_wildcard_free_ports() -> tuple[int, int, int]:
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    t_loop = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    t_wild = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        u.bind(("0.0.0.0", 0))
+        t_loop.bind(("127.0.0.1", 0))
+        t_wild.bind(("0.0.0.0", 0))
+        return u.getsockname()[1], t_loop.getsockname()[1], t_wild.getsockname()[1]
+    finally:
+        u.close()
+        t_loop.close()
+        t_wild.close()
+
+
+class HttpsAwareCdpSession:
+    """CDP `--remote-debugging-pipe` session allowing self-signed HTTPS & multi-origin QUIC."""
+
+    def __init__(self, chrome_bin: str, quic_origins: list[str]) -> None:
+        self.profile_dir = tempfile.mkdtemp(prefix="lunacast_chrome_meet_")
+        c2b_r, c2b_w = os.pipe()
+        b2c_r, b2c_w = os.pipe()
+        os.set_inheritable(c2b_r, True)
+        os.set_inheritable(b2c_w, True)
+
+        def preexec() -> None:
+            os.dup2(c2b_r, 3)
+            os.dup2(b2c_w, 4)
+
+        args = [
+            chrome_bin,
+            "--headless=new",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--ignore-certificate-errors",
+            "--autoplay-policy=no-user-gesture-required",
+            "--no-sandbox",
+            f"--user-data-dir={self.profile_dir}",
+            f"--origin-to-force-quic-on={','.join(quic_origins)}",
+            "--remote-debugging-pipe",
+            "about:blank",
+        ]
+        self.proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(3, 4),
+            preexec_fn=preexec,
+        )
+        os.close(c2b_r)
+        os.close(b2c_w)
+        self.wfd = c2b_w
+        self.rfd = b2c_r
+        self.rx_buf = bytearray()
+        self.seq = 0
+
+    def close(self) -> None:
+        for fd in (self.wfd, self.rfd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=2)
+        shutil.rmtree(self.profile_dir, ignore_errors=True)
+
+    def call(
+        self,
+        method: str,
+        params: dict | None = None,
+        session_id: str | None = None,
+        timeout: float = 10.0,
+    ) -> dict:
+        import json
+        import select
+
+        self.seq += 1
+        req_id = self.seq
+        msg: dict = {"id": req_id, "method": method, "params": params or {}}
+        if session_id is not None:
+            msg["sessionId"] = session_id
+        raw = json.dumps(msg).encode("utf-8") + b"\x00"
+        view = memoryview(raw)
+        sent = 0
+        while sent < len(raw):
+            sent += os.write(self.wfd, view[sent:])
+
+        deadline = time.monotonic() + timeout
+        while True:
+            nul_idx = self.rx_buf.find(b"\x00")
+            if nul_idx >= 0:
+                frame = bytes(self.rx_buf[:nul_idx])
+                del self.rx_buf[: nul_idx + 1]
+                if not frame:
+                    continue
+                parsed = json.loads(frame.decode("utf-8"))
+                if parsed.get("id") == req_id:
+                    if "error" in parsed:
+                        raise RuntimeError(f"CDP {method} error: {parsed['error']}")
+                    return parsed.get("result", {})
+                continue
+
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"CDP {method} timed out after {timeout}s")
+            ready, _, _ = select.select([self.rfd], [], [], min(rem, 0.2))
+            if ready:
+                chunk = os.read(self.rfd, 65536)
+                if not chunk:
+                    raise EOFError("Chrome closed CDP pipe unexpectedly")
+                self.rx_buf.extend(chunk)
+
+    def eval_json(self, sid: str, expr: str) -> object:
+        res = self.call(
+            "Runtime.evaluate",
+            {"expression": expr, "returnByValue": True, "awaitPromise": False},
+            session_id=sid,
+        )
+        return res.get("result", {}).get("value")
+
+
+def build_direct_opener() -> urllib.request.OpenerDirector:
+    unverified = ssl.create_default_context()
+    unverified.check_hostname = False
+    unverified.verify_mode = ssl.CERT_NONE
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=unverified),
+    )
+
+
+def wait_http_ok(opener: urllib.request.OpenerDirector, url: str, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    last_err = ""
+    while time.monotonic() < deadline:
+        try:
+            with opener.open(url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    return
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)
+        time.sleep(0.05)
+    raise RuntimeError(f"Timed out waiting for {url}: {last_err}")
+
+
+def fetch_tls_leaf_sha256(host: str, port: int) -> str:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=3.0) as raw:
+        with ctx.wrap_socket(raw, server_hostname=host) as tls_sock:
+            der = tls_sock.getpeercert(binary_form=True)
+            if not der:
+                raise RuntimeError("No peer TLS certificate returned")
+            return hashlib.sha256(der).hexdigest()
+
+
+def create_page_session(cdp: HttpsAwareCdpSession, url: str) -> str:
+    target_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+    sid = cdp.call(
+        "Target.attachToTarget", {"targetId": target_id, "flatten": True}
+    )["sessionId"]
+    cdp.call("Page.enable", session_id=sid)
+    cdp.call("Runtime.enable", session_id=sid)
+    cdp.call("Page.navigate", {"url": url}, session_id=sid)
+    return sid
+
+
+def eval_await(cdp: HttpsAwareCdpSession, sid: str, expr: str, timeout: float = 15.0) -> object:
+    res = cdp.call(
+        "Runtime.evaluate",
+        {"expression": expr, "returnByValue": True, "awaitPromise": True},
+        session_id=sid,
+        timeout=timeout,
+    )
+    if "exceptionDetails" in res:
+        raise RuntimeError(f"Page JS exception: {res['exceptionDetails']}")
+    return res.get("result", {}).get("value")
+
+
+def wait_meeting_ready(cdp: HttpsAwareCdpSession, sid: str, timeout: float = 12.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ready = cdp.eval_json(sid, "Boolean(window.__lunacastMeeting)")
+        if ready is True:
+            return
+        time.sleep(0.05)
+    raise RuntimeError("Timed out waiting for window.__lunacastMeeting")
+
+
+def poll_snapshot(
+    cdp: HttpsAwareCdpSession,
+    sid: str,
+    predicate,
+    desc: str,
+    timeout: float = 15.0,
+) -> dict:
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        snap = cdp.eval_json(
+            sid, "window.__lunacastMeeting ? window.__lunacastMeeting.snapshot() : null"
+        )
+        last = snap
+        if isinstance(snap, dict) and predicate(snap):
+            return snap
+        time.sleep(0.1)
+    raise RuntimeError(f"Timed out waiting for {desc}; last snapshot={last}")
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, lambda _sig, _frm: sys.exit(143))
+
+    chrome_bin = find_chrome_binary()
+    if not chrome_bin:
+        print("ERROR: Chrome/Chromium binary not found (set CHROME_BIN)", file=sys.stderr)
+        return 1
+
+    lunacast_bin = ROOT_DIR / "_build/native/release/build/cmd/lunacast/lunacast.exe"
+    wasm_path = ROOT_DIR / "web/lunacast_wasm.wasm"
+    if not lunacast_bin.exists() or not wasm_path.exists():
+        print("ERROR: Build cmd/lunacast and web/lunacast_wasm.wasm first", file=sys.stderr)
+        return 1
+
+    quic_port, admin_port, web_port = pick_wildcard_free_ports()
+    lan_ip = detect_lan_ipv4()
+    alice_host = lan_ip or "127.0.0.1"
+    sans = ["127.0.0.1", "localhost"]
+    if lan_ip and lan_ip not in sans:
+        sans.append(lan_ip)
+
+    # Simulate Certbot / Let's Encrypt `live/` -> `archive/` symlink layout!
+    tls_dir = Path(tempfile.mkdtemp(prefix="lunacast_e2e_tls_"))
+    os.chmod(tls_dir, 0o700)
+    archive_dir = tls_dir / "archive"
+    live_dir = tls_dir / "live"
+    archive_dir.mkdir(mode=0o700)
+    live_dir.mkdir(mode=0o700)
+    arch_cert1 = archive_dir / "fullchain1.pem"
+    arch_key1 = archive_dir / "privkey1.pem"
+    generate_openssl_self_signed(arch_cert1, arch_key1, sans)
+    cert_file = live_dir / "fullchain.pem"
+    key_file = live_dir / "privkey.pem"
+    cert_file.symlink_to(arch_cert1)
+    key_file.symlink_to(arch_key1)
+
+    allowed_origins = [
+        f"https://127.0.0.1:{web_port}",
+        f"https://localhost:{web_port}",
+        f"https://[::1]:{web_port}",
+    ]
+    if lan_ip:
+        allowed_origins.append(f"https://{lan_ip}:{web_port}")
+
+    jwt_secret = "lunacast-meeting-e2e-" + secrets.token_hex(16)
+    srv_env = os.environ.copy()
+    srv_env.update(
+        {
+            "LUNACAST_CLUSTER_SECRET": secrets.token_hex(32),
+            "LUNACAST_CERT_SEED": secrets.token_hex(32),
+            "LUNACAST_ADMIN_TOKEN": secrets.token_hex(16),
+            "LUNACAST_AUTH_JWT_SECRET": jwt_secret,
+            "LUNACAST_AUTH_REQUIRED_ROOT": "room",
+        }
+    )
+
+    sfu_log = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+    web_log = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+
+    sfu_proc = subprocess.Popen(
+        [
+            str(lunacast_bin),
+            "--role=standalone",
+            "--workers=1",
+            "--high-throughput",
+            f"--listen=0.0.0.0:{quic_port}",
+            f"--admin-http=127.0.0.1:{admin_port}",
+            f"--allowed-origins={','.join(allowed_origins)}",
+            "--auto-room-catalog=true",
+        ],
+        env=srv_env,
+        stdout=sfu_log,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    web_env = os.environ.copy()
+    web_env["LUNACAST_AUTH_JWT_SECRET"] = jwt_secret
+    web_proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(ROOT_DIR / "examples/meeting_dev_server.py"),
+            "--host=0.0.0.0",
+            f"--port={web_port}",
+            f"--web-dir={ROOT_DIR / 'web'}",
+            f"--lunacast-bin={lunacast_bin}",
+            f"--quic-port={quic_port}",
+            f"--admin-url=http://127.0.0.1:{admin_port}",
+            "--default-room=standup",
+            "--tls-mode=https",
+            f"--tls-cert={cert_file}",
+            f"--tls-key={key_file}",
+        ],
+        env=web_env,
+        stdout=web_log,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    cdp: HttpsAwareCdpSession | None = None
+    opener = build_direct_opener()
+    try:
+        wait_http_ok(opener, f"http://127.0.0.1:{admin_port}/readyz")
+        wait_http_ok(opener, f"https://{alice_host}:{web_port}/api/config")
+        wait_http_ok(opener, f"https://{alice_host}:{web_port}/meeting.html")
+        wait_http_ok(opener, f"https://127.0.0.1:{web_port}/lunacast_wasm.wasm")
+
+        quic_origins = [f"127.0.0.1:{quic_port}"]
+        if lan_ip:
+            quic_origins.append(f"{lan_ip}:{quic_port}")
+        cdp = HttpsAwareCdpSession(chrome_bin, quic_origins)
+
+        alice_url = f"https://{alice_host}:{web_port}/meeting.html?room=standup&uid=alice"
+        bob_url = f"https://127.0.0.1:{web_port}/meeting.html?room=standup&uid=bob"
+
+        alice_sid = create_page_session(cdp, alice_url)
+        wait_meeting_ready(cdp, alice_sid)
+        # Offset Bob's page timeOrigin by >350ms (> 250ms hard_snap_us) to prove per-publisher SlewClock isolation!
+        time.sleep(0.36)
+        bob_sid = create_page_session(cdp, bob_url)
+        wait_meeting_ready(cdp, bob_sid)
+
+        # 1. Cross-transport LAN HTTPS WebTransport (`alice`, 1080p) <-> Same-Origin WSS Proxy (`bob`, 720p).
+        eval_await(
+            cdp,
+            alice_sid,
+            'window.__lunacastMeeting.join({ room: "standup", uid: "alice", mode: "wt", videoMode: "1080p" })',
+        )
+        eval_await(
+            cdp,
+            bob_sid,
+            'window.__lunacastMeeting.join({ room: "standup", uid: "bob", mode: "ws", videoMode: "720p" })',
+        )
+
+        alice_av = poll_snapshot(
+            cdp,
+            alice_sid,
+            lambda s: (
+                s.get("joined")
+                and s.get("transport") == "WebTransport"
+                and "bob" in s.get("remoteParticipants", [])
+                and s.get("stats", {}).get("decodedVideoFrames", 0) >= 2
+                and s.get("stats", {}).get("decodedAudioFrames", 0) >= 2
+            ),
+            "Alice (LAN HTTPS WT) decoding Bob's video + Opus audio",
+            timeout=15.0,
+        )
+        bob_av = poll_snapshot(
+            cdp,
+            bob_sid,
+            lambda s: (
+                s.get("joined")
+                and s.get("transport") == "WS QMUX-v1"
+                and "alice" in s.get("remoteParticipants", [])
+                and s.get("stats", {}).get("decodedVideoFrames", 0) >= 2
+                and s.get("stats", {}).get("decodedAudioFrames", 0) >= 2
+            ),
+            "Bob (Same-Origin WSS Proxy) decoding Alice's 1080p video + Opus audio",
+            timeout=15.0,
+        )
+        print(
+            f"[PASS] LAN HTTPS WT ({alice_host}) <-> WSS Proxy AV: "
+            f"alice(decV={alice_av['stats']['decodedVideoFrames']}, decA={alice_av['stats']['decodedAudioFrames']}), "
+            f"bob(decV={bob_av['stats']['decodedVideoFrames']}, decA={bob_av['stats']['decodedAudioFrames']})"
+        )
+
+        # 2. Dynamic 1080p Screen Share + `PUBLISH_DONE` unpublish across WT -> WSS.
+        eval_await(cdp, alice_sid, "window.__lunacastMeeting.startScreenShare(true)")
+        bob_scr = poll_snapshot(
+            cdp,
+            bob_sid,
+            lambda s: (
+                "alice" in s.get("remoteScreens", [])
+                and s.get("stats", {}).get("decodedScreenFrames", 0) >= 1
+            ),
+            "Bob decoding Alice's 1080p screen share over WSS proxy",
+            timeout=15.0,
+        )
+        print(
+            f"[PASS] Dynamic 1080p Screen Share Decoded: "
+            f"bob remoteScreens={bob_scr['remoteScreens']}, decScreen={bob_scr['stats']['decodedScreenFrames']}"
+        )
+
+        eval_await(cdp, alice_sid, "window.__lunacastMeeting.stopScreenShare()")
+        bob_scr_gone = poll_snapshot(
+            cdp,
+            bob_sid,
+            lambda s: len(s.get("remoteScreens", [])) == 0,
+            "Bob removing Alice's screen share tile after PUBLISH_DONE",
+            timeout=10.0,
+        )
+        print(f"[PASS] Screen Share Unpublish Cleanup: bob remoteScreens={bob_scr_gone['remoteScreens']}")
+
+        # 3. Full empty-room destroy + Rejoin monotonic catalog recovery!
+        eval_await(cdp, alice_sid, "window.__lunacastMeeting.leave()")
+        poll_snapshot(
+            cdp,
+            bob_sid,
+            lambda s: "alice" not in s.get("remoteParticipants", []),
+            "Bob removing Alice after leave",
+            timeout=10.0,
+        )
+        eval_await(cdp, bob_sid, "window.__lunacastMeeting.leave()")
+
+        # Both participants rejoin the emptied room `standup` -> monotonic `catalog_seq_floor` must deliver fresh catalog!
+        eval_await(
+            cdp,
+            alice_sid,
+            'window.__lunacastMeeting.join({ room: "standup", uid: "alice", mode: "wt", videoMode: "720p" })',
+        )
+        eval_await(
+            cdp,
+            bob_sid,
+            'window.__lunacastMeeting.join({ room: "standup", uid: "bob", mode: "wt", videoMode: "720p" })',
+        )
+        rejoin_bob = poll_snapshot(
+            cdp,
+            bob_sid,
+            lambda s: (
+                s.get("joined")
+                and "alice" in s.get("remoteParticipants", [])
+                and s.get("stats", {}).get("decodedVideoFrames", 0) >= 1
+            ),
+            "Bob rediscovering Alice after full empty-room leave & rejoin",
+            timeout=15.0,
+        )
+        print(
+            f"[PASS] Empty-Room Leave & Rejoin Recovery: bob remoteParticipants={rejoin_bob['remoteParticipants']}, "
+            f"decV={rejoin_bob['stats']['decodedVideoFrames']}"
+        )
+
+        # 4. Zero-downtime TLS certificate hot-reload via Let's Encrypt `live/` symlink retargeting!
+        fp_before = fetch_tls_leaf_sha256("127.0.0.1", web_port)
+        prev_cert_mtime_ns = arch_cert1.stat().st_mtime_ns
+        prev_key_mtime_ns = arch_key1.stat().st_mtime_ns
+        arch_cert2 = archive_dir / "fullchain2.pem"
+        arch_key2 = archive_dir / "privkey2.pem"
+        generate_openssl_self_signed(arch_cert2, arch_key2, ["localhost", "127.0.0.1"])
+        bumped_ns = max(time.time_ns(), prev_cert_mtime_ns, prev_key_mtime_ns) + 1_000_000_000
+        os.utime(arch_key2, ns=(bumped_ns, bumped_ns))
+        os.utime(arch_cert2, ns=(bumped_ns, bumped_ns))
+        key_link_tmp = live_dir / "privkey.pem.next"
+        cert_link_tmp = live_dir / "fullchain.pem.next"
+        key_link_tmp.symlink_to(arch_key2)
+        cert_link_tmp.symlink_to(arch_cert2)
+        os.replace(key_link_tmp, key_file)
+        os.replace(cert_link_tmp, cert_file)
+        fp_after = fetch_tls_leaf_sha256("127.0.0.1", web_port)
+        if fp_before == fp_after:
+            raise RuntimeError(f"TLS hot-reload did not pick up renewed certificate ({fp_before})")
+        print(f"[PASS] Zero-Downtime TLS Cert Hot-Reload: {fp_before[:12]}... -> {fp_after[:12]}...")
+
+        print("CHROME_MEETING_E2E_OK")
+        return 0
+    except Exception:
+        if cdp is not None:
+            for name, sid in [("alice", locals().get("alice_sid")), ("bob", locals().get("bob_sid"))]:
+                if sid:
+                    try:
+                        err_txt = cdp.eval_json(
+                            sid, "document.getElementById('lobbyError')?.textContent || ''"
+                        )
+                        log_txt = cdp.eval_json(sid, "document.getElementById('log')?.textContent || ''")
+                        snap = cdp.eval_json(
+                            sid, "window.__lunacastMeeting ? window.__lunacastMeeting.snapshot() : null"
+                        )
+                        print(
+                            f"\n--- {name} snapshot ---\n{snap}\n--- {name} lobbyError ---\n{err_txt}\n--- {name} log ---\n{log_txt}",
+                            file=sys.stderr,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+        for label, fobj in [("sfu", sfu_log), ("web", web_log)]:
+            try:
+                fobj.seek(0)
+                out = fobj.read()
+                if out:
+                    print(f"\n--- {label} server output ---\n{out[-4000:]}", file=sys.stderr)
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+    finally:
+        if cdp is not None:
+            cdp.close()
+        terminate_proc(web_proc)
+        terminate_proc(sfu_proc)
+        sfu_log.close()
+        web_log.close()
+        shutil.rmtree(tls_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

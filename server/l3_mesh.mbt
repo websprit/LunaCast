@@ -218,6 +218,18 @@ async fn WorkerRuntime::run_directory_sync_loop(
           )
         }
       }
+      for line in self.snapshot_local_room_syncs() {
+        self.send_l2_ctrl_frame(
+          sib_addr,
+          @cascade.loop_op_room_sync,
+          self.cfg.worker_slot.to_uint(),
+          line[:],
+        )
+      }
+    }
+    while (self.pending_room_syncs.try_get() catch { _ => None })
+          is Some(sync_payload) {
+      self.broadcast_to_siblings(@cascade.loop_op_room_sync, sync_payload[:])
     }
     // Drain immediate namespace announcements.
     while true {
@@ -242,6 +254,10 @@ async fn WorkerRuntime::run_directory_sync_loop(
           _ => false
         },
       )
+    }
+    while (self.pending_room_syncs.try_get() catch { _ => None })
+          is Some(sync_payload) {
+      self.broadcast_to_siblings(@cascade.loop_op_room_sync, sync_payload[:])
     }
     // Drain sibling-proxied external namespace announcements on Worker 0.
     while true {
@@ -392,6 +408,12 @@ async fn WorkerRuntime::run_l3_mesh_server(
           dead.push(cid)
         } else if ep.conns.get(cid) is Some(s) {
           pc.moqt.on_timer(now_ms)
+          if pc.last_keepalive_ms == 0UL ||
+            now_ms >= pc.last_keepalive_ms + 10_000UL {
+            if @driver.maybe_queue_session_keepalive(s, now_us) {
+              pc.last_keepalive_ms = now_ms
+            }
+          }
           pc.flush_moqt(s, now_us)
           pc.tick_rendezvous(
             s,
@@ -436,10 +458,28 @@ async fn WorkerRuntime::run_l3_mesh_server(
         now_us,
         on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
         on_object_ingested=(tr, fobj) => self.push_to_sibling_sinks(tr, fobj),
+        on_subgroup_finished=(tr_name, gid, sgid, eog) => {
+          self.broadcast_subgroup_ctl_to_sinks(
+            tr_name, @cascade.loop_op_subgroup_fin, gid, sgid, eog,
+          )
+        },
+        on_subgroup_reset=(tr_name, gid, sgid) => {
+          self.broadcast_subgroup_ctl_to_sinks(
+            tr_name, @cascade.loop_op_subgroup_reset, gid, sgid, false,
+          )
+        },
         find_conn_by_peer=find_conn,
         find_inflight_pull_by_track=find_pull,
         query_external_ns_suffixes=(pfx, ms) => {
           self.query_external_ns_suffixes(ctx, pfx, ms)
+        },
+        on_ws_dc=dc => self.deliver_dc_any(dc, now_us),
+        on_ws_ns=note => self.deliver_ns_any(note, now_us),
+        on_ws_pull_ok=(peer, sid, alias_id, ok_p, tprops) => {
+          self.deliver_pull_ok_any(peer, sid, alias_id, ok_p, tprops)
+        },
+        on_ws_pull_err=(peer, sid, code, reason, details) => {
+          self.deliver_pull_err_any(peer, sid, code, reason, details)
         },
       )
     },
@@ -492,9 +532,8 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
   mesh_unsub_queues : Map[UInt16, @async.Queue[@wire.FullTrackName]],
   trusted_mesh_certs : Array[Bytes],
 ) -> Unit {
-  let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
   let deliver_dc = fn(dc : @relay.DownstreamControl) {
-    deliver_downstream_ctrl_to_peer(dc, ctx.clock.now_us(), find_conn)
+    self.deliver_dc_any(dc, ctx.clock.now_us())
   }
   defer {
     mesh_node_queues.remove(origin_node)

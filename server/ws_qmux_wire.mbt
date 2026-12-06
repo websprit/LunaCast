@@ -4,7 +4,39 @@
 ///   data streams, Datagrams, and transport close frames over binary WebSocket messages.
 
 ///|
-let max_ws_qmux_frame_bytes : Int32 = 262_144
+let max_ws_qmux_frame_bytes : Int32 = 524_288
+
+///|
+let ws_qmux_rx_slice_bytes : Int32 = 16_384
+
+///|
+let ws_qmux_tx_slice_bytes : Int32 = 32_768
+
+///|
+fn remove_ws_track_once(
+  arr : Array[@wire.FullTrackName],
+  tr : @wire.FullTrackName,
+) -> Unit {
+  for i = 0; i < arr.length(); i = i + 1 {
+    if arr[i] == tr {
+      ignore(arr.remove(i))
+      break
+    }
+  }
+}
+
+///|
+fn remove_ws_ns_once(
+  arr : Array[@wire.TrackNamespace],
+  pfx : @wire.TrackNamespace,
+) -> Unit {
+  for i = 0; i < arr.length(); i = i + 1 {
+    if arr[i] == pfx {
+      ignore(arr.remove(i))
+      break
+    }
+  }
+}
 
 ///|
 pub let qmux_frame_stream_data : Byte = b'\x01'
@@ -35,7 +67,42 @@ pub(all) enum QmuxFrame {
 priv enum WsRxEvent {
   Frame(Bytes)
   TooBig
+  UnsupportedKind
   Closed
+}
+
+///|
+async fn verify_ws_origin_allowed(
+  cfg : LunaCastConfig,
+  req : @http.Request,
+  conn : @http.ServerConnection,
+) -> Bool {
+  if cfg.allowed_origins.is_empty() {
+    return true
+  }
+  let origin_ok = match req.headers.get(@http.CaseInsensitiveString("origin")) {
+    Some(orig) => {
+      let mut hit = false
+      for allow in cfg.allowed_origins {
+        if allow == "*" || allow == orig {
+          hit = true
+          break
+        }
+      }
+      hit
+    }
+    None => !cfg.require_origin
+  }
+  if !origin_ok {
+    let hdrs : Map[@http.CaseInsensitiveString, String] = Map([
+      (@http.CaseInsensitiveString("content-type"), "application/json"),
+    ])
+    conn.send_response(403, "Forbidden", extra_headers=hdrs)
+    conn.write(json_err("websocket origin not allowed"))
+    conn.end_response()
+    return false
+  }
+  true
 }
 
 ///|

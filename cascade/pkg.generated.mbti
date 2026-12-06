@@ -69,6 +69,8 @@ pub let loop_op_ping : Byte
 
 pub let loop_op_pub_ns : Byte
 
+pub let loop_op_room_sync : Byte
+
 pub let loop_op_set_siblings : Byte
 
 pub let loop_op_sub_track : Byte

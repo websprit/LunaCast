@@ -54,7 +54,7 @@ pub fn WorkerRuntime::publish_room_catalog_update(
           track_properties=[
             @wire.IntPair(@wire.prop_max_cache_duration, 60_000UL),
           ],
-          cache_mode=Windowed,
+          cache_mode=KeyframeOnly,
           now_ms~,
         ),
       )
@@ -78,7 +78,12 @@ pub fn WorkerRuntime::publish_room_catalog_update(
     offset: 0,
     data: snap[:],
   }
-  ignore(self.relay.on_object_chunk(self.sfu_pub_peer, chunk, now_ms))
+  ignore(
+    self.relay.on_object_chunk(self.sfu_pub_peer, chunk, now_ms, on_ingested=(
+      tr,
+      fobj,
+    ) => self.push_to_sibling_sinks(tr, fobj)),
+  )
   self.relay.on_subgroup_finished(
     self.sfu_pub_peer,
     alias_id,
@@ -86,6 +91,13 @@ pub fn WorkerRuntime::publish_room_catalog_update(
     true,
     subgroup_id=0UL,
     now_ms~,
+  )
+  self.broadcast_subgroup_ctl_to_sinks(
+    upd.catalog_track,
+    @cascade.loop_op_subgroup_fin,
+    upd.group_id,
+    0UL,
+    true,
   )
 }
 
@@ -309,10 +321,11 @@ fn WorkerRuntime::enforce_local_subject_revocation(
     }
   }
   let dead_ws : Array[@relay.PeerId] = []
-  for pid, entry in self.ws_peers {
-    let (ws_uid, ws_gen, close_fn) = entry
-    if ws_uid == uid && ws_gen < revoke_below_gen {
-      close_fn(@wire.err_unauthorized)
+  for pid, wp in self.ws_peers {
+    if wp.last_claims is Some(c) &&
+      c.subject == uid &&
+      c.generation < revoke_below_gen {
+      (wp.kick_fn)(@wire.err_unauthorized)
       dead_ws.push(pid)
       kicked_conns += 1
     }
@@ -320,7 +333,31 @@ fn WorkerRuntime::enforce_local_subject_revocation(
   for pid in dead_ws {
     self.ws_peers.remove(pid)
   }
+  if self.cfg.worker_slot != b'\x00' {
+    let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+    for rid in self.rooms.room_ids() {
+      ignore(self.rooms.remove_participant(rid, uid, now_ms))
+    }
+  }
   kicked_conns
+}
+
+///|
+fn WorkerRuntime::has_local_session_for_subject(
+  self : WorkerRuntime,
+  uid : String,
+) -> Bool {
+  for _, pc in self.conns {
+    if !pc.closed && pc.last_claims is Some(c) && c.subject == uid {
+      return true
+    }
+  }
+  for _, wp in self.ws_peers {
+    if wp.last_claims is Some(c) && c.subject == uid {
+      return true
+    }
+  }
+  false
 }
 
 ///|
@@ -653,10 +690,31 @@ async fn handle_room_admin_request(
         conn.send_response(200, "OK", extra_headers=hdrs)
         conn.write(resp)
       }
-      Err(msg) => {
-        conn.send_response(404, "Not Found", extra_headers=hdrs)
-        conn.write(json_err(msg))
-      }
+      Err(msg) =>
+        if rt.cfg.workers > 1 ||
+          rt.has_local_session_for_subject(uid) ||
+          body_obj.contains("revoke_below_gen") {
+          let revoke_gen = json_i64_field(body_obj, "revoke_below_gen").unwrap_or_else(() => {
+              rt.auth.next_revocation_gen(uid)
+            },
+          )
+          let kicked_sessions = rt.kick_and_disconnect_cluster_subject(
+            uid,
+            revoke_gen,
+            clock.now_us(),
+          )
+          let resp : Json = {
+            "kicked": Json::boolean(true),
+            "uid": Json::string(uid),
+            "revoke_below_gen": Json::number(revoke_gen.to_double()),
+            "sessions_disconnected": Json::number(kicked_sessions.to_double()),
+          }
+          conn.send_response(200, "OK", extra_headers=hdrs)
+          conn.write(resp)
+        } else {
+          conn.send_response(404, "Not Found", extra_headers=hdrs)
+          conn.write(json_err(msg))
+        }
     }
     conn.end_response()
     return
@@ -697,12 +755,38 @@ async fn handle_room_admin_request(
         conn.send_response(200, "OK", extra_headers=hdrs)
         conn.write(resp)
       }
-      Err(msg) => {
-        let code = if !muted { 403 } else { 404 }
-        let phrase = if !muted { "Forbidden" } else { "Not Found" }
-        conn.send_response(code, phrase, extra_headers=hdrs)
-        conn.write(json_err(msg))
-      }
+      Err(msg) =>
+        if !muted {
+          conn.send_response(403, "Forbidden", extra_headers=hdrs)
+          conn.write(json_err(msg))
+        } else if !track_name.is_empty() {
+          let fb_tr : @wire.FullTrackName = {
+            track_ns: {
+              parts: [
+                b"room",
+                @cluster.string_to_utf8_bytes(room_id),
+                @cluster.string_to_utf8_bytes(uid),
+              ],
+            },
+            name: @cluster.string_to_utf8_bytes(track_name),
+          }
+          if rt.cfg.workers > 1 || rt.relay.find_track(fb_tr) is Some(_) {
+            rt.apply_track_mute_cluster([fb_tr], true)
+            let resp : Json = {
+              "muted": Json::boolean(true),
+              "uid": Json::string(uid),
+              "track": Json::string(track_name),
+            }
+            conn.send_response(200, "OK", extra_headers=hdrs)
+            conn.write(resp)
+          } else {
+            conn.send_response(404, "Not Found", extra_headers=hdrs)
+            conn.write(json_err(msg))
+          }
+        } else {
+          conn.send_response(404, "Not Found", extra_headers=hdrs)
+          conn.write(json_err(msg))
+        }
     }
     conn.end_response()
     return

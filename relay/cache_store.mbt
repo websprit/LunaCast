@@ -4,7 +4,7 @@
 ///
 /// Protocol & memory invariants:
 /// 1. Audio tracks (`CacheMode::Disabled`) allocate 0 B of cache entries and never register.
-/// 2. Video SFU tracks (`CacheMode::KeyframeOnly`, default 256 KiB) trust LOC `Independent`
+/// 2. Video SFU tracks (`CacheMode::KeyframeOnly`, default 512 KiB) trust LOC `Independent`
 ///    strictly when present (`LOC-05` §2.3.2.2) and never evict the group keyframe for deltas.
 /// 3. Multi-chunk streaming objects are accounted incrementally chunk-by-chunk inside the global
 ///    and track caps (never pre-allocating `payload_len` upfront outside the budget).
@@ -510,6 +510,7 @@ pub fn TrackCache::purge_expired_groups(
   }
   if self.groups.is_empty() {
     self.has_keyframe = false
+    self.latest_keyframe_group = 0UL
   }
   purged
 }
@@ -586,6 +587,22 @@ fn TrackCache::sync_lru_membership(self : TrackCache) -> Unit {
 }
 
 ///|
+fn TrackCache::recompute_latest_keyframe(self : TrackCache) -> Unit {
+  let mut idx = self.groups.length() - 1
+  while idx >= 0 {
+    let cand = self.groups.get(idx)
+    if cand.has_keyframe && !cand.objects.is_empty() {
+      self.has_keyframe = true
+      self.latest_keyframe_group = cand.group_id
+      return
+    }
+    idx -= 1
+  }
+  self.has_keyframe = false
+  self.latest_keyframe_group = 0UL
+}
+
+///|
 fn TrackCache::evict_oldest_group(self : TrackCache) -> Bool {
   match self.groups.pop_front() {
     None => false
@@ -597,6 +614,14 @@ fn TrackCache::evict_oldest_group(self : TrackCache) -> Bool {
       if !self.has_evicted || g.group_id > self.max_evicted_group {
         self.has_evicted = true
         self.max_evicted_group = g.group_id
+      }
+      if self.groups.is_empty() {
+        self.has_keyframe = false
+        self.latest_keyframe_group = 0UL
+      } else if g.has_keyframe &&
+        self.has_keyframe &&
+        g.group_id == self.latest_keyframe_group {
+        self.recompute_latest_keyframe()
       }
       if self.bytes_used == 0L && self.budget_slot >= 0 {
         self.budget.lru_detach(self.budget_slot)
@@ -657,6 +682,7 @@ pub fn TrackCache::clear(self : TrackCache) -> Unit {
     self.drop_inflight_at(self.inflight.length() - 1)
   }
   self.has_keyframe = false
+  self.latest_keyframe_group = 0UL
 }
 
 ///|
@@ -838,6 +864,10 @@ fn TrackCache::commit_object(
   }
   if is_keyframe_object(entry.meta, entry.subgroup_id, entry.object_id) {
     bucket.has_keyframe = true
+    if !self.has_keyframe || entry.group_id >= self.latest_keyframe_group {
+      self.has_keyframe = true
+      self.latest_keyframe_group = entry.group_id
+    }
   }
   if !bucket.has_max_known || entry.object_id > bucket.max_known_oid {
     bucket.max_known_oid = entry.object_id

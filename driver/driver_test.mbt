@@ -263,3 +263,36 @@ async test "regression: full-payload HMAC envelope rejects tail tamper, IPv6/IPv
   })
   assert_eq(shutdown_calls, 1)
 }
+
+///|
+test "Round 4 regression: 5-day bucketed deterministic P-256 cert + RotatingTlsServer hot-swap" {
+  let seed = Bytes::make(32, b'\x42')
+  let c1 = @driver.generate_deterministic_p256_cert(seed[:], host="localhost")
+  let c2 = @driver.generate_deterministic_p256_cert(seed[:], host="localhost")
+  assert_eq(c1.cert_der(), c2.cert_der())
+  assert_eq(c1.sha256_hex(), c2.sha256_hex())
+  let span = c1.not_after() - c1.not_before()
+  assert_true(span > 5L * 86400L && span <= 14L * 86400L)
+
+  let c_rot = @driver.generate_deterministic_p256_cert(
+    seed[:],
+    host="localhost",
+    serial_epoch=999_999UL,
+  )
+  assert_true(c_rot.cert_der() != c1.cert_der())
+  let rot = @driver.RotatingTlsServer::new(c1)
+  rot.replace_leaf_cert(c_rot)
+
+  let m1 = @driver.generate_mesh_mtls_cert(
+    seed[:],
+    host="localhost",
+    valid_days=3650,
+  )
+  let m2 = @driver.generate_mesh_mtls_cert(
+    seed[:],
+    host="localhost",
+    valid_days=3650,
+  )
+  assert_eq(m1.cert_der(), m2.cert_der())
+  assert_true(m1.not_after() - m1.not_before() >= 3650L * 86400L)
+}

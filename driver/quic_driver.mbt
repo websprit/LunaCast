@@ -451,6 +451,7 @@ pub fn[A] build_quic_endpoint(
   }
   let quic_cfg : @conn.Config = {
     ..@conn.Config::default(),
+    idle_timeout: 60_000_000L,
     max_datagram: cfg.max_datagram_bytes,
     max_frame: cfg.max_frame_bytes,
     max_ack_delay: cfg.max_ack_delay_us,
@@ -476,6 +477,44 @@ pub fn[A] build_quic_endpoint(
     cid=() => cid_gen.generate(rand),
     address?,
   )
+}
+
+///|
+/// Enqueue an RFC 9000 `PING` control frame on an established server `Session` when idle for at
+/// least `interval_us` (default 10s), eliciting an immediate peer `ACK` so muted / waiting
+/// participants never suffer silent QUIC idle timeouts.
+pub fn[A] maybe_queue_session_keepalive(
+  sess : @conn.Session[A],
+  now_us : Int64,
+  interval_us~ : Int64 = 10_000_000L,
+) -> Bool {
+  if sess.phase == Active &&
+    sess.app_tx is Some(_) &&
+    now_us - sess.last_rx >= interval_us &&
+    sess.sender.recovery.in_flight() == 0L {
+    sess.sender.queue_control(@frame.Frame::Ping)
+    true
+  } else {
+    false
+  }
+}
+
+///|
+/// Enqueue an RFC 9000 `PING` control frame on an established `Client` connection when idle for at
+/// least `interval_us` (default 10s), keeping inter-node L3 Mesh links alive while publishers mute.
+pub fn maybe_queue_client_keepalive(
+  cli : @conn.Client,
+  now_us : Int64,
+  interval_us~ : Int64 = 10_000_000L,
+) -> Bool {
+  if cli.is_connected() &&
+    now_us - cli.last_rx >= interval_us &&
+    cli.sender.recovery.in_flight() == 0L {
+    cli.sender.queue_control(@frame.Frame::Ping)
+    true
+  } else {
+    false
+  }
 }
 
 ///|

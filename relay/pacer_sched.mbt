@@ -213,6 +213,7 @@ fn PeerPacer::get_or_create_stream(
     multi_chunk_oid: 0UL,
     multi_chunk_expected_off: 0,
     gap_pending: false,
+    reset_on_drain: false,
     in_flight_bytes: 0,
     opened_ms: now_ms,
     stalled_since_ms: 0UL,
@@ -794,7 +795,7 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
         item.meta.temporal_id() >= self.level1_drop_min_tid
       ) {
       self.l1_dropped_cnt += 1UL
-      if item.fin_after && st.ring.is_empty() {
+      if (item.fin_after || st.reset_on_drain) && st.ring.is_empty() {
         st.finished = true
         let old_sid = st.stream_id
         let had_hdr = st.header_sent
@@ -868,13 +869,24 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
     st.in_flight_bytes += wire_bytes
     if item.fin_after {
       st.finished = true
+    } else if st.reset_on_drain && st.ring.is_empty() {
+      st.finished = true
+      self.pending_resets.push({
+        stream_id: st.stream_id,
+        code: @wire.reset_delivery_timeout,
+      })
+      ignore(self.streams.remove(best_sidx))
     }
     if item.is_first_piece {
       self.sent_objects_cnt += 1UL
     }
     self.sent_bytes_cnt += wire_bytes.to_uint64()
     let sid = st.stream_id
-    if st.finished && st.in_flight_bytes == 0 && st.ring.is_empty() {
+    if st.finished &&
+      st.in_flight_bytes == 0 &&
+      st.ring.is_empty() &&
+      best_sidx < self.streams.length() &&
+      self.streams[best_sidx].stream_id == sid {
       ignore(self.streams.remove(best_sidx))
     }
     return SendSubgroupObject(

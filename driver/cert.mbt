@@ -225,16 +225,18 @@ fn build_ecdsa_self_signed(
   allow_client_auth~ : Bool = false,
   extra_dns~ : Array[String] = [],
   extra_ips~ : Array[Bytes] = [],
+  anchor_epoch_sec? : Int64,
 ) -> ServerCert raise {
+  let max_days = if allow_client_auth { 3650 } else { 13 }
   let clamped_days = if valid_days < 1 {
     1
-  } else if valid_days > 13 {
-    13
+  } else if valid_days > max_days {
+    max_days
   } else {
     valid_days
   }
   let priv_key = @x509.PrivateKey::Ec(ec_key)
-  let now_sec = @async.now() / 1000L
+  let now_sec = anchor_epoch_sec.unwrap_or(@async.now() / 1000L)
   let not_before = now_sec - 3600L
   let not_after = now_sec + clamped_days.to_int64() * 86400L
 
@@ -323,15 +325,42 @@ pub fn generate_ephemeral_cert(
 
 ///|
 /// Build a deterministic short-lived ECDSA P-256 certificate from a 32-byte P-256 scalar
-/// (used for multi-process benchmarks where server and client share a known trust anchor).
+/// quantized to a fixed 5-day epoch bucket (`bucket_sec = 432_000`) so multi-worker (`--workers=N`)
+/// processes started across second boundaries, crash-restarted workers, and 5-day rotations ALWAYS
+/// derive the exact bit-identical `cert_der` and `/certificate.sha256` digest!
 pub fn generate_deterministic_p256_cert(
   secret32 : BytesView,
   host~ : String = "localhost",
   valid_days~ : Int32 = 10,
+  serial_epoch~ : UInt64 = 0UL,
+  bucket_sec~ : Int64 = 432_000L,
 ) -> ServerCert raise {
   let ec_key = @ecdsa.PrivateKey::new(secret32)
-  let serial = @sha2.hash(secret32, kind=@sha2.Kind::Sha256)[0:8].to_owned()
-  build_ecdsa_self_signed(ec_key, serial, host, valid_days)
+  let wall_sec = @async.now() / 1000L
+  let bucket = if bucket_sec > 0L { wall_sec / bucket_sec } else { 0L }
+  let anchor_sec = if bucket_sec > 0L { bucket * bucket_sec } else { wall_sec }
+  let eff_epoch = if serial_epoch > 0UL {
+    serial_epoch
+  } else {
+    bucket.reinterpret_as_uint64()
+  }
+  let serial = if eff_epoch == 0UL {
+    @sha2.hash(secret32, kind=@sha2.Kind::Sha256)[0:8].to_owned()
+  } else {
+    let sbuf = Buffer(capacity=40)
+    sbuf.write_bytesview(secret32)
+    for shift = 0; shift < 64; shift = shift + 8 {
+      sbuf.write_byte(((eff_epoch >> shift) & 0xFFUL).to_byte())
+    }
+    @sha2.hash(sbuf.to_bytes()[:], kind=@sha2.Kind::Sha256)[0:8].to_owned()
+  }
+  build_ecdsa_self_signed(
+    ec_key,
+    serial,
+    host,
+    valid_days,
+    anchor_epoch_sec=anchor_sec,
+  )
 }
 
 ///|
@@ -348,6 +377,36 @@ pub fn build_tls_server(
 }
 
 ///|
+/// Handle to a live `@tls.Server` whose leaf X.509 certificate DER can be hot-swapped in place
+/// during background rotation without leaking `@tls` types across `server/` package boundaries.
+pub struct RotatingTlsServer {
+  priv srv : @tls.Server
+}
+
+///|
+pub fn RotatingTlsServer::new(
+  cert : ServerCert,
+  alpn~ : Array[String] = ["h3", "moqt-23"],
+) -> RotatingTlsServer raise {
+  { srv: build_tls_server(cert, alpn~), }
+}
+
+///|
+pub fn RotatingTlsServer::tls_server(self : RotatingTlsServer) -> @tls.Server {
+  self.srv
+}
+
+///|
+pub fn RotatingTlsServer::replace_leaf_cert(
+  self : RotatingTlsServer,
+  fresh_cert : ServerCert,
+) -> Unit {
+  if !self.srv.chain.is_empty() {
+    self.srv.chain[0] = fresh_cert.cert_der
+  }
+}
+
+///|
 /// Build a dual-EKU (`serverAuth` + `clientAuth`) P-256 node certificate from a local private
 /// scalar (kept strictly local to the owning node; only `.cert_der` public cert is shared).
 pub fn generate_mesh_mtls_cert(
@@ -355,10 +414,14 @@ pub fn generate_mesh_mtls_cert(
   host~ : String = "localhost",
   extra_dns~ : Array[String] = [],
   extra_ips~ : Array[Bytes] = [],
-  valid_days~ : Int32 = 10,
+  valid_days~ : Int32 = 3650,
 ) -> ServerCert raise {
   let ec_key = @ecdsa.PrivateKey::new(secret32)
   let serial = @sha2.hash(secret32, kind=@sha2.Kind::Sha256)[0:8].to_owned()
+  // Quantize anchor to 5-year bucket (`157_680_000s`, paired with 10-year `valid_days = 3650`) so
+  // multi-worker and multi-node deployments sharing `cert_seed` derive identical `mesh_cert_der`.
+  let wall_sec = @async.now() / 1000L
+  let anchor_sec = wall_sec / 157_680_000L * 157_680_000L
   build_ecdsa_self_signed(
     ec_key,
     serial,
@@ -367,6 +430,7 @@ pub fn generate_mesh_mtls_cert(
     allow_client_auth=true,
     extra_dns~,
     extra_ips~,
+    anchor_epoch_sec=anchor_sec,
   )
 }
 
@@ -376,7 +440,7 @@ pub fn generate_ephemeral_mesh_cert(
   host~ : String = "localhost",
   extra_dns~ : Array[String] = [],
   extra_ips~ : Array[Bytes] = [],
-  valid_days~ : Int32 = 10,
+  valid_days~ : Int32 = 3650,
 ) -> ServerCert raise {
   let ec_key = @ecdsa.PrivateKey::generate(@system.source)
   let serial = crypto_rand(8)

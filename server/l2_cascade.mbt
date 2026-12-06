@@ -449,7 +449,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         is Some(sib_str) {
         if parse_sibling_loops(sib_str[:]) is Ok(entries) {
           for entry in entries {
-            self.register_sibling_loop(entry.0, entry.1)
+            self.register_sibling_loop(entry.0, entry.1, now_ms~)
           }
         }
       }
@@ -478,6 +478,8 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           self.relay.set_track_muted(tr, muted)
         }
       }
+    } else if hdr.op == @cascade.loop_op_room_sync {
+      self.apply_incoming_room_sync(ctx, peer_slot, body[:], ctx.clock.now_us())
     } else if hdr.op == @cascade.loop_op_sub_track {
       let tr_opt = Some(@cascade.decode_track_name_body(body[:])) catch {
         _ => None
@@ -630,6 +632,16 @@ async fn WorkerRuntime::handle_l2_loop_conn(
       }
       bucket.push(sink)
       self.sibling_sink_count += 1
+      let join_us = ctx.clock.now_us()
+      let join_ms = (join_us / 1000L).reinterpret_as_uint64()
+      for
+        act in self.dynacast.set_subscriber_count(
+          tr,
+          self.total_downstream_demand(tr),
+          join_ms,
+        ) {
+        self.dispatch_dynacast_action(act, join_us, forward_l2=false)
+      }
       defer {
         sink.active = false
         if self.sibling_sinks.get(tkey) is Some(b) {
@@ -647,6 +659,16 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           if b.is_empty() {
             self.sibling_sinks.remove(tkey)
           }
+        }
+        let leave_us = ctx.clock.now_us()
+        let leave_ms = (leave_us / 1000L).reinterpret_as_uint64()
+        for
+          act in self.dynacast.set_subscriber_count(
+            tr,
+            self.total_downstream_demand(tr),
+            leave_ms,
+          ) {
+          self.dispatch_dynacast_action(act, leave_us, forward_l2=false)
         }
       }
       @async.with_task_group(sg => {
@@ -715,7 +737,6 @@ async fn WorkerRuntime::pull_track_from_sibling(
   track : @wire.FullTrackName,
   addr_str : String,
 ) -> Unit {
-  let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
   let tkey = @relay.encode_track_key(track)
   let mut bound_alias : UInt64? = None
   defer {
@@ -723,7 +744,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
     ignore(self.loop_pulls.release(track, owner_worker=owner_slot))
     if bound_alias is Some(va) {
       self.relay.unregister_publisher(self.loop_pub_peer, va, on_downstream=dc => {
-        deliver_downstream_ctrl_to_peer(dc, ctx.clock.now_us(), find_conn)
+        self.deliver_dc_any(dc, ctx.clock.now_us())
       })
     }
   }

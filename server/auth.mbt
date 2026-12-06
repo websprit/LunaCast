@@ -58,14 +58,8 @@ pub fn is_system_reserved_namespace(ns : @wire.TrackNamespace) -> Bool {
 
 ///|
 fn infer_track_source_role(track_name : Bytes) -> String {
-  let name_str = (@cluster.decode_utf8_strict(track_name[:]) catch { _ => "" }).to_lower()
-  if name_str.contains("audio") || name_str.contains("mic") {
-    "microphone"
-  } else if name_str.contains("screen") {
-    "screen"
-  } else {
-    "camera"
-  }
+  let name_str = @cluster.decode_utf8_strict(track_name[:]) catch { _ => "" }
+  @sfu.classify_track_source_role(name_str)
 }
 
 ///|
@@ -308,6 +302,19 @@ pub fn AuthVerifier::is_enabled(self : AuthVerifier) -> Bool {
 pub fn AuthVerifier::revoke_jti(self : AuthVerifier, jti : String) -> Unit {
   if !jti.is_empty() {
     self.revoked_jti[jti] = true
+  }
+}
+
+///|
+pub fn AuthVerifier::next_revocation_gen(
+  self : AuthVerifier,
+  subject : String,
+) -> Int64 {
+  let cur = self.min_gen_by_subject.get(subject).unwrap_or(1L)
+  if cur < 1L {
+    2L
+  } else {
+    cur + 1L
   }
 }
 

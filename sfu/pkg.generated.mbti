@@ -10,6 +10,10 @@ import {
 }
 
 // Values
+pub fn classify_track_source_role(String) -> String
+
+pub fn codec_family_tag(String) -> String
+
 pub fn dynacast_action_params(DynacastAction) -> Array[@wire.MessageParam]
 
 pub fn infer_simulcast_video_profile(String) -> (Int64, Int64, Int64, Int64)
@@ -82,6 +86,7 @@ pub fn DynacastController::acquire_switch_hold(Self, @wire.FullTrackName, UInt64
 pub fn DynacastController::is_paused(Self, @wire.FullTrackName) -> Bool
 pub fn DynacastController::new(cfg? : DynacastConfig) -> Self
 pub fn DynacastController::on_keyframe_observed(Self, @wire.FullTrackName) -> Unit
+pub fn DynacastController::on_track_published(Self, @wire.FullTrackName, Int32, UInt64) -> Array[DynacastAction]
 pub fn DynacastController::release_switch_hold(Self, @wire.FullTrackName, UInt64) -> Array[DynacastAction]
 pub fn DynacastController::remove_track(Self, @wire.FullTrackName) -> Unit
 pub fn DynacastController::set_subscriber_count(Self, @wire.FullTrackName, Int32, UInt64) -> Array[DynacastAction]
@@ -129,6 +134,7 @@ pub struct RoomManager {
 pub fn RoomManager::auto_register_published_track(Self, String, String, String, ParticipantCapabilities, UInt64, token_generation? : Int64) -> CatalogPublishUpdate?
 pub fn RoomManager::auto_unregister_published_track(Self, String, String, String, UInt64) -> CatalogPublishUpdate?
 pub fn RoomManager::has_active_recorder(Self, String) -> Bool
+pub fn RoomManager::has_room(Self, String) -> Bool
 pub fn RoomManager::is_track_muted(Self, String, String, String) -> Bool
 pub fn RoomManager::join_participant(Self, String, String, caps? : ParticipantCapabilities, token_generation? : Int64, now_ms? : UInt64) -> Result[Unit, String]
 pub fn RoomManager::kick_participant(Self, String, String, UInt64) -> Result[KickResult, String]
@@ -137,6 +143,7 @@ pub fn RoomManager::new() -> Self
 pub fn RoomManager::remove_participant(Self, String, String, UInt64) -> CatalogPublishUpdate?
 pub fn RoomManager::resolve_alt_group_layers(Self, String, String, String) -> (String, Array[SimulcastLayer])?
 pub fn RoomManager::resolve_participant_tracks(Self, String, String, String) -> Array[@wire.FullTrackName]
+pub fn RoomManager::room_ids(Self) -> Array[String]
 pub fn RoomManager::room_summary_json(Self, String, include_hidden? : Bool) -> @json.Json?
 pub fn RoomManager::room_webhook_url(Self, String) -> String
 pub fn RoomManager::set_room_webhook(Self, String, String, UInt64) -> Result[Unit, String]
