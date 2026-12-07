@@ -81,11 +81,21 @@ function createConfiguredDecoder(entry, trackKey) {
   }
   const dec = new VideoDecoder({
     output: (frame) => {
-      if ($("mRes")) {
-        $("mRes").textContent = `${frame.codedWidth}x${frame.codedHeight}`;
+      try {
+        const dispW = frame.displayWidth || frame.codedWidth;
+        const dispH = frame.displayHeight || frame.codedHeight;
+        if ($("mRes")) {
+          $("mRes").textContent = `${dispW}x${dispH}`;
+        }
+        if (entry.canvas.width !== dispW || entry.canvas.height !== dispH) {
+          entry.canvas.width = dispW;
+          entry.canvas.height = dispH;
+        }
+        entry.canvas.classList.toggle("portrait", dispH > dispW);
+        entry.ctx.drawImage(frame, 0, 0, entry.canvas.width, entry.canvas.height);
+      } finally {
+        frame.close();
       }
-      entry.ctx.drawImage(frame, 0, 0, entry.canvas.width, entry.canvas.height);
-      frame.close();
     },
     error: (e) => {
       log(`VideoDecoder (${trackKey}) error: ${e.message}; awaiting next keyframe to recover`);
@@ -117,12 +127,12 @@ function getOrCreateRemoteDecoder(trackKey) {
   let canvas = $("remoteCanvas");
   let dynamicEl = null;
   if (remoteDecoders.size === 0 && canvas) {
-    const lbl = $("remotePlaceholder")?.querySelector("label");
+    const lbl = $("remotePlaceholder")?.querySelector(".stage-label, label");
     if (lbl) lbl.textContent = `Remote: ${trackKey}`;
   } else {
     const wrap = document.createElement("div");
-    const lbl = document.createElement("label");
-    lbl.style.marginTop = "0";
+    const lbl = document.createElement("p");
+    lbl.className = "stage-label";
     lbl.textContent = `Remote: ${trackKey}`;
     canvas = document.createElement("canvas");
     canvas.width = 640;
@@ -249,6 +259,8 @@ async function startLocalPublish(session, roomId, uid, pubMode) {
     subscribedTrackKeys.add(`room/${roomId}/${uid}/${r.name}`);
     encoders.push({
       ...r,
+      encW: r.w,
+      encH: r.h,
       streamId: pubSid,
       dynacastPaused: false,
       needsKeyframe: true,
@@ -257,6 +269,9 @@ async function startLocalPublish(session, roomId, uid, pubMode) {
   }
 
   // Feed captured frames into all active rendition encoders (synchronized IDR every 36 frames = 1.5s).
+  let orientCanvas = null;
+  let orientCtx = null;
+  const localVidEl = $("localVideo");
   const track = localStream.getVideoTracks()[0];
   if (typeof MediaStreamTrackProcessor !== "undefined") {
     const processor = new MediaStreamTrackProcessor({ track });
@@ -265,18 +280,79 @@ async function startLocalPublish(session, roomId, uid, pubMode) {
     (async () => {
       try {
         while (activeSession === session) {
-          const { value: frame, done } = await reader.read();
-          if (done || !frame) break;
-          const periodicKf = frameCount % 36 === 0;
-          for (const item of encoders) {
-            if (!item.dynacastPaused && item.enc.state === "configured") {
-              const forceKf = periodicKf || item.needsKeyframe;
-              item.needsKeyframe = false;
-              item.enc.encode(frame, { keyFrame: forceKf });
+          const { value: rawFrame, done } = await reader.read();
+          if (done || !rawFrame) break;
+          let frame = rawFrame;
+          let owned = false;
+          try {
+            const rot = (((rawFrame.rotation || 0) % 360) + 360) % 360;
+            const flip = Boolean(rawFrame.flip);
+            const rawW = rawFrame.displayWidth || rawFrame.codedWidth || 0;
+            const rawH = rawFrame.displayHeight || rawFrame.codedHeight || 0;
+            const vidReady = Boolean(
+              localVidEl &&
+              localVidEl.readyState >= 2 &&
+              localVidEl.videoWidth > 0 &&
+              localVidEl.videoHeight > 0,
+            );
+            const orientDiffers =
+              vidReady &&
+              rawW > 0 &&
+              rawH > 0 &&
+              (localVidEl.videoWidth > localVidEl.videoHeight) !== (rawW > rawH);
+            if ((rot !== 0 || flip || orientDiffers) && vidReady) {
+              const w = localVidEl.videoWidth;
+              const h = localVidEl.videoHeight;
+              if (!orientCanvas) {
+                orientCanvas =
+                  typeof OffscreenCanvas !== "undefined"
+                    ? new OffscreenCanvas(w, h)
+                    : document.createElement("canvas");
+                orientCtx = orientCanvas.getContext("2d");
+              }
+              if (orientCanvas.width !== w || orientCanvas.height !== h) {
+                orientCanvas.width = w;
+                orientCanvas.height = h;
+              }
+              orientCtx.drawImage(localVidEl, 0, 0, w, h);
+              frame = new VideoFrame(orientCanvas, { timestamp: rawFrame.timestamp });
+              owned = true;
             }
+            const fw = frame.displayWidth || frame.codedWidth || 0;
+            const fh = frame.displayHeight || frame.codedHeight || 0;
+            const isPortrait = fh > fw && fw > 0;
+            if (localVidEl) localVidEl.classList.toggle("portrait", isPortrait);
+            const periodicKf = frameCount % 36 === 0;
+            for (const item of encoders) {
+              const targetW = isPortrait ? item.h : item.w;
+              const targetH = isPortrait ? item.w : item.h;
+              if (item.encW !== targetW || item.encH !== targetH) {
+                try {
+                  if (item.enc && item.enc.state !== "closed") item.enc.close();
+                } catch {}
+                item.encW = targetW;
+                item.encH = targetH;
+                item.needsKeyframe = true;
+                item.enc = openRenditionEncoder(
+                  session,
+                  item.alias,
+                  targetW,
+                  targetH,
+                  item.bps,
+                  item.name,
+                );
+              }
+              if (!item.dynacastPaused && item.enc.state === "configured") {
+                const forceKf = periodicKf || item.needsKeyframe;
+                item.needsKeyframe = false;
+                item.enc.encode(frame, { keyFrame: forceKf });
+              }
+            }
+            frameCount += 1;
+          } finally {
+            if (owned) frame.close();
+            rawFrame.close();
           }
-          frame.close();
-          frameCount += 1;
         }
       } catch {}
     })();
@@ -324,7 +400,7 @@ function handleCatalogTracks(session, selfNs, tracks) {
   }
 }
 
-$("btnConnect").onclick = async () => {
+async function connectDemoRoom() {
   const mode = $("transportMode").value;
   const pubMode = $("publishMode").value;
   const wtUrl = $("wtUrl").value.trim();
@@ -436,13 +512,18 @@ $("btnConnect").onclick = async () => {
     setStatus("Error", false);
     log(`Connect error: ${e.message}`);
   }
-};
+}
 
-$("btnDisconnect").onclick = () => {
+$("connectForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  connectDemoRoom();
+});
+
+$("btnDisconnect").addEventListener("click", () => {
   cleanupMediaAndSession();
   setStatus("Disconnected", false);
   $("mTransport").textContent = "-";
   $("mEngine").textContent = "-";
   if ($("mRes")) $("mRes").textContent = "-";
   log("Disconnected");
-};
+});

@@ -188,6 +188,13 @@ function defaultUid() {
   return `user-${suffix}`;
 }
 
+function fetchTimeoutSignal(timeoutMs) {
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
+}
+
 async function initLobbyDefaults() {
   if (!window.isSecureContext) {
     showLobbyError(
@@ -196,7 +203,10 @@ async function initLobbyDefaults() {
   }
   const q = new URLSearchParams(location.search);
   try {
-    const resp = await fetch("/api/config", { cache: "no-store" });
+    const resp = await fetch("/api/config", {
+      cache: "no-store",
+      signal: fetchTimeoutSignal(4000),
+    });
     if (resp.ok) {
       const cfg = await resp.json();
       if (cfg.wtUrl && !q.get("wt") && !wtInputDirty) $("wtUrlInput").value = cfg.wtUrl;
@@ -276,6 +286,7 @@ async function mintDevToken(room, uid, maxBitrateBps, accessCode = "") {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal: fetchTimeoutSignal(8000),
   });
   const body = await resp.json().catch(() => ({}));
   if (!resp.ok || !body.token) {
@@ -422,12 +433,15 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
           slot.failStreak = 0;
           if (isScreen) stats.decodedScreenFrames += 1;
           else stats.decodedVideoFrames += 1;
+          const dispW = frame.displayWidth || frame.codedWidth;
+          const dispH = frame.displayHeight || frame.codedHeight;
           const tag = slot.codec.startsWith("hev") || slot.codec.startsWith("hvc") ? "H.265" : "H.264";
-          if (metaEl) metaEl.textContent = `${frame.codedWidth}×${frame.codedHeight} · ${tag}`;
-          if (canvas.width !== frame.codedWidth || canvas.height !== frame.codedHeight) {
-            canvas.width = frame.codedWidth;
-            canvas.height = frame.codedHeight;
+          if (metaEl) metaEl.textContent = `${dispW}×${dispH} · ${tag}`;
+          if (canvas.width !== dispW || canvas.height !== dispH) {
+            canvas.width = dispW;
+            canvas.height = dispH;
           }
+          canvas.classList.toggle("portrait", dispH > dispW);
           ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
         } finally {
           frame.close();
@@ -1289,7 +1303,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     $("localMeta").textContent = `${profile.badge} · ${isHevc ? "H.265" : "H.264"}`;
 
     const camTsNorm = createCaptureTimestampNormalizer();
-    const orderedRenditions = [...profile.renditions].reverse();
+    const orderedRenditions = profile.renditions.toReversed();
     for (const r of orderedRenditions) {
       const trName = isHevc ? `${r.name}-h265` : r.name;
       const sid = await activeSess.publishTrack(["room", roomId, uid], trName, r.alias);
@@ -1299,6 +1313,8 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
         ...r,
         streamId: sid,
         name: trName,
+        encW: r.w,
+        encH: r.h,
         needsKeyframe: true,
         encodedCount: 0,
         enc: null,
@@ -1321,25 +1337,133 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
       localVideoEncoders.push(item);
     }
 
-    const encodeCameraFrameAcrossLayers = (frame) => {
-      if (forceCameraKeyframe) {
-        for (const item of localVideoEncoders) {
-          item.needsKeyframe = true;
-        }
-        forceCameraKeyframe = false;
+    // Bake mobile camera rotation/flip metadata into upright pixels before H.264/H.265 encoding.
+    // Desktop cameras (`rotation === 0 && !flip` matching `<video>` orientation) stay zero-copy.
+    let orientCanvas = null;
+    let orientCtx = null;
+    const vidElForOrient = $("localVideo");
+    const bakeUprightCameraFrame = (rawFrame) => {
+      const rot = (((rawFrame.rotation || 0) % 360) + 360) % 360;
+      const flip = Boolean(rawFrame.flip);
+      const rawW = rawFrame.displayWidth || rawFrame.codedWidth || 0;
+      const rawH = rawFrame.displayHeight || rawFrame.codedHeight || 0;
+      const vidReady = Boolean(
+        vidElForOrient &&
+        vidElForOrient.readyState >= 2 &&
+        vidElForOrient.videoWidth > 0 &&
+        vidElForOrient.videoHeight > 0,
+      );
+      const vidOrientationDiffers =
+        vidReady &&
+        rawW > 0 &&
+        rawH > 0 &&
+        (vidElForOrient.videoWidth > vidElForOrient.videoHeight) !== (rawW > rawH);
+      if (rot === 0 && !flip && !vidOrientationDiffers) {
+        return { frame: rawFrame, owned: false };
       }
-      for (const item of localVideoEncoders) {
-        if (
-          !item.dynacastPaused &&
-          item.enc &&
-          item.enc.state === "configured" &&
-          item.enc.encodeQueueSize <= MAX_ENCODER_QUEUE
-        ) {
-          const kf = item.needsKeyframe || item.encodedCount % 36 === 0;
-          item.needsKeyframe = false;
-          item.encodedCount += 1;
-          item.enc.encode(frame, { keyFrame: kf });
+      const ensureCanvas = (w, h) => {
+        if (!orientCanvas) {
+          orientCanvas =
+            typeof OffscreenCanvas !== "undefined"
+              ? new OffscreenCanvas(w, h)
+              : document.createElement("canvas");
+          orientCtx = orientCanvas.getContext("2d");
         }
+        if (orientCanvas.width !== w || orientCanvas.height !== h) {
+          orientCanvas.width = w;
+          orientCanvas.height = h;
+        }
+      };
+      try {
+        if (vidReady) {
+          const w = vidElForOrient.videoWidth;
+          const h = vidElForOrient.videoHeight;
+          ensureCanvas(w, h);
+          orientCtx.drawImage(vidElForOrient, 0, 0, w, h);
+          return {
+            frame: new VideoFrame(orientCanvas, { timestamp: rawFrame.timestamp }),
+            owned: true,
+          };
+        }
+        const codedW = rawFrame.codedWidth || rawW;
+        const codedH = rawFrame.codedHeight || rawH;
+        const swap = rot === 90 || rot === 270;
+        const w = swap ? codedH : codedW;
+        const h = swap ? codedW : codedH;
+        if (w > 0 && h > 0) {
+          ensureCanvas(w, h);
+          orientCtx.save();
+          orientCtx.translate(w / 2, h / 2);
+          if (rot !== 0) orientCtx.rotate((rot * Math.PI) / 180);
+          if (flip) orientCtx.scale(-1, 1);
+          orientCtx.drawImage(rawFrame, -codedW / 2, -codedH / 2, codedW, codedH);
+          orientCtx.restore();
+          return {
+            frame: new VideoFrame(orientCanvas, { timestamp: rawFrame.timestamp }),
+            owned: true,
+          };
+        }
+      } catch {
+        // Fall back to raw frame if canvas orientation bake fails.
+      }
+      return { frame: rawFrame, owned: false };
+    };
+
+    const encodeCameraFrameAcrossLayers = (rawFrame) => {
+      const { frame, owned } = bakeUprightCameraFrame(rawFrame);
+      try {
+        const fw = frame.displayWidth || frame.codedWidth || 0;
+        const fh = frame.displayHeight || frame.codedHeight || 0;
+        const isPortrait = fh > fw && fw > 0;
+        if (vidElForOrient) {
+          vidElForOrient.classList.toggle("portrait", isPortrait);
+        }
+        if (forceCameraKeyframe) {
+          for (const item of localVideoEncoders) {
+            item.needsKeyframe = true;
+          }
+          forceCameraKeyframe = false;
+        }
+        for (const item of localVideoEncoders) {
+          const targetW = isPortrait ? item.h : item.w;
+          const targetH = isPortrait ? item.w : item.h;
+          if (item.encW !== targetW || item.encH !== targetH) {
+            try {
+              if (item.enc && item.enc.state !== "closed") item.enc.close();
+            } catch {}
+            item.encW = targetW;
+            item.encH = targetH;
+            item.needsKeyframe = true;
+            item.enc = openVideoEncoder(
+              activeSess,
+              item.alias,
+              targetW,
+              targetH,
+              item.bps,
+              24,
+              item.name,
+              false,
+              activeVideoCodec,
+              camTsNorm,
+              () => {
+                item.needsKeyframe = true;
+              },
+            );
+          }
+          if (
+            !item.dynacastPaused &&
+            item.enc &&
+            item.enc.state === "configured" &&
+            item.enc.encodeQueueSize <= MAX_ENCODER_QUEUE
+          ) {
+            const kf = item.needsKeyframe || item.encodedCount % 36 === 0;
+            item.needsKeyframe = false;
+            item.encodedCount += 1;
+            item.enc.encode(frame, { keyFrame: kf });
+          }
+        }
+      } finally {
+        if (owned) frame.close();
       }
     };
 
@@ -2311,6 +2435,17 @@ function syncControlButtons() {
 $("wtUrlInput").addEventListener("input", () => { wtInputDirty = true; });
 $("adminUrlInput").addEventListener("input", () => { adminInputDirty = true; });
 
+if ($("btnToggleAccessCode") && $("accessCodeInput")) {
+  $("btnToggleAccessCode").addEventListener("click", () => {
+    const inp = $("accessCodeInput");
+    const show = inp.type === "password";
+    inp.type = show ? "text" : "password";
+    $("btnToggleAccessCode").setAttribute("aria-pressed", String(show));
+    $("btnToggleAccessCode").setAttribute("aria-label", show ? "Hide access code" : "Show access code");
+    $("btnToggleAccessCode").textContent = show ? "Hide" : "Show";
+  });
+}
+
 $("joinForm").addEventListener("submit", (e) => {
   e.preventDefault();
   joinMeeting();
@@ -2355,7 +2490,7 @@ $("btnToggleLog").addEventListener("click", () => {
   const panel = $("logPanel");
   const show = panel.hidden;
   panel.hidden = !show;
-  $("btnToggleLog").setAttribute("aria-pressed", String(show));
+  $("btnToggleLog").setAttribute("aria-expanded", String(show));
   $("meetingPanel").classList.toggle("with-log", show);
 });
 

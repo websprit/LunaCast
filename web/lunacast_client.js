@@ -105,13 +105,21 @@ export function hexToCertBytes(rawHex) {
 
 /** Fetch hex SHA-256 cert digest from LunaCast DX endpoint `/certificate.sha256`. */
 export async function fetchServerCertHash(adminBaseUrl, timeoutMs = 3000) {
-  const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const url = `${adminBaseUrl.replace(/\/$/, "")}/certificate.sha256`;
+  const hasNativeTimeout =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function";
+  const ctl =
+    !hasNativeTimeout && typeof AbortController !== "undefined"
+      ? new AbortController()
+      : null;
   const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+  const signal = hasNativeTimeout
+    ? AbortSignal.timeout(timeoutMs)
+    : ctl
+      ? ctl.signal
+      : undefined;
   try {
-    const resp = await fetch(
-      `${adminBaseUrl.replace(/\/$/, "")}/certificate.sha256`,
-      ctl ? { signal: ctl.signal } : undefined,
-    );
+    const resp = await fetch(url, signal ? { signal } : undefined);
     if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching /certificate.sha256`);
     const hex = (await resp.text()).trim();
     return { hex, bytes: hexToCertBytes(hex) };
