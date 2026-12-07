@@ -1,0 +1,304 @@
+# LunaCast 视频会议使用与部署手册
+
+[English](./meeting-guide.md) | 简体中文
+
+本手册覆盖 **LunaCast MOQT `draft-23` 浏览器多方视频会议**（`web/meeting.html`）的端到端使用、本机与局域网多设备（电脑 + 手机）联调、TLS 证书方案以及生产级部署（Docker、Kubernetes、`systemd`）。
+
+---
+
+## 1. 架构与核心特性
+
+LunaCast 会议系统由纯 MoonBit 多进程 SFU 服务端（`cmd/lunacast`）与零打包浏览器客户端（`web/lunacast_wasm.wasm`，`wasm-gc`）组成：
+
+```text
+浏览器端（电脑 / 手机）                               LunaCast 服务端 / 门户
+┌───────────────────────────────────────┐          ┌──────────────────────────────────────────┐
+│ web/meeting.html + meeting.js         │  HTTPS   │ 开发门户 (examples/meeting_dev_server)   │
+│  • WebCodecs H.264 / H.265 + Opus 48k │ ───────▶ │  • 托管 web/、/api/config、/api/token    │
+│  • AudioWorklet 环形抖动缓冲           │  (8090)  │  • 同源 /ws 代理与 /certificate.sha256    │
+│  • 移动端竖屏方向烘焙与横竖屏自适应    │          └────────────────────┬─────────────────────┘
+│  • Wasm-GC 控制面 / JS 零拷贝数据面    │                               │ (仅回环 admin/ws)
+│                                       │  QUIC/H3 (4433/udp)           ▼
+│  WebTransport（优先）─────────────────┼──────────────────▶ ┌────────────────────────────────┐
+│  WSS QMUX-v1（自动降级）──────────────┼── (8443/tcp TLS) ─▶│ lunacast (--role=standalone)   │
+└───────────────────────────────────────┘                    │  • 多 Worker CID 单端口路由    │
+                                                             │  • 原生 WSS + /cert.sha256     │
+                                                             │  • 管理面 HTTP (仅 127.0.0.1)  │
+                                                             └────────────────────────────────┘
+```
+
+核心能力：
+- **双传输自动降级**：优先使用 **WebTransport over HTTP/3**（`moqt-23`），自动拉取 `/certificate.sha256` 完成自签名指纹校验；在不支持 WebTransport 或封禁 UDP 的环境（如 iOS Safari、企业防火墙）自动无缝降级到 **WSS `QMUX-v1`**（`/ws`）。
+- **Wasm-GC 控制/数据面分离**：`lunacast_wasm.wasm` 负责 MOQT `draft-23` 会话状态机、约 20 字节 LOC 帧头、MSF 目录增量解码与 `SlewClock`；媒体载荷在 JS 侧零拷贝直传，避免 Wasm 线性内存拷贝开销。
+- **会议音视频能力**：
+  - 摄像头 Simulcast（`360p+720p`、`360p+1080p`、`180p+360p` 或单层），支持 H.265/HEVC 硬件探测并自动回退 H.264。
+  - Opus 48 kHz 音频采用常驻 `AudioWorkletNode` 环形抖动缓冲（`web/audio_ring_worklet.js`）+ `DynamicsCompressorNode` 混音防爆音 + RFC 6464 主讲人发光环。
+  - 动态 `1080p` 屏幕共享（无摄像头/麦克风时自动回退合成测试音视频源）。
+  - 移动端竖屏摄像头自动方向烘焙与横竖屏动态编码切换（通话中旋转手机不拉伸、不横躺）。
+
+---
+
+## 2. 环境要求与浏览器兼容性
+
+### 本地构建与运行依赖
+- **MoonBit 工具链**（`moon`）：用于编译 `cmd/lunacast`（Native）和 `wasm_sdk`（`wasm-gc`）。
+- **Python 3.10+**（仅标准库）：运行开发门户 `examples/meeting_dev_server.py`。
+- **OpenSSL**（macOS / Linux 自带）：自动生成局域网 IP SAN 自签名 HTTPS 证书；可选安装 **`mkcert`** 获得本机受信任证书。
+- 生产部署可选：**Docker**、**Kubernetes（`kubectl`）** 或 **Linux `systemd`**。
+
+### 浏览器支持矩阵
+
+| 平台 / 浏览器 | 传输通道 | 音视频能力 | 说明 |
+| :--- | :--- | :--- | :--- |
+| 桌面 Chrome / Edge（macOS / Windows / Linux） | WebTransport (QUIC/H3) → WSS 降级 | WebCodecs H.264/H.265 + Opus + AudioWorklet | 全功能支持（含 1080p 屏幕共享） |
+| Android Chrome | WebTransport (QUIC/H3) → WSS 降级 | WebCodecs H.264 + Opus + AudioWorklet | 竖屏摄像头自动扶正并按竖屏分辨率编码 |
+| iOS / iPadOS Safari（16.4+） | WSS `QMUX-v1`（自动降级） | WebCodecs H.264 + Opus + AudioWorklet | 加入前需点击页面按钮以解锁 WebAudio 播放 |
+| Firefox | WSS `QMUX-v1`（或 WebTransport） | WebCodecs H.264 + Opus | 自动回退至 `VideoFrame(videoEl)` 采集 |
+
+---
+
+## 3. 快速上手：本机与局域网多设备测试
+
+### 3.1 一键启动
+
+在仓库根目录执行：
+
+```bash
+./examples/04_browser_meeting_demo.sh
+```
+
+脚本会自动完成：
+1. 构建 `web/lunacast_wasm.wasm` 与 Native Release 二进制 `_build/native/release/build/cmd/lunacast/lunacast.exe`。
+2. 在内存中生成临时密钥（绝不通过 CLI 明文传参），启动 `lunacast` 监听 `0.0.0.0:4433/udp`（QUIC/WebTransport），并将 `admin-http` 严格绑定在 `127.0.0.1:8080`。
+3. 启动 `examples/meeting_dev_server.py` 监听 `0.0.0.0:8090`（HTTPS），自动选用 `mkcert` 或自动生成覆盖 `127.0.0.1`、`localhost` 与所有本机局域网 IP 的 SAN 自签名证书。
+
+如果本机 `127.0.0.1:8080` 已被占用（例如 OrbStack 或其他服务），可通过环境变量覆盖端口：
+
+```bash
+ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo.sh
+```
+
+### 3.2 电脑 + 手机局域网联调步骤
+
+1. 确保电脑与手机连接在**同一个 Wi-Fi / 局域网**下。
+2. 打开终端输出的局域网 HTTPS 链接（例如 `https://192.168.8.153:8090/meeting.html`）：
+   - 电脑端：`https://<LAN-IP>:8090/meeting.html?room=standup&uid=pc`
+   - 手机端：`https://<LAN-IP>:8090/meeting.html?room=standup&uid=phone`
+3. **首次信任自签名证书**：每台设备首次打开会提示“连接不安全”，点击 **高级 → 继续前往**（iOS Safari 点击 **显示详细信息 → 访问此网站**）即可解锁 `SecureContext`（摄像头、麦克风、屏幕共享、WebCodecs 与 WebTransport 在局域网 IP 下必须运行在 HTTPS 环境中）。
+4. 点击 **Join Meeting** 并允许摄像头与麦克风权限即可互通。
+
+> **公共/不可信 Wi-Fi 安全建议**
+> 默认情况下 `POST /api/token` 允许同源局域网浏览器签发房间票据。在共享网络中，务必启用访问码（内置单 IP 限流保护）：
+> ```bash
+> LUNACAST_MEETING_ACCESS_CODE="my-room-secret" ./examples/04_browser_meeting_demo.sh
+> ```
+> 若仅本机测试，可直接锁定回环地址：
+> ```bash
+> ./examples/04_browser_meeting_demo.sh --loopback-only
+> ```
+
+### 3.3 页面 URL 查询参数速查（`meeting.html`）
+
+| 参数名 | 示例值 | 作用说明 |
+| :--- | :--- | :--- |
+| `room` | `standup` | 房间 ID（`[A-Za-z0-9_-]{1,32}`） |
+| `uid` | `alice` | 参会者 UID / 昵称（`[A-Za-z0-9_-]{1,32}`） |
+| `mode` | `auto` \| `wt` \| `ws` | 传输模式（`auto` 优先 WebTransport，失败自动降级 WSS QMUX-v1） |
+| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` | 视频清晰度与 Simulcast 档位 |
+| `codec` | `h264` \| `h265` | 视频编码器偏好（`h265` 探测硬件支持失败时自动回退 H.264） |
+| `rate` | `0`（或 `500000`） | 可选接收带宽上限（bps，`0` 表示不限） |
+| `wt` | `https://host:4433/moq` | 覆盖 WebTransport 连接地址 |
+| `admin` | `https://host:8443` | 覆盖 `/certificate.sha256` 与 `/ws` 的基础地址 |
+| `code` | `my-room-secret` | 预填服务端要求的房间访问码 |
+
+### 3.4 内置自检与无头 Chrome 端到端测试
+
+```bash
+# 快速非交互冒烟测试（HTTPS、跨源/重绑定安全守卫、HEAD 与主机名净化）
+./examples/04_browser_meeting_demo.sh --smoke-check
+
+# 完整双端无头 Chrome E2E（WT <-> WSS 音视频、1080p 屏幕共享、退房重进、TLS 零停机热重载）
+./examples/04_browser_meeting_demo.sh --e2e
+```
+
+---
+
+## 4. TLS 与证书部署方案
+
+### 4.1 `lunacast` 原生 WSS TLS（生产推荐）
+
+为 `lunacast` 同时传入 `--ws-listen`、`--tls-cert-file` 和 `--tls-key-file`，即可在独立端口原生终止 TLS：
+
+```bash
+lunacast \
+  --role=standalone \
+  --workers=4 \
+  --dispatch=pure \
+  --high-throughput \
+  --listen=0.0.0.0:4433 \
+  --ws-listen=0.0.0.0:8443 \
+  --tls-cert-file=/var/run/lunacast/tls/tls.crt \
+  --tls-key-file=/var/run/lunacast/tls/tls.key \
+  --admin-http=127.0.0.1:8080 \
+  --allowed-origins=https://meet.example.com \
+  --auto-room-catalog=true \
+  --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret \
+  --cert-seed-file=/var/run/lunacast/secrets/cert-seed \
+  --admin-token-file=/var/run/lunacast/secrets/admin-token
+```
+
+**管理面物理隔离特性**：
+- 对外 `--ws-listen`（`8443/tcp`）**仅开放** `GET /ws`（RFC 6455 `QMUX-v1`）与公开只读 `GET/HEAD/OPTIONS /certificate.sha256`（含 CORS 响应头）。
+- `/metrics`、`/drain`、`/rooms/*`、`/healthz`、`/readyz`、`/livez` 在 `--ws-listen` 上统一返回 **`404`**，严格隔离在回环 `--admin-http`（`127.0.0.1:8080`）。
+
+### 4.2 外部 Let's Encrypt 证书与热重载（开发门户）
+
+在局域网或公网使用 Let's Encrypt 域名证书（`dns-01` 解析至局域网 IP）或短期公网 IP 证书运行 `04_browser_meeting_demo.sh`（磁盘证书更新时按 `mtime` 自动热重载，无需重启进程）：
+
+```bash
+PUBLIC_HOST=meet.lan.example.com \
+TLS_CERT=/etc/letsencrypt/live/meet.lan.example.com/fullchain.pem \
+TLS_KEY=/etc/letsencrypt/live/meet.lan.example.com/privkey.pem \
+./examples/04_browser_meeting_demo.sh
+```
+
+---
+
+## 5. 生产环境部署指南
+
+### 5.1 端口矩阵
+
+| 端口 | 协议 | 参数 | 暴露范围 | 用途 |
+| :--- | :--- | :--- | :--- | :--- |
+| `4433`（或 `443`） | UDP | `--listen` | 公网 / 局域网 | QUIC `moqt-23` + WebTransport HTTP/3（`h3`） |
+| `8443`（或 `443`） | TCP | `--ws-listen` | 公网 / 局域网 | 原生 TLS WSS `QMUX-v1`（`/ws`）+ 只读 `/certificate.sha256` |
+| `8080` | TCP | `--admin-http` | 仅回环 / 内网 | `/healthz`、`/readyz`、`/livez`、`/metrics`、`POST /drain`、`/rooms/*` |
+| `4434` | UDP | `--mesh-listen` | 集群内网 | 节点间 L3 Raw QUIC mTLS 1.3 级联 |
+| `7946` | UDP | `--gossip-listen` | 集群内网 | 可选鉴权 UDP Gossip（`--cluster=gossip`） |
+
+### 5.2 Docker 多阶段构建与运行
+
+仓库自带生产多阶段 [`Dockerfile`](../Dockerfile)（非 root `10001:10001` 运行，配合 `.dockerignore` 剔除构建产物）：
+
+```bash
+# 构建生产镜像
+docker build -t lunacast:latest -f Dockerfile .
+
+# 在宿主机准备密钥与 TLS 证书（建议权限 0440，属主 10001:10001）
+mkdir -p /srv/lunacast/secrets /srv/lunacast/tls
+openssl rand -hex 32 > /srv/lunacast/secrets/cluster-secret
+openssl rand -hex 32 > /srv/lunacast/secrets/cert-seed
+openssl rand -hex 16 > /srv/lunacast/secrets/admin-token
+openssl rand -hex 24 > /srv/lunacast/secrets/auth-jwt-secret
+# 将正式证书放到 /srv/lunacast/tls/tls.crt 与 tls.key
+
+# 使用 host 网络启动（避免 Docker 用户态 NAT 带来的 UDP 转发损耗）
+docker run -d --name lunacast --restart unless-stopped \
+  --network host \
+  --read-only \
+  -v /srv/lunacast/secrets:/var/run/lunacast/secrets:ro \
+  -v /srv/lunacast/tls:/var/run/lunacast/tls:ro \
+  -e LUNACAST_AUTH_REQUIRED_ROOT=room \
+  -e LUNACAST_AUTH_JWT_SECRET="$(cat /srv/lunacast/secrets/auth-jwt-secret)" \
+  lunacast:latest \
+    --role=standalone \
+    --workers=4 \
+    --dispatch=pure \
+    --high-throughput \
+    --listen=0.0.0.0:4433 \
+    --ws-listen=0.0.0.0:8443 \
+    --tls-cert-file=/var/run/lunacast/tls/tls.crt \
+    --tls-key-file=/var/run/lunacast/tls/tls.key \
+    --admin-http=127.0.0.1:8080 \
+    --allowed-origins=https://meet.example.com \
+    --auto-room-catalog=true \
+    --drain-grace-ms=30000 \
+    --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret \
+    --cert-seed-file=/var/run/lunacast/secrets/cert-seed \
+    --admin-token-file=/var/run/lunacast/secrets/admin-token
+```
+
+### 5.3 Kubernetes 部署
+
+生产清单位于 [`deploy/k8s/`](../deploy/k8s/)，严格遵循 LunaCast 实时媒体部署红线：
+- `hostNetwork: true` + `dnsPolicy: ClusterFirstWithHostNet`（绕过 `iptables`/`IPVS` conntrack 瓶颈；`Namespace` 配置 `pod-security.kubernetes.io/enforce: privileged` + `warn: baseline`）。
+- 仅配置 `requests.cpu`，**严禁设置 `limits.cpu`**（避免 Linux CFS 配额节流引发实时媒体发包抖动）。
+- 严禁命令行明文密钥（全部通过 Kubernetes `Secret` 文件挂载或环境变量注入）。
+- 优雅无损排空：`preStop` + `--drain-grace-ms=30000` + `terminationGracePeriodSeconds: 90`。
+
+部署步骤：
+
+```bash
+# 1. 部署前校验清单与服务端 CLI/环境变量契约一致性
+python3 scripts/check_deploy_manifests.py
+
+# 2. 创建命名空间、密钥与 TLS Secret（替换为真实随机密钥与证书）
+kubectl apply -f deploy/k8s/namespace.yaml
+kubectl -n lunacast create secret generic lunacast-secrets \
+  --from-literal=cluster-secret="$(openssl rand -hex 32)" \
+  --from-literal=cert-seed="$(openssl rand -hex 32)" \
+  --from-literal=admin-token="$(openssl rand -hex 16)" \
+  --from-literal=auth-jwt-secret="$(openssl rand -hex 24)"
+kubectl -n lunacast create secret tls lunacast-tls \
+  --cert=/path/to/fullchain.pem \
+  --key=/path/to/privkey.pem
+
+# 3. 按实际域名修改 deploy/k8s/configmap.yaml（LUNACAST_ALLOWED_ORIGINS、LUNACAST_PUBLIC_URI 等）
+#    然后通过 Kustomize 部署（专用媒体节点推荐 DaemonSet，多副本集群可用 StatefulSet）
+kubectl apply -k deploy/k8s/
+
+# 4. 验证 Pod 就绪状态与原生 WSS TLS 管理面隔离
+kubectl -n lunacast get pods -o wide
+curl -sS https://<NODE-IP>:8443/certificate.sha256
+# 对外 WSS 端口访问 /metrics 必须返回 404：
+curl -sS -o /dev/null -w "%{http_code}\n" https://<NODE-IP>:8443/metrics
+```
+
+### 5.4 Linux 裸机 / 虚拟机（`systemd`）
+
+模板位于 [`deploy/systemd/`](../deploy/systemd/)：
+
+```bash
+# 1. 应用内核 UDP 缓冲区调优
+sudo cp deploy/systemd/99-lunacast-udp.conf /etc/sysctl.d/
+sudo sysctl --system
+
+# 2. 安装二进制、环境变量文件与 systemd 服务单元
+sudo install -m 0755 _build/native/release/build/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
+sudo install -d -m 0750 /etc/lunacast
+sudo cp deploy/systemd/lunacast.env.example /etc/lunacast/lunacast.env
+sudo chmod 0600 /etc/lunacast/lunacast.env   # 填入密钥、TLS 证书路径与允许源
+sudo cp deploy/systemd/lunacast.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lunacast
+```
+
+### 5.5 生产前后端分离接入（替代 `meeting_dev_server.py`）
+
+`examples/meeting_dev_server.py` 仅用于本机与局域网开发联调。上线生产时：
+1. 将 `web/` 目录下的静态文件（`meeting.html`、`meeting.js`、`audio_ring_worklet.js`、`lunacast_client.js`、`lunacast_wasm.js`、`lunacast_wasm.wasm`）部署到 CDN 或 Nginx/Caddy HTTPS 站点（如 `https://meet.example.com`）。
+2. 将该前端源加入 `lunacast` 的 `--allowed-origins`。
+3. 在业务后端实现 `POST /api/token`，完成用户鉴权后签发作用域限定在房间内的 HS256 或 EdDSA JWT（格式与 `lunacast token --sub=<uid> --room=<room> --sources=camera,microphone,screen --ttl-sec=3600` 一致）。
+4. `/api/config` 直接下发 `wtUrl: "https://media.example.com:4433/moq"` 与 `adminUrl: "https://media.example.com:8443"`（指向 `lunacast` 原生 `--ws-listen` TLS 端口）。
+
+---
+
+## 6. 监控指标与常见问题排查
+
+### Prometheus 关键指标（`http://127.0.0.1:8080/metrics`，需携带 `Authorization: Bearer <admin-token>`）
+
+| 指标名 | 正常预期 |
+| :--- | :--- |
+| `lunacast_active_peers` | 当前外部在线连接数（已剔除内部虚拟 Peer；全员退房后归 `0`） |
+| `lunacast_active_tracks` | 当前活跃媒体轨数（空房约 3 秒后自动回收归 `0`） |
+| `lunacast_cache_bytes_used` | 当前缓存字节数（严格低于 `lunacast_cache_cap_bytes`，空房归 `0`） |
+| `lunacast_node_draining` | 正常运行时为 `0`，优雅排空期间为 `1` |
+| `lunacast_cascade_active_pulls` | 跨 Worker / 跨节点活跃级联拉流数 |
+
+### 常见问题排查
+
+- **端口 `8080` 被占用**：启动时改用 `ADMIN_PORT=18080 ./examples/04_browser_meeting_demo.sh`。
+- **局域网打开后无法调用摄像头 / 麦克风 / WebCodecs**：误用了明文 `http://`，请改用 `https://<LAN-IP>:8090/meeting.html` 并在浏览器中放行一次自签名证书。
+- **手机打不开局域网链接**：确认电脑与手机在同一 Wi-Fi（开启 AP 隔离的访客 Wi-Fi 会拦截设备间通信），并确认宿主机防火墙已放行 `8090/tcp`、`4433/udp`（生产原生 WSS 模式需放行 `8443/tcp`）。
+- **iOS Safari 加入后没有声音**：iOS 策略要求用户点击手势才能恢复 `AudioContext`，点击 **Join Meeting** 或入房后轻点一次 **Speaker** 按钮即可出声。
+- **自动降级到了 WS `QMUX-v1`**：在 iOS Safari、封禁 UDP 的网络或 WebTransport 证书指纹校验未通过时属于正常预期；可检查 `/certificate.sha256` 是否返回 200 及 64 位十六进制指纹。

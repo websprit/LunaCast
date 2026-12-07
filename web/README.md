@@ -13,6 +13,8 @@ Zero-bundler browser client directly powered by the compiled MoonBit Wasm-GC SDK
 
 ## Quick Start (Local & Multi-Machine LAN HTTPS Video Meeting)
 
+> Full user & production deployment guide: [English](../docs/meeting-guide.md) | [简体中文](../docs/meeting-guide.zh-CN.md)
+
 ```bash
 ./examples/04_browser_meeting_demo.sh
 ```

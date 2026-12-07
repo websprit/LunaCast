@@ -37,6 +37,8 @@ English | [简体中文](./README.zh-CN.md)
 ./examples/04_browser_meeting_demo.sh
 ```
 
+> See [docs/meeting-guide.md](./docs/meeting-guide.md) for the complete video meeting usage, mobile + PC LAN testing, native WSS TLS, Docker, Kubernetes, and `systemd` deployment guide.
+
 ### 2. Mint Room JWTs & Launch Manually
 
 Secrets are passed strictly via environment variables or `--*-file` mounts (plaintext secret CLI flags are forbidden):

@@ -12,9 +12,12 @@ Production deployment templates enforcing the non-negotiable runtime rules from 
 | Port | Protocol | Flag | Purpose |
 | --- | --- | --- | --- |
 | `4433` (or `443`) | UDP | `--listen` | Public client ingress (Raw QUIC `moqt-23` + WebTransport HTTP/3 `h3`) |
+| `8443` (or `443`) | TCP | `--ws-listen` | Public native TLS WSS `QMUX-v1` (`/ws`) + read-only `/certificate.sha256` (`--tls-cert-file` / `--tls-key-file`) |
 | `4434` | UDP | `--mesh-listen` | Private inter-node L3 Raw QUIC mTLS 1.3 cascade |
-| `8080` | TCP | `--admin-http` | `/healthz`, `/metrics`, `POST /drain`, `/rooms/*`, `/certificate.sha256`, `/ws` (`QMUX-v1`) |
+| `8080` | TCP | `--admin-http` | Loopback/private `/healthz`, `/readyz`, `/livez`, `/metrics`, `POST /drain`, `/rooms/*` |
 | `7946` | UDP | `--gossip-listen` | Optional authenticated UDP gossip (`--cluster=gossip`) |
+
+> For the end-to-end video meeting deployment walkthrough (Docker, Kubernetes, `systemd`, and frontend integration), see [`docs/meeting-guide.md`](../docs/meeting-guide.md) / [`docs/meeting-guide.zh-CN.md`](../docs/meeting-guide.zh-CN.md).
 
 ## Directory Layout
 

@@ -37,6 +37,8 @@
 ./examples/04_browser_meeting_demo.sh
 ```
 
+> 完整的视频会议使用、电脑 + 手机局域网联调、原生 WSS TLS、Docker / Kubernetes / `systemd` 生产部署手册见 [docs/meeting-guide.zh-CN.md](./docs/meeting-guide.zh-CN.md)。
+
 ### 2. 手动签发房间 JWT 并启动服务
 
 全仓严禁通过命令行明文参数传递密钥，所有密钥均通过环境变量或 `--*-file` 挂载文件注入：

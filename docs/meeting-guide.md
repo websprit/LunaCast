@@ -1,0 +1,304 @@
+# LunaCast Video Meeting User & Deployment Guide
+
+English | [简体中文](./meeting-guide.zh-CN.md)
+
+This guide covers end-to-end usage, local/LAN multi-device testing (desktop + mobile), TLS configuration, and production deployment (Docker, Kubernetes, `systemd`) for the **LunaCast MOQT `draft-23` Browser Video Meeting** (`web/meeting.html`).
+
+---
+
+## 1. Overview & Architecture
+
+The LunaCast meeting stack pairs a pure MoonBit multi-worker SFU (`cmd/lunacast`) with a zero-bundler browser client powered by the compiled MoonBit `wasm-gc` SDK (`web/lunacast_wasm.wasm`):
+
+```text
+Browser (PC / Mobile)                              LunaCast Server / Portal
+┌───────────────────────────────────────┐          ┌──────────────────────────────────────────┐
+│ web/meeting.html + meeting.js         │  HTTPS   │ Dev Portal (examples/meeting_dev_server) │
+│  • WebCodecs H.264 / H.265 + Opus 48k │ ───────▶ │  • Static web/, /api/config, /api/token  │
+│  • AudioWorklet ring jitter buffer    │  (8090)  │  • Same-origin /ws & /certificate.sha256 │
+│  • Mobile portrait rotation baking    │          └────────────────────┬─────────────────────┘
+│  • Wasm-GC control / zero-copy media  │                               │ (loopback admin/ws)
+│                                       │  QUIC/H3 (4433/udp)           ▼
+│  WebTransport (primary) ──────────────┼──────────────────▶ ┌────────────────────────────────┐
+│  WSS QMUX-v1 (fallback) ──────────────┼── (8443/tcp TLS) ─▶│ lunacast (--role=standalone)   │
+└───────────────────────────────────────┘                    │  • Multi-worker CID router     │
+                                                             │  • Native WSS + /cert.sha256   │
+                                                             │  • Admin HTTP (127.0.0.1 only) │
+                                                             └────────────────────────────────┘
+```
+
+Key capabilities:
+- **Dual Transport with Automatic Fallback**: Prefers **WebTransport over HTTP/3** (`moqt-23`) with automatic `/certificate.sha256` pinning; automatically falls back to **WSS `QMUX-v1`** (`/ws`) on browsers or corporate networks where UDP/WebTransport is unavailable (such as iOS Safari).
+- **Zero-Copy Wasm-GC Data Path**: `lunacast_wasm.wasm` handles MOQT `draft-23` control/session state, ~20-byte LOC headers, MSF Catalog diffs, and `SlewClock`, while media payloads stream directly in JS without Wasm heap copies.
+- **Audio & Video Features**:
+  - Camera Simulcast (`360p+720p`, `360p+1080p`, `180p+360p`, or single layer), optional H.265/HEVC with automatic H.264 fallback.
+  - Opus 48 kHz audio played through a persistent `AudioWorkletNode` ring jitter buffer (`web/audio_ring_worklet.js`) with `DynamicsCompressorNode` and RFC 6464 active-speaker halo.
+  - Dynamic `1080p` screen sharing (with synthetic test-card fallback when camera/mic are absent).
+  - Automatic mobile portrait camera rotation baking and dynamic portrait/landscape encoder switching.
+
+---
+
+## 2. Prerequisites & Browser Matrix
+
+### Build & Local Run Requirements
+- **MoonBit toolchain** (`moon`) for building `cmd/lunacast` (Native) and `wasm_sdk` (`wasm-gc`).
+- **Python 3.10+** (standard library only) for `examples/meeting_dev_server.py`.
+- **OpenSSL** (bundled on macOS/Linux) for automatic LAN self-signed TLS certificates; optional **`mkcert`** for locally trusted certificates.
+- Optional for production deployment: **Docker**, **Kubernetes (`kubectl`)**, or **Linux `systemd`**.
+
+### Browser Compatibility
+
+| Platform / Browser | Transport Used | Video / Audio | Notes |
+| :--- | :--- | :--- | :--- |
+| Desktop Chrome / Edge (macOS, Windows, Linux) | WebTransport (QUIC/H3) → WSS fallback | WebCodecs H.264/H.265 + Opus + AudioWorklet | Full feature set including 1080p screen share |
+| Android Chrome | WebTransport (QUIC/H3) → WSS fallback | WebCodecs H.264 + Opus + AudioWorklet | Portrait camera auto-rotated & encoded upright |
+| iOS / iPadOS Safari (16.4+) | WSS `QMUX-v1` (automatic fallback) | WebCodecs H.264 + Opus + AudioWorklet | Tap page/Join once to unlock WebAudio playback |
+| Firefox | WSS `QMUX-v1` (or WebTransport) | WebCodecs H.264 + Opus | Uses `VideoFrame(videoEl)` capture fallback |
+
+---
+
+## 3. Quick Start: Local & Multi-Device LAN Testing
+
+### 3.1 One-Command Launch
+
+From the repository root:
+
+```bash
+./examples/04_browser_meeting_demo.sh
+```
+
+What this script does automatically:
+1. Builds `web/lunacast_wasm.wasm` and the release native binary `_build/native/release/build/cmd/lunacast/lunacast.exe`.
+2. Generates ephemeral secrets in memory (no plaintext secrets on CLI) and starts `lunacast` listening on `0.0.0.0:4433/udp` (QUIC/WebTransport) with `admin-http` strictly bound to `127.0.0.1:8080`.
+3. Starts `examples/meeting_dev_server.py` over HTTPS on `0.0.0.0:8090` using `mkcert` (if installed) or an auto-generated OpenSSL SAN certificate covering `127.0.0.1`, `localhost`, and all detected LAN IPs.
+
+If `127.0.0.1:8080` is already in use (for example by OrbStack or another local service), override the ports via environment variables:
+
+```bash
+ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo.sh
+```
+
+### 3.2 Joining from PC + Mobile on the Same Wi-Fi
+
+1. Ensure the PC and phone are on the **same Wi-Fi / LAN**.
+2. Open the printed LAN URL (for example `https://192.168.8.153:8090/meeting.html`):
+   - PC: `https://<LAN-IP>:8090/meeting.html?room=standup&uid=pc`
+   - Phone: `https://<LAN-IP>:8090/meeting.html?room=standup&uid=phone`
+3. **First-time self-signed certificate prompt**: Click **Advanced → Proceed** (or Safari **Show Details → visit this website**) once on each device. HTTPS `SecureContext` is mandatory for browsers to expose Camera, Microphone, Screen Share, WebCodecs, and WebTransport on LAN IPs.
+4. Click **Join Meeting** and grant camera/microphone permissions.
+
+> **Security Tip on Shared / Untrusted Wi-Fi**
+> By default `POST /api/token` accepts same-origin LAN browsers. On shared Wi-Fi, require a room access code (rate-limited per client IP):
+> ```bash
+> LUNACAST_MEETING_ACCESS_CODE="my-room-secret" ./examples/04_browser_meeting_demo.sh
+> ```
+> Or restrict to loopback only:
+> ```bash
+> ./examples/04_browser_meeting_demo.sh --loopback-only
+> ```
+
+### 3.3 URL Query Parameters (`meeting.html`)
+
+| Parameter | Example | Description |
+| :--- | :--- | :--- |
+| `room` | `standup` | Room ID (`[A-Za-z0-9_-]{1,32}`) |
+| `uid` | `alice` | Participant UID / display name (`[A-Za-z0-9_-]{1,32}`) |
+| `mode` | `auto` \| `wt` \| `ws` | Transport mode (`auto` prefers WebTransport then falls back to WS QMUX-v1) |
+| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` | Camera Simulcast / single-layer preset |
+| `codec` | `h264` \| `h265` | Video codec preference (`h265` probes HW support and falls back to H.264) |
+| `rate` | `0` (or `500000`) | Optional receiver bitrate cap in bps (`0` = uncapped) |
+| `wt` | `https://host:4433/moq` | Override WebTransport URL |
+| `admin` | `https://host:8443` | Override `/certificate.sha256` & `/ws` base URL |
+| `code` | `my-room-secret` | Pre-fill Room Access Code when required by server |
+
+### 3.4 Built-In Smoke Test & Headless Chrome E2E
+
+```bash
+# Fast non-interactive HTTPS + security guard + HEAD/host-sanitization smoke check
+./examples/04_browser_meeting_demo.sh --smoke-check
+
+# Full 2-party Headless Chrome E2E (WT <-> WSS AV, 1080p screen share, leave/rejoin, TLS hot-reload)
+./examples/04_browser_meeting_demo.sh --e2e
+```
+
+---
+
+## 4. TLS & Certificate Architecture
+
+### 4.1 Native `lunacast` WSS TLS (Recommended for Production)
+
+`lunacast` natively terminates TLS on `--ws-listen` when `--tls-cert-file` and `--tls-key-file` are provided:
+
+```bash
+lunacast \
+  --role=standalone \
+  --workers=4 \
+  --dispatch=pure \
+  --high-throughput \
+  --listen=0.0.0.0:4433 \
+  --ws-listen=0.0.0.0:8443 \
+  --tls-cert-file=/var/run/lunacast/tls/tls.crt \
+  --tls-key-file=/var/run/lunacast/tls/tls.key \
+  --admin-http=127.0.0.1:8080 \
+  --allowed-origins=https://meet.example.com \
+  --auto-room-catalog=true \
+  --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret \
+  --cert-seed-file=/var/run/lunacast/secrets/cert-seed \
+  --admin-token-file=/var/run/lunacast/secrets/admin-token
+```
+
+**Strict Control-Plane Isolation**:
+- The public `--ws-listen` port (`8443/tcp`) exposes **only** `GET /ws` (RFC 6455 `QMUX-v1`) and public read-only `GET/HEAD/OPTIONS /certificate.sha256` (with CORS headers).
+- `/metrics`, `/drain`, `/rooms/*`, `/healthz`, `/readyz`, and `/livez` return **`404`** on `--ws-listen` and stay strictly isolated on `--admin-http` (`127.0.0.1:8080`).
+
+### 4.2 External Let's Encrypt Certificates with Live Hot-Reload (Dev Portal)
+
+To run `04_browser_meeting_demo.sh` with a valid Let's Encrypt domain cert (`dns-01` pointing to LAN IP) or short-lived public IP cert (automatically hot-reloaded on file mtime change):
+
+```bash
+PUBLIC_HOST=meet.lan.example.com \
+TLS_CERT=/etc/letsencrypt/live/meet.lan.example.com/fullchain.pem \
+TLS_KEY=/etc/letsencrypt/live/meet.lan.example.com/privkey.pem \
+./examples/04_browser_meeting_demo.sh
+```
+
+---
+
+## 5. Production Deployment
+
+### 5.1 Port Matrix
+
+| Port | Protocol | Flag | Exposure | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `4433` (or `443`) | UDP | `--listen` | Public / LAN | QUIC `moqt-23` + WebTransport HTTP/3 (`h3`) |
+| `8443` (or `443`) | TCP | `--ws-listen` | Public / LAN | Native TLS WSS `QMUX-v1` (`/ws`) + read-only `/certificate.sha256` |
+| `8080` | TCP | `--admin-http` | Loopback / Private | `/healthz`, `/readyz`, `/livez`, `/metrics`, `POST /drain`, `/rooms/*` |
+| `4434` | UDP | `--mesh-listen` | Private Cluster | Inter-node L3 Raw QUIC mTLS 1.3 cascade |
+| `7946` | UDP | `--gossip-listen` | Private Cluster | Optional authenticated cluster gossip (`--cluster=gossip`) |
+
+### 5.2 Docker Multi-Stage Build & Run
+
+The repository ships a production multi-stage [`Dockerfile`](../Dockerfile) (non-root UID `10001:10001`, `.dockerignore` excludes build artifacts):
+
+```bash
+# Build production image
+docker build -t lunacast:latest -f Dockerfile .
+
+# Prepare secrets and TLS files on host (chmod 0440, owned by 10001:10001)
+mkdir -p /srv/lunacast/secrets /srv/lunacast/tls
+openssl rand -hex 32 > /srv/lunacast/secrets/cluster-secret
+openssl rand -hex 32 > /srv/lunacast/secrets/cert-seed
+openssl rand -hex 16 > /srv/lunacast/secrets/admin-token
+openssl rand -hex 24 > /srv/lunacast/secrets/auth-jwt-secret
+# Place your TLS certificate at /srv/lunacast/tls/tls.crt and tls.key
+
+# Run with host networking (avoids Docker userland NAT UDP overhead)
+docker run -d --name lunacast --restart unless-stopped \
+  --network host \
+  --read-only \
+  -v /srv/lunacast/secrets:/var/run/lunacast/secrets:ro \
+  -v /srv/lunacast/tls:/var/run/lunacast/tls:ro \
+  -e LUNACAST_AUTH_REQUIRED_ROOT=room \
+  -e LUNACAST_AUTH_JWT_SECRET="$(cat /srv/lunacast/secrets/auth-jwt-secret)" \
+  lunacast:latest \
+    --role=standalone \
+    --workers=4 \
+    --dispatch=pure \
+    --high-throughput \
+    --listen=0.0.0.0:4433 \
+    --ws-listen=0.0.0.0:8443 \
+    --tls-cert-file=/var/run/lunacast/tls/tls.crt \
+    --tls-key-file=/var/run/lunacast/tls/tls.key \
+    --admin-http=127.0.0.1:8080 \
+    --allowed-origins=https://meet.example.com \
+    --auto-room-catalog=true \
+    --drain-grace-ms=30000 \
+    --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret \
+    --cert-seed-file=/var/run/lunacast/secrets/cert-seed \
+    --admin-token-file=/var/run/lunacast/secrets/admin-token
+```
+
+### 5.3 Kubernetes Deployment
+
+Production manifests live in [`deploy/k8s/`](../deploy/k8s/) and enforce LunaCast's runtime invariants:
+- `hostNetwork: true` + `dnsPolicy: ClusterFirstWithHostNet` (zero-conntrack UDP path; namespace uses `pod-security.kubernetes.io/enforce: privileged` with `warn: baseline`).
+- `requests.cpu` **only — no `limits.cpu`** (eliminates Linux CFS quota throttling on real-time media pacing).
+- Zero plaintext CLI secrets (mounted via Kubernetes `Secret` files / env vars).
+- Make-before-break graceful drain via `preStop` + `--drain-grace-ms=30000` + `terminationGracePeriodSeconds: 90`.
+
+Steps:
+
+```bash
+# 1. Validate manifests against CLI flags & env vars before applying
+python3 scripts/check_deploy_manifests.py
+
+# 2. Create namespace and secrets (replace placeholders with real random hex & certs)
+kubectl apply -f deploy/k8s/namespace.yaml
+kubectl -n lunacast create secret generic lunacast-secrets \
+  --from-literal=cluster-secret="$(openssl rand -hex 32)" \
+  --from-literal=cert-seed="$(openssl rand -hex 32)" \
+  --from-literal=admin-token="$(openssl rand -hex 16)" \
+  --from-literal=auth-jwt-secret="$(openssl rand -hex 24)"
+kubectl -n lunacast create secret tls lunacast-tls \
+  --cert=/path/to/fullchain.pem \
+  --key=/path/to/privkey.pem
+
+# 3. Review deploy/k8s/configmap.yaml (LUNACAST_ALLOWED_ORIGINS, LUNACAST_PUBLIC_URI, etc.)
+#    then apply Kustomize (DaemonSet for dedicated media nodes, or StatefulSet for multi-replica clusters)
+kubectl apply -k deploy/k8s/
+
+# 4. Verify readiness and native WSS TLS isolation
+kubectl -n lunacast get pods -o wide
+curl -sS https://<NODE-IP>:8443/certificate.sha256
+# Must return 404 on the public WSS port:
+curl -sS -o /dev/null -w "%{http_code}\n" https://<NODE-IP>:8443/metrics
+```
+
+### 5.4 Linux Bare-Metal / VM (`systemd`)
+
+Templates live in [`deploy/systemd/`](../deploy/systemd/):
+
+```bash
+# 1. Apply kernel UDP socket buffer tuning
+sudo cp deploy/systemd/99-lunacast-udp.conf /etc/sysctl.d/
+sudo sysctl --system
+
+# 2. Install binary, config, and unit
+sudo install -m 0755 _build/native/release/build/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
+sudo install -d -m 0750 /etc/lunacast
+sudo cp deploy/systemd/lunacast.env.example /etc/lunacast/lunacast.env
+sudo chmod 0600 /etc/lunacast/lunacast.env   # Fill in secrets, TLS paths, and origins
+sudo cp deploy/systemd/lunacast.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lunacast
+```
+
+### 5.5 Production Frontend Integration (Replacing `meeting_dev_server.py`)
+
+`examples/meeting_dev_server.py` is designed for local/LAN development. In production:
+1. Host `web/` (`meeting.html`, `meeting.js`, `audio_ring_worklet.js`, `lunacast_client.js`, `lunacast_wasm.js`, `lunacast_wasm.wasm`) on your CDN or Nginx/Caddy HTTPS server (`https://meet.example.com`).
+2. Add `https://meet.example.com` to `lunacast`'s `--allowed-origins`.
+3. Implement `POST /api/token` in your application backend to authenticate users and mint scoped HS256 or EdDSA room JWTs (matching `lunacast token --sub=<uid> --room=<room> --sources=camera,microphone,screen --ttl-sec=3600`).
+4. Return `wtUrl: "https://media.example.com:4433/moq"` and `adminUrl: "https://media.example.com:8443"` (native `lunacast --ws-listen` TLS port) from `/api/config`.
+
+---
+
+## 6. Observability & Troubleshooting
+
+### Prometheus Metrics (`http://127.0.0.1:8080/metrics`, requires `Authorization: Bearer <admin-token>`)
+
+| Metric | Healthy Expectation |
+| :--- | :--- |
+| `lunacast_active_peers` | External connected peers (excludes internal virtual peers; drops to `0` after everyone leaves) |
+| `lunacast_active_tracks` | Active published tracks (drops to `0` ~3s after room empties) |
+| `lunacast_cache_bytes_used` | Bounded below `lunacast_cache_cap_bytes` (returns to `0` on empty room) |
+| `lunacast_node_draining` | `0` during normal operation; `1` during graceful drain |
+| `lunacast_cascade_active_pulls` | Active inter-worker / inter-node pulls |
+
+### Common Issues
+
+- **Port `8080` already in use**: Start with `ADMIN_PORT=18080 ./examples/04_browser_meeting_demo.sh`.
+- **Camera / Microphone / WebCodecs disabled on LAN IP**: You opened plain `http://` instead of `https://`. Always use `https://<LAN-IP>:8090/meeting.html` and accept the certificate once.
+- **Phone cannot reach the page**: Confirm both devices are on the same Wi-Fi (guest Wi-Fi with AP isolation blocks device-to-device traffic) and macOS/Linux firewall allows `8090/tcp`, `4433/udp` (and `8443/tcp` in native WSS mode).
+- **No audio on iOS Safari**: iOS requires a user gesture to resume `AudioContext`; click **Join Meeting** or tap **Speaker** once after joining.
+- **WebTransport falls back to WS `QMUX-v1`**: Expected on iOS Safari, corporate networks blocking UDP, or when WebTransport certificate pinning fails; verify `/certificate.sha256` is reachable and returns a 64-char hex digest.
