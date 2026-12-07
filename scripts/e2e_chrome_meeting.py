@@ -18,6 +18,7 @@ Exercises the full local & multi-machine LAN HTTPS meeting stack end-to-end:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import secrets
@@ -63,14 +64,22 @@ class HttpsAwareCdpSession:
 
     def __init__(self, chrome_bin: str, quic_origins: list[str]) -> None:
         self.profile_dir = tempfile.mkdtemp(prefix="lunacast_chrome_meet_")
+        self.stderr_path = os.path.join(self.profile_dir, "chrome_stderr.log")
+        self._stderr_fp = open(self.stderr_path, "wb+")
         c2b_r, c2b_w = os.pipe()
         b2c_r, b2c_w = os.pipe()
         os.set_inheritable(c2b_r, True)
         os.set_inheritable(b2c_w, True)
 
         def preexec() -> None:
-            os.dup2(c2b_r, 3)
-            os.dup2(b2c_w, 4)
+            hi_in = fcntl.fcntl(c2b_r, fcntl.F_DUPFD, 10)
+            hi_out = fcntl.fcntl(b2c_w, fcntl.F_DUPFD, 10)
+            os.dup2(hi_in, 3)
+            os.dup2(hi_out, 4)
+            os.set_inheritable(3, True)
+            os.set_inheritable(4, True)
+            os.close(hi_in)
+            os.close(hi_out)
 
         args = [
             chrome_bin,
@@ -78,8 +87,12 @@ class HttpsAwareCdpSession:
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-gpu",
+            "--disable-dev-shm-usage",
             "--disable-extensions",
             "--disable-background-networking",
+            "--disable-setuid-sandbox",
+            "--password-store=basic",
+            "--use-mock-keychain",
             "--ignore-certificate-errors",
             "--autoplay-policy=no-user-gesture-required",
             "--no-sandbox",
@@ -92,7 +105,7 @@ class HttpsAwareCdpSession:
             args,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=self._stderr_fp,
             pass_fds=(3, 4),
             preexec_fn=preexec,
         )
@@ -102,6 +115,17 @@ class HttpsAwareCdpSession:
         self.rfd = b2c_r
         self.rx_buf = bytearray()
         self.seq = 0
+
+    def stderr_tail(self, limit: int = 2000) -> str:
+        try:
+            self._stderr_fp.flush()
+            with open(self.stderr_path, "rb") as fp:
+                data = fp.read()
+            if len(data) > limit:
+                data = data[-limit:]
+            return data.decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
 
     def close(self) -> None:
         for fd in (self.wfd, self.rfd):
@@ -116,6 +140,10 @@ class HttpsAwareCdpSession:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=2)
+        try:
+            self._stderr_fp.close()
+        except OSError:
+            pass
         shutil.rmtree(self.profile_dir, ignore_errors=True)
 
     def call(
@@ -123,7 +151,7 @@ class HttpsAwareCdpSession:
         method: str,
         params: dict | None = None,
         session_id: str | None = None,
-        timeout: float = 10.0,
+        timeout: float = 15.0,
     ) -> dict:
         import json
         import select
@@ -156,13 +184,26 @@ class HttpsAwareCdpSession:
 
             rem = deadline - time.monotonic()
             if rem <= 0:
-                raise TimeoutError(f"CDP {method} timed out after {timeout}s")
+                tail = self.stderr_tail()
+                rc = self.proc.poll()
+                raise TimeoutError(
+                    f"CDP {method} timed out after {timeout}s (chrome_rc={rc}, stderr={tail!r})"
+                )
             ready, _, _ = select.select([self.rfd], [], [], min(rem, 0.2))
             if ready:
                 chunk = os.read(self.rfd, 65536)
                 if not chunk:
-                    raise EOFError("Chrome closed CDP pipe unexpectedly")
+                    tail = self.stderr_tail()
+                    rc = self.proc.poll()
+                    raise EOFError(
+                        f"Chrome closed CDP pipe unexpectedly (chrome_rc={rc}, stderr={tail!r})"
+                    )
                 self.rx_buf.extend(chunk)
+            elif self.proc.poll() is not None:
+                tail = self.stderr_tail()
+                raise EOFError(
+                    f"Chrome exited early with rc={self.proc.returncode} (stderr={tail!r})"
+                )
 
     def eval_json(self, sid: str, expr: str) -> object:
         res = self.call(
@@ -210,7 +251,7 @@ def fetch_tls_leaf_sha256(host: str, port: int) -> str:
 
 
 def create_page_session(cdp: HttpsAwareCdpSession, url: str) -> str:
-    target_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+    target_id = cdp.call("Target.createTarget", {"url": "about:blank"}, timeout=25.0)["targetId"]
     sid = cdp.call(
         "Target.attachToTarget", {"targetId": target_id, "flatten": True}
     )["sessionId"]

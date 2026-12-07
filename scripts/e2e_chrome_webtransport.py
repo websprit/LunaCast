@@ -20,6 +20,7 @@ transport). Runs two live browser suites against MoonBit release binaries:
 
 from __future__ import annotations
 
+import fcntl
 import http.server
 import json
 import os
@@ -94,14 +95,23 @@ class CdpPipeSession:
 
     def __init__(self, chrome_bin: str, quic_port: int) -> None:
         self.profile_dir = tempfile.mkdtemp(prefix="lunacast_chrome_")
+        self.stderr_path = os.path.join(self.profile_dir, "chrome_stderr.log")
+        self._stderr_fp = open(self.stderr_path, "wb+")
         c2b_r, c2b_w = os.pipe()
         b2c_r, b2c_w = os.pipe()
         os.set_inheritable(c2b_r, True)
         os.set_inheritable(b2c_w, True)
 
         def preexec() -> None:
-            os.dup2(c2b_r, 3)
-            os.dup2(b2c_w, 4)
+            # Relocate pipe ends above FD 10 first so dup2 onto 3/4 can never clobber the other end.
+            hi_in = fcntl.fcntl(c2b_r, fcntl.F_DUPFD, 10)
+            hi_out = fcntl.fcntl(b2c_w, fcntl.F_DUPFD, 10)
+            os.dup2(hi_in, 3)
+            os.dup2(hi_out, 4)
+            os.set_inheritable(3, True)
+            os.set_inheritable(4, True)
+            os.close(hi_in)
+            os.close(hi_out)
 
         args = [
             chrome_bin,
@@ -109,8 +119,12 @@ class CdpPipeSession:
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-gpu",
+            "--disable-dev-shm-usage",
             "--disable-extensions",
             "--disable-background-networking",
+            "--disable-setuid-sandbox",
+            "--password-store=basic",
+            "--use-mock-keychain",
             "--no-sandbox",
             f"--user-data-dir={self.profile_dir}",
             f"--origin-to-force-quic-on=127.0.0.1:{quic_port}",
@@ -121,7 +135,7 @@ class CdpPipeSession:
             args,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=self._stderr_fp,
             pass_fds=(3, 4),
             preexec_fn=preexec,
         )
@@ -131,6 +145,17 @@ class CdpPipeSession:
         self.rfd = b2c_r
         self.rx_buf = bytearray()
         self.seq = 0
+
+    def stderr_tail(self, limit: int = 2000) -> str:
+        try:
+            self._stderr_fp.flush()
+            with open(self.stderr_path, "rb") as fp:
+                data = fp.read()
+            if len(data) > limit:
+                data = data[-limit:]
+            return data.decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
 
     def close(self) -> None:
         for fd in (self.wfd, self.rfd):
@@ -145,6 +170,10 @@ class CdpPipeSession:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=2)
+        try:
+            self._stderr_fp.close()
+        except OSError:
+            pass
         shutil.rmtree(self.profile_dir, ignore_errors=True)
 
     def call(
@@ -152,7 +181,7 @@ class CdpPipeSession:
         method: str,
         params: dict | None = None,
         session_id: str | None = None,
-        timeout: float = 10.0,
+        timeout: float = 15.0,
     ) -> dict:
         self.seq += 1
         req_id = self.seq
@@ -182,25 +211,42 @@ class CdpPipeSession:
 
             rem = deadline - time.monotonic()
             if rem <= 0:
-                raise TimeoutError(f"CDP {method} timed out after {timeout}s")
+                tail = self.stderr_tail()
+                rc = self.proc.poll()
+                raise TimeoutError(
+                    f"CDP {method} timed out after {timeout}s (chrome_rc={rc}, stderr={tail!r})"
+                )
             ready, _, _ = select.select([self.rfd], [], [], min(rem, 0.2))
             if ready:
                 chunk = os.read(self.rfd, 65536)
                 if not chunk:
-                    raise EOFError("Chrome closed CDP pipe unexpectedly")
+                    tail = self.stderr_tail()
+                    rc = self.proc.poll()
+                    raise EOFError(
+                        f"Chrome closed CDP pipe unexpectedly (chrome_rc={rc}, stderr={tail!r})"
+                    )
                 self.rx_buf.extend(chunk)
+            elif self.proc.poll() is not None:
+                tail = self.stderr_tail()
+                raise EOFError(
+                    f"Chrome exited early with rc={self.proc.returncode} (stderr={tail!r})"
+                )
 
     def attach_page(self, url: str) -> str:
-        targets = self.call("Target.getTargets").get("targetInfos", [])
+        targets = self.call("Target.getTargets", timeout=25.0).get("targetInfos", [])
         target_id = None
         for t in targets:
             if t.get("type") == "page":
                 target_id = t["targetId"]
                 break
         if target_id is None:
-            target_id = self.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+            target_id = self.call(
+                "Target.createTarget", {"url": "about:blank"}, timeout=20.0
+            )["targetId"]
         sid = self.call(
-            "Target.attachToTarget", {"targetId": target_id, "flatten": True}
+            "Target.attachToTarget",
+            {"targetId": target_id, "flatten": True},
+            timeout=15.0,
         )["sessionId"]
         self.call("Page.enable", session_id=sid)
         self.call("Runtime.enable", session_id=sid)
@@ -214,6 +260,27 @@ class CdpPipeSession:
             session_id=sid,
         )
         return res.get("result", {}).get("value")
+
+
+def open_cdp_and_attach(chrome_bin: str, quic_port: int, url: str) -> tuple[CdpPipeSession, str]:
+    """Launch Chrome CDP pipe and attach to `url`, retrying once on cold-start CI stalls."""
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        cdp = CdpPipeSession(chrome_bin, quic_port)
+        try:
+            sid = cdp.attach_page(url)
+            return cdp, sid
+        except (TimeoutError, EOFError) as exc:
+            last_exc = exc
+            cdp.close()
+            if attempt == 0:
+                print(
+                    f"[chrome-e2e] Cold-start CDP attach failed ({exc}); retrying once...",
+                    file=sys.stderr,
+                )
+                time.sleep(0.5)
+    assert last_exc is not None
+    raise last_exc
 
 
 def terminate_proc(proc: subprocess.Popen) -> None:
@@ -249,8 +316,7 @@ def run_suite_wt_echo(chrome_bin: str) -> None:
         else:
             raise RuntimeError("wt_echo HTTP harness did not become ready")
 
-        cdp = CdpPipeSession(chrome_bin, udp_port)
-        sid = cdp.attach_page(f"http://127.0.0.1:{http_port}/")
+        cdp, sid = open_cdp_and_attach(chrome_bin, udp_port, f"http://127.0.0.1:{http_port}/")
         deadline = time.monotonic() + 15.0
         result = None
         while time.monotonic() < deadline:
@@ -530,8 +596,7 @@ def run_suite_lunacast_moqt(chrome_bin: str) -> None:
         httpd = http.server.HTTPServer(("127.0.0.1", hport), StaticPageHandler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
-        cdp = CdpPipeSession(chrome_bin, qport)
-        sid = cdp.attach_page(f"http://127.0.0.1:{hport}/")
+        cdp, sid = open_cdp_and_attach(chrome_bin, qport, f"http://127.0.0.1:{hport}/")
 
         # 2. Wait until Chrome reaches `awaiting_drain` (after live media delivery succeeds!).
         deadline = time.monotonic() + 15.0
@@ -800,8 +865,7 @@ def run_suite_web_wasm_sdk(chrome_bin: str) -> None:
         httpd = http.server.HTTPServer(("127.0.0.1", hport), WebWasmHandler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
-        cdp = CdpPipeSession(chrome_bin, qport)
-        sid = cdp.attach_page(f"http://127.0.0.1:{hport}/wasm_e2e.html")
+        cdp, sid = open_cdp_and_attach(chrome_bin, qport, f"http://127.0.0.1:{hport}/wasm_e2e.html")
 
         # Wait until browser Wasm SDK clients finish handshake + subscriptions.
         deadline = time.monotonic() + 15.0
