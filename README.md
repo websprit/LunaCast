@@ -2,7 +2,7 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-**LunaCast** is a pure [MoonBit](https://www.moonbitlang.com/) **MoQ (Media over QUIC) Relay & SFU** engineered around a strict **Sans-I/O** core, targeting sub-second real-time media distribution and conferencing across Native multi-process clusters and WebAssembly (`wasm-gc`) browser clients.
+**LunaCast** is a pure [MoonBit](https://www.moonbitlang.com/) **MoQ (Media over QUIC) Relay & SFU** engineered around a strict **Sans-I/O** core, targeting sub-second real-time media & data distribution — from multi-party conferencing and ultra-low-latency live streaming to cloud gaming, robotics teleoperation, and multimodal AI agents — across Native multi-process clusters and WebAssembly (`wasm-gc`) browser clients.
 
 > **Project Status: `v0.1.0` — Phases 0–7 Complete**
 >
@@ -16,6 +16,20 @@ English | [简体中文](./README.zh-CN.md)
 - **One Core, Dual Targets (Native + Wasm-GC)**: Wire codecs, session state machines, LOC fast metadata scanners, MSF catalog aggregators, and SFU schedulers are 100% Sans-I/O MoonBit. The exact same protocol core powers both the **native multi-worker server** and a **~236 KiB zero-host-import `wasm-gc` browser SDK** (`web/lunacast_wasm.wasm`).
 - **Zero-Allocation Hot Path & Bounded Memory**: Media forwarding uses `#valtype` descriptors, `SlotMap` $O(1)$ array indexing, and read-only `BytesView` slice pass-through (**0 steady-state `moonbit_malloc` calls** on Subgroup forwarding, **P50 `52.3 us` / P99 `116.6 us`** 1-to-100 fan-out latency, **`~59.8 KiB / live QUIC conn`**).
 - **E2EE-Compatible Conferencing Intelligence**: Extracts RFC 6464 audio levels and RFC 9626 video frame markings from `LOC` public/immutable properties (`0x0B`) without decrypting media payloads — driving dominant-speaker video priority boosts, MOQT `REQUEST_UPDATE` Dynacast, and atomic cross-track `altGroup` Simulcast cutovers.
+
+---
+
+## Use Cases
+
+| Use Case | Why LunaCast Fits |
+| --- | --- |
+| **Interactive Video Conferencing & Collaboration** | Built-in multi-party meeting MVP with `altGroup` Simulcast switching, LOC active-speaker boost, Dynacast, `1080p` screen share, and E2EE-compatible zero-decryption routing. |
+| **Sub-Second Live Streaming & Co-Hosting** | Sports, live commerce, online classrooms, and interactive broadcasts: 1-to-N zero-copy fan-out, `TrackCache` instant keyframe late-join, and L3 cross-region mTLS cascade under one MoQ protocol. |
+| **Cloud Gaming & Remote Desktop (VDI / Workstations)** | Ultra-low relay latency (`P50 52.3 us`), Level-2 congestion `RESET_STREAM` jumps straight to the latest keyframe (no stale frame queuing), and zero-install browser playback via WebTransport + WebCodecs. |
+| **Robotics Teleoperation, Drones & V2X** | 8-byte routing CID keeps QUIC sessions alive across 4G/5G/Wi-Fi handovers; multiplexes multiple camera feeds alongside high-priority control commands and telemetry over a single connection. |
+| **Real-Time Multimodal AI Agents** | Low-latency duplex Opus audio, video frames, and structured event tracks between clients and cloud AI models; instant barge-in cancellation via `RESET_STREAM` with strict audio priority. |
+| **Edge Surveillance & IoT Video Backhaul** | Single binary with tiny memory footprint (`< 60 KiB / live conn`, `~33 MiB` idle 4-worker pod) ideal for edge gateways/ARM hosts; Dynacast pauses idle uplinks and `FETCH` supports short-window replay. |
+| **High-Frequency Real-Time Data & Telemetry Pub/Sub** | Native MOQT `NamespaceTrie` and generic binary data tracks power sub-second market/sports telemetry, collaborative whiteboards, and large-scale real-time state sync beyond audio/video. |
 
 ---
 

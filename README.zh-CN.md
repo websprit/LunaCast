@@ -2,7 +2,7 @@
 
 [English](./README.md) | 简体中文
 
-**LunaCast** 是一个采用纯 [MoonBit](https://www.moonbitlang.com/) 编写、围绕严格 **Sans-I/O** 协议内核构建的高性能 **MoQ（Media over QUIC）Relay 与 SFU**，面向亚秒级实时音视频分发与多人互动会议场景，一套核心协议栈同时驱动 Native 多进程集群与 WebAssembly（`wasm-gc`）浏览器客户端。
+**LunaCast** 是一个采用纯 [MoonBit](https://www.moonbitlang.com/) 编写、围绕严格 **Sans-I/O** 协议内核构建的高性能 **MoQ（Media over QUIC）Relay 与 SFU**，面向亚秒级实时音视频与数据分发场景——覆盖多人互动视频会议、超低延迟直播、云游戏/远程桌面、机器人遥操作、实时多模态 AI 代理与边缘物联回传——一套核心协议栈同时驱动 Native 多进程集群与 WebAssembly（`wasm-gc`）浏览器客户端。
 
 > **项目状态：`v0.1.0` — Phase 0–7 全部完成**
 >
@@ -16,6 +16,20 @@
 - **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 236 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
 - **零堆分配热路径与确定性低内存**：媒体转发采用 `#valtype` 栈值描述符、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传——稳态 Subgroup 转发 **`0` 次 `moonbit_malloc`**，1 推 100 扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**，在线真实 UDP QUIC 全栈常驻内存仅 **`~59.8 KiB / conn`**。
 - **原生兼容端到端加密（E2EE）的会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人视频提权、MOQT `REQUEST_UPDATE` Dynacast 启停以及 `altGroup` 关键帧边界零黑屏跨轨切层。
+
+---
+
+## 适用场景
+
+| 适用场景 | 核心匹配点与工程优势 |
+| --- | --- |
+| **多人互动视频会议与协作** | 内置闭环多人会议室 MVP，支持 `altGroup` Simulcast 跨轨切层、LOC 主讲人提权、Dynacast、`1080p` 屏幕共享与 E2EE 零解密兼容路由。 |
+| **亚秒级低延迟直播与连麦** | 赛事、电商、在线课堂与互动直播：1 推 N 零拷贝扇出、`TrackCache` 关键帧秒开与 L3 跨区域 mTLS 级联，用统一 MoQ 协议替代 RTMP/HLS + WebRTC 割裂链路。 |
+| **云游戏与远程云桌面（VDI / 图形工作站）** | 极低转发延迟（P50 `52.3 us`）、弱网 Level 2 拥塞直接 `RESET_STREAM` 跳最新关键帧（绝不积压陈旧操作画面），浏览器通过 WebTransport + WebCodecs 零客户端即开即玩。 |
+| **机器人遥操作、无人机图传与车路协同** | 8 字节路由 CID 支持 4G/5G/Wi-Fi 频繁切换下的 QUIC 连接迁移不断流；单连接内复用多路摄像头视频轨与高优先级控制指令/遥测数据轨。 |
+| **实时多模态 AI 语音/视频代理（AI Agents）** | 端侧与云端多模态大模型间的低延迟双工 Opus 音频、视频帧与结构化事件流；支持随时打断时通过 `RESET_STREAM` 秒级截断旧 TTS 播报流，音频绝对优先。 |
+| **边缘安防监控与物联网视频回传** | 单二进制与极低内存占用（单活跃连接 `< 60 KiB`，4-Worker 空载 ~33 MiB），适合边缘网关与 ARM 设备；结合 Dynacast 实现无人观看自动停推省带宽，并支持 `FETCH` 短时回溯。 |
+| **高频实时数据分发与状态同步** | MOQT 原生支持命名空间树（`NamespaceTrie`）与通用二进制数据轨，除音视频外同样适用于实时行情/赛事遥测、多人白板协作与大规模低延迟发布/订阅。 |
 
 ---
 
