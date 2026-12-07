@@ -42,7 +42,7 @@ Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --disp
 
 | Stress Scenario / Metric | Measured Result |
 | :--- | :--- |
-| 6-Party Concurrent Join Time (4-Worker Cross-Worker L2 Cascade) | **`1,464 – 1,561 ms`** |
+| 6-Party Sequential Join Time (4-Worker Cross-Worker L2 Cascade) | **`1,464 – 1,561 ms` total** (**`~245 – 260 ms`** avg per client, cold Wasm + auth + handshake + publish) |
 | 6-Party + 1080p Screen Share Full Load (6s sustained) | **6/6 alive (100%)**, `0` disconnects, `0` protocol errors |
 | High-Frequency Leave/Rejoin Churn (`u3` WT + `u6` WS × 2 cycles) | **`100%` survival**, all 5 remote peers preserved |
 | K8s Pod RSS Baseline (Supervisor + 4 Workers) | Supervisor `6.1 MB`, Worker-0 `7.0 MB`, Workers 1–3 `6.6 MB` each (**~33 MB total**) |
