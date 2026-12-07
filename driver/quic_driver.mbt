@@ -125,6 +125,7 @@ pub fn QuicServerConfig::default(
 ///|
 fn proxy_hmac_tag16(
   auth_key : BytesView,
+  dir_tag : BytesView,
   hdr : BytesView,
   pkt : BytesView,
 ) -> Bytes {
@@ -139,11 +140,15 @@ fn proxy_hmac_tag16(
       kbuf[i] = auth_key[i]
     }
   }
-  // Authenticate the ENTIRE address header AND ENTIRE inner UDP payload (never a prefix sample).
-  let inner = Buffer(capacity=64 + hdr.length() + pkt.length() + 4)
+  // Authenticate direction domain tag, ENTIRE address header, AND ENTIRE inner UDP payload.
+  let inner = Buffer(
+    capacity=64 + dir_tag.length() + 1 + hdr.length() + pkt.length() + 4,
+  )
   for i = 0; i < 64; i = i + 1 {
     inner.write_byte((kbuf[i].to_int() ^ 0x36).to_byte())
   }
+  inner.write_bytesview(dir_tag)
+  inner.write_byte(b'\x00')
   inner.write_bytesview(hdr)
   let plen = pkt.length()
   inner.write_byte(((plen >> 24) & 0xFF).to_byte())
@@ -194,6 +199,7 @@ pub fn encode_udp_proxy_envelope(
   peer : @socket.Addr,
   pkt : BytesView,
   auth_key~ : BytesView = b""[:],
+  dir_tag~ : BytesView = b"r2w"[:],
 ) -> Bytes {
   let authed = auth_key.length() > 0
   if !peer.is_ipv6() {
@@ -217,7 +223,7 @@ pub fn encode_udp_proxy_envelope(
       arr[i] = hdr_bytes.unsafe_get(i)
     }
     if authed {
-      let tag = proxy_hmac_tag16(auth_key, hdr_bytes[:], pkt)
+      let tag = proxy_hmac_tag16(auth_key, dir_tag, hdr_bytes[:], pkt)
       for i = 0; i < 16; i = i + 1 {
         arr[10 + i] = tag[i]
       }
@@ -244,7 +250,7 @@ pub fn encode_udp_proxy_envelope(
     )
     buf.write_bytesview(hdr_bytes[:])
     if authed {
-      let tag = proxy_hmac_tag16(auth_key, hdr_bytes[:], pkt)
+      let tag = proxy_hmac_tag16(auth_key, dir_tag, hdr_bytes[:], pkt)
       buf.write_bytesview(tag[:])
     }
     buf.write_bytesview(pkt)
@@ -253,31 +259,26 @@ pub fn encode_udp_proxy_envelope(
 }
 
 ///|
+/// Decode and authenticate a loopback UDP proxy envelope.
+/// Fails closed if `auth_key` is shorter than 16 bytes or the direction-bound HMAC tag is invalid.
 pub fn decode_udp_proxy_envelope(
   raw : BytesView,
   auth_key~ : BytesView = b""[:],
+  dir_tag~ : BytesView = b"r2w"[:],
 ) -> (@socket.Addr, Bytes)? {
-  if raw.length() < 10 ||
+  if auth_key.length() < 16 {
+    return None
+  }
+  if raw.length() < 26 ||
     raw.unsafe_get(0) != b'\x4C' ||
     raw.unsafe_get(1) != b'\x55' {
     return None
   }
-  let require_auth = auth_key.length() > 0
   let kind = raw.unsafe_get(2)
-  if kind == b'\x04' || kind == b'\x14' {
-    let is_authed = kind == b'\x14'
-    if require_auth && !is_authed {
+  if kind == b'\x14' {
+    let expected = proxy_hmac_tag16(auth_key, dir_tag, raw[0:10], raw[26:])
+    if !ct_eq16(expected[:], raw[10:26]) {
       return None
-    }
-    let hdr_len = if is_authed { 26 } else { 10 }
-    if raw.length() < hdr_len {
-      return None
-    }
-    if is_authed && require_auth {
-      let expected = proxy_hmac_tag16(auth_key, raw[0:10], raw[26:])
-      if !ct_eq16(expected[:], raw[10:26]) {
-        return None
-      }
     }
     let ip = (raw.unsafe_get(4).to_uint() << 24) |
       (raw.unsafe_get(5).to_uint() << 16) |
@@ -285,29 +286,20 @@ pub fn decode_udp_proxy_envelope(
       raw.unsafe_get(7).to_uint()
     let port = (raw.unsafe_get(8).to_int() << 8) | raw.unsafe_get(9).to_int()
     let addr = @socket.Addr::new(ip, port)
-    Some((addr, raw[hdr_len:].to_owned()))
-  } else if kind == b'\x06' || kind == b'\x16' {
-    let is_authed = kind == b'\x16'
-    if require_auth && !is_authed {
-      return None
-    }
+    Some((addr, raw[26:].to_owned()))
+  } else if kind == b'\x16' {
     let alen = raw.unsafe_get(3).to_int()
-    if alen <= 0 || alen > 128 {
+    if alen <= 0 || alen > 128 || 4 + alen + 16 > raw.length() {
       return None
     }
-    let tag_len = if is_authed { 16 } else { 0 }
-    if 4 + alen + tag_len > raw.length() {
+    let expected = proxy_hmac_tag16(
+      auth_key,
+      dir_tag,
+      raw[0:4 + alen],
+      raw[4 + alen + 16:],
+    )
+    if !ct_eq16(expected[:], raw[4 + alen:4 + alen + 16]) {
       return None
-    }
-    if is_authed && require_auth {
-      let expected = proxy_hmac_tag16(
-        auth_key,
-        raw[0:4 + alen],
-        raw[4 + alen + 16:],
-      )
-      if !ct_eq16(expected[:], raw[4 + alen:4 + alen + 16]) {
-        return None
-      }
     }
     let sb = StringBuilder(capacity=alen)
     for i = 0; i < alen; i = i + 1 {
@@ -321,7 +313,7 @@ pub fn decode_udp_proxy_envelope(
       _ => None
     }
     match addr_opt {
-      Some(addr) => Some((addr, raw[4 + alen + tag_len:].to_owned()))
+      Some(addr) => Some((addr, raw[4 + alen + 16:].to_owned()))
       None => None
     }
   } else {
@@ -552,7 +544,12 @@ async fn send_udp_packet(
 ) -> Unit {
   match proxy_return_addr {
     Some(ret) => {
-      let env = encode_udp_proxy_envelope(to, pkt[:], auth_key=proxy_auth_key)
+      let env = encode_udp_proxy_envelope(
+        to,
+        pkt[:],
+        auth_key=proxy_auth_key,
+        dir_tag=b"w2r"[:],
+      )
       udp_srv.sendto(env, ret) catch {
         _ => if stats is Some(st) { st.sendto_errors += 1UL }
       }
@@ -842,7 +839,8 @@ pub async fn run_quic_udp_server(
               continue
             }
             let view = rbuf.unsafe_reinterpret_as_bytes()[0:n]
-            match decode_udp_proxy_envelope(view, auth_key~) {
+            match
+              decode_udp_proxy_envelope(view, auth_key~, dir_tag=b"r2w"[:]) {
               Some((orig_peer, inner_pkt)) => (inner_pkt, orig_peer)
               None => continue
             }

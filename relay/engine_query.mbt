@@ -30,7 +30,7 @@ pub fn RelayEngine::set_track_muted(
         self.muted_tracks.remove(k)
       }
     }
-    self.muted_tracks[tkey] = true
+    self.muted_tracks[tkey] = track
   } else {
     self.muted_tracks.remove(tkey)
   }
@@ -62,6 +62,18 @@ pub fn RelayEngine::is_track_muted(
   track : @wire.FullTrackName,
 ) -> Bool {
   self.muted_tracks.contains(encode_track_key(track))
+}
+
+///|
+/// Export all currently muted tracks (for L2 sibling resync after worker restart).
+pub fn RelayEngine::export_muted_tracks(
+  self : RelayEngine,
+) -> Array[@wire.FullTrackName] {
+  let out : Array[@wire.FullTrackName] = []
+  for _, tr in self.muted_tracks {
+    out.push(tr)
+  }
+  out
 }
 
 ///|

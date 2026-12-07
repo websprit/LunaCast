@@ -296,3 +296,54 @@ test "Round 4 regression: 5-day bucketed deterministic P-256 cert + RotatingTlsS
   assert_eq(m1.cert_der(), m2.cert_der())
   assert_true(m1.not_after() - m1.not_before() >= 3650L * 86400L)
 }
+
+///|
+async test "Security regression: UDP proxy envelope fail-closed without >=16B key, dir_tag isolation, and 90-day mesh cert validity" {
+  let peer = @socket.Addr::parse("127.0.0.1:9443")
+  let auth_key = Bytes::make(32, b'\x9D')
+  let payload = b"quic-datagram-body"
+
+  // 1. Empty or short (<16B) key MUST fail-closed on decode!
+  let unauthed = @driver.encode_udp_proxy_envelope(peer, payload[:])
+  assert_true(@driver.decode_udp_proxy_envelope(unauthed[:]) is None)
+  let short_key = Bytes::make(8, b'\x11')
+  assert_true(
+    @driver.decode_udp_proxy_envelope(unauthed[:], auth_key=short_key[:])
+    is None,
+  )
+
+  // 2. Cross-direction replay (`r2w` packet decoded as `w2r`) MUST fail!
+  let env_r2w = @driver.encode_udp_proxy_envelope(
+    peer,
+    payload[:],
+    auth_key=auth_key[:],
+    dir_tag=b"r2w"[:],
+  )
+  assert_true(
+    @driver.decode_udp_proxy_envelope(
+      env_r2w[:],
+      auth_key=auth_key[:],
+      dir_tag=b"r2w"[:],
+    )
+    is Some(_),
+  )
+  assert_true(
+    @driver.decode_udp_proxy_envelope(
+      env_r2w[:],
+      auth_key=auth_key[:],
+      dir_tag=b"w2r"[:],
+    )
+    is None,
+  )
+
+  // 3. 90-day deterministic mesh mTLS certificate MUST be valid right now (aligned 30-day bucket).
+  let seed = Bytes::make(32, b'\x73')
+  let m90 = @driver.generate_mesh_mtls_cert(
+    seed[:],
+    host="localhost",
+    valid_days=90,
+  )
+  let now_s = @async.now() / 1000L
+  assert_true(m90.not_before() <= now_s)
+  assert_true(m90.not_after() > now_s + 50L * 86400L)
+}

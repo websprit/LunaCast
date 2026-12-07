@@ -39,6 +39,7 @@ LUNACAST_ADMIN_TOKEN="$ADMIN_TOK" \
   --node-id=1 \
   --listen="127.0.0.1:${UDP_PORT}" \
   --admin-http="127.0.0.1:${ADMIN_PORT}" \
+  --allow-unauthenticated=true \
   --high-throughput >/dev/null 2>&1 &
 SUP_PID=$!
 cleanup() {

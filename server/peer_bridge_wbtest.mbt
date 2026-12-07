@@ -68,7 +68,7 @@ test "L2 namespace body codec and WorkerRuntime sibling namespace ownership tabl
   assert_eq(decode_ns_body(raw[:]), Some(ns))
   assert_eq(decode_ns_body(b""[:]), None)
 
-  let cfg = LunaCastConfig::default()
+  let cfg = LunaCastConfig::default().with_overrides(allow_unauthenticated=true)
   let rt = WorkerRuntime::new(cfg)
   let pfx : @wire.TrackNamespace = { parts: [b"media", b"studio"], }
   // Recording own slot is ignored; sibling slot 2 is indexed and matched by prefix.

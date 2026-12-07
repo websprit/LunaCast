@@ -8,6 +8,9 @@
 /// - Rejects duplicate `(token_type, token_value)` resolutions within the same message (§8.2)
 
 ///|
+let max_auth_tokens_per_msg : Int32 = 8
+
+///|
 fn resolved_tokens_contain(
   list : Array[(UInt64, Bytes)],
   ttype : UInt64,
@@ -28,8 +31,15 @@ fn MoqtSession::process_setup_auth_tokens(
   opts : Array[@wire.KeyValuePair],
 ) -> Unit raise @wire.WireError {
   self.session_auth_tokens.clear()
+  let mut tok_count = 0
   for kv in opts {
     if kv is BytesPair(k, raw) && k == @wire.setup_opt_authorization_token {
+      tok_count += 1
+      if tok_count > max_auth_tokens_per_msg {
+        raise @wire.WireError(
+          @wire.err_malformed_auth_token, "too many AUTHORIZATION_TOKEN options in SETUP",
+        )
+      }
       let tok = @wire.decode_auth_token(raw[:])
       match tok {
         Delete(..) | UseAlias(..) =>
@@ -89,8 +99,15 @@ fn MoqtSession::process_message_auth_tokens(
   params : Array[@wire.MessageParam],
 ) -> Array[(UInt64, Bytes)] raise @wire.WireError {
   let resolved : Array[(UInt64, Bytes)] = []
+  let mut tok_count = 0
   for p in params {
     if p.ptype == @wire.param_authorization_token {
+      tok_count += 1
+      if tok_count > max_auth_tokens_per_msg {
+        raise @wire.WireError(
+          @wire.err_malformed_auth_token, "too many AUTHORIZATION_TOKEN parameters in message",
+        )
+      }
       let raw = match p.value {
         @wire.LenBytes(b) => b
         _ =>
@@ -102,8 +119,18 @@ fn MoqtSession::process_message_auth_tokens(
       match tok {
         Delete(alias_id~) =>
           match self.auth_token_cache.get(alias_id) {
-            Some((_, old_val)) => {
+            Some((old_type, old_val)) => {
               self.auth_token_cache.remove(alias_id)
+              // Purge deleted alias token from session_auth_tokens so revoked aliases cannot remain cached.
+              let mut si = 0
+              while si < self.session_auth_tokens.length() {
+                if self.session_auth_tokens[si].0 == old_type &&
+                  self.session_auth_tokens[si].1 == old_val {
+                  ignore(self.session_auth_tokens.remove(si))
+                } else {
+                  si += 1
+                }
+              }
               let sz = @wire.auth_token_cache_entry_size(old_val.length())
               if self.auth_token_cache_bytes >= sz {
                 self.auth_token_cache_bytes -= sz
@@ -204,4 +231,21 @@ pub fn MoqtSession::peer_max_auth_token_cache_size(
   self : MoqtSession,
 ) -> UInt64 {
   self.peer_max_auth_token_cache_size
+}
+
+///|
+/// Immediately release peer `rx_alias` and `fetch_targets` when rejecting an incoming request
+/// (especially `PUBLISH`) so rejected aliases cannot ingest media before peer FIN arrives.
+fn MoqtSession::release_rejected_lane_rx(
+  self : MoqtSession,
+  lane : ReqLane,
+) -> Unit {
+  if lane.rx_alias is Some(a) {
+    self.release_rx_alias(a)
+    lane.rx_alias = None
+  }
+  for id in lane.fetch_ids {
+    self.fetch_targets.remove(id)
+  }
+  lane.fetch_ids.clear()
 }

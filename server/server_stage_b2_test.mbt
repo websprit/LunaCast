@@ -89,6 +89,8 @@ async test "Stage B2: DX endpoints (/certificate.sha256, /announced, /fetch), DN
     loop_listen_tcp="127.0.0.1:0",
     admin_http="127.0.0.1:0",
     admin_token="stage-b2-admin-secret",
+    enable_debug_http=true,
+    allow_unauthenticated=true,
     cluster_secret=Bytes::make(32, b'\x91'),
     cert_seed=Bytes::make(32, b'\x92'),
   )
@@ -141,13 +143,30 @@ async test "Stage B2: DX endpoints (/certificate.sha256, /announced, /fetch), DN
     )
     assert_eq(b_cert.text(), info.cert_sha256_hex)
 
-    // 3. Verify `GET /announced` includes `"dx/demo"`.
-    let (r_ann, b_ann) = @http.get("\{base_url}/announced")
+    let dx_auth_hdrs : Map[@http.CaseInsensitiveString, String] = Map([
+      (
+        @http.CaseInsensitiveString("authorization"),
+        "Bearer stage-b2-admin-secret",
+      ),
+    ])
+    // 3. Unauthenticated `/announced` & `/fetch` MUST fall back to admin_token -> 401!
+    let (r_ann_unauth, _) = @http.get("\{base_url}/announced")
+    assert_eq(r_ann_unauth.code, 401)
+    let (r_fetch_unauth, _) = @http.get("\{base_url}/fetch/dx/demo/catalog")
+    assert_eq(r_fetch_unauth.code, 401)
+    // Authenticated `GET /announced` includes `"dx/demo"`.
+    let (r_ann, b_ann) = @http.get(
+      "\{base_url}/announced",
+      headers=dx_auth_hdrs,
+    )
     assert_eq(r_ann.code, 200)
     assert_true(b_ann.text().contains("dx/demo"))
 
-    // 4. Verify `GET /fetch/dx/demo/catalog` returns the exact cached object bytes & MOQ headers.
-    let (r_fetch, b_fetch) = @http.get("\{base_url}/fetch/dx/demo/catalog")
+    // 4. Authenticated `GET /fetch/dx/demo/catalog` returns the exact cached object bytes & MOQ headers.
+    let (r_fetch, b_fetch) = @http.get(
+      "\{base_url}/fetch/dx/demo/catalog",
+      headers=dx_auth_hdrs,
+    )
     assert_eq(r_fetch.code, 200)
     assert_eq(b_fetch.binary(), b"{\"version\":1,\"tracks\":[]}")
     assert_eq(
@@ -159,12 +178,17 @@ async test "Stage B2: DX endpoints (/certificate.sha256, /announced, /fetch), DN
       Some("0"),
     )
 
-    // 5. Verify DNS Rebinding defense rejects cross-site Origin on `/metrics`, `/announced`, `/fetch` with 403!
+    // 5. Verify DNS Rebinding defense rejects cross-site & prefix-spoofed Origin on `/metrics`, `/announced`, `/fetch` with 403!
     let evil_hdrs : Map[@http.CaseInsensitiveString, String] = Map([
       (@http.CaseInsensitiveString("origin"), "https://evil.attacker.invalid"),
     ])
+    let spoof_hdrs : Map[@http.CaseInsensitiveString, String] = Map([
+      (@http.CaseInsensitiveString("origin"), "https://localhost.attacker.com"),
+    ])
     let (r_evil, _) = @http.get("\{base_url}/metrics", headers=evil_hdrs)
     assert_eq(r_evil.code, 403)
+    let (r_spoof, _) = @http.get("\{base_url}/metrics", headers=spoof_hdrs)
+    assert_eq(r_spoof.code, 403)
     let (r_evil_ann, _) = @http.get("\{base_url}/announced", headers=evil_hdrs)
     assert_eq(r_evil_ann.code, 403)
     let (r_evil_fetch, _) = @http.get(
@@ -310,16 +334,19 @@ async test "Stage B2: L3 multi-origin pull fails over automatically from primary
   // Pre-derive public mesh certs for 3 nodes (node 1 = edge, node 2 = empty primary, node 3 = healthy backup).
   let c1 = @server.LunaCastConfig::default().with_overrides(
     node_id=1,
+    allow_unauthenticated=true,
     cluster_secret~,
     cert_seed=seed1,
   )
   let c2 = @server.LunaCastConfig::default().with_overrides(
     node_id=2,
+    allow_unauthenticated=true,
     cluster_secret~,
     cert_seed=seed2,
   )
   let c3 = @server.LunaCastConfig::default().with_overrides(
     node_id=3,
+    allow_unauthenticated=true,
     cluster_secret~,
     cert_seed=seed3,
   )

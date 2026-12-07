@@ -51,10 +51,24 @@ DNS_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:
 MAX_BODY_BYTES = 4096
 MAX_WS_HANDSHAKE_BYTES = 8192
 MAX_CONCURRENT_CONNS = 128
+MAX_CONCURRENT_WS = 128
 WS_IDLE_TIMEOUT_SEC = 120.0
 AUTO_SELF_SIGNED_RENEW_SEC = 5 * 86400.0
 TOKEN_MINT_SEMAPHORE = threading.BoundedSemaphore(4)
+WS_CONN_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_WS)
+_RATE_LIMIT_LOCK = threading.Lock()
+_MAX_RATE_LIMIT_IPS = 10_000
 _ACCESS_CODE_FAILS: dict[str, list[float]] = {}
+_TOKEN_REQ_TIMESTAMPS: dict[str, list[float]] = {}
+
+
+def _prune_rate_map(table: dict[str, list[float]], now_m: float, window_sec: float) -> None:
+    stale = [ip for ip, ts in table.items() if not ts or now_m - ts[-1] >= window_sec]
+    for ip in stale:
+        table.pop(ip, None)
+    while len(table) > _MAX_RATE_LIMIT_IPS:
+        oldest_ip = next(iter(table))
+        table.pop(oldest_ip, None)
 
 
 FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
@@ -482,12 +496,20 @@ class HotReloadTlsManager:
             return self._active_ctx
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
 class CertHashCache:
     """Short-TTL cache fetching `/certificate.sha256` from loopback LunaCast `admin-http`."""
 
     def __init__(self, admin_base_url: str) -> None:
         self._url = admin_base_url.rstrip("/") + "/certificate.sha256"
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
         self._lock = threading.Lock()
         self._hex = ""
         self._expires_at = 0.0
@@ -722,6 +744,7 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
         default_room: str,
         allowed_hosts: set[str],
         allowed_origins: set[str],
+        csp_connect_src: str,
         access_code: str,
         **kwargs,
     ) -> None:
@@ -737,8 +760,12 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
         self._default_room = default_room
         self._allowed_hosts = allowed_hosts
         self._allowed_origins = allowed_origins
+        self._csp_connect_src = csp_connect_src
         self._access_code = access_code
         super().__init__(*args, directory=directory, **kwargs)
+
+    def version_string(self) -> str:
+        return "LunaCast"
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         if os.environ.get("LUNACAST_DEV_SERVER_VERBOSE") == "1":
@@ -765,7 +792,7 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header(
             "Content-Security-Policy",
             "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
-            "connect-src 'self' https: wss: http: ws:; media-src 'self' blob: mediastream:; "
+            f"connect-src {self._csp_connect_src}; media-src 'self' blob: mediastream:; "
             "img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'",
         )
         super().end_headers()
@@ -828,6 +855,20 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
         if not self._check_origin(require_present=True):
             self._send_json(403, {"error": "forbidden websocket origin"})
             return
+        if not WS_CONN_SEMAPHORE.acquire(blocking=False):
+            self._send_json(503, {"error": "websocket proxy connection limit reached"})
+            return
+        # Hand off concurrency slot from HTTP API pool to dedicated WS pool so long-lived
+        # WebSocket sessions cannot starve HTTP /api/config or static asset requests!
+        release_http_slot = getattr(self.server, "_release_http_slot_once", None)
+        if callable(release_http_slot):
+            release_http_slot()
+        try:
+            self._proxy_websocket_inner()
+        finally:
+            WS_CONN_SEMAPHORE.release()
+
+    def _proxy_websocket_inner(self) -> None:
         ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
         ws_ver = (self.headers.get("Sec-WebSocket-Version") or "13").strip()
         if not ws_key or "\r" in ws_key or "\n" in ws_key or "\r" in ws_ver or "\n" in ws_ver:
@@ -1011,19 +1052,32 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(400, {"error": "JSON object required"})
             return
 
-        if self._access_code:
-            client_ip = self.client_address[0] if self.client_address else "unknown"
-            now_m = time.monotonic()
-            fails = [t for t in _ACCESS_CODE_FAILS.get(client_ip, []) if now_m - t < 60.0]
-            if len(fails) >= 5:
-                self._send_json(429, {"error": "too many invalid access code attempts; retry later"})
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        now_m = time.monotonic()
+        with _RATE_LIMIT_LOCK:
+            _prune_rate_map(_TOKEN_REQ_TIMESTAMPS, now_m, 60.0)
+            req_hist = [t for t in _TOKEN_REQ_TIMESTAMPS.get(client_ip, []) if now_m - t < 60.0]
+            if len(req_hist) >= 60:
+                self._send_json(429, {"error": "too many token requests; retry later"})
                 return
+            req_hist.append(now_m)
+            _TOKEN_REQ_TIMESTAMPS[client_ip] = req_hist
+
+        if self._access_code:
+            with _RATE_LIMIT_LOCK:
+                _prune_rate_map(_ACCESS_CODE_FAILS, now_m, 60.0)
+                fails = [t for t in _ACCESS_CODE_FAILS.get(client_ip, []) if now_m - t < 60.0]
+                if len(fails) >= 5:
+                    self._send_json(429, {"error": "too many invalid access code attempts; retry later"})
+                    return
             provided = str(data.get("accessCode") or "")
             p_hash = hashlib.sha256(provided.encode("utf-8")).digest()
             e_hash = hashlib.sha256(self._access_code.encode("utf-8")).digest()
             if not hmac.compare_digest(p_hash, e_hash):
-                fails.append(now_m)
-                _ACCESS_CODE_FAILS[client_ip] = fails
+                with _RATE_LIMIT_LOCK:
+                    fails2 = [t for t in _ACCESS_CODE_FAILS.get(client_ip, []) if now_m - t < 60.0]
+                    fails2.append(now_m)
+                    _ACCESS_CODE_FAILS[client_ip] = fails2
                 self._send_json(401, {"error": "invalid or missing meeting access code"})
                 return
 
@@ -1127,6 +1181,7 @@ def build_server_class(
     clean = bind_host.strip().strip("[]")
     fam, supports_v6 = resolve_bind_family(clean, port)
     conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
+    http_slot_local = threading.local()
 
     class _Server(http.server.ThreadingHTTPServer):
         allow_reuse_address = True
@@ -1153,6 +1208,7 @@ def build_server_class(
                 raise
 
         def process_request_thread(self, request: socket.socket, client_address: object) -> None:
+            http_slot_local.released = False
             try:
                 if tls_mgr is not None:
                     try:
@@ -1167,6 +1223,11 @@ def build_server_class(
                 else:
                     super().process_request_thread(request, client_address)
             finally:
+                self._release_http_slot_once()
+
+        def _release_http_slot_once(self) -> None:
+            if not getattr(http_slot_local, "released", True):
+                http_slot_local.released = True
                 conn_sem.release()
 
         def handle_error(self, request: object, client_address: object) -> None:
@@ -1305,6 +1366,33 @@ def main() -> int:
     if (scheme == "https" and args.port == 443) or (scheme == "http" and args.port == 80):
         allowed_origins |= {f"{scheme}://{format_url_host(h)}" for h in host_candidates}
 
+    if not bind_loopback and not args.access_code:
+        print(
+            "[LunaCast][SECURITY WARNING] meeting_dev_server is bound to a non-loopback address "
+            f"({args.host}:{args.port}) without LUNACAST_MEETING_ACCESS_CODE. Any LAN client can mint "
+            "room JWTs via POST /api/token. Set LUNACAST_MEETING_ACCESS_CODE for shared networks.",
+            file=sys.stderr,
+        )
+
+    # Build strict CSP `connect-src` restricted to same-origin + configured SFU / loopback dev targets.
+    csp_sources: list[str] = ["'self'"]
+    for h in host_candidates:
+        uh = format_url_host(h)
+        ws_proto = "wss" if use_https else "ws"
+        csp_sources.append(f"{scheme}://{uh}:{args.port}")
+        csp_sources.append(f"{ws_proto}://{uh}:{args.port}")
+        if quic_port > 0:
+            csp_sources.append(f"https://{uh}:{quic_port}")
+    if args.wt_url:
+        pwt = urllib.parse.urlparse(args.wt_url)
+        if pwt.scheme and pwt.netloc:
+            csp_sources.append(f"{pwt.scheme}://{pwt.netloc}")
+    if bind_loopback:
+        # Preserve dev-mode `?wt=` / `?admin=` loopback port flexibility while blocking external hosts.
+        for lh in ("127.0.0.1", "localhost", "[::1]"):
+            csp_sources.extend([f"https://{lh}:*", f"http://{lh}:*", f"wss://{lh}:*", f"ws://{lh}:*"])
+    csp_connect_src = " ".join(dict.fromkeys(csp_sources))
+
     tmp_tls_dir: str | None = None
     tls_mgr: HotReloadTlsManager | None = None
     try:
@@ -1350,6 +1438,7 @@ def main() -> int:
             default_room=args.default_room,
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
+            csp_connect_src=csp_connect_src,
             access_code=args.access_code,
         )
         srv_cls, _ = build_server_class(args.host, args.port, tls_mgr)

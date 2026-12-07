@@ -42,6 +42,18 @@ fn is_audio_track_name(name : Bytes) -> Bool {
 }
 
 ///|
+fn is_explicit_video_track_name(name : Bytes) -> Bool {
+  let s = (@cluster.decode_utf8_strict(name[:]) catch { _ => "" }).to_lower()
+  s == "video" ||
+  s == "cam" ||
+  s == "camera" ||
+  s == "screen" ||
+  s.has_prefix("video") ||
+  s.has_prefix("cam") ||
+  s.has_prefix("screen")
+}
+
+///|
 fn is_screen_share_track_name(name : Bytes) -> Bool {
   let s = (@cluster.decode_utf8_strict(name[:]) catch { _ => "" }).to_lower()
   s == "screen" || s.has_prefix("screen") || s.contains("share")
@@ -169,6 +181,7 @@ fn WorkerRuntime::resolve_simulcast_demand_layers(
     let cands : Array[@sfu.SimulcastLayer] = []
     for sib in sibs {
       if is_audio_track_name(sib.name) ||
+        !is_explicit_video_track_name(sib.name) ||
         is_screen_share_track_name(sib.name) != is_scr {
         continue
       }
@@ -371,6 +384,9 @@ fn WorkerRuntime::on_sfu_track_published(
   if is_system_reserved_namespace(track.track_ns) {
     return
   }
+  if self.is_track_role_muted(track) {
+    self.relay.set_track_muted(track, true)
+  }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) {
     let obs = match self.room_speakers.get(room_id) {
@@ -508,6 +524,9 @@ fn WorkerRuntime::on_sfu_track_unpublished(
 ) -> Unit {
   if is_system_reserved_namespace(track.track_ns) {
     return
+  }
+  if self.is_track_role_muted(track) {
+    self.relay.set_track_muted(track, true)
   }
   let (ag, _) = self.resolve_simulcast_demand_layers(track)
   self.dynacast.remove_track(track)
@@ -703,6 +722,7 @@ fn WorkerRuntime::tick_sfu_controllers(
     return
   }
   self.last_sfu_tick_ms = if now_ms == 0UL { 1UL } else { now_ms }
+  self.sweep_expired_auth_sessions(now_us)
 
   // 1. Evaluate room ActiveSpeakerObservers and apply dominant-speaker video priority boosts!
   for _, obs in self.room_speakers {

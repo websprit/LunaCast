@@ -118,6 +118,7 @@ async fn handle_ws_qmux_session_core(
   let wp : ActiveWsPeer = {
     peer_id,
     last_claims: None,
+    stream_grants: [],
     max_bitrate_bps: 0L,
     est_bitrate_bps: 6_000_000L,
     tx_in_flight_bytes: 0L,
@@ -570,10 +571,15 @@ async fn handle_ws_qmux_session_core(
     match dec {
       OpenMode => true
       Allowed(claims) => {
-        if claims.max_bitrate_bps > 0L {
+        if claims.max_bitrate_bps > 0L &&
+          (
+            wp.max_bitrate_bps <= 0L ||
+            claims.max_bitrate_bps < wp.max_bitrate_bps
+          ) {
           wp.max_bitrate_bps = claims.max_bitrate_bps
         }
         wp.last_claims = Some(claims)
+        record_grant_in_list(wp.stream_grants, stream_id, claims)
         true
       }
       _ => {
@@ -709,22 +715,29 @@ async fn handle_ws_qmux_session_core(
           let item = pending_rv[rvi]
           if rt.relay.find_track(item.track) is Some(_) {
             ignore(pending_rv.remove(rvi))
-            ignore(
-              execute_ws_subscribe_once(
-                rt,
-                ctx,
-                wp,
-                moqt,
-                pending_rv,
+            if check_ws_auth(
                 item.stream_id,
-                item.request_id,
-                item.track,
-                item.params,
-                false,
-                now_us,
-                now_ms,
-              ),
-            )
+                SubscribeTrack,
+                item.track.track_ns,
+                item.track.name,
+              ) {
+              ignore(
+                execute_ws_subscribe_once(
+                  rt,
+                  ctx,
+                  wp,
+                  moqt,
+                  pending_rv,
+                  item.stream_id,
+                  item.request_id,
+                  item.track,
+                  item.params,
+                  false,
+                  now_us,
+                  now_ms,
+                ),
+              )
+            }
             rv_changed = true
           } else if now_ms >= item.deadline_ms {
             ignore(pending_rv.remove(rvi))

@@ -240,6 +240,7 @@ pub fn RelayEngine::active_unpaused_subscribers(Self, @wire.FullTrackName) -> In
 pub fn RelayEngine::add_peer(Self, is_server_side? : Bool, is_internal? : Bool) -> PeerId?
 pub fn RelayEngine::config(Self) -> RelayConfig
 pub fn RelayEngine::drain_peer(Self, PeerId, UInt64, Int32, (PacerOp) -> Unit) -> Int32
+pub fn RelayEngine::export_muted_tracks(Self) -> Array[@wire.FullTrackName]
 pub fn RelayEngine::external_peer_count(Self) -> Int32
 pub fn RelayEngine::find_track(Self, @wire.FullTrackName) -> TrackId?
 pub fn RelayEngine::for_each_cached_keyframe(Self, @wire.FullTrackName, now_ms? : UInt64, (FastObjectRef) -> Unit) -> Int32
@@ -268,7 +269,7 @@ pub fn RelayEngine::publish_namespace(Self, PeerId, @wire.TrackNamespace, (Names
 pub fn RelayEngine::query_track_status(Self, @wire.FullTrackName) -> (UInt64, UInt64)??
 pub fn RelayEngine::rebind_subscription_track(Self, PeerId, UInt64, @wire.FullTrackName, on_upstream? : (UpstreamAction) -> Unit) -> Bool
 pub fn RelayEngine::record_upstream_largest(Self, TrackId, UInt64, UInt64) -> Unit
-pub fn RelayEngine::register_publisher(Self, PeerId, @wire.FullTrackName, UInt64, kind? : TrackKind, default_priority? : Byte, default_group_order? : GroupOrder, track_properties? : Array[@wire.KeyValuePair], cache_mode? : CacheMode, cache_cap_bytes? : Int32, now_ms? : UInt64, on_downstream? : (DownstreamControl) -> Unit) -> TrackId?
+pub fn RelayEngine::register_publisher(Self, PeerId, @wire.FullTrackName, UInt64, kind? : TrackKind, default_priority? : Byte, default_group_order? : GroupOrder, track_properties? : Array[@wire.KeyValuePair], cache_mode? : CacheMode, cache_cap_bytes? : Int32, now_ms? : UInt64, allow_replace? : Bool, on_downstream? : (DownstreamControl) -> Unit) -> TrackId?
 pub fn RelayEngine::remove_peer(Self, PeerId, on_upstream? : (UpstreamAction) -> Unit, on_notify? : (NamespaceNotify) -> Unit, on_downstream? : (DownstreamControl) -> Unit) -> Bool
 pub fn RelayEngine::set_subscription_congestion_paused(Self, PeerId, UInt64, TrackId, Bool) -> Bool
 pub fn RelayEngine::set_subscription_max_tid(Self, PeerId, UInt64, TrackId, Byte) -> Unit

@@ -249,3 +249,102 @@ test "MoqtSession closes with AUTH_TOKEN_CACHE_OVERFLOW (0x13) and DUPLICATE_AUT
   }
   assert_eq(srv2.state(), Closed(@wire.err_duplicate_auth_token_alias))
 }
+
+///|
+test "Security regression: >8 auth tokens per message fails closed, DELETE purges session_auth_tokens, rejected PUBLISH frees rx_alias" {
+  let tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"sec"], },
+    name: b"v",
+  }
+
+  // 1. More than 8 AUTHORIZATION_TOKEN parameters in a single request -> MALFORMED_AUTH_TOKEN.
+  let (cli1, srv1) = setup_auth_pair(max_cache=4096UL)
+  let many_params : Array[@wire.MessageParam] = []
+  for i = 0; i < 9; i = i + 1 {
+    many_params.push({
+      ptype: @wire.param_authorization_token,
+      value: @wire.LenBytes(
+        @wire.encode_auth_token(UseValue(token_type=0UL, token_value=b"t")),
+      ),
+    })
+  }
+  let r0 = cli1.next_request_id()
+  assert_true(
+    cli1.send_request(
+      0UL,
+      Subscribe(request_id=r0, track=tr, params=many_params),
+    ),
+  )
+  for a in cli1.take_actions() {
+    if a is WriteStream(sid, b, fin) {
+      srv1.on_bidi_stream_data(sid, b[:], fin)
+    }
+  }
+  assert_eq(srv1.state(), Closed(@wire.err_malformed_auth_token))
+
+  // 2. DELETE(alias) registered during SETUP MUST also remove the token from `session_auth_tokens`.
+  let cli2 = @session.MoqtSession::new(Client, max_auth_token_cache_size=4096UL)
+  let srv2 = @session.MoqtSession::new(Server, max_auth_token_cache_size=4096UL)
+  let reg_setup = @wire.encode_auth_token(
+    Register(alias_id=42UL, token_type=0UL, token_value=b"setup-jwt-token"),
+  )
+  let cb = try! cli2.build_setup(extra_options=[
+    @wire.BytesPair(@wire.setup_opt_authorization_token, reg_setup),
+  ])
+  let sb = try! srv2.build_setup()
+  srv2.on_uni_stream_data(2UL, cb[:], false, _ => ())
+  cli2.on_uni_stream_data(3UL, sb[:], false, _ => ())
+  assert_eq(srv2.session_auth_tokens().length(), 1)
+  let del_raw = @wire.encode_auth_token(Delete(alias_id=42UL))
+  let dr = cli2.next_request_id()
+  assert_true(
+    cli2.send_request(
+      0UL,
+      TrackStatus(request_id=dr, track=tr, params=[
+        {
+          ptype: @wire.param_authorization_token,
+          value: @wire.LenBytes(del_raw),
+        },
+      ]),
+    ),
+  )
+  for a in cli2.take_actions() {
+    if a is WriteStream(sid, b, fin) {
+      srv2.on_bidi_stream_data(sid, b[:], fin)
+    }
+  }
+  assert_eq(srv2.state(), Established)
+  assert_eq(srv2.session_auth_tokens().length(), 0)
+
+  // 3. Rejecting an inbound PUBLISH via `respond_error` MUST release `rx_alias` immediately!
+  let (cli3, srv3) = setup_auth_pair(max_cache=4096UL)
+  let pr1 = cli3.next_request_id()
+  assert_true(
+    cli3.send_request(
+      0UL,
+      Publish(request_id=pr1, track=tr, track_alias=77UL, params=[], track_properties=[]),
+    ),
+  )
+  for a in cli3.take_actions() {
+    if a is WriteStream(sid, b, fin) {
+      srv3.on_bidi_stream_data(sid, b[:], fin)
+    }
+  }
+  assert_true(
+    srv3.respond_error(0UL, @wire.req_err_unauthorized, reason=b"denied"),
+  )
+  // Reusing track_alias=77UL on a subsequent PUBLISH MUST NOT trigger DUPLICATE_TRACK_ALIAS!
+  let pr2 = cli3.next_request_id()
+  assert_true(
+    cli3.send_request(
+      4UL,
+      Publish(request_id=pr2, track=tr, track_alias=77UL, params=[], track_properties=[]),
+    ),
+  )
+  for a in cli3.take_actions() {
+    if a is WriteStream(sid, b, fin) {
+      srv3.on_bidi_stream_data(sid, b[:], fin)
+    }
+  }
+  assert_eq(srv3.state(), Established)
+}

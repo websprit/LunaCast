@@ -38,6 +38,7 @@ FORBIDDEN_CLI_FLAGS = {
     "admin-token",
     "redis-password",
     "cluster-secret",
+    "etcd-token",
     "cert-seed",
     "auth-jwt-secret",
     "webhook-secret",
@@ -47,7 +48,13 @@ FORBIDDEN_CLI_FLAGS = {
 def extract_supported_contract() -> tuple[set[str], set[str]]:
     src = "\n".join(p.read_text(encoding="utf-8") for p in CONFIG_SOURCES if p.is_file())
     flags = set(re.findall(r'^\s*"([a-z0-9-]+)"\s*=>', src, flags=re.MULTILINE))
-    for bflag in ("high-throughput", "ebpf-fallback", "node-id-from-hostname"):
+    for bflag in (
+        "high-throughput",
+        "ebpf-fallback",
+        "node-id-from-hostname",
+        "auto-room-catalog",
+        "allow-unauthenticated",
+    ):
         if f'"--{bflag}"' in src:
             flags.add(bflag)
     flags -= FORBIDDEN_CLI_FLAGS

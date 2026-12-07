@@ -329,6 +329,7 @@ fn MoqtSession::on_first_request(
     lane.responded = true
     lane.failed = true
     lane.complete = false
+    self.release_rejected_lane_rx(lane)
     self.local_fin(lane)
     return
   }
@@ -849,6 +850,7 @@ pub fn MoqtSession::respond_error(
       lane.responded = true
       lane.failed = true
       lane.complete = false
+      self.release_rejected_lane_rx(lane)
       self.act(WriteStream(sid, bytes, true))
       self.local_fin(lane)
     } else {

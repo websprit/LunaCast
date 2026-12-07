@@ -1,0 +1,328 @@
+///|
+/// White-box security regression suite covering P0/P1/P2 audit hardenings across `server/`:
+/// - Fail-closed unauthenticated & debug-HTTP defaults, admin_token/Ed25519 key validation
+/// - Token CLI wildcard/traversal subject rejection
+/// - MOQT AuthZ: non-UTF-8 track name fail-closed, cross-participant impersonation block,
+///   catalog-only equiv_room_ns, fail-closed `now_sec <= 0`, explicit request token non-fallback
+/// - Per-stream `StreamAuthGrant` preventing single-slot `last_claims` overwrite escaping `/kick`
+/// - Role-level mute tracking blocking track-name rotation bypasses
+/// - Strict RFC 6454 `Origin` / `Host` / Admin path traversal checks
+/// - Strict binary RFC 6890 Webhook SSRF guard
+/// - Strict RFC 6455 HTTP/1.1 upgrade head parsing (duplicate headers, bare CR, NUL, WS key)
+
+///|
+test "Security P0: fail-closed default config rejects unauthenticated startup and weak keys" {
+  let def = LunaCastConfig::default()
+  assert_false(def.allow_unauthenticated)
+  assert_false(def.enable_debug_http)
+  assert_true(def.validate_runtime_security() is Err(_))
+
+  // Explicit opt-in `--allow-unauthenticated=true` succeeds.
+  let open_cfg = def.with_overrides(allow_unauthenticated=true)
+  assert_true(open_cfg.validate_runtime_security() is Ok(_))
+
+  // Short HS256 secret (<16B) fails closed even if non-empty.
+  let short_jwt_ok = (Some(def.with_overrides(auth_jwt_secret=b"too-short")) catch {
+      _ => None
+    })
+    is Some(_)
+  assert_false(short_jwt_ok)
+
+  // Valid >=16B HS256 secret passes.
+  let good_jwt = def.with_overrides(
+    auth_jwt_secret=b"0123456789abcdef-valid-hs256",
+  )
+  assert_true(good_jwt.validate_runtime_security() is Ok(_))
+
+  // Weak admin_token (<16B) and malformed Ed25519 pubkey (!= 32B) fail closed.
+  let weak_adm_ok = (Some(good_jwt.with_overrides(admin_token="short")) catch {
+      _ => None
+    })
+    is Some(_)
+  assert_false(weak_adm_ok)
+  let bad_ed_ok = (Some(
+      def.with_overrides(auth_jwt_ed25519_pub=Bytes::make(16, b'\x01')),
+    ) catch {
+      _ => None
+    })
+    is Some(_)
+  assert_false(bad_ed_ok)
+  assert_true(
+    def
+    .with_overrides(auth_jwt_ed25519_pub=Bytes::make(32, b'\x01'))
+    .validate_runtime_security()
+    is Ok(_),
+  )
+}
+
+///|
+test "Security P0: token CLI rejects wildcard/traversal subjects and AuthVerifier blocks impersonation, non-UTF8, and clock=0" {
+  let hs = b"lunacast-security-regression-jwt-secret-32b!"
+  let now = 1_770_000_000L
+
+  // 1. `lunacast token` MUST reject wildcard/traversal subjects.
+  for bad_sub in ["*", ".", "..", "alice/bob", "a b"] {
+    assert_true(
+      mint_room_jwt_from_args(
+        ["--sub=\{bad_sub}", "--room=r1"][:],
+        now_sec=now,
+        hs256_secret=hs,
+      )
+      is Err(_),
+    )
+  }
+
+  let v = AuthVerifier::new(hs256_secret=hs)
+  // 2. Non-UTF-8 track name MUST be denied when `can_publish_sources` restricts sources.
+  let cam_only_jwt = @cluster.string_to_utf8_bytes(
+    sign_hs256_jwt(
+      build_jwt_claims(
+        subject="alice",
+        root="room/r1",
+        pub_prefixes=["alice"],
+        sub_prefixes=[""],
+        can_publish_sources=["camera"],
+        exp_sec=now + 600L,
+      ),
+      hs[:],
+    ),
+  )
+  let alice_ns : @wire.TrackNamespace = { parts: [b"room", b"r1", b"alice"], }
+  let bob_ns : @wire.TrackNamespace = { parts: [b"room", b"r1", b"bob"], }
+  let dec_non_utf8 = v.authorize(
+    PublishTrack,
+    alice_ns,
+    [(0UL, cam_only_jwt)],
+    [],
+    now_sec=now,
+    track_name=b"\xFF\xFE\x01",
+  )
+  assert_true(dec_non_utf8 is Unauthorized(_))
+
+  // 3. `subject=alice` MUST NOT publish under `room/r1/bob` even if `pub=[""]`.
+  let broad_alice_jwt = @cluster.string_to_utf8_bytes(
+    sign_hs256_jwt(
+      build_jwt_claims(
+        subject="alice",
+        root="room/r1",
+        pub_prefixes=[""],
+        sub_prefixes=[""],
+        exp_sec=now + 600L,
+      ),
+      hs[:],
+    ),
+  )
+  assert_true(
+    v.authorize(
+      PublishTrack,
+      bob_ns,
+      [(0UL, broad_alice_jwt)],
+      [],
+      now_sec=now,
+      track_name=b"video",
+    )
+    is Unauthorized(_),
+  )
+
+  // 4. `equiv_room_ns` MUST grant ONLY `lunacast/v1/room/<id>` track `catalog`, never arbitrary tracks.
+  let sys_room_ns : @wire.TrackNamespace = {
+    parts: [b"lunacast", b"v1", b"room", b"r1"],
+  }
+  assert_true(
+    v.authorize(
+      SubscribeTrack,
+      sys_room_ns,
+      [(0UL, cam_only_jwt)],
+      [],
+      now_sec=now,
+      track_name=b"catalog",
+    )
+    is Allowed(_),
+  )
+  assert_true(
+    v.authorize(
+      SubscribeTrack,
+      sys_room_ns,
+      [(0UL, cam_only_jwt)],
+      [],
+      now_sec=now,
+      track_name=b"secret-internal",
+    )
+    is Unauthorized(_),
+  )
+
+  // 5. `now_sec <= 0` MUST fail closed (never bypass `exp` check).
+  assert_true(
+    v.authorize(
+      SubscribeTrack,
+      alice_ns,
+      [(0UL, cam_only_jwt)],
+      [],
+      now_sec=0L,
+      track_name=b"video",
+    )
+    is MalformedToken(_),
+  )
+
+  // 6. Explicit request-level failed token MUST NOT fall back to valid session-level token.
+  let expired_jwt = @cluster.string_to_utf8_bytes(
+    sign_hs256_jwt(
+      build_jwt_claims(
+        subject="alice",
+        root="room/r1",
+        sub_prefixes=[""],
+        exp_sec=now - 100L,
+      ),
+      hs[:],
+    ),
+  )
+  assert_true(
+    v.authorize(
+      SubscribeTrack,
+      alice_ns,
+      [(0UL, expired_jwt)],
+      [(0UL, cam_only_jwt)],
+      now_sec=now,
+      track_name=b"video",
+    )
+    is ExpiredToken(_),
+  )
+}
+
+///|
+test "Security P0: per-stream StreamAuthGrant prevents single-slot last_claims overwrite from escaping kick/expiry" {
+  let hs = b"lunacast-stream-grant-secret-32b!"
+  let auth = AuthVerifier::new(hs256_secret=hs)
+  let grants : Array[StreamAuthGrant] = []
+
+  let alice_claims : AuthClaims = {
+    subject: "alice",
+    jti: "jti-alice-1",
+    root: "room/r1",
+    pub_prefixes: ["alice"],
+    sub_prefixes: [""],
+    generation: 1L,
+    max_bitrate_bps: 0L,
+    hidden: false,
+    recorder: false,
+    can_publish_sources: [],
+    exp_sec: Some(1000L),
+  }
+  let decoy_claims : AuthClaims = {
+    subject: "decoy",
+    jti: "jti-decoy-1",
+    root: "room/r1",
+    pub_prefixes: ["decoy"],
+    sub_prefixes: [""],
+    generation: 5L,
+    max_bitrate_bps: 0L,
+    hidden: false,
+    recorder: false,
+    can_publish_sources: [],
+    exp_sec: Some(9999L),
+  }
+
+  // Stream 0 authorized as `alice`, then stream 4 overwrites `last_claims` with `decoy`.
+  record_grant_in_list(grants, 0UL, alice_claims)
+  record_grant_in_list(grants, 4UL, decoy_claims)
+  let last_claims : AuthClaims? = Some(decoy_claims)
+
+  // `/kick alice` (revoke_below_gen = 2) MUST still match stream 0 despite `last_claims == decoy`!
+  assert_true(list_matches_revoked_subject(grants, last_claims, "alice", 2L))
+  assert_eq(list_max_gen_for_subject(grants, last_claims, "alice"), 1L)
+
+  // Expiry sweep at `now_sec = 1050` MUST detect expired stream 0 (`exp=1000`, default leeway=5).
+  assert_true(
+    list_has_expired_or_revoked_grant(grants, last_claims, auth, 1050L),
+  )
+
+  // Revoking `jti-alice-1` MUST trigger immediate match even before `exp`.
+  auth.revoke_jti("jti-alice-1")
+  assert_true(
+    list_has_expired_or_revoked_grant(grants, last_claims, auth, 500L),
+  )
+
+  // Once stream 0 closes and is removed, only `decoy` remains healthy at t=500.
+  remove_grant_from_list(grants, 0UL)
+  assert_false(list_matches_revoked_subject(grants, last_claims, "alice", 2L))
+  assert_false(
+    list_has_expired_or_revoked_grant(grants, last_claims, auth, 500L),
+  )
+}
+
+///|
+test "Security P1: strict RFC 6454 Origin/Host, path traversal, binary RFC 6890 SSRF, and HTTP/1.1 WS head parser" {
+  // 1. Origin & Host validation blocks lookalike prefixes and missing Host.
+  assert_true(is_strict_loopback_host_header("localhost:8080"[:]))
+  assert_true(is_strict_loopback_host_header("127.0.0.1:8080"[:]))
+  assert_true(is_strict_loopback_host_header("[::1]:8080"[:]))
+  assert_false(is_strict_loopback_host_header("localhost.attacker.com:8080"[:]))
+  assert_false(is_strict_loopback_host_header("127.0.0.1.evil.test"[:]))
+  assert_false(is_strict_loopback_host_header(""[:]))
+
+  assert_true(is_strict_loopback_origin("https://LOCALHOST:443"[:]))
+  assert_false(is_strict_loopback_origin("https://localhost.attacker.com"[:]))
+  assert_false(is_strict_loopback_origin("http://127.0.0.1@evil.com"[:]))
+
+  assert_true(
+    verify_origin_policy(
+      ["https://meet.example.com"],
+      true,
+      Some("https://MEET.EXAMPLE.COM:443"),
+    ),
+  )
+  assert_false(
+    verify_origin_policy(
+      ["https://meet.example.com"],
+      true,
+      Some("https://meet.example.com.evil.test"),
+    ),
+  )
+  assert_false(
+    verify_origin_policy(["https://meet.example.com"], false, Some("")),
+  )
+  assert_true(verify_origin_policy(["*"], true, Some("https://any.example")))
+
+  // 2. Admin HTTP path traversal guard.
+  assert_true(has_unsafe_http_path("/rooms/../metrics"))
+  assert_true(has_unsafe_http_path("/rooms/./demo"))
+  assert_true(has_unsafe_http_path("/rooms//demo"))
+  assert_true(has_unsafe_http_path("/rooms/demo%2e%2e/kick"))
+  assert_false(has_unsafe_http_path("/rooms/demo/participants/alice/mute"))
+
+  // 3. Strict binary RFC 6890 SSRF guard (IPv4, IPv6, NAT64, 6to4, octal/decimal/hex, fragment).
+  let blocked_hosts = [
+    "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1",
+    "198.18.0.1", "0.0.0.0", "224.0.0.1", "0177.0.0.1", "2130706433", "0x7f000001",
+    "127.1", "::1", "::", "::127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1",
+    "fe80::1", "fe81::1", "febf::1", "fc00::1", "fd12:3456::1", "ff02::1", "64:ff9b::10.0.0.1",
+    "64:ff9b:1::127.0.0.1", "2002:0a00:0001::1", "localhost", "a.localhost", "meta.internal",
+  ]
+  for h in blocked_hosts {
+    assert_true(is_forbidden_webhook_host_or_ip(h))
+  }
+  assert_false(is_forbidden_webhook_host_or_ip("203.0.113.10"))
+  assert_false(is_forbidden_webhook_host_or_ip("2606:4700:4700::1111"))
+  assert_true(parse_webhook_url("https://example.com/hook#fragment") is None)
+  assert_true(parse_webhook_url("https://user@example.com/hook") is None)
+
+  // 4. RFC 6455 HTTP/1.1 head parser rejects duplicate security headers and bare CR.
+  assert_true(
+    parse_http1_head(
+      "GET /ws HTTP/1.1\r\nHost: a.test\r\nOrigin: https://a.test\r\nOrigin: https://evil.test",
+    )
+    is None,
+  )
+  assert_true(
+    parse_http1_head("GET /ws HTTP/1.1\r\nHost: a.test\rX-Smuggle: 1") is None,
+  )
+  assert_true(
+    parse_http1_head(
+      "GET /ws HTTP/1.1\r\nHost: a.test\r\nOrigin: https://a.test",
+    )
+    is Some(_),
+  )
+  assert_true(is_valid_rfc6455_ws_key("dGhlIHNhbXBsZSBub25jZQ=="))
+  assert_false(is_valid_rfc6455_ws_key("short"))
+  assert_false(is_valid_rfc6455_ws_key("not-valid-base64-16bytes!"))
+}

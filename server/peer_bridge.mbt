@@ -72,6 +72,7 @@ priv struct ActivePeerConn {
   is_mesh : Bool
   auth : AuthVerifier
   mut last_claims : AuthClaims?
+  stream_grants : Array[StreamAuthGrant]
   mut max_bitrate_bps : Int64
   mut rate_tokens_bytes : Int64
   mut rate_last_ms : UInt64
@@ -121,6 +122,7 @@ fn ActivePeerConn::new(
     is_mesh,
     auth,
     last_claims: None,
+    stream_grants: [],
     max_bitrate_bps: 0L,
     rate_tokens_bytes: 0L,
     rate_last_ms: 0UL,
@@ -547,116 +549,11 @@ fn ActivePeerConn::send_graceful_drain(
 }
 
 ///|
-priv enum WtProtocolOffer {
-  Matched
-  Omitted
-  Mismatch
-}
-
-///|
-/// Strict RFC 9651 Structured Field List of Strings matcher for `wt-available-protocols`.
-/// Accepts quoted string items (e.g. `"moqt-23", "other";foo=1`), handles `\"` / `\\` escapes,
-/// and never falsely matches substrings like `"moqt-230"`.
-fn sf_list_contains_string(raw : BytesView, target : BytesView) -> Bool {
-  let n = raw.length()
-  let mut i = 0
-  while i < n {
-    // Skip OWS (SP / HTAB) and empty comma separators.
-    while i < n &&
-          (
-            raw.unsafe_get(i) == b' ' ||
-            raw.unsafe_get(i) == b'\t' ||
-            raw.unsafe_get(i) == b','
-          ) {
-      i += 1
-    }
-    if i >= n {
-      break
-    }
-    if raw.unsafe_get(i) == b'"' {
-      i += 1
-      let buf = Buffer(capacity=target.length() + 4)
-      let mut closed = false
-      while i < n {
-        let c = raw.unsafe_get(i)
-        if c == b'\\' && i + 1 < n {
-          buf.write_byte(raw.unsafe_get(i + 1))
-          i += 2
-        } else if c == b'"' {
-          i += 1
-          closed = true
-          break
-        } else {
-          buf.write_byte(c)
-          i += 1
-        }
-      }
-      if closed {
-        let item = buf.to_bytes()
-        if item.length() == target.length() {
-          let mut eq = true
-          for j = 0; j < target.length(); j = j + 1 {
-            if item.unsafe_get(j) != target.unsafe_get(j) {
-              eq = false
-              break
-            }
-          }
-          if eq {
-            return true
-          }
-        }
-      }
-    }
-    // Skip optional RFC 9651 parameters (`;k=v`) or non-string member until next comma.
-    let mut in_quotes = false
-    while i < n {
-      let c = raw.unsafe_get(i)
-      if in_quotes {
-        if c == b'\\' && i + 1 < n {
-          i += 2
-          continue
-        }
-        if c == b'"' {
-          in_quotes = false
-        }
-      } else if c == b'"' {
-        in_quotes = true
-      } else if c == b',' {
-        i += 1
-        break
-      }
-      i += 1
-    }
-  }
-  false
-}
-
-///|
-/// Inspect WebTransport `wt-available-protocols` header (draft-ietf-webtrans-http3-17 §3.3).
-fn wt_check_protocol_offer(
-  headers : ArrayView[@header.Header],
-) -> WtProtocolOffer {
-  let mut saw_header = false
-  for h in headers {
-    if h.name == b"wt-available-protocols" {
-      saw_header = true
-      if sf_list_contains_string(h.value[:], b"moqt-23"[:]) {
-        return Matched
-      }
-    }
-  }
-  if saw_header {
-    Mismatch
-  } else {
-    Omitted
-  }
-}
-
-///|
 fn ActivePeerConn::remove_req_stream(
   self : ActivePeerConn,
   stream_id : UInt64,
 ) -> SubStreamKind? {
+  remove_grant_from_list(self.stream_grants, stream_id)
   let mut i = 0
   while i < self.req_streams.length() {
     let (sid, kind) = self.req_streams[i]
@@ -873,11 +770,16 @@ fn ActivePeerConn::on_quic_session_wake(
       @conn.Event::Stopped(sid, _code) =>
         if !self.is_wt {
           self.moqt.on_stop_sending(sid)
-        } else if self.wt_session_id is Some(wsid) &&
-          sid != wsid &&
-          sid != 2UL &&
-          sid != 6UL &&
-          sid != 10UL {
+        } else if sid == 3UL || sid == 7UL || sid == 11UL {
+          // RFC 9114 §6.2.1: STOP_SENDING on server-initiated HTTP/3 critical uni streams (3/7/11).
+          sess.close(
+            @webtransport_h3.h3_closed_critical_stream,
+            b"peer stopped HTTP/3 critical stream",
+            now_us,
+            application=true,
+          )
+          self.closed = true
+        } else if self.wt_session_id is Some(wsid) && sid != wsid {
           self.moqt.on_stop_sending(sid)
         }
       @conn.Event::Datagram =>
@@ -923,23 +825,36 @@ fn ActivePeerConn::on_quic_session_wake(
               }
             }
           }
-        @webtransport_h3.WtEvent::ClientUniData(_wsid, sid, view, fin) =>
-          self.moqt.on_uni_stream_data(
-            sid,
-            view,
-            fin,
-            ingest_chunk,
-            on_subgroup_header=on_sg_hdr,
-          )
-        @webtransport_h3.WtEvent::ClientBidiData(_wsid, sid, view, fin) =>
-          self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
-        @webtransport_h3.WtEvent::ServerBidiData(_wsid, sid, view, fin) =>
-          self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
-        @webtransport_h3.WtEvent::StreamReset(_wsid, sid, _code) =>
-          self.moqt.on_stream_reset(sid)
-        @webtransport_h3.WtEvent::Datagram(_wsid, view) =>
-          self.moqt.on_datagram(view, ingest_chunk)
-        @webtransport_h3.WtEvent::SessionClosed(_, _, _) => self.closed = true
+        @webtransport_h3.WtEvent::ClientUniData(wsid, sid, view, fin) =>
+          if self.wt_session_id == Some(wsid) {
+            self.moqt.on_uni_stream_data(
+              sid,
+              view,
+              fin,
+              ingest_chunk,
+              on_subgroup_header=on_sg_hdr,
+            )
+          }
+        @webtransport_h3.WtEvent::ClientBidiData(wsid, sid, view, fin) =>
+          if self.wt_session_id == Some(wsid) {
+            self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
+          }
+        @webtransport_h3.WtEvent::ServerBidiData(wsid, sid, view, fin) =>
+          if self.wt_session_id == Some(wsid) {
+            self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
+          }
+        @webtransport_h3.WtEvent::StreamReset(wsid, sid, _code) =>
+          if self.wt_session_id == Some(wsid) {
+            self.moqt.on_stream_reset(sid)
+          }
+        @webtransport_h3.WtEvent::Datagram(wsid, view) =>
+          if self.wt_session_id == Some(wsid) {
+            self.moqt.on_datagram(view, ingest_chunk)
+          }
+        @webtransport_h3.WtEvent::SessionClosed(wsid, _, _) =>
+          if self.wt_session_id == Some(wsid) {
+            self.closed = true
+          }
         _ => ()
       }
     }

@@ -137,6 +137,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                   cache_mode?=tr_cache,
                   track_properties~,
                   now_ms~,
+                  allow_replace=self.is_mesh,
                   on_downstream=deliver_downstream_ctrl,
                 ) {
                 Some(_) => {
@@ -192,6 +193,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                 stream_id,
                 SubscribeTrack,
                 track.track_ns,
+                track_name=track.name,
               ) {
               continue
             }
@@ -206,7 +208,12 @@ fn ActivePeerConn::dispatch_moqt_events(
             }
           }
           @wire.ControlMsg::Fetch(request_id~, track~, params~) => {
-            if !self.check_request_auth(stream_id, FetchTrack, track.track_ns) {
+            if !self.check_request_auth(
+                stream_id,
+                FetchTrack,
+                track.track_ns,
+                track_name=track.name,
+              ) {
               continue
             }
             let (filter, desc, inc_props, bad_filter) = parse_fetch_params(
@@ -292,7 +299,12 @@ fn ActivePeerConn::dispatch_moqt_events(
             }
           }
           @wire.ControlMsg::TrackStatus(track~, params=ts_params, ..) => {
-            if !self.check_request_auth(stream_id, TrackStatus, track.track_ns) {
+            if !self.check_request_auth(
+                stream_id,
+                TrackStatus,
+                track.track_ns,
+                track_name=track.name,
+              ) {
               continue
             }
             let inc_props = params_include_properties(ts_params)
@@ -521,6 +533,43 @@ fn ActivePeerConn::dispatch_moqt_events(
                   )
                   break
                 }
+                let upstream_auth_ok = if is_system_reserved_namespace(
+                    pull.track.track_ns,
+                  ) {
+                  false
+                } else if self.is_mesh || !self.auth.is_enabled() {
+                  true
+                } else {
+                  let up_dec = self.auth.authorize(
+                    PublishTrack,
+                    pull.track.track_ns,
+                    self.moqt.stream_auth_tokens(stream_id),
+                    self.moqt.session_auth_tokens(),
+                    now_sec=@async.now() / 1000L,
+                    track_name=pull.track.name,
+                  )
+                  match up_dec {
+                    Allowed(c) => {
+                      record_grant_in_list(self.stream_grants, stream_id, c)
+                      true
+                    }
+                    OpenMode => true
+                    _ => false
+                  }
+                }
+                if !upstream_auth_ok {
+                  ignore(self.moqt.cancel_request(stream_id))
+                  fail_upstream_pull(
+                    pull,
+                    @wire.req_err_unauthorized,
+                    b"upstream publisher not authorized for track",
+                    relay,
+                    now_us,
+                    find_conn_by_peer,
+                    on_ws_pull_err~,
+                  )
+                  break
+                }
                 let (up_kind, up_cache) = @relay.classify_track_kind_and_cache(
                   pull.track,
                 )
@@ -533,6 +582,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                     cache_mode?=up_cache,
                     track_properties~,
                     now_ms~,
+                    allow_replace=self.is_mesh,
                   ),
                 )
                 self.req_streams.push(

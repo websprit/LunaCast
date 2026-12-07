@@ -127,8 +127,15 @@ fn parse_sibling_loops(s : StringView) -> Result[Array[(Byte, String)], String] 
       )
     }
     match parse_u32_simple(entry[0:at_pos]) {
-      Some(slot) if slot >= 0 && slot <= 255 =>
-        out.push((slot.to_byte(), entry[at_pos + 1:].to_owned()))
+      Some(slot) if slot >= 0 && slot <= 255 => {
+        let addr_s = entry[at_pos + 1:].to_owned()
+        if !is_loopback_bind_addr(addr_s) {
+          return Err(
+            "--sibling-loops entry '\{entry}' must target a loopback address",
+          )
+        }
+        out.push((slot.to_byte(), addr_s))
+      }
       _ => return Err("invalid worker slot in --sibling-loops entry '\{entry}'")
     }
   }
@@ -174,6 +181,9 @@ pub fn parse_cli_args(
   let mut redis_password_file = base.redis_password_file
   let mut cluster_secret = base.cluster_secret
   let mut cluster_secret_file = base.cluster_secret_file
+  let mut local_l2_secret = base.local_l2_secret
+  let mut etcd_token = base.etcd_token
+  let mut etcd_token_file = base.etcd_token_file
   let mut cert_seed = base.cert_seed
   let mut cert_seed_file = base.cert_seed_file
   let mut trusted_cert_files = base.trusted_cert_files
@@ -185,6 +195,7 @@ pub fn parse_cli_args(
   let mut auth_jwt_secret_file = base.auth_jwt_secret_file
   let mut auth_jwt_ed25519_pub = base.auth_jwt_ed25519_pub
   let mut auth_required_root = base.auth_required_root
+  let mut allow_unauthenticated = base.allow_unauthenticated
   let mut webhook_secret = base.webhook_secret
   let mut webhook_secret_file = base.webhook_secret_file
   let mut allow_private_webhooks = base.allow_private_webhooks
@@ -207,6 +218,19 @@ pub fn parse_cli_args(
   if @env.get_env_var("LUNACAST_CLUSTER_SECRET_FILE") is Some(p) &&
     !p.is_empty() {
     cluster_secret_file = p
+  }
+  if @env.get_env_var("LUNACAST_ETCD_TOKEN_FILE") is Some(p) && !p.is_empty() {
+    etcd_token_file = p
+  }
+  if @env.get_env_var("LUNACAST_ETCD_TOKEN") is Some(t) && !t.is_empty() {
+    etcd_token = t
+  }
+  if @env.get_env_var("LUNACAST_LOCAL_L2_SECRET") is Some(env_l2) &&
+    !env_l2.is_empty() {
+    match decode_hex_bytes(env_l2[:]) {
+      Some(b) if b.length() >= 16 => local_l2_secret = b
+      _ => return Err("LUNACAST_LOCAL_L2_SECRET must be valid hex >= 16 bytes")
+    }
   }
   if @env.get_env_var("LUNACAST_CERT_SEED_FILE") is Some(p) && !p.is_empty() {
     cert_seed_file = p
@@ -254,6 +278,9 @@ pub fn parse_cli_args(
   }
   if @env.get_env_var("LUNACAST_ADMIN_TOKEN") is Some(env_tok) &&
     !env_tok.is_empty() {
+    if env_tok.length() < 16 {
+      return Err("LUNACAST_ADMIN_TOKEN must be >= 16 bytes")
+    }
     admin_token = env_tok
   }
   if @env.get_env_var("LUNACAST_REDIS_PASSWORD") is Some(env_rp) &&
@@ -311,6 +338,10 @@ pub fn parse_cli_args(
     !env_arc.is_empty() {
     auto_room_catalog = env_arc == "true" || env_arc == "1"
   }
+  if @env.get_env_var("LUNACAST_ALLOW_UNAUTHENTICATED") is Some(env_au) &&
+    !env_au.is_empty() {
+    allow_unauthenticated = env_au == "true" || env_au == "1"
+  }
 
   // 2. Parse CLI flags (`args[0]` program name skipped when invoked from `@env.args()`).
   let start_idx = if args.length() > 0 && !args[0].has_prefix("--") {
@@ -334,6 +365,10 @@ pub fn parse_cli_args(
     }
     if arg == "--auto-room-catalog" || arg == "--auto-room-catalog=true" {
       auto_room_catalog = true
+      continue
+    }
+    if arg == "--allow-unauthenticated" || arg == "--allow-unauthenticated=true" {
+      allow_unauthenticated = true
       continue
     }
     if !arg.has_prefix("--") {
@@ -417,7 +452,13 @@ pub fn parse_cli_args(
       "mesh-listen" => mesh_listen_udp = val.to_owned()
       "mesh-advertise" => mesh_advertise = val.to_owned()
       "mesh-sni" => mesh_sni = val.to_owned()
-      "loop-listen" => loop_listen_tcp = val.to_owned()
+      "loop-listen" => {
+        let ll = val.to_owned()
+        if !ll.is_empty() && !is_loopback_bind_addr(ll) {
+          return Err("--loop-listen must bind strictly to a loopback address")
+        }
+        loop_listen_tcp = ll
+      }
       "sibling-loops" =>
         match parse_sibling_loops(val) {
           Ok(parsed) => sibling_loops = parsed
@@ -472,6 +513,12 @@ pub fn parse_cli_args(
         } else {
           return Err("--cluster-secret-file must not be empty")
         }
+      "etcd-token-file" =>
+        if !val.is_empty() {
+          etcd_token_file = val.to_owned()
+        } else {
+          return Err("--etcd-token-file must not be empty")
+        }
       "cert-seed-file" =>
         if !val.is_empty() {
           cert_seed_file = val.to_owned()
@@ -493,6 +540,7 @@ pub fn parse_cli_args(
       "admin-token"
       | "redis-password"
       | "cluster-secret"
+      | "etcd-token"
       | "cert-seed"
       | "auth-jwt-secret"
       | "webhook-secret" =>
@@ -506,6 +554,8 @@ pub fn parse_cli_args(
         require_origin_explicit = true
       }
       "auto-room-catalog" => auto_room_catalog = val == "true" || val == "1"
+      "allow-unauthenticated" =>
+        allow_unauthenticated = val == "true" || val == "1"
       "auth-required-root" => auth_required_root = val.to_owned()
       _ => return Err("unknown flag: --\{key}")
     }
@@ -560,6 +610,9 @@ pub fn parse_cli_args(
     redis_password_file,
     cluster_secret,
     cluster_secret_file,
+    local_l2_secret,
+    etcd_token,
+    etcd_token_file,
     cert_seed,
     cert_seed_file,
     trusted_cert_files,
@@ -571,6 +624,7 @@ pub fn parse_cli_args(
     auth_jwt_secret_file,
     auth_jwt_ed25519_pub,
     auth_required_root,
+    allow_unauthenticated,
     webhook_secret,
     webhook_secret_file,
     allow_private_webhooks,
@@ -620,6 +674,7 @@ pub async fn LunaCastConfig::resolve_secret_files(
   self : LunaCastConfig,
 ) -> Result[LunaCastConfig, String] {
   let mut cluster_secret = self.cluster_secret
+  let mut etcd_token = self.etcd_token
   let mut cert_seed = self.cert_seed
   let mut admin_token = self.admin_token
   let mut redis_password = self.redis_password
@@ -638,6 +693,12 @@ pub async fn LunaCastConfig::resolve_secret_files(
       Err(msg) => return Err(msg)
     }
   }
+  if !self.etcd_token_file.is_empty() {
+    match read_trimmed_secret_file(self.etcd_token_file) {
+      Ok(tok) => etcd_token = tok
+      Err(msg) => return Err(msg)
+    }
+  }
   if !self.cert_seed_file.is_empty() {
     match read_trimmed_secret_file(self.cert_seed_file) {
       Ok(hex_s) =>
@@ -653,7 +714,14 @@ pub async fn LunaCastConfig::resolve_secret_files(
   }
   if !self.admin_token_file.is_empty() {
     match read_trimmed_secret_file(self.admin_token_file) {
-      Ok(tok) => admin_token = tok
+      Ok(tok) => {
+        if tok.length() < 16 {
+          return Err(
+            "admin_token_file (\{self.admin_token_file}) must be >= 16 bytes",
+          )
+        }
+        admin_token = tok
+      }
       Err(msg) => return Err(msg)
     }
   }
@@ -694,6 +762,7 @@ pub async fn LunaCastConfig::resolve_secret_files(
   Ok({
     ..self,
     cluster_secret,
+    etcd_token,
     cert_seed,
     admin_token,
     redis_password,
@@ -742,7 +811,8 @@ pub fn cli_usage_text() -> String {
   "  --mesh-listen=<ip:port>           Inter-node mTLS Raw QUIC UDP bind address\n" +
   "  --admin-http=<ip:port>            Authenticated HTTP admin/metrics bind address\n" +
   "  --ws-listen=<ip:port>             Dedicated WebSocket QMUX-v1 bind address\n" +
-  "  --enable-debug-http=true|false    Toggle DX /announced & /fetch endpoints\n" +
+  "  --enable-debug-http=true|false    Toggle DX /announced & /fetch endpoints (default: false)\n" +
+  "  --allow-unauthenticated=true|false Allow startup without JWT keys (dev only, default: false)\n" +
   "  --auto-room-catalog=true|false    Auto-synthesize room MSF catalog on PUBLISH\n" +
   "  --auth-required-root=<prefix>     Enforce scoped JWT root confinement prefix\n" +
   "  --cluster=standalone|etcd|redis|gossip\n" +

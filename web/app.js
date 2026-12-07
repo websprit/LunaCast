@@ -21,7 +21,15 @@ const subscribedAltGroups = new Set();
   if (q.get("pub")) $("publishMode").value = q.get("pub");
   if (q.get("room")) $("roomId").value = q.get("room");
   if (q.get("uid")) $("uid").value = q.get("uid");
-  if (q.get("jwt")) $("jwt").value = q.get("jwt");
+  if (q.get("jwt")) {
+    $("jwt").value = q.get("jwt");
+    // Strip JWT from the browser address bar / history immediately after reading.
+    try {
+      const cleanUrl = new URL(location.href);
+      cleanUrl.searchParams.delete("jwt");
+      history.replaceState(null, "", cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+    } catch {}
+  }
 })();
 
 function log(msg) {

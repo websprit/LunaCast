@@ -120,20 +120,7 @@ fn compute_ws_accept_key(sec_key : String) -> String {
 
 ///|
 fn is_ws_origin_allowed_raw(cfg : LunaCastConfig, origin_opt : String?) -> Bool {
-  if cfg.allowed_origins.is_empty() {
-    return true
-  }
-  match origin_opt {
-    Some(orig) => {
-      for allow in cfg.allowed_origins {
-        if allow == "*" || allow == orig {
-          return true
-        }
-      }
-      false
-    }
-    None => !cfg.require_origin
-  }
+  verify_origin_policy(cfg.allowed_origins, cfg.require_origin, origin_opt)
 }
 
 ///|
@@ -142,14 +129,12 @@ fn ws_cors_allow_origin(cfg : LunaCastConfig, origin_opt : String?) -> String {
     return "*"
   }
   match origin_opt {
-    Some(orig) => {
-      for allow in cfg.allowed_origins {
-        if allow == "*" || allow == orig {
-          return orig
-        }
+    Some(orig) =>
+      if verify_origin_policy(cfg.allowed_origins, true, Some(orig)) {
+        orig
+      } else {
+        ""
       }
-      ""
-    }
     None => ""
   }
 }
@@ -197,7 +182,156 @@ fn ws_close_code_u16(code : @websocket.CloseCode) -> Int32 {
 }
 
 ///|
+let max_ws_http_head_bytes : Int32 = 8192
+
+///|
+let max_ws_control_payload_bytes : Int64 = 125L
+
+///|
+let max_ws_fragments_per_msg : Int32 = 64
+
+///|
+priv enum HttpHeadReadResult {
+  HeadOk(String, Bytes)
+  HeadTooLarge
+  HeadClosed
+}
+
+///|
+fn find_crlf_crlf(data : BytesView) -> Int32 {
+  let n = data.length()
+  for i = 0; i + 3 < n; i = i + 1 {
+    if data.unsafe_get(i) == b'\r' &&
+      data.unsafe_get(i + 1) == b'\n' &&
+      data.unsafe_get(i + 2) == b'\r' &&
+      data.unsafe_get(i + 3) == b'\n' {
+      return i
+    }
+  }
+  -1
+}
+
+///|
+/// Bounded incremental HTTP/1.1 header reader preventing remote OOM & Slowloris DoS.
+async fn tls_read_http1_head_bounded(
+  tls_conn : @tls.Tls,
+  max_bytes~ : Int32 = max_ws_http_head_bytes,
+  timeout_ms~ : Int64 = 5_000L,
+) -> HttpHeadReadResult {
+  let buf = Buffer(capacity=512)
+  let scratch = FixedArray::make(1024, b'\x00')
+  let deadline = @async.now() + timeout_ms
+  while true {
+    let rem_ms = (deadline - @async.now()).to_int()
+    if rem_ms <= 0 {
+      return HeadClosed
+    }
+    let read_opt = @async.with_timeout_opt(rem_ms, () => {
+      tls_conn.read(scratch, offset=0, max_len=1024)
+    }) catch {
+      _ => None
+    }
+    guard read_opt is Some(n) else { return HeadClosed }
+    if n <= 0 {
+      return HeadClosed
+    }
+    for i = 0; i < n; i = i + 1 {
+      buf.write_byte(scratch[i])
+    }
+    let cur = buf.to_bytes()
+    let end_idx = find_crlf_crlf(cur[:])
+    if end_idx >= 0 {
+      if end_idx > max_bytes {
+        return HeadTooLarge
+      }
+      let head_str = @cluster.decode_utf8_strict(cur[0:end_idx]) catch {
+        _ => return HeadClosed
+      }
+      let leftover = if end_idx + 4 < cur.length() {
+        cur[end_idx + 4:].to_owned()
+      } else {
+        b""
+      }
+      return HeadOk(head_str, leftover)
+    }
+    if cur.length() > max_bytes {
+      return HeadTooLarge
+    }
+  }
+  HeadClosed
+}
+
+///|
+priv struct TlsBufferedRx {
+  conn : @tls.Tls
+  mut leftover : Bytes
+  mut off : Int32
+}
+
+///|
+async fn TlsBufferedRx::read_exact(self : TlsBufferedRx, n : Int32) -> Bytes? {
+  if n <= 0 {
+    return Some(b"")
+  }
+  let avail = self.leftover.length() - self.off
+  if avail <= 0 {
+    return Some(self.conn.read_exactly(n)) catch { _ => None }
+  }
+  if avail >= n {
+    let out = self.leftover[self.off:self.off + n].to_owned()
+    self.off += n
+    if self.off >= self.leftover.length() {
+      self.leftover = b""
+      self.off = 0
+    }
+    return Some(out)
+  }
+  let need = n - avail
+  let tail_opt = Some(self.conn.read_exactly(need)) catch { _ => None }
+  guard tail_opt is Some(tail) else { return None }
+  let buf = Buffer(capacity=n)
+  buf.write_bytesview(self.leftover[self.off:])
+  buf.write_bytesview(tail[:])
+  self.leftover = b""
+  self.off = 0
+  Some(buf.to_bytes())
+}
+
+///|
+fn header_contains_ci_token(val : String, target_lower : String) -> Bool {
+  for seg in val.split(",") {
+    if trim_ascii_whitespace(seg.to_owned()).to_owned().to_lower() ==
+      target_lower {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn is_valid_rfc6455_ws_key(key : String) -> Bool {
+  if key.length() != 24 {
+    return false
+  }
+  match (Some(@cluster.base64_decode(key[:])) catch { _ => None }) {
+    Some(raw) => raw.length() == 16
+    None => false
+  }
+}
+
+///|
 fn parse_http1_head(raw : String) -> (String, String, Map[String, String])? {
+  for i = 0; i < raw.length(); i = i + 1 {
+    let c = raw.code_unit_at(i).to_int()
+    if c == 0 {
+      return None
+    }
+    // Reject bare CR not followed by LF (HTTP request smuggling guard).
+    if c == 13 &&
+      (i + 1 >= raw.length() || raw.code_unit_at(i + 1).to_int() != 10) {
+      return None
+    }
+  }
   let lines : Array[String] = []
   let mut start = 0
   let n = raw.length()
@@ -227,7 +361,7 @@ fn parse_http1_head(raw : String) -> (String, String, Map[String, String])? {
       parts.push(seg.to_owned())
     }
   }
-  if parts.length() < 2 {
+  if parts.length() != 3 || (parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0") {
     return None
   }
   let meth = parts[0].to_upper()
@@ -242,11 +376,28 @@ fn parse_http1_head(raw : String) -> (String, String, Map[String, String])? {
         break
       }
     }
-    if colon > 0 {
-      let name = trim_ascii_whitespace(ln[0:colon].to_owned())
-        .to_owned()
-        .to_lower()
-      let value = trim_ascii_whitespace(ln[colon + 1:].to_owned()).to_owned()
+    if colon <= 0 {
+      return None
+    }
+    let name = trim_ascii_whitespace(ln[0:colon].to_owned())
+      .to_owned()
+      .to_lower()
+    let value = trim_ascii_whitespace(ln[colon + 1:].to_owned()).to_owned()
+    // Reject duplicate security-critical singleton headers.
+    if (
+        name == "host" ||
+        name == "origin" ||
+        name == "upgrade" ||
+        name == "sec-websocket-key" ||
+        name == "sec-websocket-version" ||
+        name == "content-length"
+      ) &&
+      hdrs.contains(name) {
+      return None
+    }
+    if name == "connection" && hdrs.get(name) is Some(prev) {
+      hdrs[name] = "\{prev}, \{value}"
+    } else {
       hdrs[name] = value
     }
   }
@@ -269,72 +420,92 @@ async fn tls_write_serialized(
 
 ///|
 async fn tls_read_ws_message(
+  rx : TlsBufferedRx,
   tls_conn : @tls.Tls,
   tx_lock : @async.Semaphore,
+  pong_q : @async.Queue[Unit],
 ) -> WsRxEvent {
   let msg_buf = Buffer(capacity=256)
   let mut msg_kind : Byte = b'\x00'
   let mut in_frag = false
+  let mut frag_count = 0
   while true {
-    let h2_opt = Some(tls_conn.read_exactly(2)) catch { _ => None }
-    guard h2_opt is Some(h2) else { return WsRxEvent::Closed }
+    guard rx.read_exact(2) is Some(h2) else { return WsRxEvent::Closed }
     let b0 = h2.unsafe_get(0).to_int()
     let b1 = h2.unsafe_get(1).to_int()
     let fin = (b0 & 0x80) != 0
+    let rsv = b0 & 0x70
     let opcode = (b0 & 0x0F).to_byte()
     let masked = (b1 & 0x80) != 0
+    // RFC 6455 §5.1 & §5.2: client frames MUST be masked and RSV1-3 MUST be 0 (no extensions).
+    if !masked || rsv != 0 {
+      let close_f = encode_rfc6455_server_frame(b'\x08', b"\x03\xEA"[:])
+      ignore(tls_write_serialized(tls_conn, tx_lock, close_f[:]))
+      return WsRxEvent::Closed
+    }
+    let is_control = (opcode.to_int() & 0x08) != 0
     let mut plen = (b1 & 0x7F).to_int64()
     if plen == 126L {
-      let ext_opt = Some(tls_conn.read_exactly(2)) catch { _ => None }
-      guard ext_opt is Some(ext) else { return WsRxEvent::Closed }
+      guard rx.read_exact(2) is Some(ext) else { return WsRxEvent::Closed }
       plen = ((ext.unsafe_get(0).to_int() << 8) | ext.unsafe_get(1).to_int()).to_int64()
     } else if plen == 127L {
-      let ext_opt = Some(tls_conn.read_exactly(8)) catch { _ => None }
-      guard ext_opt is Some(ext) else { return WsRxEvent::Closed }
+      guard rx.read_exact(8) is Some(ext) else { return WsRxEvent::Closed }
+      // RFC 6455 §5.2: MSB of 64-bit payload length MUST be 0.
+      if (ext.unsafe_get(0).to_int() & 0x80) != 0 {
+        return WsRxEvent::Closed
+      }
       let mut v = 0L
       for k = 0; k < 8; k = k + 1 {
         v = (v << 8) | ext.unsafe_get(k).to_int().to_int64()
       }
       plen = v
     }
+    // RFC 6455 §5.5: control frames MUST NOT be fragmented and MUST have payload <= 125 bytes.
+    if is_control && (!fin || plen > max_ws_control_payload_bytes) {
+      let close_f = encode_rfc6455_server_frame(b'\x08', b"\x03\xEA"[:])
+      ignore(tls_write_serialized(tls_conn, tx_lock, close_f[:]))
+      return WsRxEvent::Closed
+    }
     if plen < 0L || plen > max_ws_qmux_frame_bytes.to_int64() {
       return WsRxEvent::TooBig
     }
-    let mask_key = if masked {
-      let mk_opt = Some(tls_conn.read_exactly(4)) catch { _ => None }
-      guard mk_opt is Some(mk) else { return WsRxEvent::Closed }
-      Some(mk)
-    } else {
-      None
-    }
+    guard rx.read_exact(4) is Some(mk) else { return WsRxEvent::Closed }
     let plen_i = plen.to_int()
     let payload_raw = if plen_i > 0 {
-      let p_opt = Some(tls_conn.read_exactly(plen_i)) catch { _ => None }
-      guard p_opt is Some(p) else { return WsRxEvent::Closed }
+      guard rx.read_exact(plen_i) is Some(p) else { return WsRxEvent::Closed }
       p
     } else {
       b""
     }
-    let payload : Bytes = match mask_key {
-      Some(mk) if plen_i > 0 => {
-        let out = FixedArray::make(plen_i, b'\x00')
-        for k = 0; k < plen_i; k = k + 1 {
-          out[k] = (payload_raw.unsafe_get(k).to_int() ^
-          mk.unsafe_get(k & 3).to_int()).to_byte()
-        }
-        Bytes::from_array(out[:])
+    let payload : Bytes = if plen_i > 0 {
+      let out = FixedArray::make(plen_i, b'\x00')
+      for k = 0; k < plen_i; k = k + 1 {
+        out[k] = (payload_raw.unsafe_get(k).to_int() ^
+        mk.unsafe_get(k & 3).to_int()).to_byte()
       }
-      _ => payload_raw
+      Bytes::from_array(out[:])
+    } else {
+      b""
     }
     // Control frames (RFC 6455 §5.5): Close(0x8), Ping(0x9), Pong(0xA).
-    if opcode == b'\x08' {
-      return WsRxEvent::Closed
-    } else if opcode == b'\x09' {
-      let pong = encode_rfc6455_server_frame(b'\x0A', payload[:])
-      ignore(tls_write_serialized(tls_conn, tx_lock, pong[:]))
-      continue
-    } else if opcode == b'\x0A' {
-      continue
+    if is_control {
+      if opcode == b'\x08' {
+        let close_f = encode_rfc6455_server_frame(b'\x08', b"\x03\xE8"[:])
+        ignore(tls_write_serialized(tls_conn, tx_lock, close_f[:]))
+        return WsRxEvent::Closed
+      } else if opcode == b'\x09' {
+        let pong = encode_rfc6455_server_frame(b'\x0A', payload[:])
+        ignore(tls_write_serialized(tls_conn, tx_lock, pong[:]))
+        continue
+      } else if opcode == b'\x0A' {
+        ignore(pong_q.try_put(()) catch { _ => false })
+        continue
+      } else {
+        // Unknown control opcode (0xB..0xF) -> protocol error.
+        let close_f = encode_rfc6455_server_frame(b'\x08', b"\x03\xEA"[:])
+        ignore(tls_write_serialized(tls_conn, tx_lock, close_f[:]))
+        return WsRxEvent::Closed
+      }
     }
     if !in_frag {
       if opcode != b'\x02' {
@@ -342,8 +513,14 @@ async fn tls_read_ws_message(
       }
       msg_kind = opcode
       in_frag = true
+      frag_count = 1
     } else if opcode != b'\x00' {
       return WsRxEvent::Closed
+    } else {
+      frag_count += 1
+      if frag_count > max_ws_fragments_per_msg {
+        return WsRxEvent::TooBig
+      }
     }
     if msg_buf.length() + payload.length() > max_ws_qmux_frame_bytes {
       return WsRxEvent::TooBig
@@ -368,31 +545,33 @@ async fn handle_tls_ws_conn(
   key_file : String,
 ) -> Unit {
   defer tcp.close()
-  let tls_opt = Some(
+  let tls_opt = @async.with_timeout_opt(5000, () => {
     @tls.Tls::server(
       tcp,
       private_key_file=key_file,
       private_key_type=PEM,
       certificate_file=cert_file,
       certificate_type=PEM,
-    ),
-  ) catch {
+    )
+  }) catch {
     _ => None
   }
   guard tls_opt is Some(tls_conn) else { return }
   defer tls_conn.close()
 
-  let head_opt = Some(tls_conn.read_until("\r\n\r\n")) catch { _ => None }
-  guard head_opt is Some(Some(head_str)) else { return }
-  if head_str.length() > 8192 {
-    ignore(
-      tls_conn.write(
-        b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"[:],
-      ) catch {
-        _ => ()
-      },
-    )
-    return
+  let (head_str, leftover_rx) = match tls_read_http1_head_bounded(tls_conn) {
+    HeadOk(h, rem) => (h, rem)
+    HeadTooLarge => {
+      ignore(
+        tls_conn.write(
+          b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"[:],
+        ) catch {
+          _ => ()
+        },
+      )
+      return
+    }
+    HeadClosed => return
   }
   guard parse_http1_head(head_str) is Some((meth, raw_path, hdrs)) else {
     ignore(
@@ -405,6 +584,16 @@ async fn handle_tls_ws_conn(
     return
   }
   let clean_path = strip_query_string(raw_path)
+  if has_unsafe_http_path(clean_path) {
+    ignore(
+      tls_conn.write(
+        b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"[:],
+      ) catch {
+        _ => ()
+      },
+    )
+    return
+  }
   let origin_opt = hdrs.get("origin")
   let cors_origin = ws_cors_allow_origin(rt.cfg, origin_opt)
 
@@ -465,7 +654,7 @@ async fn handle_tls_ws_conn(
     )
     return
   }
-  if rt.active_ws_conns >= max_ws_concurrent_conns {
+  if rt.draining || rt.active_ws_conns >= max_ws_concurrent_conns {
     ignore(
       tls_conn.write(
         b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"[:],
@@ -476,11 +665,23 @@ async fn handle_tls_ws_conn(
     return
   }
   let upg_ok = match hdrs.get("upgrade") {
-    Some(u) => u.to_lower() == "websocket"
+    Some(u) => header_contains_ci_token(u, "websocket")
+    None => false
+  }
+  let conn_ok = match hdrs.get("connection") {
+    Some(c) => header_contains_ci_token(c, "upgrade")
+    None => false
+  }
+  let ver_ok = match hdrs.get("sec-websocket-version") {
+    Some(v) => v == "13"
     None => false
   }
   let key_opt = hdrs.get("sec-websocket-key")
-  guard upg_ok && key_opt is Some(sec_key) else {
+  guard upg_ok &&
+    conn_ok &&
+    ver_ok &&
+    key_opt is Some(sec_key) &&
+    is_valid_rfc6455_ws_key(sec_key) else {
     ignore(
       tls_conn.write(
         b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"[:],
@@ -492,20 +693,25 @@ async fn handle_tls_ws_conn(
   }
   let accept_key = compute_ws_accept_key(sec_key)
 
-  let hs_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \{accept_key}\r\n\r\n"
-  let hs_ok = Some(tls_conn.write(@cluster.string_to_utf8_bytes(hs_resp)[:])) catch {
-    _ => None
-  }
-  guard hs_ok is Some(_) else { return }
-
+  // Reserve slot BEFORE async handshake write to prevent concurrent TOCTOU cap overflow.
   rt.active_ws_conns += 1
   defer {
     rt.active_ws_conns -= 1
   }
 
+  let hs_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \{accept_key}\r\n\r\n"
+  let hs_ok = @async.with_timeout_opt(3000, () => {
+    tls_conn.write(@cluster.string_to_utf8_bytes(hs_resp)[:])
+  }) catch {
+    _ => None
+  }
+  guard hs_ok is Some(_) else { return }
+
+  let rx : TlsBufferedRx = { conn: tls_conn, leftover: leftover_rx, off: 0, }
   let tx_lock = @async.Semaphore(1)
+  let pong_q : @async.Queue[Unit] = @async.Queue(kind=Blocking(1))
   let adapter : WsTransportAdapter = {
-    recv_ev: () => tls_read_ws_message(tls_conn, tx_lock),
+    recv_ev: () => tls_read_ws_message(rx, tls_conn, tx_lock, pong_q),
     send_binary: data => {
       let frame = encode_rfc6455_server_frame(b'\x02', data)
       tls_write_serialized(tls_conn, tx_lock, frame[:])
@@ -521,8 +727,13 @@ async fn handle_tls_ws_conn(
       ignore(tls_write_serialized(tls_conn, tx_lock, frame[:]))
     },
     ping: () => {
-      let frame = encode_rfc6455_server_frame(b'\x09', b""[:])
-      tls_write_serialized(tls_conn, tx_lock, frame[:])
+      ignore(pong_q.try_get() catch { _ => None })
+      let frame = encode_rfc6455_server_frame(b'\x09', b"lunacast"[:])
+      if !tls_write_serialized(tls_conn, tx_lock, frame[:]) {
+        return false
+      }
+      let got_pong = queue_get_timeout(pong_q, 5000)
+      got_pong is Some(_)
     },
     close: () => tls_conn.close(),
   }

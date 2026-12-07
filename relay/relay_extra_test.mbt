@@ -1065,3 +1065,71 @@ test "Phase 7: rebind_subscription_track enforces same-namespace confinement and
   assert_true(saw_sub_180)
   assert_eq(eng.subscription_track(sub_peer, 1UL), Some(tr_180))
 }
+
+///|
+test "Security regression: reject empty/reserved namespace, block cross-peer publisher hijack, and enforce mute on FETCH" {
+  let eng = @relay.RelayEngine::new()
+  let pub1 = eng.add_peer().unwrap()
+  let pub2 = eng.add_peer().unwrap()
+  let sub1 = eng.add_peer().unwrap()
+  let internal_p = eng.add_peer(is_internal=true).unwrap()
+
+  // 1. External peer MUST NOT publish empty namespace or reserved `lunacast/v1/*` namespace.
+  assert_false(eng.publish_namespace(pub1, { parts: [], }, _ => ()))
+  assert_false(
+    eng.publish_namespace(
+      pub1,
+      { parts: [b"lunacast", b"v1", b"room", b"r1"], },
+      _ => (),
+    ),
+  )
+  // Internal peer is explicitly permitted to publish system catalog namespaces.
+  assert_true(
+    eng.publish_namespace(
+      internal_p,
+      { parts: [b"lunacast", b"v1", b"room", b"r1"], },
+      _ => (),
+    ),
+  )
+
+  // 2. Cross-peer `register_publisher` MUST NOT hijack an active publisher when `allow_replace=false`.
+  let tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"sec", b"alice"], },
+    name: b"audio",
+  }
+  assert_true(
+    eng.register_publisher(pub1, tr, 10UL, allow_replace=false) is Some(_),
+  )
+  assert_eq(eng.register_publisher(pub2, tr, 20UL, allow_replace=false), None)
+  // Same publisher MAY refresh its own binding.
+  assert_true(
+    eng.register_publisher(pub1, tr, 11UL, allow_replace=false) is Some(_),
+  )
+
+  // 3. Muting a track MUST block `handle_fetch` immediately and appear in `export_muted_tracks`.
+  assert_eq(
+    eng.on_object_chunk(
+      pub1,
+      mk_chunk(11UL, 1UL, 0UL, 0UL, b"", b"cached-audio"),
+      100UL,
+    ),
+    0,
+  )
+  let all_flt : @wire.LocationFilter = {
+    filter_type: @wire.loc_filter_absolute_start,
+    start_group: 0UL,
+    start_object: 0UL,
+    end_group_delta: 0UL,
+    end_object: 0UL,
+  }
+  // Before muting, FETCH succeeds.
+  let f_ok = eng.handle_fetch(sub1, 1UL, tr, all_flt, Buffer())
+  assert_true(f_ok is @relay.ServedFromCache(..))
+  eng.set_track_muted(tr, true)
+  assert_true(eng.export_muted_tracks().contains(tr))
+  let f_muted = eng.handle_fetch(sub1, 2UL, tr, all_flt, Buffer())
+  match f_muted {
+    @relay.Error(code~, ..) => assert_eq(code, @wire.req_err_unauthorized)
+    _ => fail("expected Error(unauthorized) for muted track")
+  }
+}

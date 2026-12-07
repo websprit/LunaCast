@@ -57,6 +57,8 @@ pub fn lunacast_in_push_u32(UInt32, Int32) -> Unit
 
 pub fn lunacast_in_reset() -> Unit
 
+pub fn lunacast_out_clear() -> Unit
+
 pub fn lunacast_out_len() -> Int32
 
 pub fn lunacast_out_read_byte(Int32) -> Int32

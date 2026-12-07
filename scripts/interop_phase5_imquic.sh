@@ -104,7 +104,7 @@ wait_health() {
 }
 
 echo "[1/3] Running moq-interop-runner (7 Raw QUIC + 7 WebTransport cases)..."
-"$LUNACAST_BIN" --role=standalone --workers=1 --listen="127.0.0.1:${Q1}" --admin-http="127.0.0.1:${A1}" >"$LOG_DIR/interop.log" 2>&1 &
+"$LUNACAST_BIN" --role=standalone --workers=1 --allow-unauthenticated=true --listen="127.0.0.1:${Q1}" --admin-http="127.0.0.1:${A1}" >"$LOG_DIR/interop.log" 2>&1 &
 SRV_PID=$!
 wait_health "$A1"
 
@@ -119,7 +119,7 @@ echo "$WT_TAP"
 stop_srv
 
 echo "[2/3] Running live media forwarding (Subgroup+Props, Datagram, WebTransport->RawQUIC)..."
-"$LUNACAST_BIN" --role=standalone --workers=1 --listen="127.0.0.1:${Q2}" --admin-http="127.0.0.1:${A2}" >"$LOG_DIR/media.log" 2>&1 &
+"$LUNACAST_BIN" --role=standalone --workers=1 --allow-unauthenticated=true --listen="127.0.0.1:${Q2}" --admin-http="127.0.0.1:${A2}" >"$LOG_DIR/media.log" 2>&1 &
 SRV_PID=$!
 wait_health "$A2"
 
@@ -159,7 +159,7 @@ PY
 stop_srv
 
 echo "[3/3] Running 4-Worker multi-process cascade with imquic Pub/Sub..."
-"$LUNACAST_BIN" --role=standalone --workers=4 --dispatch=pure --listen="127.0.0.1:${Q3}" --admin-http="127.0.0.1:${A3}" >"$LOG_DIR/multi4w.log" 2>&1 &
+"$LUNACAST_BIN" --role=standalone --workers=4 --dispatch=pure --allow-unauthenticated=true --listen="127.0.0.1:${Q3}" --admin-http="127.0.0.1:${A3}" >"$LOG_DIR/multi4w.log" 2>&1 &
 SRV_PID=$!
 wait_health "$A3"
 

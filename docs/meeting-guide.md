@@ -107,9 +107,9 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 | `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` | Camera Simulcast / single-layer preset |
 | `codec` | `h264` \| `h265` | Video codec preference (`h265` probes HW support and falls back to H.264) |
 | `rate` | `0` (or `500000`) | Optional receiver bitrate cap in bps (`0` = uncapped) |
-| `wt` | `https://host:4433/moq` | Override WebTransport URL |
-| `admin` | `https://host:8443` | Override `/certificate.sha256` & `/ws` base URL |
-| `code` | `my-room-secret` | Pre-fill Room Access Code when required by server |
+| `wt` | `https://host:4433/moq` | Dev override for WebTransport URL (auto-minted same-origin JWTs are blocked from being sent to untrusted external hosts) |
+| `admin` | `https://host:8443` | Dev override for `/certificate.sha256` & `/ws` base URL (same untrusted-host JWT exfiltration guard applies) |
+| `code` | `my-room-secret` | Pre-fill Room Access Code when required by server (stripped from the URL bar immediately via `history.replaceState`) |
 
 ### 3.4 Built-In Smoke Test & Headless Chrome E2E
 
@@ -144,10 +144,12 @@ lunacast \
   --auto-room-catalog=true \
   --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret \
   --cert-seed-file=/var/run/lunacast/secrets/cert-seed \
-  --admin-token-file=/var/run/lunacast/secrets/admin-token
+  --admin-token-file=/var/run/lunacast/secrets/admin-token \
+  --auth-jwt-secret-file=/var/run/lunacast/secrets/auth-jwt-secret
 ```
 
-**Strict Control-Plane Isolation**:
+**Strict Control-Plane Isolation & Secure Defaults**:
+- **Fail-Closed Auth & Debug HTTP**: `lunacast` requires a valid JWT key (`--auth-jwt-secret-file` / `LUNACAST_AUTH_JWT_SECRET` / `LUNACAST_AUTH_JWT_ED25519_PUB`) by default and refuses unauthenticated startup unless `--allow-unauthenticated=true` is explicitly passed for local dev. `--enable-debug-http` defaults to `false` (`/announced` and `/fetch/*` stay disabled).
 - The public `--ws-listen` port (`8443/tcp`) exposes **only** `GET /ws` (RFC 6455 `QMUX-v1`) and public read-only `GET/HEAD/OPTIONS /certificate.sha256` (with CORS headers).
 - `/metrics`, `/drain`, `/rooms/*`, `/healthz`, `/readyz`, and `/livez` return **`404`** on `--ws-listen` and stay strictly isolated on `--admin-http` (`127.0.0.1:8080`).
 
@@ -245,9 +247,11 @@ kubectl -n lunacast create secret tls lunacast-tls \
 
 # 3. Review deploy/k8s/configmap.yaml (LUNACAST_ALLOWED_ORIGINS, LUNACAST_PUBLIC_URI, etc.)
 #    and update the container image in daemonset.yaml (or statefulset.yaml) if using a custom registry.
-#    Note: daemonset.yaml / statefulset.yaml expose plaintext WS on 8443 by default (for external TLS proxy);
-#    to terminate native WSS/HTTPS directly on 8443, mount `lunacast-tls` at `/var/run/lunacast/tls`
-#    and add `--tls-cert-file=/var/run/lunacast/tls/tls.crt` & `--tls-key-file=/var/run/lunacast/tls/tls.key`.
+#    Note: daemonset.yaml / statefulset.yaml bind `--ws-listen=127.0.0.1:8443` (loopback-only) by default
+#    so plaintext WS is never exposed publicly without TLS (for sidecar/reverse-proxy TLS termination).
+#    To terminate native WSS/HTTPS directly on 8443, switch to `--ws-listen=0.0.0.0:8443`, mount `lunacast-tls`
+#    at `/var/run/lunacast/tls`, and add `--tls-cert-file=/var/run/lunacast/tls/tls.crt` & `--tls-key-file=/var/run/lunacast/tls/tls.key`.
+#    Because authentication is fail-closed by default, ensure `auth-jwt-secret` (or Ed25519 pubkey) is populated in `lunacast-secrets`.
 kubectl apply -k deploy/k8s/
 
 # 4. Verify readiness and (when native TLS flags are mounted) WSS TLS isolation
@@ -274,8 +278,9 @@ sudo cp deploy/systemd/lunacast.env.example /etc/lunacast/lunacast.env
 sudo chmod 0600 /etc/lunacast/lunacast.env   # Fill in LUNACAST_* secret files/vars
 sudo cp deploy/systemd/lunacast.service /etc/systemd/system/
 # Edit /etc/systemd/system/lunacast.service ExecStart for your topology:
-#   - Set --cluster=standalone (single-node) or your real --cluster-endpoints (etcd)
-#   - Add --auto-room-catalog=true, --enable-debug-http=false, and --allowed-origins=https://meet.example.com
+#   - Set --cluster=standalone (single-node) or your real https:// --cluster-endpoints (etcd)
+#   - `--auto-room-catalog=true` and `--enable-debug-http=false` are pre-set; configure `--allowed-origins=https://meet.example.com`
+#   - Ensure a JWT key is provided in /etc/lunacast/lunacast.env (startup is fail-closed without JWT unless --allow-unauthenticated=true)
 #   - For native WSS fallback, add --ws-listen=0.0.0.0:8443 --tls-cert-file=... --tls-key-file=...
 sudo systemctl daemon-reload
 sudo systemctl enable --now lunacast

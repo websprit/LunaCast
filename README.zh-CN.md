@@ -79,6 +79,10 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
   --auto-room-catalog=true
 ```
 
+> **安全默认策略（Fail-Closed）**：
+> - **默认强制鉴权**：未配置有效 JWT 验签密钥（`LUNACAST_AUTH_JWT_SECRET` / `--auth-jwt-secret-file` ≥ 16 字节，或 32 字节 Hex `LUNACAST_AUTH_JWT_ED25519_PUB`）时，`lunacast` 会直接拒绝启动；仅本地开发联调或基准压测时，可显式传入 `--allow-unauthenticated=true`（或 `LUNACAST_ALLOW_UNAUTHENTICATED=true`）放行无鉴权模式。
+> - **默认关闭调试 HTTP**：`--enable-debug-http` 默认为 `false`（关闭 `/announced` 与 `/fetch/*` 调试接口），仅在本地排查轨道状态时按需开启 `--enable-debug-http=true`。
+
 ---
 
 ## 架构总览
@@ -109,7 +113,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 | 稳态 Subgroup 转发热路径堆分配 | **`0` 次 `moonbit_malloc`**（`#valtype` + 环形槽位复用） | `0` |
 | 单活跃连接常驻内存增量（OS RSS） | **`5.87 KiB`**（L4）/ **`16.32 KiB`**（Sans-I/O）/ **`59.84 KiB`**（真实 UDP QUIC） | `< 64 KiB` |
 | 单核加密 UDP 回环吞吐 | **中位 `358.2 Mbps` / 峰值 `392.0 Mbps`**（`ChaCha20-Poly1305` `1.12 Gbps`） | `>= 350 Mbps` |
-| 零宿主导入 `wasm-gc` 浏览器 SDK 体积 | **`241,558 B`（约 236 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 |
+| 零宿主导入 `wasm-gc` 浏览器 SDK 体积 | **`242,298 B`（约 237 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 |
 
 > 完整微基准测试、4-Worker K8s + 6 实例 Chrome 视频会议压测数据、性能优化架构与生产调优建议见 [docs/performance.zh-CN.md](./docs/performance.zh-CN.md)。
 

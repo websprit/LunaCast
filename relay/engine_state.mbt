@@ -464,7 +464,7 @@ pub struct RelayEngine {
   priv ns_tracks : Map[Bytes, Array[TrackId]]
   priv ns_trie : NamespaceTrie
   priv sub_tracks : Array[SubTracksEntry]
-  priv muted_tracks : Map[Bytes, Bool]
+  priv muted_tracks : Map[Bytes, @wire.FullTrackName]
   priv mut total_objects_in : UInt64
   priv mut total_bytes_in : UInt64
   priv mut total_objects_fanned_out : UInt64
@@ -820,10 +820,13 @@ fn RelayEngine::find_upstream_publisher(
   track_ns : @wire.TrackNamespace,
   exclude_peer : PeerId,
 ) -> PeerId {
+  let require_internal = is_system_lunacast_namespace(track_ns)
   let pubs = self.ns_trie.match_publishers(track_ns)
   for i = 0; i < pubs.length(); i = i + 1 {
-    if pubs[i] != exclude_peer && self.peers.contains(pubs[i].key) {
-      return pubs[i]
+    if pubs[i] != exclude_peer && self.peers.get(pubs[i].key) is Some(ps) {
+      if !require_internal || ps.is_internal {
+        return pubs[i]
+      }
     }
   }
   PeerId::invalid()

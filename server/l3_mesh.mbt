@@ -113,10 +113,18 @@ async fn build_directory(
       } else {
         cfg.cluster_endpoints
       }
+      let dir_sec = @cluster.derive_subkey(
+        cfg.cluster_secret[:],
+        b"lunacast-dir-kv-v1"[:],
+      )
       (
         (
-          @cluster.EtcdDirectory::new(local_node=cfg.node_id, endpoints=eps) :
-          &@cluster.ClusterDirectory),
+          @cluster.EtcdDirectory::new(
+            local_node=cfg.node_id,
+            endpoints=eps,
+            bearer_token=cfg.etcd_token,
+            auth_secret=dir_sec,
+          ) : &@cluster.ClusterDirectory),
         None,
       )
     }
@@ -126,6 +134,10 @@ async fn build_directory(
       } else {
         cfg.cluster_endpoints[0]
       }
+      let dir_sec = @cluster.derive_subkey(
+        cfg.cluster_secret[:],
+        b"lunacast-dir-kv-v1"[:],
+      )
       (
         (
           @cluster.RedisDirectory::new(
@@ -133,6 +145,7 @@ async fn build_directory(
             endpoint=ep,
             username=cfg.redis_username,
             password=cfg.redis_password,
+            auth_secret=dir_sec,
           ) : &@cluster.ClusterDirectory),
         None,
       )
@@ -225,6 +238,41 @@ async fn WorkerRuntime::run_directory_sync_loop(
           self.cfg.worker_slot.to_uint(),
           line[:],
         )
+      }
+      if self.cfg.worker_slot == b'\x00' {
+        // Replay active track mutes & subject revocations so restarted siblings cannot lose policy!
+        for muted_tr in self.relay.export_muted_tracks() {
+          if (Some(@cascade.encode_track_name_body(muted_tr)) catch {
+              _ => None
+            })
+            is Some(tb) {
+            let mb = Buffer(capacity=1 + tb.length())
+            mb.write_byte(b'\x01')
+            mb.write_bytesview(tb[:])
+            self.send_l2_ctrl_frame(
+              sib_addr,
+              @cascade.loop_op_track_mute,
+              0U,
+              mb.to_bytes()[:],
+            )
+          }
+        }
+        for rev_entry in self.auth.export_subject_revocations() {
+          let (uid, min_gen) = rev_entry
+          let ub = @cluster.string_to_utf8_bytes(uid)
+          let rb = Buffer(capacity=8 + ub.length())
+          let gu = min_gen.reinterpret_as_uint64()
+          for k = 7; k >= 0; k = k - 1 {
+            rb.write_byte(((gu >> (k * 8)) & 0xFFUL).to_byte())
+          }
+          rb.write_bytesview(ub[:])
+          self.send_l2_ctrl_frame(
+            sib_addr,
+            @cascade.loop_op_auth_revoke,
+            0U,
+            rb.to_bytes()[:],
+          )
+        }
       }
     }
     while (self.pending_room_syncs.try_get() catch { _ => None })

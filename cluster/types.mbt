@@ -99,14 +99,14 @@ pub(all) enum ClusterDelta {
 }
 
 ///|
-/// Constant-time byte comparison mitigating timing side channels on HMAC tags.
+/// Constant-time byte comparison mitigating timing and length side channels on secrets & MAC tags.
+/// Compares fixed-length SHA-256 digests so mismatched lengths do not early-return on length alone.
 pub fn ct_bytes_eq(a : BytesView, b : BytesView) -> Bool {
-  if a.length() != b.length() {
-    return false
-  }
-  let mut diff : UInt32 = 0U
-  for i = 0; i < a.length(); i = i + 1 {
-    diff = diff | (a.unsafe_get(i).to_uint() ^ b.unsafe_get(i).to_uint())
+  let da = @sha2.hash(a, kind=Sha256)
+  let db = @sha2.hash(b, kind=Sha256)
+  let mut diff : UInt32 = (a.length() ^ b.length()).reinterpret_as_uint()
+  for i = 0; i < 32; i = i + 1 {
+    diff = diff | (da.unsafe_get(i).to_uint() ^ db.unsafe_get(i).to_uint())
   }
   diff == 0U
 }
@@ -501,7 +501,74 @@ pub fn decode_utf8_strict(v : BytesView) -> String raise ClusterError {
 }
 
 ///|
+/// Validate that a cluster node's advertised `public_uri` (used in `GOAWAY`) is either empty or
+/// uses an allowed MOQT/WebTransport scheme (`moqt://` or `https://`) with printable ASCII only.
+pub fn is_valid_cluster_public_uri(uri : String) -> Bool {
+  if uri.is_empty() {
+    return true
+  }
+  let raw = string_to_utf8_bytes(uri)
+  if raw.length() > max_uri_bytes {
+    return false
+  }
+  if !(uri.has_prefix("moqt://") || uri.has_prefix("https://")) {
+    return false
+  }
+  for i = 0; i < raw.length(); i = i + 1 {
+    let b = raw.unsafe_get(i).to_int()
+    if b <= 0x20 || b >= 0x7F {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Seal a binary directory KV record with a 32-byte HMAC-SHA256 integrity envelope (`"LM" || body || mac`)
+/// when `auth_secret.length() >= 16`, preventing unauthorized KV tampering / route poisoning.
+pub fn seal_directory_value(auth_secret : BytesView, raw : BytesView) -> Bytes {
+  if auth_secret.length() < 16 {
+    return raw.to_owned()
+  }
+  let buf = Buffer(capacity=2 + raw.length() + 32)
+  buf.write_byte(b'L')
+  buf.write_byte(b'M')
+  buf.write_bytesview(raw)
+  let tag = hmac_sha256(auth_secret, raw)
+  buf.write_bytesview(tag[:])
+  buf.to_bytes()
+}
+
+///|
+/// Open and authenticate a directory KV record sealed by `seal_directory_value`.
+/// When `auth_secret.length() >= 16`, unsigned or tampered records are strictly rejected (`None`).
+pub fn open_directory_value(
+  auth_secret : BytesView,
+  wire : BytesView,
+) -> Bytes? {
+  if auth_secret.length() < 16 {
+    return Some(wire.to_owned())
+  }
+  if wire.length() < 34 ||
+    wire.unsafe_get(0) != b'L' ||
+    wire.unsafe_get(1) != b'M' {
+    return None
+  }
+  let body_end = wire.length() - 32
+  let body = wire[2:body_end]
+  let rx_tag = wire[body_end:]
+  let expected = hmac_sha256(auth_secret, body)
+  if !ct_bytes_eq(rx_tag, expected[:]) {
+    return None
+  }
+  Some(body.to_owned())
+}
+
+///|
 pub fn encode_node_record(rec : NodeRecord) -> Bytes raise ClusterError {
+  if !is_valid_cluster_public_uri(rec.public_uri) {
+    raise InvalidConfig("NodeRecord public_uri must use moqt:// or https://")
+  }
   let pub_b = string_to_utf8_bytes(rec.public_uri)
   let mesh_b = string_to_utf8_bytes(rec.mesh_addr)
   if pub_b.length() > max_uri_bytes || mesh_b.length() > max_uri_bytes {
@@ -541,6 +608,9 @@ pub fn decode_node_record(raw : BytesView) -> NodeRecord raise ClusterError {
     raise WireMalformed("NodeRecord public_uri length out of bounds")
   }
   let public_uri = decode_utf8_strict(raw[24:24 + pub_len])
+  if !is_valid_cluster_public_uri(public_uri) {
+    raise WireMalformed("NodeRecord public_uri uses forbidden scheme or chars")
+  }
   let mesh_off = 24 + pub_len
   let mesh_len = read_u16_be(raw, mesh_off).to_int()
   if mesh_len > max_uri_bytes || mesh_off + 2 + mesh_len != raw.length() {
@@ -560,8 +630,9 @@ pub fn decode_node_record(raw : BytesView) -> NodeRecord raise ClusterError {
 
 ///|
 pub fn encode_route_origin(rt : RouteOrigin) -> Bytes raise ClusterError {
-  if rt.namespace_prefix.parts.length() > 32 {
-    raise InvalidConfig("TrackNamespace exceeds 32 parts")
+  if rt.namespace_prefix.parts.is_empty() ||
+    rt.namespace_prefix.parts.length() > 32 {
+    raise InvalidConfig("TrackNamespace must have 1..32 parts")
   }
   let buf = Buffer(capacity=64)
   write_u16_be(buf, record_magic_route)
@@ -594,8 +665,8 @@ pub fn decode_route_origin(raw : BytesView) -> RouteOrigin raise ClusterError {
   let origin_node = read_u16_be(raw, 2)
   let hop_count = raw.unsafe_get(4)
   let part_cnt = raw.unsafe_get(5).to_int()
-  if part_cnt > 32 {
-    raise WireMalformed("RouteOrigin namespace exceeds 32 tuples")
+  if part_cnt <= 0 || part_cnt > 32 {
+    raise WireMalformed("RouteOrigin namespace must have 1..32 tuples")
   }
   let revision = read_u64_be(raw, 6)
   let lease_until_ms = read_u64_be(raw, 14)

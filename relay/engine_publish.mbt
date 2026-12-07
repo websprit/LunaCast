@@ -4,6 +4,11 @@ fn is_forbidden_relay_namespace(ns : @wire.TrackNamespace) -> Bool {
 }
 
 ///|
+fn is_system_lunacast_namespace(ns : @wire.TrackNamespace) -> Bool {
+  ns.parts.length() >= 2 && ns.parts[0] == b"lunacast" && ns.parts[1] == b"v1"
+}
+
+///|
 /// Filter `SUBSCRIBE_TRACKS` parameters forwarded on derived `PUBLISH` messages (§3.5.2).
 fn filter_subscribe_tracks_publish_params(
   params : Array[@wire.MessageParam],
@@ -66,6 +71,10 @@ pub fn RelayEngine::publish_namespace(
     return false
   }
   guard self.peers.get(peer.key) is Some(p) else { return false }
+  if !p.is_internal &&
+    (prefix.parts.is_empty() || is_system_lunacast_namespace(prefix)) {
+    return false
+  }
   if p.ns_entries >= self.config.max_namespaces_per_peer {
     return false
   }
@@ -115,6 +124,10 @@ pub fn RelayEngine::subscribe_namespace(
     return false
   }
   guard self.peers.get(peer.key) is Some(p) else { return false }
+  if !p.is_internal &&
+    (prefix.parts.is_empty() || is_system_lunacast_namespace(prefix)) {
+    return false
+  }
   if p.ns_entries >= self.config.max_namespaces_per_peer {
     return false
   }
@@ -297,6 +310,7 @@ pub fn RelayEngine::register_publisher(
   cache_mode? : CacheMode,
   cache_cap_bytes? : Int32,
   now_ms~ : UInt64 = 0UL,
+  allow_replace~ : Bool = true,
   on_downstream~ : (DownstreamControl) -> Unit = fn(_) { () },
 ) -> TrackId? {
   if is_forbidden_relay_namespace(track.track_ns) {
@@ -307,6 +321,9 @@ pub fn RelayEngine::register_publisher(
     return None
   }
   guard self.peers.get(peer.key) is Some(pub_state) else { return None }
+  if !pub_state.is_internal && is_system_lunacast_namespace(track.track_ns) {
+    return None
+  }
   let mut eff_cache_mode = cache_mode
   if eff_cache_mode is None {
     for p in track_properties {
@@ -343,6 +360,14 @@ pub fn RelayEngine::register_publisher(
   guard self.tracks.get(tid.key) is Some(hub) else { return None }
   let was_bound = hub.publisher_bound
   let old_pub = hub.publisher_peer
+  if !allow_replace &&
+    was_bound &&
+    old_pub.is_valid() &&
+    old_pub != peer &&
+    self.peers.contains(old_pub.key) {
+    pub_state.unbind_rx_alias(rx_alias)
+    return None
+  }
   // Detach stale rx_alias entries on any displaced publisher peer so it cannot linger.
   if was_bound &&
     old_pub.is_valid() &&

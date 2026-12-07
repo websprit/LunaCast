@@ -42,9 +42,15 @@ pub fn hash_namespace(@wire.TrackNamespace) -> UInt64
 
 pub fn hmac_sha256(BytesView, BytesView) -> Bytes
 
+pub fn is_valid_cluster_public_uri(String) -> Bool
+
 pub fn namespace_is_prefix(@wire.TrackNamespace, @wire.TrackNamespace) -> Bool
 
+pub fn open_directory_value(BytesView, BytesView) -> Bytes?
+
 pub fn route_kv_suffix(@wire.TrackNamespace, UInt16) -> String
+
+pub fn seal_directory_value(BytesView, BytesView) -> Bytes
 
 pub fn select_migration_target(ArrayView[NodeRecord], UInt16, UInt64, UInt64) -> String?
 
@@ -93,7 +99,7 @@ pub fn ClusterStateStore::upsert_route(Self, RouteOrigin) -> Bool raise ClusterE
 pub struct EtcdDirectory {
   // private fields
 }
-pub fn EtcdDirectory::new(local_node~ : UInt16, endpoints~ : Array[String], prefix? : String) -> Self raise ClusterError
+pub fn EtcdDirectory::new(local_node~ : UInt16, endpoints~ : Array[String], prefix? : String, bearer_token? : String, auth_secret? : Bytes) -> Self raise ClusterError
 pub impl ClusterDirectory for EtcdDirectory
 
 #derive(Eq, @debug.Debug)
@@ -120,7 +126,7 @@ pub struct RedisDirectory {
   // private fields
 }
 pub fn RedisDirectory::close(Self) -> Unit
-pub fn RedisDirectory::new(local_node~ : UInt16, endpoint~ : String, prefix? : String, username? : String, password? : String) -> Self raise ClusterError
+pub fn RedisDirectory::new(local_node~ : UInt16, endpoint~ : String, prefix? : String, username? : String, password? : String, auth_secret? : Bytes) -> Self raise ClusterError
 pub impl ClusterDirectory for RedisDirectory
 
 #derive(Eq, @debug.Debug)

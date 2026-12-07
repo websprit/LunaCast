@@ -6,6 +6,8 @@
 pub struct EtcdDirectory {
   priv endpoints : Array[String]
   priv prefix : String
+  priv bearer_token : String
+  priv auth_secret : Bytes
   priv store : ClusterStateStore
   priv mut active_ep_idx : Int32
   priv mut lease_id : String
@@ -18,6 +20,8 @@ pub fn EtcdDirectory::new(
   local_node~ : UInt16,
   endpoints~ : Array[String],
   prefix~ : String = "/lunacast/v1/",
+  bearer_token~ : String = "",
+  auth_secret~ : Bytes = b"",
 ) -> EtcdDirectory raise ClusterError {
   if endpoints.is_empty() {
     raise InvalidConfig("EtcdDirectory requires at least one HTTP endpoint")
@@ -42,6 +46,8 @@ pub fn EtcdDirectory::new(
   {
     endpoints: clean_eps,
     prefix: norm_prefix,
+    bearer_token,
+    auth_secret,
     store: ClusterStateStore::new(local_node~),
     active_ep_idx: 0,
     lease_id: "",
@@ -120,6 +126,9 @@ async fn EtcdDirectory::post_json(
   let headers : Map[@http.CaseInsensitiveString, String] = Map([
     (@http.CaseInsensitiveString("content-type"), "application/json"),
   ])
+  if !self.bearer_token.is_empty() {
+    headers[@http.CaseInsensitiveString("authorization")] = "Bearer \{self.bearer_token}"
+  }
   for attempt = 0; attempt < n; attempt = attempt + 1 {
     let idx = (self.active_ep_idx + attempt) % n
     let url = "\{self.endpoints[idx]}\{path}"
@@ -258,7 +267,8 @@ pub impl ClusterDirectory for EtcdDirectory with fn register_or_renew_node(
     ""
   }
   let key = "\{self.prefix}nodes/\{rec.node_id}"
-  self.kv_put(key, encode_node_record(stamped), lease)
+  let encoded = encode_node_record(stamped)
+  self.kv_put(key, seal_directory_value(self.auth_secret[:], encoded[:]), lease)
   let local_exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
   ignore(self.store.upsert_node({ ..stamped, lease_until_ms: local_exp, }))
 }
@@ -277,7 +287,12 @@ pub impl ClusterDirectory for EtcdDirectory with fn mark_node_draining(
     lease_until_ms: 0UL,
   }
   let key = "\{self.prefix}nodes/\{node_id}"
-  self.kv_put(key, encode_node_record(updated), self.lease_id)
+  let encoded = encode_node_record(updated)
+  self.kv_put(
+    key,
+    seal_directory_value(self.auth_secret[:], encoded[:]),
+    self.lease_id,
+  )
   ignore(
     self.store.upsert_node({ ..updated, lease_until_ms: cur.lease_until_ms, }),
   )
@@ -335,9 +350,10 @@ pub impl ClusterDirectory for EtcdDirectory with fn publish_route(
     ""
   }
   let suffix = route_kv_suffix(rt.namespace_prefix, rt.origin_node)
+  let encoded = encode_route_origin(stamped)
   self.kv_put(
     "\{self.prefix}routes/\{suffix}",
-    encode_route_origin(stamped),
+    seal_directory_value(self.auth_secret[:], encoded[:]),
     lease,
   )
   let local_exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
@@ -415,7 +431,11 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
             let kstr_opt = Some(decode_utf8_strict(kraw[:])) catch { _ => None }
             guard kstr_opt is Some(kstr) else { continue }
             if kstr.has_prefix(nodes_pfx) {
-              if (Some(decode_node_record(vraw[:])) catch { _ => None })
+              guard open_directory_value(self.auth_secret[:], vraw[:])
+                is Some(verified) else {
+                continue
+              }
+              if (Some(decode_node_record(verified[:])) catch { _ => None })
                 is Some(nd) {
                 let bounded_nd = if nd.lease_until_ms == 0UL {
                   { ..nd, lease_until_ms: obs_exp, }
@@ -425,7 +445,11 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
                 remote_nodes.push(bounded_nd)
               }
             } else if kstr.has_prefix(routes_pfx) {
-              if (Some(decode_route_origin(vraw[:])) catch { _ => None })
+              guard open_directory_value(self.auth_secret[:], vraw[:])
+                is Some(verified) else {
+                continue
+              }
+              if (Some(decode_route_origin(verified[:])) catch { _ => None })
                 is Some(rt) {
                 let bounded_rt = if rt.lease_until_ms == 0UL {
                   { ..rt, lease_until_ms: obs_exp, }

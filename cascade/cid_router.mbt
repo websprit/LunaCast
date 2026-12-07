@@ -379,6 +379,7 @@ pub async fn PureCidRouter::run(
           @driver.decode_udp_proxy_envelope(
             view,
             auth_key=self.proxy_auth_key[:],
+            dir_tag=b"w2r"[:],
           ) {
           Some((cli_addr, raw_pkt)) => {
             pub_sock.sendto(raw_pkt, cli_addr) catch {
@@ -410,6 +411,7 @@ pub async fn PureCidRouter::run(
           cli_addr,
           view,
           auth_key=self.proxy_auth_key[:],
+          dir_tag=b"r2w"[:],
         )
         ret_sock.sendto(env, worker_addr) catch {
           _ => ()

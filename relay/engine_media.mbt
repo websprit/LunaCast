@@ -548,6 +548,9 @@ pub fn RelayEngine::handle_fetch(
   guard self.tracks.get(tid.key) is Some(hub) else {
     return Error(code=@wire.req_err_internal_error, reason="missing track hub")
   }
+  if hub.muted {
+    return Error(code=@wire.req_err_unauthorized, reason="track is muted")
+  }
   let has_upstream = hub.publisher_peer.is_valid() && hub.publisher_peer != peer
   if hub.cache.mode() == Disabled && has_upstream {
     return CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)

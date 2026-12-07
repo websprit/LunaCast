@@ -97,25 +97,16 @@ async fn verify_ws_origin_allowed(
   req : @http.Request,
   conn : @http.ServerConnection,
 ) -> Bool {
-  if cfg.allowed_origins.is_empty() {
-    return true
-  }
-  let origin_ok = match req.headers.get(@http.CaseInsensitiveString("origin")) {
-    Some(orig) => {
-      let mut hit = false
-      for allow in cfg.allowed_origins {
-        if allow == "*" || allow == orig {
-          hit = true
-          break
-        }
-      }
-      hit
-    }
-    None => !cfg.require_origin
-  }
+  let origin_opt = req.headers.get(@http.CaseInsensitiveString("origin"))
+  let origin_ok = verify_origin_policy(
+    cfg.allowed_origins,
+    cfg.require_origin,
+    origin_opt,
+  )
   if !origin_ok {
     let hdrs : Map[@http.CaseInsensitiveString, String] = Map([
       (@http.CaseInsensitiveString("content-type"), "application/json"),
+      (@http.CaseInsensitiveString("connection"), "close"),
     ])
     conn.send_response(403, "Forbidden", extra_headers=hdrs)
     conn.write(json_err("websocket origin not allowed"))

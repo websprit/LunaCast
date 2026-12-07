@@ -274,6 +274,9 @@ export class WasmLunaModule {
       }
       off += take;
     }
+    if (typeof this.e.lunacast_out_clear === "function") {
+      this.e.lunacast_out_clear();
+    }
     return out;
   }
 
@@ -393,7 +396,11 @@ export class WasmLunaClient {
       audioLevelDbov !== null && audioLevelDbov !== undefined ? audioLevelDbov & 0xff : 0,
     );
     if (len < 0) throw new Error("lunacast_client_publish_loc_frame failed");
-    return returnWire ? this.mod.readOut() : null;
+    if (returnWire) return this.mod.readOut();
+    if (typeof this.mod.e.lunacast_out_clear === "function") {
+      this.mod.e.lunacast_out_clear();
+    }
+    return null;
   }
 
   /** Plan A zero-copy TX: encodes ONLY the ~22B MOQT Subgroup + LOC-05 header in Wasm. */

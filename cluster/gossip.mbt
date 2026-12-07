@@ -30,7 +30,13 @@ let gossip_max_body_bytes : Int32 = 6000
 let gossip_max_relative_ttl_ms : UInt64 = 3_600_000UL
 
 ///|
-let gossip_hdr_bytes : Int32 = 15
+let gossip_hdr_bytes : Int32 = 23
+
+///|
+let gossip_max_clock_skew_ms : Int64 = 30_000L
+
+///|
+let gossip_pull_cooldown_ms : Int64 = 1_000L
 
 ///|
 /// RFC 6479-style 64-packet sliding anti-replay window tolerating UDP packet reordering while
@@ -84,6 +90,8 @@ pub struct StaticGossipDirectory {
   priv rx_scratch : FixedArray[Byte]
   /// Bounded per-sender 64-packet sliding sequence tracker preventing packet replay attacks.
   priv sender_seqs : Map[UInt16, SeqWindow]
+  /// Per-sender cooldown timestamps throttling `op=0x05` anti-entropy replies against UDP amplification.
+  priv last_pull_reply_ms : Map[UInt16, Int64]
   priv mut tx_seq : UInt64
   priv mut auth_failures : UInt64
   priv mut replay_drops : UInt64
@@ -124,6 +132,7 @@ pub async fn StaticGossipDirectory::bind(
     store: ClusterStateStore::new(local_node~),
     rx_scratch: FixedArray::make(8192, b'\x00'),
     sender_seqs: Map([]),
+    last_pull_reply_ms: Map([]),
     tx_seq: (epoch_ms << 16) + 1UL,
     auth_failures: 0UL,
     replay_drops: 0UL,
@@ -195,6 +204,7 @@ fn StaticGossipDirectory::seal_packet(
   }
   let seq = self.tx_seq
   self.tx_seq += 1UL
+  let sent_wall_ms = (@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64()
   let buf = Buffer(capacity=gossip_hdr_bytes + plen + 32)
   buf.write_byte(gossip_magic_0)
   buf.write_byte(gossip_magic_1)
@@ -205,6 +215,7 @@ fn StaticGossipDirectory::seal_packet(
   buf.write_byte(((plen >> 8) & 0xFF).to_byte())
   buf.write_byte((plen & 0xFF).to_byte())
   write_u64_be(buf, seq)
+  write_u64_be(buf, sent_wall_ms)
   buf.write_bytesview(body)
   let unsigned = buf.to_bytes()
   let tag = hmac_sha256(self.secret[:], unsigned[:])
@@ -265,6 +276,9 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
   }
   let sender_node = ((pkt.unsafe_get(3).to_uint() << 8) |
   pkt.unsafe_get(4).to_uint()).to_uint16()
+  if sender_node == 0 || sender_node == self.store.local_node {
+    return
+  }
   let body_len = (pkt.unsafe_get(5).to_int() << 8) | pkt.unsafe_get(6).to_int()
   if body_len > gossip_max_body_bytes ||
     gossip_hdr_bytes + body_len + 32 != pkt.length() {
@@ -278,11 +292,26 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
     return
   }
   let seq = read_u64_be(pkt, 7) catch { _ => return }
+  let sent_wall_ms = (read_u64_be(pkt, 15) catch { _ => return }).reinterpret_as_int64()
+  let now_wall_ms = @async.now()
+  let skew = if now_wall_ms >= sent_wall_ms {
+    now_wall_ms - sent_wall_ms
+  } else {
+    sent_wall_ms - now_wall_ms
+  }
+  if sent_wall_ms <= 0L || skew > gossip_max_clock_skew_ms {
+    self.replay_drops += 1UL
+    return
+  }
   match accept_gossip_seq(self.sender_seqs.get(sender_node), seq) {
     Some(next_win) =>
       if self.sender_seqs.contains(sender_node) ||
         self.sender_seqs.length() < 1024 {
         self.sender_seqs[sender_node] = next_win
+      } else {
+        // Fail closed when replay table is saturated (never bypass anti-replay!).
+        self.replay_drops += 1UL
+        return
       }
     None => {
       self.replay_drops += 1UL
@@ -315,6 +344,9 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
       if body.length() == 10 {
         let nid = ((body.unsafe_get(0).to_uint() << 8) |
         body.unsafe_get(1).to_uint()).to_uint16()
+        if nid != sender_node {
+          return
+        }
         let rev = read_u64_be(body, 2) catch { _ => 0UL }
         ignore(self.store.delete_node(nid, min_revision=rev))
       }
@@ -352,7 +384,7 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
     }
     b'\x04' => {
       let rt_opt = Some(decode_route_origin(body)) catch { _ => None }
-      if rt_opt is Some(rt) {
+      if rt_opt is Some(rt) && rt.origin_node == sender_node {
         ignore(
           self.store.delete_route(
             rt.namespace_prefix,
@@ -363,9 +395,17 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
       }
     }
     b'\x05' => {
-      // Reply ONLY with live (non-expired) records and cap burst size against UDP amplification.
+      // Rate-limit anti-entropy pull responses per sender and bound burst size against UDP amplification.
+      if self.last_pull_reply_ms.get(sender_node) is Some(prev_ms) &&
+        now_wall_ms - prev_ms < gossip_pull_cooldown_ms {
+        return
+      }
+      if self.last_pull_reply_ms.contains(sender_node) ||
+        self.last_pull_reply_ms.length() < 1024 {
+        self.last_pull_reply_ms[sender_node] = now_wall_ms
+      }
       let mut sent_nodes = 0
-      for i = 0; i < self.store.nodes.length() && sent_nodes < 128; i = i + 1 {
+      for i = 0; i < self.store.nodes.length() && sent_nodes < 32; i = i + 1 {
         let nd = self.store.nodes[i]
         if nd.lease_until_ms > 0UL && nd.lease_until_ms <= now_ms {
           continue
@@ -387,7 +427,7 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
         }
       }
       let mut sent_routes = 0
-      for i = 0; i < self.store.routes.length() && sent_routes < 256; i = i + 1 {
+      for i = 0; i < self.store.routes.length() && sent_routes < 64; i = i + 1 {
         let rt = self.store.routes[i]
         if rt.lease_until_ms > 0UL && rt.lease_until_ms <= now_ms {
           continue

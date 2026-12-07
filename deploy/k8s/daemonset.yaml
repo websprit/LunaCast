@@ -52,11 +52,11 @@ spec:
             - --listen=0.0.0.0:4433
             - --mesh-listen=0.0.0.0:4434
             - --mesh-advertise=$(POD_IP):4434
-            # Bind admin/metrics strictly to host loopback under hostNetwork; expose /ws & /certificate.sha256 on 8443.
-            # Mount a TLS secret and pass --tls-cert-file / --tls-key-file to terminate native WSS/HTTPS on 8443.
+            # Bind admin/metrics & unencrypted WS strictly to loopback by default under hostNetwork.
+            # When mounting --tls-cert-file / --tls-key-file for native WSS/HTTPS, switch --ws-listen to 0.0.0.0:8443.
             - --admin-http=127.0.0.1:8080
             - --enable-debug-http=false
-            - --ws-listen=0.0.0.0:8443
+            - --ws-listen=127.0.0.1:8443
             - --auto-room-catalog=true
             - --public-uri=$(LUNACAST_PUBLIC_URI)
             - --cluster=$(LUNACAST_CLUSTER_KIND)
@@ -79,6 +79,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            # Authentication is fail-closed by default: pod refuses to start unless at least one
+            # of `auth-jwt-secret` (HS256 >= 16B) or `auth-jwt-ed25519-pub` (32B) is populated.
             - name: LUNACAST_AUTH_JWT_SECRET
               valueFrom:
                 secretKeyRef:

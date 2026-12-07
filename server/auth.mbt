@@ -57,9 +57,11 @@ pub fn is_system_reserved_namespace(ns : @wire.TrackNamespace) -> Bool {
 }
 
 ///|
-fn infer_track_source_role(track_name : Bytes) -> String {
-  let name_str = @cluster.decode_utf8_strict(track_name[:]) catch { _ => "" }
-  @sfu.classify_track_source_role(name_str)
+fn infer_track_source_role(track_name : Bytes) -> String? {
+  let name_str = @cluster.decode_utf8_strict(track_name[:]) catch {
+    _ => return None
+  }
+  Some(@sfu.classify_track_source_role(name_str))
 }
 
 ///|
@@ -293,8 +295,8 @@ pub fn AuthVerifier::from_jwk(
 ///|
 /// Returns `false` when no cryptographic key is configured (open development mode).
 pub fn AuthVerifier::is_enabled(self : AuthVerifier) -> Bool {
-  // Require minimum 16-byte HS256 secret when enabled.
-  !self.hs256_secret.is_empty() || self.ed25519_pub.length() == 32
+  // Require minimum 16-byte HS256 secret or exact 32-byte Ed25519 public key when enabled.
+  self.hs256_secret.length() >= 16 || self.ed25519_pub.length() == 32
 }
 
 ///|
@@ -335,6 +337,20 @@ pub fn AuthVerifier::revoke_subject_below(
 }
 
 ///|
+/// Snapshot active `(subject, min_generation)` revocations for L2 sibling restart resync.
+pub fn AuthVerifier::export_subject_revocations(
+  self : AuthVerifier,
+) -> Array[(String, Int64)] {
+  let out : Array[(String, Int64)] = []
+  for sub, gen in self.min_gen_by_subject {
+    if gen > 0L {
+      out.push((sub, gen))
+    }
+  }
+  out
+}
+
+///|
 fn AuthVerifier::verify_single_jwt(
   self : AuthVerifier,
   raw_token : BytesView,
@@ -347,9 +363,12 @@ fn AuthVerifier::verify_single_jwt(
     _ => return MalformedToken("malformed JWT header")
   }
   let alg_name = json_str_field(hdr, "alg")
-  let clock = if now_sec > 0L { @jwt.At(now_sec) } else { @jwt.Ignored }
+  if now_sec <= 0L {
+    return MalformedToken("invalid verification clock")
+  }
+  let clock = @jwt.At(now_sec)
   let claims_map : Map[String, Json] = if alg_name == "HS256" &&
-    !self.hs256_secret.is_empty() {
+    self.hs256_secret.length() >= 16 {
     let sec = self.hs256_secret
     let verifier = @jwt.mac(() => {
       @hmac.Hmac::new(sec[:], () => @sha2.Hasher::new(kind=@sha2.Sha256))
@@ -389,7 +408,7 @@ fn AuthVerifier::verify_single_jwt(
   }
 
   let exp_opt = json_i64_field(claims_map, "exp")
-  if now_sec > 0L && exp_opt is None {
+  if exp_opt is None {
     return MalformedToken("JWT missing mandatory numeric exp claim")
   }
   let subject = json_str_field(claims_map, "uid")
@@ -434,16 +453,36 @@ fn claims_grant_namespace(
   track_name : Bytes,
 ) -> Result[Unit, String] {
   if action is (PublishTrack | PublishNamespace) {
-    if is_system_reserved_namespace(target_ns) {
-      return Err("system reserved namespace cannot be published externally")
+    if target_ns.parts.is_empty() || is_system_reserved_namespace(target_ns) {
+      return Err(
+        "system reserved or empty namespace cannot be published externally",
+      )
     }
     if claims.hidden {
       return Err("hidden participant cannot publish media tracks")
     }
     if action is PublishTrack && !track_name.is_empty() {
-      let role = infer_track_source_role(track_name)
-      if !source_role_allowed(claims.can_publish_sources, role) {
-        return Err("track source denied by can_publish_sources capability")
+      match infer_track_source_role(track_name) {
+        Some(role) =>
+          if !source_role_allowed(claims.can_publish_sources, role) {
+            return Err("track source denied by can_publish_sources capability")
+          }
+        None =>
+          if !claims.can_publish_sources.is_empty() {
+            return Err("invalid UTF-8 track name denied by can_publish_sources")
+          }
+      }
+    }
+    // In standard `room/<room_id>/<uid>` namespaces, prevent cross-participant impersonation
+    // when the JWT carries a concrete participant subject (and is not a recorder/system agent).
+    if target_ns.parts.length() >= 3 &&
+      target_ns.parts[0] == b"room" &&
+      !claims.subject.is_empty() &&
+      !claims.recorder &&
+      claims.root.has_prefix("room/") {
+      let expected_uid = @cluster.string_to_utf8_bytes(claims.subject)
+      if target_ns.parts[2] != expected_uid {
+        return Err("cannot publish under another participant's namespace")
       }
     }
   }
@@ -456,14 +495,15 @@ fn claims_grant_namespace(
     return Err("namespace not permitted by token grant")
   }
   let root_segs = split_prefix_segments(claims.root)
-  // Allow read-only access to the synthesized room MSF catalog `lunacast/v1/room/<id>` whenever
-  // the token's subscribe grants cover the corresponding `room/<id>` namespace!
+  // Allow read-only access strictly to the synthesized room MSF catalog
+  // `lunacast/v1/room/<id>` / `"catalog"` whenever subscribe grants cover `room/<id>`.
   let equiv_room_ns : Array[Bytes]? = if action
     is (SubscribeTrack | FetchTrack | TrackStatus) &&
     target_ns.parts.length() == 4 &&
     target_ns.parts[0] == b"lunacast" &&
     target_ns.parts[1] == b"v1" &&
-    target_ns.parts[2] == b"room" {
+    target_ns.parts[2] == b"room" &&
+    track_name == b"catalog" {
     Some([b"room", target_ns.parts[3]])
   } else {
     None
@@ -511,22 +551,33 @@ pub fn AuthVerifier::authorize(
   track_name~ : Bytes = b"",
 ) -> AuthDecision {
   if action is (PublishTrack | PublishNamespace) &&
-    is_system_reserved_namespace(target_ns) {
+    (target_ns.parts.is_empty() || is_system_reserved_namespace(target_ns)) {
     return Unauthorized(
-      "system reserved namespace cannot be published externally",
+      "system reserved or empty namespace cannot be published externally",
     )
   }
   if !self.is_enabled() {
     return OpenMode
   }
+  let max_tokens_checked = 8
   let mut saw_any = false
   let mut saw_expired = false
   let mut saw_malformed = false
   let mut saw_valid_but_denied = false
   let mut last_err = "missing authorization token"
   let check_list = fn(list : Array[(UInt64, Bytes)]) -> AuthClaims? {
+    let mut checked = 0
     for item in list {
+      if checked >= max_tokens_checked {
+        break
+      }
+      checked += 1
       saw_any = true
+      if item.0 != 0UL {
+        saw_malformed = true
+        last_err = "unsupported authorization token type"
+        continue
+      }
       match self.verify_single_jwt(item.1[:], now_sec) {
         Allowed(claims) =>
           match claims_grant_namespace(claims, action, target_ns, track_name) {
@@ -553,10 +604,13 @@ pub fn AuthVerifier::authorize(
     }
     None
   }
-  if check_list(request_tokens) is Some(c) {
-    return Allowed(c)
-  }
-  if check_list(session_tokens) is Some(c) {
+  if !request_tokens.is_empty() {
+    if check_list(request_tokens) is Some(c) {
+      return Allowed(c)
+    }
+    // Explicit request-level token failed (expired/revoked/malformed/unauthorized):
+    // do not silently fall back to session-level tokens!
+  } else if check_list(session_tokens) is Some(c) {
     return Allowed(c)
   }
   if !saw_any {
@@ -600,14 +654,13 @@ fn ActivePeerConn::check_request_auth(
   target_ns : @wire.TrackNamespace,
   track_name~ : Bytes = b"",
 ) -> Bool {
-  if !self.is_mesh &&
-    action is (PublishTrack | PublishNamespace) &&
-    is_system_reserved_namespace(target_ns) {
+  if action is (PublishTrack | PublishNamespace) &&
+    (target_ns.parts.is_empty() || is_system_reserved_namespace(target_ns)) {
     ignore(
       self.moqt.respond_error(
         stream_id,
         @wire.req_err_unauthorized,
-        reason=b"system reserved namespace cannot be published externally",
+        reason=b"system reserved or empty namespace cannot be published externally",
       ),
     )
     return false
@@ -628,7 +681,12 @@ fn ActivePeerConn::check_request_auth(
     OpenMode => true
     Allowed(claims) => {
       self.last_claims = Some(claims)
-      if claims.max_bitrate_bps > 0L {
+      record_grant_in_list(self.stream_grants, stream_id, claims)
+      if claims.max_bitrate_bps > 0L &&
+        (
+          self.max_bitrate_bps <= 0L ||
+          claims.max_bitrate_bps < self.max_bitrate_bps
+        ) {
         self.max_bitrate_bps = claims.max_bitrate_bps
       }
       true

@@ -32,11 +32,12 @@ async fn WorkerRuntime::connect_l2_ctrl_conn(
     _ => None
   }
   guard conn_opt is Some(tcp) else { return None }
+  let l2_secret = effective_l2_secret(self.cfg)
   let hs_ok = Some(
     @cascade.perform_loop_client_handshake(
       tcp,
       self.cfg.worker_slot,
-      self.cfg.cluster_secret[:],
+      l2_secret[:],
       timeout_ms=500,
     ),
   ) catch {
@@ -338,16 +339,20 @@ async fn WorkerRuntime::handle_l2_loop_conn(
   on_drain_triggered : (String) -> Unit,
 ) -> Unit {
   defer conn.close()
+  let l2_secret = effective_l2_secret(self.cfg)
   let peer_slot_opt = Some(
     @cascade.perform_loop_server_handshake(
       conn,
       self.cfg.worker_slot,
-      self.cfg.cluster_secret[:],
+      l2_secret[:],
     ),
   ) catch {
     _ => None
   }
   guard peer_slot_opt is Some(peer_slot) else { return }
+  let peer_is_worker = peer_slot.to_int() < self.cfg.workers
+  let peer_is_w0 = peer_slot == b'\x00'
+  let peer_is_sup = peer_slot == b'\xFF'
   // Loop on persistent authenticated L2 control connections until EOF or stream promotion (`sub_track`).
   while !self.stop_flag {
     let frame_opt = Some(@cascade.read_loop_frame(conn)) catch { _ => None }
@@ -355,7 +360,11 @@ async fn WorkerRuntime::handle_l2_loop_conn(
 
     let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
     if hdr.op == @cascade.loop_op_pub_ns {
-      if decode_ns_body(body[:]) is Some(ns) {
+      if peer_is_worker && decode_ns_body(body[:]) is Some(ns) {
+        if ns.parts.is_empty() ||
+          (is_system_reserved_namespace(ns) && !peer_is_w0) {
+          continue
+        }
         let had_before = self.has_any_sibling_ns(ns)
         self.record_sibling_ns(ns, peer_slot)
         if !had_before {
@@ -369,7 +378,11 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         }
       }
     } else if hdr.op == @cascade.loop_op_unpub_ns {
-      if decode_ns_body(body[:]) is Some(ns) {
+      if peer_is_worker && decode_ns_body(body[:]) is Some(ns) {
+        if ns.parts.is_empty() ||
+          (is_system_reserved_namespace(ns) && !peer_is_w0) {
+          continue
+        }
         let had_before = self.has_any_sibling_ns(ns)
         self.remove_sibling_ns(ns, peer_slot)
         if had_before && !self.has_any_sibling_ns(ns) {
@@ -384,7 +397,8 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         }
       }
     } else if hdr.op == @cascade.loop_op_dir_node_upsert {
-      if self.cfg.worker_slot != b'\x00' &&
+      if peer_is_w0 &&
+        self.cfg.worker_slot != b'\x00' &&
         (Some(@cluster.decode_node_record(body[:])) catch { _ => None })
         is Some(nd) {
         ctx.dir.register_or_renew_node(
@@ -396,14 +410,15 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         }
       }
     } else if hdr.op == @cascade.loop_op_dir_node_remove {
-      if self.cfg.worker_slot != b'\x00' {
+      if peer_is_w0 && self.cfg.worker_slot != b'\x00' {
         let nid = (hdr.track_slot & 0xFFFFU).to_uint16()
         ctx.dir.remove_node(nid) catch {
           _ => ()
         }
       }
     } else if hdr.op == @cascade.loop_op_dir_route_upsert {
-      if self.cfg.worker_slot != b'\x00' &&
+      if peer_is_w0 &&
+        self.cfg.worker_slot != b'\x00' &&
         (Some(@cluster.decode_route_origin(body[:])) catch { _ => None })
         is Some(rt) {
         let added = ctx.dir.publish_route(
@@ -424,7 +439,9 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         }
       }
     } else if hdr.op == @cascade.loop_op_dir_route_withdraw {
-      if self.cfg.worker_slot != b'\x00' && decode_ns_body(body[:]) is Some(ns) {
+      if peer_is_w0 &&
+        self.cfg.worker_slot != b'\x00' &&
+        decode_ns_body(body[:]) is Some(ns) {
         let orig = (hdr.track_slot & 0xFFFFU).to_uint16()
         ctx.dir.withdraw_route(ns, orig) catch {
           _ => ()
@@ -432,20 +449,27 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         self.fanout_external_ns_event(ctx, ns, false, ctx.clock.now_us())
       }
     } else if hdr.op == @cascade.loop_op_unsub_track {
-      for _, bucket in self.sibling_sinks {
-        for sink in bucket {
-          if sink.peer_slot == peer_slot && sink.track_slot == hdr.track_slot {
-            sink.active = false
-            enqueue_sink_ctrl_frame(sink, b"")
+      if peer_is_worker {
+        for _, bucket in self.sibling_sinks {
+          for sink in bucket {
+            if sink.peer_slot == peer_slot && sink.track_slot == hdr.track_slot {
+              sink.active = false
+              enqueue_sink_ctrl_frame(sink, b"")
+            }
           }
         }
       }
     } else if hdr.op == @cascade.loop_op_drain_goaway {
-      let uri = @cluster.decode_utf8_strict(body[:]) catch { _ => "" }
-      ignore(self.trigger_local_goaway(uri, ctx.clock.now_us()))
-      on_drain_triggered(uri)
+      if peer_is_sup || peer_is_w0 {
+        let uri = @cluster.decode_utf8_strict(body[:]) catch { _ => "" }
+        if is_valid_drain_uri(uri) {
+          ignore(self.trigger_local_goaway(uri, ctx.clock.now_us()))
+          on_drain_triggered(uri)
+        }
+      }
     } else if hdr.op == @cascade.loop_op_set_siblings {
-      if (Some(@cluster.decode_utf8_strict(body[:])) catch { _ => None })
+      if peer_is_sup &&
+        (Some(@cluster.decode_utf8_strict(body[:])) catch { _ => None })
         is Some(sib_str) {
         if parse_sibling_loops(sib_str[:]) is Ok(entries) {
           for entry in entries {
@@ -454,7 +478,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         }
       }
     } else if hdr.op == @cascade.loop_op_auth_revoke {
-      if body.length() > 8 {
+      if peer_is_w0 && body.length() > 8 {
         let mut gen_u = 0UL
         for i = 0; i < 8; i = i + 1 {
           gen_u = (gen_u << 8) | body.unsafe_get(i).to_uint64()
@@ -471,16 +495,31 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         }
       }
     } else if hdr.op == @cascade.loop_op_track_mute {
-      if body.length() > 1 {
+      if peer_is_w0 && body.length() > 1 {
         let muted = body.unsafe_get(0) != b'\x00'
         if (Some(@cascade.decode_track_name_body(body[1:])) catch { _ => None })
           is Some(tr) {
           self.relay.set_track_muted(tr, muted)
+          if parse_room_participant_ns(tr.track_ns) is Some((rid, uid)) {
+            if infer_track_source_role(tr.name) is Some(role) {
+              self.set_participant_role_muted(rid, uid, role, muted)
+            }
+          }
         }
       }
     } else if hdr.op == @cascade.loop_op_room_sync {
-      self.apply_incoming_room_sync(ctx, peer_slot, body[:], ctx.clock.now_us())
+      if peer_is_worker {
+        self.apply_incoming_room_sync(
+          ctx,
+          peer_slot,
+          body[:],
+          ctx.clock.now_us(),
+        )
+      }
     } else if hdr.op == @cascade.loop_op_sub_track {
+      if !peer_is_worker {
+        return
+      }
       let tr_opt = Some(@cascade.decode_track_name_body(body[:])) catch {
         _ => None
       }
@@ -576,15 +615,15 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         props_len: 0,
         payload_len: 0,
       }
-      if (Some(@cascade.encode_loop_frame(ack_hdr, ack_props_bytes[:], b""[:])) catch {
+      let ack_wire = match
+        (Some(@cascade.encode_loop_frame(ack_hdr, ack_props_bytes[:], b""[:])) catch {
           _ => None
-        })
-        is Some(ack_wire) {
-        let ack_ok = Some(conn.write(ack_wire)) catch { _ => None }
-        if ack_ok is None || !has_track {
-          return
-        }
-      } else {
+        }) {
+        Some(w) => w
+        None => return
+      }
+      if !has_track {
+        ignore(Some(conn.write(ack_wire)) catch { _ => None })
         return
       }
 
@@ -670,6 +709,10 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           ) {
           self.dispatch_dynacast_action(act, leave_us, forward_l2=false)
         }
+      }
+      let ack_ok = Some(conn.write(ack_wire)) catch { _ => None }
+      if ack_ok is None {
+        return
       }
       @async.with_task_group(sg => {
         sg.spawn_bg(no_wait=true, () => {
@@ -765,11 +808,12 @@ async fn WorkerRuntime::pull_track_from_sibling(
     return
   }
   defer tcp.close()
+  let l2_secret = effective_l2_secret(self.cfg)
   let hs_ok = Some(
     @cascade.perform_loop_client_handshake(
       tcp,
       self.cfg.worker_slot,
-      self.cfg.cluster_secret[:],
+      l2_secret[:],
     ),
   ) catch {
     _ => None

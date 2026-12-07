@@ -64,6 +64,13 @@ async fn main {
           @env.exit(1)
         }
       }
+      match cfg.validate_runtime_security() {
+        Ok(_) => ()
+        Err(msg) => {
+          println("[LunaCast] Security policy error: \{msg}")
+          @env.exit(1)
+        }
+      }
       match cfg.role() {
         Standalone =>
           if cfg.workers() <= 1 {

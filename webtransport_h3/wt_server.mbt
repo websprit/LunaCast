@@ -39,8 +39,8 @@ pub fn H3WebTransportServer::new(
     qpack_dec_seen: false,
     fast_streams: FixedArray::make(FAST_STREAM_SLOTS, None),
     overflow_streams: Map([]),
-    ignored_ring: FixedArray::make(FAST_STREAM_SLOTS, None),
-    ignored_pos: 0,
+    ignored_streams: Map([]),
+    closed_sessions: Map([]),
     request_head_count: 0,
     pending_connects: Map([]),
     awaiting_settings_order: [],
@@ -174,44 +174,6 @@ fn H3WebTransportServer::effective_max_sessions(
 }
 
 ///|
-fn H3WebTransportServer::is_ignored_stream(
-  self : H3WebTransportServer,
-  sid : UInt64,
-) -> Bool {
-  for i = 0; i < FAST_STREAM_SLOTS; i = i + 1 {
-    if self.ignored_ring[i] == Some(sid) {
-      return true
-    }
-  }
-  false
-}
-
-///|
-fn H3WebTransportServer::mark_ignored_stream(
-  self : H3WebTransportServer,
-  sid : UInt64,
-) -> Unit {
-  self.stream_remove(sid)
-  if self.is_ignored_stream(sid) {
-    return
-  }
-  self.ignored_ring[self.ignored_pos] = Some(sid)
-  self.ignored_pos = (self.ignored_pos + 1) & (FAST_STREAM_SLOTS - 1)
-}
-
-///|
-fn H3WebTransportServer::clear_ignored_stream(
-  self : H3WebTransportServer,
-  sid : UInt64,
-) -> Unit {
-  for i = 0; i < FAST_STREAM_SLOTS; i = i + 1 {
-    if self.ignored_ring[i] == Some(sid) {
-      self.ignored_ring[i] = None
-    }
-  }
-}
-
-///|
 fn H3WebTransportServer::stream_get(
   self : H3WebTransportServer,
   sid : UInt64,
@@ -290,8 +252,8 @@ fn H3WebTransportServer::collect_session_children(
     if self.fast_streams[i] is Some(slot) {
       match slot.state {
         WtClientUni(owner) if owner == session_id => out.push((slot.sid, false))
-        WtClientBidi(owner) | WtServerBidi(owner) if owner == session_id =>
-          out.push((slot.sid, true))
+        WtClientBidi(owner) | WtServerBidi(owner) | WtBidiReadClosed(owner) if owner ==
+          session_id => out.push((slot.sid, true))
         _ => ()
       }
     }
@@ -299,8 +261,8 @@ fn H3WebTransportServer::collect_session_children(
   for sid, st in self.overflow_streams {
     match st {
       WtClientUni(owner) if owner == session_id => out.push((sid, false))
-      WtClientBidi(owner) | WtServerBidi(owner) if owner == session_id =>
-        out.push((sid, true))
+      WtClientBidi(owner) | WtServerBidi(owner) | WtBidiReadClosed(owner) if owner ==
+        session_id => out.push((sid, true))
       _ => ()
     }
   }
@@ -449,6 +411,7 @@ fn H3WebTransportServer::terminate_active_session(
   keep_closed_after_capsule~ : Bool = false,
 ) -> Unit {
   self.active_sessions.remove(session_id)
+  self.mark_session_terminated(session_id)
   self.teardown_session_children(session_id)
   match reset_code {
     Some(rc) => {
@@ -487,25 +450,23 @@ fn H3WebTransportServer::dispatch_pending_connect(
   }
   if !dgram_ok {
     self.pending_connects.remove(sid)
+    self.mark_session_terminated(sid)
     self.teardown_session_children(sid)
     self.reset_bidi_stream(sid, h3_message_error, pc.fin)
     return
   }
   if self.active_sessions.length().to_uint64() >= self.effective_max_sessions() {
     self.pending_connects.remove(sid)
+    self.mark_session_terminated(sid)
     self.teardown_session_children(sid)
     // draft-17 §5.1: reset excess CONNECT streams with H3_REQUEST_REJECTED.
     self.reset_bidi_stream(sid, h3_request_rejected, pc.fin)
     return
   }
   // Origin verification (draft-17 §3.2 MUST).
-  if (self.require_origin && pc.req.origin == "") ||
-    (
-      self.allowed_origins.length() > 0 &&
-      pc.req.origin != "" &&
-      !self.allowed_origins.contains(pc.req.origin)
-    ) {
+  if !self.is_origin_allowed(pc.has_origin, pc.req.origin) {
     self.pending_connects.remove(sid)
+    self.mark_session_terminated(sid)
     self.teardown_session_children(sid)
     self.reject_http_stream(sid, "403", pc.fin)
     return
@@ -528,6 +489,13 @@ fn H3WebTransportServer::buffer_early_stream(
   fin : Bool,
   now_ms : Int64,
 ) -> Bool {
+  if self.is_session_terminated(session_id) {
+    self.push_action(StopSending(sid, wt_session_gone))
+    if is_bidi {
+      self.push_action(ResetStream(sid, wt_session_gone))
+    }
+    return false
+  }
   if self.early_streams.length() >= max_early_streams ||
     self.early_total_bytes + initial_data.length() > max_early_bytes {
     self.push_action(StopSending(sid, wt_buffered_stream_rejected))
@@ -626,7 +594,8 @@ pub fn H3WebTransportServer::on_stream_data(
         self.push_event(ClientBidiData(session_id, sid, data[:], fin))
       }
       if fin {
-        self.retire_stream(sid)
+        // Keep bidirectional stream bound to `session_id` while server write half may stay open.
+        self.stream_set(sid, WtBidiReadClosed(session_id))
       }
     }
     Some(WtServerBidi(session_id)) => {
@@ -634,9 +603,10 @@ pub fn H3WebTransportServer::on_stream_data(
         self.push_event(ServerBidiData(session_id, sid, data[:], fin))
       }
       if fin {
-        self.retire_stream(sid)
+        self.stream_set(sid, WtBidiReadClosed(session_id))
       }
     }
+    Some(WtBidiReadClosed(_)) => ()
     Some(UniControl) => self.feed_control_bytes(data[:], fin)
     Some(UniQpackEncoder) => self.feed_qpack_encoder_bytes(data[:], fin)
     Some(UniQpackDecoder) =>
@@ -744,7 +714,8 @@ pub fn H3WebTransportServer::on_stream_reset(
     }
     Some(WtClientUni(session_id))
     | Some(WtClientBidi(session_id))
-    | Some(WtServerBidi(session_id)) => {
+    | Some(WtServerBidi(session_id))
+    | Some(WtBidiReadClosed(session_id)) => {
       self.retire_stream(sid)
       if self.active_sessions.contains(session_id) {
         self.push_event(StreamReset(session_id, sid, error_code))
@@ -853,7 +824,11 @@ pub fn H3WebTransportServer::accept_session(
         }
       }
       if entry.fin {
-        self.retire_stream(sid)
+        if entry.is_bidi {
+          self.stream_set(sid, WtBidiReadClosed(session_id))
+        } else {
+          self.retire_stream(sid)
+        }
       } else if entry.is_bidi {
         self.stream_set(sid, WtClientBidi(session_id))
       } else {
@@ -891,6 +866,7 @@ pub fn H3WebTransportServer::reject_session(
   }
   guard self.pending_connects.get(session_id) is Some(pc) else { return false }
   self.pending_connects.remove(session_id)
+  self.mark_session_terminated(session_id)
   self.reject_http_stream(session_id, status, pc.fin)
   self.teardown_session_children(session_id)
   true
@@ -908,6 +884,7 @@ pub fn H3WebTransportServer::close_session(
   }
   guard self.active_sessions.contains(session_id) else { return false }
   self.active_sessions.remove(session_id)
+  self.mark_session_terminated(session_id)
   self.teardown_session_children(session_id)
   self.stream_set(session_id, Ignored)
   let frame = encode_close_capsule_frame(error_code, reason)

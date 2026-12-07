@@ -338,6 +338,7 @@ priv struct ConnectStreamState {
 ///|
 priv struct PendingConnect {
   req : SessionRequest
+  has_origin : Bool
   rest_bytes : Bytes
   fin : Bool
   emitted : Bool
@@ -352,6 +353,7 @@ priv enum StreamState {
   WtClientUni(UInt64)
   WtClientBidi(UInt64)
   WtServerBidi(UInt64)
+  WtBidiReadClosed(UInt64)
   PendingBidiHeader(Bytes)
   HttpRequestHead(Bytes)
   WtConnectPending(UInt64)
@@ -386,8 +388,8 @@ pub struct H3WebTransportServer {
   priv mut qpack_dec_seen : Bool
   priv fast_streams : FixedArray[FastStreamSlot?]
   priv overflow_streams : Map[UInt64, StreamState]
-  priv ignored_ring : FixedArray[UInt64?]
-  priv mut ignored_pos : Int32
+  priv ignored_streams : Map[UInt64, Bool]
+  priv closed_sessions : Map[UInt64, Bool]
   priv mut request_head_count : Int32
   priv pending_connects : Map[UInt64, PendingConnect]
   priv awaiting_settings_order : Array[UInt64]

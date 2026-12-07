@@ -43,39 +43,56 @@ pub async fn run_multiprocess_cluster(
       "--dispatch=ebpf requires Linux kernel SO_ATTACH_REUSEPORT_EBPF; pass --ebpf-fallback=true to use pure dispatcher",
     )
   }
+  match cfg.validate_runtime_security() {
+    Ok(_) => ()
+    Err(msg) => raise Failure::Failure(msg)
+  }
   let num_w = cfg.workers
   let cid_secret = cid_secret_from_cluster_secret(cfg.cluster_secret[:])
-  let proxy_auth_key = proxy_auth_key_from_cluster_secret(cfg.cluster_secret[:])
+  // Generate a fresh per-boot local L2 key for intra-node loopback TCP & UDP proxy auth,
+  // isolating same-host IPC from cross-node `cluster_secret`!
+  let local_l2_key = @driver.crypto_rand(32)
+  let proxy_auth_key = proxy_auth_key_from_cluster_secret(local_l2_key[:])
 
-  // Sensitive secrets live ONLY in child environment variables (never on command-line argv!).
-  let child_env : Map[String, String] = Map([
-    ("LUNACAST_CLUSTER_SECRET", encode_hex_bytes(cfg.cluster_secret[:])),
-    ("LUNACAST_CERT_SEED", encode_hex_bytes(cfg.cert_seed[:])),
-    ("LUNACAST_ADMIN_TOKEN", cfg.admin_token),
-  ])
-  if !cfg.redis_password.is_empty() {
-    child_env["LUNACAST_REDIS_PASSWORD"] = cfg.redis_password
-  }
-  if !cfg.auth_jwt_secret.is_empty() {
-    child_env["LUNACAST_AUTH_JWT_SECRET_HEX"] = encode_hex_bytes(
-      cfg.auth_jwt_secret[:],
-    )
-  }
-  if cfg.auth_jwt_ed25519_pub.length() == 32 {
-    child_env["LUNACAST_AUTH_JWT_ED25519_PUB"] = encode_hex_bytes(
-      cfg.auth_jwt_ed25519_pub[:],
-    )
-  }
-  if !cfg.auth_required_root.is_empty() {
-    child_env["LUNACAST_AUTH_REQUIRED_ROOT"] = cfg.auth_required_root
-  }
-  if !cfg.webhook_secret.is_empty() {
-    child_env["LUNACAST_WEBHOOK_SECRET_HEX"] = encode_hex_bytes(
-      cfg.webhook_secret[:],
-    )
-  }
-  if cfg.auto_room_catalog {
-    child_env["LUNACAST_AUTO_ROOM_CATALOG"] = "true"
+  // Least-privilege per-slot environment builder: NEVER expose Admin/Redis/Etcd/Webhook
+  // secrets to non-0 workers (only Worker 0 owns Admin HTTP, Directory I/O & Webhooks).
+  let build_child_env = fn(slot : Int32) -> Map[String, String] {
+    let env : Map[String, String] = Map([
+      ("LUNACAST_CLUSTER_SECRET", encode_hex_bytes(cfg.cluster_secret[:])),
+      ("LUNACAST_LOCAL_L2_SECRET", encode_hex_bytes(local_l2_key[:])),
+      ("LUNACAST_CERT_SEED", encode_hex_bytes(cfg.cert_seed[:])),
+    ])
+    if slot == 0 {
+      env["LUNACAST_ADMIN_TOKEN"] = cfg.admin_token
+      if !cfg.redis_password.is_empty() {
+        env["LUNACAST_REDIS_PASSWORD"] = cfg.redis_password
+      }
+      if !cfg.etcd_token.is_empty() {
+        env["LUNACAST_ETCD_TOKEN"] = cfg.etcd_token
+      }
+      if !cfg.webhook_secret.is_empty() {
+        env["LUNACAST_WEBHOOK_SECRET_HEX"] = encode_hex_bytes(
+          cfg.webhook_secret[:],
+        )
+      }
+    }
+    if !cfg.auth_jwt_secret.is_empty() {
+      env["LUNACAST_AUTH_JWT_SECRET_HEX"] = encode_hex_bytes(
+        cfg.auth_jwt_secret[:],
+      )
+    }
+    if cfg.auth_jwt_ed25519_pub.length() == 32 {
+      env["LUNACAST_AUTH_JWT_ED25519_PUB"] = encode_hex_bytes(
+        cfg.auth_jwt_ed25519_pub[:],
+      )
+    }
+    if !cfg.auth_required_root.is_empty() {
+      env["LUNACAST_AUTH_REQUIRED_ROOT"] = cfg.auth_required_root
+    }
+    if cfg.auto_room_catalog {
+      env["LUNACAST_AUTO_ROOM_CATALOG"] = "true"
+    }
+    env
   }
 
   // Zero-TOCTOU port allocation: workers bind `127.0.0.1:0` directly inside their own processes
@@ -128,7 +145,7 @@ pub async fn run_multiprocess_cluster(
       @cascade.perform_loop_client_handshake(
         tcp,
         b'\xFF',
-        cfg.cluster_secret[:],
+        local_l2_key[:],
         timeout_ms=1000,
       ),
     ) catch {
@@ -202,7 +219,7 @@ pub async fn run_multiprocess_cluster(
             @cascade.perform_loop_server_handshake(
               conn,
               b'\xFF',
-              cfg.cluster_secret[:],
+              local_l2_key[:],
               timeout_ms=1000,
             ),
           ) catch {
@@ -214,8 +231,10 @@ pub async fn run_multiprocess_cluster(
           }
           guard frame_opt is Some((hdr, _, body)) else { return }
           if hdr.op == @cascade.loop_op_drain_goaway {
-            router_draining = true
-            router.set_draining(true)
+            if peer_slot == b'\x00' {
+              router_draining = true
+              router.set_draining(true)
+            }
           } else if hdr.op == @cascade.loop_op_worker_ready {
             let slot_idx = peer_slot.to_int()
             if slot_idx >= 0 && slot_idx < num_w {
@@ -235,7 +254,9 @@ pub async fn run_multiprocess_cluster(
                 if bar > 0 && bar + 1 < pair_str.length() {
                   let u_str = pair_str[0:bar]
                   let l_str = pair_str[bar + 1:].to_owned()
-                  if (Some(@socket.Addr::parse(u_str)) catch { _ => None })
+                  if is_loopback_bind_addr(u_str.to_owned()) &&
+                    is_loopback_bind_addr(l_str) &&
+                    (Some(@socket.Addr::parse(u_str)) catch { _ => None })
                     is Some(u_addr) {
                     worker_udp_slots[slot_idx] = Some(u_addr)
                     worker_loop_slots[slot_idx] = Some(l_str)
@@ -335,8 +356,11 @@ pub async fn run_multiprocess_cluster(
       if w == 0 && !cfg.tls_key_file.is_empty() {
         child_args.push("--tls-key-file=\{cfg.tls_key_file}")
       }
-      if !cfg.enable_debug_http {
-        child_args.push("--enable-debug-http=false")
+      if cfg.enable_debug_http {
+        child_args.push("--enable-debug-http=true")
+      }
+      if cfg.allow_unauthenticated {
+        child_args.push("--allow-unauthenticated=true")
       }
       if w == 0 && !cfg.mesh_listen_udp.is_empty() {
         child_args.push("--mesh-listen=\{cfg.mesh_listen_udp}")
@@ -354,7 +378,7 @@ pub async fn run_multiprocess_cluster(
         group,
         exe_path[:],
         child_args[:],
-        extra_env=child_env,
+        extra_env=build_child_env(w),
         cancel_handler=cancel_h,
         no_wait=true,
       )

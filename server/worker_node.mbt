@@ -87,15 +87,16 @@ pub fn derive_public_cert(
 }
 
 ///|
-/// Derive this node's dedicated inter-node Raw QUIC mTLS certificate using a distinct domain-separated
-/// seed (isolated from the public ingress certificate) and configured `mesh_sni`.
+/// Derive this node's dedicated inter-node Raw QUIC mTLS certificate using a node-scoped
+/// domain-separated seed (`lunacast-mesh-cert-v1:<node_id>`) so distinct nodes never share
+/// the same L3 private key, and tighten lifetime to 90 days.
 pub fn derive_mesh_cert(cfg : LunaCastConfig) -> @driver.ServerCert raise {
-  let mesh_seed = @cluster.derive_subkey(
-    cfg.cert_seed[:],
-    b"lunacast-mesh-cert-v1"[:],
+  let domain = @cluster.string_to_utf8_bytes(
+    "lunacast-mesh-cert-v1:\{cfg.node_id}",
   )
+  let mesh_seed = @cluster.derive_subkey(cfg.cert_seed[:], domain[:])
   let sni = if cfg.mesh_sni.is_empty() { "localhost" } else { cfg.mesh_sni }
-  @driver.generate_mesh_mtls_cert(mesh_seed[:], host=sni, valid_days=3650)
+  @driver.generate_mesh_mtls_cert(mesh_seed[:], host=sni, valid_days=90)
 }
 
 ///|
@@ -126,6 +127,7 @@ pub struct WorkerRuntime {
   priv mut last_sfu_tick_ms : UInt64
   priv room_catalog_aliases : Map[String, UInt64]
   priv room_catalog_empty_since : Map[String, UInt64]
+  priv muted_participant_roles : Map[String, Bool]
   priv pending_room_syncs : @async.Queue[Bytes]
   priv webhook_queue : @async.Queue[(String, @sfu.WebhookEvent)]
   priv conns : Map[Bytes, ActivePeerConn]
@@ -164,6 +166,10 @@ pub struct WorkerRuntime {
 
 ///|
 pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
+  match cfg.validate_runtime_security() {
+    Ok(_) => ()
+    Err(msg) => raise Failure::Failure(msg)
+  }
   let init_bucket = (@async.now() / 1000L / public_cert_bucket_sec).reinterpret_as_uint64()
   let cert = derive_public_cert(cfg)
   let public_tls_server = @driver.RotatingTlsServer::new(cert, alpn=[
@@ -218,6 +224,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     last_sfu_tick_ms: 0UL,
     room_catalog_aliases: Map([]),
     room_catalog_empty_since: Map([]),
+    muted_participant_roles: Map([]),
     pending_room_syncs: @async.Queue(kind=Blocking(internal_queue_cap)),
     webhook_queue: @async.Queue(kind=Blocking(internal_queue_cap)),
     conns: Map([]),
@@ -336,7 +343,9 @@ pub fn WorkerRuntime::register_sibling_loop(
   addr : String,
   now_ms~ : UInt64 = 0UL,
 ) -> Unit {
-  if slot == self.cfg.worker_slot || addr.is_empty() {
+  if slot == self.cfg.worker_slot ||
+    addr.is_empty() ||
+    !is_loopback_bind_addr(addr) {
     return
   }
   for i = 0; i < self.sibling_loops.length(); i = i + 1 {

@@ -190,6 +190,12 @@ pub fn mint_room_jwt_from_args(
   if subject.is_empty() {
     return Err("--sub=<uid> is required")
   }
+  if subject == "*" ||
+    subject == "." ||
+    subject == ".." ||
+    subject.has_prefix(".") {
+    return Err("--sub must not be '*', '.', '..', or start with '.'")
+  }
   for ch in subject {
     if ch == '/' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
       return Err("--sub must not contain '/' or whitespace")
@@ -197,6 +203,12 @@ pub fn mint_room_jwt_from_args(
   }
   if room_id.is_empty() && custom_root.is_empty() {
     return Err("either --room=<room_id> or --root=<prefix> is required")
+  }
+  if room_id == "*" ||
+    room_id == "." ||
+    room_id == ".." ||
+    room_id.has_prefix(".") {
+    return Err("--room must not be '*', '.', '..', or start with '.'")
   }
   for ch in room_id {
     if ch == '/' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {

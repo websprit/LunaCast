@@ -107,9 +107,9 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 | `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` | 视频清晰度与 Simulcast 档位 |
 | `codec` | `h264` \| `h265` | 视频编码器偏好（`h265` 探测硬件支持失败时自动回退 H.264） |
 | `rate` | `0`（或 `500000`） | 可选接收带宽上限（bps，`0` 表示不限） |
-| `wt` | `https://host:4433/moq` | 覆盖 WebTransport 连接地址 |
-| `admin` | `https://host:8443` | 覆盖 `/certificate.sha256` 与 `/ws` 的基础地址 |
-| `code` | `my-room-secret` | 预填服务端要求的房间访问码 |
+| `wt` | `https://host:4433/moq` | 开发调试覆盖 WebTransport 地址（禁止将同源 `/api/token` 自动签发的 JWT 发往非可信外部主机） |
+| `admin` | `https://host:8443` | 开发调试覆盖 `/certificate.sha256` 与 `/ws` 基础地址（同样受非可信主机 JWT 防外泄保护） |
+| `code` | `my-room-secret` | 预填服务端要求的房间访问码（页面读取后立即通过 `history.replaceState` 从地址栏剥离） |
 
 ### 3.4 内置自检与无头 Chrome 端到端测试
 
@@ -144,10 +144,12 @@ lunacast \
   --auto-room-catalog=true \
   --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret \
   --cert-seed-file=/var/run/lunacast/secrets/cert-seed \
-  --admin-token-file=/var/run/lunacast/secrets/admin-token
+  --admin-token-file=/var/run/lunacast/secrets/admin-token \
+  --auth-jwt-secret-file=/var/run/lunacast/secrets/auth-jwt-secret
 ```
 
-**管理面物理隔离特性**：
+**管理面物理隔离与安全默认策略**：
+- **默认 Fail-Closed 与关闭调试 HTTP**：服务端默认要求提供有效 JWT 验签密钥（`--auth-jwt-secret-file` / `LUNACAST_AUTH_JWT_SECRET` / `LUNACAST_AUTH_JWT_ED25519_PUB`），未配置时拒绝启动（仅本地开发可显式传 `--allow-unauthenticated=true`）；`--enable-debug-http` 默认为 `false`（关闭 `/announced` 与 `/fetch/*`）。
 - 对外 `--ws-listen`（`8443/tcp`）**仅开放** `GET /ws`（RFC 6455 `QMUX-v1`）与公开只读 `GET/HEAD/OPTIONS /certificate.sha256`（含 CORS 响应头）。
 - `/metrics`、`/drain`、`/rooms/*`、`/healthz`、`/readyz`、`/livez` 在 `--ws-listen` 上统一返回 **`404`**，严格隔离在回环 `--admin-http`（`127.0.0.1:8080`）。
 
@@ -245,9 +247,10 @@ kubectl -n lunacast create secret tls lunacast-tls \
 
 # 3. 按实际域名修改 deploy/k8s/configmap.yaml（LUNACAST_ALLOWED_ORIGINS、LUNACAST_PUBLIC_URI 等），
 #    若使用自建镜像仓库，同步替换 daemonset.yaml（或 statefulset.yaml）中的 image 字段。
-#    注意：daemonset.yaml / statefulset.yaml 默认在 8443 暴露明文 WS（供外部反代终止 TLS）；
-#    如需在 8443 原生终止 WSS/HTTPS，请将 `lunacast-tls` 挂载至 `/var/run/lunacast/tls`
+#    注意：daemonset.yaml / statefulset.yaml 默认将 `--ws-listen=127.0.0.1:8443` 锁定在回环地址（供同机 sidecar/反代终止 TLS，避免公网暴露明文 WS）；
+#    如需在 8443 对外原生终止 WSS/HTTPS，请改为 `--ws-listen=0.0.0.0:8443`，将 `lunacast-tls` 挂载至 `/var/run/lunacast/tls`，
 #    并添加 `--tls-cert-file=/var/run/lunacast/tls/tls.crt` 与 `--tls-key-file=/var/run/lunacast/tls/tls.key`。
+#    因服务端默认启用 fail-closed 鉴权，请务必在 `lunacast-secrets` 中配置有效的 `auth-jwt-secret`（或 Ed25519 公钥）。
 kubectl apply -k deploy/k8s/
 
 # 4. 验证 Pod 就绪状态与（启用原生 TLS 后）WSS 管理面隔离
@@ -274,8 +277,9 @@ sudo cp deploy/systemd/lunacast.env.example /etc/lunacast/lunacast.env
 sudo chmod 0600 /etc/lunacast/lunacast.env   # 填入 LUNACAST_* 密钥路径/变量
 sudo cp deploy/systemd/lunacast.service /etc/systemd/system/
 # 按实际拓扑调整 /etc/systemd/system/lunacast.service 中的 ExecStart：
-#   - 单机设为 --cluster=standalone，多机填写真实 --cluster-endpoints（etcd）
-#   - 补充 --auto-room-catalog=true、--enable-debug-http=false 与 --allowed-origins=https://meet.example.com
+#   - 单机设为 --cluster=standalone，多机填写真实 https:// --cluster-endpoints（etcd）
+#   - 模板已默认开启 `--auto-room-catalog=true` 与 `--enable-debug-http=false`，请按需配置 `--allowed-origins=https://meet.example.com`
+#   - 请确保在 /etc/lunacast/lunacast.env 中配置有效 JWT 验签密钥（默认 fail-closed，未配置且未传 --allow-unauthenticated=true 将拒绝启动）
 #   - 如需原生 WSS 降级，追加 --ws-listen=0.0.0.0:8443 --tls-cert-file=... --tls-key-file=...
 sudo systemctl daemon-reload
 sudo systemctl enable --now lunacast

@@ -582,7 +582,8 @@ async test "StaticGossipDirectory blocks hop_count=255 wrap, replays, and expire
     lease_until_ms: 5000UL,
   }
   let rt_body = @cluster.encode_route_origin(wrap_rt)
-  let pkt_buf = Buffer(capacity=15 + rt_body.length() + 32)
+  let wall_ms = (@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64()
+  let pkt_buf = Buffer(capacity=23 + rt_body.length() + 32)
   pkt_buf.write_byte(b'L')
   pkt_buf.write_byte(b'G')
   pkt_buf.write_byte(b'\x03') // gossip_op_route_upsert
@@ -593,6 +594,9 @@ async test "StaticGossipDirectory blocks hop_count=255 wrap, replays, and expire
   // seq = 100
   for sh = 56; sh >= 0; sh = sh - 8 {
     pkt_buf.write_byte(((100UL >> sh) & 0xFFUL).to_byte())
+  }
+  for sh = 56; sh >= 0; sh = sh - 8 {
+    pkt_buf.write_byte(((wall_ms >> sh) & 0xFFUL).to_byte())
   }
   pkt_buf.write_bytesview(rt_body[:])
   let unsigned = pkt_buf.to_bytes()
@@ -786,7 +790,8 @@ async test "regression: Gossip 64-packet out-of-order anti-replay window and con
       lease_until_ms: 10_000UL,
     }
     let body = try! @cluster.encode_route_origin(rt)
-    let pb = Buffer(capacity=15 + body.length() + 32)
+    let wall_ms = (@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64()
+    let pb = Buffer(capacity=23 + body.length() + 32)
     pb.write_byte(b'L')
     pb.write_byte(b'G')
     pb.write_byte(b'\x03')
@@ -796,6 +801,9 @@ async test "regression: Gossip 64-packet out-of-order anti-replay window and con
     pb.write_byte((body.length() & 0xFF).to_byte())
     for sh = 56; sh >= 0; sh = sh - 8 {
       pb.write_byte(((seq >> sh) & 0xFFUL).to_byte())
+    }
+    for sh = 56; sh >= 0; sh = sh - 8 {
+      pb.write_byte(((wall_ms >> sh) & 0xFFUL).to_byte())
     }
     pb.write_bytesview(body[:])
     let unsigned = pb.to_bytes()
@@ -891,4 +899,137 @@ async test "regression: Gossip 64-packet out-of-order anti-replay window and con
     r_raw.close()
     tcp_srv.close()
   })
+}
+
+///|
+async test "Security regression: reject empty route/bad public_uri, directory HMAC tamper, and cross-node gossip spoofing" {
+  // 1. Empty namespace route and non-moqt/https `public_uri` MUST fail encoding.
+  let bad_uri_ok = (Some(
+      @cluster.encode_node_record({
+        node_id: 1,
+        public_uri: "javascript:alert(1)",
+        mesh_addr: "127.0.0.1:9000",
+        worker_count: b'\x01',
+        status: Healthy,
+        revision: 1UL,
+        lease_until_ms: 1000UL,
+      }),
+    ) catch {
+      _ => None
+    })
+    is Some(_)
+  assert_false(bad_uri_ok)
+
+  let empty_route_ok = (Some(
+      @cluster.encode_route_origin({
+        namespace_prefix: { parts: [], },
+        origin_node: 1,
+        hop_count: b'\x00',
+        revision: 1UL,
+        lease_until_ms: 1000UL,
+      }),
+    ) catch {
+      _ => None
+    })
+    is Some(_)
+  assert_false(empty_route_ok)
+
+  // 2. Directory value HMAC sealing rejects unsigned & tampered payloads.
+  let sec = Bytes::make(32, b'\x7A')
+  let body = b"node-payload-1234"
+  let sealed_val = @cluster.seal_directory_value(sec[:], body[:])
+  assert_eq(@cluster.open_directory_value(sec[:], sealed_val[:]), Some(body))
+  assert_eq(@cluster.open_directory_value(sec[:], body[:]), None)
+  let bad = FixedArray::make(sealed_val.length(), b'\x00')
+  for i = 0; i < sealed_val.length(); i = i + 1 {
+    bad[i] = sealed_val.unsafe_get(i)
+  }
+  bad[4] = bad[4] ^ b'\xFF'
+  assert_eq(
+    @cluster.open_directory_value(sec[:], bad.unsafe_reinterpret_as_bytes()[:]),
+    None,
+  )
+
+  // 3. StaticGossipDirectory MUST ignore cross-node `remove_node` / `withdraw_route` spoofing!
+  let g1_raw = @cluster.StaticGossipDirectory::bind(
+    local_node=1,
+    bind_addr="127.0.0.1:0",
+    seed_peers=[],
+    secret=sec,
+  )
+  let g2_raw = @cluster.StaticGossipDirectory::bind(
+    local_node=2,
+    bind_addr="127.0.0.1:0",
+    seed_peers=[g1_raw.local_addr().to_string()],
+    secret=sec,
+  )
+  let g3_raw = @cluster.StaticGossipDirectory::bind(
+    local_node=3,
+    bind_addr="127.0.0.1:0",
+    seed_peers=[g1_raw.local_addr().to_string()],
+    secret=sec,
+  )
+  g1_raw.add_peer(g2_raw.local_addr())
+  g1_raw.add_peer(g3_raw.local_addr())
+  let g1 = as_dir(g1_raw)
+  let g2 = as_dir(g2_raw)
+  let g3 = as_dir(g3_raw)
+  let now = @async.now().reinterpret_as_uint64()
+  g2.register_or_renew_node(
+    {
+      node_id: 2,
+      public_uri: "https://g2.example:4433/moq",
+      mesh_addr: "127.0.0.1:18002",
+      worker_count: b'\x01',
+      status: Healthy,
+      revision: 1UL,
+      lease_until_ms: 0UL,
+    },
+    ttl_ms=30_000UL,
+    now_ms=now,
+  )
+  assert_true(
+    g2.publish_route(
+      {
+        namespace_prefix: mk_ns([b"tenant", b"g2"]),
+        origin_node: 2,
+        hop_count: b'\x00',
+        revision: 1UL,
+        lease_until_ms: 0UL,
+      },
+      ttl_ms=30_000UL,
+      now_ms=now,
+    ),
+  )
+  ignore(g1.sync(now_ms=now + 10UL))
+  assert_true(g1.get_node(2, now_ms=now + 10UL) is Some(_))
+  assert_eq(
+    g1
+    .lookup_route_origins(
+      mk_ns([b"tenant", b"g2"]),
+      exclude_node=1,
+      now_ms=now + 10UL,
+    )
+    .length(),
+    1,
+  )
+  // Compromised node 3 attempts to remove node 2 and withdraw node 2's route!
+  g3.remove_node(2)
+  g3.withdraw_route(mk_ns([b"tenant", b"g2"]), 2)
+  ignore(g1.sync(now_ms=now + 20UL))
+  // Node 1 MUST retain both node 2 and its route (sender ownership binding).
+  assert_true(g1.get_node(2, now_ms=now + 20UL) is Some(_))
+  assert_eq(
+    g1
+    .lookup_route_origins(
+      mk_ns([b"tenant", b"g2"]),
+      exclude_node=1,
+      now_ms=now + 20UL,
+    )
+    .length(),
+    1,
+  )
+  g1_raw.close()
+  g2_raw.close()
+  g3_raw.close()
 }

@@ -189,54 +189,6 @@ fn render_prometheus_metrics(rt : WorkerRuntime) -> String {
 }
 
 ///|
-/// Check `Origin` & `Host` headers on sensitive endpoints (`/metrics`, `/drain`) to block
-/// browser-based DNS Rebinding attacks against loopback / internal admin sockets.
-fn check_admin_host_origin(req : @http.Request, cfg : LunaCastConfig) -> Bool {
-  let is_loopback_host = fn(host : String) -> Bool {
-    let h = host.to_lower()
-    h == "localhost" ||
-    h.has_prefix("localhost:") ||
-    h == "127.0.0.1" ||
-    h.has_prefix("127.0.0.1:") ||
-    h == "[::1]" ||
-    h.has_prefix("[::1]:")
-  }
-  if req.headers.get(@http.CaseInsensitiveString("origin")) is Some(orig) {
-    let mut origin_ok = false
-    if !cfg.allowed_origins.is_empty() {
-      for allow in cfg.allowed_origins {
-        if allow == "*" || allow == orig {
-          origin_ok = true
-          break
-        }
-      }
-    } else {
-      let lo = orig.to_lower()
-      origin_ok = lo.has_prefix("http://localhost") ||
-        lo.has_prefix("https://localhost") ||
-        lo.has_prefix("http://127.0.0.1") ||
-        lo.has_prefix("https://127.0.0.1") ||
-        lo.has_prefix("http://[::1]") ||
-        lo.has_prefix("https://[::1]")
-    }
-    if !origin_ok {
-      return false
-    }
-  }
-  let bound_loop = cfg.admin_http.has_prefix("127.") ||
-    cfg.admin_http.has_prefix("localhost") ||
-    cfg.admin_http.has_prefix("[::1]")
-  if bound_loop {
-    if req.headers.get(@http.CaseInsensitiveString("host")) is Some(h) {
-      if !is_loopback_host(h) {
-        return false
-      }
-    }
-  }
-  true
-}
-
-///|
 fn strip_query_string(path : String) -> String {
   for i = 0; i < path.length(); i = i + 1 {
     if path.code_unit_at(i).to_int() == 63 {
@@ -302,7 +254,8 @@ fn build_dx_cors_headers(
 }
 
 ///|
-/// Enforce JWT or Admin Token authorization on DX discovery/fetch endpoints when auth is enabled.
+/// Enforce Admin Token or scoped JWT authorization on DX discovery/fetch endpoints.
+/// Always falls back to `verify_admin_token` even when JWT auth is disabled (`allow_unauthenticated`).
 fn authorize_dx_http_request(
   rt : WorkerRuntime,
   req : @http.Request,
@@ -310,11 +263,11 @@ fn authorize_dx_http_request(
   target_ns : @wire.TrackNamespace,
   track_name~ : Bytes = b"",
 ) -> Bool {
-  if !rt.auth.is_enabled() {
-    return true
-  }
   if verify_admin_token(req.headers, rt.cfg.admin_token) {
     return true
+  }
+  if !rt.auth.is_enabled() {
+    return false
   }
   guard extract_bearer_token_bytes(req.headers) is Some(jwt_bytes) else {
     return false
@@ -328,6 +281,14 @@ fn authorize_dx_http_request(
     track_name~,
   )
   dec is (Allowed(_) | OpenMode)
+}
+
+///|
+fn err_close_headers() -> Map[@http.CaseInsensitiveString, String] {
+  Map([
+    (@http.CaseInsensitiveString("content-type"), "application/json"),
+    (@http.CaseInsensitiveString("connection"), "close"),
+  ])
 }
 
 ///|
@@ -388,6 +349,12 @@ async fn handle_admin_request(
     ),
   ])
   let clean_path = strip_query_string(req.path)
+  if has_unsafe_http_path(clean_path) {
+    conn.send_response(400, "Bad Request", extra_headers=err_close_headers())
+    conn.write(json_err("invalid request path"))
+    conn.end_response()
+    return
+  }
 
   // WebSocket `QMUX-v1` MOQT fallback upgrade (`GET /ws`) with isolated concurrency cap.
   if clean_path == "/ws" {
@@ -458,8 +425,7 @@ async fn handle_admin_request(
       return
     }
     if !check_admin_host_origin(req, rt.cfg) {
-      drain_bounded_body(body_reader)
-      conn.send_response(403, "Forbidden", extra_headers=hdrs)
+      conn.send_response(403, "Forbidden", extra_headers=err_close_headers())
       conn.write(json_err("forbidden host or origin"))
       conn.end_response()
       return
@@ -479,7 +445,7 @@ async fn handle_admin_request(
     }
     let pfx : @wire.TrackNamespace = { parts: split_prefix_segments(pfx_str), }
     if !authorize_dx_http_request(rt, req, SubscribeNamespace, pfx) {
-      conn.send_response(401, "Unauthorized", extra_headers=hdrs)
+      conn.send_response(401, "Unauthorized", extra_headers=err_close_headers())
       conn.write(json_err("missing or unauthorized bearer token"))
       conn.end_response()
       return
@@ -518,8 +484,7 @@ async fn handle_admin_request(
       return
     }
     if !check_admin_host_origin(req, rt.cfg) {
-      drain_bounded_body(body_reader)
-      conn.send_response(403, "Forbidden", extra_headers=hdrs)
+      conn.send_response(403, "Forbidden", extra_headers=err_close_headers())
       conn.write(json_err("forbidden host or origin"))
       conn.end_response()
       return
@@ -557,7 +522,7 @@ async fn handle_admin_request(
         full_tr.track_ns,
         track_name~,
       ) {
-      conn.send_response(401, "Unauthorized", extra_headers=hdrs)
+      conn.send_response(401, "Unauthorized", extra_headers=err_close_headers())
       conn.write(json_err("missing or unauthorized bearer token"))
       conn.end_response()
       return
@@ -657,8 +622,7 @@ async fn handle_admin_request(
 
   if clean_path == "/metrics" {
     if !check_admin_host_origin(req, rt.cfg) {
-      drain_bounded_body(body_reader)
-      conn.send_response(403, "Forbidden", extra_headers=hdrs)
+      conn.send_response(403, "Forbidden", extra_headers=err_close_headers())
       conn.write(json_err("forbidden host or origin"))
       conn.end_response()
       return
@@ -667,6 +631,15 @@ async fn handle_admin_request(
       drain_bounded_body(body_reader)
       conn.send_response(405, "Method Not Allowed", extra_headers=hdrs)
       conn.write(json_err("GET required"))
+      conn.end_response()
+      return
+    }
+    let require_metrics_auth = rt.auth.is_enabled() ||
+      !is_loopback_bind_addr(rt.cfg.admin_http)
+    if require_metrics_auth &&
+      !verify_admin_token(req.headers, rt.cfg.admin_token) {
+      conn.send_response(401, "Unauthorized", extra_headers=err_close_headers())
+      conn.write(json_err("missing or invalid admin bearer token"))
       conn.end_response()
       return
     }
@@ -687,8 +660,7 @@ async fn handle_admin_request(
 
   if clean_path == "/drain" {
     if !check_admin_host_origin(req, rt.cfg) {
-      drain_bounded_body(body_reader)
-      conn.send_response(403, "Forbidden", extra_headers=hdrs)
+      conn.send_response(403, "Forbidden", extra_headers=err_close_headers())
       conn.write(json_err("forbidden host or origin"))
       conn.end_response()
       return
@@ -701,8 +673,7 @@ async fn handle_admin_request(
       return
     }
     if !verify_admin_token(req.headers, rt.cfg.admin_token) {
-      drain_bounded_body(body_reader)
-      conn.send_response(401, "Unauthorized", extra_headers=hdrs)
+      conn.send_response(401, "Unauthorized", extra_headers=err_close_headers())
       conn.write(json_err("missing or invalid admin bearer token"))
       conn.end_response()
       return
@@ -711,7 +682,11 @@ async fn handle_admin_request(
       _ => None
     }
     guard body_opt is Some(raw_bytes) else {
-      conn.send_response(413, "Payload Too Large", extra_headers=hdrs)
+      conn.send_response(
+        413,
+        "Payload Too Large",
+        extra_headers=err_close_headers(),
+      )
       conn.write(json_err("drain request body exceeds 4096 bytes"))
       conn.end_response()
       return

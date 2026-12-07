@@ -116,8 +116,33 @@ fn encode_resp_command(args : ArrayView[Bytes]) -> Bytes {
 }
 
 ///|
-async fn read_resp_line_bounded(tcp : @socket.Tcp) -> String {
-  let line_opt = tcp.read_until("\r\n") catch {
+priv enum RedisStream {
+  PlainTcp(@socket.Tcp)
+  TlsConn(@socket.Tcp, @tls.Tls)
+}
+
+///|
+fn RedisStream::close(self : RedisStream) -> Unit {
+  match self {
+    PlainTcp(c) => c.close()
+    TlsConn(c, t) => {
+      t.close()
+      c.close()
+    }
+  }
+}
+
+///|
+async fn RedisStream::write_all(self : RedisStream, data : BytesView) -> Unit {
+  match self {
+    PlainTcp(c) => c.write(data)
+    TlsConn(_, t) => t.write(data)
+  }
+}
+
+///|
+async fn[R : @io.Reader] read_resp_line_bounded(stream : R) -> String {
+  let line_opt = stream.read_until("\r\n") catch {
     _ => raise IoFailure("socket error reading RESP line")
   }
   guard line_opt is Some(line) && line.length() >= 1 else {
@@ -130,11 +155,14 @@ async fn read_resp_line_bounded(tcp : @socket.Tcp) -> String {
 }
 
 ///|
-async fn read_resp_val(tcp : @socket.Tcp, depth : Int32) -> RespVal {
+async fn[R : @io.Reader] read_resp_val_reader(
+  stream : R,
+  depth : Int32,
+) -> RespVal {
   if depth > 4 {
     raise WireMalformed("RESP nesting depth exceeded")
   }
-  let line = read_resp_line_bounded(tcp)
+  let line = read_resp_line_bounded(stream)
   let tag = line[0].to_int()
   let rest = line[1:]
   match tag {
@@ -155,7 +183,7 @@ async fn read_resp_val(tcp : @socket.Tcp, depth : Int32) -> RespVal {
         raise CapacityExceeded("RESP bulk string exceeds 64 KiB cap")
       }
       let n = n64.to_int()
-      let raw = tcp.read_exactly(n + 2) catch {
+      let raw = stream.read_exactly(n + 2) catch {
         _ => raise WireMalformed("truncated RESP bulk payload")
       }
       if raw.length() != n + 2 || raw[n] != b'\r' || raw[n + 1] != b'\n' {
@@ -175,7 +203,7 @@ async fn read_resp_val(tcp : @socket.Tcp, depth : Int32) -> RespVal {
       let cnt = cnt64.to_int()
       let items : Array[RespVal] = Array(capacity=cnt)
       for i = 0; i < cnt; i = i + 1 {
-        items.push(read_resp_val(tcp, depth + 1))
+        items.push(read_resp_val_reader(stream, depth + 1))
       }
       Arr(items)
     }
@@ -184,16 +212,26 @@ async fn read_resp_val(tcp : @socket.Tcp, depth : Int32) -> RespVal {
 }
 
 ///|
+async fn read_resp_val(stream : RedisStream, depth : Int32) -> RespVal {
+  match stream {
+    PlainTcp(c) => read_resp_val_reader(c, depth)
+    TlsConn(_, t) => read_resp_val_reader(t, depth)
+  }
+}
+
+///|
 pub struct RedisDirectory {
   priv host : String
   priv port : Int32
+  priv use_tls : Bool
   priv mut resolved_addr : @socket.Addr?
   priv prefix : String
   priv username : String
   priv password : String
+  priv auth_secret : Bytes
   priv store : ClusterStateStore
   priv io_mutex : @async.Semaphore
-  priv mut conn : @socket.Tcp?
+  priv mut conn : RedisStream?
 }
 
 ///|
@@ -203,16 +241,26 @@ pub fn RedisDirectory::new(
   prefix~ : String = "lunacast:v1",
   username~ : String = "",
   password~ : String = "",
+  auth_secret~ : Bytes = b"",
 ) -> RedisDirectory raise ClusterError {
-  let (host, port) = split_host_port(endpoint)
-  let resolved_addr = Some(@socket.Addr::parse(endpoint[:])) catch { _ => None }
+  let (use_tls, clean_ep) = if endpoint.has_prefix("rediss://") {
+    (true, endpoint[9:].to_owned())
+  } else if endpoint.has_prefix("redis://") {
+    (false, endpoint[8:].to_owned())
+  } else {
+    (false, endpoint)
+  }
+  let (host, port) = split_host_port(clean_ep)
+  let resolved_addr = Some(@socket.Addr::parse(clean_ep[:])) catch { _ => None }
   {
     host,
     port,
+    use_tls,
     resolved_addr,
     prefix,
     username,
     password,
+    auth_secret,
     store: ClusterStateStore::new(local_node~),
     io_mutex: @async.Semaphore(1),
     conn: None,
@@ -262,12 +310,27 @@ async fn RedisDirectory::exec(
   self.io_mutex.acquire()
   defer self.io_mutex.release()
   for attempt = 0; attempt < 2; attempt = attempt + 1 {
-    let tcp = match self.conn {
+    let stream = match self.conn {
       Some(c) => c
       None => {
         let addr = self.resolve_endpoint()
-        let c = @async.with_timeout(5000, () => @socket.Tcp::connect(addr)) catch {
+        let raw_tcp = @async.with_timeout(5000, () => @socket.Tcp::connect(addr)) catch {
           _ => raise IoFailure("failed to connect to Redis \{addr}")
+        }
+        let c : RedisStream = if self.use_tls {
+          let t = @async.with_timeout(5000, () => {
+            @tls.Tls::client(raw_tcp, host=self.host, sni=true)
+          }) catch {
+            _ => {
+              raw_tcp.close()
+              raise IoFailure(
+                "failed TLS handshake with Redis \{self.host}:\{self.port}",
+              )
+            }
+          }
+          TlsConn(raw_tcp, t)
+        } else {
+          PlainTcp(raw_tcp)
         }
         if !self.password.is_empty() {
           errdefer c.close()
@@ -281,7 +344,9 @@ async fn RedisDirectory::exec(
             ]
           }
           let auth_wire = encode_resp_command(auth_args[:])
-          let w_ok = @async.with_timeout_opt(5000, () => c.write(auth_wire)) catch {
+          let w_ok = @async.with_timeout_opt(5000, () => {
+            c.write_all(auth_wire[:])
+          }) catch {
             _ => None
           }
           if w_ok is None {
@@ -299,12 +364,12 @@ async fn RedisDirectory::exec(
       }
     }
     let wire = encode_resp_command(args)
-    let w_ok = @async.with_timeout_opt(5000, () => tcp.write(wire)) catch {
+    let w_ok = @async.with_timeout_opt(5000, () => stream.write_all(wire[:])) catch {
       _ => None
     }
     if w_ok is Some(_) {
       let r_res : Result[RespVal, Error] = try {
-        let v = @async.with_timeout(5000, () => read_resp_val(tcp, 0)) catch {
+        let v = @async.with_timeout(5000, () => read_resp_val(stream, 0)) catch {
           _ => raise IoFailure("Redis read timeout or socket error")
         }
         Ok(v)
@@ -364,9 +429,10 @@ pub impl ClusterDirectory for RedisDirectory with fn register_or_renew_node(
     rec.revision
   }
   let stamped : NodeRecord = { ..rec, revision: rev, lease_until_ms: 0UL, }
+  let encoded = encode_node_record(stamped)
   self.set_key(
     "\{self.prefix}:node:\{rec.node_id}",
-    encode_node_record(stamped),
+    seal_directory_value(self.auth_secret[:], encoded[:]),
     ttl_ms,
   )
   let exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
@@ -391,9 +457,10 @@ pub impl ClusterDirectory for RedisDirectory with fn mark_node_draining(
   } else {
     default_lease_ttl_ms
   }
+  let encoded = encode_node_record(updated)
   self.set_key(
     "\{self.prefix}:node:\{node_id}",
-    encode_node_record(updated),
+    seal_directory_value(self.auth_secret[:], encoded[:]),
     rem_ttl,
   )
   ignore(
@@ -438,9 +505,10 @@ pub impl ClusterDirectory for RedisDirectory with fn publish_route(
   }
   let stamped : RouteOrigin = { ..rt, revision: rev, lease_until_ms: 0UL, }
   let suffix = route_kv_suffix(rt.namespace_prefix, rt.origin_node)
+  let encoded = encode_route_origin(stamped)
   self.set_key(
     "\{self.prefix}:route:\{suffix}",
-    encode_route_origin(stamped),
+    seal_directory_value(self.auth_secret[:], encoded[:]),
     ttl_ms,
   )
   let exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
@@ -531,7 +599,11 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
           }
           guard kstr_opt is Some(kstr) else { continue }
           if kstr.has_prefix(node_pfx) {
-            if (Some(decode_node_record(vraw[:])) catch { _ => None })
+            guard open_directory_value(self.auth_secret[:], vraw[:])
+              is Some(verified) else {
+              continue
+            }
+            if (Some(decode_node_record(verified[:])) catch { _ => None })
               is Some(nd) {
               let bounded_nd = if nd.lease_until_ms == 0UL {
                 { ..nd, lease_until_ms: obs_exp, }
@@ -541,7 +613,11 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
               remote_nodes.push(bounded_nd)
             }
           } else if kstr.has_prefix(route_pfx) {
-            if (Some(decode_route_origin(vraw[:])) catch { _ => None })
+            guard open_directory_value(self.auth_secret[:], vraw[:])
+              is Some(verified) else {
+              continue
+            }
+            if (Some(decode_route_origin(verified[:])) catch { _ => None })
               is Some(rt) {
               let bounded_rt = if rt.lease_until_ms == 0UL {
                 { ..rt, lease_until_ms: obs_exp, }

@@ -116,183 +116,6 @@ fn WorkerRuntime::enqueue_pending_room_webhooks(self : WorkerRuntime) -> Unit {
 }
 
 ///|
-/// Parse `(is_tls, host_only, port, host_header, path)` from an `http://` or `https://` Webhook URL.
-fn parse_webhook_url(url : String) -> (Bool, String, Int32, String, String)? {
-  let (is_tls, rest, def_port) = if url.has_prefix("https://") {
-    (true, url[8:].to_owned(), 443)
-  } else if url.has_prefix("http://") {
-    (false, url[7:].to_owned(), 80)
-  } else {
-    return None
-  }
-  if rest.is_empty() {
-    return None
-  }
-  let mut slash = rest.length()
-  for i = 0; i < rest.length(); i = i + 1 {
-    let c = rest.code_unit_at(i).to_int()
-    if c <= 0x20 || c >= 0x7F {
-      return None
-    }
-    if c == 47 && slash == rest.length() {
-      slash = i
-    }
-  }
-  let auth = rest[:slash].to_owned()
-  let path = if slash < rest.length() { rest[slash:].to_owned() } else { "/" }
-  if auth.is_empty() || auth.contains("@") {
-    return None
-  }
-  if auth.has_prefix("[") {
-    let mut rb = -1
-    for i = 0; i < auth.length(); i = i + 1 {
-      if auth.code_unit_at(i).to_int() == 93 {
-        rb = i
-        break
-      }
-    }
-    if rb <= 1 {
-      return None
-    }
-    let v6_host = auth[1:rb].to_owned()
-    if rb + 1 == auth.length() {
-      return Some((is_tls, v6_host, def_port, auth, path))
-    }
-    if auth.code_unit_at(rb + 1).to_int() != 58 {
-      return None
-    }
-    guard parse_u32_simple(auth[rb + 2:]) is Some(p) && p >= 1 && p <= 65535 else {
-      return None
-    }
-    Some((is_tls, v6_host, p, auth, path))
-  } else {
-    let mut colon = -1
-    for i = 0; i < auth.length(); i = i + 1 {
-      if auth.code_unit_at(i).to_int() == 58 {
-        colon = i
-        break
-      }
-    }
-    if colon < 0 {
-      return Some((is_tls, auth, def_port, auth, path))
-    }
-    if colon == 0 || colon + 1 >= auth.length() {
-      return None
-    }
-    let host_only = auth[:colon].to_owned()
-    guard parse_u32_simple(auth[colon + 1:]) is Some(p) && p >= 1 && p <= 65535 else {
-      return None
-    }
-    Some((is_tls, host_only, p, auth, path))
-  }
-}
-
-///|
-/// Block Loopback, Link-Local/IMDS (`169.254.0.0/16`), RFC 1918, CGNAT, Multicast, and ULA targets.
-pub fn is_forbidden_webhook_host_or_ip(raw_host : String) -> Bool {
-  let mut h = raw_host.to_lower()
-  if h.has_prefix("[") && h.has_suffix("]") && h.length() >= 2 {
-    h = h[1:h.length() - 1].to_owned()
-  }
-  if h.is_empty() ||
-    h == "localhost" ||
-    h.has_suffix(".localhost") ||
-    h.has_suffix(".local") ||
-    h.has_suffix(".internal") {
-    return true
-  }
-  if h.contains(":") {
-    if h == "::1" ||
-      h == "::" ||
-      h == "::0" ||
-      h == "0:0:0:0:0:0:0:1" ||
-      h == "0:0:0:0:0:0:0:0" ||
-      h.has_prefix("fe80:") ||
-      h.has_prefix("fc") ||
-      h.has_prefix("fd") {
-      return true
-    }
-    if h.has_prefix("::ffff:") {
-      return is_forbidden_webhook_host_or_ip(h[7:].to_owned())
-    }
-    return false
-  }
-  // Check dotted IPv4 `a.b.c.d`
-  let octets : Array[Int32] = []
-  let mut start = 0
-  for i = 0; i <= h.length(); i = i + 1 {
-    if i == h.length() || h.code_unit_at(i).to_int() == 46 {
-      match parse_u32_simple(h[start:i]) {
-        Some(v) if v >= 0 && v <= 255 => octets.push(v)
-        _ => return false
-      }
-      start = i + 1
-    }
-  }
-  if octets.length() != 4 {
-    return false
-  }
-  let a = octets[0]
-  let b = octets[1]
-  a == 0 ||
-  a == 10 ||
-  a == 127 ||
-  (a == 100 && b >= 64 && b <= 127) ||
-  (a == 169 && b == 254) ||
-  (a == 172 && b >= 16 && b <= 31) ||
-  (a == 192 && b == 168) ||
-  a >= 224
-}
-
-///|
-fn extract_ip_from_socket_addr_str(addr_str : String) -> String {
-  if addr_str.has_prefix("[") {
-    for i = 1; i < addr_str.length(); i = i + 1 {
-      if addr_str.code_unit_at(i).to_int() == 93 {
-        return addr_str[1:i].to_owned()
-      }
-    }
-    return addr_str
-  }
-  let mut last_colon = -1
-  for i = 0; i < addr_str.length(); i = i + 1 {
-    if addr_str.code_unit_at(i).to_int() == 58 {
-      last_colon = i
-    }
-  }
-  if last_colon > 0 {
-    addr_str[:last_colon].to_owned()
-  } else {
-    addr_str
-  }
-}
-
-///|
-async fn resolve_verified_webhook_target(
-  url : String,
-  allow_private : Bool,
-) -> Result[(Bool, @socket.Addr, String, String), String] {
-  guard parse_webhook_url(url)
-    is Some((is_tls, host_only, port, host_hdr, path)) else {
-    return Err("malformed webhook URL (expected http:// or https://)")
-  }
-  if !allow_private && is_forbidden_webhook_host_or_ip(host_only) {
-    return Err("webhook host/IP is forbidden by SSRF protection policy")
-  }
-  let resolved_opt = Some(@socket.Addr::resolve(host_only, port~)) catch {
-    _ => None
-  }
-  guard resolved_opt is Some(resolved_addr) else {
-    return Err("failed resolving webhook target host")
-  }
-  let resolved_ip = extract_ip_from_socket_addr_str(resolved_addr.to_string())
-  if !allow_private && is_forbidden_webhook_host_or_ip(resolved_ip) {
-    return Err("webhook resolved IP is forbidden by SSRF protection policy")
-  }
-  Ok((is_tls, resolved_addr, host_hdr, path))
-}
-
-///|
 /// Immediately revoke `uid` below `revoke_below_gen` on this worker AND disconnect any active
 /// QUIC/WebTransport or WebSocket session belonging to that revoked subject!
 fn WorkerRuntime::enforce_local_subject_revocation(
@@ -305,9 +128,12 @@ fn WorkerRuntime::enforce_local_subject_revocation(
   let mut kicked_conns = 0
   for cid, pc in self.conns {
     if !pc.closed &&
-      pc.last_claims is Some(c) &&
-      c.subject == uid &&
-      c.generation < revoke_below_gen {
+      list_matches_revoked_subject(
+        pc.stream_grants,
+        pc.last_claims,
+        uid,
+        revoke_below_gen,
+      ) {
       if self.sess_refs.get(cid) is Some(sess) {
         sess.close(
           @wire.err_unauthorized,
@@ -322,9 +148,12 @@ fn WorkerRuntime::enforce_local_subject_revocation(
   }
   let dead_ws : Array[@relay.PeerId] = []
   for pid, wp in self.ws_peers {
-    if wp.last_claims is Some(c) &&
-      c.subject == uid &&
-      c.generation < revoke_below_gen {
+    if list_matches_revoked_subject(
+        wp.stream_grants,
+        wp.last_claims,
+        uid,
+        revoke_below_gen,
+      ) {
       (wp.kick_fn)(@wire.err_unauthorized)
       dead_ws.push(pid)
       kicked_conns += 1
@@ -347,17 +176,21 @@ fn WorkerRuntime::has_local_session_for_subject(
   self : WorkerRuntime,
   uid : String,
 ) -> Bool {
-  for _, pc in self.conns {
+  self.max_live_generation_for(uid) > 0L ||
+  (for _, pc in self.conns {
     if !pc.closed && pc.last_claims is Some(c) && c.subject == uid {
-      return true
+      break true
     }
-  }
-  for _, wp in self.ws_peers {
+  } nobreak {
+    false
+  }) ||
+  (for _, wp in self.ws_peers {
     if wp.last_claims is Some(c) && c.subject == uid {
-      return true
+      break true
     }
-  }
-  false
+  } nobreak {
+    false
+  })
 }
 
 ///|
@@ -417,29 +250,12 @@ async fn WorkerRuntime::run_webhook_dispatcher(self : WorkerRuntime) -> Unit {
     let sig_hex = encode_hex_bytes(mac_bytes[:])
     ignore(
       @async.with_timeout_opt(2_000, () => {
-        match
-          resolve_verified_webhook_target(url, self.cfg.allow_private_webhooks) {
-          Err(_) => ()
-          Ok((is_tls, resolved_addr, host_hdr, path)) => {
-            let connect_origin = if is_tls {
-              "https://\{host_hdr}"
-            } else {
-              "http://\{resolved_addr}"
-            }
-            let hdrs : Map[@http.CaseInsensitiveString, String] = Map([
-              (@http.CaseInsensitiveString("host"), host_hdr),
-              (@http.CaseInsensitiveString("content-type"), "application/json"),
-              (@http.CaseInsensitiveString("accept-encoding"), "identity"),
-              (
-                @http.CaseInsensitiveString("x-lunacast-signature"),
-                "sha256=\{sig_hex}",
-              ),
-            ])
-            let cli = @http.Client(connect_origin)
-            defer cli.close()
-            ignore(cli.post(path, body_bytes, extra_headers=hdrs))
-          }
-        }
+        deliver_verified_webhook_post(
+          url,
+          self.cfg.allow_private_webhooks,
+          body_bytes,
+          sig_hex,
+        )
       }) catch {
         _ => None
       },
@@ -700,7 +516,13 @@ async fn handle_room_admin_request(
           rt.has_local_session_for_subject(uid) ||
           body_obj.contains("revoke_below_gen") {
           let revoke_gen = json_i64_field(body_obj, "revoke_below_gen").unwrap_or_else(() => {
-              rt.auth.next_revocation_gen(uid)
+              let next_g = rt.auth.next_revocation_gen(uid)
+              let live_g = rt.max_live_generation_for(uid) + 1L
+              if live_g > next_g {
+                live_g
+              } else {
+                next_g
+              }
             },
           )
           let kicked_sessions = rt.kick_and_disconnect_cluster_subject(
@@ -750,6 +572,14 @@ async fn handle_room_admin_request(
         allow_remote_unmute=false,
       ) {
       Ok(_) => {
+        if muted {
+          let role = if track_name.is_empty() {
+            "microphone"
+          } else {
+            @sfu.classify_track_source_role(track_name)
+          }
+          rt.set_participant_role_muted(room_id, uid, role, true)
+        }
         rt.apply_track_mute_cluster(resolved_tracks, muted)
         rt.enqueue_pending_room_webhooks()
         let resp : Json = {
@@ -776,6 +606,12 @@ async fn handle_room_admin_request(
             name: @cluster.string_to_utf8_bytes(track_name),
           }
           if rt.cfg.workers > 1 || rt.relay.find_track(fb_tr) is Some(_) {
+            rt.set_participant_role_muted(
+              room_id,
+              uid,
+              @sfu.classify_track_source_role(track_name),
+              true,
+            )
             rt.apply_track_mute_cluster([fb_tr], true)
             let resp : Json = {
               "muted": Json::boolean(true),

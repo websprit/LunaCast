@@ -28,9 +28,7 @@ pub async fn WorkerRuntime::run(
   defer (if gossip_opt is Some(g) { g.close() })
 
   let cid_secret = cid_secret_from_cluster_secret(self.cfg.cluster_secret[:])
-  let proxy_auth_key = proxy_auth_key_from_cluster_secret(
-    self.cfg.cluster_secret[:],
-  )
+  let proxy_auth_key = effective_proxy_auth_key(self.cfg)
   let proxy_ret_opt : @socket.Addr? = if self.cfg.proxy_return_udp.is_empty() {
     None
   } else {
@@ -152,6 +150,9 @@ pub async fn WorkerRuntime::run(
       }
       if ws_srv_opt is Some(wsrv) {
         wsrv.close()
+      }
+      if ws_tls_srv_opt is Some(tsrv) {
+        tsrv.close()
       }
     })
 

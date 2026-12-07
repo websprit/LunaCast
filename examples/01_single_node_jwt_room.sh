@@ -48,6 +48,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
   --workers=1 \
   --listen="127.0.0.1:${QUIC_PORT}" \
   --admin-http="127.0.0.1:${ADMIN_PORT}" \
+  --enable-debug-http=true \
   --auto-room-catalog=true >/dev/null 2>&1 &
 SRV_PID=$!
 cleanup() {

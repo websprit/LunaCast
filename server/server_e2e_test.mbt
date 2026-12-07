@@ -86,6 +86,7 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
         listen_udp="127.0.0.1:0",
         loop_listen_tcp="127.0.0.1:0",
         proxy_return_udp="127.0.0.1:\{ret_port}",
+        allow_unauthenticated=true,
         cluster_secret~,
         cert_seed~,
       )
@@ -216,9 +217,14 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
 
   // Pre-derive ONLY public X.509 certificate DERs — NO node ever receives another node's private key or seed!
   let trusted_mesh_ders : Array[Bytes] = []
-  for seed in node_seeds {
+  for idx = 0; idx < node_seeds.length(); idx = idx + 1 {
     let tmp_base = @server.LunaCastConfig::default()
-    let mc = @server.derive_mesh_cert(tmp_base.with_overrides(cert_seed=seed))
+    let mc = @server.derive_mesh_cert(
+      tmp_base.with_overrides(
+        node_id=(idx + 1).to_uint16(),
+        cert_seed=node_seeds[idx],
+      ),
+    )
     trusted_mesh_ders.push(mc.cert_der())
   }
 
@@ -297,6 +303,7 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
         mesh_listen_udp="127.0.0.1:0",
         admin_http="127.0.0.1:0",
         admin_token=admin_tok,
+        allow_unauthenticated=true,
         cluster_kind=EtcdDir,
         cluster_endpoints=[etcd_ep],
         cluster_secret~,
@@ -437,7 +444,10 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
 async test "RENDEZVOUS_TIMEOUT (§9.19.6): expires with TIMEOUT (0x2), rejects invalid params immediately, and wakes on late publisher" {
   @async.with_task_group(group => {
     let base = @server.LunaCastConfig::default()
-    let cfg = base.with_overrides(listen_udp="127.0.0.1:0")
+    let cfg = base.with_overrides(
+      listen_udp="127.0.0.1:0",
+      allow_unauthenticated=true,
+    )
     let rt = @server.WorkerRuntime::new(cfg)
     let mut r_opt : @server.WorkerReadyInfo? = None
     group.spawn_bg(no_wait=true, () => rt.run(on_ready=i => r_opt = Some(i)))
@@ -534,7 +544,10 @@ async test "RENDEZVOUS_TIMEOUT (§9.19.6): expires with TIMEOUT (0x2), rejects i
 async test "REQUEST_UPDATE returns REQUEST_OK, PUBLISH_NAMESPACE closes cleanly, and task cancel (SIGTERM path) emits GOAWAY" {
   @async.with_task_group(group => {
     let base = @server.LunaCastConfig::default()
-    let cfg = base.with_overrides(listen_udp="127.0.0.1:0")
+    let cfg = base.with_overrides(
+      listen_udp="127.0.0.1:0",
+      allow_unauthenticated=true,
+    )
     let rt = @server.WorkerRuntime::new(cfg)
     let mut r_opt : @server.WorkerReadyInfo? = None
     let srv_task = group.spawn(() => rt.run(on_ready=i => r_opt = Some(i)))
@@ -598,8 +611,12 @@ async test "regression: L2 and L3 cascade pulls reap cleanly to 0 when all downs
   let seed2 = Bytes::make(32, b'\xB2')
   let base_tmp = @server.LunaCastConfig::default()
   let trusted = [
-    @server.derive_mesh_cert(base_tmp.with_overrides(cert_seed=seed1)).cert_der(),
-    @server.derive_mesh_cert(base_tmp.with_overrides(cert_seed=seed2)).cert_der(),
+    @server.derive_mesh_cert(
+      base_tmp.with_overrides(node_id=1, cert_seed=seed1),
+    ).cert_der(),
+    @server.derive_mesh_cert(
+      base_tmp.with_overrides(node_id=2, cert_seed=seed2),
+    ).cert_der(),
   ]
   let shared = @cluster.StandaloneDirectory::new(local_node=1)
   let shared_dir : &@cluster.ClusterDirectory = shared
@@ -609,6 +626,7 @@ async test "regression: L2 and L3 cascade pulls reap cleanly to 0 when all downs
       node_id=1,
       listen_udp="127.0.0.1:0",
       mesh_listen_udp="127.0.0.1:0",
+      allow_unauthenticated=true,
       cluster_secret~,
       cert_seed=seed1,
       trusted_cert_ders=trusted,
@@ -617,6 +635,7 @@ async test "regression: L2 and L3 cascade pulls reap cleanly to 0 when all downs
       node_id=2,
       listen_udp="127.0.0.1:0",
       mesh_listen_udp="127.0.0.1:0",
+      allow_unauthenticated=true,
       cluster_secret~,
       cert_seed=seed2,
       trusted_cert_ders=trusted,
@@ -683,7 +702,11 @@ async test "regression: L2 and L3 cascade pulls reap cleanly to 0 when all downs
 ///|
 async test "regression: supervisor fails closed without firing on_cluster_ready when worker spawn fails" {
   let base = @server.LunaCastConfig::default()
-  let cfg = base.with_overrides(workers=2, listen_udp="127.0.0.1:0")
+  let cfg = base.with_overrides(
+    workers=2,
+    listen_udp="127.0.0.1:0",
+    allow_unauthenticated=true,
+  )
   let mut ready_fired = 0
   let failed = try {
     @server.run_multiprocess_cluster(
@@ -706,8 +729,12 @@ async test "TrackStatus returns LARGEST_OBJECT, cross-node SUBSCRIBE_NAMESPACE d
   let seed2 = Bytes::make(32, b'\xC2')
   let base_tmp = @server.LunaCastConfig::default()
   let trusted = [
-    @server.derive_mesh_cert(base_tmp.with_overrides(cert_seed=seed1)).cert_der(),
-    @server.derive_mesh_cert(base_tmp.with_overrides(cert_seed=seed2)).cert_der(),
+    @server.derive_mesh_cert(
+      base_tmp.with_overrides(node_id=1, cert_seed=seed1),
+    ).cert_der(),
+    @server.derive_mesh_cert(
+      base_tmp.with_overrides(node_id=2, cert_seed=seed2),
+    ).cert_der(),
   ]
   let shared = @cluster.StandaloneDirectory::new(local_node=1)
   let shared_dir : &@cluster.ClusterDirectory = shared
@@ -718,6 +745,7 @@ async test "TrackStatus returns LARGEST_OBJECT, cross-node SUBSCRIBE_NAMESPACE d
       listen_udp="127.0.0.1:0",
       mesh_listen_udp="127.0.0.1:0",
       admin_http="127.0.0.1:0",
+      allow_unauthenticated=true,
       cluster_secret~,
       cert_seed=seed1,
       trusted_cert_ders=trusted,
@@ -726,6 +754,7 @@ async test "TrackStatus returns LARGEST_OBJECT, cross-node SUBSCRIBE_NAMESPACE d
       node_id=2,
       listen_udp="127.0.0.1:0",
       mesh_listen_udp="127.0.0.1:0",
+      allow_unauthenticated=true,
       cluster_secret~,
       cert_seed=seed2,
       trusted_cert_ders=trusted,
@@ -837,6 +866,7 @@ async test "TrackStatus returns LARGEST_OBJECT, cross-node SUBSCRIBE_NAMESPACE d
       worker_slot=b'\x00',
       listen_udp="127.0.0.1:\{w_port}",
       proxy_return_udp=rtr_ret.unwrap().to_string(),
+      allow_unauthenticated=true,
       cluster_secret=split_sec,
       cert_seed=split_seed,
     )

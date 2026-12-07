@@ -126,6 +126,9 @@ pub fn ClusterStateStore::upsert_node(
   if rec.node_id == 0 {
     raise InvalidConfig("node_id 0 is reserved")
   }
+  if !is_valid_cluster_public_uri(rec.public_uri) {
+    raise InvalidConfig("NodeRecord public_uri must use moqt:// or https://")
+  }
   for i = 0; i < self.nodes.length(); i = i + 1 {
     let cur = self.nodes[i]
     if cur.node_id == rec.node_id {
@@ -193,7 +196,8 @@ pub fn ClusterStateStore::upsert_route(
   if rt.origin_node == 0 {
     raise InvalidConfig("origin_node 0 is reserved")
   }
-  if @wire.is_reserved_dot_namespace(rt.namespace_prefix) {
+  if rt.namespace_prefix.parts.is_empty() ||
+    @wire.is_reserved_dot_namespace(rt.namespace_prefix) {
     return false
   }
   if rt.origin_node != self.local_node &&

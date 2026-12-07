@@ -62,6 +62,9 @@ pub struct LunaCastConfig {
   priv redis_password_file : String
   priv cluster_secret : Bytes
   priv cluster_secret_file : String
+  priv local_l2_secret : Bytes
+  priv etcd_token : String
+  priv etcd_token_file : String
   priv cert_seed : Bytes
   priv cert_seed_file : String
   /// PEM/DER public certificate files of trusted cluster mesh peers (NEVER private keys/seeds).
@@ -75,6 +78,7 @@ pub struct LunaCastConfig {
   priv auth_jwt_secret_file : String
   priv auth_jwt_ed25519_pub : Bytes
   priv auth_required_root : String
+  priv allow_unauthenticated : Bool
   priv webhook_secret : Bytes
   priv webhook_secret_file : String
   priv allow_private_webhooks : Bool
@@ -141,6 +145,51 @@ pub fn LunaCastConfig::cluster_endpoints(
 ///|
 pub fn LunaCastConfig::high_throughput(self : LunaCastConfig) -> Bool {
   self.high_throughput
+}
+
+///|
+pub fn LunaCastConfig::allow_unauthenticated(self : LunaCastConfig) -> Bool {
+  self.allow_unauthenticated
+}
+
+///|
+pub fn LunaCastConfig::enable_debug_http(self : LunaCastConfig) -> Bool {
+  self.enable_debug_http
+}
+
+///|
+/// Enforce fail-closed runtime authentication invariants before starting any server worker.
+pub fn LunaCastConfig::validate_runtime_security(
+  self : LunaCastConfig,
+) -> Result[Unit, String] {
+  if self.admin_token.length() < 16 {
+    return Err("admin_token must be >= 16 bytes")
+  }
+  if !self.auth_jwt_secret.is_empty() && self.auth_jwt_secret.length() < 16 {
+    return Err("auth_jwt_secret must be >= 16 bytes when enabled")
+  }
+  if !self.auth_jwt_ed25519_pub.is_empty() &&
+    self.auth_jwt_ed25519_pub.length() != 32 {
+    return Err("auth_jwt_ed25519_pub must be 32 bytes when enabled")
+  }
+  if self.role == Router {
+    return Ok(())
+  }
+  let has_auth_key = self.auth_jwt_secret.length() >= 16 ||
+    self.auth_jwt_ed25519_pub.length() == 32
+  if !has_auth_key {
+    if !self.auth_required_root.is_empty() {
+      return Err(
+        "--auth-required-root requires LUNACAST_AUTH_JWT_SECRET / --auth-jwt-secret-file or LUNACAST_AUTH_JWT_ED25519_PUB",
+      )
+    }
+    if !self.allow_unauthenticated {
+      return Err(
+        "authentication is fail-closed by default: configure LUNACAST_AUTH_JWT_SECRET / --auth-jwt-secret-file / LUNACAST_AUTH_JWT_ED25519_PUB, or explicitly pass --allow-unauthenticated=true for local development",
+      )
+    }
+  }
+  Ok(())
 }
 
 ///|
@@ -219,7 +268,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     ws_listen_tcp: "",
     tls_cert_file: "",
     tls_key_file: "",
-    enable_debug_http: true,
+    enable_debug_http: false,
     admin_token: admin_tok,
     admin_token_file: "",
     drain_grace_ms: 3000,
@@ -231,6 +280,9 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     redis_password_file: "",
     cluster_secret: secret,
     cluster_secret_file: "",
+    local_l2_secret: b"",
+    etcd_token: "",
+    etcd_token_file: "",
     cert_seed,
     cert_seed_file: "",
     trusted_cert_files: [],
@@ -242,6 +294,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     auth_jwt_secret_file: "",
     auth_jwt_ed25519_pub: b"",
     auth_required_root: "",
+    allow_unauthenticated: false,
     webhook_secret: b"",
     webhook_secret_file: "",
     allow_private_webhooks: false,
@@ -293,6 +346,7 @@ pub fn LunaCastConfig::with_overrides(
   auth_jwt_secret? : Bytes,
   auth_jwt_ed25519_pub? : Bytes,
   auth_required_root? : String,
+  allow_unauthenticated? : Bool,
   webhook_secret? : Bytes,
   allow_private_webhooks? : Bool,
   auto_room_catalog? : Bool,
@@ -320,6 +374,14 @@ pub fn LunaCastConfig::with_overrides(
   let jwt_sec = auth_jwt_secret.unwrap_or(self.auth_jwt_secret)
   if !jwt_sec.is_empty() && jwt_sec.length() < 16 {
     raise Failure::Failure("auth_jwt_secret must be >= 16 bytes when enabled")
+  }
+  let jwt_ed = auth_jwt_ed25519_pub.unwrap_or(self.auth_jwt_ed25519_pub)
+  if !jwt_ed.is_empty() && jwt_ed.length() != 32 {
+    raise Failure::Failure("auth_jwt_ed25519_pub must be 32 bytes when enabled")
+  }
+  let adm_tok = admin_token.unwrap_or(self.admin_token)
+  if adm_tok.length() < 16 {
+    raise Failure::Failure("admin_token must be >= 16 bytes")
   }
   let next_origins = match allowed_origins {
     Some(arr) => arr.copy()
@@ -362,7 +424,7 @@ pub fn LunaCastConfig::with_overrides(
     tls_cert_file: tls_cert_file.unwrap_or(self.tls_cert_file),
     tls_key_file: tls_key_file.unwrap_or(self.tls_key_file),
     enable_debug_http: enable_debug_http.unwrap_or(self.enable_debug_http),
-    admin_token: admin_token.unwrap_or(self.admin_token),
+    admin_token: adm_tok,
     admin_token_file: self.admin_token_file,
     drain_grace_ms: dg,
     cluster_kind: cluster_kind.unwrap_or(self.cluster_kind),
@@ -376,6 +438,9 @@ pub fn LunaCastConfig::with_overrides(
     redis_password_file: self.redis_password_file,
     cluster_secret: cs,
     cluster_secret_file: self.cluster_secret_file,
+    local_l2_secret: self.local_l2_secret,
+    etcd_token: self.etcd_token,
+    etcd_token_file: self.etcd_token_file,
     cert_seed: seed,
     cert_seed_file: self.cert_seed_file,
     trusted_cert_files: match trusted_cert_files {
@@ -391,10 +456,11 @@ pub fn LunaCastConfig::with_overrides(
     high_throughput: high_throughput.unwrap_or(self.high_throughput),
     auth_jwt_secret: jwt_sec,
     auth_jwt_secret_file: self.auth_jwt_secret_file,
-    auth_jwt_ed25519_pub: auth_jwt_ed25519_pub.unwrap_or(
-      self.auth_jwt_ed25519_pub,
-    ),
+    auth_jwt_ed25519_pub: jwt_ed,
     auth_required_root: auth_required_root.unwrap_or(self.auth_required_root),
+    allow_unauthenticated: allow_unauthenticated.unwrap_or(
+      self.allow_unauthenticated,
+    ),
     webhook_secret: webhook_secret.unwrap_or(self.webhook_secret),
     webhook_secret_file: self.webhook_secret_file,
     allow_private_webhooks: allow_private_webhooks.unwrap_or(
@@ -422,6 +488,29 @@ pub fn cid_secret_from_cluster_secret(
 /// Derive a domain-separated 32-byte MAC key authenticating loopback UDP proxy envelopes.
 pub fn proxy_auth_key_from_cluster_secret(secret : BytesView) -> Bytes {
   @cluster.derive_subkey(secret, b"lunacast-proxy-v1"[:])
+}
+
+///|
+/// Return the effective secret for intra-node L2 Loopback TCP handshakes:
+/// uses ephemeral per-boot `local_l2_secret` when spawned by Supervisor, or a domain-separated
+/// subkey of `cluster_secret` in manual worker tests (never reusing raw `cluster_secret`).
+fn effective_l2_secret(cfg : LunaCastConfig) -> Bytes {
+  if cfg.local_l2_secret.length() >= 16 {
+    cfg.local_l2_secret
+  } else {
+    @cluster.derive_subkey(cfg.cluster_secret[:], b"lunacast-l2-loop-v1"[:])
+  }
+}
+
+///|
+/// Return the effective MAC key for intra-node loopback UDP proxy envelopes:
+/// uses ephemeral per-boot `local_l2_secret` when spawned by Supervisor.
+fn effective_proxy_auth_key(cfg : LunaCastConfig) -> Bytes {
+  if cfg.local_l2_secret.length() >= 16 {
+    proxy_auth_key_from_cluster_secret(cfg.local_l2_secret[:])
+  } else {
+    proxy_auth_key_from_cluster_secret(cfg.cluster_secret[:])
+  }
 }
 
 ///|

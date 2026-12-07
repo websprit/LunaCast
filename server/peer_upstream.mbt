@@ -829,21 +829,28 @@ fn ActivePeerConn::tick_rendezvous(
     let rv = self.pending_rendezvous[idx]
     if relay.find_track(rv.track) is Some(_) {
       ignore(self.pending_rendezvous.remove(idx))
-      ignore(
-        self.execute_subscribe_once(
-          sess,
-          relay,
+      if self.check_request_auth(
           rv.stream_id,
-          rv.request_id,
-          rv.track,
-          rv.params,
-          false,
-          now_us,
-          on_local_sub_miss,
-          find_conn_by_peer,
-          find_inflight_pull_by_track,
-        ),
-      )
+          SubscribeTrack,
+          rv.track.track_ns,
+          track_name=rv.track.name,
+        ) {
+        ignore(
+          self.execute_subscribe_once(
+            sess,
+            relay,
+            rv.stream_id,
+            rv.request_id,
+            rv.track,
+            rv.params,
+            false,
+            now_us,
+            on_local_sub_miss,
+            find_conn_by_peer,
+            find_inflight_pull_by_track,
+          ),
+        )
+      }
       changed = true
       if self.closed {
         return

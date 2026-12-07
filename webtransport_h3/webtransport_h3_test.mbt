@@ -767,3 +767,111 @@ test "WebTransport draft-17 flow-control settings, capsules, forbidden capsules,
   )
   assert_true(srv4.is_closed())
 }
+
+///|
+test "Security regression: WT ignored_streams has no 64-slot resurrection, enforces 512 cap, and strict RFC 6454 Origin" {
+  // 1. After rejecting >64 unknown/unauthorized CONNECT streams, stream 0 MUST NOT resurrect!
+  let srv = @webtransport_h3.H3WebTransportServer::new(
+    allowed_origins=["https://app.example.com"],
+    require_origin=true,
+  )
+  send_client_settings(srv)
+  let bad_req = @http3.connect(
+    "https",
+    "localhost",
+    "/moq",
+    "webtransport-h3",
+    [@header.Header::of("origin", "https://app.example.com.evil.test")],
+  )
+  for i = 0; i < 80; i = i + 1 {
+    let sid = (i * 4).to_uint64()
+    srv.on_stream_data(sid, bad_req, false)
+  }
+  assert_false(srv.is_closed())
+  ignore(srv.take_events())
+  ignore(srv.take_actions())
+  // Re-sending valid CONNECT frames on previously rejected stream 0 MUST stay ignored (no SessionRequest!).
+  let good_req = @http3.connect(
+    "https",
+    "localhost",
+    "/moq",
+    "webtransport-h3",
+    [@header.Header::of("origin", "https://APP.EXAMPLE.COM:443")],
+  )
+  srv.on_stream_data(0UL, good_req, false)
+  assert_eq(srv.take_events().length(), 0)
+
+  // Normalized uppercase + default port 443 Origin on a fresh stream MUST be accepted.
+  srv.on_stream_data(320UL, good_req, false)
+  let evs = srv.take_events()
+  assert_eq(evs.length(), 1)
+  assert_true(evs[0] is @webtransport_h3.WtEvent::SessionRequest(_))
+
+  // 2. Exceeding 512 ignored streams MUST fail-closed with H3_EXCESSIVE_LOAD.
+  let flood = @webtransport_h3.H3WebTransportServer::new(
+    allowed_origins=["https://good.test"],
+    require_origin=true,
+  )
+  send_client_settings(flood)
+  let mut close_hit = false
+  for i = 0; i < 513; i = i + 1 {
+    if flood.is_closed() {
+      break
+    }
+    flood.on_stream_data((i * 4).to_uint64(), bad_req, false)
+    let acts = flood.take_actions()
+    for a in acts {
+      if a is @webtransport_h3.WtAction::CloseConnection(code, _) &&
+        code == @webtransport_h3.h3_excessive_load {
+        close_hit = true
+      }
+    }
+  }
+  assert_true(flood.is_closed())
+  assert_true(close_hit)
+
+  // Also test pure `ignored_streams` cap (>512 rejected non-CONNECT HTTP/3 requests) -> H3_EXCESSIVE_LOAD.
+  let flood_ign = @webtransport_h3.H3WebTransportServer::new()
+  send_client_settings(flood_ign)
+  let get_req = @http3.request("GET", "https", "localhost", "/health", [], b"")
+  let mut ign_close_hit = false
+  for i = 0; i < 513; i = i + 1 {
+    if flood_ign.is_closed() {
+      break
+    }
+    flood_ign.on_stream_data((i * 4).to_uint64(), get_req, false)
+    for a in flood_ign.take_actions() {
+      if a is @webtransport_h3.WtAction::CloseConnection(code, _) &&
+        code == @webtransport_h3.h3_excessive_load {
+        ign_close_hit = true
+      }
+    }
+  }
+  assert_true(flood_ign.is_closed())
+  assert_true(ign_close_hit)
+
+  // 3. Empty `Origin: ""` MUST be rejected even when `require_origin=false`, whereas missing Origin is allowed.
+  let opt_orig = @webtransport_h3.H3WebTransportServer::new(
+    allowed_origins=["https://good.test"],
+    require_origin=false,
+  )
+  send_client_settings(opt_orig)
+  let empty_orig_req = @http3.connect(
+    "https",
+    "localhost",
+    "/moq",
+    "webtransport-h3",
+    [@header.Header::of("origin", "")],
+  )
+  opt_orig.on_stream_data(0UL, empty_orig_req, false)
+  assert_eq(opt_orig.take_events().length(), 0)
+  let no_orig_req = @http3.connect(
+    "https",
+    "localhost",
+    "/moq",
+    "webtransport-h3",
+    [],
+  )
+  opt_orig.on_stream_data(4UL, no_orig_req, false)
+  assert_eq(opt_orig.take_events().length(), 1)
+}

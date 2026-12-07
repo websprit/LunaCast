@@ -26,11 +26,11 @@ pub fn bytes_to_hex(BytesView) -> String
 
 pub fn crypto_rand(Int32) -> Bytes raise
 
-pub fn decode_udp_proxy_envelope(BytesView, auth_key? : BytesView) -> (@socket.Addr, Bytes)?
+pub fn decode_udp_proxy_envelope(BytesView, auth_key? : BytesView, dir_tag? : BytesView) -> (@socket.Addr, Bytes)?
 
 pub fn[A] earliest_paced_us(@conn.Endpoint[A], Int64) -> Int64?
 
-pub fn encode_udp_proxy_envelope(@socket.Addr, BytesView, auth_key? : BytesView) -> Bytes
+pub fn encode_udp_proxy_envelope(@socket.Addr, BytesView, auth_key? : BytesView, dir_tag? : BytesView) -> Bytes
 
 pub fn generate_deterministic_p256_cert(BytesView, host? : String, valid_days? : Int32, serial_epoch? : UInt64, bucket_sec? : Int64) -> ServerCert raise
 

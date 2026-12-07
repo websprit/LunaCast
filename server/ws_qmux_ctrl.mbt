@@ -3,9 +3,24 @@
 /// SFU / Upstream / Empty-Room GC Helpers (`server/ws_qmux_ctrl.mbt`).
 
 ///|
+fn ws_remove_req_stream(
+  wp : ActiveWsPeer,
+  stream_id : UInt64,
+) -> SubStreamKind? {
+  remove_grant_from_list(wp.stream_grants, stream_id)
+  for i = 0; i < wp.req_streams.length(); i = i + 1 {
+    if wp.req_streams[i].0 == stream_id {
+      return Some(wp.req_streams.remove(i).1)
+    }
+  }
+  None
+}
+
+///|
 priv struct ActiveWsPeer {
   peer_id : @relay.PeerId
   mut last_claims : AuthClaims?
+  stream_grants : Array[StreamAuthGrant]
   mut max_bitrate_bps : Int64
   mut est_bitrate_bps : Int64
   mut tx_in_flight_bytes : Int64
@@ -328,7 +343,10 @@ fn execute_ws_subscribe_once(
       )
       true
     }
-    @relay.ProtocolError(..) => false
+    @relay.ProtocolError(code~, ..) => {
+      (wp.kick_fn)(code)
+      false
+    }
   }
 }
 
@@ -399,6 +417,7 @@ async fn dispatch_ws_moqt_events(
                     cache_mode?=ws_cache,
                     track_properties~,
                     now_ms=cur_ms,
+                    allow_replace=false,
                     on_downstream=deliver_dc,
                   )
                   is Some(_) {
@@ -421,7 +440,16 @@ async fn dispatch_ws_moqt_events(
             }
           @wire.ControlMsg::PublishNamespace(prefix~, ..) =>
             if check_ws_auth(stream_id, PublishNamespace, prefix, b"") {
-              if rt.relay.publish_namespace(wp.peer_id, prefix, deliver_ns) {
+              if wp.req_streams.length() >= max_req_streams_per_conn ||
+                wp.published_prefixes.length() >= max_published_per_conn {
+                ignore(
+                  moqt.respond_error(stream_id, @wire.req_err_excessive_load),
+                )
+              } else if rt.relay.publish_namespace(
+                  wp.peer_id,
+                  prefix,
+                  deliver_ns,
+                ) {
                 wp.published_prefixes.push(prefix)
                 wp.req_streams.push((stream_id, PubNamespace(prefix)))
                 ignore(moqt.respond_ok(stream_id))
@@ -433,7 +461,12 @@ async fn dispatch_ws_moqt_events(
               }
             }
           @wire.ControlMsg::Subscribe(request_id~, track~, params~) =>
-            if check_ws_auth(stream_id, SubscribeTrack, track.track_ns, b"") {
+            if check_ws_auth(
+                stream_id,
+                SubscribeTrack,
+                track.track_ns,
+                track.name,
+              ) {
               ignore(
                 execute_ws_subscribe_once(
                   rt, ctx, wp, moqt, pending_rv, stream_id, request_id, track, params,
@@ -442,7 +475,7 @@ async fn dispatch_ws_moqt_events(
               )
             }
           @wire.ControlMsg::Fetch(request_id~, track~, params~) =>
-            if check_ws_auth(stream_id, FetchTrack, track.track_ns, b"") {
+            if check_ws_auth(stream_id, FetchTrack, track.track_ns, track.name) {
               let (flt, desc, inc_props, bad_flt) = parse_fetch_params(params)
               if bad_flt {
                 ignore(
@@ -492,7 +525,7 @@ async fn dispatch_ws_moqt_events(
               }
             }
           @wire.ControlMsg::TrackStatus(track~, params=ts_p, ..) =>
-            if check_ws_auth(stream_id, TrackStatus, track.track_ns, b"") {
+            if check_ws_auth(stream_id, TrackStatus, track.track_ns, track.name) {
               let tprops = if params_include_properties(ts_p) {
                 rt.relay.track_properties_by_name(track)
               } else {
@@ -529,6 +562,12 @@ async fn dispatch_ws_moqt_events(
             }
           @wire.ControlMsg::SubscribeNamespace(request_id~, prefix~, ..) =>
             if check_ws_auth(stream_id, SubscribeNamespace, prefix, b"") {
+              if wp.req_streams.length() >= max_req_streams_per_conn {
+                ignore(
+                  moqt.respond_error(stream_id, @wire.req_err_excessive_load),
+                )
+                continue
+              }
               let init_notes : Array[@relay.NamespaceNotify] = []
               if rt.relay.subscribe_namespace(wp.peer_id, request_id, prefix, n => {
                   init_notes.push(n)
@@ -594,6 +633,8 @@ async fn dispatch_ws_moqt_events(
               )
             }
             if !auth_ok {
+              ignore(ws_remove_req_stream(wp, stream_id))
+              remove_grant_from_list(wp.stream_grants, stream_id)
               ignore(
                 rt.relay.unsubscribe(
                   wp.peer_id,
@@ -617,6 +658,8 @@ async fn dispatch_ws_moqt_events(
               ) {
               ignore(moqt.respond_ok(stream_id))
             } else {
+              ignore(ws_remove_req_stream(wp, stream_id))
+              remove_grant_from_list(wp.stream_grants, stream_id)
               ignore(
                 moqt.respond_error(stream_id, @wire.req_err_invalid_filter),
               )

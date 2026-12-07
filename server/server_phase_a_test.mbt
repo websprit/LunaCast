@@ -10,6 +10,7 @@ async test "Stage A3: FETCH cache miss proxies upstream to publisher and streams
     role=Standalone,
     listen_udp="127.0.0.1:0",
     loop_listen_tcp="127.0.0.1:0",
+    allow_unauthenticated=true,
     cluster_secret=Bytes::make(32, b'\x51'),
     cert_seed=Bytes::make(32, b'\x61'),
   )
@@ -79,6 +80,7 @@ async test "Stage A3: SUBSCRIBE with FILL_PARAMETERS emits Fill Fetch Stream alo
     role=Standalone,
     listen_udp="127.0.0.1:0",
     loop_listen_tcp="127.0.0.1:0",
+    allow_unauthenticated=true,
     cluster_secret=Bytes::make(32, b'\x52'),
     cert_seed=Bytes::make(32, b'\x62'),
   )
@@ -167,6 +169,7 @@ async test "Stage A3: L2 sibling ACK forwards Track Properties and publisher sto
       worker_slot=b'\x00',
       listen_udp="127.0.0.1:0",
       loop_listen_tcp="127.0.0.1:0",
+      allow_unauthenticated=true,
       cluster_secret~,
       cert_seed~,
     ),
@@ -179,6 +182,7 @@ async test "Stage A3: L2 sibling ACK forwards Track Properties and publisher sto
       worker_slot=b'\x01',
       listen_udp="127.0.0.1:0",
       loop_listen_tcp="127.0.0.1:0",
+      allow_unauthenticated=true,
       cluster_secret~,
       cert_seed~,
     ),

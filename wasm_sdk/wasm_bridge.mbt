@@ -127,15 +127,25 @@ fn get_client(handle : Int32) -> LunaClient? {
 ///|
 fn take_in_bytes() -> Bytes {
   let b = wasm_host.in_buf.to_bytes()
-  wasm_host.in_buf.reset()
+  // Replace backing Buffer so sensitive staged bytes (e.g. JWT tokens) never linger in reused memory.
+  wasm_host.in_buf = Buffer(capacity=64)
   b
+}
+
+///|
+/// Clear the Wasm-GC output and input staging buffers immediately after draining to prevent
+/// cross-session retention of SETUP JWTs or media payloads.
+#export_name("lunacast_out_clear")
+pub fn lunacast_out_clear() -> Unit {
+  wasm_host.out_buf = b""
+  wasm_host.in_buf = Buffer(capacity=64)
 }
 
 ///|
 /// Reset the Wasm-GC byte staging input buffer.
 #export_name("lunacast_in_reset")
 pub fn lunacast_in_reset() -> Unit {
-  wasm_host.in_buf.reset()
+  wasm_host.in_buf = Buffer(capacity=64)
 }
 
 ///|
@@ -234,17 +244,9 @@ pub fn lunacast_client_free(handle : Int32) -> Int32 {
   }
   if wasm_host.clients[handle] is Some(_) {
     wasm_host.clients[handle] = None
-    let mut any_live = false
-    for entry in wasm_host.clients {
-      if entry is Some(_) {
-        any_live = true
-        break
-      }
-    }
-    if !any_live {
-      wasm_host.in_buf = Buffer(capacity=256)
-      wasm_host.out_buf = b""
-    }
+    // Always purge shared staging buffers on client teardown to prevent cross-session residue.
+    wasm_host.in_buf = Buffer(capacity=64)
+    wasm_host.out_buf = b""
     return 1
   }
   0

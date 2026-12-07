@@ -93,6 +93,7 @@ LUNACAST_ADMIN_TOKEN="$ADMIN_TOKEN" \
   --node-id=1 \
   --listen="127.0.0.1:${PORT_4W}" \
   --admin-http="127.0.0.1:${ADMIN_4W}" \
+  --allow-unauthenticated=true \
   --drain-grace-ms=500 \
   --high-throughput >/dev/null 2>&1 &
 SERVER_PID=$!
@@ -168,7 +169,8 @@ LUNACAST_ADMIN_TOKEN="$ADMIN_TOKEN" \
   --workers=1 \
   --node-id=1 \
   --listen="127.0.0.1:${PORT_1W}" \
-  --admin-http="127.0.0.1:${ADMIN_1W}" >/dev/null 2>&1 &
+  --admin-http="127.0.0.1:${ADMIN_1W}" \
+  --allow-unauthenticated=true >/dev/null 2>&1 &
 SERVER_PID=$!
 
 wait_healthz "http://127.0.0.1:${ADMIN_1W}/healthz"

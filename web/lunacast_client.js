@@ -106,6 +106,24 @@ export function hexToCertBytes(rawHex) {
 /** Fetch hex SHA-256 cert digest from LunaCast DX endpoint `/certificate.sha256`. */
 export async function fetchServerCertHash(adminBaseUrl, timeoutMs = 3000) {
   const url = `${adminBaseUrl.replace(/\/$/, "")}/certificate.sha256`;
+  const parsed = new URL(
+    url,
+    typeof location !== "undefined" ? location.href : "https://localhost/",
+  );
+  const hostLower = (parsed.hostname || "").toLowerCase();
+  const isLoopback =
+    hostLower === "localhost" ||
+    hostLower === "127.0.0.1" ||
+    hostLower === "::1" ||
+    hostLower === "[::1]";
+  if (parsed.protocol === "http:" && !isLoopback) {
+    throw new Error(
+      "Refusing to fetch /certificate.sha256 over plaintext HTTP from a non-loopback host",
+    );
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`Unsupported protocol for /certificate.sha256: ${parsed.protocol}`);
+  }
   const hasNativeTimeout =
     typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function";
   const ctl =

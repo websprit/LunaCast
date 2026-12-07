@@ -324,10 +324,83 @@ pub fn generate_ephemeral_cert(
 }
 
 ///|
-/// Build a deterministic short-lived ECDSA P-256 certificate from a 32-byte P-256 scalar
-/// quantized to a fixed 5-day epoch bucket (`bucket_sec = 432_000`) so multi-worker (`--workers=N`)
-/// processes started across second boundaries, crash-restarted workers, and 5-day rotations ALWAYS
-/// derive the exact bit-identical `cert_der` and `/certificate.sha256` digest!
+/// NIST P-256 curve group order `n` (big-endian 32 bytes) for rejection sampling `1 <= d < n`.
+let p256_order_n : Bytes = b"\xFF\xFF\xFF\xFF\x00\x00\x00\x00\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xBC\xE6\xFA\xAD\xA7\x17\x9E\x84\xF3\xB9\xCA\xC2\xFC\x63\x25\x51"
+
+///|
+fn is_valid_p256_scalar(cand : BytesView) -> Bool {
+  if cand.length() != 32 {
+    return false
+  }
+  let mut non_zero = false
+  for i = 0; i < 32; i = i + 1 {
+    if cand.unsafe_get(i) != b'\x00' {
+      non_zero = true
+      break
+    }
+  }
+  if !non_zero {
+    return false
+  }
+  for i = 0; i < 32; i = i + 1 {
+    let a = cand.unsafe_get(i).to_int()
+    let b = p256_order_n.unsafe_get(i).to_int()
+    if a < b {
+      return true
+    }
+    if a > b {
+      return false
+    }
+  }
+  false
+}
+
+///|
+/// Derive a domain-separated valid ECDSA P-256 scalar (`1 <= d < n`) via rejection sampling.
+fn derive_valid_p256_scalar(seed : BytesView, domain : BytesView) -> Bytes {
+  for ctr = 0; ctr < 256; ctr = ctr + 1 {
+    let buf = Buffer(capacity=domain.length() + 5 + seed.length())
+    buf.write_bytesview(domain)
+    buf.write_byte(b'\x00')
+    buf.write_byte(((ctr >> 24) & 0xFF).to_byte())
+    buf.write_byte(((ctr >> 16) & 0xFF).to_byte())
+    buf.write_byte(((ctr >> 8) & 0xFF).to_byte())
+    buf.write_byte((ctr & 0xFF).to_byte())
+    buf.write_bytesview(seed)
+    let digest = @sha2.hash(buf.to_bytes()[:], kind=@sha2.Kind::Sha256)
+    if is_valid_p256_scalar(digest[:]) {
+      return digest
+    }
+  }
+  // Unreachable in practice (failure probability < 2^-8192); fall back to scalar 1.
+  let one = FixedArray::make(32, b'\x00')
+  one[31] = b'\x01'
+  Bytes::from_array(one[:])
+}
+
+///|
+/// Derive an 8-byte X.509 serialNumber from `(seed, domain, epoch)` — NEVER hashing raw private keys.
+fn derive_cert_serial8(
+  seed : BytesView,
+  domain : BytesView,
+  epoch : UInt64,
+) -> Bytes {
+  let sbuf = Buffer(capacity=domain.length() + 9 + seed.length())
+  sbuf.write_bytesview(domain)
+  sbuf.write_byte(b'\x00')
+  for shift = 0; shift < 64; shift = shift + 8 {
+    sbuf.write_byte(((epoch >> shift) & 0xFFUL).to_byte())
+  }
+  sbuf.write_bytesview(seed)
+  @sha2.hash(sbuf.to_bytes()[:], kind=@sha2.Kind::Sha256)[0:8].to_owned()
+}
+
+///|
+/// Build a deterministic short-lived ECDSA P-256 certificate from a 32-byte seed quantized to a
+/// fixed 5-day epoch bucket (`bucket_sec = 432_000`) so multi-worker (`--workers=N`) processes
+/// started across second boundaries, crash-restarted workers, and 5-day rotations derive the
+/// exact bit-identical `cert_der` and `/certificate.sha256` digest.
+/// Uses rejection sampling (`1 <= d < n_P256`) and domain-separated `serialNumber` derivation.
 pub fn generate_deterministic_p256_cert(
   secret32 : BytesView,
   host~ : String = "localhost",
@@ -335,7 +408,8 @@ pub fn generate_deterministic_p256_cert(
   serial_epoch~ : UInt64 = 0UL,
   bucket_sec~ : Int64 = 432_000L,
 ) -> ServerCert raise {
-  let ec_key = @ecdsa.PrivateKey::new(secret32)
+  let scalar = derive_valid_p256_scalar(secret32, b"lunacast-p256-key-v1"[:])
+  let ec_key = @ecdsa.PrivateKey::new(scalar[:])
   let wall_sec = @async.now() / 1000L
   let bucket = if bucket_sec > 0L { wall_sec / bucket_sec } else { 0L }
   let anchor_sec = if bucket_sec > 0L { bucket * bucket_sec } else { wall_sec }
@@ -344,16 +418,11 @@ pub fn generate_deterministic_p256_cert(
   } else {
     bucket.reinterpret_as_uint64()
   }
-  let serial = if eff_epoch == 0UL {
-    @sha2.hash(secret32, kind=@sha2.Kind::Sha256)[0:8].to_owned()
-  } else {
-    let sbuf = Buffer(capacity=40)
-    sbuf.write_bytesview(secret32)
-    for shift = 0; shift < 64; shift = shift + 8 {
-      sbuf.write_byte(((eff_epoch >> shift) & 0xFFUL).to_byte())
-    }
-    @sha2.hash(sbuf.to_bytes()[:], kind=@sha2.Kind::Sha256)[0:8].to_owned()
-  }
+  let serial = derive_cert_serial8(
+    secret32,
+    b"lunacast-cert-serial-v1"[:],
+    eff_epoch,
+  )
   build_ecdsa_self_signed(
     ec_key,
     serial,
@@ -379,6 +448,8 @@ pub fn build_tls_server(
 ///|
 /// Handle to a live `@tls.Server` whose leaf X.509 certificate DER can be hot-swapped in place
 /// during background rotation without leaking `@tls` types across `server/` package boundaries.
+/// Note: upstream `@tls.Server.key` is immutable; to rotate the underlying ECDSA private key,
+/// perform a rolling restart with a new `--cert-seed-file`.
 pub struct RotatingTlsServer {
   priv srv : @tls.Server
 }
@@ -407,21 +478,29 @@ pub fn RotatingTlsServer::replace_leaf_cert(
 }
 
 ///|
-/// Build a dual-EKU (`serverAuth` + `clientAuth`) P-256 node certificate from a local private
-/// scalar (kept strictly local to the owning node; only `.cert_der` public cert is shared).
+/// Build a dual-EKU (`serverAuth` + `clientAuth`) P-256 node certificate from a local node seed
+/// (kept strictly local to the owning node; only `.cert_der` public cert is shared).
+/// Quantizes the validity anchor proportionally to `valid_days` (`valid_days / 3`) so newly
+/// derived certificates always retain >= 2/3 remaining validity while remaining deterministic.
 pub fn generate_mesh_mtls_cert(
   secret32 : BytesView,
   host~ : String = "localhost",
   extra_dns~ : Array[String] = [],
   extra_ips~ : Array[Bytes] = [],
-  valid_days~ : Int32 = 3650,
+  valid_days~ : Int32 = 90,
 ) -> ServerCert raise {
-  let ec_key = @ecdsa.PrivateKey::new(secret32)
-  let serial = @sha2.hash(secret32, kind=@sha2.Kind::Sha256)[0:8].to_owned()
-  // Quantize anchor to 5-year bucket (`157_680_000s`, paired with 10-year `valid_days = 3650`) so
-  // multi-worker and multi-node deployments sharing `cert_seed` derive identical `mesh_cert_der`.
+  let scalar = derive_valid_p256_scalar(secret32, b"lunacast-mesh-key-v1"[:])
+  let ec_key = @ecdsa.PrivateKey::new(scalar[:])
   let wall_sec = @async.now() / 1000L
-  let anchor_sec = wall_sec / 157_680_000L * 157_680_000L
+  let bucket_days = if valid_days >= 30 { valid_days / 3 } else { 1 }
+  let bucket_sec = bucket_days.to_int64() * 86_400L
+  let bucket = wall_sec / bucket_sec
+  let anchor_sec = bucket * bucket_sec
+  let serial = derive_cert_serial8(
+    secret32,
+    b"lunacast-mesh-serial-v1"[:],
+    bucket.reinterpret_as_uint64(),
+  )
   build_ecdsa_self_signed(
     ec_key,
     serial,

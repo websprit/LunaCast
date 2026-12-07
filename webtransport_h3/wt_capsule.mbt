@@ -175,7 +175,7 @@ fn H3WebTransportServer::classify_bidi_stream(
         self.push_event(ClientBidiData(session_id, sid, rest, fin))
       }
       if fin {
-        self.retire_stream(sid)
+        self.stream_set(sid, WtBidiReadClosed(session_id))
       } else {
         self.stream_set(sid, WtClientBidi(session_id))
       }
@@ -379,6 +379,7 @@ fn H3WebTransportServer::parse_http_request_head(
         let rest = if off < n { view[off:].to_owned() } else { b"" }
         self.pending_connects[sid] = {
           req,
+          has_origin: saw_origin,
           rest_bytes: rest,
           fin,
           emitted: false,

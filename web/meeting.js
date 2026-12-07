@@ -84,6 +84,43 @@ let wtInputDirty = false;
 let adminInputDirty = false;
 let serverWsUrl = "";
 let serverCertSha256 = "";
+const serverTrustedOrigins = new Set();
+const serverTrustedHosts = new Set();
+
+function isLoopbackHostname(hostname) {
+  const h = (hostname || "").toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+function recordTrustedEndpoint(rawUrl) {
+  if (!rawUrl) return;
+  try {
+    const u = new URL(rawUrl, location.href);
+    if (u.origin && u.origin !== "null") serverTrustedOrigins.add(u.origin.toLowerCase());
+    if (u.hostname) serverTrustedHosts.add(u.hostname.toLowerCase());
+  } catch {}
+}
+
+function isTrustedAutoJwtEndpoint(rawUrl) {
+  if (!rawUrl) return true;
+  let u;
+  try {
+    u = new URL(rawUrl, location.href);
+  } catch {
+    return false;
+  }
+  if (!["https:", "http:", "wss:", "ws:"].includes(u.protocol)) return false;
+  const pageOrigin = (location.origin || "").toLowerCase();
+  const targetOrigin = (u.origin || "").toLowerCase();
+  if (targetOrigin && (targetOrigin === pageOrigin || serverTrustedOrigins.has(targetOrigin))) {
+    return true;
+  }
+  const targetHost = (u.hostname || "").toLowerCase();
+  if (isLoopbackHostname(location.hostname) && isLoopbackHostname(targetHost)) {
+    return true;
+  }
+  return serverTrustedHosts.has(targetHost);
+}
 
 let localMediaStream = null;
 let synthVideoTimer = null;
@@ -201,6 +238,7 @@ async function initLobbyDefaults() {
       "Insecure origin detected: browsers disable Camera, Screen Share, WebCodecs, and WebTransport over plain HTTP on LAN IPs. Open this page via https://<LAN-IP>:<port>/meeting.html instead.",
     );
   }
+  recordTrustedEndpoint(location.href);
   const q = new URLSearchParams(location.search);
   try {
     const resp = await fetch("/api/config", {
@@ -209,6 +247,9 @@ async function initLobbyDefaults() {
     });
     if (resp.ok) {
       const cfg = await resp.json();
+      if (cfg.wtUrl) recordTrustedEndpoint(cfg.wtUrl);
+      if (cfg.adminUrl) recordTrustedEndpoint(cfg.adminUrl);
+      if (cfg.wsUrl) recordTrustedEndpoint(cfg.wsUrl);
       if (cfg.wtUrl && !q.get("wt") && !wtInputDirty) $("wtUrlInput").value = cfg.wtUrl;
       if (cfg.adminUrl && !q.get("admin") && !adminInputDirty) $("adminUrlInput").value = cfg.adminUrl;
       if (cfg.wsUrl) serverWsUrl = cfg.wsUrl;
@@ -238,6 +279,11 @@ async function initLobbyDefaults() {
   if (q.get("code") && $("accessCodeInput")) {
     $("accessCodeInput").value = q.get("code");
     if ($("accessCodeField")) $("accessCodeField").hidden = false;
+    try {
+      const cleanUrl = new URL(location.href);
+      cleanUrl.searchParams.delete("code");
+      history.replaceState(null, "", cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+    } catch {}
   }
 }
 
@@ -2129,9 +2175,29 @@ async function joinMeeting(overrides = {}) {
     let certHex = overrides.certSha256 || (customWtTarget ? "" : serverCertSha256);
 
     if (!jwt) {
+      // Prevent credential exfiltration via malicious `?wt=` / `?admin=` links: never auto-send
+      // a same-origin `/api/token` JWT to an untrusted external host!
+      if (mode !== "ws" && wtUrl && !isTrustedAutoJwtEndpoint(wtUrl)) {
+        throw new Error(
+          `Blocked untrusted WebTransport target (${wtUrl}): refusing to send a same-origin /api/token JWT to an external host.`,
+        );
+      }
+      if (mode !== "wt" && adminUrl && !isTrustedAutoJwtEndpoint(adminUrl)) {
+        throw new Error(
+          `Blocked untrusted Admin/WS target (${adminUrl}): refusing to send a same-origin /api/token JWT to an external host.`,
+        );
+      }
+      if (mode !== "wt" && wsUrl && !isTrustedAutoJwtEndpoint(wsUrl)) {
+        throw new Error(
+          `Blocked untrusted WebSocket target (${wsUrl}): refusing to send a same-origin /api/token JWT to an external host.`,
+        );
+      }
       const minted = await mintDevToken(room, uid, maxBitrateBps, accessCode);
       if (sessionEpoch !== myEpoch) return;
       jwt = minted.token;
+      if (minted.wtUrl) recordTrustedEndpoint(minted.wtUrl);
+      if (minted.adminUrl) recordTrustedEndpoint(minted.adminUrl);
+      if (minted.wsUrl) recordTrustedEndpoint(minted.wsUrl);
       if (minted.certSha256) serverCertSha256 = minted.certSha256;
       if (!overrides.wtUrl && !wtInputDirty && minted.wtUrl) wtUrl = minted.wtUrl;
       if (!overrides.adminUrl && !adminInputDirty && minted.adminUrl) adminUrl = minted.adminUrl;
