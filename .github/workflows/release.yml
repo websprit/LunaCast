@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-amd64
+            upload_web_bundle: true
+          - os: macos-15
+            target: darwin-arm64
+            upload_web_bundle: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux native build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+
+      - name: Install MoonBit toolchain
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          "$HOME/.moon/bin/moon" version
+
+      - name: Update Mooncakes registry
+        run: moon update
+
+      - name: Build release binary and Wasm-GC browser SDK
+        run: |
+          ./scripts/build_web_wasm.sh
+          moon build --target native --release cmd/lunacast
+
+      - name: Package release archive
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          STAGE="dist/lunacast-${TAG}-${TARGET}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/web" "${STAGE}/examples"
+          cp _build/native/release/build/cmd/lunacast/lunacast.exe "${STAGE}/bin/lunacast"
+          chmod 0755 "${STAGE}/bin/lunacast"
+          # Smoke check built executable
+          "${STAGE}/bin/lunacast" --help >/dev/null
+          cp web/*.html web/*.js web/lunacast_wasm.wasm "${STAGE}/web/"
+          cp examples/meeting_dev_server.py "${STAGE}/examples/"
+          cp README.md README.zh-CN.md LICENSE "${STAGE}/"
+          mkdir -p release-assets
+          tar -C dist -czf "release-assets/lunacast-${TAG}-${TARGET}.tar.gz" "lunacast-${TAG}-${TARGET}"
+
+          if [ "${{ matrix.upload_web_bundle }}" = "true" ]; then
+            WEB_STAGE="dist/lunacast-web-wasm-${TAG}"
+            mkdir -p "${WEB_STAGE}"
+            cp web/*.html web/*.js web/lunacast_wasm.wasm "${WEB_STAGE}/"
+            cp LICENSE "${WEB_STAGE}/"
+            tar -C dist -czf "release-assets/lunacast-web-wasm-${TAG}.tar.gz" "lunacast-web-wasm-${TAG}"
+          fi
+          ls -lh release-assets/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "LunaCast ${TAG}" \
+              --generate-notes
+          fi
