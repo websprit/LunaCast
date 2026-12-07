@@ -13,9 +13,13 @@
 #ifndef LUNACAST_BPF_SELFTEST
 #include <linux/bpf.h>
 #include <linux/in.h>
+#include <linux/types.h>
 #include <linux/udp.h>
 #include <bpf/bpf_helpers.h>
-#include <stdint.h>
+typedef __u8  uint8_t;
+typedef __u16 uint16_t;
+typedef __u32 uint32_t;
+typedef __u64 uint64_t;
 #else
 #include <stdint.h>
 #include <stdio.h>
