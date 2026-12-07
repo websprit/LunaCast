@@ -530,7 +530,14 @@ pub fn MeshQuicClient::step(
             }
             if found is Some((onid, tr)) {
               let largest_opt = extract_largest_location(params[:])
-              if relay.register_publisher(mesh_pub_peer, tr, track_alias)
+              let (m_kind, m_cache) = @relay.classify_track_kind_and_cache(tr)
+              if relay.register_publisher(
+                  mesh_pub_peer,
+                  tr,
+                  track_alias,
+                  kind=m_kind,
+                  cache_mode?=m_cache,
+                )
                 is Some(tid) {
                 if largest_opt is Some(loc) {
                   relay.record_upstream_largest(tid, loc.group, loc.object)

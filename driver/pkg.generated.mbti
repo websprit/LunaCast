@@ -48,7 +48,7 @@ pub fn parse_trusted_certs(BytesView) -> Array[Bytes] raise
 
 pub fn random_cid_secret(config_rotation? : Byte) -> @cid.CidSecret raise
 
-pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, on_ready~ : (@socket.Addr) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, on_shutdown? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
+pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, on_ready~ : (@socket.Addr) -> Unit, on_kick_ready? : (() -> Unit) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, on_shutdown? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
 
 pub fn system_rand(Int32) -> Bytes
 
@@ -91,6 +91,7 @@ pub(all) struct QuicServerConfig {
   proxy_return_addr : @socket.Addr?
   proxy_auth_key : Bytes
   custom_tls_server : @tls.Server?
+  drain_grace_ms : Int32
 }
 pub fn QuicServerConfig::default(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise
 pub fn QuicServerConfig::high_throughput(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise

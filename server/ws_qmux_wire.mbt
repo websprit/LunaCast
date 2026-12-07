@@ -66,9 +66,29 @@ pub(all) enum QmuxFrame {
 ///|
 priv enum WsRxEvent {
   Frame(Bytes)
+  Wake
   TooBig
   UnsupportedKind
   Closed
+}
+
+///|
+priv struct WsTxItem {
+  wire : Bytes
+  ack_psid : UInt64
+  ack_bytes : Int32
+  is_ws_close : Bool
+  close_code : @websocket.CloseCode
+  close_reason : String
+}
+
+///|
+priv struct WsTransportAdapter {
+  recv_ev : async () -> WsRxEvent
+  send_binary : async (BytesView) -> Bool
+  send_close : async (@websocket.CloseCode, String) -> Unit
+  ping : async () -> Bool
+  close : () -> Unit
 }
 
 ///|
@@ -107,7 +127,13 @@ async fn verify_ws_origin_allowed(
 
 ///|
 pub fn encode_qmux_frame(frame : QmuxFrame) -> Bytes {
-  let buf = Buffer(capacity=64)
+  let cap = match frame {
+    StreamData(data~, ..) => 12 + data.length()
+    Datagram(data~) => 4 + data.length()
+    Close(reason~, ..) => 12 + reason.length()
+    _ => 24
+  }
+  let buf = Buffer(capacity=cap)
   match frame {
     StreamData(stream_id~, fin~, data~) => {
       buf.write_byte(qmux_frame_stream_data)
@@ -134,6 +160,27 @@ pub fn encode_qmux_frame(frame : QmuxFrame) -> Bytes {
       @wire.write_varint(buf, code)
       buf.write_bytesview(reason[:])
     }
+  }
+  buf.to_bytes()
+}
+
+///|
+/// Single-allocation QMUX `StreamData` encoder combining `(prefix, payload)` directly.
+fn encode_qmux_stream_parts(
+  stream_id : UInt64,
+  fin : Bool,
+  prefix : BytesView,
+  payload : BytesView,
+) -> Bytes {
+  let buf = Buffer(capacity=12 + prefix.length() + payload.length())
+  buf.write_byte(qmux_frame_stream_data)
+  @wire.write_varint(buf, stream_id)
+  buf.write_byte(if fin { b'\x01' } else { b'\x00' })
+  if prefix.length() > 0 {
+    buf.write_bytesview(prefix)
+  }
+  if payload.length() > 0 {
+    buf.write_bytesview(payload)
   }
   buf.to_bytes()
 }

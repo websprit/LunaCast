@@ -22,7 +22,9 @@ SECURITY NOTE:
 from __future__ import annotations
 
 import argparse
+import base64
 import functools
+import hashlib
 import hmac
 import http.server
 import ipaddress
@@ -52,6 +54,7 @@ MAX_CONCURRENT_CONNS = 128
 WS_IDLE_TIMEOUT_SEC = 120.0
 AUTO_SELF_SIGNED_RENEW_SEC = 5 * 86400.0
 TOKEN_MINT_SEMAPHORE = threading.BoundedSemaphore(4)
+_ACCESS_CODE_FAILS: dict[str, list[float]] = {}
 
 
 FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
@@ -547,9 +550,12 @@ def _pump_bidirectional_nonblocking(
             sel.modify(sock, desired)
             reg_masks[sock] = desired
 
+    pending_tls_chunk = b""
     with selectors.DefaultSelector() as sel:
         while True:
-            if (c_eof and not c2u and u_eof and not u2c) or (u_eof and not u2c):
+            if (c_eof and not c2u and u_eof and not u2c and not pending_tls_chunk) or (
+                u_eof and not u2c and not pending_tls_chunk
+            ):
                 break
             now_mono = time.monotonic()
             if now_mono - last_activity >= WS_IDLE_TIMEOUT_SEC:
@@ -559,7 +565,7 @@ def _pump_bidirectional_nonblocking(
             u_ev = 0
 
             want_client_read = (not c_eof and len(c2u) < MAX_BUF) or ssl_write_wants_read
-            want_client_write = (bool(u2c) and not ssl_write_wants_read) or ssl_read_wants_write
+            want_client_write = (bool(u2c or pending_tls_chunk) and not ssl_write_wants_read) or ssl_read_wants_write
             if want_client_read and not ssl_read_wants_write:
                 c_ev |= selectors.EVENT_READ
             if want_client_write:
@@ -651,24 +657,44 @@ def _pump_bidirectional_nonblocking(
                 except OSError:
                     pass
 
-            # 4. Flush u2c -> client_sock (gated on readiness; tracks SSLWantReadError without spinning).
-            if u2c and ((c_ready & selectors.EVENT_WRITE) or (c_ready & selectors.EVENT_READ) or (u_ready & selectors.EVENT_READ)):
-                try:
-                    sent = client_sock.send(u2c)
-                    if sent > 0:
-                        del u2c[:sent]
-                        last_activity = time.monotonic()
-                except (BlockingIOError, ssl.SSLWantWriteError):
-                    pass
-                except ssl.SSLWantReadError:
-                    ssl_write_wants_read = True
-                except (OSError, ssl.SSLError, ValueError):
-                    return
+            # 4. Flush u2c -> client_sock with frozen TLS slice (never mutating buffer across SSLWantWriteError).
+            if (pending_tls_chunk or u2c) and ((c_ready & selectors.EVENT_WRITE) or (c_ready & selectors.EVENT_READ) or (u_ready & selectors.EVENT_READ)):
+                if is_ssl_client:
+                    if not pending_tls_chunk and u2c:
+                        take = min(len(u2c), 16384)
+                        pending_tls_chunk = bytes(u2c[:take])
+                        del u2c[:take]
+                    if pending_tls_chunk:
+                        try:
+                            sent = client_sock.send(pending_tls_chunk)
+                            if sent >= len(pending_tls_chunk):
+                                pending_tls_chunk = b""
+                            elif sent > 0:
+                                pending_tls_chunk = pending_tls_chunk[sent:]
+                            if sent > 0:
+                                last_activity = time.monotonic()
+                        except (BlockingIOError, ssl.SSLWantWriteError):
+                            pass
+                        except ssl.SSLWantReadError:
+                            ssl_write_wants_read = True
+                        except (OSError, ssl.SSLError, ValueError):
+                            return
+                else:
+                    try:
+                        sent = client_sock.send(u2c)
+                        if sent > 0:
+                            del u2c[:sent]
+                            last_activity = time.monotonic()
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        return
 
 
 class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
     """Serves static `web/`, same-origin config/cert/token APIs, and `/ws` QMUX reverse proxy."""
 
+    protocol_version = "HTTP/1.1"
     timeout = 10
 
     extensions_map = {
@@ -747,6 +773,9 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
     def send_head(self) -> BinaryIO | None:
         translated = pathlib.Path(self.translate_path(self.path)).resolve()
         if not translated.is_relative_to(self._web_root) or translated.is_dir():
+            self._send_json(404, {"error": "not found"})
+            return None
+        if any(part.startswith(".") for part in translated.relative_to(self._web_root).parts):
             self._send_json(404, {"error": "not found"})
             return None
         return super().send_head()
@@ -983,8 +1012,18 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if self._access_code:
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+            now_m = time.monotonic()
+            fails = [t for t in _ACCESS_CODE_FAILS.get(client_ip, []) if now_m - t < 60.0]
+            if len(fails) >= 5:
+                self._send_json(429, {"error": "too many invalid access code attempts; retry later"})
+                return
             provided = str(data.get("accessCode") or "")
-            if not hmac.compare_digest(provided.encode("utf-8"), self._access_code.encode("utf-8")):
+            p_hash = hashlib.sha256(provided.encode("utf-8")).digest()
+            e_hash = hashlib.sha256(self._access_code.encode("utf-8")).digest()
+            if not hmac.compare_digest(p_hash, e_hash):
+                fails.append(now_m)
+                _ACCESS_CODE_FAILS[client_ip] = fails
                 self._send_json(401, {"error": "invalid or missing meeting access code"})
                 return
 
@@ -1015,40 +1054,29 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(500, {"error": "server JWT secret not configured"})
             return
 
-        cmd = [
-            self._lunacast_bin,
-            "token",
-            f"--sub={uid}",
-            f"--room={room}",
-            "--ttl-sec=7200",
-        ]
+        # Fast in-process HS256 JWT minting matching `server/token_cli.mbt` (~10us vs ~8ms subprocess fork).
+        now_sec = int(time.time())
+        claims: dict[str, object] = {
+            "uid": uid,
+            "root": f"room/{room}",
+            "pub": [uid],
+            "sub": [""],
+            "gen": 1,
+            "nbf": now_sec,
+            "exp": now_sec + 7200,
+        }
         if max_bps > 0:
-            cmd.append(f"--max-bitrate-bps={max_bps}")
-
-        if not TOKEN_MINT_SEMAPHORE.acquire(timeout=5.0):
-            self._send_json(503, {"error": "token issuer busy, retry shortly"})
-            return
-        try:
-            proc = subprocess.run(
-                cmd,
-                env={"LUNACAST_AUTH_JWT_SECRET": secret, "PATH": os.environ.get("PATH", "")},
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        except subprocess.SubprocessError as exc:
-            self._send_json(500, {"error": f"token mint failed: {exc}"})
-            return
-        finally:
-            TOKEN_MINT_SEMAPHORE.release()
-
-        if proc.returncode != 0:
-            err_msg = (proc.stderr or proc.stdout).strip() or "lunacast token failed"
-            self._send_json(500, {"error": err_msg})
-            return
-
-        token = proc.stdout.strip()
+            claims["rate"] = max_bps
+        hdr_b64 = base64.urlsafe_b64encode(
+            json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8")
+        ).rstrip(b"=").decode("ascii")
+        pay_b64 = base64.urlsafe_b64encode(
+            json.dumps(claims, separators=(",", ":")).encode("utf-8")
+        ).rstrip(b"=").decode("ascii")
+        signing_input = f"{hdr_b64}.{pay_b64}".encode("ascii")
+        sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+        sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+        token = f"{hdr_b64}.{pay_b64}.{sig_b64}"
         wt_url, same_origin_admin, ws_url = self._endpoints_for_host(req_hostname)
         self._send_json(
             200,
@@ -1245,7 +1273,10 @@ def main() -> int:
     quic_port = args.quic_port
     if quic_port <= 0 and args.wt_url:
         parsed_wt = urllib.parse.urlparse(args.wt_url)
-        if parsed_wt.port:
+        wt_host = (parsed_wt.hostname or "").lower()
+        # Only rewrite host dynamically when `--wt-url` points to a local/wildcard host;
+        # preserve explicit remote SFU hostnames (e.g. separate K8s node IP).
+        if parsed_wt.port and wt_host in ("", "127.0.0.1", "localhost", "::1", "0.0.0.0", "::"):
             quic_port = parsed_wt.port
 
     _, bind_supports_v6 = resolve_bind_family(args.host, args.port)

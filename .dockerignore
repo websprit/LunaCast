@@ -1,0 +1,11 @@
+.git
+.github
+_build
+.mooncakes
+target
+__pycache__
+*.pyc
+*.pyo
+*.log
+.DS_Store
+node_modules

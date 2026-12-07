@@ -265,6 +265,36 @@ export class WsQmuxTransport {
     this.sendStreamData(sid, data, fin);
   }
 
+  sendUniParts(header, payload, fin = true) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const sid = this.nextClientUni;
+    this.nextClientUni += 4n;
+    const hLen = header ? header.length : 0;
+    const pLen = payload ? payload.length : 0;
+    const total = hLen + pLen;
+    const CHUNK_CAP = 32_768;
+    const sidBytes = encodeQmuxVarInt(sid);
+    if (total <= CHUNK_CAP) {
+      const frame = new Uint8Array(1 + sidBytes.length + 1 + total);
+      let off = 0;
+      frame[off++] = QMUX_STREAM_DATA;
+      frame.set(sidBytes, off);
+      off += sidBytes.length;
+      frame[off++] = fin ? 1 : 0;
+      if (hLen > 0) {
+        frame.set(header, off);
+        off += hLen;
+      }
+      if (pLen > 0) {
+        frame.set(payload, off);
+      }
+      this.ws.send(frame);
+      return;
+    }
+    const joined = concatBytes(header || new Uint8Array(0), payload || new Uint8Array(0));
+    this.sendStreamData(sid, joined, fin);
+  }
+
   sendClose(code = 0n, reason = "") {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(
@@ -309,6 +339,9 @@ export class LunaCastSession {
     this.wtBidiWriters = new Map();
     this.wtBidiReaders = new Map();
     this.wtUniReaders = new Map();
+    this.rxUniFast = new Map();
+    this.catalogStreamIds = new Set();
+    this.mediaTrackAliases = new Set();
     this.nextServerUniId = 3n;
     this.qmux = null;
     this.actionChain = Promise.resolve();
@@ -370,14 +403,43 @@ export class LunaCastSession {
         // Allow system CA certificates if `/certificate.sha256` is not exposed.
       }
     }
-    const wt = new WebTransport(wtUrl, opts);
+    let wt = new WebTransport(wtUrl, opts);
     try {
       await withTimeout(wt.ready, readyTimeoutMs, "WebTransport handshake timed out", () => {
         try { wt.close(); } catch {}
       });
     } catch (err) {
       try { wt.close(); } catch {}
-      throw err;
+      if (serverCertHashBytes && adminUrl) {
+        try {
+          const fresh = await fetchServerCertHash(adminUrl, 3000);
+          let same = fresh.bytes.length === serverCertHashBytes.length;
+          if (same) {
+            for (let i = 0; i < fresh.bytes.length; i++) {
+              if (fresh.bytes[i] !== serverCertHashBytes[i]) {
+                same = false;
+                break;
+              }
+            }
+          }
+          if (!same) {
+            const retryOpts = {
+              protocols: [MOQT_PROTO],
+              serverCertificateHashes: [{ algorithm: "sha-256", value: fresh.bytes }],
+            };
+            wt = new WebTransport(wtUrl, retryOpts);
+            await withTimeout(wt.ready, readyTimeoutMs, "WebTransport handshake retry timed out", () => {
+              try { wt.close(); } catch {}
+            });
+          } else {
+            throw err;
+          }
+        } catch {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
     }
     this.wt = wt;
     this.transportKind = "webtransport";
@@ -420,6 +482,157 @@ export class LunaCastSession {
     }
   }
 
+  /**
+   * Plan A Control/Data Split RX fast-path: parses MOQT `SUBGROUP_HEADER` + objects in JS
+   * for confirmed media aliases and passes ONLY the ~16B LOC-05 properties into Wasm
+   * `scheduleLocMeta` (0 media payload bytes cross the Wasm boundary).
+   */
+  _handleUniChunk(streamId, chunk, fin) {
+    if (this.closed || !this.client) return;
+    let st = this.rxUniFast.get(streamId);
+    if (st === "wasm") {
+      this.client.onUniData(streamId, chunk, fin, this._nowUs());
+      this.drainEvents();
+      this.flushActions().catch(() => {});
+      if (fin) this.rxUniFast.delete(streamId);
+      return;
+    }
+    const buf = st && st.buf.length > 0
+      ? (chunk.length > 0 ? concatBytes(st.buf, chunk) : st.buf)
+      : chunk;
+    if (!st) {
+      if (buf.length === 0) {
+        if (fin) this.rxUniFast.delete(streamId);
+        return;
+      }
+      const b0 = buf[0];
+      if (b0 < 0x10 || b0 >= 0x80 || (b0 & 0x10) === 0) {
+        this.rxUniFast.set(streamId, "wasm");
+        this.client.onUniData(streamId, buf, fin, this._nowUs());
+        this.drainEvents();
+        this.flushActions().catch(() => {});
+        if (fin) this.rxUniFast.delete(streamId);
+        return;
+      }
+      st = { parsed: false, buf: new Uint8Array(0), trackAlias: 0n, groupId: 0n, subgroupId: 0n, hasProps: false, prevOid: null };
+      this.rxUniFast.set(streamId, st);
+    }
+    let off = 0;
+    if (!st.parsed) {
+      const tRes = decodeQmuxVarInt(buf, off);
+      if (!tRes) {
+        st.buf = buf;
+        if (fin) {
+          this.rxUniFast.delete(streamId);
+          this.client.onUniData(streamId, buf, true, this._nowUs());
+          this.drainEvents();
+          this.flushActions().catch(() => {});
+        }
+        return;
+      }
+      const t = Number(tRes.value);
+      off = tRes.next;
+      const mode = (t >> 1) & 0x3;
+      if (mode === 3) {
+        this.rxUniFast.set(streamId, "wasm");
+        this.client.onUniData(streamId, buf, fin, this._nowUs());
+        this.drainEvents();
+        this.flushActions().catch(() => {});
+        if (fin) this.rxUniFast.delete(streamId);
+        return;
+      }
+      const alRes = decodeQmuxVarInt(buf, off);
+      if (!alRes) { st.buf = buf; return; }
+      off = alRes.next;
+      const gRes = decodeQmuxVarInt(buf, off);
+      if (!gRes) { st.buf = buf; return; }
+      off = gRes.next;
+      let sgId = 0n;
+      if (mode === 2) {
+        const sgRes = decodeQmuxVarInt(buf, off);
+        if (!sgRes) { st.buf = buf; return; }
+        sgId = sgRes.value;
+        off = sgRes.next;
+      }
+      const defaultPrio = (t & 0x20) !== 0;
+      if (!defaultPrio) {
+        if (off >= buf.length) { st.buf = buf; return; }
+        off += 1;
+      }
+      if (!this.mediaTrackAliases.has(alRes.value)) {
+        this.rxUniFast.set(streamId, "wasm");
+        this.client.onUniData(streamId, buf, fin, this._nowUs());
+        this.drainEvents();
+        this.flushActions().catch(() => {});
+        if (fin) this.rxUniFast.delete(streamId);
+        return;
+      }
+      st.parsed = true;
+      st.trackAlias = alRes.value;
+      st.groupId = gRes.value;
+      st.subgroupId = sgId;
+      st.hasProps = (t & 0x01) !== 0;
+    }
+    const nowUs = this._nowUs();
+    while (off < buf.length) {
+      const startOff = off;
+      const dRes = decodeQmuxVarInt(buf, off);
+      if (!dRes) break;
+      off = dRes.next;
+      let propsView = new Uint8Array(0);
+      if (st.hasProps) {
+        const plRes = decodeQmuxVarInt(buf, off);
+        if (!plRes) { off = startOff; break; }
+        const pLen = Number(plRes.value);
+        off = plRes.next;
+        if (off + pLen > buf.length) { off = startOff; break; }
+        propsView = buf.subarray(off, off + pLen);
+        off += pLen;
+      }
+      const lenRes = decodeQmuxVarInt(buf, off);
+      if (!lenRes) { off = startOff; break; }
+      const payLen = Number(lenRes.value);
+      off = lenRes.next;
+      if (payLen === 0) {
+        const stRes = decodeQmuxVarInt(buf, off);
+        if (!stRes) { off = startOff; break; }
+        off = stRes.next;
+        const oid = st.prevOid === null ? dRes.value : st.prevOid + dRes.value + 1n;
+        st.prevOid = oid;
+        continue;
+      }
+      if (off + payLen > buf.length) { off = startOff; break; }
+      const payloadView = buf.subarray(off, off + payLen);
+      off += payLen;
+      const oid = st.prevOid === null ? dRes.value : st.prevOid + dRes.value + 1n;
+      st.prevOid = oid;
+      const meta = this.client.scheduleLocMeta({
+        trackAlias: st.trackAlias,
+        groupId: st.groupId,
+        subgroupId: st.subgroupId,
+        objectId: oid,
+        props: propsView,
+        nowLocalUs: nowUs,
+      });
+      if (meta) {
+        this.onEvent({
+          type: "MediaFrame",
+          track: meta.track,
+          groupId: st.groupId,
+          subgroupId: st.subgroupId,
+          objectId: oid,
+          isKeyframe: meta.isKeyframe,
+          audioLevelDbov: meta.audioLevelDbov,
+          timestampUs: meta.timestampUs,
+          schedule: meta.schedule,
+          payload: payloadView,
+        });
+      }
+    }
+    st.buf = off < buf.length ? buf.subarray(off) : new Uint8Array(0);
+    if (fin) this.rxUniFast.delete(streamId);
+  }
+
   _pumpWtUniStream(streamId, readable) {
     (async () => {
       const r = readable.getReader();
@@ -428,20 +641,13 @@ export class LunaCastSession {
         while (!this.closed) {
           const { value, done } = await r.read();
           if (done) {
-            if (!this.closed && this.client) {
-              this.client.onUniData(streamId, new Uint8Array(0), true, this._nowUs());
-              this.drainEvents();
-              this.flushActions().catch(() => {});
-            }
+            this._handleUniChunk(streamId, new Uint8Array(0), true);
             break;
           }
-          if (!this.closed && this.client) {
-            this.client.onUniData(streamId, value, false, this._nowUs());
-            this.drainEvents();
-            this.flushActions().catch(() => {});
-          }
+          this._handleUniChunk(streamId, value, false);
         }
       } catch (err) {
+        this.rxUniFast.delete(streamId);
         if (!this.closed && this.client) {
           const resetCode = err && typeof err.streamErrorCode === "number" ? BigInt(err.streamErrorCode >>> 0) : 0n;
           this.client.onStreamReset(streamId, resetCode);
@@ -450,6 +656,7 @@ export class LunaCastSession {
         }
       } finally {
         this.wtUniReaders.delete(streamId);
+        this.rxUniFast.delete(streamId);
       }
     })();
   }
@@ -500,10 +707,7 @@ export class LunaCastSession {
     this.transportKind = "ws";
     this.negotiatedProtocol = "qmux-v1";
     qmux.onUniChunk = (sid, chunk, fin) => {
-      if (this.closed || !this.client) return;
-      this.client.onUniData(sid, chunk, fin, this._nowUs());
-      this.drainEvents();
-      this.flushActions().catch(() => {});
+      this._handleUniChunk(sid, chunk, fin);
     };
     qmux.onBidiChunk = (sid, chunk, fin) => {
       if (this.closed || !this.client) return;
@@ -578,16 +782,23 @@ export class LunaCastSession {
   async _execUniAction(act) {
     if (this.closed) return;
     if (this.transportKind === "webtransport" && this.wt) {
-      const u = await this.wt.createUnidirectionalStream();
+      const opts = typeof act.sendOrder === "number" ? { sendOrder: act.sendOrder } : undefined;
+      const u = await this.wt.createUnidirectionalStream(opts);
       const w = u.getWriter();
       try {
-        if (act.data.length > 0) await w.write(act.data);
+        if (act.header && act.header.length > 0) await w.write(act.header);
+        if (act.payload && act.payload.length > 0) await w.write(act.payload);
+        else if (act.data && act.data.length > 0) await w.write(act.data);
         if (act.fin) await w.close();
       } catch {
         try { await w.abort(0); } catch {}
       }
     } else if (this.transportKind === "ws" && this.qmux) {
-      this.qmux.sendUni(act.data, act.fin);
+      if (act.header) {
+        this.qmux.sendUniParts(act.header, act.payload || null, act.fin);
+      } else {
+        this.qmux.sendUni(act.data, act.fin);
+      }
     }
   }
 
@@ -704,6 +915,9 @@ export class LunaCastSession {
     if (this.closed || !this.client) return;
     const events = this.client.pollEvents();
     for (const ev of events) {
+      if (ev.type === "SubscribeAccepted" && !this.catalogStreamIds.has(ev.streamId)) {
+        this.mediaTrackAliases.add(ev.trackAlias);
+      }
       this.onEvent(ev);
     }
   }
@@ -722,6 +936,9 @@ export class LunaCastSession {
 
   async subscribeRoomCatalog(roomId) {
     const sid = this.client.subscribeRoomCatalog(roomId);
+    if (sid !== null && sid !== undefined) {
+      this.catalogStreamIds.add(sid);
+    }
     await this.flushActions();
     return sid;
   }
@@ -750,25 +967,71 @@ export class LunaCastSession {
     return ok;
   }
 
+  canSendMedia(isAudio, isKeyframe) {
+    if (!this.client || this.closed) return false;
+    if (this.transportKind === "webtransport") {
+      if (this.uniQueue.length >= MAX_UNI_QUEUE_HARD) {
+        if (isAudio || isKeyframe) {
+          const dropIdx = this.uniQueue.findIndex((a) => !a.isVital);
+          if (dropIdx >= 0) {
+            this.uniQueue.splice(dropIdx, 1);
+            return true;
+          }
+        }
+        return false;
+      }
+      if (!isAudio && !isKeyframe && this.uniQueue.length >= MAX_UNI_QUEUE_SOFT) {
+        return false;
+      }
+    } else if (this.transportKind === "ws" && this.qmux && this.qmux.ws) {
+      const buffered = this.qmux.ws.bufferedAmount || 0;
+      if (buffered >= MAX_WS_BUFFERED_HARD) return false;
+      if (!isAudio && !isKeyframe && buffered >= MAX_WS_BUFFERED_SOFT) return false;
+    }
+    return true;
+  }
+
   async publishLocFrame(frameOpts) {
     if (!this.client || this.closed) return { sent: false };
     const isAudio = frameOpts.audioLevelDbov !== undefined && frameOpts.audioLevelDbov !== null;
     const isKeyframe = Boolean(frameOpts.isKeyframe);
-    if (this.transportKind === "webtransport") {
-      if (this.uniQueue.length >= MAX_UNI_QUEUE_HARD) {
-        return { sent: false, backpressure: "hard" };
-      }
-      if (!isAudio && !isKeyframe && this.uniQueue.length >= MAX_UNI_QUEUE_SOFT) {
-        return { sent: false, backpressure: "soft" };
-      }
-    } else if (this.transportKind === "ws" && this.qmux && this.qmux.ws) {
-      const buffered = this.qmux.ws.bufferedAmount || 0;
-      if (buffered >= MAX_WS_BUFFERED_HARD) {
-        return { sent: false, backpressure: "hard" };
-      }
-      if (!isAudio && !isKeyframe && buffered >= MAX_WS_BUFFERED_SOFT) {
-        return { sent: false, backpressure: "soft" };
-      }
+    if (!this.canSendMedia(isAudio, isKeyframe)) {
+      return { sent: false, backpressure: isAudio || isKeyframe ? "hard" : "soft" };
+    }
+    const payload = frameOpts.payload instanceof Uint8Array
+      ? frameOpts.payload
+      : new Uint8Array(frameOpts.payload || 0);
+    if (typeof this.client.encodeLocFrameHeader === "function") {
+      const header = this.client.encodeLocFrameHeader({
+        trackAlias: frameOpts.trackAlias,
+        groupId: frameOpts.groupId,
+        objectId: frameOpts.objectId,
+        payloadLen: payload.length,
+        timestampUs: frameOpts.timestampUs,
+        isKeyframe,
+        endOfGroup: Boolean(frameOpts.endOfGroup),
+        priority: frameOpts.priority ?? 0x80,
+        audioLevelDbov: frameOpts.audioLevelDbov ?? null,
+        includeSubgroupHeader: true,
+      });
+      const sendOrder = isAudio ? 100 : (isKeyframe ? 50 : 10);
+      const uact = {
+        type: "OpenUniDataStream",
+        header,
+        payload,
+        fin: true,
+        sendOrder,
+        isVital: isAudio || isKeyframe,
+      };
+      this.actionChain.then(
+        () => {
+          if (this.closed) return;
+          this.uniQueue.push(uact);
+          this._pumpUniQueue();
+        },
+        () => {},
+      );
+      return { sent: true };
     }
     this.client.publishLocFrame({ ...frameOpts, returnWire: false });
     await this.flushActions();

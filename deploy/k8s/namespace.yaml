@@ -4,4 +4,5 @@ metadata:
   name: lunacast
   labels:
     app.kubernetes.io/name: lunacast
-    pod-security.kubernetes.io/enforce: baseline
+    # `hostNetwork: true` (zero-conntrack QUIC) requires privileged Pod Security Admission.
+    pod-security.kubernetes.io/enforce: privileged

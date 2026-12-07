@@ -101,8 +101,8 @@ pub struct RoomManager {
 }
 
 ///|
-pub fn RoomManager::new() -> RoomManager {
-  { rooms: Map([]), webhooks: [], catalog_seq_floor: 0UL, }
+pub fn RoomManager::new(initial_seq_floor~ : UInt64 = 0UL) -> RoomManager {
+  { rooms: Map([]), webhooks: [], catalog_seq_floor: initial_seq_floor, }
 }
 
 ///|

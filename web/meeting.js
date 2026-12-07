@@ -115,9 +115,14 @@ let screenForceKeyframe = false;
 let screenDynacastPaused = false;
 let screenTileEl = null;
 
-// Web Audio playback context & master gain.
+// Web Audio playback context, compressor & AudioWorklet ring buffer loader.
 let audioCtx = null;
 let masterGain = null;
+let masterCompressor = null;
+let audioWorkletReady = false;
+let audioWorkletLoading = null;
+let statsUiTimer = null;
+const lastIdrReqMs = new Map();
 
 // Remote state keyed by `uid` and `subKey` / `trackKey`.
 const activeSubs = new Map(); // subKey -> { streamId, uid, kind, name, bitrate, codec, trackKey }
@@ -194,8 +199,8 @@ async function initLobbyDefaults() {
     const resp = await fetch("/api/config", { cache: "no-store" });
     if (resp.ok) {
       const cfg = await resp.json();
-      if (cfg.wtUrl && !q.get("wt")) $("wtUrlInput").value = cfg.wtUrl;
-      if (cfg.adminUrl && !q.get("admin")) $("adminUrlInput").value = cfg.adminUrl;
+      if (cfg.wtUrl && !q.get("wt") && !wtInputDirty) $("wtUrlInput").value = cfg.wtUrl;
+      if (cfg.adminUrl && !q.get("admin") && !adminInputDirty) $("adminUrlInput").value = cfg.adminUrl;
       if (cfg.wsUrl) serverWsUrl = cfg.wsUrl;
       if (cfg.certSha256) serverCertSha256 = cfg.certSha256;
       if (cfg.defaultRoom && !q.get("room")) $("roomInput").value = cfg.defaultRoom;
@@ -293,13 +298,44 @@ function ensureAudioContext(tryResume = false) {
   const Ctor = window.AudioContext || window.webkitAudioContext;
   if (!Ctor) return null;
   audioCtx = new Ctor({ sampleRate: AUDIO_SAMPLE_RATE });
+  masterCompressor = typeof audioCtx.createDynamicsCompressor === "function"
+    ? audioCtx.createDynamicsCompressor()
+    : null;
   masterGain = audioCtx.createGain();
   masterGain.gain.value = speakerEnabled ? 1.0 : 0.0;
+  if (masterCompressor) {
+    masterCompressor.threshold.value = -6;
+    masterCompressor.knee.value = 12;
+    masterCompressor.ratio.value = 8;
+    masterCompressor.attack.value = 0.003;
+    masterCompressor.release.value = 0.1;
+    masterCompressor.connect(masterGain);
+  }
   masterGain.connect(audioCtx.destination);
+  if (audioCtx.audioWorklet && typeof audioCtx.audioWorklet.addModule === "function" && !audioWorkletLoading) {
+    audioWorkletLoading = audioCtx.audioWorklet
+      .addModule("./audio_ring_worklet.js")
+      .then(() => { audioWorkletReady = true; })
+      .catch(() => { audioWorkletReady = false; });
+  }
   if (tryResume && audioCtx.state === "suspended") {
     audioCtx.resume().catch(() => {});
   }
   return audioCtx;
+}
+
+function requestKeyframeForTrackKey(trackKey) {
+  if (!session || !trackKey) return;
+  const now = performance.now();
+  const prev = lastIdrReqMs.get(trackKey) || 0;
+  if (now - prev < 400) return;
+  lastIdrReqMs.set(trackKey, now);
+  for (const sub of activeSubs.values()) {
+    if (sub.trackKey === trackKey && sub.streamId !== null && sub.streamId !== undefined) {
+      session.updatePause(sub.streamId, false, true).catch(() => {});
+      break;
+    }
+  }
 }
 
 function computeRfc6464Dbov(samples) {
@@ -461,6 +497,8 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
     const trName = (ev.track && ev.track.name) || "";
     if (!ev.isKeyframe && trName === slot.curTrackName && ev.groupId === slot.curGroupId) {
       slot.awaitingKeyframe = true;
+      const nsStr = ev.track && ev.track.namespace ? ev.track.namespace.join("/") : "";
+      if (nsStr && trName) requestKeyframeForTrackKey(`${nsStr}/${trName}`);
     }
   };
 
@@ -470,22 +508,13 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
     }
     const trName = (ev.track && ev.track.name) || "";
     if (ev.isKeyframe) {
-      // Only ignore exact duplicate keyframes or backward (<5s) out-of-order late keyframes;
-      // same-timestamp Simulcast cutover IDRs (`payload.length` or `groupId` differs across
-      // renditions) and remote F5 rejoins are accepted immediately so SPS/PPS refreshes cleanly!
+      // Only ignore exact duplicate keyframes; accept Simulcast cutover IDRs and F5 rejoins immediately!
       const isExactDupKeyframe =
+        trName === slot.curTrackName &&
         ev.groupId === slot.curGroupId &&
         ev.timestampUs === slot.lastKeyframeTsUs &&
         ev.payload.length === slot.lastKeyframeLen;
-      if (
-        trName === slot.curTrackName &&
-        slot.curGroupId >= 0n &&
-        ev.groupId <= slot.curGroupId &&
-        slot.lastKeyframeTsUs >= 0n &&
-        (isExactDupKeyframe ||
-          (ev.timestampUs < slot.lastKeyframeTsUs &&
-            slot.lastKeyframeTsUs - ev.timestampUs < 5_000_000n))
-      ) {
+      if (isExactDupKeyframe) {
         return;
       }
       if (slot.needsRebuild || !slot.decoder || slot.decoder.state !== "configured") {
@@ -504,6 +533,8 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
       }
       if (ev.objectId !== slot.nextObjectId) {
         slot.awaitingKeyframe = true;
+        const nsStr = ev.track && ev.track.namespace ? ev.track.namespace.join("/") : "";
+        if (nsStr && trName) requestKeyframeForTrackKey(`${nsStr}/${trName}`);
         return;
       }
       slot.nextObjectId = ev.objectId + 1n;
@@ -539,12 +570,29 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
 function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
   const slot = {
     decoder: null,
+    workletNode: null,
     channels: initialChannels === 2 ? 2 : 1,
     nextPlayTime: 0,
     lastGroupId: -1n,
     lastTimestampUs: -1n,
     needsRebuild: true,
     closed: false,
+  };
+  const ensureWorkletNode = (ctx) => {
+    if (slot.workletNode) return slot.workletNode;
+    if (!audioWorkletReady || typeof AudioWorkletNode === "undefined") return null;
+    try {
+      const node = new AudioWorkletNode(ctx, "luna-audio-ring", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+      });
+      node.connect(masterCompressor || masterGain);
+      slot.workletNode = node;
+      return node;
+    } catch {
+      return null;
+    }
   };
   const configure = () => {
     if (slot.closed) return false;
@@ -560,6 +608,16 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
           if (!ctx || !masterGain || ctx.state !== "running") return;
           const frames = audioData.numberOfFrames;
           const sr = audioData.sampleRate || AUDIO_SAMPLE_RATE;
+          const wNode = ensureWorkletNode(ctx);
+          if (wNode) {
+            const pcm = new Float32Array(frames);
+            audioData.copyTo(pcm, { planeIndex: 0, format: "f32-planar" });
+            wNode.port.postMessage(pcm, [pcm.buffer]);
+            return;
+          }
+          // Fallback when AudioWorklet is still loading or unavailable.
+          const now = ctx.currentTime;
+          if (slot.nextPlayTime > now + 0.25) return;
           const chCount = Math.min(2, Math.max(1, audioData.numberOfChannels || 1));
           const buf = ctx.createBuffer(chCount, frames, sr);
           const tmp = new Float32Array(frames);
@@ -567,16 +625,12 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
             audioData.copyTo(tmp, { planeIndex: ch, format: "f32-planar" });
             buf.getChannelData(ch).set(tmp);
           }
-          const now = ctx.currentTime;
-          if (slot.nextPlayTime > now + 0.25) {
-            return;
-          }
           if (slot.nextPlayTime < now + 0.015) {
             slot.nextPlayTime = now + 0.04;
           }
           const src = ctx.createBufferSource();
           src.buffer = buf;
-          src.connect(masterGain);
+          src.connect(masterCompressor || masterGain);
           src.start(slot.nextPlayTime);
           slot.nextPlayTime += frames / sr;
         } catch {
@@ -638,6 +692,7 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
       if (!configure()) return;
     }
     if (slot.decoder && slot.decoder.state === "configured") {
+      if (slot.decoder.decodeQueueSize > 8) return;
       try {
         slot.decoder.decode(
           new EncodedAudioChunk({
@@ -653,6 +708,10 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
   };
 
   slot.close = () => {
+    if (slot.workletNode) {
+      try { slot.workletNode.disconnect(); } catch {}
+      slot.workletNode = null;
+    }
     slot.closed = true;
     if (slot.decoder && slot.decoder.state !== "closed") {
       try { slot.decoder.close(); } catch {}
@@ -1588,8 +1647,11 @@ async function startScreenShare(forceSynthetic = false) {
 
       const vTrack = stream.getVideoTracks()[0];
       const settings = vTrack.getSettings ? vTrack.getSettings() : {};
-      const w = Math.min(1920, Math.max(320, (settings.width || 1920) & ~1));
-      const h = Math.min(1080, Math.max(180, (settings.height || 1080) & ~1));
+      const srcW = Math.max(320, settings.width || 1920);
+      const srcH = Math.max(180, settings.height || 1080);
+      const scale = Math.min(1, 1920 / srcW, 1080 / srcH);
+      const w = Math.max(320, Math.round(srcW * scale) & ~1);
+      const h = Math.max(180, Math.round(srcH * scale) & ~1);
       const scrCodec = await resolveEncoderCodec(activeCodecChoice, w, h, 1_800_000, 15);
 
       if (sessionEpoch !== myEpoch || screenOpSeq !== myOp || session !== activeSess || screenCancelRequested) {
@@ -1743,18 +1805,20 @@ async function startScreenShare(forceSynthetic = false) {
 async function stopScreenShare() {
   screenOpSeq += 1;
   screenCancelRequested = true;
-  if (screenStartTask) {
-    const inflight = screenStartTask;
-    screenStartTask = null;
-    await inflight.catch(() => {});
-  }
+  // Never await an in-flight `getDisplayMedia` prompt so Leave/disconnect never deadlocks;
+  // `startScreenShare` checks `screenOpSeq` / `screenCancelRequested` on resolution and stops tracks.
+  screenStartTask = null;
   if (fallbackScreenFrameTimer) {
     clearInterval(fallbackScreenFrameTimer);
     fallbackScreenFrameTimer = null;
   }
-  screenBusy = false;
-  if ($("btnToggleScreen")) $("btnToggleScreen").disabled = false;
-  if (!screenActive) return;
+  if (!screenActive) {
+    screenBusy = false;
+    if ($("btnToggleScreen")) $("btnToggleScreen").disabled = false;
+    return;
+  }
+  screenBusy = true;
+  if ($("btnToggleScreen")) $("btnToggleScreen").disabled = true;
   screenActive = false;
   screenDynacastPaused = false;
   if (screenSynthTimer) {
@@ -1776,8 +1840,13 @@ async function stopScreenShare() {
   const sid = screenPubStreamId;
   screenPubStreamId = null;
   syncControlButtons();
-  if (sid !== null && sid !== undefined && session) {
-    await session.unpublishTrack(sid).catch(() => {});
+  try {
+    if (sid !== null && sid !== undefined && session) {
+      await session.unpublishTrack(sid).catch(() => {});
+    }
+  } finally {
+    screenBusy = false;
+    if ($("btnToggleScreen")) $("btnToggleScreen").disabled = false;
   }
   log("Stopped screen share (PUBLISH_DONE sent)");
 }
@@ -2007,16 +2076,18 @@ async function joinMeeting(overrides = {}) {
               }
             }
           }
+        } else if (ev.type === "Goaway") {
+          log(`Server GOAWAY received (newUri=${ev.newSessionUri || "-"}, timeoutMs=${ev.timeoutMs})`);
         } else if (ev.type === "TrackEnded") {
           log(`Track ended sid=${ev.streamId} status=${ev.statusCode}: ${ev.reason}`);
           if (catalogStreamId !== null && ev.streamId === catalogStreamId) {
             catalogStreamId = null;
             scheduleCatalogResubscribe(newSess, myEpoch, room, 500);
           } else {
-            // Publisher sent `PUBLISH_DONE`: remove finished subscription & screen tile cleanly
-            // WITHOUT re-subscribing against stale `latestCatalogTracks`!
+            let endedTrackKey = null;
             for (const [subKey, sub] of Array.from(activeSubs.entries())) {
               if (sub.streamId === ev.streamId) {
+                endedTrackKey = sub.trackKey;
                 activeSubs.delete(subKey);
                 if (sub.kind === "screen") {
                   let hasOtherScreen = false;
@@ -2025,6 +2096,20 @@ async function joinMeeting(overrides = {}) {
                   }
                   if (!hasOtherScreen) removeRemoteScreen(sub.uid);
                 }
+              }
+            }
+            if (endedTrackKey && latestCatalogTracks.length > 0 && !subRetryTimer) {
+              const stillInCatalog = latestCatalogTracks.some((t) => {
+                const ns = (t.namespace || "").replace(/^\/+|\/+$/g, "");
+                return `${ns}/${t.name || ""}` === endedTrackKey;
+              });
+              if (stillInCatalog) {
+                subRetryTimer = setTimeout(() => {
+                  subRetryTimer = null;
+                  if (session === newSess && sessionEpoch === myEpoch && latestCatalogTracks.length > 0) {
+                    enqueueCatalogReconcile(newSess, latestCatalogTracks);
+                  }
+                }, 250);
               }
             }
           }
@@ -2087,8 +2172,6 @@ async function joinMeeting(overrides = {}) {
             }
           }
         } else if (ev.type === "MediaFrame") {
-          const offMs = Number(newSess.clockOffsetUs()) / 1000;
-          if ($("statSlew")) $("statSlew").textContent = `${offMs.toFixed(1)} ms`;
           if (!ev.track) return;
 
           const nsStr = (ev.track.namespace || []).join("/");
@@ -2104,7 +2187,6 @@ async function joinMeeting(overrides = {}) {
 
           if (mapped.kind === "audio") {
             stats.rxAudioFrames += 1;
-            if ($("statAudioRx")) $("statAudioRx").textContent = String(stats.rxAudioFrames);
             const p = getOrCreateRemoteParticipant(mapped.uid, undefined, mapped.channels);
             p.audioSlot.decode(ev);
             if (isSpeakingByte(ev.audioLevelDbov)) {
@@ -2117,7 +2199,6 @@ async function joinMeeting(overrides = {}) {
               return;
             }
             stats.rxScreenFrames += 1;
-            if ($("statScreenRx")) $("statScreenRx").textContent = String(stats.rxScreenFrames);
             s.videoSlot.decode(ev);
           } else {
             const p = getOrCreateRemoteParticipant(mapped.uid, mapped.codec || H264_CODEC, undefined);
@@ -2126,8 +2207,21 @@ async function joinMeeting(overrides = {}) {
               return;
             }
             stats.rxVideoFrames += 1;
-            if ($("statVideoRx")) $("statVideoRx").textContent = String(stats.rxVideoFrames);
             p.videoSlot.decode(ev);
+          }
+          if (!statsUiTimer) {
+            statsUiTimer = setInterval(() => {
+              if (!session) {
+                clearInterval(statsUiTimer);
+                statsUiTimer = null;
+                return;
+              }
+              const offMs = Number(session.clockOffsetUs()) / 1000;
+              if ($("statSlew")) $("statSlew").textContent = `${offMs.toFixed(1)} ms`;
+              if ($("statAudioRx")) $("statAudioRx").textContent = String(stats.rxAudioFrames);
+              if ($("statVideoRx")) $("statVideoRx").textContent = String(stats.rxVideoFrames);
+              if ($("statScreenRx")) $("statScreenRx").textContent = String(stats.rxScreenFrames);
+            }, 250);
           }
         }
       },

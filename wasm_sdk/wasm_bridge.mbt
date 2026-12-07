@@ -127,7 +127,7 @@ fn get_client(handle : Int32) -> LunaClient? {
 ///|
 fn take_in_bytes() -> Bytes {
   let b = wasm_host.in_buf.to_bytes()
-  wasm_host.in_buf = Buffer(capacity=256)
+  wasm_host.in_buf.reset()
   b
 }
 
@@ -135,7 +135,7 @@ fn take_in_bytes() -> Bytes {
 /// Reset the Wasm-GC byte staging input buffer.
 #export_name("lunacast_in_reset")
 pub fn lunacast_in_reset() -> Unit {
-  wasm_host.in_buf = Buffer(capacity=256)
+  wasm_host.in_buf.reset()
 }
 
 ///|
@@ -432,6 +432,129 @@ pub fn lunacast_client_publish_loc_frame(
 }
 
 ///|
+/// Plan A TX Zero-Copy Header Encoder: encodes ONLY ~22B MOQT Subgroup + LOC-05 header into `out_buf`.
+/// `flags`: bit 0 = is_keyframe, bit 1 = end_of_group, bit 2 = has_audio_level,
+///          bit 3 = include_subgroup_header, bit 4 = has_prev_object_id.
+#export_name("lunacast_client_encode_loc_header")
+pub fn lunacast_client_encode_loc_header(
+  handle : Int32,
+  track_alias : Int64,
+  group_id : Int64,
+  object_id : Int64,
+  prev_object_id : Int64,
+  payload_len : Int32,
+  timestamp_us : Int64,
+  flags : Int32,
+  priority : Int32,
+  audio_level_dbov : Int32,
+) -> Int32 {
+  guard get_client(handle) is Some(cli) else { return -1 }
+  let is_keyframe = (flags & 1) != 0
+  let end_of_group = (flags & 2) != 0
+  let has_audio = (flags & 4) != 0
+  let include_subgroup_header = (flags & 8) != 0
+  let prev_opt : UInt64? = if (flags & 16) != 0 {
+    Some(prev_object_id.reinterpret_as_uint64())
+  } else {
+    None
+  }
+  let prio = (priority & 0xFF).to_byte()
+  let wire_opt = if has_audio {
+    Some(
+      cli.encode_loc_frame_header(
+        track_alias.reinterpret_as_uint64(),
+        group_id.reinterpret_as_uint64(),
+        object_id.reinterpret_as_uint64(),
+        prev_opt,
+        payload_len,
+        timestamp_us=timestamp_us.reinterpret_as_uint64(),
+        is_keyframe~,
+        audio_level_dbov=(audio_level_dbov & 0xFF).to_byte(),
+        priority=prio,
+        end_of_group~,
+        include_subgroup_header~,
+      ),
+    ) catch {
+      _ => None
+    }
+  } else {
+    Some(
+      cli.encode_loc_frame_header(
+        track_alias.reinterpret_as_uint64(),
+        group_id.reinterpret_as_uint64(),
+        object_id.reinterpret_as_uint64(),
+        prev_opt,
+        payload_len,
+        timestamp_us=timestamp_us.reinterpret_as_uint64(),
+        is_keyframe~,
+        priority=prio,
+        end_of_group~,
+        include_subgroup_header~,
+      ),
+    ) catch {
+      _ => None
+    }
+  }
+  guard wire_opt is Some(w) else { return -1 }
+  wasm_host.out_buf = w
+  w.length()
+}
+
+///|
+/// Plan A RX Zero-Copy LOC Metadata Scheduler: reads only ~16B LOC properties from `in_buf`,
+/// schedules via `SharedSyncPlayhead` / `SlewClock`, and writes compact metadata into `out_buf`.
+/// Returns `1` on media track match (`out_buf` populated), `0` if catalog/unknown alias (fall back).
+#export_name("lunacast_client_schedule_loc_meta")
+pub fn lunacast_client_schedule_loc_meta(
+  handle : Int32,
+  track_alias : Int64,
+  group_id : Int64,
+  subgroup_id : Int64,
+  object_id : Int64,
+  now_local_us : Int64,
+) -> Int32 {
+  let props = take_in_bytes()
+  guard get_client(handle) is Some(cli) else { return 0 }
+  guard cli.schedule_loc_meta(
+      track_alias.reinterpret_as_uint64(),
+      group_id.reinterpret_as_uint64(),
+      subgroup_id.reinterpret_as_uint64(),
+      object_id.reinterpret_as_uint64(),
+      props[:],
+      now_local_us,
+    )
+    is Some(f) else {
+    return 0
+  }
+  let buf = Buffer(capacity=64)
+  let mut flags = 0
+  if f.is_keyframe {
+    flags = flags | 1
+  }
+  if f.audio_level_dbov is Some(_) {
+    flags = flags | 2
+  }
+  buf.write_byte(flags.to_byte())
+  buf.write_byte(f.audio_level_dbov.unwrap_or(b'\x7F'))
+  write_u64_le(buf, f.timestamp_us.reinterpret_as_uint64())
+  match f.schedule {
+    RenderAt(present_at_us~, delay_us~) => {
+      buf.write_byte(b'\x01')
+      write_u64_le(buf, present_at_us.reinterpret_as_uint64())
+      write_u64_le(buf, delay_us.reinterpret_as_uint64())
+    }
+    DropLate(late_by_us~) => {
+      buf.write_byte(b'\x02')
+      write_u64_le(buf, late_by_us.reinterpret_as_uint64())
+      write_u64_le(buf, 0UL)
+    }
+  }
+  encode_track_name_le(buf, f.track)
+  wasm_host.out_buf = buf.to_bytes()
+  1
+}
+
+///|
 /// Feed bytes received on a bidirectional stream (`stream_id`, `fin != 0`) staged in `in_buf`.
 #export_name("lunacast_client_on_bidi_data")
 pub fn lunacast_client_on_bidi_data(
@@ -517,6 +640,10 @@ pub fn lunacast_client_on_stop_sending(
 pub fn lunacast_client_poll_actions(handle : Int32) -> Int32 {
   guard get_client(handle) is Some(cli) else { return -1 }
   let acts = cli.take_actions()
+  if acts.is_empty() {
+    wasm_host.out_buf = b""
+    return 0
+  }
   let buf = Buffer(capacity=128)
   write_u32_le(buf, acts.length())
   for act in acts {
@@ -569,6 +696,10 @@ pub fn lunacast_client_poll_actions(handle : Int32) -> Int32 {
 pub fn lunacast_client_poll_events(handle : Int32) -> Int32 {
   guard get_client(handle) is Some(cli) else { return -1 }
   let evs = cli.take_events()
+  if evs.is_empty() {
+    wasm_host.out_buf = b""
+    return 0
+  }
   let buf = Buffer(capacity=256)
   write_u32_le(buf, evs.length())
   for ev in evs {

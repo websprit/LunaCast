@@ -828,10 +828,14 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
     }
 
     if item.fin_only {
+      let had_hdr = st.header_sent
       st.finished = true
       let sid = st.stream_id
       if st.in_flight_bytes == 0 && st.ring.is_empty() {
         ignore(self.streams.remove(best_sidx))
+      }
+      if !had_hdr {
+        continue
       }
       return SendSubgroupObject(
         stream_id=sid,

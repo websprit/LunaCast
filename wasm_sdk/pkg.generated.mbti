@@ -11,6 +11,8 @@ import {
 // Values
 pub fn lunacast_client_clock_offset_us(Int32) -> Int64
 
+pub fn lunacast_client_encode_loc_header(Int32, Int64, Int64, Int64, Int64, Int32, Int64, Int32, Int32, Int32) -> Int32
+
 pub fn lunacast_client_free(Int32) -> Int32
 
 pub fn lunacast_client_new(Int32, Int32) -> Int32
@@ -34,6 +36,8 @@ pub fn lunacast_client_publish_loc_frame(Int32, Int64, Int64, Int64, Int64, Int3
 pub fn lunacast_client_publish_track(Int32, Int64) -> Int64
 
 pub fn lunacast_client_rotate_jwt(Int32) -> Int32
+
+pub fn lunacast_client_schedule_loc_meta(Int32, Int64, Int64, Int64, Int64, Int64) -> Int32
 
 pub fn lunacast_client_start_handshake(Int32) -> Int32
 
@@ -104,6 +108,7 @@ pub struct LunaClient {
 pub fn LunaClient::active_data_streams(Self) -> Int32
 pub fn LunaClient::catalog_tracks(Self) -> Array[@msf.MsfTrack]
 pub fn LunaClient::clock_offset_us(Self) -> Int64
+pub fn LunaClient::encode_loc_frame_header(Self, UInt64, UInt64, UInt64, UInt64?, Int32, timestamp_us~ : UInt64, is_keyframe? : Bool, audio_level_dbov? : Byte, priority? : Byte, end_of_group? : Bool, include_subgroup_header? : Bool) -> Bytes raise
 pub fn LunaClient::new(transport? : @session.Transport, auth_jwt? : Bytes, target_buffer_ms? : Int64) -> Self
 pub fn LunaClient::on_bidi_data(Self, UInt64, BytesView, Bool) -> Unit
 pub fn LunaClient::on_datagram(Self, BytesView, now_local_us? : Int64) -> Unit
@@ -114,6 +119,7 @@ pub fn LunaClient::publish_loc_frame(Self, UInt64, UInt64, UInt64, BytesView, ti
 pub fn LunaClient::publish_track(Self, @wire.FullTrackName, UInt64, track_properties? : Array[@wire.KeyValuePair]) -> UInt64?
 pub fn LunaClient::rotate_auth_jwt(Self, Bytes) -> Unit
 pub fn LunaClient::rx_partial_buffered_bytes(Self) -> Int32
+pub fn LunaClient::schedule_loc_meta(Self, UInt64, UInt64, UInt64, UInt64, BytesView, Int64) -> DecodedMediaFrame?
 pub fn LunaClient::start_handshake(Self) -> Bytes raise @wire.WireError
 pub fn LunaClient::subscribe_room_catalog(Self, Bytes) -> UInt64?
 pub fn LunaClient::subscribe_track(Self, @wire.FullTrackName, paused? : Bool, rendezvous_timeout_ms? : UInt64) -> UInt64?

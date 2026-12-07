@@ -101,7 +101,7 @@ function decodeActionsTLV(u8) {
       if (off + 4 > u8.length) break;
       const len = readU32LE(u8, off); off += 4;
       if (off + len > u8.length) break;
-      const data = u8.slice(off, off + len); off += len;
+      const data = u8.subarray(off, off + len); off += len;
       actions.push({ type: "OpenControlStream", data });
     } else if (tag === 2) {
       if (off + 13 > u8.length) break;
@@ -109,14 +109,14 @@ function decodeActionsTLV(u8) {
       const fin = u8[off++] !== 0;
       const len = readU32LE(u8, off); off += 4;
       if (off + len > u8.length) break;
-      const data = u8.slice(off, off + len); off += len;
+      const data = u8.subarray(off, off + len); off += len;
       actions.push({ type: "WriteStream", streamId, fin, data });
     } else if (tag === 3) {
       if (off + 5 > u8.length) break;
       const fin = u8[off++] !== 0;
       const len = readU32LE(u8, off); off += 4;
       if (off + len > u8.length) break;
-      const data = u8.slice(off, off + len); off += len;
+      const data = u8.subarray(off, off + len); off += len;
       actions.push({ type: "OpenUniDataStream", fin, data });
     } else if (tag === 4) {
       if (off + 16 > u8.length) break;
@@ -190,7 +190,7 @@ function decodeEventsTLV(u8) {
       const schedVal2 = readI64LE(u8, off); off += 8;
       const payLen = readU32LE(u8, off); off += 4;
       if (off + payLen > u8.length) break;
-      const payload = u8.slice(off, off + payLen); off += payLen;
+      const payload = u8.subarray(off, off + payLen); off += payLen;
       const isKeyframe = (flags & 1) !== 0;
       const audioLevelDbov = (flags & 2) !== 0 ? audioDbovRaw : null;
       const schedule =
@@ -394,6 +394,79 @@ export class WasmLunaClient {
     );
     if (len < 0) throw new Error("lunacast_client_publish_loc_frame failed");
     return returnWire ? this.mod.readOut() : null;
+  }
+
+  /** Plan A zero-copy TX: encodes ONLY the ~22B MOQT Subgroup + LOC-05 header in Wasm. */
+  encodeLocFrameHeader({
+    trackAlias,
+    groupId,
+    objectId,
+    prevObjectId = null,
+    payloadLen,
+    timestampUs,
+    isKeyframe = false,
+    endOfGroup = false,
+    priority = 0x80,
+    audioLevelDbov = null,
+    includeSubgroupHeader = true,
+  }) {
+    this._ensureOpen();
+    let flags = 0;
+    if (isKeyframe) flags |= 1;
+    if (endOfGroup) flags |= 2;
+    if (audioLevelDbov !== null && audioLevelDbov !== undefined) flags |= 4;
+    if (includeSubgroupHeader) flags |= 8;
+    if (prevObjectId !== null && prevObjectId !== undefined) flags |= 16;
+    const len = this.mod.e.lunacast_client_encode_loc_header(
+      this.handle,
+      toI64BigInt(trackAlias, true),
+      toI64BigInt(groupId, true),
+      toI64BigInt(objectId, true),
+      prevObjectId !== null && prevObjectId !== undefined ? toI64BigInt(prevObjectId, true) : 0n,
+      payloadLen | 0,
+      toI64BigInt(timestampUs, true),
+      flags,
+      priority & 0xff,
+      audioLevelDbov !== null && audioLevelDbov !== undefined ? audioLevelDbov & 0xff : 0,
+    );
+    if (len < 0) throw new Error("lunacast_client_encode_loc_header failed");
+    return this.mod.readOut();
+  }
+
+  /** Plan A zero-copy RX: parses ~16B LOC properties and runs SlewClock in Wasm; payload stays in JS. */
+  scheduleLocMeta({ trackAlias, groupId, subgroupId, objectId, props, nowLocalUs = 0n }) {
+    this._ensureOpen();
+    if (typeof this.mod.e.lunacast_client_schedule_loc_meta !== "function") return null;
+    this.mod.stageIn(props);
+    const ok = this.mod.e.lunacast_client_schedule_loc_meta(
+      this.handle,
+      toI64BigInt(trackAlias, true),
+      toI64BigInt(groupId, true),
+      toI64BigInt(subgroupId, true),
+      toI64BigInt(objectId, true),
+      toI64BigInt(nowLocalUs),
+    );
+    if (ok !== 1) return null;
+    const u8 = this.mod.readOut();
+    if (u8.length < 27) return null;
+    const flags = u8[0];
+    const audioDbovRaw = u8[1];
+    const timestampUs = readI64LE(u8, 2);
+    const schedKind = u8[10];
+    const schedV1 = readI64LE(u8, 11);
+    const schedV2 = readI64LE(u8, 19);
+    const trParsed = decodeTrackNameLE(u8, 27);
+    if (!trParsed) return null;
+    return {
+      track: trParsed.track,
+      isKeyframe: (flags & 1) !== 0,
+      audioLevelDbov: (flags & 2) !== 0 ? audioDbovRaw : null,
+      timestampUs,
+      schedule:
+        schedKind === 2
+          ? { kind: "DropLate", lateByUs: schedV1 }
+          : { kind: "RenderAt", presentAtUs: schedV1, delayUs: schedV2 },
+    };
   }
 
   onBidiData(streamId, bytes, fin = false) {

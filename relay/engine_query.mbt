@@ -141,16 +141,103 @@ pub fn RelayEngine::latest_cached_object(
 }
 
 ///|
-/// List all currently bound or upstream-active tracks published under exact `track_ns`.
+/// Classify a track's default `(TrackKind, CacheMode?)` so audio tracks never waste `KeyframeOnly`
+/// cache slots or get evicted as video streams, and system room catalogs stay `KeyframeOnly`.
+pub fn classify_track_kind_and_cache(
+  track : @wire.FullTrackName,
+) -> (TrackKind, CacheMode?) {
+  if track.track_ns.parts.length() >= 1 &&
+    track.track_ns.parts[0] == b"lunacast" {
+    return (Data, Some(KeyframeOnly))
+  }
+  let name = track.name
+  let n = name.length()
+  let starts_ci = fn(prefix : Bytes) -> Bool {
+    if n < prefix.length() {
+      return false
+    }
+    for i = 0; i < prefix.length(); i = i + 1 {
+      let mut c = name.unsafe_get(i).to_int()
+      if c >= 65 && c <= 90 {
+        c = c + 32
+      }
+      if c != prefix.unsafe_get(i).to_int() {
+        return false
+      }
+    }
+    true
+  }
+  if starts_ci(b"audio") || starts_ci(b"opus") || starts_ci(b"mic") {
+    return (Audio, Some(Disabled))
+  }
+  (Video, None)
+}
+
+///|
+fn encode_ns_index_key(ns : @wire.TrackNamespace) -> Bytes {
+  let buf = Buffer(capacity=48)
+  for part in ns.parts {
+    let n = part.length()
+    buf.write_byte(((n >> 8) & 0xFF).to_byte())
+    buf.write_byte((n & 0xFF).to_byte())
+    buf.write_bytesview(part[:])
+  }
+  buf.to_bytes()
+}
+
+///|
+fn RelayEngine::ns_tracks_add(
+  self : RelayEngine,
+  ns : @wire.TrackNamespace,
+  tid : TrackId,
+) -> Unit {
+  let k = encode_ns_index_key(ns)
+  match self.ns_tracks.get(k) {
+    Some(arr) => {
+      for x in arr {
+        if x == tid {
+          return
+        }
+      }
+      arr.push(tid)
+    }
+    None => self.ns_tracks[k] = [tid]
+  }
+}
+
+///|
+fn RelayEngine::ns_tracks_remove(
+  self : RelayEngine,
+  ns : @wire.TrackNamespace,
+  tid : TrackId,
+) -> Unit {
+  let k = encode_ns_index_key(ns)
+  guard self.ns_tracks.get(k) is Some(arr) else { return }
+  let mut i = 0
+  while i < arr.length() {
+    if arr[i] == tid {
+      ignore(arr.remove(i))
+      break
+    }
+    i += 1
+  }
+  if arr.is_empty() {
+    self.ns_tracks.remove(k)
+  }
+}
+
+///|
+/// List all currently bound or upstream-active tracks published under exact `track_ns` in $O(|T_{ns}|)$.
 pub fn RelayEngine::list_published_tracks_in_namespace(
   self : RelayEngine,
   track_ns : @wire.TrackNamespace,
 ) -> Array[@wire.FullTrackName] {
   let out : Array[@wire.FullTrackName] = []
-  for _, tid in self.track_index {
+  let k = encode_ns_index_key(track_ns)
+  guard self.ns_tracks.get(k) is Some(bucket) else { return out }
+  for tid in bucket {
     if self.tracks.get(tid.key) is Some(hub) &&
-      (hub.publisher_bound || hub.publisher_peer.is_valid()) &&
-      hub.full_name.track_ns == track_ns {
+      (hub.publisher_bound || hub.publisher_peer.is_valid()) {
       out.push(hub.full_name)
     }
   }

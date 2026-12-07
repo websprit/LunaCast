@@ -189,9 +189,8 @@ DEV_ARGS=(
 )
 if [[ -n "$PUBLIC_HOST" ]]; then DEV_ARGS+=("--public-host=${PUBLIC_HOST}"); fi
 if [[ -n "$TLS_CERT" ]]; then DEV_ARGS+=("--tls-cert=${TLS_CERT}" "--tls-key=${TLS_KEY}"); fi
-if [[ -n "$ACCESS_CODE" ]]; then DEV_ARGS+=("--access-code=${ACCESS_CODE}"); fi
-
 LUNACAST_AUTH_JWT_SECRET="$JWT_SECRET" \
+LUNACAST_MEETING_ACCESS_CODE="$ACCESS_CODE" \
 python3 "$ROOT_DIR/examples/meeting_dev_server.py" "${DEV_ARGS[@]}" >"$WEB_LOG" 2>&1 &
 WEB_PID=$!
 

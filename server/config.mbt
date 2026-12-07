@@ -40,6 +40,7 @@ pub struct LunaCastConfig {
   priv worker_addrs : Array[String]
   priv public_uri : String
   priv mesh_listen_udp : String
+  priv mesh_advertise : String
   priv mesh_sni : String
   priv loop_listen_tcp : String
   priv sibling_loops : Array[(Byte, String)]
@@ -47,6 +48,8 @@ pub struct LunaCastConfig {
   priv proxy_return_udp : String
   priv admin_http : String
   priv ws_listen_tcp : String
+  priv tls_cert_file : String
+  priv tls_key_file : String
   priv enable_debug_http : Bool
   priv admin_token : String
   priv admin_token_file : String
@@ -206,6 +209,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     worker_addrs: [],
     public_uri: "",
     mesh_listen_udp: "",
+    mesh_advertise: "",
     mesh_sni: "localhost",
     loop_listen_tcp: "127.0.0.1:0",
     sibling_loops: [],
@@ -213,6 +217,8 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     proxy_return_udp: "",
     admin_http: "",
     ws_listen_tcp: "",
+    tls_cert_file: "",
+    tls_key_file: "",
     enable_debug_http: true,
     admin_token: admin_tok,
     admin_token_file: "",
@@ -259,6 +265,7 @@ pub fn LunaCastConfig::with_overrides(
   worker_addrs? : Array[String],
   public_uri? : String,
   mesh_listen_udp? : String,
+  mesh_advertise? : String,
   mesh_sni? : String,
   loop_listen_tcp? : String,
   sibling_loops? : Array[(Byte, String)],
@@ -266,6 +273,8 @@ pub fn LunaCastConfig::with_overrides(
   proxy_return_udp? : String,
   admin_http? : String,
   ws_listen_tcp? : String,
+  tls_cert_file? : String,
+  tls_key_file? : String,
   enable_debug_http? : Bool,
   admin_token? : String,
   drain_grace_ms? : Int32,
@@ -339,6 +348,7 @@ pub fn LunaCastConfig::with_overrides(
     },
     public_uri: public_uri.unwrap_or(self.public_uri),
     mesh_listen_udp: mesh_listen_udp.unwrap_or(self.mesh_listen_udp),
+    mesh_advertise: mesh_advertise.unwrap_or(self.mesh_advertise),
     mesh_sni: mesh_sni.unwrap_or(self.mesh_sni),
     loop_listen_tcp: loop_listen_tcp.unwrap_or(self.loop_listen_tcp),
     sibling_loops: match sibling_loops {
@@ -349,6 +359,8 @@ pub fn LunaCastConfig::with_overrides(
     proxy_return_udp: proxy_return_udp.unwrap_or(self.proxy_return_udp),
     admin_http: admin_http.unwrap_or(self.admin_http),
     ws_listen_tcp: ws_listen_tcp.unwrap_or(self.ws_listen_tcp),
+    tls_cert_file: tls_cert_file.unwrap_or(self.tls_cert_file),
+    tls_key_file: tls_key_file.unwrap_or(self.tls_key_file),
     enable_debug_http: enable_debug_http.unwrap_or(self.enable_debug_http),
     admin_token: admin_token.unwrap_or(self.admin_token),
     admin_token_file: self.admin_token_file,

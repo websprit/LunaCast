@@ -103,6 +103,7 @@ priv struct ActivePeerConn {
   deferred_bidi : Array[(UInt64, Bytes, Bool)]
   wt_deferred_bidi : Array[(UInt64, Bytes, Bool)]
   tx_scratch : Buffer
+  pending_releases : Array[(UInt64, Int64)]
   mut goaway_sent : Bool
   mut closed : Bool
 }
@@ -151,6 +152,7 @@ fn ActivePeerConn::new(
     deferred_bidi: [],
     wt_deferred_bidi: [],
     tx_scratch: Buffer(capacity=4096),
+    pending_releases: [],
     goaway_sent: false,
     closed: false,
   }
@@ -263,7 +265,8 @@ fn ActivePeerConn::flush_wt(
         sess.write(sid, data, fin~)
       @webtransport_h3.WtAction::StopSending(sid, code) => sess.stop(sid, code)
       @webtransport_h3.WtAction::ResetStream(sid, code) => sess.reset(sid, code)
-      @webtransport_h3.WtAction::ReleaseStream(sid) => sess.release(sid)
+      @webtransport_h3.WtAction::ReleaseStream(sid) =>
+        self.queue_release(sess, sid, now_us)
       @webtransport_h3.WtAction::CloseConnection(code, _reason) => {
         sess.close(code, b"", now_us, application=true)
         self.closed = true
@@ -309,7 +312,7 @@ fn ActivePeerConn::flush_moqt(
         }
         sess.stop(sid, wire_code)
       }
-      @session.ReleaseStream(sid) => sess.release(sid)
+      @session.ReleaseStream(sid) => self.queue_release(sess, sid, now_us)
       @session.CloseSession(code, reason) => {
         if self.is_wt &&
           self.wt is Some(wt_srv) &&
@@ -454,6 +457,7 @@ fn ActivePeerConn::pump_media_out(
         if slot_idx < 0 {
           if self.out_uni.length() >= max_out_uni_per_conn {
             let evicted = self.out_uni.remove(0)
+            relay.on_peer_stream_evicted(self.peer_id, evicted.pacer_sid)
             let wire_code = if self.is_wt {
               @webtransport_h3.wt_app_code_to_h3(
                 @wire.reset_delivery_timeout.to_uint(),
@@ -973,4 +977,5 @@ fn ActivePeerConn::on_quic_session_wake(
 
   self.flush_moqt(sess, now_us)
   self.pump_media_out(sess, relay, now_ms)
+  self.flush_deferred_releases(sess, now_us)
 }

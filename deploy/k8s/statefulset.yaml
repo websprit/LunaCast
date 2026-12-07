@@ -57,9 +57,11 @@ spec:
             - --node-id-from-hostname
             - --listen=0.0.0.0:4433
             - --mesh-listen=0.0.0.0:4434
+            - --mesh-advertise=$(POD_IP):4434
             - --admin-http=127.0.0.1:8080
             - --enable-debug-http=false
             - --ws-listen=0.0.0.0:8443
+            - --auto-room-catalog=true
             - --public-uri=$(LUNACAST_PUBLIC_URI)
             - --cluster=$(LUNACAST_CLUSTER_KIND)
             - --cluster-endpoints=$(LUNACAST_CLUSTER_ENDPOINTS)
@@ -77,6 +79,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: LUNACAST_AUTH_JWT_SECRET
               valueFrom:
                 secretKeyRef:

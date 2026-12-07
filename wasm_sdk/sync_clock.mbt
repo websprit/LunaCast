@@ -155,6 +155,8 @@ pub struct SharedSyncPlayhead {
   priv clock : SlewClock
   priv mut target_buffer_us : Int64
   priv max_late_us : Int64
+  priv mut has_audio : Bool
+  priv mut last_audio_local_us : Int64
 }
 
 ///|
@@ -167,6 +169,8 @@ pub fn SharedSyncPlayhead::new(
     clock: SlewClock::new(cfg=slew_cfg),
     target_buffer_us: target_buffer_ms * 1_000L,
     max_late_us: max_late_ms * 1_000L,
+    has_audio: false,
+    last_audio_local_us: 0L,
   }
 }
 
@@ -194,7 +198,15 @@ pub fn SharedSyncPlayhead::schedule_frame(
   is_audio~ : Bool = false,
   is_keyframe~ : Bool = false,
 ) -> RenderSchedule {
-  if is_audio || !self.clock.is_initialized() {
+  if is_audio {
+    self.has_audio = true
+    self.last_audio_local_us = now_local_us
+    ignore(self.clock.observe(media_ts_us, now_local_us))
+  } else if !self.clock.is_initialized() ||
+    !self.has_audio ||
+    now_local_us - self.last_audio_local_us > 1_000_000L {
+    // Fallback to video clock observation when publisher is muted (> 1s without audio)
+    // so crystal drift never freezes `offset_us` and kills all P-frames via `DropLate`!
     ignore(self.clock.observe(media_ts_us, now_local_us))
   }
   let present_at = self.clock.presentation_time_us(

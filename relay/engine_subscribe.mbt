@@ -319,7 +319,7 @@ fn RelayEngine::sync_upstream_subscription(
 ) -> Bool {
   let mut has_active_sub = false
   for i = 0; i < hub.subs.length(); i = i + 1 {
-    if !hub.subs[i].paused {
+    if !hub.subs[i].paused && !hub.subs[i].sfu_congestion_paused {
       has_active_sub = true
       break
     }
@@ -494,6 +494,7 @@ pub fn RelayEngine::subscribe(
     raw_filter: parsed.raw_filter,
     range: parsed.range,
     paused: parsed.paused,
+    sfu_congestion_paused: false,
     delivery_timeout_ms: parsed.delivery_timeout_ms,
     staged_replays: [],
     staged_head: 0,
@@ -943,6 +944,9 @@ pub fn RelayEngine::remove_peer(
     )
   }
 
+  if p.is_internal && self.internal_peer_count > 0 {
+    self.internal_peer_count -= 1
+  }
   ignore(self.peers.remove(peer.key))
   true
 }

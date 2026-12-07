@@ -81,6 +81,8 @@ pub(all) struct QuicServerConfig {
   proxy_auth_key : Bytes
   /// Optional pre-configured `@tls.Server` (e.g. mTLS `Ask::Required` for inter-node mesh).
   custom_tls_server : @tls.Server?
+  /// Graceful `GOAWAY` drain window (ms) held on shutdown while connections remain open.
+  drain_grace_ms : Int32
 }
 
 ///|
@@ -116,6 +118,7 @@ pub fn QuicServerConfig::default(
     proxy_return_addr: None,
     proxy_auth_key: b"",
     custom_tls_server: None,
+    drain_grace_ms: 0,
   }
 }
 
@@ -607,6 +610,7 @@ pub async fn run_quic_udp_server(
   cfg : QuicServerConfig,
   cert : ServerCert,
   on_ready~ : (@socket.Addr) -> Unit,
+  on_kick_ready~ : (() -> Unit) -> Unit = _ => (),
   on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit,
   on_drain~ : (@conn.Endpoint[@socket.Addr], Int64) -> Unit = (_, _) => (),
   on_shutdown~ : (@conn.Endpoint[@socket.Addr], Int64) -> Unit = (_, _) => (),
@@ -659,6 +663,29 @@ pub async fn run_quic_udp_server(
             stats?,
           ),
         )
+        // Hold UDP socket open across `drain_grace_ms` while clients receive GOAWAY and migrate.
+        if cfg.drain_grace_ms > 0 && !endpoint.conns.is_empty() {
+          let deadline_us = clock.now_us() +
+            cfg.drain_grace_ms.to_int64() * 1000L
+          while !srv_closed &&
+                !endpoint.conns.is_empty() &&
+                clock.now_us() < deadline_us {
+            @async.sleep(20)
+            let t_us = clock.now_us()
+            on_drain(endpoint, t_us)
+            ignore(
+              drain_endpoint_out(
+                endpoint,
+                udp_srv,
+                clock,
+                max_burst=256,
+                proxy_return_addr?=cfg.proxy_return_addr,
+                proxy_auth_key=auth_key,
+                stats?,
+              ),
+            )
+          }
+        }
       }
     }
     close_srv()
@@ -672,6 +699,7 @@ pub async fn run_quic_udp_server(
       ignore(tx_wake.try_put(()) catch { _ => false })
     }
   }
+  on_kick_ready(kick_tx)
 
   let run_loop = async fn() -> Unit {
     @async.with_task_group() <| group => {

@@ -125,11 +125,16 @@ fn ActivePeerConn::dispatch_moqt_events(
                 ),
               )
             } else {
+              let (tr_kind, tr_cache) = @relay.classify_track_kind_and_cache(
+                track,
+              )
               match
                 relay.register_publisher(
                   self.peer_id,
                   track,
                   track_alias,
+                  kind=tr_kind,
+                  cache_mode?=tr_cache,
                   track_properties~,
                   now_ms~,
                   on_downstream=deliver_downstream_ctrl,
@@ -447,7 +452,9 @@ fn ActivePeerConn::dispatch_moqt_events(
                   on_downstream=deliver_downstream_ctrl,
                 )
                 self.remove_published_track(track)
-                on_local_track_unpublished(track)
+                if !relay.is_publisher_bound(track) {
+                  on_local_track_unpublished(track)
+                }
               }
               Some(UpstreamSub(_, track, track_alias)) => {
                 relay.unregister_publisher(
@@ -514,11 +521,16 @@ fn ActivePeerConn::dispatch_moqt_events(
                   )
                   break
                 }
+                let (up_kind, up_cache) = @relay.classify_track_kind_and_cache(
+                  pull.track,
+                )
                 ignore(
                   relay.register_publisher(
                     self.peer_id,
                     pull.track,
                     track_alias,
+                    kind=up_kind,
+                    cache_mode?=up_cache,
                     track_properties~,
                     now_ms~,
                   ),
@@ -801,6 +813,44 @@ fn ActivePeerConn::dispatch_moqt_events(
         }
       }
       _ => ()
+    }
+  }
+}
+
+///|
+/// Defer `sess.release(sid)` by 2 seconds (and until send buffer drains) so late in-flight
+/// peer `MAX_STREAM_DATA` / `STOP_SENDING` frames on just-closed bidi/uni streams do not
+/// trigger `STREAM_STATE_ERROR ("a frame for a stream that does not exist")` in `moonquic`.
+fn ActivePeerConn::queue_release(
+  self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+  sid : UInt64,
+  now_us : Int64,
+) -> Unit {
+  self.pending_releases.push((sid, now_us + 2_000_000L))
+  if self.pending_releases.length() > 64 {
+    let (old_sid, _) = self.pending_releases.remove(0)
+    sess.release(old_sid)
+  }
+}
+
+///|
+fn ActivePeerConn::flush_deferred_releases(
+  self : ActivePeerConn,
+  sess : @conn.Session[@socket.Addr],
+  now_us : Int64,
+) -> Unit {
+  if self.pending_releases.is_empty() {
+    return
+  }
+  let mut i = 0
+  while i < self.pending_releases.length() {
+    let (sid, due_us) = self.pending_releases[i]
+    if now_us >= due_us && sess.buffered(sid) == 0 {
+      sess.release(sid)
+      ignore(self.pending_releases.remove(i))
+    } else {
+      i += 1
     }
   }
 }

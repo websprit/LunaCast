@@ -467,6 +467,7 @@ fn parse_room_path_segments(clean_path : String) -> Array[String] {
 /// Handle authenticated Room Governance Admin HTTP APIs under `/rooms`.
 async fn handle_room_admin_request(
   rt : WorkerRuntime,
+  ctx : WorkerRunCtx,
   clock : @driver.MonotonicClock,
   req : @http.Request,
   body_reader : &@io.Reader,
@@ -642,7 +643,11 @@ async fn handle_room_admin_request(
       }
       match
         rt.rooms.upsert_participant_tracks(room_id, uid, parsed_tracks, now_ms) {
-        Ok(Some(upd)) => rt.publish_room_catalog_update(upd, now_ms)
+        Ok(Some(upd)) => {
+          rt.publish_room_catalog_update(upd, now_ms)
+          rt.notify_local_publish(ctx, upd.catalog_track.track_ns)
+          rt.wake_all_rendezvous(ctx, ctx.clock.now_us())
+        }
         Ok(None) => ()
         Err(msg) => {
           conn.send_response(403, "Forbidden", extra_headers=hdrs)

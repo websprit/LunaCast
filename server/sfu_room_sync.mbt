@@ -204,6 +204,11 @@ fn WorkerRuntime::apply_incoming_room_sync(
     }
   } else if op == "unpub" {
     self.remove_sibling_room_track(peer_slot, room_id, uid, tname)
+    let room_b = @cluster.string_to_utf8_bytes(room_id)
+    let uid_b = @cluster.string_to_utf8_bytes(uid)
+    let tn_b = @cluster.string_to_utf8_bytes(tname)
+    let ns : @wire.TrackNamespace = { parts: [b"room", room_b, uid_b], }
+    self.dynacast.remove_track({ track_ns: ns, name: tn_b, })
     if self.rooms.auto_unregister_published_track(room_id, uid, tname, now_ms)
       is Some(upd) {
       if self.cfg.worker_slot == b'\x00' {
@@ -268,9 +273,9 @@ fn WorkerRuntime::tick_ws_sfu_subscribers(
 ) -> Unit {
   for _, wp in self.ws_peers {
     let ws_cong : @sfu.TransportCongestion = {
-      pacing_rate_bps: 25_000_000L,
+      pacing_rate_bps: wp.est_bitrate_bps,
       cwnd_bytes: 262_144L,
-      in_flight_bytes: 0L,
+      in_flight_bytes: wp.tx_in_flight_bytes,
       rtt_ms: 20L,
       pto_count: 0,
       jwt_rate_cap_bps: wp.max_bitrate_bps,
@@ -330,6 +335,19 @@ fn WorkerRuntime::tick_ws_sfu_subscribers(
             tid,
             alloc.max_tid,
           )
+          let cong_paused = alloc.layer_index < 0
+          let cong_changed = self.relay.set_subscription_congestion_paused(
+            wp.peer_id,
+            req_id,
+            tid,
+            cong_paused,
+          )
+          if cong_changed && !cong_paused {
+            self.dispatch_dynacast_action(
+              @sfu.SeedKeyframe(track=cur_sub_tr, attempt=0),
+              now_us,
+            )
+          }
           if wp.switcher.active_track(ag) is None {
             ignore(
               wp.switcher.request_switch(ag, cur_sub_tr, self.dynacast, now_ms),

@@ -47,6 +47,7 @@ priv struct WorkerRunCtx {
   pending_ext_ns_withdraws : @async.Queue[@wire.TrackNamespace]
   mut bound_quic_addr : @socket.Addr?
   mut bound_mesh_addr : @socket.Addr?
+  mut kick_quic_tx : () -> Unit
 }
 
 ///|
@@ -117,6 +118,10 @@ pub struct WorkerRuntime {
   priv switcher_watch_by_name : Map[Bytes, Array[ActivePeerConn]]
   priv switcher_peer_keys : Map[@relay.PeerId, Array[Bytes]]
   priv switcher_tid_cache : Map[@relay.TrackId, Array[ActivePeerConn]?]
+  priv audio_speaker_tid_cache : Map[
+    @relay.TrackId,
+    (@sfu.ActiveSpeakerObserver, String)?,
+  ]
   priv parsed_room_catalogs : Map[String, (UInt64, @msf.MsfCatalog)]
   priv mut last_sfu_tick_ms : UInt64
   priv room_catalog_aliases : Map[String, UInt64]
@@ -150,6 +155,7 @@ pub struct WorkerRuntime {
   priv mut loop_sub_req_seq : UInt64
   priv mut last_cascade_reap_ms : UInt64
   priv mut draining : Bool
+  priv mut dir_synced_once : Bool
   priv mut drain_target_uri : String
   priv mut stop_flag : Bool
   priv mut active_ws_conns : Int32
@@ -207,6 +213,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     switcher_watch_by_name: Map([]),
     switcher_peer_keys: Map([]),
     switcher_tid_cache: Map([]),
+    audio_speaker_tid_cache: Map([]),
     parsed_room_catalogs: Map([]),
     last_sfu_tick_ms: 0UL,
     room_catalog_aliases: Map([]),
@@ -238,6 +245,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     loop_sub_req_seq: 1UL,
     last_cascade_reap_ms: 0UL,
     draining: false,
+    dir_synced_once: false,
     drain_target_uri: "",
     stop_flag: false,
     active_ws_conns: 0,
@@ -748,7 +756,7 @@ fn WorkerRuntime::has_cascade_consumers(
   self : WorkerRuntime,
   track : @wire.FullTrackName,
 ) -> Bool {
-  if self.relay.has_active_subs(track) {
+  if self.relay.active_unpaused_subscribers(track) > 0 {
     return true
   }
   let tkey = @relay.encode_track_key(track)
@@ -854,11 +862,15 @@ fn WorkerRuntime::handle_sub_miss(
   if target_sibling is Some(owner_slot) && owner_slot != self.cfg.worker_slot {
     if self.loop_pulls.acquire(track, owner_slot) is Some((slot_id, is_first)) {
       if is_first {
-        ignore(
-          self.pending_loop_reqs.try_put((owner_slot, slot_id, track)) catch {
-            _ => false
-          },
-        )
+        let put_ok = self.pending_loop_reqs.try_put(
+          (owner_slot, slot_id, track),
+        ) catch {
+          _ => false
+        }
+        if !put_ok {
+          ignore(self.loop_pulls.release(track, owner_worker=owner_slot))
+          return false
+        }
       }
       return true
     }
@@ -886,11 +898,13 @@ fn WorkerRuntime::handle_sub_miss(
       if rw != self.cfg.worker_slot && self.lookup_sibling_addr(rw) is Some(_) {
         if self.loop_pulls.acquire(track, rw) is Some((slot_id, is_first)) {
           if is_first {
-            ignore(
-              self.pending_loop_reqs.try_put((rw, slot_id, track)) catch {
-                _ => false
-              },
-            )
+            let put_ok = self.pending_loop_reqs.try_put((rw, slot_id, track)) catch {
+              _ => false
+            }
+            if !put_ok {
+              ignore(self.loop_pulls.release(track, owner_worker=rw))
+              return false
+            }
           }
           return true
         }

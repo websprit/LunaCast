@@ -583,15 +583,32 @@ fn WorkerRuntime::on_sfu_media_ingested(
   }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   if fobj.meta.has_audio_level() {
-    if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) {
-      let obs = match self.room_speakers.get(room_id) {
-        Some(o) => o
-        None => {
-          let o = @sfu.ActiveSpeakerObserver::new()
-          self.room_speakers[room_id] = o
-          o
+    let cached_opt = match self.audio_speaker_tid_cache.get(fobj.track_id) {
+      Some(v) => v
+      None => {
+        if self.audio_speaker_tid_cache.length() >= 4096 {
+          self.audio_speaker_tid_cache.clear()
         }
+        let resolved : (@sfu.ActiveSpeakerObserver, String)? = match
+          parse_room_participant_ns(track.track_ns) {
+          Some((room_id, uid)) => {
+            let obs = match self.room_speakers.get(room_id) {
+              Some(o) => o
+              None => {
+                let o = @sfu.ActiveSpeakerObserver::new()
+                self.room_speakers[room_id] = o
+                o
+              }
+            }
+            Some((obs, uid))
+          }
+          None => None
+        }
+        self.audio_speaker_tid_cache[fobj.track_id] = resolved
+        resolved
       }
+    }
+    if cached_opt is Some((obs, uid)) {
       obs.on_audio_meta(uid, fobj.meta, now_ms)
     }
     return
@@ -826,6 +843,19 @@ fn WorkerRuntime::tick_sfu_controllers(
             tid,
             alloc.max_tid,
           )
+          let cong_paused = alloc.layer_index < 0
+          let cong_changed = self.relay.set_subscription_congestion_paused(
+            pc.peer_id,
+            req_id,
+            tid,
+            cong_paused,
+          )
+          if cong_changed && !cong_paused {
+            self.dispatch_dynacast_action(
+              @sfu.SeedKeyframe(track=cur_sub_tr, attempt=0),
+              now_us,
+            )
+          }
           // Seed `SimulcastSwitcher`'s initial active track to the currently bound track first so
           // any subsequent transition to a different `target_track` uses true overlap keyframe gating!
           if pc.switcher.active_track(ag) is None {

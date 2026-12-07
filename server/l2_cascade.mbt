@@ -833,10 +833,13 @@ async fn WorkerRuntime::pull_track_from_sibling(
   }
   let v_alias = self.alloc_virtual_alias()
   let reg_now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
+  let (l2_kind, l2_cache) = @relay.classify_track_kind_and_cache(track)
   guard self.relay.register_publisher(
       self.loop_pub_peer,
       track,
       v_alias,
+      kind=l2_kind,
+      cache_mode?=l2_cache,
       track_properties=ack_tprops,
       now_ms=reg_now_ms,
     )
@@ -876,7 +879,9 @@ async fn WorkerRuntime::pull_track_from_sibling(
           })
           is Some(fobj) {
           self.on_sfu_media_ingested(track, fobj, now_us)
-          ignore(self.relay.on_fast_object(fobj, now_ms))
+          if self.relay.on_fast_object(fobj, now_ms) > 0 {
+            (ctx.kick_quic_tx)()
+          }
         }
       } else if fhdr.op == @cascade.loop_op_subgroup_fin {
         rx_tracker.clear_subgroup(

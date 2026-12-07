@@ -185,11 +185,11 @@ pub async fn run_multiprocess_cluster(
   defer {
     router_draining = true
     router.set_draining(true)
-    stop_router = true
-    sup_ctrl_srv.close()
     for p in procs {
       p.cancel()
     }
+    stop_router = true
+    sup_ctrl_srv.close()
   }
 
   @async.with_task_group(group => {
@@ -329,14 +329,26 @@ pub async fn run_multiprocess_cluster(
       if w == 0 && !cfg.ws_listen_tcp.is_empty() {
         child_args.push("--ws-listen=\{cfg.ws_listen_tcp}")
       }
+      if w == 0 && !cfg.tls_cert_file.is_empty() {
+        child_args.push("--tls-cert-file=\{cfg.tls_cert_file}")
+      }
+      if w == 0 && !cfg.tls_key_file.is_empty() {
+        child_args.push("--tls-key-file=\{cfg.tls_key_file}")
+      }
       if !cfg.enable_debug_http {
         child_args.push("--enable-debug-http=false")
       }
       if w == 0 && !cfg.mesh_listen_udp.is_empty() {
         child_args.push("--mesh-listen=\{cfg.mesh_listen_udp}")
       }
+      if w == 0 && !cfg.mesh_advertise.is_empty() {
+        child_args.push("--mesh-advertise=\{cfg.mesh_advertise}")
+      }
       if cfg.high_throughput {
         child_args.push("--high-throughput")
+      }
+      if cfg.allow_private_webhooks {
+        child_args.push("--allow-private-webhooks=true")
       }
       @process.spawn(
         group,

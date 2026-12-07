@@ -492,7 +492,10 @@ fn PeerPacer::find_stream_idx(
 ) -> Int32 {
   for i = 0; i < self.streams.length(); i = i + 1 {
     let s = self.streams[i]
-    if s.sub == sub && s.group_id == group_id && s.subgroup_id == subgroup_id {
+    if !s.finished &&
+      s.sub == sub &&
+      s.group_id == group_id &&
+      s.subgroup_id == subgroup_id {
       return i
     }
   }
@@ -593,6 +596,7 @@ pub fn PeerPacer::finish_subgroup(
       return
     }
     s.ring.mark_back_fin()
+    s.finished = true
   } else if s.header_sent {
     if s.gap_pending {
       // §11.3.2: An incomplete Subgroup that omitted trailing objects MUST reset rather than FIN!
@@ -609,6 +613,7 @@ pub fn PeerPacer::finish_subgroup(
         arrival_ms: now_ms,
       }
       s.ring.push_back(fin_chunk)
+      s.finished = true
       self.queued_chunks += 1
     }
   } else {
@@ -676,6 +681,25 @@ pub fn PeerPacer::on_stream_acked(
       if s.finished && s.in_flight_bytes == 0 && s.ring.is_empty() {
         ignore(self.streams.remove(i))
       }
+      return
+    }
+  }
+}
+
+///|
+/// Notify the pacer that the outer transport layer evicted/reset `stream_id` due to its own
+/// stream-table cap so subsequent objects NEVER emit headerless continuation bytes on a fresh stream.
+pub fn PeerPacer::on_stream_evicted(
+  self : PeerPacer,
+  stream_id : UInt64,
+) -> Unit {
+  for i = 0; i < self.streams.length(); i = i + 1 {
+    let s = self.streams[i]
+    if s.stream_id == stream_id {
+      let (b, c) = s.ring.clear_and_sum_bytes()
+      self.queued_bytes -= b
+      self.queued_chunks -= c
+      ignore(self.streams.remove(i))
       return
     }
   }

@@ -62,6 +62,7 @@ pub async fn WorkerRuntime::run(
       b""
     },
     custom_tls_server: Some(self.public_tls_server.tls_server()),
+    drain_grace_ms: self.cfg.drain_grace_ms,
   }
 
   let loop_srv = @socket.TcpServer(
@@ -80,7 +81,11 @@ pub async fn WorkerRuntime::run(
   }
   defer (if admin_srv_opt is Some(asrv) { asrv.close() })
 
-  let ws_srv_opt : @http.Server? = if self.cfg.ws_listen_tcp.is_empty() {
+  let use_ws_tls = !self.cfg.ws_listen_tcp.is_empty() &&
+    !self.cfg.tls_cert_file.is_empty() &&
+    !self.cfg.tls_key_file.is_empty()
+  let ws_srv_opt : @http.Server? = if self.cfg.ws_listen_tcp.is_empty() ||
+    use_ws_tls {
     None
   } else {
     Some(
@@ -91,6 +96,17 @@ pub async fn WorkerRuntime::run(
     )
   }
   defer (if ws_srv_opt is Some(wsrv) { wsrv.close() })
+  let ws_tls_srv_opt : @socket.TcpServer? = if use_ws_tls {
+    Some(
+      @socket.TcpServer(
+        @socket.Addr::parse(self.cfg.ws_listen_tcp[:]),
+        reuse_addr=true,
+      ),
+    )
+  } else {
+    None
+  }
+  defer (if ws_tls_srv_opt is Some(tsrv) { tsrv.close() })
 
   let ctx : WorkerRunCtx = {
     dir,
@@ -101,6 +117,7 @@ pub async fn WorkerRuntime::run(
     pending_ext_ns_withdraws: @async.Queue(kind=Blocking(internal_queue_cap)),
     bound_quic_addr: None,
     bound_mesh_addr: None,
+    kick_quic_tx: () => (),
   }
   let need_mesh = !self.cfg.mesh_listen_udp.is_empty()
   let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
@@ -182,13 +199,53 @@ pub async fn WorkerRuntime::run(
       })
     }
 
-    // Optional dedicated WebSocket `QMUX-v1` listener (`--ws-listen`) completely isolated from Admin HTTP.
-    if ws_srv_opt is Some(wsrv) {
+    // Optional dedicated WebSocket `QMUX-v1` + read-only `/certificate.sha256` listener (`--ws-listen`),
+    // serving native TLS (`WSS`/`HTTPS`) when `--tls-cert-file` & `--tls-key-file` are configured.
+    if ws_tls_srv_opt is Some(tsrv) {
+      let cert_p = self.cfg.tls_cert_file
+      let key_p = self.cfg.tls_key_file
+      group.spawn_bg(no_wait=true, () => {
+        tsrv.run_forever(
+          (tcp, _peer) => handle_tls_ws_conn(self, ctx, tcp, cert_p, key_p),
+          allow_failure=true,
+          max_connections=512,
+        )
+      })
+    } else if ws_srv_opt is Some(wsrv) {
       group.spawn_bg(no_wait=true, () => {
         wsrv.run_forever(
           (req, body_reader, conn) => {
             let clean = strip_query_string(req.path)
-            if clean == "/ws" || clean == "/" {
+            if clean == "/certificate.sha256" {
+              drain_bounded_body(body_reader)
+              let orig = req.headers.get(@http.CaseInsensitiveString("origin"))
+              let cors_orig = ws_cors_allow_origin(self.cfg, orig)
+              let chdrs : Map[@http.CaseInsensitiveString, String] = Map([
+                (
+                  @http.CaseInsensitiveString("content-type"),
+                  "text/plain; charset=utf-8",
+                ),
+                (@http.CaseInsensitiveString("cache-control"), "no-store"),
+              ])
+              if !cors_orig.is_empty() {
+                chdrs[@http.CaseInsensitiveString("access-control-allow-origin")] = cors_orig
+                chdrs[@http.CaseInsensitiveString(
+                  "access-control-allow-methods",
+                )] = "GET, HEAD, OPTIONS"
+                chdrs[@http.CaseInsensitiveString("vary")] = "Origin"
+              }
+              if req.meth == Options {
+                conn.send_response(204, "No Content", extra_headers=chdrs)
+              } else if req.meth == Get || req.meth == Head {
+                conn.send_response(200, "OK", extra_headers=chdrs)
+                if req.meth == Get {
+                  conn.write(self.cert.sha256_hex())
+                }
+              } else {
+                conn.send_response(405, "Method Not Allowed")
+              }
+              conn.end_response()
+            } else if clean == "/ws" || clean == "/" {
               handle_ws_upgrade_checked(self, ctx, req, body_reader, conn)
             } else {
               drain_bounded_body(body_reader)
@@ -225,6 +282,7 @@ pub async fn WorkerRuntime::run(
     @driver.run_quic_udp_server(
       quic_cfg,
       self.cert,
+      on_kick_ready=kf => ctx.kick_quic_tx = kf,
       on_ready=qaddr => {
         ctx.bound_quic_addr = Some(qaddr)
         if !self.cfg.supervisor_ctrl_tcp.is_empty() {

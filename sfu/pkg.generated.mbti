@@ -139,7 +139,7 @@ pub fn RoomManager::is_track_muted(Self, String, String, String) -> Bool
 pub fn RoomManager::join_participant(Self, String, String, caps? : ParticipantCapabilities, token_generation? : Int64, now_ms? : UInt64) -> Result[Unit, String]
 pub fn RoomManager::kick_participant(Self, String, String, UInt64) -> Result[KickResult, String]
 pub fn RoomManager::list_rooms_json(Self) -> @json.Json
-pub fn RoomManager::new() -> Self
+pub fn RoomManager::new(initial_seq_floor? : UInt64) -> Self
 pub fn RoomManager::remove_participant(Self, String, String, UInt64) -> CatalogPublishUpdate?
 pub fn RoomManager::resolve_alt_group_layers(Self, String, String, String) -> (String, Array[SimulcastLayer])?
 pub fn RoomManager::resolve_participant_tracks(Self, String, String, String) -> Array[@wire.FullTrackName]

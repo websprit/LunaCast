@@ -187,7 +187,11 @@ pub fn parse_cli_args(
   let mut auth_required_root = base.auth_required_root
   let mut webhook_secret = base.webhook_secret
   let mut webhook_secret_file = base.webhook_secret_file
+  let mut allow_private_webhooks = base.allow_private_webhooks
   let mut auto_room_catalog = base.auto_room_catalog
+  let mut mesh_advertise = base.mesh_advertise
+  let mut tls_cert_file = base.tls_cert_file
+  let mut tls_key_file = base.tls_key_file
 
   // 1. Ingest configuration & secrets from environment variables (never CLI argv).
   if @env.get_env_var("LUNACAST_NODE_ID") is Some(nid_env) &&
@@ -221,6 +225,15 @@ pub fn parse_cli_args(
   if @env.get_env_var("LUNACAST_WEBHOOK_SECRET_FILE") is Some(p) &&
     !p.is_empty() {
     webhook_secret_file = p
+  }
+  if @env.get_env_var("LUNACAST_MESH_ADVERTISE") is Some(p) && !p.is_empty() {
+    mesh_advertise = p
+  }
+  if @env.get_env_var("LUNACAST_TLS_CERT_FILE") is Some(p) && !p.is_empty() {
+    tls_cert_file = p
+  }
+  if @env.get_env_var("LUNACAST_TLS_KEY_FILE") is Some(p) && !p.is_empty() {
+    tls_key_file = p
   }
   if @env.get_env_var("LUNACAST_CLUSTER_SECRET") is Some(env_sec) &&
     !env_sec.is_empty() {
@@ -402,6 +415,7 @@ pub fn parse_cli_args(
       "worker-addrs" => worker_addrs = split_csv(val)
       "public-uri" => public_uri = val.to_owned()
       "mesh-listen" => mesh_listen_udp = val.to_owned()
+      "mesh-advertise" => mesh_advertise = val.to_owned()
       "mesh-sni" => mesh_sni = val.to_owned()
       "loop-listen" => loop_listen_tcp = val.to_owned()
       "sibling-loops" =>
@@ -413,6 +427,10 @@ pub fn parse_cli_args(
       "proxy-return" => proxy_return_udp = val.to_owned()
       "admin-http" => admin_http = val.to_owned()
       "ws-listen" => ws_listen_tcp = val.to_owned()
+      "tls-cert-file" => tls_cert_file = val.to_owned()
+      "tls-key-file" => tls_key_file = val.to_owned()
+      "allow-private-webhooks" =>
+        allow_private_webhooks = val == "true" || val == "1"
       "enable-debug-http" => enable_debug_http = val == "true" || val == "1"
       "admin-token-file" =>
         if !val.is_empty() {
@@ -504,6 +522,11 @@ pub fn parse_cli_args(
     require_origin = true
   }
 
+  if tls_cert_file.is_empty() != tls_key_file.is_empty() {
+    return Err(
+      "--tls-cert-file and --tls-key-file must both be provided together",
+    )
+  }
   Ok({
     role,
     dispatch,
@@ -515,6 +538,7 @@ pub fn parse_cli_args(
     worker_addrs,
     public_uri,
     mesh_listen_udp,
+    mesh_advertise,
     mesh_sni,
     loop_listen_tcp,
     sibling_loops,
@@ -522,6 +546,8 @@ pub fn parse_cli_args(
     proxy_return_udp,
     admin_http,
     ws_listen_tcp,
+    tls_cert_file,
+    tls_key_file,
     enable_debug_http,
     admin_token,
     admin_token_file,
@@ -547,7 +573,7 @@ pub fn parse_cli_args(
     auth_required_root,
     webhook_secret,
     webhook_secret_file,
-    allow_private_webhooks: false,
+    allow_private_webhooks,
     auto_room_catalog,
   })
 }

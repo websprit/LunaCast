@@ -138,6 +138,14 @@ def check_k8s_workload(path: pathlib.Path, valid_envs: set[str], failures: list[
         if not (path.parent / "service-headless.yaml").is_file():
             failures.append(f"{rel}: references `lunacast-headless` but service-headless.yaml is missing")
 
+    ns_file = path.parent / "namespace.yaml"
+    if "hostNetwork: true" in text and ns_file.is_file():
+        ns_text = ns_file.read_text(encoding="utf-8")
+        if re.search(r"pod-security\.kubernetes\.io/enforce:\s*(baseline|restricted)\b", ns_text):
+            failures.append(
+                f"{ns_file.relative_to(ROOT)}: pod-security enforce=baseline/restricted conflicts with hostNetwork: true in {rel}"
+            )
+
     m_grace = re.search(r"terminationGracePeriodSeconds:\s*(\d+)", text)
     if not m_grace or int(m_grace.group(1)) < 60:
         failures.append(f"{rel}: terminationGracePeriodSeconds must be >= 60")

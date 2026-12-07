@@ -170,6 +170,7 @@ priv struct SubBinding {
   mut raw_filter : @wire.LocationFilter
   mut range : ResolvedRange
   mut paused : Bool
+  mut sfu_congestion_paused : Bool
   mut delivery_timeout_ms : UInt64
   staged_replays : Array[StagedReplay]
   mut staged_head : Int32
@@ -460,6 +461,7 @@ pub struct RelayEngine {
   priv peers : SlotMap[PeerState]
   priv tracks : SlotMap[TrackHub]
   priv track_index : Map[Bytes, TrackId]
+  priv ns_tracks : Map[Bytes, Array[TrackId]]
   priv ns_trie : NamespaceTrie
   priv sub_tracks : Array[SubTracksEntry]
   priv muted_tracks : Map[Bytes, Bool]
@@ -468,6 +470,7 @@ pub struct RelayEngine {
   priv mut total_objects_fanned_out : UInt64
   priv mut upstream_dedup_hits : UInt64
   priv mut late_join_replays : UInt64
+  priv mut internal_peer_count : Int32
 }
 
 ///|
@@ -480,6 +483,7 @@ pub fn RelayEngine::new(
     peers: SlotMap::new(capacity=32, max_slots=config.max_peers),
     tracks: SlotMap::new(capacity=32, max_slots=config.max_tracks),
     track_index: Map([]),
+    ns_tracks: Map([]),
     ns_trie: NamespaceTrie::new(max_entries=config.max_trie_entries),
     sub_tracks: [],
     muted_tracks: Map([]),
@@ -488,6 +492,7 @@ pub fn RelayEngine::new(
     total_objects_fanned_out: 0UL,
     upstream_dedup_hits: 0UL,
     late_join_replays: 0UL,
+    internal_peer_count: 0,
   }
 }
 
@@ -521,7 +526,23 @@ pub fn RelayEngine::add_peer(
   match
     self.peers.insert(PeerState::new(self.config, is_server_side, is_internal)) {
     None => None
-    Some(key) => Some({ key, })
+    Some(key) => {
+      if is_internal {
+        self.internal_peer_count += 1
+      }
+      Some({ key, })
+    }
+  }
+}
+
+///|
+/// Count external (non-internal) client peers currently connected to this worker.
+pub fn RelayEngine::external_peer_count(self : RelayEngine) -> Int32 {
+  let ext = self.peers.length() - self.internal_peer_count
+  if ext < 0 {
+    0
+  } else {
+    ext
   }
 }
 
@@ -657,11 +678,34 @@ pub fn RelayEngine::active_unpaused_subscribers(
   guard self.tracks.get(tid.key) is Some(hub) else { return 0 }
   let mut cnt = 0
   for i = 0; i < hub.subs.length(); i = i + 1 {
-    if !hub.subs[i].paused {
+    if !hub.subs[i].paused && !hub.subs[i].sfu_congestion_paused {
       cnt += 1
     }
   }
   cnt
+}
+
+///|
+/// Pause or resume a single subscriber's forwarding due to SFU BWE congestion (`layer_index = -1`),
+/// orthogonal to client-initiated `PAUSED=1` so Dynacast and bandwidth limits stay exact.
+pub fn RelayEngine::set_subscription_congestion_paused(
+  self : RelayEngine,
+  peer : PeerId,
+  req_id : UInt64,
+  track_id : TrackId,
+  paused : Bool,
+) -> Bool {
+  guard self.tracks.get(track_id.key) is Some(hub) else { return false }
+  for i = 0; i < hub.subs.length(); i = i + 1 {
+    if hub.subs[i].peer_id == peer && hub.subs[i].req_id == req_id {
+      if hub.subs[i].sfu_congestion_paused == paused {
+        return false
+      }
+      hub.subs[i].sfu_congestion_paused = paused
+      return true
+    }
+  }
+  false
 }
 
 ///|
@@ -888,6 +932,7 @@ fn RelayEngine::get_or_create_track(
     Some(key) => {
       let tid : TrackId = { key, }
       self.track_index.set(track_key, tid)
+      self.ns_tracks_add(track.track_ns, tid)
       Some(tid)
     }
   }
@@ -901,6 +946,7 @@ fn RelayEngine::maybe_gc_track(self : RelayEngine, tid : TrackId) -> Unit {
     hub.subs.is_empty() {
     hub.cache.clear_and_unregister()
     self.track_index.remove(hub.track_key)
+    self.ns_tracks_remove(hub.full_name.track_ns, tid)
     ignore(self.tracks.remove(tid.key))
   }
 }

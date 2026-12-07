@@ -9,13 +9,15 @@
 let max_ws_pacer_uni_map_entries : Int32 = 256
 
 ///|
+let max_ws_tx_in_flight_bytes : Int64 = 65_536L
+
+///|
 async fn handle_ws_qmux_session(
   rt : WorkerRuntime,
   ctx : WorkerRunCtx,
   req : @http.Request,
   conn : @http.ServerConnection,
 ) -> Unit {
-  let clock = ctx.clock
   if !verify_ws_origin_allowed(rt.cfg, req, conn) {
     return
   }
@@ -23,14 +25,72 @@ async fn handle_ws_qmux_session(
     _ => None
   }
   guard ws_opt is Some(ws) else { return }
-  defer ws.close()
+  let adapter : WsTransportAdapter = {
+    recv_ev: () => {
+      let msg_opt = Some(ws.recv()) catch { _ => None }
+      guard msg_opt is Some(ws_msg) else { return WsRxEvent::Closed }
+      if !(ws_msg.kind is Binary) {
+        ignore(
+          read_bounded_body(ws_msg, max_ws_qmux_frame_bytes) catch {
+            _ => None
+          },
+        )
+        return WsRxEvent::UnsupportedKind
+      }
+      let mut read_failed = false
+      let raw_opt = read_bounded_body(ws_msg, max_ws_qmux_frame_bytes) catch {
+        _ => {
+          read_failed = true
+          None
+        }
+      }
+      if read_failed {
+        WsRxEvent::Closed
+      } else {
+        match raw_opt {
+          Some(raw) => WsRxEvent::Frame(raw)
+          None => WsRxEvent::TooBig
+        }
+      }
+    },
+    send_binary: data => {
+      let ok = @async.with_timeout_opt(3000, () => ws.send_binary(data)) catch {
+        _ => None
+      }
+      ok is Some(_)
+    },
+    send_close: (code, reason) => {
+      ws.send_close(code~, reason~) catch {
+        _ => ()
+      }
+    },
+    ping: () => {
+      let ok = @async.with_timeout_opt(5000, () => ws.ping()) catch {
+        _ => None
+      }
+      ok is Some(_)
+    },
+    close: () => ws.close(),
+  }
+  handle_ws_qmux_session_core(rt, ctx, adapter)
+}
+
+///|
+async fn handle_ws_qmux_session_core(
+  rt : WorkerRuntime,
+  ctx : WorkerRunCtx,
+  ws : WsTransportAdapter,
+) -> Unit {
+  let clock = ctx.clock
+  defer (ws.close)()
 
   guard rt.relay.add_peer() is Some(peer_id) else {
-    ws.send_close(code=InternalError, reason="peer capacity full") catch {
-      _ => ()
-    }
+    (ws.send_close)(InternalError, "peer capacity full")
     return
   }
+
+  let rx_q : @async.Queue[WsRxEvent] = @async.Queue(kind=Blocking(16))
+  let tx_q : @async.Queue[WsTxItem] = @async.Queue(kind=Blocking(128))
 
   let moqt = @session.MoqtSession::new(
     Server,
@@ -59,12 +119,15 @@ async fn handle_ws_qmux_session(
     peer_id,
     last_claims: None,
     max_bitrate_bps: 0L,
+    est_bitrate_bps: 6_000_000L,
+    tx_in_flight_bytes: 0L,
     req_streams,
     pending_rendezvous: pending_rv,
     published_tracks: ws_pub_tracks,
     published_prefixes: ws_pub_prefixes,
     bwe: @sfu.PeerBandwidthAllocator::new(),
     switcher: @sfu.SimulcastSwitcher::new(),
+    wake_rx_fn: () => ignore(rx_q.try_put(WsRxEvent::Wake) catch { _ => false }),
     kick_fn: code => kick_close_code = Some(code),
     cascade_err_fn: (sid, code, reason) => {
       ignore(moqt.respond_error(sid, code, reason~))
@@ -199,19 +262,58 @@ async fn handle_ws_qmux_session(
     }
   }
 
+  let enqueue_tx = fn(
+    wire : Bytes,
+    ack_psid : UInt64,
+    ack_bytes : Int32,
+  ) -> Bool {
+    if closed {
+      return false
+    }
+    let item : WsTxItem = {
+      wire,
+      ack_psid,
+      ack_bytes,
+      is_ws_close: false,
+      close_code: Normal,
+      close_reason: "",
+    }
+    if (tx_q.try_put(item) catch { _ => false }) {
+      wp.tx_in_flight_bytes += wire.length().to_int64()
+      true
+    } else {
+      false
+    }
+  }
+
   let send_frame = async fn(fr : QmuxFrame) -> Bool {
     if closed {
       return false
     }
     let wire = encode_qmux_frame(fr)
-    let ok = @async.with_timeout_opt(3000, () => ws.send_binary(wire[:])) catch {
-      _ => None
-    }
-    if ok is None {
-      closed = true
-      false
-    } else {
+    if enqueue_tx(wire, 0UL, 0) {
       true
+    } else {
+      // Control frame fallback: briefly await queue space so control frames never drop silently.
+      let ok = @async.with_timeout_opt(2000, () => {
+        tx_q.put({
+          wire,
+          ack_psid: 0UL,
+          ack_bytes: 0,
+          is_ws_close: false,
+          close_code: Normal,
+          close_reason: "",
+        })
+      }) catch {
+        _ => None
+      }
+      if ok is Some(_) {
+        wp.tx_in_flight_bytes += wire.length().to_int64()
+        true
+      } else {
+        closed = true
+        false
+      }
     }
   }
 
@@ -325,7 +427,9 @@ async fn handle_ws_qmux_session(
       }
     }
     let mut ops = 0
-    while ops < 64 && !closed {
+    while ops < 64 &&
+          !closed &&
+          wp.tx_in_flight_bytes < max_ws_tx_in_flight_bytes {
       if wp.max_bitrate_bps > 0L && rate_tokens_bytes <= 0L {
         drain_reset_only_ws()
         break
@@ -353,6 +457,7 @@ async fn handle_ws_qmux_session(
               if pacer_uni_map.length() >= max_ws_pacer_uni_map_entries &&
                 !pacer_uni_order.is_empty() {
                 let oldest_psid = pacer_uni_order.remove(0)
+                rt.relay.on_peer_stream_evicted(peer_id, oldest_psid)
                 if pacer_uni_map.get(oldest_psid) is Some(old_wsid) {
                   pacer_uni_map.remove(oldest_psid)
                   ignore(
@@ -376,12 +481,69 @@ async fn handle_ws_qmux_session(
           if wp.max_bitrate_bps > 0L {
             rate_tokens_bytes -= total.to_int64()
           }
-          let out = Buffer(capacity=total)
-          out.write_bytesview(prefix)
-          out.write_bytesview(payload)
-          send_stream_sliced(wsid, out.to_bytes(), fin)
-          if !closed {
-            rt.relay.on_peer_stream_acked(peer_id, psid, total)
+          if total <= ws_qmux_tx_slice_bytes {
+            let wire = encode_qmux_stream_parts(wsid, fin, prefix, payload)
+            if !enqueue_tx(wire, psid, total) {
+              let ok = @async.with_timeout_opt(2000, () => {
+                tx_q.put({
+                  wire,
+                  ack_psid: psid,
+                  ack_bytes: total,
+                  is_ws_close: false,
+                  close_code: Normal,
+                  close_reason: "",
+                })
+              }) catch {
+                _ => None
+              }
+              if ok is Some(_) {
+                wp.tx_in_flight_bytes += wire.length().to_int64()
+              } else {
+                closed = true
+              }
+            }
+          } else {
+            let out = Buffer(capacity=total)
+            out.write_bytesview(prefix)
+            out.write_bytesview(payload)
+            let full = out.to_bytes()
+            let mut off = 0
+            while off < full.length() && !closed {
+              let end = if off + ws_qmux_tx_slice_bytes < full.length() {
+                off + ws_qmux_tx_slice_bytes
+              } else {
+                full.length()
+              }
+              let slice_fin = fin && end == full.length()
+              let chunk_len = end - off
+              let wire = encode_qmux_stream_parts(
+                wsid,
+                slice_fin,
+                b""[:],
+                full[off:end],
+              )
+              if !enqueue_tx(wire, psid, chunk_len) {
+                let ok = @async.with_timeout_opt(2000, () => {
+                  tx_q.put({
+                    wire,
+                    ack_psid: psid,
+                    ack_bytes: chunk_len,
+                    is_ws_close: false,
+                    close_code: Normal,
+                    close_reason: "",
+                  })
+                }) catch {
+                  _ => None
+                }
+                if ok is Some(_) {
+                  wp.tx_in_flight_bytes += wire.length().to_int64()
+                } else {
+                  closed = true
+                  break
+                }
+              }
+              off = end
+            }
           }
           if fin {
             ignore(remove_pacer_uni_entry(psid))
@@ -433,46 +595,68 @@ async fn handle_ws_qmux_session(
     ignore(send_frame(StreamData(stream_id=ctrl_sid, fin=false, data=sb)))
   }
 
-  let rx_q : @async.Queue[WsRxEvent] = @async.Queue(kind=Blocking(4))
   @async.with_task_group(ws_grp => {
+    // Dedicated non-blocking TX coroutine: decouples socket backpressure from RX/control loop,
+    // feeds real socket drain completion into `PeerPacer::on_stream_acked`, and estimates WS BWE!
     ws_grp.spawn_bg(no_wait=true, () => {
       while !closed && !rt.stop_flag && !@async.is_being_cancelled() {
-        let msg_opt = Some(ws.recv()) catch { _ => None }
-        guard msg_opt is Some(ws_msg) else {
-          rx_q.put(WsRxEvent::Closed) catch {
-            _ => ()
-          }
+        let item_opt = queue_get_timeout(tx_q, 50)
+        guard item_opt is Some(item) else { continue }
+        if item.is_ws_close {
+          (ws.send_close)(item.close_code, item.close_reason)
+          closed = true
           break
         }
-        last_rx_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
-        if !(ws_msg.kind is Binary) {
-          ignore(
-            read_bounded_body(ws_msg, max_ws_qmux_frame_bytes) catch {
-              _ => None
-            },
-          )
-          rx_q.put(WsRxEvent::UnsupportedKind) catch {
-            _ => ()
-          }
+        let t0 = clock.now_us()
+        let ok = (ws.send_binary)(item.wire[:])
+        let dt_us = clock.now_us() - t0
+        let wlen = item.wire.length().to_int64()
+        if wp.tx_in_flight_bytes >= wlen {
+          wp.tx_in_flight_bytes -= wlen
+        } else {
+          wp.tx_in_flight_bytes = 0L
+        }
+        if !ok {
+          closed = true
+          ignore(rx_q.try_put(WsRxEvent::Closed) catch { _ => false })
           break
         }
-        let mut read_failed = false
-        let raw_opt = read_bounded_body(ws_msg, max_ws_qmux_frame_bytes) catch {
+        if item.ack_bytes > 0 {
+          rt.relay.on_peer_stream_acked(peer_id, item.ack_psid, item.ack_bytes)
+        }
+        // Dynamic EWMA bitrate estimation from real socket drain latency (clamped 250 kbps .. 25 Mbps).
+        if dt_us >= 2000L && wlen >= 512L {
+          let sample_bps = wlen * 8_000_000L / dt_us
+          let clamped = if sample_bps < 250_000L {
+            250_000L
+          } else if sample_bps > 25_000_000L {
+            25_000_000L
+          } else {
+            sample_bps
+          }
+          wp.est_bitrate_bps = (wp.est_bitrate_bps * 3L + clamped) / 4L
+        } else if wp.tx_in_flight_bytes == 0L &&
+          wp.est_bitrate_bps < 12_000_000L {
+          wp.est_bitrate_bps = wp.est_bitrate_bps + 250_000L
+        }
+        if wp.tx_in_flight_bytes < max_ws_tx_in_flight_bytes / 2L {
+          ignore(rx_q.try_put(WsRxEvent::Wake) catch { _ => false })
+        }
+      }
+    })
+    ws_grp.spawn_bg(no_wait=true, () => {
+      while !closed && !rt.stop_flag && !@async.is_being_cancelled() {
+        let ev = (ws.recv_ev)()
+        match ev {
+          WsRxEvent::Frame(_) => {
+            last_rx_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
+            rx_q.put(ev) catch {
+              _ => break
+            }
+          }
+          WsRxEvent::Wake => ()
           _ => {
-            read_failed = true
-            None
-          }
-        }
-        if read_failed {
-          rx_q.put(WsRxEvent::Closed) catch {
-            _ => ()
-          }
-          break
-        }
-        match raw_opt {
-          Some(raw) => rx_q.put(WsRxEvent::Frame(raw)) catch { _ => break }
-          None => {
-            rx_q.put(WsRxEvent::TooBig) catch {
+            rx_q.put(ev) catch {
               _ => ()
             }
             break
@@ -491,10 +675,7 @@ async fn handle_ws_qmux_session(
         }
         let cur_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
         if cur_ms >= last_rx_ms + 25_000UL {
-          let ping_ok = @async.with_timeout_opt(5000, () => ws.ping()) catch {
-            _ => None
-          }
-          if ping_ok is None {
+          if !(ws.ping)() {
             closed = true
             ignore(rx_q.try_put(WsRxEvent::Closed) catch { _ => false })
             break
@@ -575,23 +756,17 @@ async fn handle_ws_qmux_session(
       }
       let raw_opt : Bytes? = match rx_ev {
         Some(WsRxEvent::Frame(raw)) => Some(raw)
+        Some(WsRxEvent::Wake) => None
         Some(WsRxEvent::TooBig) => {
-          ws.send_close(
-            code=MessageTooBig,
-            reason="qmux frame exceeds 512 KiB cap",
-          ) catch {
-            _ => ()
-          }
+          (ws.send_close)(MessageTooBig, "qmux frame exceeds 512 KiB cap")
           closed = true
           break
         }
         Some(WsRxEvent::UnsupportedKind) => {
-          ws.send_close(
-            code=UnsupportedData,
-            reason="qmux-v1 requires binary websocket frames",
-          ) catch {
-            _ => ()
-          }
+          (ws.send_close)(
+            UnsupportedData,
+            "qmux-v1 requires binary websocket frames",
+          )
           closed = true
           break
         }
@@ -606,15 +781,16 @@ async fn handle_ws_qmux_session(
           let cur_us = clock.now_us()
           let cur_ms = (cur_us / 1000L).reinterpret_as_uint64()
           let on_chunk = fn(ch : @wire.ObjectChunk) -> Unit {
-            ignore(
-              rt.relay.on_object_chunk(peer_id, ch, cur_ms, on_ingested=(
+            if rt.relay.on_object_chunk(peer_id, ch, cur_ms, on_ingested=(
                 tr,
                 fobj,
               ) => {
                 rt.on_sfu_media_ingested(tr, fobj, cur_us)
                 rt.push_to_sibling_sinks(tr, fobj)
-              }),
-            )
+              }) >
+              0 {
+              (ctx.kick_quic_tx)()
+            }
           }
           match fr {
             StreamData(stream_id~, fin~, data~) =>
@@ -661,9 +837,7 @@ async fn handle_ws_qmux_session(
           flush_moqt_ws()
           pump_media_ws(cur_ms)
         } else {
-          ws.send_close(code=ProtocolError, reason="malformed qmux-v1 frame") catch {
-            _ => ()
-          }
+          (ws.send_close)(ProtocolError, "malformed qmux-v1 frame")
           closed = true
           break
         }

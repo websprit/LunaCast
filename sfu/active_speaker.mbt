@@ -77,7 +77,7 @@ pub(all) struct SpeakerSnapshot {
 
 ///|
 priv struct SpeakerTrackState {
-  mut linked_video : @wire.FullTrackName?
+  linked_videos : Array[@wire.FullTrackName]
   /// Compact 50-byte ring: `0` = silent slot, `1..127` = inverted loudness `127 - dbov`.
   ring : FixedArray[Byte]
   mut last_slot_idx : UInt64
@@ -107,10 +107,20 @@ pub fn ActiveSpeakerObserver::bind_participant_video(
   video_track : @wire.FullTrackName?,
 ) -> Unit {
   match self.speakers.get(participant_id) {
-    Some(st) => st.linked_video = video_track
+    Some(st) =>
+      match video_track {
+        Some(vtr) =>
+          if !st.linked_videos.contains(vtr) && st.linked_videos.length() < 8 {
+            st.linked_videos.push(vtr)
+          }
+        None => st.linked_videos.clear()
+      }
     None =>
       self.speakers[participant_id] = {
-        linked_video: video_track,
+        linked_videos: match video_track {
+          Some(vtr) => [vtr]
+          None => []
+        },
         ring: FixedArray::make(speaker_ring_slots, b'\x00'),
         last_slot_idx: 0UL,
         last_voice_ms: 0UL,
@@ -178,7 +188,7 @@ pub fn ActiveSpeakerObserver::on_audio_meta(
     Some(s) => s
     None => {
       let s : SpeakerTrackState = {
-        linked_video: None,
+        linked_videos: [],
         ring: FixedArray::make(speaker_ring_slots, b'\x00'),
         last_slot_idx: now_ms / speaker_slot_ms,
         last_voice_ms: 0UL,
@@ -323,23 +333,25 @@ pub fn ActiveSpeakerObserver::evaluate(
     self.dominant = next_dom
     self.last_switch_ms = now_ms
     if prev_dom is Some(old_pid) {
-      if self.speakers.get(old_pid) is Some(old_st) &&
-        old_st.linked_video is Some(vtr) {
-        priority_updates.push({
-          participant_id: old_pid,
-          video_track: vtr,
-          priority: self.cfg.normal_video_priority,
-        })
+      if self.speakers.get(old_pid) is Some(old_st) {
+        for vtr in old_st.linked_videos {
+          priority_updates.push({
+            participant_id: old_pid,
+            video_track: vtr,
+            priority: self.cfg.normal_video_priority,
+          })
+        }
       }
     }
     if next_dom is Some(new_pid) {
-      if self.speakers.get(new_pid) is Some(new_st) &&
-        new_st.linked_video is Some(vtr) {
-        priority_updates.push({
-          participant_id: new_pid,
-          video_track: vtr,
-          priority: self.cfg.dominant_video_priority,
-        })
+      if self.speakers.get(new_pid) is Some(new_st) {
+        for vtr in new_st.linked_videos {
+          priority_updates.push({
+            participant_id: new_pid,
+            video_track: vtr,
+            priority: self.cfg.dominant_video_priority,
+          })
+        }
       }
     }
   }

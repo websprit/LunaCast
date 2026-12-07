@@ -313,29 +313,38 @@ async fn WorkerRuntime::run_directory_sync_loop(
         } else {
           self.cfg.public_uri
         }
-        let mesh_str = match ctx.bound_mesh_addr {
-          Some(ma) => ma.to_string()
-          None => ""
+        let mesh_str = if !self.cfg.mesh_advertise.is_empty() {
+          self.cfg.mesh_advertise
+        } else {
+          match ctx.bound_mesh_addr {
+            Some(ma) => ma.to_string()
+            None => ""
+          }
         }
         let st : @cluster.NodeStatus = if self.draining {
           Draining
         } else {
           Healthy
         }
-        ctx.dir.register_or_renew_node(
-          {
-            node_id: self.cfg.node_id,
-            public_uri: pub_uri,
-            mesh_addr: mesh_str,
-            worker_count: self.cfg.workers.to_byte(),
-            status: st,
-            revision: 0UL,
-            lease_until_ms: 0UL,
-          },
-          ttl_ms=@cluster.default_lease_ttl_ms,
-          now_ms~,
+        let reg_ok = Some(
+          ctx.dir.register_or_renew_node(
+            {
+              node_id: self.cfg.node_id,
+              public_uri: pub_uri,
+              mesh_addr: mesh_str,
+              worker_count: self.cfg.workers.to_byte(),
+              status: st,
+              revision: 0UL,
+              lease_until_ms: 0UL,
+            },
+            ttl_ms=@cluster.default_lease_ttl_ms,
+            now_ms~,
+          ),
         ) catch {
-          _ => ()
+          _ => None
+        }
+        if reg_ok is Some(_) {
+          self.dir_synced_once = true
         }
         if gossip_opt is Some(g) &&
           (last_gossip_pull_ms == 0UL || now_ms - last_gossip_pull_ms >= 2000UL) {

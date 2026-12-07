@@ -421,6 +421,17 @@ pub fn LunaClient::publish_track(
   let sid = self.alloc_bidi()
   let rid = self.moqt.next_request_id()
   let params = self.build_auth_params(sid)
+  let eff_props = track_properties.copy()
+  let mut has_dyn_groups = false
+  for kv in eff_props {
+    if kv.key() == @wire.prop_dynamic_groups {
+      has_dyn_groups = true
+      break
+    }
+  }
+  if !has_dyn_groups {
+    eff_props.push(IntPair(@wire.prop_dynamic_groups, 1UL))
+  }
   let ok = self.moqt.send_request(
     sid,
     @wire.ControlMsg::Publish(
@@ -428,7 +439,7 @@ pub fn LunaClient::publish_track(
       track~,
       track_alias~,
       params~,
-      track_properties~,
+      track_properties=eff_props,
     ),
   )
   if !ok {
@@ -655,6 +666,172 @@ pub fn LunaClient::publish_loc_frame(
   }
   self.pending_actions.push(OpenUniDataStream(data=wire, fin=true))
   wire
+}
+
+///|
+/// Plan A (Control/Data Split) TX Header Encoder: encodes ONLY the MOQT `SUBGROUP_HEADER` (when
+/// `include_subgroup_header == true`) + `object_id_delta` + LOC-05 properties + `payload_len`
+/// (~20..30 bytes total) without ever crossing the Wasm boundary with media payload bytes!
+pub fn LunaClient::encode_loc_frame_header(
+  self : LunaClient,
+  track_alias : UInt64,
+  group_id : UInt64,
+  object_id : UInt64,
+  prev_object_id_opt : UInt64?,
+  payload_len : Int32,
+  timestamp_us~ : UInt64,
+  is_keyframe~ : Bool = false,
+  audio_level_dbov? : Byte,
+  priority~ : Byte = b'\x80',
+  end_of_group~ : Bool = false,
+  include_subgroup_header~ : Bool = true,
+) -> Bytes raise {
+  let pbuf = Buffer(capacity=24)
+  let meta = match audio_level_dbov {
+    Some(dbov) =>
+      @loc.LocFastMeta::build(
+        timescale=1_000_000UL,
+        timestamp=timestamp_us,
+        audio_level=dbov,
+      )
+    None => {
+      let b0 = @loc.frame_marking_byte0(
+        start_of_frame=true,
+        end_of_frame=true,
+        independent=is_keyframe,
+        discardable=!is_keyframe,
+        base_layer_sync=is_keyframe,
+        temporal_id=b'\x00',
+      )
+      let mark = Bytes::from_array([b0])
+      @loc.LocFastMeta::build(
+        timescale=1_000_000UL,
+        timestamp=timestamp_us,
+        marking=mark[:],
+      )
+    }
+  }
+  @loc.encode_loc_properties(pbuf, meta)
+  let props_bytes = pbuf.to_bytes()
+  let out = Buffer(capacity=48 + props_bytes.length())
+  if include_subgroup_header {
+    let hdr : @wire.SubgroupHeader = {
+      has_properties: props_bytes.length() > 0,
+      subgroup_id_mode: @wire.Zero,
+      end_of_group,
+      default_priority: false,
+      first_object: object_id == 0UL,
+      track_alias,
+      group_id,
+      subgroup_id: 0UL,
+      priority,
+    }
+    @wire.encode_subgroup_header(out, hdr)
+    let mut best_sid : UInt64? = None
+    for sid, entry in self.pub_lanes {
+      if entry.0 == track_alias {
+        match best_sid {
+          None => best_sid = Some(sid)
+          Some(prev) if sid > prev => best_sid = Some(sid)
+          _ => ()
+        }
+      }
+    }
+    if best_sid is Some(sid) && self.pub_lanes.get(sid) is Some((al, cnt)) {
+      self.pub_lanes[sid] = (al, cnt + 1UL)
+    }
+  }
+  let delta = match prev_object_id_opt {
+    Some(prev) => if object_id > prev { object_id - prev - 1UL } else { 0UL }
+    None => object_id
+  }
+  @wire.write_varint(out, delta)
+  @wire.write_varint(out, props_bytes.length().to_uint64())
+  if props_bytes.length() > 0 {
+    out.write_bytesview(props_bytes[:])
+  }
+  @wire.write_varint(out, payload_len.to_uint64())
+  out.to_bytes()
+}
+
+///|
+/// Plan A (Control/Data Split) RX Metadata Scheduler: parses only the ~16B LOC-05 properties and
+/// runs `SharedSyncPlayhead` / `SlewClock` in Wasm while media payload stays zero-copy in JS!
+pub fn LunaClient::schedule_loc_meta(
+  self : LunaClient,
+  track_alias : UInt64,
+  group_id : UInt64,
+  subgroup_id : UInt64,
+  object_id : UInt64,
+  props : BytesView,
+  now_local_us : Int64,
+) -> DecodedMediaFrame? {
+  guard self.moqt.rx_track_for_alias(track_alias) is Some(tr) else {
+    return None
+  }
+  if self.catalog_track is Some(cat_tr) && cat_tr == tr {
+    return None
+  }
+  let meta = @loc.parse_loc_properties(props) catch {
+    _ => @loc.LocFastMeta::empty()
+  }
+  let is_audio = meta.has_audio_level()
+  let is_keyframe = if meta.has_video_marking() {
+    meta.is_independent()
+  } else {
+    object_id == 0UL && !is_audio
+  }
+  let media_ts_us = match meta.timestamp_us() {
+    Some(t) =>
+      if t > 0x7FFF_FFFF_FFFF_FFFFUL {
+        0x7FFF_FFFF_FFFF_FFFFL
+      } else {
+        t.reinterpret_as_int64()
+      }
+    None => now_local_us
+  }
+  let ns_key = format_track_ns_string(tr.track_ns)
+  let playhead = if ns_key == "" {
+    self.default_playhead
+  } else {
+    self.last_playhead_key = ns_key
+    match self.playheads.get(ns_key) {
+      Some(existing) => existing
+      None => {
+        if self.playhead_order.length() >= 128 {
+          let old_key = self.playhead_order.remove(0)
+          self.playheads.remove(old_key)
+        }
+        let created = SharedSyncPlayhead::new(
+          target_buffer_ms=self.target_buffer_ms,
+        )
+        self.playheads[ns_key] = created
+        self.playhead_order.push(ns_key)
+        created
+      }
+    }
+  }
+  let schedule = playhead.schedule_frame(
+    media_ts_us,
+    now_local_us,
+    is_audio~,
+    is_keyframe~,
+  )
+  Some({
+    track: tr,
+    group_id,
+    subgroup_id,
+    object_id,
+    is_keyframe,
+    timestamp_us: media_ts_us,
+    audio_level_dbov: if is_audio {
+      Some(meta.audio_level_dbov())
+    } else {
+      None
+    },
+    schedule,
+    payload: b"",
+  })
 }
 
 ///|

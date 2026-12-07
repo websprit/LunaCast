@@ -118,10 +118,11 @@ fn render_prometheus_metrics(rt : WorkerRuntime) -> String {
   sb.write_string("# TYPE lunacast_node_draining gauge\n")
   sb.write_string("lunacast_node_draining{\{labels}} \{drain_val}\n")
   sb.write_string(
-    "# HELP lunacast_active_peers Current connected MOQT peer sessions on this worker.\n",
+    "# HELP lunacast_active_peers Current connected external MOQT peer sessions on this worker.\n",
   )
   sb.write_string("# TYPE lunacast_active_peers gauge\n")
-  sb.write_string("lunacast_active_peers{\{labels}} \{st.active_peers}\n")
+  let ext_peers = rt.relay.external_peer_count()
+  sb.write_string("lunacast_active_peers{\{labels}} \{ext_peers}\n")
   sb.write_string(
     "# HELP lunacast_active_tracks Current active published/pulled tracks on this worker.\n",
   )
@@ -396,7 +397,9 @@ async fn handle_admin_request(
 
   // Authenticated SFU Room Governance Admin API (`/rooms` & `/rooms/...`).
   if clean_path == "/rooms" || clean_path.has_prefix("/rooms/") {
-    handle_room_admin_request(rt, clock, req, body_reader, conn, clean_path)
+    handle_room_admin_request(
+      rt, ctx, clock, req, body_reader, conn, clean_path,
+    )
     return
   }
 
@@ -609,10 +612,14 @@ async fn handle_admin_request(
       return
     }
     drain_bounded_body(body_reader)
-    if rt.draining {
+    let dir_not_ready = rt.cfg.worker_slot == b'\x00' &&
+      rt.cfg.cluster_kind != StandaloneDir &&
+      !rt.dir_synced_once
+    if rt.draining || dir_not_ready {
       conn.send_response(503, "Service Unavailable", extra_headers=hdrs)
       if req.meth == Get {
-        conn.write(Json::object(Map([("status", Json::string("draining"))])))
+        let st = if rt.draining { "draining" } else { "directory_syncing" }
+        conn.write(Json::object(Map([("status", Json::string(st))])))
       }
     } else {
       conn.send_response(200, "OK", extra_headers=hdrs)

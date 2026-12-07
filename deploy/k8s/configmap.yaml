@@ -8,9 +8,12 @@ metadata:
 data:
   LUNACAST_WORKERS: "4"
   LUNACAST_DISPATCH: "pure"
-  LUNACAST_CLUSTER_KIND: "etcd"
-  LUNACAST_CLUSTER_ENDPOINTS: "http://etcd-0.etcd.lunacast.svc.cluster.local:2379,http://etcd-1.etcd.lunacast.svc.cluster.local:2379,http://etcd-2.etcd.lunacast.svc.cluster.local:2379"
+  # Default to `standalone` so single-node deployments boot without external etcd.
+  # Switch to `etcd` (or `redis`/`gossip`) and set LUNACAST_CLUSTER_ENDPOINTS for multi-node cascade.
+  LUNACAST_CLUSTER_KIND: "standalone"
+  LUNACAST_CLUSTER_ENDPOINTS: ""
   LUNACAST_ALLOWED_ORIGINS: "https://meet.example.com"
   LUNACAST_PUBLIC_URI: "https://edge.example.com:4433/moq"
   LUNACAST_DRAIN_GRACE_MS: "30000"
   LUNACAST_AUTH_REQUIRED_ROOT: "room"
+  LUNACAST_AUTO_ROOM_CATALOG: "true"

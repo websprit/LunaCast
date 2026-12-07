@@ -7,12 +7,15 @@ priv struct ActiveWsPeer {
   peer_id : @relay.PeerId
   mut last_claims : AuthClaims?
   mut max_bitrate_bps : Int64
+  mut est_bitrate_bps : Int64
+  mut tx_in_flight_bytes : Int64
   req_streams : Array[(UInt64, SubStreamKind)]
   pending_rendezvous : Array[PendingRendezvous]
   published_tracks : Array[@wire.FullTrackName]
   published_prefixes : Array[@wire.TrackNamespace]
   bwe : @sfu.PeerBandwidthAllocator
   switcher : @sfu.SimulcastSwitcher
+  wake_rx_fn : () -> Unit
   kick_fn : (UInt64) -> Unit
   cascade_err_fn : (UInt64, UInt64, Bytes) -> Unit
   dc_fn : (@relay.DownstreamControl) -> Unit
@@ -119,12 +122,22 @@ fn WorkerRuntime::reap_empty_room_catalogs(
   let stale_speakers : Array[String] = []
   for rid, _ in self.room_speakers {
     if !self.rooms.has_room(rid) && !self.room_catalog_aliases.contains(rid) {
-      stale_speakers.push(rid)
+      let has_local_cat = match
+        (Some(@msf.room_catalog_track(@cluster.string_to_utf8_bytes(rid))) catch {
+          _ => None
+        }) {
+        Some(cat_tr) => self.relay.find_track(cat_tr) is Some(_)
+        None => false
+      }
+      if !has_local_cat {
+        stale_speakers.push(rid)
+      }
     }
   }
   for rid in stale_speakers {
     self.room_speakers.remove(rid)
     self.parsed_room_catalogs.remove(rid)
+    self.audio_speaker_tid_cache.clear()
   }
 
   let to_reap : Array[(String, UInt64)] = []
@@ -374,29 +387,36 @@ async fn dispatch_ws_moqt_events(
                     reason=b"request stream limit reached",
                   ),
                 )
-              } else if rt.relay.register_publisher(
-                  wp.peer_id,
-                  track,
-                  track_alias,
-                  track_properties~,
-                  now_ms=cur_ms,
-                  on_downstream=deliver_dc,
-                )
-                is Some(_) {
-                wp.published_tracks.push(track)
-                wp.req_streams.push((stream_id, PubTrack(track, track_alias)))
-                ignore(moqt.respond_ok(stream_id))
-                rt.on_sfu_track_published(
-                  wp.peer_id,
-                  track,
-                  cur_us,
-                  ctx=Some(ctx),
-                )
-                rt.notify_local_publish(ctx, track.track_ns)
               } else {
-                ignore(
-                  moqt.respond_error(stream_id, @wire.req_err_excessive_load),
+                let (ws_kind, ws_cache) = @relay.classify_track_kind_and_cache(
+                  track,
                 )
+                if rt.relay.register_publisher(
+                    wp.peer_id,
+                    track,
+                    track_alias,
+                    kind=ws_kind,
+                    cache_mode?=ws_cache,
+                    track_properties~,
+                    now_ms=cur_ms,
+                    on_downstream=deliver_dc,
+                  )
+                  is Some(_) {
+                  wp.published_tracks.push(track)
+                  wp.req_streams.push((stream_id, PubTrack(track, track_alias)))
+                  ignore(moqt.respond_ok(stream_id))
+                  rt.on_sfu_track_published(
+                    wp.peer_id,
+                    track,
+                    cur_us,
+                    ctx=Some(ctx),
+                  )
+                  rt.notify_local_publish(ctx, track.track_ns)
+                } else {
+                  ignore(
+                    moqt.respond_error(stream_id, @wire.req_err_excessive_load),
+                  )
+                }
               }
             }
           @wire.ControlMsg::PublishNamespace(prefix~, ..) =>
@@ -638,9 +658,14 @@ async fn dispatch_ws_moqt_events(
               reason~,
               on_downstream=deliver_dc,
             )
-            rt.on_sfu_track_unpublished(tr, cur_ms)
-            rt.close_sibling_sinks_for_track(tr)
-            rt.remove_local_ns_if_unused(tr.track_ns, ctx.pending_ns_withdraws)
+            if !rt.relay.is_publisher_bound(tr) {
+              rt.on_sfu_track_unpublished(tr, cur_ms)
+              rt.close_sibling_sinks_for_track(tr)
+              rt.remove_local_ns_if_unused(
+                tr.track_ns,
+                ctx.pending_ns_withdraws,
+              )
+            }
             break
           }
           i += 1
@@ -686,12 +711,14 @@ async fn dispatch_ws_moqt_events(
                   alias_id,
                   on_downstream=deliver_dc,
                 )
-                rt.on_sfu_track_unpublished(tr, cur_ms)
-                rt.close_sibling_sinks_for_track(tr)
-                rt.remove_local_ns_if_unused(
-                  tr.track_ns,
-                  ctx.pending_ns_withdraws,
-                )
+                if !rt.relay.is_publisher_bound(tr) {
+                  rt.on_sfu_track_unpublished(tr, cur_ms)
+                  rt.close_sibling_sinks_for_track(tr)
+                  rt.remove_local_ns_if_unused(
+                    tr.track_ns,
+                    ctx.pending_ns_withdraws,
+                  )
+                }
               }
               PubNamespace(pfx) => {
                 remove_ws_ns_once(wp.published_prefixes, pfx)
@@ -781,6 +808,9 @@ fn WorkerRuntime::wake_all_rendezvous(
         find_inflight_pull_by_track=find_pull,
       )
     }
+  }
+  for _, wp in self.ws_peers {
+    (wp.wake_rx_fn)()
   }
 }
 

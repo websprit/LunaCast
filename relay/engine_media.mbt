@@ -110,7 +110,9 @@ fn RelayEngine::dispatch_object_piece(
   for i = 0; i < subs.length(); i = i + 1 {
     let sub = subs[i]
     let sub_key : SubKey = { req_id: sub.req_id, track: tid, }
-    if sub.paused || !sub.range.matches(obj.group_id, obj.object_id) {
+    if sub.paused ||
+      sub.sfu_congestion_paused ||
+      !sub.range.matches(obj.group_id, obj.object_id) {
       // §11.3.2: If an open Subgroup stream omits an object due to pause or narrowed filter,
       // notify the pacer so resumption resets and opens a fresh Subgroup stream!
       if obj.is_first_piece() &&
@@ -417,6 +419,7 @@ fn RelayEngine::pump_peer_replays(
         if b.peer_id == peer &&
           b.req_id == rid &&
           !b.paused &&
+          !b.sfu_congestion_paused &&
           b.staged_head < b.staged_replays.length() {
           ignore(pump_staged_replays(tid, hub.kind, hub.cache, b, p, now_ms))
           break
@@ -491,6 +494,16 @@ pub fn RelayEngine::on_peer_stream_acked(
 ) -> Unit {
   guard self.peers.get(peer.key) is Some(p) else { return }
   p.pacer.on_stream_acked(stream_id, acked_bytes)
+}
+
+///|
+pub fn RelayEngine::on_peer_stream_evicted(
+  self : RelayEngine,
+  peer : PeerId,
+  stream_id : UInt64,
+) -> Unit {
+  guard self.peers.get(peer.key) is Some(p) else { return }
+  p.pacer.on_stream_evicted(stream_id)
 }
 
 ///|
