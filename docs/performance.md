@@ -83,7 +83,7 @@ Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --disp
 1. **Never Set `limits.cpu` in Kubernetes**: Always set `requests.cpu` only. Linux CFS CPU quota throttling causes periodic multi-millisecond stalls that directly degrade QUIC pacing and jitter.
 2. **Use `hostNetwork: true` on Linux/Kubernetes**: Eliminates `iptables` / `IPVS` conntrack table contention and NAT overhead on high-PPS UDP media streams.
 3. **Apply Kernel UDP Buffer Tuning**: Install [`deploy/systemd/99-lunacast-udp.conf`](../deploy/systemd/99-lunacast-udp.conf) (`rmem_max` / `wmem_max` = 16 MiB) before running high-concurrency rooms.
-4. **Worker Count Sizing**: Set `--workers` to the number of dedicated physical CPU cores (e.g. `4` or `8`), enable `--high-throughput`, and use `--dispatch=ebpf` on Linux 5.10+ for kernel-level `SO_REUSEPORT` routing.
+4. **Worker Count Sizing**: Set `--workers` to the number of dedicated physical CPU cores (e.g. `4` or `8`), enable `--high-throughput`, and use `--dispatch=pure` (currently the production runtime dispatch mode; `bpf/cid_reuseport.c` validates standalone Linux eBPF `SO_REUSEPORT` steering, and `cmd/lunacast` rejects `--dispatch=ebpf` unless `--ebpf-fallback=true` is explicitly passed).
 5. **Separate Control Plane from Public WSS**: Bind `--admin-http=127.0.0.1:8080` and terminate public browser fallback traffic on `--ws-listen=0.0.0.0:8443` with `--tls-cert-file` / `--tls-key-file`.
 
 ---

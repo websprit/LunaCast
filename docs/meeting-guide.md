@@ -244,10 +244,13 @@ kubectl -n lunacast create secret tls lunacast-tls \
   --key=/path/to/privkey.pem
 
 # 3. Review deploy/k8s/configmap.yaml (LUNACAST_ALLOWED_ORIGINS, LUNACAST_PUBLIC_URI, etc.)
-#    then apply Kustomize (DaemonSet for dedicated media nodes, or StatefulSet for multi-replica clusters)
+#    and update the container image in daemonset.yaml (or statefulset.yaml) if using a custom registry.
+#    Note: daemonset.yaml / statefulset.yaml expose plaintext WS on 8443 by default (for external TLS proxy);
+#    to terminate native WSS/HTTPS directly on 8443, mount `lunacast-tls` at `/var/run/lunacast/tls`
+#    and add `--tls-cert-file=/var/run/lunacast/tls/tls.crt` & `--tls-key-file=/var/run/lunacast/tls/tls.key`.
 kubectl apply -k deploy/k8s/
 
-# 4. Verify readiness and native WSS TLS isolation
+# 4. Verify readiness and (when native TLS flags are mounted) WSS TLS isolation
 kubectl -n lunacast get pods -o wide
 curl -sS https://<NODE-IP>:8443/certificate.sha256
 # Must return 404 on the public WSS port:
@@ -263,12 +266,17 @@ Templates live in [`deploy/systemd/`](../deploy/systemd/):
 sudo cp deploy/systemd/99-lunacast-udp.conf /etc/sysctl.d/
 sudo sysctl --system
 
-# 2. Install binary, config, and unit
+# 2. Create service user and install binary, env file, and systemd unit
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin lunacast
 sudo install -m 0755 _build/native/release/build/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
-sudo install -d -m 0750 /etc/lunacast
+sudo install -d -m 0750 -o root -g lunacast /etc/lunacast /etc/lunacast/secrets
 sudo cp deploy/systemd/lunacast.env.example /etc/lunacast/lunacast.env
-sudo chmod 0600 /etc/lunacast/lunacast.env   # Fill in secrets, TLS paths, and origins
+sudo chmod 0600 /etc/lunacast/lunacast.env   # Fill in LUNACAST_* secret files/vars
 sudo cp deploy/systemd/lunacast.service /etc/systemd/system/
+# Edit /etc/systemd/system/lunacast.service ExecStart for your topology:
+#   - Set --cluster=standalone (single-node) or your real --cluster-endpoints (etcd)
+#   - Add --auto-room-catalog=true, --enable-debug-http=false, and --allowed-origins=https://meet.example.com
+#   - For native WSS fallback, add --ws-listen=0.0.0.0:8443 --tls-cert-file=... --tls-key-file=...
 sudo systemctl daemon-reload
 sudo systemctl enable --now lunacast
 ```

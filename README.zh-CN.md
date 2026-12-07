@@ -13,7 +13,7 @@
 ## 为什么做 LunaCast？
 
 - **原生面向 MoQ，摆脱传统 WebRTC 历史包袱**：传统 WebRTC SFU 背负 `SDP + ICE + DTLS + SRTP + SCTP` 五层历史复杂度；LunaCast 基于 IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**，直接将实时媒体发布/订阅统一在 **QUIC**、**WebTransport over HTTP/3**（`draft-ietf-webtrans-http3-17`）与 **WebSocket `QMUX-v1`** 多路复用降级通道之上。
-- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 232 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
+- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 236 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
 - **零堆分配热路径与确定性低内存**：媒体转发采用 `#valtype` 栈值描述符、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传——稳态 Subgroup 转发 **`0` 次 `moonbit_malloc`**，1 推 100 扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**，在线真实 UDP QUIC 全栈常驻内存仅 **`~59.8 KiB / conn`**。
 - **原生兼容端到端加密（E2EE）的会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人视频提权、MOQT `REQUEST_UPDATE` Dynacast 启停以及 `altGroup` 关键帧边界零黑屏跨轨切层。
 

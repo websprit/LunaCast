@@ -83,7 +83,7 @@
 1. **Kubernetes 严禁配置 `limits.cpu`**：只设置 `requests.cpu`。Linux CFS 配额节流会造成周期性毫秒级停顿，直接放大 QUIC 发包抖动与丢包。
 2. **Linux / Kubernetes 启用 `hostNetwork: true`**：绕过 `iptables` / `IPVS` conntrack 连接跟踪瓶颈与 NAT 转发损耗。
 3. **内核 UDP 缓冲区调优**：高并发部署前应用 [`deploy/systemd/99-lunacast-udp.conf`](../deploy/systemd/99-lunacast-udp.conf)（将 `rmem_max` / `wmem_max` 调至 16 MiB）。
-4. **Worker 数量配置**：将 `--workers` 设为独占物理 CPU 核数（如 `4` 或 `8`），开启 `--high-throughput`；Linux 5.10+ 生产节点可启用 `--dispatch=ebpf` 获得内核态 `SO_REUSEPORT` 路由。
+4. **Worker 数量配置**：将 `--workers` 设为独占物理 CPU 核数（如 `4` 或 `8`），开启 `--high-throughput`，并使用 `--dispatch=pure`（当前生产运行时分流模式；`bpf/cid_reuseport.c` 为独立验证的 Linux eBPF `SO_REUSEPORT` 模块，`cmd/lunacast` 尚未集成内核挂载，传 `--dispatch=ebpf` 会报错除非显式附加 `--ebpf-fallback=true`）。
 5. **管理面与对外 WSS 物理隔离**：将 `--admin-http` 严格绑定 `127.0.0.1:8080`，对外浏览器降级流量走 `--ws-listen=0.0.0.0:8443` 配合 `--tls-cert-file` / `--tls-key-file`。
 
 ---

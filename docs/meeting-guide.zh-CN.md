@@ -243,11 +243,14 @@ kubectl -n lunacast create secret tls lunacast-tls \
   --cert=/path/to/fullchain.pem \
   --key=/path/to/privkey.pem
 
-# 3. 按实际域名修改 deploy/k8s/configmap.yaml（LUNACAST_ALLOWED_ORIGINS、LUNACAST_PUBLIC_URI 等）
-#    然后通过 Kustomize 部署（专用媒体节点推荐 DaemonSet，多副本集群可用 StatefulSet）
+# 3. 按实际域名修改 deploy/k8s/configmap.yaml（LUNACAST_ALLOWED_ORIGINS、LUNACAST_PUBLIC_URI 等），
+#    若使用自建镜像仓库，同步替换 daemonset.yaml（或 statefulset.yaml）中的 image 字段。
+#    注意：daemonset.yaml / statefulset.yaml 默认在 8443 暴露明文 WS（供外部反代终止 TLS）；
+#    如需在 8443 原生终止 WSS/HTTPS，请将 `lunacast-tls` 挂载至 `/var/run/lunacast/tls`
+#    并添加 `--tls-cert-file=/var/run/lunacast/tls/tls.crt` 与 `--tls-key-file=/var/run/lunacast/tls/tls.key`。
 kubectl apply -k deploy/k8s/
 
-# 4. 验证 Pod 就绪状态与原生 WSS TLS 管理面隔离
+# 4. 验证 Pod 就绪状态与（启用原生 TLS 后）WSS 管理面隔离
 kubectl -n lunacast get pods -o wide
 curl -sS https://<NODE-IP>:8443/certificate.sha256
 # 对外 WSS 端口访问 /metrics 必须返回 404：
@@ -263,12 +266,17 @@ curl -sS -o /dev/null -w "%{http_code}\n" https://<NODE-IP>:8443/metrics
 sudo cp deploy/systemd/99-lunacast-udp.conf /etc/sysctl.d/
 sudo sysctl --system
 
-# 2. 安装二进制、环境变量文件与 systemd 服务单元
+# 2. 创建系统用户并安装二进制、环境变量文件与 systemd 服务单元
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin lunacast
 sudo install -m 0755 _build/native/release/build/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
-sudo install -d -m 0750 /etc/lunacast
+sudo install -d -m 0750 -o root -g lunacast /etc/lunacast /etc/lunacast/secrets
 sudo cp deploy/systemd/lunacast.env.example /etc/lunacast/lunacast.env
-sudo chmod 0600 /etc/lunacast/lunacast.env   # 填入密钥、TLS 证书路径与允许源
+sudo chmod 0600 /etc/lunacast/lunacast.env   # 填入 LUNACAST_* 密钥路径/变量
 sudo cp deploy/systemd/lunacast.service /etc/systemd/system/
+# 按实际拓扑调整 /etc/systemd/system/lunacast.service 中的 ExecStart：
+#   - 单机设为 --cluster=standalone，多机填写真实 --cluster-endpoints（etcd）
+#   - 补充 --auto-room-catalog=true、--enable-debug-http=false 与 --allowed-origins=https://meet.example.com
+#   - 如需原生 WSS 降级，追加 --ws-listen=0.0.0.0:8443 --tls-cert-file=... --tls-key-file=...
 sudo systemctl daemon-reload
 sudo systemctl enable --now lunacast
 ```
