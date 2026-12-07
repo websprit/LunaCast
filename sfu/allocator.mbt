@@ -253,7 +253,8 @@ pub fn PeerBandwidthAllocator::allocate(
     }
     let st = self.track_states.get(v.alt_group).unwrap()
     let base_bps = v.layers[0].bitrate_bps
-    let upgrading_from_paused = st.current_layer < 0
+    let upgrading_from_paused = st.current_layer < 0 &&
+      st.last_downgrade_ms > 0UL
     let need = if upgrading_from_paused {
       (base_bps.to_double() * self.cfg.upgrade_cushion).to_int64()
     } else {

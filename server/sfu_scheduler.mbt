@@ -217,7 +217,9 @@ fn WorkerRuntime::resolve_simulcast_demand_layers(
   (
     "\{ns_s}/\{tname}",
     [
-      { layer_id: "base", track, bitrate_bps: 400_000L, max_tid: b'\x00', },
+      // Keep the base temporal layer below RFC 9002 initial-RTT BDP (~225-300 kbps) so freshly
+      // established QUIC connections are never deadlocked in congestion pause before RTT sampling.
+      { layer_id: "base", track, bitrate_bps: 150_000L, max_tid: b'\x00', },
       { layer_id: "full", track, bitrate_bps: 1_200_000L, max_tid: b'\x07', },
     ],
   )

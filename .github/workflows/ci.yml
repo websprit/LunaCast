@@ -71,7 +71,7 @@ jobs:
 
       - name: Run Native & Wasm-GC unit test suites
         run: |
-          moon test --target native
+          moon test --target native -j 2
           moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
 
       - name: Run Headless Chrome WebTransport + MOQT draft-23 E2E

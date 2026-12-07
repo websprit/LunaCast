@@ -672,7 +672,7 @@ async test "Phase 7: Cross-Worker L2 Cascade Simulcast IDR Cutover survives >250
       b"L2_720P_INIT"[:],
     )
     let mut saw_init_720 = false
-    let init_deadline = @async.now() + 1_500L
+    let init_deadline = @async.now() + 2_000L
     while !saw_init_720 && @async.now() < init_deadline {
       pub_cli.pump_once(wait_ms=3)
       sub_cli.pump_once(wait_ms=6)

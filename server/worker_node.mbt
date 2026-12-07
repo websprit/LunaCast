@@ -765,7 +765,10 @@ fn WorkerRuntime::has_cascade_consumers(
   self : WorkerRuntime,
   track : @wire.FullTrackName,
 ) -> Bool {
-  if self.relay.active_unpaused_subscribers(track) > 0 {
+  // Any live local subscriber (even if temporarily paused by SFU BWE congestion or client PAUSED=1)
+  // MUST retain the upstream cascade pull; reaping tears down the TrackHub and emits PUBLISH_DONE!
+  if self.relay.find_track(track) is Some(tid) &&
+    self.relay.track_subscriber_count(tid) > 0 {
     return true
   }
   let tkey = @relay.encode_track_key(track)

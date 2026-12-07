@@ -63,10 +63,12 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
   let cert_seed = Bytes::make(32, b'\x77')
   let cid_secret = @server.cid_secret_from_cluster_secret(cluster_secret[:])
 
-  // Pre-bind return port for `PureCidRouter`.
+  // Pre-bind return port for `PureCidRouter` and keep it reserved until all 4 workers bind `:0`
+  // so no worker accidentally claims `ret_port` before `router.run` binds it.
   let ret_probe = @socket.UdpServer(@socket.Addr::parse("127.0.0.1:0"))
   let ret_port = ret_probe.addr.port()
-  ret_probe.close()
+  let mut ret_probe_closed = false
+  defer (if !ret_probe_closed { ret_probe.close() })
 
   let mut stop_router = false
   let workers : Array[@server.WorkerRuntime] = Array(capacity=4)
@@ -122,6 +124,8 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
       proxy_auth_key~,
     )
     let mut ingress_opt : @socket.Addr? = None
+    ret_probe.close()
+    ret_probe_closed = true
     group.spawn_bg(no_wait=true, () => {
       router.run(
         public_bind_addr="127.0.0.1:0",
@@ -144,12 +148,13 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
     let track = mk_track([b"pure4w", b"conf"], b"cam")
     let kf_props = mk_kf_props()
     assert_true(pub_cli.publish_track(track, 0UL))
-    for i = 0; i < 15 && pub_cli.pub_ok_count() == 0; i = i + 1 {
+    let p4_deadline = @async.now() + 2_000L
+    while pub_cli.pub_ok_count() == 0 && @async.now() < p4_deadline {
       pub_cli.pump_once(wait_ms=8)
     }
     assert_eq(pub_cli.pub_ok_count(), 1)
     // Wait briefly so Worker 0's `PubNs` LoopFrame reaches Workers 1, 2, 3!
-    @async.sleep(40)
+    @async.sleep(60)
 
     // Push Group 1 Keyframe before subscriber joins, then subscribe on Worker 1!
     pub_cli.send_subgroup_object(0UL, 1UL, 0UL, kf_props[:], b"frame-g1"[:])
@@ -157,7 +162,8 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
     @async.sleep(15)
 
     assert_true(sub_cli.subscribe_track(track))
-    for i = 0; i < 30 && sub_cli.sub_ok_count() == 0; i = i + 1 {
+    let s4_deadline = @async.now() + 3_000L
+    while sub_cli.sub_ok_count() == 0 && @async.now() < s4_deadline {
       sub_cli.pump_once(wait_ms=8)
       pub_cli.pump_once(wait_ms=2)
     }
@@ -179,6 +185,7 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
     router.set_worker_alive(b'\x03', false)
 
     // Send Groups 2, 3, 4 across the migrated sockets and verify Subscriber receives them!
+    let objs : Array[(UInt64, UInt64, Bytes)] = []
     for g = 2UL; g <= 4UL; g = g + 1UL {
       pub_cli.send_subgroup_object(
         0UL,
@@ -187,13 +194,21 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
         kf_props[:],
         b"migrated-\{g}"[:],
       )
-      pub_cli.pump_once(wait_ms=5)
-      for poll = 0; poll < 8; poll = poll + 1 {
-        sub_cli.pump_once(wait_ms=6)
+      let mut got_g = false
+      let g_deadline = @async.now() + 2_000L
+      while !got_g && @async.now() < g_deadline {
+        pub_cli.pump_once(wait_ms=2)
+        sub_cli.pump_once(wait_ms=8)
+        for item in sub_cli.take_received_objects() {
+          objs.push(item)
+          if item.0 == g {
+            got_g = true
+          }
+        }
       }
+      assert_true(got_g)
     }
 
-    let objs = sub_cli.take_received_objects()
     assert_true(objs.length() >= 3)
     assert_true(router.stats().routed_packets > 0UL)
 
@@ -321,10 +336,12 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
     }
 
     // Poll until all 3 nodes register into EtcdDirectory and complete one sync cycle!
-    for _w = 0; _w < 50 && kv_map.length() < 3; _w = _w + 1 {
+    let reg_deadline = @async.now() + 3_000L
+    while kv_map.length() < 3 && @async.now() < reg_deadline {
       @async.sleep(10)
     }
-    @async.sleep(220)
+    assert_true(kv_map.length() >= 3)
+    @async.sleep(300)
 
     let tr = mk_track([b"global", b"stage"], b"video")
     let kf_props = mk_kf_props()
@@ -336,17 +353,22 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
     )
     assert_true(pub1.wait_established())
     assert_true(pub1.publish_track(tr, 0UL))
-    for i = 0; i < 15 && pub1.pub_ok_count() == 0; i = i + 1 {
+    let pub_deadline = @async.now() + 2_000L
+    while pub1.pub_ok_count() == 0 && @async.now() < pub_deadline {
       pub1.pump_once(wait_ms=8)
     }
+    assert_eq(pub1.pub_ok_count(), 1)
     pub1.send_subgroup_object(0UL, 1UL, 0UL, kf_props[:], b"n1-g1"[:])
     pub1.pump_once(wait_ms=8)
 
     // Poll until Node 1's route reaches etcd and Node 2 & Node 3 sync it!
-    for _w = 0; _w < 50 && kv_map.length() < 4; _w = _w + 1 {
+    let rt_deadline = @async.now() + 3_000L
+    while kv_map.length() < 4 && @async.now() < rt_deadline {
+      pub1.pump_once(wait_ms=2)
       @async.sleep(10)
     }
-    @async.sleep(220)
+    assert_true(kv_map.length() >= 4)
+    @async.sleep(300)
 
     // Subscriber connects to Node 2 -> Node 2 pulls from Node 1 over Raw QUIC mTLS!
     let sub_n2 = @testkit.MoqtNetClient::connect(
@@ -355,18 +377,21 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
     )
     assert_true(sub_n2.wait_established())
     assert_true(sub_n2.subscribe_track(tr))
-    for i = 0; i < 35 && sub_n2.sub_ok_count() == 0; i = i + 1 {
-      sub_n2.pump_once(wait_ms=10)
+    let n2_sub_deadline = @async.now() + 4_000L
+    while sub_n2.sub_ok_count() == 0 && @async.now() < n2_sub_deadline {
+      pub1.pump_once(wait_ms=2)
+      sub_n2.pump_once(wait_ms=8)
     }
     assert_eq(sub_n2.sub_ok_count(), 1)
 
-    // Wait briefly for Node 2's outbound mTLS pull to establish, then push Group 2 on Node 1!
-    @async.sleep(80)
+    // Push Group 2 on Node 1 and keep pumping both `pub1` and `sub_n2` until delivered!
+    @async.sleep(50)
     pub1.send_subgroup_object(0UL, 2UL, 0UL, kf_props[:], b"n1-g2"[:])
-    pub1.pump_once(wait_ms=8)
     let n2_rx : Array[(UInt64, UInt64, Bytes)] = []
-    for i = 0; i < 30 && n2_rx.is_empty(); i = i + 1 {
-      sub_n2.pump_once(wait_ms=10)
+    let n2_rx_deadline = @async.now() + 4_000L
+    while n2_rx.is_empty() && @async.now() < n2_rx_deadline {
+      pub1.pump_once(wait_ms=2)
+      sub_n2.pump_once(wait_ms=8)
       let batch = sub_n2.take_received_objects()
       for b in batch {
         n2_rx.push(b)
@@ -403,7 +428,9 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
     assert_eq(dresp.code, 200)
 
     // Subscriber on Node 2 MUST receive `GOAWAY(new_session_uri == n3_uri)`!
-    for i = 0; i < 20 && sub_n2.goaway_uri() is None; i = i + 1 {
+    let ga_deadline = @async.now() + 3_000L
+    while sub_n2.goaway_uri() is None && @async.now() < ga_deadline {
+      pub1.pump_once(wait_ms=2)
       sub_n2.pump_once(wait_ms=8)
     }
     assert_eq(sub_n2.goaway_uri(), Some(n3_uri))
@@ -413,16 +440,20 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
     let sub_n3 = @testkit.MoqtNetClient::connect(n3_addr_str, infos[2].cert_der)
     assert_true(sub_n3.wait_established())
     assert_true(sub_n3.subscribe_track(tr))
-    for i = 0; i < 60 && sub_n3.sub_ok_count() == 0; i = i + 1 {
+    let n3_sub_deadline = @async.now() + 5_000L
+    while sub_n3.sub_ok_count() == 0 && @async.now() < n3_sub_deadline {
+      pub1.pump_once(wait_ms=2)
       sub_n3.pump_once(wait_ms=8)
     }
-    @async.sleep(80)
+    assert_eq(sub_n3.sub_ok_count(), 1)
+    @async.sleep(50)
     pub1.send_subgroup_object(0UL, 3UL, 0UL, kf_props[:], b"n1-g3-migrated"[:])
-    pub1.pump_once(wait_ms=8)
 
     let mut n3_got_g3 = false
-    for i = 0; i < 60 && !n3_got_g3; i = i + 1 {
-      sub_n3.pump_once(wait_ms=10)
+    let n3_rx_deadline = @async.now() + 5_000L
+    while !n3_got_g3 && @async.now() < n3_rx_deadline {
+      pub1.pump_once(wait_ms=2)
+      sub_n3.pump_once(wait_ms=8)
       for item in sub_n3.take_received_objects() {
         if item.0 == 3UL && item.2 == b"n1-g3-migrated" {
           n3_got_g3 = true
@@ -678,8 +709,10 @@ async test "regression: L2 and L3 cascade pulls reap cleanly to 0 when all downs
     )
     assert_true(sub2.wait_established())
     let sub_bsid = sub2.subscribe_track_with_params(tr, []).unwrap()
-    for k = 0; k < 35 && sub2.sub_ok_count() == 0; k = k + 1 {
-      sub2.pump_once(wait_ms=10)
+    let sub2_deadline = @async.now() + 4_000L
+    while sub2.sub_ok_count() == 0 && @async.now() < sub2_deadline {
+      pub1.pump_once(wait_ms=2)
+      sub2.pump_once(wait_ms=8)
     }
     assert_eq(sub2.sub_ok_count(), 1)
     assert_eq(rt2.active_cascade_pull_count(), 1)

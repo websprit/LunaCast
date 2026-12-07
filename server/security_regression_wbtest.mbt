@@ -326,3 +326,36 @@ test "Security P1: strict RFC 6454 Origin/Host, path traversal, binary RFC 6890 
   assert_false(is_valid_rfc6455_ws_key("short"))
   assert_false(is_valid_rfc6455_ws_key("not-valid-base64-16bytes!"))
 }
+
+///|
+test "Regression: congestion-paused subscriber retains cascade pull and single-track fallback avoids initial-RTT BWE deadlock" {
+  let rt = WorkerRuntime::new(
+    LunaCastConfig::default().with_overrides(allow_unauthenticated=true),
+  )
+  let pub_p = rt.relay.add_peer(is_internal=true).unwrap()
+  let sub_p = rt.relay.add_peer().unwrap()
+  let tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"global", b"stage"], },
+    name: b"video",
+  }
+  let tid = rt.relay.register_publisher(pub_p, tr, 1UL).unwrap()
+  assert_true(rt.relay.subscribe(sub_p, 10UL, tr) is @relay.Ok(..))
+  assert_true(rt.has_cascade_consumers(tr))
+
+  // Temporary SFU BWE congestion pause MUST NOT make `has_cascade_consumers` drop to false
+  // (otherwise `reap_idle_cascade_pulls` tears down the L2/L3 TrackHub permanently!).
+  assert_true(
+    rt.relay.set_subscription_congestion_paused(sub_p, 10UL, tid, true),
+  )
+  assert_eq(rt.relay.active_unpaused_subscribers(tr), 0)
+  assert_true(rt.has_cascade_consumers(tr))
+
+  // Unsubscribing cleanly drops consumer presence back to false so idle pulls still reap.
+  assert_true(rt.relay.unsubscribe(sub_p, 10UL))
+  assert_false(rt.has_cascade_consumers(tr))
+
+  // Fallback single-track base layer must stay below RFC 9002 initial-RTT BDP (~225-300 kbps).
+  let (_ag, layers) = rt.resolve_simulcast_demand_layers(tr)
+  assert_true(!layers.is_empty())
+  assert_true(layers[0].bitrate_bps <= 200_000L)
+}
