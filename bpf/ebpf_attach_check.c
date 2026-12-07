@@ -75,23 +75,25 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    struct bpf_program *prog = bpf_object__find_program_by_name(obj, "lunacast_reuseport_select");
-    struct bpf_map *sock_map = bpf_object__find_map_by_name(obj, "worker_socks");
-    struct bpf_map *cfg_map = bpf_object__find_map_by_name(obj, "cid_cfg_map");
+    struct bpf_program *prog = bpf_object__find_program_by_name(obj, "lunacast_select_worker");
+    struct bpf_map *sock_map = bpf_object__find_map_by_name(obj, "lunacast_worker_socks");
+    struct bpf_map *cfg_map = bpf_object__find_map_by_name(obj, "lunacast_cfg_map");
     if (!prog || !sock_map || !cfg_map) {
         fprintf(stderr, "ERROR: missing expected program/maps in %s\n", obj_path);
         bpf_object__close(obj);
         return 1;
     }
-    printf("BPF_ELF_SCHEMA_OK prog=lunacast_reuseport_select maps=worker_socks,cid_cfg_map\n");
+    printf("BPF_ELF_SCHEMA_OK prog=lunacast_select_worker maps=lunacast_worker_socks,lunacast_cfg_map\n");
 
-    if (bpf_object__load(obj) != 0) {
-        if (errno == EPERM || errno == EACCES) {
-            printf("BPF_KERNEL_LOAD_SKIPPED (unprivileged runner: %s)\n", strerror(errno));
+    int load_err = bpf_object__load(obj);
+    if (load_err != 0) {
+        int err = (load_err < 0) ? -load_err : errno;
+        if (err == EPERM || err == EACCES) {
+            printf("BPF_KERNEL_LOAD_SKIPPED (unprivileged runner: %s)\n", strerror(err));
             bpf_object__close(obj);
             return 0;
         }
-        fprintf(stderr, "ERROR: bpf_object__load failed: %s\n", strerror(errno));
+        fprintf(stderr, "ERROR: bpf_object__load failed: %s\n", strerror(err));
         bpf_object__close(obj);
         return 1;
     }
