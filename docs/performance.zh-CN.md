@@ -1,0 +1,108 @@
+# LunaCast 性能特性与基准测试报告
+
+[English](./performance.md) | 简体中文
+
+本文档汇总 LunaCast 在微基准测试、单核加密 UDP 传输、多进程 Kubernetes 集群以及真实浏览器多方视频会议压测下的实测性能数据，并说明关键性能优化架构与生产调优建议。
+
+---
+
+## 1. 核心性能指标总览（Apple M4 Pro，`--release`）
+
+| 性能指标 | 实测结果 | 架构门禁 | 数据来源 |
+| :--- | :--- | :--- | :--- |
+| 1 推 100（4 KiB LOC）扇出延迟 | **P50 `52.3 us` / P99 `116.6 us`**（`55.8 Gbps` 逻辑切片扇出） | `< 1 ms` | `bench/phase4_relay_bench` |
+| 稳态 Subgroup 转发堆分配 | **`0` 次 `moonbit_malloc`** | `0` | `bench/phase4_relay_bench` |
+| 单连接常驻内存 | **`5.87 KiB`**（L4）/ **`16.32 KiB`**（Sans-I/O）/ **`59.84 KiB`**（真实 UDP QUIC） | `< 64 KiB` | `bench/phase4_relay_bench` |
+| 单核加密 UDP 回环吞吐 | **中位数 `358.2 Mbps` / 峰值 `392.0 Mbps`**（`ChaCha20-Poly1305` `1.12 Gbps`） | `>= 350 Mbps` | `bench/phase2_udp_bench` |
+| 零宿主导入 `wasm-gc` SDK 体积 | **`241,558 B`（约 236 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 | `scripts/build_web_wasm.sh` |
+| 4-Worker K8s Pod 总内存（空载 / 6 人满载 + 1080p 屏） | **空载 `33.0 MiB` / 满载 `42.1 MiB`**（Supervisor + 4 Workers 共 5 进程） | 有界收敛 | OrbStack K8s 实测 |
+| 浏览器主线程开销（6 人满载 + 1080p 屏） | **音频节点 `0/s`**、**长任务 `0` 次**、**堆增长 `2.0–2.9 MB`** | 60 Hz 流畅 UI | Headless Chrome Profiler |
+| 开发门户 `/api/token` HS256 签发延迟 | **`~1.0 ms/req`**（进程内签发，较 fork 子进程 `~8.0 ms/req` 提速 ~8×） | `< 2 ms/req` | `examples/meeting_dev_server.py` |
+
+---
+
+## 2. 微基准与传输层表现
+
+### 2.1 传输与加密吞吐
+- **TLS 1.3 加密套件优先策略**：默认优先协商 `ChaCha20-Poly1305`（`bench/phase1_probe` 双工 `1.12 Gbps`、全栈 QUIC/TLS `671 Mbps`），在缺乏硬件 AES-NI 指令集的 ARM/虚拟化节点上同样保持高吞吐与稳定延迟。
+- **单核加密 UDP 下行**：运行 `scripts/bench_phase2_udp.sh` 实测单 Worker 核端到端加密 UDP 回环**中位数 `358.2 Mbps`、峰值 `392.0 Mbps`**。
+
+### 2.2 Relay 扇出与确定性内存封顶
+- **零堆分配转发热路径**：Subgroup 转发全程采用 `#valtype` 栈值描述符（`FastObjectRef`）、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传，稳态转发 **`0` 次 `moonbit_malloc`**，1 推 100（4 KiB）扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**。
+- **三层内存硬上限**：
+  - 单连接 `PeerPacer` 发送队列硬上限：**`128 KiB`**（拥塞时按优先级丢弃非关键帧，音频轨独立保活不参与视频丢弃）。
+  - 单连接 WS `QMUX-v1` 在途写水位硬上限：**`64 KiB`**，配备独立有界 TX 写协程与真实写完成背压反馈。
+  - 单 Worker `TrackCache` 硬上限：**`64 MiB`**，$O(1)$ LRU + TTL 淘汰；音频轨自动使用 `CachePolicy::Disabled`，零缓存占用。
+
+---
+
+## 3. 多进程 K8s + 6 实例真实 Chrome 视频会议满载压测
+
+测试环境：本机 OrbStack Linux Kubernetes 部署的 **4-Worker Pod**（`--role=standalone --workers=4 --dispatch=pure --high-throughput --ws-listen=0.0.0.0:18443` 开启原生 TLS），同时拉起 **6 个真实 Headless Chrome 实例**（4 路 WebTransport + 2 路 WSS `QMUX-v1`）并发发布摄像头 Simulcast + Opus 48 kHz 音频 + `1080p` 屏幕共享，并叠加高频退房重进（churn）与 Worker 强杀自愈测试：
+
+| 压测场景 / 观测项 | 实测结果 |
+| :--- | :--- |
+| 6 人并发加入 4-Worker 房间（含跨核 L2 级联） | **`1,464 – 1,561 ms`** |
+| 6 人音视频 + 1080p 屏幕共享满载持续 6 秒 | **6/6 全部存活（100%）**、`0` 断连、`0` 协议错误 |
+| 高频退房重进（`u3` WT + `u6` WS 连续 2 轮 churn） | **`100%` 稳定存活**，全部 5 个远端参会者无丢失 |
+| K8s Pod 空载 RSS（Supervisor + 4 Workers） | Supervisor `6.1 MB`、Worker-0 `7.0 MB`、Worker 1–3 各 `6.6 MB`（**合计 ~33 MB**） |
+| K8s Pod 6 人满载 + 1080p 屏 RSS | Supervisor `6.1 MB`、Worker-0 `12.5 MB`、Worker 1–3 各 `7.7–7.9 MB`（**合计 ~42 MB**） |
+| 全员退房 4.2 秒后资源回收 | `active_peers = 0`、`active_tracks = 0`、`cascade_active_pulls = 0`、`cache_bytes_used = 0` |
+| 浏览器音频节点创建率（`u1` WT / `u5` WS） | **`0` 个 `AudioBufferSourceNode`/s**（常驻 `AudioWorkletNode` 环形缓冲） |
+| 浏览器主线程长任务（> 50 ms） | **`0` 次**（`longTaskMaxMs = 0`） |
+| 浏览器 JS 堆内存增量（满载 7.5 秒） | **`+2.02 MB` 至 `+2.94 MB`** |
+| Worker 进程崩溃自愈（`kill -9 worker-2`） | Supervisor **`< 1.5s`** 自动拉起新 Worker，存活 WT/WS 会话不中断 |
+
+---
+
+## 4. 核心性能优化架构
+
+### 4.1 服务端与 SFU 热路径
+1. **无共享多进程 CID 单端口分流**：UDP 报文依据 8 字节 `SplitMix64` 两级 Connection ID 直接路由至归属 Worker（纯 MoonBit `--dispatch=pure` 或 Linux 内核 eBPF `SO_REUSEPORT` `bpf/cid_reuseport.c`），媒体热路径零跨进程锁竞争。
+2. **跨核级联与 WS 扇出即时唤醒**：L2 Loopback TCP（`32 B` 帧头）、L3 Raw QUIC mTLS 级联与 WS `QMUX-v1` 写入扇出后立即触发 `kick_quic_tx`，消除依赖 10 ms 定时轮询带来的 0–10 ms 转发抖动。
+3. **SFU $O(1)$ 索引优化**：
+   - 音频热路径通过 `audio_speaker_tid_cache` $O(1)$ 定位发言人，避免每包线性遍历房间成员。
+   - 命名空间轨查询采用 `ns_tracks` $O(1)$ 索引替代全量轨表扫描。
+   - 主讲人提权通过 `linked_videos` 覆盖多路 Simulcast 档位。
+4. **WebSocket `QMUX-v1` 背压解耦**：每条 WS 连接独立运行 `64 KiB` 有界 TX 协程并采用单次分配组帧（`encode_qmux_stream_parts`），仅在底层真实写完后回调 `on_peer_stream_acked` 并基于 EWMA 估算带宽输入 SFU BWE。
+5. **QUIC 流延迟释放保护**：双向/单向流关闭后延迟 2 秒（且等待发送缓冲排空，上限 64 条 FIFO 兜底）再执行 `sess.release(sid)`，避免高频进退房期间网络在途的迟到 `MAX_STREAM_DATA`/`STOP_SENDING` 帧触发 `STREAM_STATE_ERROR`。
+
+### 4.2 浏览器与 Wasm-GC 客户端
+1. **控制面与数据面分离（零拷贝 Wasm 路径）**：
+   - **发送端（TX）**：仅约 20 字节的 MOQT Subgroup / LOC 头由 `lunacast_wasm.wasm` 编码；H.264/H.265/Opus 媒体载荷直接从 JS `Uint8Array` 写入 WebTransport / WS，并按 `sendOrder` 赋予优先级（音频 > 关键帧 > 普通帧）。
+   - **接收端（RX）**：已确认媒体轨的 Subgroup 流在 JS 侧通过 `.subarray()` 零拷贝剥离载荷，仅将约 16 字节 LOC 属性头传入 Wasm 驱动 `SlewClock`。
+2. **常驻 `AudioWorkletNode` 环形抖动缓冲**：以单实例 `AudioWorklet`（`web/audio_ring_worklet.js`）替代每帧新建 `AudioBufferSourceNode`（优化前约 `28.5/s`），消除 GC 抖动与音频卡顿。
+3. **UI 与采集开销控制**：
+   - 统计面板 DOM 刷新节流至 `250 ms`。
+   - 桌面端摄像头（`rotation === 0 && !flip`）保持 `VideoFrame` 零拷贝直送 `VideoEncoder`；仅在移动端竖屏旋转帧时复用单个 `OffscreenCanvas` 烘焙正向像素。
+
+---
+
+## 5. 生产调优与容量规划建议
+
+1. **Kubernetes 严禁配置 `limits.cpu`**：只设置 `requests.cpu`。Linux CFS 配额节流会造成周期性毫秒级停顿，直接放大 QUIC 发包抖动与丢包。
+2. **Linux / Kubernetes 启用 `hostNetwork: true`**：绕过 `iptables` / `IPVS` conntrack 连接跟踪瓶颈与 NAT 转发损耗。
+3. **内核 UDP 缓冲区调优**：高并发部署前应用 [`deploy/systemd/99-lunacast-udp.conf`](../deploy/systemd/99-lunacast-udp.conf)（将 `rmem_max` / `wmem_max` 调至 16 MiB）。
+4. **Worker 数量配置**：将 `--workers` 设为独占物理 CPU 核数（如 `4` 或 `8`），开启 `--high-throughput`；Linux 5.10+ 生产节点可启用 `--dispatch=ebpf` 获得内核态 `SO_REUSEPORT` 路由。
+5. **管理面与对外 WSS 物理隔离**：将 `--admin-http` 严格绑定 `127.0.0.1:8080`，对外浏览器降级流量走 `--ws-listen=0.0.0.0:8443` 配合 `--tls-cert-file` / `--tls-key-file`。
+
+---
+
+## 6. 复现全部基准测试
+
+```bash
+# 1. 单核加密 UDP 回环吞吐基准
+./scripts/bench_phase2_udp.sh
+
+# 2. Relay 1 推 100 扇出延迟、0 堆分配校验与单连接内存基准
+./scripts/bench_phase4_relay.sh
+
+# 3. 多进程集群级联与端口迁移基准
+./scripts/bench_phase5_cluster.sh
+
+# 4. 无头 Chrome WebTransport + WSS 会议 E2E 验证
+./examples/04_browser_meeting_demo.sh --e2e
+
+# 5. 构建并查看 Wasm-GC SDK 体积
+./scripts/build_web_wasm.sh
+```

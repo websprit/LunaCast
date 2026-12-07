@@ -95,7 +95,9 @@ See [docs/architecture.md](./docs/architecture.md) for the complete `v0.1.0` eng
 | Steady-State Subgroup Forwarding Heap Allocs | **`0` `moonbit_malloc` calls** (`#valtype` + scratch ring) | `0` |
 | Resident Memory per Live Connection | **`5.87 KiB`** (L4) / **`16.32 KiB`** (Sans-I/O) / **`59.84 KiB`** (Live UDP QUIC) | `< 64 KiB` |
 | Single-Core Encrypted UDP Loopback | **Median `358.2 Mbps` / Max `392.0 Mbps`** (`ChaCha20-Poly1305` `1.12 Gbps`) | `>= 350 Mbps` |
-| Zero-Import `wasm-gc` Browser SDK Binary | **`237,408 B` (~232 KiB)** (`web/lunacast_wasm.wasm`) | Zero host imports |
+| Zero-Import `wasm-gc` Browser SDK Binary | **`241,558 B` (~236 KiB)** (`web/lunacast_wasm.wasm`) | Zero host imports |
+
+> See [docs/performance.md](./docs/performance.md) for the full benchmark breakdown, 4-worker Kubernetes + 6-Chrome meeting stress results, optimization architecture, and production tuning guide.
 
 ---
 
