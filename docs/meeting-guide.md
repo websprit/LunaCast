@@ -72,7 +72,7 @@ What this script does automatically:
 2. Generates ephemeral secrets in memory (no plaintext secrets on CLI) and starts `lunacast` listening on `0.0.0.0:4433/udp` (QUIC/WebTransport) with `admin-http` strictly bound to `127.0.0.1:8080`.
 3. Starts `examples/meeting_dev_server.py` over HTTPS on `0.0.0.0:8090` using `mkcert` (if installed) or an auto-generated OpenSSL SAN certificate covering `127.0.0.1`, `localhost`, and all detected LAN IPs.
 
-If `127.0.0.1:8080` is already in use (for example by OrbStack or another local service), override the ports via environment variables:
+If `127.0.0.1:8080` is already in use by another local service, override the ports via environment variables:
 
 ```bash
 ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo.sh

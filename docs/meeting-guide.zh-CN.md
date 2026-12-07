@@ -72,7 +72,7 @@ LunaCast 会议系统由纯 MoonBit 多进程 SFU 服务端（`cmd/lunacast`）�
 2. 在内存中生成临时密钥（绝不通过 CLI 明文传参），启动 `lunacast` 监听 `0.0.0.0:4433/udp`（QUIC/WebTransport），并将 `admin-http` 严格绑定在 `127.0.0.1:8080`。
 3. 启动 `examples/meeting_dev_server.py` 监听 `0.0.0.0:8090`（HTTPS），自动选用 `mkcert` 或自动生成覆盖 `127.0.0.1`、`localhost` 与所有本机局域网 IP 的 SAN 自签名证书。
 
-如果本机 `127.0.0.1:8080` 已被占用（例如 OrbStack 或其他服务），可通过环境变量覆盖端口：
+如果本机 `127.0.0.1:8080` 已被其他服务占用，可通过环境变量覆盖端口：
 
 ```bash
 ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo.sh

@@ -13,7 +13,7 @@ English | [简体中文](./README.zh-CN.md)
 ## Why LunaCast?
 
 - **Built for MoQ, Free of Legacy WebRTC Baggage**: Traditional WebRTC SFUs carry five layers of historical complexity (`SDP + ICE + DTLS + SRTP + SCTP`). LunaCast unifies real-time media pub/sub directly over **QUIC**, **WebTransport over HTTP/3** (`draft-ietf-webtrans-http3-17`), and **WebSocket `QMUX-v1`** fallback using IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**.
-- **One Core, Dual Targets (Native + Wasm-GC)**: Wire codecs, session state machines, LOC fast metadata scanners, MSF catalog aggregators, and SFU schedulers are 100% Sans-I/O MoonBit. The exact same protocol core powers both the **native multi-worker server** and a **~236 KiB zero-host-import `wasm-gc` browser SDK** (`web/lunacast_wasm.wasm`).
+- **One Core, Dual Targets (Native + Wasm-GC)**: Wire codecs, session state machines, LOC fast metadata scanners, MSF catalog aggregators, and SFU schedulers are 100% Sans-I/O MoonBit. The exact same protocol core powers both the **native multi-worker server** and a **~237 KiB zero-host-import `wasm-gc` browser SDK** (`web/lunacast_wasm.wasm`).
 - **Zero-Allocation Hot Path & Bounded Memory**: Media forwarding uses `#valtype` descriptors, `SlotMap` $O(1)$ array indexing, and read-only `BytesView` slice pass-through (**0 steady-state `moonbit_malloc` calls** on Subgroup forwarding, **P50 `52.3 us` / P99 `116.6 us`** 1-to-100 fan-out latency, **`~59.8 KiB / live QUIC conn`**).
 - **E2EE-Compatible Conferencing Intelligence**: Extracts RFC 6464 audio levels and RFC 9626 video frame markings from `LOC` public/immutable properties (`0x0B`) without decrypting media payloads — driving dominant-speaker video priority boosts, MOQT `REQUEST_UPDATE` Dynacast, and atomic cross-track `altGroup` Simulcast cutovers.
 
@@ -109,11 +109,11 @@ See [docs/architecture.md](./docs/architecture.md) for the complete `v0.1.0` eng
 
 | Metric | Measured Result | Gate |
 | --- | --- | --- |
-| 1-to-100 LOC 4 KiB Fan-Out Latency | **P50 `52.3 us` / P99 `116.6 us`** (`55.8 Gbps` slice fan-out) | `< 1 ms` |
-| Steady-State Subgroup Forwarding Heap Allocs | **`0` `moonbit_malloc` calls** (`#valtype` + scratch ring) | `0` |
-| Resident Memory per Live Connection | **`5.87 KiB`** (L4) / **`16.32 KiB`** (Sans-I/O) / **`59.84 KiB`** (Live UDP QUIC) | `< 64 KiB` |
-| Single-Core Encrypted UDP Loopback | **Median `358.2 Mbps` / Max `392.0 Mbps`** (`ChaCha20-Poly1305` `1.12 Gbps`) | `>= 350 Mbps` |
-| Zero-Import `wasm-gc` Browser SDK Binary | **`242,298 B` (~237 KiB)** (`web/lunacast_wasm.wasm`) | Zero host imports |
+| 1-to-100 LOC 4 KiB Fan-Out Latency<br><sub>LOC is the MOQT media framing format; 55.8 Gbps is logical zero-copy slice fan-out across 100 receivers, not NIC wire rate</sub> | **P50 `52.3 us` / P99 `116.6 us`** (`55.8 Gbps` slice fan-out) | `< 1 ms` |
+| Steady-State Subgroup Forwarding Heap Allocs<br><sub>Subgroup is a MOQT unidirectional stream unit; zero heap allocations on forwarding avoids GC pauses and tail jitter</sub> | **`0` `moonbit_malloc` calls** (`#valtype` + scratch ring) | `0` |
+| Resident Memory per Live Connection<br><sub>Three scopes: Relay routing only (L4) / with MOQT+H3 state machines (Sans-I/O) / full live QUIC+TLS stack</sub> | **`5.87 KiB`** (L4) / **`16.32 KiB`** (Sans-I/O) / **`59.84 KiB`** (Live UDP QUIC) | `< 64 KiB` |
+| Single-Core Encrypted UDP Loopback<br><sub>358.2 Mbps is end-to-end single-core UDP+QUIC+WebTransport loopback; 1.12 Gbps is raw ChaCha20 cipher microbenchmark</sub> | **Median `358.2 Mbps` / Max `392.0 Mbps`** (`ChaCha20-Poly1305` `1.12 Gbps`) | `>= 350 Mbps` |
+| Zero-Import `wasm-gc` Browser SDK Binary<br><sub>Requires no external JS runtime or bundler; browsers instantiate it directly via the native WebAssembly API</sub> | **`242,298 B` (~237 KiB)** (`web/lunacast_wasm.wasm`) | Zero host imports |
 
 > See [docs/performance.md](./docs/performance.md) for the full benchmark breakdown, 4-worker Kubernetes + 6-Chrome meeting stress results, optimization architecture, and production tuning guide.
 

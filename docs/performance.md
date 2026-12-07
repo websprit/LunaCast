@@ -10,14 +10,14 @@ This document summarizes LunaCast's measured performance across microbenchmarks,
 
 | Metric | Measured Result | Target / Gate | Source |
 | :--- | :--- | :--- | :--- |
-| 1-to-100 LOC 4 KiB Fan-Out Latency | **P50 `52.3 us` / P99 `116.6 us`** (`55.8 Gbps` slice fan-out) | `< 1 ms` | `bench/phase4_relay_bench` |
-| Steady-State Subgroup Forwarding Heap Allocs | **`0` `moonbit_malloc` calls** | `0` | `bench/phase4_relay_bench` |
-| Resident Memory per Live Connection | **`5.87 KiB`** (L4) / **`16.32 KiB`** (Sans-I/O) / **`59.84 KiB`** (Live UDP QUIC) | `< 64 KiB` | `bench/phase4_relay_bench` |
-| Single-Core Encrypted UDP Loopback | **Median `358.2 Mbps` / Max `392.0 Mbps`** (`ChaCha20-Poly1305` `1.12 Gbps`) | `>= 350 Mbps` | `bench/phase2_udp_bench` |
-| Zero-Import `wasm-gc` Browser SDK Binary | **`241,558 B` (~236 KiB)** (`web/lunacast_wasm.wasm`) | Zero host imports | `scripts/build_web_wasm.sh` |
-| 4-Worker K8s Pod Memory (Idle / 6-Party + 1080p Screen) | **Idle `33.0 MiB` total / Load `42.1 MiB` total** across 5 processes | Bounded | OrbStack K8s stress probe |
-| Browser Main-Thread Overhead (6-Party + 1080p Screen) | **`0` audio nodes/s**, **`0` long tasks**, **`2.0–2.9 MB` heap delta** | Smooth 60 Hz UI | Headless Chrome profiler |
-| Dev Portal `/api/token` HS256 Mint Latency | **`~1.0 ms/req`** (in-process HS256, down from `~8.0 ms/req`) | `< 2 ms/req` | `examples/meeting_dev_server.py` |
+| 1-to-100 LOC 4 KiB Fan-Out Latency<br><sub>LOC is the MOQT media framing format; 55.8 Gbps is logical zero-copy slice fan-out across 100 receivers, not NIC wire rate</sub> | **P50 `52.3 us` / P99 `116.6 us`** (`55.8 Gbps` slice fan-out) | `< 1 ms` | `bench/phase4_relay_bench` |
+| Steady-State Subgroup Forwarding Heap Allocs<br><sub>Subgroup is a MOQT unidirectional stream unit; zero heap allocations on forwarding avoids GC pauses and tail jitter</sub> | **`0` `moonbit_malloc` calls** | `0` | `bench/phase4_relay_bench` |
+| Resident Memory per Live Connection<br><sub>Three scopes: Relay routing only (L4) / with MOQT+H3 state machines (Sans-I/O) / full live QUIC+TLS stack</sub> | **`5.87 KiB`** (L4) / **`16.32 KiB`** (Sans-I/O) / **`59.84 KiB`** (Live UDP QUIC) | `< 64 KiB` | `bench/phase4_relay_bench` |
+| Single-Core Encrypted UDP Loopback<br><sub>358.2 Mbps is end-to-end single-core UDP+QUIC+WebTransport loopback; 1.12 Gbps is raw ChaCha20 cipher microbenchmark</sub> | **Median `358.2 Mbps` / Max `392.0 Mbps`** (`ChaCha20-Poly1305` `1.12 Gbps`) | `>= 350 Mbps` | `bench/phase2_udp_bench` |
+| Zero-Import `wasm-gc` Browser SDK Binary<br><sub>Requires no external JS runtime or bundler; browsers instantiate it directly via the native WebAssembly API</sub> | **`242,298 B` (~237 KiB)** (`web/lunacast_wasm.wasm`) | Zero host imports | `scripts/build_web_wasm.sh` |
+| 4-Worker K8s Pod Memory (Idle / 6-Party + 1080p Screen)<br><sub>Combined OS resident memory (RSS) across 1 Supervisor + 4 Worker processes</sub> | **Idle `33.0 MiB` total / Load `42.1 MiB` total** across 5 processes | Bounded | K8s stress probe |
+| Browser Main-Thread Overhead (6-Party + 1080p Screen)<br><sub>Audio plays via one persistent AudioWorklet ring buffer (not muted) instead of per-frame nodes; long tasks follow W3C >50 ms jank threshold</sub> | **`0` transient `AudioBufferSourceNode`/s**, **`0` long tasks (>50 ms)**, **`2.0–2.9 MB` heap delta** | Smooth 60 Hz UI | Headless Chrome profiler |
+| Dev Portal `/api/token` HS256 Mint Latency<br><sub>Signs HS256 JWTs directly in-process instead of spawning a CLI subprocess per request</sub> | **`~1.0 ms/req`** (in-process HS256, down from `~8.0 ms/req`) | `< 2 ms/req` | `examples/meeting_dev_server.py` |
 
 ---
 
@@ -38,20 +38,20 @@ This document summarizes LunaCast's measured performance across microbenchmarks,
 
 ## 3. Multi-Worker K8s + 6-Tab Chrome Video Meeting Stress Results
 
-Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --dispatch=pure --high-throughput --ws-listen=0.0.0.0:18443` with native TLS) running on OrbStack Kubernetes, driven by **6 concurrent real Headless Chrome instances** (4 WebTransport + 2 WSS `QMUX-v1`) publishing camera Simulcast + Opus 48 kHz audio + `1080p` screen share simultaneously:
+Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --dispatch=pure --high-throughput --ws-listen=0.0.0.0:18443` with native TLS) running on Kubernetes, driven by **6 concurrent real Headless Chrome instances** (4 WebTransport + 2 WSS `QMUX-v1`) publishing camera Simulcast + Opus 48 kHz audio + `1080p` screen share simultaneously:
 
 | Stress Scenario / Metric | Measured Result |
 | :--- | :--- |
 | 6-Party Sequential Join Time (4-Worker Cross-Worker L2 Cascade) | **`1,464 – 1,561 ms` total** (**`~245 – 260 ms`** avg per client, cold Wasm + auth + handshake + publish) |
 | 6-Party + 1080p Screen Share Full Load (6s sustained) | **6/6 alive (100%)**, `0` disconnects, `0` protocol errors |
-| High-Frequency Leave/Rejoin Churn (`u3` WT + `u6` WS × 2 cycles) | **`100%` survival**, all 5 remote peers preserved |
+| High-Frequency Leave/Rejoin Churn (`u3` WT + `u6` WS × 2 cycles)<br><sub>Simulates repeated disconnect/rejoin cycles (WT = WebTransport, WS = WebSocket fallback)</sub> | **`100%` survival**, all 5 remote peers preserved |
 | K8s Pod RSS Baseline (Supervisor + 4 Workers) | Supervisor `6.1 MB`, Worker-0 `7.0 MB`, Workers 1–3 `6.6 MB` each (**~33 MB total**) |
 | K8s Pod RSS Under 6-Party + 1080p Screen Load | Supervisor `6.1 MB`, Worker-0 `12.5 MB`, Workers 1–3 `7.7–7.9 MB` each (**~42 MB total**) |
-| Post-Leave Reclamation (`4.2s` after all 6 leave) | `active_peers = 0`, `active_tracks = 0`, `cascade_active_pulls = 0`, `cache_bytes_used = 0` |
-| Browser Audio Scheduling Rate (`u1` WT / `u5` WS) | **`0` `AudioBufferSourceNode`/s** (persistent `AudioWorkletNode` ring buffer) |
-| Browser Main-Thread Long Tasks (> 50 ms) | **`0` long tasks** (`longTaskMaxMs = 0`) |
+| Post-Leave Reclamation (`4.2s` after all 6 leave)<br><sub>All peers, tracks, cross-worker cascade pulls, and track cache bytes drop to zero (no leaks)</sub> | `active_peers = 0`, `active_tracks = 0`, `cascade_active_pulls = 0`, `cache_bytes_used = 0` |
+| Browser Audio Scheduling Rate (`u1` WT / `u5` WS)<br><sub>Audio plays continuously through one persistent AudioWorkletNode instead of allocating transient nodes per 20 ms frame (~28.5/s before)</sub> | **`0` `AudioBufferSourceNode`/s** (persistent `AudioWorkletNode` ring buffer) |
+| Browser Main-Thread Long Tasks (> 50 ms)<br><sub>W3C Long Tasks metric: blocking the main thread >50 ms causes visible UI jank; 0 indicates smooth 60 Hz responsiveness</sub> | **`0` long tasks** (`longTaskMaxMs = 0`) |
 | Browser JS Heap Delta over 7.5s Load | **`+2.02 MB` to `+2.94 MB`** |
-| Worker Crash Resilience (`kill -9 worker-2`) | Auto-respawned by Supervisor in **`< 1.5s`**; surviving WT/WS sessions stay connected |
+| Worker Crash Resilience (`kill -9 worker-2`)<br><sub>Supervisor respawns a force-killed worker automatically while active sessions on surviving workers stay uninterrupted</sub> | Auto-respawned by Supervisor in **`< 1.5s`**; surviving WT/WS sessions stay connected |
 
 ---
 

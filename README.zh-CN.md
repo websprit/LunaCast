@@ -13,7 +13,7 @@
 ## 为什么做 LunaCast？
 
 - **原生面向 MoQ，摆脱传统 WebRTC 历史包袱**：传统 WebRTC SFU 背负 `SDP + ICE + DTLS + SRTP + SCTP` 五层历史复杂度；LunaCast 基于 IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**，直接将实时媒体发布/订阅统一在 **QUIC**、**WebTransport over HTTP/3**（`draft-ietf-webtrans-http3-17`）与 **WebSocket `QMUX-v1`** 多路复用降级通道之上。
-- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 236 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
+- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 237 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
 - **零堆分配热路径与确定性低内存**：媒体转发采用 `#valtype` 栈值描述符、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传——稳态 Subgroup 转发 **`0` 次 `moonbit_malloc`**，1 推 100 扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**，在线真实 UDP QUIC 全栈常驻内存仅 **`~59.8 KiB / conn`**。
 - **原生兼容端到端加密（E2EE）的会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人视频提权、MOQT `REQUEST_UPDATE` Dynacast 启停以及 `altGroup` 关键帧边界零黑屏跨轨切层。
 
@@ -109,11 +109,11 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 | 指标项 | 实测结果 | 架构门禁 |
 | --- | --- | --- |
-| 1 推 100 LOC 4 KiB 零拷贝扇出延迟 | **P50 `52.3 us` / P99 `116.6 us`**（扇出吞吐 `55.8 Gbps`） | `< 1 ms` |
-| 稳态 Subgroup 转发热路径堆分配 | **`0` 次 `moonbit_malloc`**（`#valtype` + 环形槽位复用） | `0` |
-| 单活跃连接常驻内存增量（OS RSS） | **`5.87 KiB`**（L4）/ **`16.32 KiB`**（Sans-I/O）/ **`59.84 KiB`**（真实 UDP QUIC） | `< 64 KiB` |
-| 单核加密 UDP 回环吞吐 | **中位 `358.2 Mbps` / 峰值 `392.0 Mbps`**（`ChaCha20-Poly1305` `1.12 Gbps`） | `>= 350 Mbps` |
-| 零宿主导入 `wasm-gc` 浏览器 SDK 体积 | **`242,298 B`（约 237 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 |
+| 1 推 100 LOC 4 KiB 零拷贝扇出延迟<br><sub>LOC 为 MOQT 媒体封装格式；55.8 Gbps 指 100 路只读内存切片的等效逻辑扇出吞吐，非物理网卡带宽</sub> | **P50 `52.3 us` / P99 `116.6 us`**（扇出吞吐 `55.8 Gbps`） | `< 1 ms` |
+| 稳态 Subgroup 转发热路径堆分配<br><sub>Subgroup 为 MOQT 单向媒体流单元；转发过程不触发堆内存分配，避免 GC 停顿与延迟毛刺</sub> | **`0` 次 `moonbit_malloc`**（`#valtype` + 环形槽位复用） | `0` |
+| 单活跃连接常驻内存增量（OS RSS）<br><sub>三档分别为：纯 Relay 路由层（L4）/ 含 MOQT+H3 协议状态机（Sans-I/O）/ 含完整 QUIC+TLS 真实网络栈</sub> | **`5.87 KiB`**（L4）/ **`16.32 KiB`**（Sans-I/O）/ **`59.84 KiB`**（真实 UDP QUIC） | `< 64 KiB` |
+| 单核加密 UDP 回环吞吐<br><sub>358.2 Mbps 为单核完整 UDP+QUIC+WebTransport 加密回环实测；1.12 Gbps 为纯 ChaCha20 加密算法微基准</sub> | **中位 `358.2 Mbps` / 峰值 `392.0 Mbps`**（`ChaCha20-Poly1305` `1.12 Gbps`） | `>= 350 Mbps` |
+| 零宿主导入 `wasm-gc` 浏览器 SDK 体积<br><sub>不依赖任何外部 JS 运行时或打包器，浏览器通过原生 WebAssembly API 即可直接实例化</sub> | **`242,298 B`（约 237 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 |
 
 > 完整微基准测试、4-Worker K8s + 6 实例 Chrome 视频会议压测数据、性能优化架构与生产调优建议见 [docs/performance.zh-CN.md](./docs/performance.zh-CN.md)。
 

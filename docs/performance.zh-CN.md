@@ -10,14 +10,14 @@
 
 | 性能指标 | 实测结果 | 架构门禁 | 数据来源 |
 | :--- | :--- | :--- | :--- |
-| 1 推 100（4 KiB LOC）扇出延迟 | **P50 `52.3 us` / P99 `116.6 us`**（`55.8 Gbps` 逻辑切片扇出） | `< 1 ms` | `bench/phase4_relay_bench` |
-| 稳态 Subgroup 转发堆分配 | **`0` 次 `moonbit_malloc`** | `0` | `bench/phase4_relay_bench` |
-| 单连接常驻内存 | **`5.87 KiB`**（L4）/ **`16.32 KiB`**（Sans-I/O）/ **`59.84 KiB`**（真实 UDP QUIC） | `< 64 KiB` | `bench/phase4_relay_bench` |
-| 单核加密 UDP 回环吞吐 | **中位数 `358.2 Mbps` / 峰值 `392.0 Mbps`**（`ChaCha20-Poly1305` `1.12 Gbps`） | `>= 350 Mbps` | `bench/phase2_udp_bench` |
-| 零宿主导入 `wasm-gc` SDK 体积 | **`241,558 B`（约 236 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 | `scripts/build_web_wasm.sh` |
-| 4-Worker K8s Pod 总内存（空载 / 6 人满载 + 1080p 屏） | **空载 `33.0 MiB` / 满载 `42.1 MiB`**（Supervisor + 4 Workers 共 5 进程） | 有界收敛 | OrbStack K8s 实测 |
-| 浏览器主线程开销（6 人满载 + 1080p 屏） | **音频节点 `0/s`**、**长任务 `0` 次**、**堆增长 `2.0–2.9 MB`** | 60 Hz 流畅 UI | Headless Chrome Profiler |
-| 开发门户 `/api/token` HS256 签发延迟 | **`~1.0 ms/req`**（进程内签发，较 fork 子进程 `~8.0 ms/req` 提速 ~8×） | `< 2 ms/req` | `examples/meeting_dev_server.py` |
+| 1 推 100（4 KiB LOC）扇出延迟<br><sub>LOC 为 MOQT 媒体封装格式；55.8 Gbps 指 100 路只读内存切片的等效逻辑扇出吞吐，非物理网卡带宽</sub> | **P50 `52.3 us` / P99 `116.6 us`**（`55.8 Gbps` 逻辑切片扇出） | `< 1 ms` | `bench/phase4_relay_bench` |
+| 稳态 Subgroup 转发堆分配<br><sub>Subgroup 为 MOQT 单向媒体流单元；转发过程不触发堆内存分配，避免 GC 停顿与延迟毛刺</sub> | **`0` 次 `moonbit_malloc`** | `0` | `bench/phase4_relay_bench` |
+| 单连接常驻内存<br><sub>三档分别为：纯 Relay 路由层（L4）/ 含 MOQT+H3 协议状态机（Sans-I/O）/ 含完整 QUIC+TLS 真实网络栈</sub> | **`5.87 KiB`**（L4）/ **`16.32 KiB`**（Sans-I/O）/ **`59.84 KiB`**（真实 UDP QUIC） | `< 64 KiB` | `bench/phase4_relay_bench` |
+| 单核加密 UDP 回环吞吐<br><sub>358.2 Mbps 为单核完整 UDP+QUIC+WebTransport 加密回环实测；1.12 Gbps 为纯 ChaCha20 加密算法微基准</sub> | **中位数 `358.2 Mbps` / 峰值 `392.0 Mbps`**（`ChaCha20-Poly1305` `1.12 Gbps`） | `>= 350 Mbps` | `bench/phase2_udp_bench` |
+| 零宿主导入 `wasm-gc` SDK 体积<br><sub>不依赖任何外部 JS 运行时或打包器，浏览器通过原生 WebAssembly API 即可直接实例化</sub> | **`242,298 B`（约 237 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 | `scripts/build_web_wasm.sh` |
+| 4-Worker K8s Pod 总内存（空载 / 6 人满载 + 1080p 屏）<br><sub>1 个 Supervisor + 4 个 Worker 共 5 个进程的操作系统常驻内存（RSS）总和</sub> | **空载 `33.0 MiB` / 满载 `42.1 MiB`**（Supervisor + 4 Workers 共 5 进程） | 有界收敛 | K8s 实测 |
+| 浏览器主线程开销（6 人满载 + 1080p 屏）<br><sub>常驻单个 AudioWorklet 环形缓冲播音（非无音频），不再每帧新建临时节点；长任务按 W3C >50 ms 卡顿标准统计</sub> | **临时音频节点创建 `0/s`**、**主线程长任务（>50 ms）`0` 次**、**堆增长 `2.0–2.9 MB`** | 60 Hz 流畅 UI | Headless Chrome Profiler |
+| 开发门户 `/api/token` HS256 签发延迟<br><sub>在 Python 进程内直接用 HMAC-SHA256 签名，替代每次请求 fork 外部 CLI 子进程</sub> | **`~1.0 ms/req`**（进程内签发，较 fork 子进程 `~8.0 ms/req` 提速 ~8×） | `< 2 ms/req` | `examples/meeting_dev_server.py` |
 
 ---
 
@@ -38,20 +38,20 @@
 
 ## 3. 多进程 K8s + 6 实例真实 Chrome 视频会议满载压测
 
-测试环境：本机 OrbStack Linux Kubernetes 部署的 **4-Worker Pod**（`--role=standalone --workers=4 --dispatch=pure --high-throughput --ws-listen=0.0.0.0:18443` 开启原生 TLS），同时拉起 **6 个真实 Headless Chrome 实例**（4 路 WebTransport + 2 路 WSS `QMUX-v1`）并发发布摄像头 Simulcast + Opus 48 kHz 音频 + `1080p` 屏幕共享，并叠加高频退房重进（churn）与 Worker 强杀自愈测试：
+测试环境：Linux Kubernetes 部署的 **4-Worker Pod**（`--role=standalone --workers=4 --dispatch=pure --high-throughput --ws-listen=0.0.0.0:18443` 开启原生 TLS），同时拉起 **6 个真实 Headless Chrome 实例**（4 路 WebTransport + 2 路 WSS `QMUX-v1`）并发发布摄像头 Simulcast + Opus 48 kHz 音频 + `1080p` 屏幕共享，并叠加高频退房重进（churn）与 Worker 强杀自愈测试：
 
 | 压测场景 / 观测项 | 实测结果 |
 | :--- | :--- |
 | 6 人串行依次加入 4-Worker 房间总耗时（含跨核 L2 级联） | **总计 `1,464 – 1,561 ms`**（**单人均值 `~245 – 260 ms`**，含 Wasm 冷启动 + 签票 + 握手 + 推流就绪） |
 | 6 人音视频 + 1080p 屏幕共享满载持续 6 秒 | **6/6 全部存活（100%）**、`0` 断连、`0` 协议错误 |
-| 高频退房重进（`u3` WT + `u6` WS 连续 2 轮 churn） | **`100%` 稳定存活**，全部 5 个远端参会者无丢失 |
+| 高频退房重进（`u3` WT + `u6` WS 连续 2 轮 churn）<br><sub>模拟真实会议中用户频繁断网重连或进退房（WT = WebTransport，WS = WebSocket 降级通道）</sub> | **`100%` 稳定存活**，全部 5 个远端参会者无丢失 |
 | K8s Pod 空载 RSS（Supervisor + 4 Workers） | Supervisor `6.1 MB`、Worker-0 `7.0 MB`、Worker 1–3 各 `6.6 MB`（**合计 ~33 MB**） |
 | K8s Pod 6 人满载 + 1080p 屏 RSS | Supervisor `6.1 MB`、Worker-0 `12.5 MB`、Worker 1–3 各 `7.7–7.9 MB`（**合计 ~42 MB**） |
-| 全员退房 4.2 秒后资源回收 | `active_peers = 0`、`active_tracks = 0`、`cascade_active_pulls = 0`、`cache_bytes_used = 0` |
-| 浏览器音频节点创建率（`u1` WT / `u5` WS） | **`0` 个 `AudioBufferSourceNode`/s**（常驻 `AudioWorkletNode` 环形缓冲） |
-| 浏览器主线程长任务（> 50 ms） | **`0` 次**（`longTaskMaxMs = 0`） |
+| 全员退房 4.2 秒后资源回收<br><sub>活跃连接、媒体轨、跨 Worker 级联拉流与轨道缓存均归零，验证无内存与句柄泄漏</sub> | `active_peers = 0`、`active_tracks = 0`、`cascade_active_pulls = 0`、`cache_bytes_used = 0` |
+| 浏览器音频节点创建率（`u1` WT / `u5` WS）<br><sub>音频通过常驻 AudioWorkletNode 持续播放，不再每 20 ms 音频帧新建/销毁临时节点（优化前约 28.5 个/秒）</sub> | **`0` 个 `AudioBufferSourceNode`/s**（常驻 `AudioWorkletNode` 环形缓冲） |
+| 浏览器主线程长任务（> 50 ms）<br><sub>W3C Long Tasks 指标：单次阻塞主线程超 50 ms 会导致页面掉帧卡顿，0 次代表交互全程跟手</sub> | **`0` 次**（`longTaskMaxMs = 0`） |
 | 浏览器 JS 堆内存增量（满载 7.5 秒） | **`+2.02 MB` 至 `+2.94 MB`** |
-| Worker 进程崩溃自愈（`kill -9 worker-2`） | Supervisor **`< 1.5s`** 自动拉起新 Worker，存活 WT/WS 会话不中断 |
+| Worker 进程崩溃自愈（`kill -9 worker-2`）<br><sub>强杀单个媒体 Worker 后由监管进程自动重启补位，其余 Worker 上的在线会议流不受影响</sub> | Supervisor **`< 1.5s`** 自动拉起新 Worker，存活 WT/WS 会话不中断 |
 
 ---
 
