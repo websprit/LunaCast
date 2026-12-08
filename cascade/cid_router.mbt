@@ -4,19 +4,31 @@
 /// - Decodes LunaCast's 8-byte two-level routing CID (`cid`) on every short-header and
 ///   routed long-header packet so client IP / source-port NAT migrations **always** hit the exact
 ///   owning `worker_slot` with **0 connection drops** and **0 sibling crash blast radius**.
-/// - Steers unrouted `Initial` / `0-RTT` packets via a bounded 512-slot source-affinity ring
-///   across healthy workers, halting new `Initial` intake immediately when `draining == true`
-///   while continuing to forward existing `Routed` sessions cleanly during `GOAWAY` drain.
+/// - Steers unrouted `Initial` / `0-RTT` packets via a bounded 4096-slot 8-way TTL source-affinity
+///   table across healthy workers (never overwriting active in-flight handshakes, falling back to
+///   stateless consistent source hashing under flood saturation), halting new `Initial` intake
+///   immediately when `draining == true` while continuing to forward existing `Routed` sessions
+///   cleanly during `GOAWAY` drain.
 /// - Preserves the unified external server UDP source port on return traffic via the 10-byte
 ///   `encode_udp_proxy_envelope` channel.
 
 ///|
-let affinity_ring_cap : Int32 = 512
+let affinity_ring_cap : Int32 = 4096
+
+///|
+let affinity_ring_mask : Int32 = 4095
+
+///|
+let affinity_probe_ways : Int32 = 8
+
+///|
+let initial_affinity_ttl_ms : UInt64 = 15_000UL
 
 ///|
 priv struct InitialAffinitySlot {
   addr : @socket.Addr?
   worker_slot : Byte
+  expires_ms : UInt64
 }
 
 ///|
@@ -54,6 +66,7 @@ pub struct PureCidRouter {
   priv worker_alive : FixedArray[Bool]
   priv worker_load : FixedArray[Int32]
   priv affinity : FixedArray[InitialAffinitySlot]
+  priv clock : @driver.MonotonicClock
   priv mut rr_cursor : Int32
   priv mut draining : Bool
   priv stats : CidRouterStats
@@ -74,6 +87,7 @@ pub fn PureCidRouter::new(
   let aff = FixedArray::makei(affinity_ring_cap, _ => {
     addr: None,
     worker_slot: b'\x00',
+    expires_ms: 0UL,
   })
   {
     local_node,
@@ -84,6 +98,7 @@ pub fn PureCidRouter::new(
     worker_alive: alive,
     worker_load: load,
     affinity: aff,
+    clock: @driver.MonotonicClock::start(),
     rr_cursor: 0,
     draining: false,
     stats: CidRouterStats::new(),
@@ -178,64 +193,87 @@ fn PureCidRouter::pick_healthy_worker(self : PureCidRouter) -> Int32 {
 }
 
 ///|
-fn splitmix64(x : UInt64) -> UInt64 {
-  let mut z = x + 0x9E37_79B9_7F4A_7C15UL
-  z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9UL
-  z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBUL
-  z ^ (z >> 31)
-}
-
-///|
-fn hash_client_addr_slot(from : @socket.Addr) -> Int32 {
-  let key = if from.is_ipv6() {
-    let s = from.to_string()
-    let mut h = 0xCBF2_9CE4_8422_2325UL
-    for i = 0; i < s.length(); i = i + 1 {
-      h = (h ^ s.code_unit_at(i).to_uint64()) * 0x100_0000_01B3UL
+fn PureCidRouter::pick_consistent_healthy_worker(
+  self : PureCidRouter,
+  addr_hash : UInt64,
+) -> Int32 {
+  let n = self.worker_addrs.length()
+  let mut alive_cnt = 0
+  for i = 0; i < n; i = i + 1 {
+    if self.worker_alive[i] {
+      alive_cnt += 1
     }
-    splitmix64(h)
-  } else {
-    splitmix64(
-      (from.ip().to_uint64() << 16) | (from.port().to_uint64() & 0xFFFFUL),
-    )
   }
-  (key & 511UL).to_int()
+  if alive_cnt == 0 {
+    return -1
+  }
+  let target_ord = (addr_hash % alive_cnt.to_uint64()).to_int()
+  let mut seen = 0
+  for i = 0; i < n; i = i + 1 {
+    if self.worker_alive[i] {
+      if seen == target_ord {
+        return i
+      }
+      seen += 1
+    }
+  }
+  -1
 }
 
 ///|
-/// O(1) SplitMix64 4-way probed client-address affinity cache (eliminates 512-slot linear scan).
+/// O(1) zero-allocation 8-way probed TTL client-address affinity table:
+/// - Evicts expired (`now_ms >= expires_ms`) or dead-worker entries automatically.
+/// - Never overwrites live in-flight handshake entries when all 8 ways are active; falls back to
+///   stateless consistent hashing across healthy workers so both existing and overflow handshakes
+///   preserve deterministic worker stickiness.
 fn PureCidRouter::lookup_or_assign_initial(
   self : PureCidRouter,
   from : @socket.Addr,
+  now_ms : UInt64,
 ) -> Int32 {
-  let base = hash_client_addr_slot(from)
-  let mut empty_or_stale = -1
-  for probe = 0; probe < 4; probe = probe + 1 {
-    let pos = (base + probe) & 511
+  let addr_hash = @driver.addr_hash64(from)
+  let base = (addr_hash & affinity_ring_mask.to_uint64()).to_int()
+  let next_exp = now_ms + initial_affinity_ttl_ms
+  let mut reclaim_pos = -1
+  for probe = 0; probe < affinity_probe_ways; probe = probe + 1 {
+    let pos = (base + probe) & affinity_ring_mask
     let e = self.affinity[pos]
     match e.addr {
-      Some(saved) =>
+      Some(saved) => {
+        let idx = e.worker_slot.to_int()
+        let worker_ok = idx >= 0 &&
+          idx < self.worker_addrs.length() &&
+          self.worker_alive[idx]
         if @driver.addr_eq(saved, from) {
-          let idx = e.worker_slot.to_int()
-          if idx >= 0 &&
-            idx < self.worker_addrs.length() &&
-            self.worker_alive[idx] {
+          if worker_ok {
+            self.affinity[pos] = {
+              addr: Some(saved),
+              worker_slot: e.worker_slot,
+              expires_ms: next_exp,
+            }
             return idx
           }
-          empty_or_stale = pos
+          reclaim_pos = pos
           break
         }
-      None => if empty_or_stale < 0 { empty_or_stale = pos }
+        if (!worker_ok || now_ms >= e.expires_ms) && reclaim_pos < 0 {
+          reclaim_pos = pos
+        }
+      }
+      None => if reclaim_pos < 0 { reclaim_pos = pos }
     }
+  }
+  if reclaim_pos < 0 {
+    return self.pick_consistent_healthy_worker(addr_hash)
   }
   let chosen = self.pick_healthy_worker()
   if chosen < 0 {
     return -1
   }
-  let target_pos = if empty_or_stale >= 0 { empty_or_stale } else { base }
-  self.affinity[target_pos] = {
+  self.affinity[reclaim_pos] = {
     addr: Some(from),
     worker_slot: chosen.to_byte(),
+    expires_ms: next_exp,
   }
   chosen
 }
@@ -267,6 +305,7 @@ pub fn PureCidRouter::classify_client_packet(
   self : PureCidRouter,
   pkt : BytesView,
   client_addr : @socket.Addr,
+  now_ms? : UInt64,
 ) -> @socket.Addr? {
   let n = self.worker_addrs.length()
   if n == 0 {
@@ -303,7 +342,11 @@ pub fn PureCidRouter::classify_client_packet(
         self.stats.dropped_draining_initial += 1UL
         return None
       }
-      let idx = self.lookup_or_assign_initial(client_addr)
+      let ts_ms = match now_ms {
+        Some(t) => t
+        None => (self.clock.now_us() / 1000L).reinterpret_as_uint64()
+      }
+      let idx = self.lookup_or_assign_initial(client_addr, ts_ms)
       if idx < 0 {
         self.stats.dropped_dead_worker += 1UL
         return None

@@ -62,8 +62,12 @@ for cpid in $(pgrep -P "$SUP_PID" || true); do
     echo "FAIL: secret leaked into worker argv (PID=$cpid)!" >&2
     exit 1
   fi
+  if [[ -r "/proc/${cpid}/environ" ]] && tr '\0' '\n' <"/proc/${cpid}/environ" | grep -q -E "${SECRET}|${SEED}|${ADMIN_TOK}"; then
+    echo "FAIL: secret leaked into worker /proc/${cpid}/environ!" >&2
+    exit 1
+  fi
 done
-echo "  Security check OK: zero secrets exposed in child worker process argv."
+echo "  Security check OK: zero secrets exposed in child worker argv or /proc/<pid>/environ."
 echo "=== Running 4-Worker Cross-Core Pub/Sub + Live UDP Port Migration ==="
 "$BOT" e2e-4w "127.0.0.1:${UDP_PORT}" "$SEED"
 

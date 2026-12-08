@@ -1033,3 +1033,88 @@ async test "Security regression: reject empty route/bad public_uri, directory HM
   g2_raw.close()
   g3_raw.close()
 }
+
+///|
+async test "Gossip cluster synchronizes monotonic SubjectRevocation and LWW TrackMute across nodes and anti-entropy restarts" {
+  let sec = Bytes::make(32, b'\x7A')
+  let g1_raw = @cluster.StaticGossipDirectory::bind(
+    local_node=1,
+    bind_addr="127.0.0.1:0",
+    seed_peers=[],
+    secret=sec,
+  )
+  let g2_raw = @cluster.StaticGossipDirectory::bind(
+    local_node=2,
+    bind_addr="127.0.0.1:0",
+    seed_peers=[g1_raw.local_addr().to_string()],
+    secret=sec,
+  )
+  g1_raw.add_peer(g2_raw.local_addr())
+  let g1 = as_dir(g1_raw)
+  let g2 = as_dir(g2_raw)
+  let now = @async.now().reinterpret_as_uint64()
+  let mic_tr : @wire.FullTrackName = {
+    track_ns: mk_ns([b"room", b"demo", b"bob"]),
+    name: b"mic",
+  }
+
+  // Node 1 kicks bob (revoke_below_gen = 3) and mutes bob's mic.
+  assert_true(
+    g1.publish_revocation(
+      {
+        subject: "bob",
+        revoke_below_gen: 3L,
+        revision: 0UL,
+        lease_until_ms: 0UL,
+      },
+      ttl_ms=60_000UL,
+      now_ms=now,
+    ),
+  )
+  assert_true(
+    g1.publish_track_mute(
+      { track: mic_tr, muted: true, revision: 0UL, lease_until_ms: 0UL, },
+      ttl_ms=60_000UL,
+      now_ms=now,
+    ),
+  )
+  let deltas2 = g2.sync(now_ms=now + 5UL)
+  assert_eq(g2.lookup_revocation("bob", now_ms=now + 5UL), 3L)
+  assert_true(g2.is_track_muted_in_dir(mic_tr, now_ms=now + 5UL))
+  assert_eq(deltas2.length(), 2)
+
+  // Stale lower generation (gen = 2) on Node 2 MUST NOT downgrade the floor below 3!
+  assert_false(
+    g2.publish_revocation(
+      {
+        subject: "bob",
+        revoke_below_gen: 2L,
+        revision: 0UL,
+        lease_until_ms: 0UL,
+      },
+      ttl_ms=60_000UL,
+      now_ms=now + 10UL,
+    ),
+  )
+  assert_eq(g2.lookup_revocation("bob", now_ms=now + 10UL), 3L)
+
+  // Node 3 cold-boots later and pulls anti-entropy from Node 2 -> immediately recovers both kick & mute!
+  let g3_raw = @cluster.StaticGossipDirectory::bind(
+    local_node=3,
+    bind_addr="127.0.0.1:0",
+    seed_peers=[g2_raw.local_addr().to_string()],
+    secret=sec,
+  )
+  let g3 = as_dir(g3_raw)
+  g3_raw.request_anti_entropy()
+  @async.sleep(10)
+  ignore(g2.sync(now_ms=now + 20UL))
+  @async.sleep(10)
+  ignore(g3.sync(now_ms=now + 30UL))
+  assert_eq(g3.lookup_revocation("bob", now_ms=now + 30UL), 3L)
+  assert_true(g3.is_track_muted_in_dir(mic_tr, now_ms=now + 30UL))
+
+  g1_raw.close()
+  g2_raw.close()
+  g3_raw.close()
+}

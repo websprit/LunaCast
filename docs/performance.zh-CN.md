@@ -28,7 +28,7 @@
 - **单核加密 UDP 下行**：运行 `scripts/bench_phase2_udp.sh` 实测单 Worker 核端到端加密 UDP 回环**中位数 `358.2 Mbps`、峰值 `392.0 Mbps`**。
 
 ### 2.2 Relay 扇出与确定性内存封顶
-- **零堆分配转发热路径**：Subgroup 转发全程采用 `#valtype` 栈值描述符（`FastObjectRef`）、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传，稳态转发 **`0` 次 `moonbit_malloc`**，1 推 100（4 KiB）扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**。
+- **零堆分配转发热路径与发送端单份 `Bytes` 共享**：Subgroup 转发全程采用 `#valtype` 栈值描述符（`FastObjectRef`）、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传（`RelayEngine` 内部稳态转发 **`0` 次 `moonbit_malloc`**，进程内 1 推 100 扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**）。在真实 QUIC/WS 发送路径上，`RelayEngine`、`TrackCache` 与全部 $N$ 个订阅端 `moonquic` 流发送队列**共享同一份不可变 `Bytes` 载荷引用**（消除 $1 \to N$ 重复大载荷拷贝与每连接 4 KiB 拼接缓冲），并在 JWT 限速停泵期间主动丢弃超龄非参考视频帧与落后 GOP。
 - **三层内存硬上限**：
   - 单连接 `PeerPacer` 发送队列硬上限：**`128 KiB`**（拥塞时按优先级丢弃非关键帧，音频轨独立保活不参与视频丢弃）。
   - 单连接 WS `QMUX-v1` 在途写水位硬上限：**`64 KiB`**，配备独立有界 TX 写协程与真实写完成背压反馈。
@@ -58,7 +58,9 @@
 ## 4. 核心性能优化架构
 
 ### 4.1 服务端与 SFU 热路径
-1. **无共享多进程 CID 单端口分流**：UDP 报文依据 8 字节 `SplitMix64` 两级 Connection ID 直接路由至归属 Worker（纯 MoonBit `--dispatch=pure` 或 Linux 内核 eBPF `SO_REUSEPORT` `bpf/cid_reuseport.c`），媒体热路径零跨进程锁竞争。
+1. **无共享多进程 CID 单端口分流（`--dispatch=ebpf` vs `--dispatch=pure`）**：UDP 报文依据 8 字节 `SplitMix64` 两级 Connection ID 直接路由至归属 Worker：
+   - **`--dispatch=ebpf`（Linux `CAP_BPF` 内核零跳模式）**：通过 `bpf()` 系统调用内联加载 414 条无环 DAG `BPF_PROG_TYPE_SK_REUSEPORT` 程序（零 `-lbpf` 动态库依赖），经认证抽象 Unix 套接字（`SCM_RIGHTS`）注册各 Worker 的 `SO_REUSEPORT` 套接字，彻底消除用户态路由器跳数与 HMAC 信封开销，出入站吞吐随多核线性扩展。
+   - **`--dispatch=pure`（跨平台非特权默认模式）**：经用户态 `PureCidRouter` 转发（内置 4,096 槽 8 路组相联 15 秒单调 TTL 握手亲和表、活跃槽零覆盖保护与 C 层零分配 IPv4/IPv6 `sockaddr` 哈希）；`pure` 模式下整机 UDP 入站总吞吐受限于单核路由器线程上限。
 2. **跨核级联与 WS 扇出即时唤醒**：L2 Loopback TCP（`32 B` 帧头）、L3 Raw QUIC mTLS 级联与 WS `QMUX-v1` 写入扇出后立即触发 `kick_quic_tx`，消除依赖 10 ms 定时轮询带来的 0–10 ms 转发抖动。
 3. **SFU $O(1)$ 索引优化**：
    - 音频热路径通过 `audio_speaker_tid_cache` $O(1)$ 定位发言人，避免每包线性遍历房间成员。
@@ -83,7 +85,7 @@
 1. **Kubernetes 严禁配置 `limits.cpu`**：只设置 `requests.cpu`。Linux CFS 配额节流会造成周期性毫秒级停顿，直接放大 QUIC 发包抖动与丢包。
 2. **Linux / Kubernetes 启用 `hostNetwork: true`**：绕过 `iptables` / `IPVS` conntrack 连接跟踪瓶颈与 NAT 转发损耗。
 3. **内核 UDP 缓冲区调优**：高并发部署前应用 [`deploy/systemd/99-lunacast-udp.conf`](../deploy/systemd/99-lunacast-udp.conf)（将 `rmem_max` / `wmem_max` 调至 16 MiB）。
-4. **Worker 数量配置**：将 `--workers` 设为独占物理 CPU 核数（如 `4` 或 `8`），开启 `--high-throughput`，并使用 `--dispatch=pure`（当前生产运行时分流模式；`bpf/cid_reuseport.c` 为独立验证的 Linux eBPF `SO_REUSEPORT` 模块，`cmd/lunacast` 尚未集成内核挂载，传 `--dispatch=ebpf` 会报错除非显式附加 `--ebpf-fallback=true`）。
+4. **Worker 数量与分流模式配置**：将 `--workers` 设为独占物理 CPU 核数（如 `4` 或 `8`）并开启 `--high-throughput`。在具备 `CAP_BPF` / `CAP_NET_ADMIN` 的 Linux 生产主机上推荐使用 `--dispatch=ebpf --ebpf-fallback=true`，启用内核 `SO_ATTACH_REUSEPORT_EBPF` 零转发直通各 Worker 套接字，并在非特权或非 Linux 环境自动平滑回退 `--dispatch=pure`。
 5. **管理面与对外 WSS 物理隔离**：将 `--admin-http` 严格绑定 `127.0.0.1:8080`，对外浏览器降级流量走 `--ws-listen=0.0.0.0:8443` 配合 `--tls-cert-file` / `--tls-key-file`。
 
 ---

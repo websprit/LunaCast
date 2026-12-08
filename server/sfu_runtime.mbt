@@ -194,9 +194,43 @@ fn WorkerRuntime::has_local_session_for_subject(
 }
 
 ///|
-/// Enforce subject revocation + live session disconnection across BOTH this worker and all L2 siblings.
+/// Apply a concrete track mute or a `@role:<role>` participant wildcard mute locally on this worker.
+fn WorkerRuntime::apply_local_track_or_role_mute(
+  self : WorkerRuntime,
+  tr : @wire.FullTrackName,
+  muted : Bool,
+) -> Unit {
+  if tr.name.length() > 6 && tr.name[:6] == b"@role:"[:] {
+    let role_opt = Some(@cluster.decode_utf8_strict(tr.name[6:])) catch {
+      _ => None
+    }
+    if role_opt is Some(role) && !role.is_empty() {
+      if parse_room_participant_ns(tr.track_ns) is Some((rid, uid)) {
+        self.set_participant_role_muted(rid, uid, role, muted)
+      }
+      for cand in self.relay.list_published_tracks_in_namespace(tr.track_ns) {
+        if infer_track_source_role(cand.name) is Some(cand_role) &&
+          cand_role == role {
+          self.relay.set_track_muted(cand, muted)
+        }
+      }
+    }
+    return
+  }
+  self.relay.set_track_muted(tr, muted)
+  if parse_room_participant_ns(tr.track_ns) is Some((rid, uid)) {
+    if infer_track_source_role(tr.name) is Some(role) {
+      self.set_participant_role_muted(rid, uid, role, muted)
+    }
+  }
+}
+
+///|
+/// Enforce subject revocation + live session disconnection across this worker, L2 siblings,
+/// and the cluster-wide `ClusterDirectory` (L3 mesh & restart persistence).
 async fn WorkerRuntime::kick_and_disconnect_cluster_subject(
   self : WorkerRuntime,
+  dir : &@cluster.ClusterDirectory,
   uid : String,
   revoke_below_gen : Int64,
   now_us : Int64,
@@ -212,18 +246,30 @@ async fn WorkerRuntime::kick_and_disconnect_cluster_subject(
   }
   buf.write_bytesview(uid_bytes[:])
   self.broadcast_to_siblings(@cascade.loop_op_auth_revoke, buf.to_bytes()[:])
+  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  ignore(
+    dir.publish_revocation(
+      { subject: uid, revoke_below_gen, revision: 0UL, lease_until_ms: 0UL, },
+      ttl_ms=@cluster.default_policy_ttl_ms,
+      now_ms~,
+    ) catch {
+      _ => false
+    },
+  )
   local_kicked
 }
 
 ///|
-/// Enforce data-plane track mute across BOTH this worker's `RelayEngine` and all L2 sibling workers.
+/// Enforce data-plane track mute across this worker, L2 siblings, and the cluster-wide `ClusterDirectory`.
 async fn WorkerRuntime::apply_track_mute_cluster(
   self : WorkerRuntime,
+  dir : &@cluster.ClusterDirectory,
   tracks : Array[@wire.FullTrackName],
   muted : Bool,
+  now_ms : UInt64,
 ) -> Unit {
   for tr in tracks {
-    self.relay.set_track_muted(tr, muted)
+    self.apply_local_track_or_role_mute(tr, muted)
     if (Some(@cascade.encode_track_name_body(tr)) catch { _ => None })
       is Some(tb) {
       let buf = Buffer(capacity=1 + tb.length())
@@ -231,6 +277,15 @@ async fn WorkerRuntime::apply_track_mute_cluster(
       buf.write_bytesview(tb[:])
       self.broadcast_to_siblings(@cascade.loop_op_track_mute, buf.to_bytes()[:])
     }
+    ignore(
+      dir.publish_track_mute(
+        { track: tr, muted, revision: 0UL, lease_until_ms: 0UL, },
+        ttl_ms=@cluster.default_policy_ttl_ms,
+        now_ms~,
+      ) catch {
+        _ => false
+      },
+    )
   }
 }
 
@@ -493,9 +548,16 @@ async fn handle_room_admin_request(
     match rt.rooms.kick_participant(room_id, uid, now_ms) {
       Ok(k) => {
         rt.on_sfu_participant_removed(room_id, uid, kick_tracks, now_ms)
+        let dir_floor = ctx.dir.lookup_revocation(uid, now_ms~)
+        let eff_gen = if k.revoke_below_gen > dir_floor {
+          k.revoke_below_gen
+        } else {
+          dir_floor + 1L
+        }
         let kicked_sessions = rt.kick_and_disconnect_cluster_subject(
+          ctx.dir,
           uid,
-          k.revoke_below_gen,
+          eff_gen,
           clock.now_us(),
         )
         if k.catalog_update is Some(upd) {
@@ -505,7 +567,7 @@ async fn handle_room_admin_request(
         let resp : Json = {
           "kicked": Json::boolean(true),
           "uid": Json::string(uid),
-          "revoke_below_gen": Json::number(k.revoke_below_gen.to_double()),
+          "revoke_below_gen": Json::number(eff_gen.to_double()),
           "sessions_disconnected": Json::number(kicked_sessions.to_double()),
         }
         conn.send_response(200, "OK", extra_headers=hdrs)
@@ -513,19 +575,23 @@ async fn handle_room_admin_request(
       }
       Err(msg) =>
         if rt.cfg.workers > 1 ||
+          rt.cfg.cluster_kind != StandaloneDir ||
           rt.has_local_session_for_subject(uid) ||
           body_obj.contains("revoke_below_gen") {
           let revoke_gen = json_i64_field(body_obj, "revoke_below_gen").unwrap_or_else(() => {
               let next_g = rt.auth.next_revocation_gen(uid)
               let live_g = rt.max_live_generation_for(uid) + 1L
-              if live_g > next_g {
-                live_g
+              let dir_g = ctx.dir.lookup_revocation(uid, now_ms~) + 1L
+              let m1 = if live_g > next_g { live_g } else { next_g }
+              if dir_g > m1 {
+                dir_g
               } else {
-                next_g
+                m1
               }
             },
           )
           let kicked_sessions = rt.kick_and_disconnect_cluster_subject(
+            ctx.dir,
             uid,
             revoke_gen,
             clock.now_us(),
@@ -572,15 +638,28 @@ async fn handle_room_admin_request(
         allow_remote_unmute=false,
       ) {
       Ok(_) => {
+        let role = if track_name.is_empty() {
+          "microphone"
+        } else {
+          @sfu.classify_track_source_role(track_name)
+        }
         if muted {
-          let role = if track_name.is_empty() {
-            "microphone"
-          } else {
-            @sfu.classify_track_source_role(track_name)
-          }
           rt.set_participant_role_muted(room_id, uid, role, true)
         }
-        rt.apply_track_mute_cluster(resolved_tracks, muted)
+        let cluster_tracks : Array[@wire.FullTrackName] = resolved_tracks.copy()
+        if track_name.is_empty() {
+          cluster_tracks.push({
+            track_ns: {
+              parts: [
+                b"room",
+                @cluster.string_to_utf8_bytes(room_id),
+                @cluster.string_to_utf8_bytes(uid),
+              ],
+            },
+            name: @cluster.string_to_utf8_bytes("@role:\{role}"),
+          })
+        }
+        rt.apply_track_mute_cluster(ctx.dir, cluster_tracks, muted, now_ms)
         rt.enqueue_pending_room_webhooks()
         let resp : Json = {
           "muted": Json::boolean(true),
@@ -594,7 +673,17 @@ async fn handle_room_admin_request(
         if !muted {
           conn.send_response(403, "Forbidden", extra_headers=hdrs)
           conn.write(json_err(msg))
-        } else if !track_name.is_empty() {
+        } else {
+          let role = if track_name.is_empty() {
+            "microphone"
+          } else {
+            @sfu.classify_track_source_role(track_name)
+          }
+          let target_name = if track_name.is_empty() {
+            @cluster.string_to_utf8_bytes("@role:\{role}")
+          } else {
+            @cluster.string_to_utf8_bytes(track_name)
+          }
           let fb_tr : @wire.FullTrackName = {
             track_ns: {
               parts: [
@@ -603,16 +692,13 @@ async fn handle_room_admin_request(
                 @cluster.string_to_utf8_bytes(uid),
               ],
             },
-            name: @cluster.string_to_utf8_bytes(track_name),
+            name: target_name,
           }
-          if rt.cfg.workers > 1 || rt.relay.find_track(fb_tr) is Some(_) {
-            rt.set_participant_role_muted(
-              room_id,
-              uid,
-              @sfu.classify_track_source_role(track_name),
-              true,
-            )
-            rt.apply_track_mute_cluster([fb_tr], true)
+          if rt.cfg.workers > 1 ||
+            rt.cfg.cluster_kind != StandaloneDir ||
+            (!track_name.is_empty() && rt.relay.find_track(fb_tr) is Some(_)) {
+            rt.set_participant_role_muted(room_id, uid, role, true)
+            rt.apply_track_mute_cluster(ctx.dir, [fb_tr], true, now_ms)
             let resp : Json = {
               "muted": Json::boolean(true),
               "uid": Json::string(uid),
@@ -624,9 +710,6 @@ async fn handle_room_admin_request(
             conn.send_response(404, "Not Found", extra_headers=hdrs)
             conn.write(json_err(msg))
           }
-        } else {
-          conn.send_response(404, "Not Found", extra_headers=hdrs)
-          conn.write(json_err(msg))
         }
     }
     conn.end_response()

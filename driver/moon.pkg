@@ -2,6 +2,7 @@ import {
   "moonbitlang/core/bench",
   "moonbitlang/async",
   "moonbitlang/async/socket",
+  "moonbitstack/mooncrypt/asn1",
   "moonbitstack/mooncrypt/hash/sha2",
   "moonbitstack/mooncrypt/sign/ecdsa",
   "moonbitstack/mooncred/x509",
@@ -15,3 +16,7 @@ import {
 }
 
 supported_targets = "native"
+
+options(
+  "native-stub": [ "native_sock.c", "ebpf_reuseport.c" ],
+)

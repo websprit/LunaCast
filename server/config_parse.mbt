@@ -194,15 +194,19 @@ pub fn parse_cli_args(
   let mut auth_jwt_secret = base.auth_jwt_secret
   let mut auth_jwt_secret_file = base.auth_jwt_secret_file
   let mut auth_jwt_ed25519_pub = base.auth_jwt_ed25519_pub
+  let mut auth_jwt_ed25519_pub_file = base.auth_jwt_ed25519_pub_file
   let mut auth_required_root = base.auth_required_root
   let mut allow_unauthenticated = base.allow_unauthenticated
   let mut webhook_secret = base.webhook_secret
   let mut webhook_secret_file = base.webhook_secret_file
   let mut allow_private_webhooks = base.allow_private_webhooks
+  let mut allow_insecure_transport = base.allow_insecure_transport
   let mut auto_room_catalog = base.auto_room_catalog
   let mut mesh_advertise = base.mesh_advertise
   let mut tls_cert_file = base.tls_cert_file
   let mut tls_key_file = base.tls_key_file
+  let mut secrets_from_stdin = base.secrets_from_stdin
+  let mut ebpf_sock_name = base.ebpf_sock_name
 
   // 1. Ingest configuration & secrets from environment variables (never CLI argv).
   if @env.get_env_var("LUNACAST_NODE_ID") is Some(nid_env) &&
@@ -342,6 +346,10 @@ pub fn parse_cli_args(
     !env_au.is_empty() {
     allow_unauthenticated = env_au == "true" || env_au == "1"
   }
+  if @env.get_env_var("LUNACAST_ALLOW_INSECURE_TRANSPORT") is Some(env_ait) &&
+    !env_ait.is_empty() {
+    allow_insecure_transport = env_ait == "true" || env_ait == "1"
+  }
 
   // 2. Parse CLI flags (`args[0]` program name skipped when invoked from `@env.args()`).
   let start_idx = if args.length() > 0 && !args[0].has_prefix("--") {
@@ -369,6 +377,15 @@ pub fn parse_cli_args(
     }
     if arg == "--allow-unauthenticated" || arg == "--allow-unauthenticated=true" {
       allow_unauthenticated = true
+      continue
+    }
+    if arg == "--allow-insecure-transport" ||
+      arg == "--allow-insecure-transport=true" {
+      allow_insecure_transport = true
+      continue
+    }
+    if arg == "--secrets-from-stdin" || arg == "--secrets-from-stdin=true" {
+      secrets_from_stdin = true
       continue
     }
     if !arg.has_prefix("--") {
@@ -531,6 +548,14 @@ pub fn parse_cli_args(
         } else {
           return Err("--auth-jwt-secret-file must not be empty")
         }
+      "auth-jwt-ed25519-pub-file" =>
+        if !val.is_empty() {
+          auth_jwt_ed25519_pub_file = val.to_owned()
+        } else {
+          return Err("--auth-jwt-ed25519-pub-file must not be empty")
+        }
+      "secrets-from-stdin" => secrets_from_stdin = val == "true" || val == "1"
+      "ebpf-sock" => ebpf_sock_name = val.to_owned()
       "webhook-secret-file" =>
         if !val.is_empty() {
           webhook_secret_file = val.to_owned()
@@ -556,6 +581,8 @@ pub fn parse_cli_args(
       "auto-room-catalog" => auto_room_catalog = val == "true" || val == "1"
       "allow-unauthenticated" =>
         allow_unauthenticated = val == "true" || val == "1"
+      "allow-insecure-transport" =>
+        allow_insecure_transport = val == "true" || val == "1"
       "auth-required-root" => auth_required_root = val.to_owned()
       _ => return Err("unknown flag: --\{key}")
     }
@@ -623,12 +650,21 @@ pub fn parse_cli_args(
     auth_jwt_secret,
     auth_jwt_secret_file,
     auth_jwt_ed25519_pub,
+    auth_jwt_ed25519_pub_file,
     auth_required_root,
     allow_unauthenticated,
     webhook_secret,
     webhook_secret_file,
     allow_private_webhooks,
+    allow_insecure_transport,
     auto_room_catalog,
+    cid_subkey: base.cid_subkey,
+    public_cert_subseed: base.public_cert_subseed,
+    mesh_cert_subseed: base.mesh_cert_subseed,
+    secrets_from_stdin,
+    ebpf_sock_name,
+    mesh_leaf_cert_der: base.mesh_leaf_cert_der,
+    mesh_ca_cert_der: base.mesh_ca_cert_der,
   })
 }
 
@@ -653,197 +689,4 @@ fn trim_ascii_whitespace(s : String) -> StringView {
     }
   }
   s[start:end]
-}
-
-///|
-async fn read_trimmed_secret_file(path : String) -> Result[String, String] {
-  let text_opt = Some(@fs.read_file(path).text()) catch { _ => None }
-  guard text_opt is Some(raw) else {
-    return Err("failed to read secret file: \{path}")
-  }
-  let trimmed = trim_ascii_whitespace(raw).to_owned()
-  if trimmed.is_empty() {
-    return Err("secret file is empty: \{path}")
-  }
-  Ok(trimmed)
-}
-
-///|
-/// Resolve any configured `*_file` secret paths (Kubernetes / systemd mounted secrets) into memory.
-pub async fn LunaCastConfig::resolve_secret_files(
-  self : LunaCastConfig,
-) -> Result[LunaCastConfig, String] {
-  let mut cluster_secret = self.cluster_secret
-  let mut etcd_token = self.etcd_token
-  let mut cert_seed = self.cert_seed
-  let mut admin_token = self.admin_token
-  let mut redis_password = self.redis_password
-  let mut auth_jwt_secret = self.auth_jwt_secret
-  let mut webhook_secret = self.webhook_secret
-  if !self.cluster_secret_file.is_empty() {
-    match read_trimmed_secret_file(self.cluster_secret_file) {
-      Ok(hex_s) =>
-        match decode_hex_bytes(hex_s[:]) {
-          Some(b) if b.length() >= 16 => cluster_secret = b
-          _ =>
-            return Err(
-              "cluster_secret_file (\{self.cluster_secret_file}) must contain valid hex >= 16 bytes",
-            )
-        }
-      Err(msg) => return Err(msg)
-    }
-  }
-  if !self.etcd_token_file.is_empty() {
-    match read_trimmed_secret_file(self.etcd_token_file) {
-      Ok(tok) => etcd_token = tok
-      Err(msg) => return Err(msg)
-    }
-  }
-  if !self.cert_seed_file.is_empty() {
-    match read_trimmed_secret_file(self.cert_seed_file) {
-      Ok(hex_s) =>
-        match decode_hex_bytes(hex_s[:]) {
-          Some(b) if b.length() == 32 => cert_seed = b
-          _ =>
-            return Err(
-              "cert_seed_file (\{self.cert_seed_file}) must contain valid 64-char hex (32 bytes)",
-            )
-        }
-      Err(msg) => return Err(msg)
-    }
-  }
-  if !self.admin_token_file.is_empty() {
-    match read_trimmed_secret_file(self.admin_token_file) {
-      Ok(tok) => {
-        if tok.length() < 16 {
-          return Err(
-            "admin_token_file (\{self.admin_token_file}) must be >= 16 bytes",
-          )
-        }
-        admin_token = tok
-      }
-      Err(msg) => return Err(msg)
-    }
-  }
-  if !self.redis_password_file.is_empty() {
-    match read_trimmed_secret_file(self.redis_password_file) {
-      Ok(pw) => redis_password = pw
-      Err(msg) => return Err(msg)
-    }
-  }
-  if !self.auth_jwt_secret_file.is_empty() {
-    match read_trimmed_secret_file(self.auth_jwt_secret_file) {
-      Ok(js) => {
-        let jb = @cluster.string_to_utf8_bytes(js)
-        if jb.length() < 16 {
-          return Err(
-            "auth_jwt_secret_file (\{self.auth_jwt_secret_file}) must be >= 16 bytes",
-          )
-        }
-        auth_jwt_secret = jb
-      }
-      Err(msg) => return Err(msg)
-    }
-  }
-  if !self.webhook_secret_file.is_empty() {
-    match read_trimmed_secret_file(self.webhook_secret_file) {
-      Ok(ws) => {
-        let wb = @cluster.string_to_utf8_bytes(ws)
-        if wb.length() < 16 {
-          return Err(
-            "webhook_secret_file (\{self.webhook_secret_file}) must be >= 16 bytes",
-          )
-        }
-        webhook_secret = wb
-      }
-      Err(msg) => return Err(msg)
-    }
-  }
-  Ok({
-    ..self,
-    cluster_secret,
-    etcd_token,
-    cert_seed,
-    admin_token,
-    redis_password,
-    auth_jwt_secret,
-    webhook_secret,
-  })
-}
-
-///|
-/// Run the standalone `--role=router` UDP CID front-end using the encapsulated `cluster_secret`.
-pub async fn run_standalone_router(
-  cfg : LunaCastConfig,
-  on_ready~ : (@socket.Addr, @socket.Addr, Int32) -> Unit = (_, _, _) => (),
-) -> Unit {
-  let parsed_workers : Array[@socket.Addr] = Array(
-    capacity=cfg.worker_addrs.length(),
-  )
-  for wa in cfg.worker_addrs {
-    parsed_workers.push(@socket.Addr::parse(wa[:]))
-  }
-  let secret = cid_secret_from_cluster_secret(cfg.cluster_secret[:])
-  let proxy_auth_key = proxy_auth_key_from_cluster_secret(cfg.cluster_secret[:])
-  let router = @cascade.PureCidRouter::new(
-    local_node=cfg.node_id,
-    secret~,
-    worker_addrs=parsed_workers,
-    proxy_auth_key~,
-  )
-  defer router.set_draining(true)
-  router.run(public_bind_addr=cfg.listen_udp, on_ready=(pub_a, ret_a) => {
-    on_ready(pub_a, ret_a, parsed_workers.length())
-  })
-}
-
-///|
-pub fn cli_usage_text() -> String {
-  "Usage: lunacast [OPTIONS]\n\n" +
-  "Core options:\n" +
-  "  --role=standalone|worker|router   Server role (default: standalone)\n" +
-  "  --dispatch=pure|ebpf              Packet dispatch mode (default: pure)\n" +
-  "  --node-id=<1..65535|auto>         Cluster node ID or 'auto' from hostname\n" +
-  "  --node-id-from-hostname           Derive node ID from POD_NAME / HOSTNAME\n" +
-  "  --workers=<1..256>                Worker count in standalone mode (default: 1)\n" +
-  "  --listen=<ip:port>                Client QUIC/WebTransport UDP bind address\n" +
-  "  --public-uri=<uri>                Advertised public URI for GOAWAY migration\n" +
-  "  --mesh-listen=<ip:port>           Inter-node mTLS Raw QUIC UDP bind address\n" +
-  "  --admin-http=<ip:port>            Authenticated HTTP admin/metrics bind address\n" +
-  "  --ws-listen=<ip:port>             Dedicated WebSocket QMUX-v1 bind address\n" +
-  "  --enable-debug-http=true|false    Toggle DX /announced & /fetch endpoints (default: false)\n" +
-  "  --allow-unauthenticated=true|false Allow startup without JWT keys (dev only, default: false)\n" +
-  "  --auto-room-catalog=true|false    Auto-synthesize room MSF catalog on PUBLISH\n" +
-  "  --auth-required-root=<prefix>     Enforce scoped JWT root confinement prefix\n" +
-  "  --cluster=standalone|etcd|redis|gossip\n" +
-  "  --cluster-endpoints=<ep1,ep2,...> Directory endpoints or gossip seed peers\n" +
-  "  --allowed-origins=<o1,o2,...>     WebTransport/HTTP Origin allowlist\n" +
-  "  --high-throughput                 Enable benchmark QUIC flow-control profile\n" +
-  "  -h, --help                        Print this help message and exit\n" +
-  "  -V, --version                     Print version string and exit\n\n" +
-  "Subcommands:\n" +
-  "  lunacast token [OPTIONS]          Mint an HS256 / EdDSA room JWT (run 'lunacast token --help')"
-}
-
-///|
-/// Load and X.509-validate trusted peer public certificates from `cfg.trusted_cert_files` plus
-/// any in-memory `cfg.trusted_cert_ders` (always including `local_cert_der` for self-verification).
-async fn load_trusted_peer_certs(
-  cfg : LunaCastConfig,
-  local_cert_der : Bytes,
-) -> Array[Bytes] {
-  let out : Array[Bytes] = [local_cert_der]
-  for der in cfg.trusted_cert_ders {
-    if !der.is_empty() {
-      out.push(der)
-    }
-  }
-  for path in cfg.trusted_cert_files {
-    let raw = @fs.read_file(path).binary()
-    let parsed = @driver.parse_trusted_certs(raw[:])
-    for der in parsed {
-      out.push(der)
-    }
-  }
-  out
 }

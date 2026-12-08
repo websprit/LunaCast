@@ -71,7 +71,22 @@ static void encode_test_cid(
     out[7] = (uint8_t)(nonce32 & 0xFFU);
 }
 
+int32_t lunacast_ebpf_bytecode_selftest(void);
+uint64_t lunacast_ebpf_create(
+    int32_t node_id, int32_t worker_count, uint64_t active_key, int32_t active_rot,
+    uint64_t prev_key, int32_t prev_rot, int32_t has_prev,
+    const uint8_t *sock_name_ascii, int32_t sock_name_len,
+    const uint8_t *auth_token32, int32_t *out_err_arr);
+int32_t lunacast_ebpf_attach_local_fd(uint64_t handle, int32_t slot, int32_t udp_fd);
+void lunacast_ebpf_close(uint64_t handle);
+
 int main(int argc, char **argv) {
+    int32_t vm_insns = lunacast_ebpf_bytecode_selftest();
+    if (vm_insns <= 0) {
+        fprintf(stderr, "ERROR: lunacast_ebpf_bytecode_selftest failed: %d\n", vm_insns);
+        return 1;
+    }
+    printf("BPF_INLINE_VM_OK insns=%d\n", vm_insns);
     const char *obj_path = (argc >= 2) ? argv[1] : "cid_reuseport.bpf.o";
     struct bpf_object *obj = bpf_object__open_file(obj_path, NULL);
     if (!obj) {
@@ -178,14 +193,54 @@ int main(int argc, char **argv) {
     }
     printf("BPF_LIVE_SO_REUSEPORT_ATTACH_4W_OK port=%u\n", bound_port);
 
+    // Also verify the zero-libbpf inline runtime loader (`driver/ebpf_reuseport.c`) in the live kernel!
+    int32_t inl_err = 0;
+    uint64_t inl_h = lunacast_ebpf_create(
+        1, 4, cfg.active_key, cfg.active_rot, 0ULL, 0, 0, NULL, 0, NULL, &inl_err);
+    if (inl_h == 0ULL) {
+        fprintf(stderr, "ERROR: inline lunacast_ebpf_create failed: errno=%d\n", inl_err);
+        return 1;
+    }
+    for (int w = 0; w < 4; w++) {
+        if (lunacast_ebpf_attach_local_fd(inl_h, w, fds[w]) != 0) {
+            fprintf(stderr, "ERROR: inline lunacast_ebpf_attach_local_fd(%d) failed\n", w);
+            lunacast_ebpf_close(inl_h);
+            return 1;
+        }
+    }
+    for (uint8_t slot = 0; slot < 4; slot++) {
+        uint8_t pkt[32];
+        memset(pkt, 0xBB, sizeof(pkt));
+        pkt[0] = 0x40;
+        encode_test_cid(&pkt[1], cfg.active_key, cfg.active_rot, 1, slot, 0x22334450U + slot);
+        sendto(tx, pkt, sizeof(pkt), 0, (struct sockaddr *)&dst, sizeof(dst));
+        uint8_t rx[64];
+        ssize_t n = recv(fds[slot], rx, sizeof(rx), 0);
+        if (n != (ssize_t)sizeof(pkt)) {
+            fprintf(stderr, "ERROR: inline expected packet on worker %u, got %zd\n", slot, n);
+            lunacast_ebpf_close(inl_h);
+            return 1;
+        }
+    }
+    lunacast_ebpf_close(inl_h);
+    printf("BPF_INLINE_SYSCALL_ATTACH_4W_OK port=%u\n", bound_port);
+
     close(tx);
     for (int w = 0; w < 4; w++) close(fds[w]);
     bpf_object__close(obj);
     return 0;
 }
 #else
+#include <stdint.h>
 #include <stdio.h>
+int32_t lunacast_ebpf_bytecode_selftest(void);
 int main(void) {
+    int32_t n = lunacast_ebpf_bytecode_selftest();
+    if (n <= 0) {
+        fprintf(stderr, "ERROR: lunacast_ebpf_bytecode_selftest failed: %d\n", n);
+        return 1;
+    }
+    printf("BPF_INLINE_VM_OK insns=%d\n", n);
     printf("BPF_LINUX_ATTACH_SKIPPED (non-Linux host)\n");
     return 0;
 }

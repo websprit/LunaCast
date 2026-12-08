@@ -103,7 +103,6 @@ priv struct ActivePeerConn {
   /// Reusable hot-path scratch buffers avoiding per-wake / per-object allocations.
   deferred_bidi : Array[(UInt64, Bytes, Bool)]
   wt_deferred_bidi : Array[(UInt64, Bytes, Bool)]
-  tx_scratch : Buffer
   pending_releases : Array[(UInt64, Int64)]
   mut goaway_sent : Bool
   mut closed : Bool
@@ -153,7 +152,6 @@ fn ActivePeerConn::new(
     switcher: @sfu.SimulcastSwitcher::new(),
     deferred_bidi: [],
     wt_deferred_bidi: [],
-    tx_scratch: Buffer(capacity=4096),
     pending_releases: [],
     goaway_sent: false,
     closed: false,
@@ -331,6 +329,19 @@ fn ActivePeerConn::flush_moqt(
 }
 
 ///|
+fn shared_or_owned_bytes(v : BytesView) -> Bytes {
+  if v.length() == 0 {
+    return b""
+  }
+  let backing = v.data()
+  if v.start_offset() == 0 && v.length() == backing.length() {
+    backing
+  } else {
+    v.to_owned()
+  }
+}
+
+///|
 /// Reconcile `sess.buffered(quic_sid)` against `OutUniTrack.unacked_bytes` and pump ready objects
 /// out of `RelayEngine::poll_peer_next` into `sess`!
 fn ActivePeerConn::pump_media_out(
@@ -380,7 +391,7 @@ fn ActivePeerConn::pump_media_out(
     if self.rate_tokens_bytes <= 0L {
       let mut r_ops = 0
       while r_ops < 32 {
-        match relay.poll_peer_reset_only(self.peer_id) {
+        match relay.poll_peer_reset_only(self.peer_id, now_ms~) {
           ResetStream(stream_id=psid, code~) => {
             r_ops += 1
             let mut s_i = 0
@@ -427,7 +438,7 @@ fn ActivePeerConn::pump_media_out(
             ignore(sess.send_datagram(wt_dg))
           }
         } else {
-          ignore(sess.send_datagram(dg_view.to_owned()))
+          ignore(sess.send_datagram(shared_or_owned_bytes(dg_view)))
         }
       }
       ResetStream(stream_id=psid, code~) => {
@@ -483,15 +494,19 @@ fn ActivePeerConn::pump_media_out(
         if self.max_bitrate_bps > 0L {
           self.rate_tokens_bytes -= total_w.to_int64()
         }
-        if prefix.length() > 0 && payload.length() > 0 {
-          self.tx_scratch.reset()
-          self.tx_scratch.write_bytesview(prefix)
-          self.tx_scratch.write_bytesview(payload)
-          sess.write(slot.quic_sid, self.tx_scratch.to_bytes(), fin~)
-        } else if prefix.length() > 0 {
-          sess.write(slot.quic_sid, prefix.to_owned(), fin~)
-        } else {
-          sess.write(slot.quic_sid, payload.to_owned(), fin~)
+        // Zero-copy shared payload queueing: `moonquic` `Sender::queue_stream` stores immutable
+        // `Bytes` references in `held.parts` and coalesces adjacent parts into full-MTU `STREAM`
+        // frames during `materialize`, so all `N` subscribers share the exact same `payload`
+        // buffer without `N` per-subscriber payload copies!
+        if prefix.length() > 0 {
+          sess.write(
+            slot.quic_sid,
+            prefix.to_owned(),
+            fin=fin && payload.length() == 0,
+          )
+        }
+        if payload.length() > 0 || (fin && prefix.length() == 0) {
+          sess.write(slot.quic_sid, shared_or_owned_bytes(payload), fin~)
         }
         if fin {
           slot.fin_written = true
@@ -863,6 +878,9 @@ fn ActivePeerConn::on_quic_session_wake(
       self.moqt.on_bidi_stream_data(bsid, bdata[:], bfin)
     }
     self.flush_wt(sess, now_us)
+    if self.closed && sess.phase == @conn.Phase::Active {
+      sess.close(0UL, b"", now_us, application=true)
+    }
   }
 
   self.dispatch_moqt_events(

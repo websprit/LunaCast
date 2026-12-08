@@ -35,6 +35,7 @@ LunaCast 会议系统由纯 MoonBit 多进程 SFU 服务端（`cmd/lunacast`）�
   - Opus 48 kHz 音频采用常驻 `AudioWorkletNode` 环形抖动缓冲（`web/audio_ring_worklet.js`）+ `DynamicsCompressorNode` 混音防爆音 + RFC 6464 主讲人发光环。
   - 动态 `1080p` 屏幕共享（无摄像头/麦克风时自动回退合成测试音视频源）。
   - 移动端竖屏摄像头自动方向烘焙与横竖屏动态编码切换（通话中旋转手机不拉伸、不横躺）。
+  - 可选**浏览器媒体端到端加密（E2EE）**（`web/e2ee_crypto.js`）：基于标准 WebCrypto `PBKDF2-HMAC-SHA256`（`100,000` 次迭代）派生房间绑定的不可导出 `AES-128-GCM` 密钥，每路编码器采用独立随机 CSPRNG IV 前缀并绑定 `(room, uid, kind, groupId, objectId, isKeyframe)` 上下文 AAD；口令永不发往服务端或 `/api/token`，而公开 `LOC (0x0B)` 属性头继续驱动 SFU 零解密主讲人提权、Dynacast 与 `altGroup` 切层。
 
 ---
 
@@ -87,15 +88,8 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 3. **首次信任自签名证书**：每台设备首次打开会提示“连接不安全”，点击 **高级 → 继续前往**（iOS Safari 点击 **显示详细信息 → 访问此网站**）即可解锁 `SecureContext`（摄像头、麦克风、屏幕共享、WebCodecs 与 WebTransport 在局域网 IP 下必须运行在 HTTPS 环境中）。
 4. 点击 **Join Meeting** 并允许摄像头与麦克风权限即可互通。
 
-> **公共/不可信 Wi-Fi 安全建议**
-> 默认情况下 `POST /api/token` 允许同源局域网浏览器签发房间票据。在共享网络中，务必启用访问码（内置单 IP 限流保护）：
-> ```bash
-> LUNACAST_MEETING_ACCESS_CODE="my-room-secret" ./examples/04_browser_meeting_demo.sh
-> ```
-> 若仅本机测试，可直接锁定回环地址：
-> ```bash
-> ./examples/04_browser_meeting_demo.sh --loopback-only
-> ```
+> **局域网默认访问码保护与参会者身份防冒充**
+> 在非回环局域网地址监听时，`meeting_dev_server.py` 默认自动生成并打印随机 8 位**房间访问码**（亦可通过 `LUNACAST_MEETING_ACCESS_CODE="my-room-secret"` 指定，或用 `./examples/04_browser_meeting_demo.sh --loopback-only` 锁定仅本机访问）。同时 `POST /api/token` 维护持久化 `ParticipantIdentityLedger` 与 HMAC 签名 `identityToken`，拦截同名 UID 冒充（`409 Conflict`）及被踢后同会话改名绕过。
 
 ### 3.3 页面 URL 查询参数速查（`meeting.html`）
 
@@ -109,7 +103,8 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 | `rate` | `0`（或 `500000`） | 可选接收带宽上限（bps，`0` 表示不限） |
 | `wt` | `https://host:4433/moq` | 开发调试覆盖 WebTransport 地址（禁止将同源 `/api/token` 自动签发的 JWT 发往非可信外部主机） |
 | `admin` | `https://host:8443` | 开发调试覆盖 `/certificate.sha256` 与 `/ws` 基础地址（同样受非可信主机 JWT 防外泄保护） |
-| `code` | `my-room-secret` | 预填服务端要求的房间访问码（页面读取后立即通过 `history.replaceState` 从地址栏剥离） |
+| `code`（或 `#code=`） | `my-room-secret` | 预填服务端要求的房间访问码（页面读取后立即通过 `history.replaceState` 从地址栏剥离） |
+| `#e2ee`（仅限锚点） | `my-e2ee-passphrase` | 通过 URL `#` 锚点预填客户端 WebCrypto `AES-128-GCM` 媒体端到端加密口令（读取后即刻从地址栏抹除，绝不发往 HTTP 门户或 SFU） |
 
 ### 3.4 内置自检与无头 Chrome 端到端测试
 
@@ -288,7 +283,7 @@ sudo systemctl enable --now lunacast
 ### 5.5 生产前后端分离接入（替代 `meeting_dev_server.py`）
 
 `examples/meeting_dev_server.py` 仅用于本机与局域网开发联调。上线生产时：
-1. 将 `web/` 目录下的静态文件（`meeting.html`、`meeting.js`、`audio_ring_worklet.js`、`lunacast_client.js`、`lunacast_wasm.js`、`lunacast_wasm.wasm`）部署到 CDN 或 Nginx/Caddy HTTPS 站点（如 `https://meet.example.com`）。
+1. 将 `web/` 目录下的静态文件（`meeting.html`、`meeting.js`、`e2ee_crypto.js`、`audio_ring_worklet.js`、`lunacast_client.js`、`lunacast_wasm.js`、`lunacast_wasm.wasm`）部署到 CDN 或 Nginx/Caddy HTTPS 站点（如 `https://meet.example.com`）。
 2. 将该前端源加入 `lunacast` 的 `--allowed-origins`。
 3. 在业务后端实现 `POST /api/token`，完成用户鉴权后签发作用域限定在房间内的 HS256 或 EdDSA JWT（格式与 `lunacast token --sub=<uid> --room=<room> --sources=camera,microphone,screen --ttl-sec=3600` 一致）。
 4. `/api/config` 直接下发 `wtUrl: "https://media.example.com:4433/moq"` 与 `adminUrl: "https://media.example.com:8443"`（指向 `lunacast` 原生 `--ws-listen` TLS 端口）。

@@ -428,6 +428,7 @@
     </div>
     <div class="header-meta">
       <span id="badgeRoom" class="pill" hidden>Room: -</span>
+      <span id="badgeE2ee" class="pill ok" hidden>E2EE: Off</span>
       <span id="badgePeers" class="pill" aria-live="polite" hidden>Participants: 1</span>
       <span id="badgeTransport" class="pill" aria-live="polite">Disconnected</span>
       <button id="btnCopyInvite" type="button" hidden>Copy Room Link</button>
@@ -456,6 +457,13 @@
             <div class="password-wrap">
               <input id="accessCodeInput" name="accessCode" type="password" autocomplete="current-password" placeholder="Required by server" enterkeyhint="done" />
               <button id="btnToggleAccessCode" type="button" class="password-toggle" aria-pressed="false" aria-label="Show access code">Show</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="e2eeKeyInput">E2EE Media Key (Optional, never leaves browser)</label>
+            <div class="password-wrap">
+              <input id="e2eeKeyInput" name="e2eeKey" type="password" autocomplete="off" placeholder="Off (SFU sees cleartext)" enterkeyhint="done" />
+              <button id="btnToggleE2eeKey" type="button" class="password-toggle" aria-pressed="false" aria-label="Show E2EE media key">Show</button>
             </div>
           </div>
         </div>

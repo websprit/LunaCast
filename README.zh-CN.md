@@ -15,7 +15,7 @@
 - **原生面向 MoQ，摆脱传统 WebRTC 历史包袱**：传统 WebRTC SFU 背负 `SDP + ICE + DTLS + SRTP + SCTP` 五层历史复杂度；LunaCast 基于 IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**，直接将实时媒体发布/订阅统一在 **QUIC**、**WebTransport over HTTP/3**（`draft-ietf-webtrans-http3-17`）与 **WebSocket `QMUX-v1`** 多路复用降级通道之上。
 - **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 237 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
 - **零堆分配热路径与确定性低内存**：媒体转发采用 `#valtype` 栈值描述符、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传——稳态 Subgroup 转发 **`0` 次 `moonbit_malloc`**，1 推 100 扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**，在线真实 UDP QUIC 全栈常驻内存仅 **`~59.8 KiB / conn`**。
-- **原生兼容端到端加密（E2EE）的会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人视频提权、MOQT `REQUEST_UPDATE` Dynacast 启停以及 `altGroup` 关键帧边界零黑屏跨轨切层。
+- **端到端加密（E2EE）与零解密会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人提权、MOQT `REQUEST_UPDATE` Dynacast 启停及 `altGroup` 关键帧边界跨轨切层；网页会议客户端原生内置基于 WebCrypto `AES-128-GCM` 的媒体端到端加密（`web/e2ee_crypto.js`）。
 
 ---
 
@@ -61,11 +61,13 @@
 moon build --target native --release cmd/lunacast
 LUNACAST=./_build/native/release/build/cmd/lunacast/lunacast.exe
 
-# 使用内置子命令签发 HS256 房间参会者 JWT（亦支持 --alg=EdDSA）
-export LUNACAST_AUTH_JWT_SECRET="replace-with-at-least-16-byte-secret"
-ALICE_JWT="$("$LUNACAST" token --sub=alice --room=demo --sources=camera,microphone --ttl-sec=3600)"
+# 使用内置子命令签发 Ed25519 (EdDSA) 房间参会者 JWT（媒体节点仅持 32 字节公钥，零签发私钥暴露）
+export LUNACAST_AUTH_ED25519_SEED_HEX="$(openssl rand -hex 32)"
+export LUNACAST_AUTH_JWT_ED25519_PUB="$("$LUNACAST" token --print-ed25519-pub)"
+ALICE_JWT="$("$LUNACAST" token --alg=EdDSA --sub=alice --room=demo --sources=camera,microphone --ttl-sec=3600)"
+unset LUNACAST_AUTH_ED25519_SEED_HEX
 
-# 启动 4-Worker 多进程单端口节点（开启房间作用域校验与自动 MSF 目录合成）
+# 启动 4-Worker 多进程单端口节点（Linux CAP_BPF 主机可切为 --dispatch=ebpf 内核零跳分流）
 LUNACAST_CLUSTER_SECRET="$(openssl rand -hex 32)" \
 LUNACAST_CERT_SEED="$(openssl rand -hex 32)" \
 LUNACAST_ADMIN_TOKEN="$(openssl rand -hex 16)" \
@@ -80,8 +82,8 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 ```
 
 > **安全默认策略（Fail-Closed）**：
-> - **默认强制鉴权**：未配置有效 JWT 验签密钥（`LUNACAST_AUTH_JWT_SECRET` / `--auth-jwt-secret-file` ≥ 16 字节，或 32 字节 Hex `LUNACAST_AUTH_JWT_ED25519_PUB`）时，`lunacast` 会直接拒绝启动；仅本地开发联调或基准压测时，可显式传入 `--allow-unauthenticated=true`（或 `LUNACAST_ALLOW_UNAUTHENTICATED=true`）放行无鉴权模式。
-> - **默认关闭调试 HTTP**：`--enable-debug-http` 默认为 `false`（关闭 `/announced` 与 `/fetch/*` 调试接口），仅在本地排查轨道状态时按需开启 `--enable-debug-http=true`。
+> - **默认强制鉴权与子进程密钥隔离**：未配置有效 JWT 验签密钥（32 字节 Hex `LUNACAST_AUTH_JWT_ED25519_PUB` 或 ≥ 16 字节 `LUNACAST_AUTH_JWT_SECRET`）时直接拒绝启动（仅本地开发可显式传 `--allow-unauthenticated=true`）。多进程 Supervisor 采用 `inherit_env=false` + 一次性匿名 `stdin` 管道注入密钥（`/proc/<pid>/environ` 零密钥暴露），非 0 媒体 Worker 仅接收单向 KDF 子密钥。
+> - **明文传输拦截与默认关闭调试 HTTP**：非回环明文 `--admin-http`、未配 TLS 证书的非回环 `--ws-listen` 以及非回环明文 `http://` etcd / `redis://` 默认拒绝启动（需显式 `--allow-insecure-transport=true` 豁免）；`--enable-debug-http` 默认为 `false`。
 
 ---
 

@@ -531,10 +531,71 @@ pub impl ClusterDirectory for RedisDirectory with fn withdraw_route(
 }
 
 ///|
+pub impl ClusterDirectory for RedisDirectory with fn publish_revocation(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rec.revision
+  }
+  let cur_floor = self.store.lookup_revocation(rec.subject, now_ms)
+  let eff_gen = if rec.revoke_below_gen > cur_floor {
+    rec.revoke_below_gen
+  } else {
+    cur_floor
+  }
+  let stamped : SubjectRevocation = {
+    subject: rec.subject,
+    revoke_below_gen: eff_gen,
+    revision: rev,
+    lease_until_ms: 0UL,
+  }
+  let suffix = subject_kv_suffix(rec.subject)
+  let encoded = encode_subject_revocation(stamped)
+  self.set_key(
+    "\{self.prefix}:revoke:\{suffix}",
+    seal_directory_value(self.auth_secret[:], encoded[:]),
+    ttl_ms,
+  )
+  let exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  self.store.upsert_revocation({ ..stamped, lease_until_ms: exp, })
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn publish_track_mute(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rec.revision
+  }
+  let stamped : TrackMuteRecord = { ..rec, revision: rev, lease_until_ms: 0UL, }
+  let suffix = track_kv_suffix(rec.track)
+  let encoded = encode_track_mute_record(stamped)
+  self.set_key(
+    "\{self.prefix}:mute:\{suffix}",
+    seal_directory_value(self.auth_secret[:], encoded[:]),
+    ttl_ms,
+  )
+  let exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  self.store.upsert_track_mute({ ..stamped, lease_until_ms: exp, })
+}
+
+///|
 pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
   let match_pat = string_to_utf8_bytes("\{self.prefix}:*")
   let keys : Array[Bytes] = []
-  let max_keys = self.store.max_nodes + self.store.max_routes
+  let max_keys = self.store.max_nodes +
+    self.store.max_routes +
+    self.store.max_policies * 2
   let mut cursor = b"0"
   let mut rounds = 0
   let mut scan_complete = false
@@ -564,13 +625,22 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
 
   let remote_nodes : Array[NodeRecord] = []
   let remote_routes : Array[RouteOrigin] = []
+  let remote_revocations : Array[SubjectRevocation] = []
+  let remote_mutes : Array[TrackMuteRecord] = []
   let node_pfx = "\{self.prefix}:node:"
   let route_pfx = "\{self.prefix}:route:"
+  let rev_pfx = "\{self.prefix}:revoke:"
+  let mute_pfx = "\{self.prefix}:mute:"
   let obs_ttl = default_lease_ttl_ms * 2UL
   let obs_exp = if obs_ttl > 0xFFFF_FFFF_FFFF_FFFFUL - now_ms {
     0xFFFF_FFFF_FFFF_FFFFUL
   } else {
     now_ms + obs_ttl
+  }
+  let pol_exp = if default_policy_ttl_ms > 0xFFFF_FFFF_FFFF_FFFFUL - now_ms {
+    0xFFFF_FFFF_FFFF_FFFFUL
+  } else {
+    now_ms + default_policy_ttl_ms
   }
 
   let mut idx = 0
@@ -626,6 +696,36 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
               }
               remote_routes.push(bounded_rt)
             }
+          } else if kstr.has_prefix(rev_pfx) {
+            guard open_directory_value(self.auth_secret[:], vraw[:])
+              is Some(verified) else {
+              continue
+            }
+            if (Some(decode_subject_revocation(verified[:])) catch {
+                _ => None
+              })
+              is Some(rv) {
+              let bounded_rv = if rv.lease_until_ms == 0UL {
+                { ..rv, lease_until_ms: pol_exp, }
+              } else {
+                rv
+              }
+              remote_revocations.push(bounded_rv)
+            }
+          } else if kstr.has_prefix(mute_pfx) {
+            guard open_directory_value(self.auth_secret[:], vraw[:])
+              is Some(verified) else {
+              continue
+            }
+            if (Some(decode_track_mute_record(verified[:])) catch { _ => None })
+              is Some(mt) {
+              let bounded_mt = if mt.lease_until_ms == 0UL {
+                { ..mt, lease_until_ms: pol_exp, }
+              } else {
+                mt
+              }
+              remote_mutes.push(bounded_mt)
+            }
           }
         }
       }
@@ -638,8 +738,29 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
   } else {
     self.store.merge_partial_snapshot(remote_nodes, remote_routes, now_ms)
   }
+  self.store.merge_remote_policies(
+    remote_revocations, remote_mutes, scan_complete, now_ms,
+  )
   self.store.expire_stale(now_ms)
   self.store.take_deltas()
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn lookup_revocation(
+  self,
+  subject,
+  now_ms~,
+) {
+  self.store.lookup_revocation(subject, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn is_track_muted_in_dir(
+  self,
+  track,
+  now_ms~,
+) {
+  self.store.is_track_muted(track, now_ms)
 }
 
 ///|

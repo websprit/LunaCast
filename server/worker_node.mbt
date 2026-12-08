@@ -69,34 +69,116 @@ pub(all) struct WorkerReadyInfo {
 let public_cert_bucket_sec : Int64 = 432_000L
 
 ///|
-/// Derive this node's public client-facing ECDSA P-256 certificate using a domain-separated seed.
+fn extract_public_cert_san_host(uri : String) -> String {
+  if uri.is_empty() {
+    return "localhost"
+  }
+  let rest : StringView = if uri.has_prefix("https://") {
+    uri[8:]
+  } else if uri.has_prefix("moqt://") {
+    uri[7:]
+  } else {
+    return "localhost"
+  }
+  let mut end = rest.length()
+  for i = 0; i < rest.length(); i = i + 1 {
+    let c = rest.code_unit_at(i).to_int()
+    if c == 47 || c == 63 || c == 35 {
+      end = i
+      break
+    }
+  }
+  if end <= 0 {
+    return "localhost"
+  }
+  match parse_host_port_strict(rest[0:end]) {
+    Some((host, _)) =>
+      if host == "localhost" ||
+        host == "127.0.0.1" ||
+        host == "[::1]" ||
+        host == "0.0.0.0" ||
+        host == "[::]" {
+        "localhost"
+      } else if host.length() > 2 &&
+        host.has_prefix("[") &&
+        host.has_suffix("]") {
+        host[1:host.length() - 1].to_owned()
+      } else {
+        host
+      }
+    None => "localhost"
+  }
+}
+
+///|
+/// Derive this node's public client-facing ECDSA P-256 certificate using a domain-separated seed
+/// (or pre-derived `public_cert_subseed` on least-privilege workers) and matching `public_uri` SAN.
 pub fn derive_public_cert(
   cfg : LunaCastConfig,
   serial_epoch~ : UInt64 = 0UL,
 ) -> @driver.ServerCert raise {
-  let pub_seed = @cluster.derive_subkey(
-    cfg.cert_seed[:],
-    b"lunacast-public-cert-v1"[:],
-  )
+  let pub_seed = if cfg.public_cert_subseed.length() == 32 {
+    cfg.public_cert_subseed
+  } else {
+    @cluster.derive_subkey(cfg.cert_seed[:], b"lunacast-public-cert-v1"[:])
+  }
+  let san_host = extract_public_cert_san_host(cfg.public_uri)
   @driver.generate_deterministic_p256_cert(
     pub_seed[:],
-    host="localhost",
+    host=san_host,
     valid_days=10,
     serial_epoch~,
   )
 }
 
 ///|
-/// Derive this node's dedicated inter-node Raw QUIC mTLS certificate using a node-scoped
-/// domain-separated seed (`lunacast-mesh-cert-v1:<node_id>`) so distinct nodes never share
-/// the same L3 private key, and tighten lifetime to 90 days.
-pub fn derive_mesh_cert(cfg : LunaCastConfig) -> @driver.ServerCert raise {
-  let domain = @cluster.string_to_utf8_bytes(
-    "lunacast-mesh-cert-v1:\{cfg.node_id}",
-  )
-  let mesh_seed = @cluster.derive_subkey(cfg.cert_seed[:], domain[:])
+fn derive_mesh_cert_and_ca(
+  cfg : LunaCastConfig,
+) -> (@driver.ServerCert, Bytes) raise {
+  if cfg.mesh_cert_subseed.length() == 32 && !cfg.mesh_leaf_cert_der.is_empty() {
+    let rebuilt = @driver.assemble_mesh_node_cert(
+      cfg.mesh_leaf_cert_der,
+      cfg.mesh_cert_subseed[:],
+    )
+    return (rebuilt, cfg.mesh_ca_cert_der)
+  }
   let sni = if cfg.mesh_sni.is_empty() { "localhost" } else { cfg.mesh_sni }
-  @driver.generate_mesh_mtls_cert(mesh_seed[:], host=sni, valid_days=90)
+  let ca_subseed = @cluster.derive_subkey(
+    cfg.cert_seed[:],
+    b"lunacast-mesh-ca-v1"[:],
+  )
+  let mesh_seed = if cfg.mesh_cert_subseed.length() == 32 {
+    cfg.mesh_cert_subseed
+  } else {
+    let domain = @cluster.string_to_utf8_bytes(
+      "lunacast-mesh-cert-v1:\{cfg.node_id}",
+    )
+    @cluster.derive_subkey(cfg.cert_seed[:], domain[:])
+  }
+  @driver.generate_ca_signed_mesh_cert(
+    ca_subseed[:],
+    mesh_seed[:],
+    host=sni,
+    valid_days=90,
+  )
+}
+
+///|
+/// Derive this node's dedicated inter-node Raw QUIC mTLS certificate using a node-scoped
+/// domain-separated seed (`lunacast-mesh-cert-v1:<node_id>`) signed by the Cluster Mesh Root CA
+/// so distinct nodes never share leaf private keys yet mutually authenticate across K8s pods.
+pub fn derive_mesh_cert(cfg : LunaCastConfig) -> @driver.ServerCert raise {
+  let (cert, _) = derive_mesh_cert_and_ca(cfg)
+  cert
+}
+
+///|
+/// Derive only the public X.509 DER certificate of this configuration's Cluster Mesh Root CA
+/// (`lunacast-mesh-ca-v1`), suitable for cross-domain `--trusted-cert-files` / `trusted_cert_ders`
+/// peering without sharing `cert_seed` or any private key.
+pub fn derive_mesh_ca_cert_der(cfg : LunaCastConfig) -> Bytes raise {
+  let (_, ca_der) = derive_mesh_cert_and_ca(cfg)
+  ca_der
 }
 
 ///|
@@ -108,6 +190,7 @@ pub struct WorkerRuntime {
   priv mut cert_last_rotate_ms : UInt64
   priv mut cert_rotation_seq : UInt64
   priv mesh_cert : @driver.ServerCert
+  priv mesh_ca_cert_der : Bytes
   priv relay : @relay.RelayEngine
   priv loop_pub_peer : @relay.PeerId
   priv loop_sub_peer : @relay.PeerId
@@ -175,7 +258,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
   let public_tls_server = @driver.RotatingTlsServer::new(cert, alpn=[
     "moqt-23", "h3",
   ])
-  let mesh_cert = derive_mesh_cert(cfg)
+  let (mesh_cert, mesh_ca_cert_der) = derive_mesh_cert_and_ca(cfg)
   let relay = @relay.RelayEngine::new()
   guard relay.add_peer(is_internal=true) is Some(loop_pub_peer) else {
     raise Failure::Failure("failed allocating internal loop_pub_peer")
@@ -208,6 +291,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     cert_last_rotate_ms: 0UL,
     cert_rotation_seq: init_bucket,
     mesh_cert,
+    mesh_ca_cert_der,
     relay,
     loop_pub_peer,
     loop_sub_peer,
@@ -758,186 +842,4 @@ fn WorkerRuntime::fail_all_cascade_waits(
       }
     }
   }
-}
-
-///|
-fn WorkerRuntime::has_cascade_consumers(
-  self : WorkerRuntime,
-  track : @wire.FullTrackName,
-) -> Bool {
-  // Any live local subscriber (even if temporarily paused by SFU BWE congestion or client PAUSED=1)
-  // MUST retain the upstream cascade pull; reaping tears down the TrackHub and emits PUBLISH_DONE!
-  if self.relay.find_track(track) is Some(tid) &&
-    self.relay.track_subscriber_count(tid) > 0 {
-    return true
-  }
-  let tkey = @relay.encode_track_key(track)
-  if self.sibling_sinks.get(tkey) is Some(arr) {
-    for s in arr {
-      if s.active {
-        return true
-      }
-    }
-  }
-  for _, pc in self.conns {
-    if !pc.closed {
-      if pc.switcher.has_pending_track(track) {
-        return true
-      }
-      for rv in pc.pending_rendezvous {
-        if rv.track == track {
-          return true
-        }
-      }
-    }
-  }
-  for _, pc in self.mesh_conns {
-    if !pc.closed {
-      for rv in pc.pending_rendezvous {
-        if rv.track == track {
-          return true
-        }
-      }
-    }
-  }
-  for _, wp in self.ws_peers {
-    if wp.switcher.has_pending_track(track) {
-      return true
-    }
-    for rv in wp.pending_rendezvous {
-      if rv.track == track {
-        return true
-      }
-    }
-  }
-  false
-}
-
-///|
-/// Reclaim idle L2 Loopback and L3 Mesh upstream pulls once all local and sibling consumers detach.
-fn WorkerRuntime::reap_idle_cascade_pulls(
-  self : WorkerRuntime,
-  now_ms : UInt64,
-) -> Unit {
-  if self.active_l2_pulls.is_empty() && self.active_l3_pulls.is_empty() {
-    return
-  }
-  if now_ms < self.last_cascade_reap_ms ||
-    now_ms - self.last_cascade_reap_ms < 50UL {
-    return
-  }
-  self.last_cascade_reap_ms = now_ms
-  for _, l2 in self.active_l2_pulls {
-    if !l2.unsub_requested &&
-      now_ms >= l2.opened_ms &&
-      now_ms - l2.opened_ms >= 80UL &&
-      !self.has_cascade_consumers(l2.track) {
-      l2.unsub_requested = true
-      ignore(l2.stop_q.try_put(()) catch { _ => false })
-    }
-  }
-  let idle_l3 : Array[(Bytes, UInt16, @wire.FullTrackName)] = []
-  for tkey, l3 in self.active_l3_pulls {
-    if now_ms >= l3.opened_ms &&
-      now_ms - l3.opened_ms >= 80UL &&
-      !self.has_cascade_consumers(l3.track) {
-      idle_l3.push((tkey, l3.origin_node, l3.track))
-    }
-  }
-  for item in idle_l3 {
-    let (tkey, onid, tr) = item
-    self.active_l3_pulls.remove(tkey)
-    ignore(self.pending_mesh_unsubs.try_put((onid, tr)) catch { _ => false })
-  }
-}
-
-///|
-/// Deduplicated L2/L3 subscription miss handler: NEVER registers a premature empty TrackHub
-/// before the upstream sibling or remote node confirms the track exists (§7.5)!
-fn WorkerRuntime::handle_sub_miss(
-  self : WorkerRuntime,
-  ctx : WorkerRunCtx,
-  track : @wire.FullTrackName,
-) -> Bool {
-  let tkey = @relay.encode_track_key(track)
-  // Fast idempotence guard: if an L2 or L3 pull is already active or in-flight for `track`,
-  // NEVER re-acquire `loop_pulls` or push duplicate requests on `tick_rendezvous` retries!
-  if self.relay.is_publisher_bound(track) ||
-    self.loop_pulls.has_track(track) ||
-    self.active_l2_pulls.contains(tkey) ||
-    self.active_l3_pulls.contains(tkey) {
-    return true
-  }
-
-  // 1. Check intra-node sibling workers first (Level 2: 32B Loopback TCP, 0 crypto).
-  let target_sibling = self.find_sibling_owner(track.track_ns)
-  if target_sibling is Some(owner_slot) && owner_slot != self.cfg.worker_slot {
-    if self.loop_pulls.acquire(track, owner_slot) is Some((slot_id, is_first)) {
-      if is_first {
-        let put_ok = self.pending_loop_reqs.try_put(
-          (owner_slot, slot_id, track),
-        ) catch {
-          _ => false
-        }
-        if !put_ok {
-          ignore(self.loop_pulls.release(track, owner_worker=owner_slot))
-          return false
-        }
-      }
-      return true
-    }
-  }
-
-  // 2. Check inter-node `ClusterDirectory` origins (Level 3: Raw QUIC mTLS single-pull),
-  //    ranked by (non-Draining > lowest hop_count > HRW score) with automatic failover to origins[1..]!
-  let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
-  let origins = ctx.dir.lookup_route_origins(
-    track.track_ns,
-    exclude_node=self.cfg.node_id,
-    now_ms~,
-  )
-  let ranked = rank_l3_route_origins(self.cfg.node_id, track, origins, nid => {
-    ctx.dir.get_node(nid, now_ms~)
-  })
-  if !ranked.is_empty() {
-    // HRW Rendezvous Worker election: when running multi-worker (`workers > 1`), only the
-    // designated rendezvous worker pulls cross-node; siblings pull from it over L2 Loopback!
-    if self.cfg.workers > 1 {
-      let rw = @cluster.select_rendezvous_worker(
-        track,
-        self.cfg.workers.to_byte(),
-      )
-      if rw != self.cfg.worker_slot && self.lookup_sibling_addr(rw) is Some(_) {
-        if self.loop_pulls.acquire(track, rw) is Some((slot_id, is_first)) {
-          if is_first {
-            let put_ok = self.pending_loop_reqs.try_put((rw, slot_id, track)) catch {
-              _ => false
-            }
-            if !put_ok {
-              ignore(self.loop_pulls.release(track, owner_worker=rw))
-              return false
-            }
-          }
-          return true
-        }
-      }
-    }
-    let (first_node, first_addr, first_hop) = ranked[0]
-    let put_ok = self.pending_mesh_reqs.try_put(
-      (first_node, first_addr, first_hop, track),
-    ) catch {
-      _ => false
-    }
-    if put_ok {
-      self.active_l3_pulls[tkey] = {
-        track,
-        origin_node: first_node,
-        opened_ms: now_ms,
-        candidates: ranked,
-        next_cand_idx: 1,
-      }
-      return true
-    }
-  }
-  false
 }

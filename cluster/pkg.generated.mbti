@@ -20,6 +20,10 @@ pub fn decode_node_record(BytesView) -> NodeRecord raise ClusterError
 
 pub fn decode_route_origin(BytesView) -> RouteOrigin raise ClusterError
 
+pub fn decode_subject_revocation(BytesView) -> SubjectRevocation raise ClusterError
+
+pub fn decode_track_mute_record(BytesView) -> TrackMuteRecord raise ClusterError
+
 pub fn decode_utf8_strict(BytesView) -> String raise ClusterError
 
 pub let default_lease_ttl_ms : UInt64
@@ -28,13 +32,21 @@ pub let default_max_hops : Byte
 
 pub let default_max_nodes : Int32
 
+pub let default_max_policies : Int32
+
 pub let default_max_routes : Int32
+
+pub let default_policy_ttl_ms : UInt64
 
 pub fn derive_subkey(BytesView, BytesView) -> Bytes
 
 pub fn encode_node_record(NodeRecord) -> Bytes raise ClusterError
 
 pub fn encode_route_origin(RouteOrigin) -> Bytes raise ClusterError
+
+pub fn encode_subject_revocation(SubjectRevocation) -> Bytes raise ClusterError
+
+pub fn encode_track_mute_record(TrackMuteRecord) -> Bytes raise ClusterError
 
 pub fn hash_full_track(@wire.FullTrackName) -> UInt64
 
@@ -58,6 +70,10 @@ pub fn select_rendezvous_worker(@wire.FullTrackName, Byte) -> Byte
 
 pub fn string_to_utf8_bytes(String) -> Bytes
 
+pub fn subject_kv_suffix(String) -> String
+
+pub fn track_kv_suffix(@wire.FullTrackName) -> String
+
 // Errors
 #derive(Eq, @debug.Debug)
 pub(all) suberror ClusterError {
@@ -75,6 +91,8 @@ pub(all) enum ClusterDelta {
   NodeExpired(UInt16)
   RoutePublished(RouteOrigin)
   RouteWithdrawn(namespace_prefix~ : @wire.TrackNamespace, origin_node~ : UInt16)
+  SubjectRevoked(SubjectRevocation)
+  TrackMuteChanged(TrackMuteRecord)
 }
 
 pub struct ClusterStateStore {
@@ -87,14 +105,19 @@ pub fn ClusterStateStore::deltas_dropped(Self) -> UInt64
 pub fn ClusterStateStore::expire_stale(Self, UInt64) -> Unit
 pub fn ClusterStateStore::get_node(Self, UInt16, UInt64) -> NodeRecord?
 pub fn ClusterStateStore::healthy_nodes(Self, UInt64) -> Array[NodeRecord]
+pub fn ClusterStateStore::is_track_muted(Self, @wire.FullTrackName, UInt64) -> Bool
+pub fn ClusterStateStore::lookup_revocation(Self, String, UInt64) -> Int64
 pub fn ClusterStateStore::lookup_route_origins(Self, @wire.TrackNamespace, UInt16, UInt64) -> Array[RouteOrigin]
 pub fn ClusterStateStore::lookup_sub_namespaces(Self, @wire.TrackNamespace, UInt16, UInt64) -> Array[@wire.TrackNamespace]
 pub fn ClusterStateStore::merge_partial_snapshot(Self, Array[NodeRecord], Array[RouteOrigin], UInt64) -> Unit raise ClusterError
-pub fn ClusterStateStore::new(local_node~ : UInt16, max_nodes? : Int32, max_routes? : Int32, max_hops? : Byte, max_pending_deltas? : Int32) -> Self
+pub fn ClusterStateStore::merge_remote_policies(Self, Array[SubjectRevocation], Array[TrackMuteRecord], Bool, UInt64) -> Unit raise ClusterError
+pub fn ClusterStateStore::new(local_node~ : UInt16, max_nodes? : Int32, max_routes? : Int32, max_policies? : Int32, max_hops? : Byte, max_pending_deltas? : Int32) -> Self
 pub fn ClusterStateStore::reconcile_snapshot(Self, Array[NodeRecord], Array[RouteOrigin], UInt64) -> Unit raise ClusterError
 pub fn ClusterStateStore::take_deltas(Self) -> Array[ClusterDelta]
 pub fn ClusterStateStore::upsert_node(Self, NodeRecord) -> Bool raise ClusterError
+pub fn ClusterStateStore::upsert_revocation(Self, SubjectRevocation) -> Bool raise ClusterError
 pub fn ClusterStateStore::upsert_route(Self, RouteOrigin) -> Bool raise ClusterError
+pub fn ClusterStateStore::upsert_track_mute(Self, TrackMuteRecord) -> Bool raise ClusterError
 
 pub struct EtcdDirectory {
   // private fields
@@ -156,6 +179,22 @@ pub fn StaticGossipDirectory::replay_drops(Self) -> UInt64
 pub async fn StaticGossipDirectory::request_anti_entropy(Self) -> Unit
 pub impl ClusterDirectory for StaticGossipDirectory
 
+#derive(Eq, @debug.Debug)
+pub(all) struct SubjectRevocation {
+  subject : String
+  revoke_below_gen : Int64
+  revision : UInt64
+  lease_until_ms : UInt64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TrackMuteRecord {
+  track : @wire.FullTrackName
+  muted : Bool
+  revision : UInt64
+  lease_until_ms : UInt64
+}
+
 // Type aliases
 
 // Traits
@@ -165,9 +204,13 @@ pub(open) trait ClusterDirectory {
   async fn remove_node(Self, UInt16) -> Unit
   async fn publish_route(Self, RouteOrigin, ttl_ms~ : UInt64, now_ms~ : UInt64) -> Bool
   async fn withdraw_route(Self, @wire.TrackNamespace, UInt16) -> Unit
+  async fn publish_revocation(Self, SubjectRevocation, ttl_ms~ : UInt64, now_ms~ : UInt64) -> Bool
+  async fn publish_track_mute(Self, TrackMuteRecord, ttl_ms~ : UInt64, now_ms~ : UInt64) -> Bool
   async fn sync(Self, now_ms~ : UInt64) -> Array[ClusterDelta]
   fn healthy_nodes(Self, now_ms~ : UInt64) -> Array[NodeRecord]
   fn get_node(Self, UInt16, now_ms~ : UInt64) -> NodeRecord?
+  fn lookup_revocation(Self, String, now_ms~ : UInt64) -> Int64
+  fn is_track_muted_in_dir(Self, @wire.FullTrackName, now_ms~ : UInt64) -> Bool
   fn lookup_route_origins(Self, @wire.TrackNamespace, exclude_node~ : UInt16, now_ms~ : UInt64) -> Array[RouteOrigin]
   fn lookup_sub_namespaces(Self, @wire.TrackNamespace, exclude_node~ : UInt16, now_ms~ : UInt64) -> Array[@wire.TrackNamespace]
   fn pick_goaway_uri(Self, draining_node~ : UInt16, session_seed~ : UInt64, now_ms~ : UInt64) -> String?

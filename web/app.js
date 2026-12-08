@@ -12,22 +12,30 @@ let rxFrames = 0;
 const subscribedTrackKeys = new Set();
 const subscribedAltGroups = new Set();
 
-// Populate fields from URL query parameters (`?wt=...&admin=...&room=...&uid=...&jwt=...&pub=...`).
+// Populate fields from URL parameters (`?wt=...&admin=...&room=...&uid=...&pub=...#jwt=...`).
 (function initFromQuery() {
   const q = new URLSearchParams(location.search);
+  const h = new URLSearchParams(location.hash.replace(/^#/, ""));
   if (q.get("wt")) $("wtUrl").value = q.get("wt");
   if (q.get("admin")) $("adminUrl").value = q.get("admin");
   if (q.get("mode")) $("transportMode").value = q.get("mode");
   if (q.get("pub")) $("publishMode").value = q.get("pub");
   if (q.get("room")) $("roomId").value = q.get("room");
   if (q.get("uid")) $("uid").value = q.get("uid");
-  if (q.get("jwt")) {
-    $("jwt").value = q.get("jwt");
-    // Strip JWT from the browser address bar / history immediately after reading.
+  const incomingJwt = h.get("jwt") || q.get("jwt") || "";
+  if (incomingJwt) {
+    $("jwt").value = incomingJwt;
+    // Strip JWT from both query and hash in the browser address bar / history immediately after reading.
     try {
       const cleanUrl = new URL(location.href);
       cleanUrl.searchParams.delete("jwt");
-      history.replaceState(null, "", cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+      h.delete("jwt");
+      const nextHash = h.toString();
+      history.replaceState(
+        null,
+        "",
+        cleanUrl.pathname + cleanUrl.search + (nextHash ? `#${nextHash}` : ""),
+      );
     } catch {}
   }
 })();

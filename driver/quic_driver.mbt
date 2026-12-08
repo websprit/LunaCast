@@ -181,14 +181,7 @@ fn ct_eq16(a : BytesView, b : BytesView) -> Bool {
 /// OS-independent `@socket.Addr` equality (avoids macOS/BSD `sockaddr_in.sin_len` byte mismatch
 /// between kernel `recvfrom`/`getsockname` addresses and user-constructed `Addr::parse` values).
 pub fn addr_eq(a : @socket.Addr, b : @socket.Addr) -> Bool {
-  if a.is_ipv6() != b.is_ipv6() {
-    return false
-  }
-  if !a.is_ipv6() {
-    a.ip() == b.ip() && a.port() == b.port()
-  } else {
-    a.port() == b.port() && a.to_string() == b.to_string()
-  }
+  ffi_addr_eq(a, b)
 }
 
 ///|
@@ -607,6 +600,7 @@ pub async fn run_quic_udp_server(
   cfg : QuicServerConfig,
   cert : ServerCert,
   on_ready~ : (@socket.Addr) -> Unit,
+  on_socket_bound~ : (Int32, @socket.Addr) -> Unit raise = (_, _) => (),
   on_kick_ready~ : (() -> Unit) -> Unit = _ => (),
   on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit,
   on_drain~ : (@conn.Endpoint[@socket.Addr], Int64) -> Unit = (_, _) => (),
@@ -631,6 +625,7 @@ pub async fn run_quic_udp_server(
     }
   }
   defer close_srv()
+  on_socket_bound(udp_server_raw_fd(udp_srv), udp_srv.addr)
   on_ready(udp_srv.addr)
 
   let clock = MonotonicClock::start()

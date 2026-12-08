@@ -724,9 +724,10 @@ export class LunaCastSession {
 
   async _connectWs(baseOrWsUrl) {
     const trimmed = baseOrWsUrl.replace(/\/$/, "");
-    const wsUrl = /^wss?:\/\//i.test(trimmed)
-      ? (trimmed.endsWith("/ws") ? trimmed : `${trimmed}/ws`)
-      : `${trimmed.replace(/^http/i, "ws")}/ws`;
+    const protoFixed = /^wss?:\/\//i.test(trimmed)
+      ? trimmed
+      : trimmed.replace(/^http/i, "ws");
+    const wsUrl = protoFixed.endsWith("/ws") ? protoFixed : `${protoFixed}/ws`;
     const qmux = new WsQmuxTransport(wsUrl);
     await qmux.connect(8000);
     this.qmux = qmux;

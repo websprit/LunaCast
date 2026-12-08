@@ -98,12 +98,29 @@ fn RelayEngine::dispatch_object_piece(
   hub.bytes_in += plen64
   self.total_bytes_in += plen64
 
-  ignore(hub.cache.insert(obj))
+  let will_cache = hub.cache.mode != Disabled &&
+    hub.cache.cap_bytes > 0L &&
+    obj.status == @wire.obj_status_normal &&
+    obj.is_first_piece() &&
+    obj.is_last_piece()
+  let fan_obj : FastObjectRef = if will_cache || hub.subs.length() > 1 {
+    let sp = materialize_shared_bytes(obj.payload)
+    let sr : BytesView = if will_cache {
+      materialize_shared_bytes(obj.raw_props)[:]
+    } else {
+      obj.raw_props
+    }
+    { ..obj, raw_props: sr, payload: sp[:], }
+  } else {
+    obj
+  }
 
-  let eff_pub_prio = if obj.default_priority {
+  ignore(hub.cache.insert(fan_obj))
+
+  let eff_pub_prio = if fan_obj.default_priority {
     hub.default_priority
   } else {
-    obj.priority
+    fan_obj.priority
   }
   let mut fanned = 0
   let subs = hub.subs
@@ -112,13 +129,17 @@ fn RelayEngine::dispatch_object_piece(
     let sub_key : SubKey = { req_id: sub.req_id, track: tid, }
     if sub.paused ||
       sub.sfu_congestion_paused ||
-      !sub.range.matches(obj.group_id, obj.object_id) {
+      !sub.range.matches(fan_obj.group_id, fan_obj.object_id) {
       // §11.3.2: If an open Subgroup stream omits an object due to pause or narrowed filter,
       // notify the pacer so resumption resets and opens a fresh Subgroup stream!
-      if obj.is_first_piece() &&
-        obj.delivery == @wire.Subgroup &&
+      if fan_obj.is_first_piece() &&
+        fan_obj.delivery == @wire.Subgroup &&
         self.peers.get(sub.peer_id.key) is Some(sp) {
-        sp.pacer.notify_subgroup_gap(sub_key, obj.group_id, obj.subgroup_id)
+        sp.pacer.notify_subgroup_gap(
+          sub_key,
+          fan_obj.group_id,
+          fan_obj.subgroup_id,
+        )
       }
       continue
     }
@@ -132,8 +153,8 @@ fn RelayEngine::dispatch_object_piece(
         group_order: sub.group_order,
         delivery_timeout_ms: sub.delivery_timeout_ms,
       }
-      let outcome = sub_peer.pacer.enqueue_routed(obj, route, now_ms)
-      if outcome == Enqueued && obj.is_first_piece() {
+      let outcome = sub_peer.pacer.enqueue_routed(fan_obj, route, now_ms)
+      if outcome == Enqueued && fan_obj.is_first_piece() {
         fanned += 1
       }
     }
@@ -449,13 +470,16 @@ pub fn RelayEngine::poll_peer_next(
 }
 
 ///|
-/// Drain a queued 0-byte `ResetStream` for `peer` even while token-bucket rate-capped.
+/// Drain a queued 0-byte `ResetStream` for `peer` even while token-bucket rate-capped,
+/// proactively shedding stale video frames/groups when `now_ms` is provided so rate limits drop
+/// frames immediately instead of stalling until the 128 KiB buffer ceiling.
 pub fn RelayEngine::poll_peer_reset_only(
   self : RelayEngine,
   peer : PeerId,
+  now_ms? : UInt64,
 ) -> PacerOp {
   guard self.peers.get(peer.key) is Some(p) else { return Idle }
-  p.pacer.poll_reset_only()
+  p.pacer.poll_reset_only(now_ms?)
 }
 
 ///|

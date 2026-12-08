@@ -14,14 +14,14 @@ cid_reuseport.bpf.o: cid_reuseport.c
 selftest: cid_reuseport.c
 	$(CLANG) $(CFLAGS) -DLUNACAST_BPF_SELFTEST $< -o cid_selftest && ./cid_selftest && rm -f cid_selftest
 
-linux-attach-check: ebpf_attach_check.c
+linux-attach-check: ebpf_attach_check.c ../driver/ebpf_reuseport.c
 	@if [ "$$(uname -s)" = "Linux" ]; then \
 		$(MAKE) cid_reuseport.bpf.o && \
-		$(CLANG) $(CFLAGS) ebpf_attach_check.c -lbpf -lelf -lz -o ebpf_attach_check && \
+		$(CLANG) $(CFLAGS) -DLUNACAST_EBPF_NO_MOONBIT_H ebpf_attach_check.c ../driver/ebpf_reuseport.c -lbpf -lelf -lz -o ebpf_attach_check && \
 		./ebpf_attach_check cid_reuseport.bpf.o && \
 		rm -f ebpf_attach_check; \
 	else \
-		$(CLANG) $(CFLAGS) ebpf_attach_check.c -o ebpf_attach_check && \
+		$(CLANG) $(CFLAGS) -DLUNACAST_EBPF_NO_MOONBIT_H ebpf_attach_check.c ../driver/ebpf_reuseport.c -o ebpf_attach_check && \
 		./ebpf_attach_check && \
 		rm -f ebpf_attach_check; \
 	fi

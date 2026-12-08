@@ -359,3 +359,59 @@ test "Regression: congestion-paused subscriber retains cascade pull and single-t
   assert_true(!layers.is_empty())
   assert_true(layers[0].bitrate_bps <= 200_000L)
 }
+
+///|
+test "Security P1: non-loopback plaintext admin/WS/etcd/redis rejected by default and public_uri SAN extraction" {
+  let base = try! LunaCastConfig::default().with_overrides(
+    allow_unauthenticated=true,
+  )
+  // Loopback defaults pass.
+  assert_true(base.validate_runtime_security() is Ok(_))
+
+  // 1. Non-loopback plaintext `--admin-http` rejected unless `--allow-insecure-transport=true`.
+  let bad_admin = try! base.with_overrides(admin_http="0.0.0.0:8080")
+  assert_true(bad_admin.validate_runtime_security() is Err(_))
+  let opt_admin = try! bad_admin.with_overrides(allow_insecure_transport=true)
+  assert_true(opt_admin.validate_runtime_security() is Ok(_))
+
+  // 2. Non-loopback `--ws-listen` without TLS certs rejected; with TLS certs passes.
+  let bad_ws = try! base.with_overrides(ws_listen_tcp="0.0.0.0:8443")
+  assert_true(bad_ws.validate_runtime_security() is Err(_))
+  let tls_ws = try! bad_ws.with_overrides(
+    tls_cert_file="/etc/lunacast/cert.pem",
+    tls_key_file="/etc/lunacast/key.pem",
+  )
+  assert_true(tls_ws.validate_runtime_security() is Ok(_))
+
+  // 3. Non-loopback `http://` etcd & `redis://` rejected; loopback or `https://` / `rediss://` pass.
+  let bad_etcd = try! base.with_overrides(cluster_kind=EtcdDir, cluster_endpoints=[
+    "http://10.0.0.12:2379",
+  ])
+  assert_true(bad_etcd.validate_runtime_security() is Err(_))
+  let ok_etcd_loop = try! base.with_overrides(cluster_kind=EtcdDir, cluster_endpoints=[
+    "http://127.0.0.1:2379",
+  ])
+  assert_true(ok_etcd_loop.validate_runtime_security() is Ok(_))
+  let ok_etcd_tls = try! base.with_overrides(cluster_kind=EtcdDir, cluster_endpoints=[
+    "https://etcd.prod.internal:2379",
+  ])
+  assert_true(ok_etcd_tls.validate_runtime_security() is Ok(_))
+
+  let bad_redis = try! base.with_overrides(cluster_kind=RedisDir, cluster_endpoints=[
+    "redis://user:pass@10.0.0.15:6379",
+  ])
+  assert_true(bad_redis.validate_runtime_security() is Err(_))
+  let ok_redis_tls = try! base.with_overrides(cluster_kind=RedisDir, cluster_endpoints=[
+    "rediss://10.0.0.15:6379",
+  ])
+  assert_true(ok_redis_tls.validate_runtime_security() is Ok(_))
+
+  // 4. `extract_public_cert_san_host` normalizes loopback/wildcard to "localhost" and extracts real domain/IP.
+  assert_eq(extract_public_cert_san_host(""), "localhost")
+  assert_eq(extract_public_cert_san_host("moqt://0.0.0.0:4433"), "localhost")
+  assert_eq(extract_public_cert_san_host("moqt://127.0.0.1:4433"), "localhost")
+  assert_eq(
+    extract_public_cert_san_host("https://media.example.com:4433/moq"),
+    "media.example.com",
+  )
+}

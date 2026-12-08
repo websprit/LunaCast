@@ -606,11 +606,17 @@ async fn handle_admin_request(
     }
     drain_bounded_body(body_reader)
     let status_str = if rt.draining { "draining" } else { "healthy" }
-    let body : Json = {
-      "node_id": Json::number(rt.cfg.node_id.to_double()),
-      "worker_slot": Json::number(rt.cfg.worker_slot.to_double()),
-      "status": Json::string(status_str),
-      "cert_sha256": Json::string(rt.cert.sha256_hex()),
+    let show_topology = is_loopback_bind_addr(rt.cfg.admin_http) ||
+      verify_admin_token(req.headers, rt.cfg.admin_token)
+    let body : Json = if show_topology {
+      {
+        "node_id": Json::number(rt.cfg.node_id.to_double()),
+        "worker_slot": Json::number(rt.cfg.worker_slot.to_double()),
+        "status": Json::string(status_str),
+        "cert_sha256": Json::string(rt.cert.sha256_hex()),
+      }
+    } else {
+      { "status": Json::string(status_str) }
     }
     conn.send_response(200, "OK", extra_headers=hdrs)
     if req.meth == Get {

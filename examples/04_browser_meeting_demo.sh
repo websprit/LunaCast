@@ -160,12 +160,18 @@ QUIC_LISTEN_ADDR="$(fmt_url_host "$BIND_HOST"):${QUIC_PORT}"
 CLUSTER_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 CERT_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-JWT_SECRET="lunacast-meeting-demo-$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
+ED25519_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+ED25519_PUB="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token --print-ed25519-pub)"
+if [[ -z "$ACCESS_CODE" && "$IS_LOOPBACK" -eq 0 ]]; then
+  ACCESS_CODE="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+fi
+STATE_FILE="$(mktemp "${TMPDIR:-/tmp}/lunacast_meeting_state.XXXXXX")"
+chmod 600 "$STATE_FILE"
 
 LUNACAST_CLUSTER_SECRET="$CLUSTER_SECRET" \
 LUNACAST_CERT_SEED="$CERT_SEED" \
 LUNACAST_ADMIN_TOKEN="$ADMIN_TOKEN" \
-LUNACAST_AUTH_JWT_SECRET="$JWT_SECRET" \
+LUNACAST_AUTH_JWT_ED25519_PUB="$ED25519_PUB" \
 LUNACAST_AUTH_REQUIRED_ROOT="room" \
 "$LUNACAST" \
   --role=standalone \
@@ -186,10 +192,11 @@ DEV_ARGS=(
   "--admin-url=http://127.0.0.1:${ADMIN_PORT}"
   "--default-room=standup"
   "--tls-mode=${TLS_MODE}"
+  "--identity-state-file=${STATE_FILE}"
 )
 if [[ -n "$PUBLIC_HOST" ]]; then DEV_ARGS+=("--public-host=${PUBLIC_HOST}"); fi
 if [[ -n "$TLS_CERT" ]]; then DEV_ARGS+=("--tls-cert=${TLS_CERT}" "--tls-key=${TLS_KEY}"); fi
-LUNACAST_AUTH_JWT_SECRET="$JWT_SECRET" \
+LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" \
 LUNACAST_MEETING_ACCESS_CODE="$ACCESS_CODE" \
 python3 "$ROOT_DIR/examples/meeting_dev_server.py" "${DEV_ARGS[@]}" >"$WEB_LOG" 2>&1 &
 WEB_PID=$!
@@ -225,21 +232,41 @@ fi
 
 if [[ "$MODE" == "smoke" ]]; then
   PROBE_HOST="${LAN_IP:-127.0.0.1}"
-  # 1. Verify LAN/HTTPS same-origin token minting + dynamic host endpoint synthesis + certSha256.
+  # 1. Verify LAN/HTTPS same-origin EdDSA token minting + access code gate + anti-impersonation (409).
+  if [[ -n "$ACCESS_CODE" ]]; then
+    NO_CODE_STATUS="$(curl -sS "${CURL_BASE[@]}" -o /dev/null -w "%{http_code}" -X POST "https://${PROBE_HOST}:${WEB_PORT}/api/token" \
+      -H "Content-Type: application/json" \
+      -H "Origin: https://${PROBE_HOST}:${WEB_PORT}" \
+      -d '{"room":"standup","uid":"alice","maxBitrateBps":0}')"
+    if [[ "$NO_CODE_STATUS" != "401" ]]; then
+      echo "ERROR: expected 401 when accessCode is omitted on LAN, got ${NO_CODE_STATUS}" >&2
+      exit 1
+    fi
+  fi
   TOKEN_JSON="$(curl -fsS "${CURL_BASE[@]}" -X POST "https://${PROBE_HOST}:${WEB_PORT}/api/token" \
     -H "Content-Type: application/json" \
     -H "Origin: https://${PROBE_HOST}:${WEB_PORT}" \
-    -d '{"room":"standup","uid":"alice","maxBitrateBps":0}')"
+    -d "{\"room\":\"standup\",\"uid\":\"alice\",\"maxBitrateBps\":0,\"accessCode\":\"${ACCESS_CODE}\"}")"
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 host = sys.argv[2]
 tok = d.get("token", "")
 assert len(tok.split(".")) == 3 and len(tok) > 40, f"invalid token: {d}"
+assert d.get("identityToken"), f"missing identityToken: {d}"
+assert int(d.get("gen", 0)) >= 1, f"invalid gen: {d}"
 assert len(d.get("certSha256", "")) == 64, f"missing certSha256: {d}"
 assert d.get("wtUrl", "").startswith(f"https://{host}:"), f"unexpected wtUrl: {d}"
 assert d.get("wsUrl", "").startswith(f"wss://{host}:"), f"unexpected wsUrl: {d}"
 ' "$TOKEN_JSON" "$PROBE_HOST"
+  IMPERSONATE_CODE="$(curl -sS "${CURL_BASE[@]}" -o /dev/null -w "%{http_code}" -X POST "https://${PROBE_HOST}:${WEB_PORT}/api/token" \
+    -H "Content-Type: application/json" \
+    -H "Origin: https://${PROBE_HOST}:${WEB_PORT}" \
+    -d "{\"room\":\"standup\",\"uid\":\"alice\",\"maxBitrateBps\":0,\"accessCode\":\"${ACCESS_CODE}\"}")"
+  if [[ "$IMPERSONATE_CODE" != "409" ]]; then
+    echo "ERROR: expected 409 on UID impersonation without alice identityToken, got ${IMPERSONATE_CODE}" >&2
+    exit 1
+  fi
 
   # 2. Verify cross-origin POST /api/token is rejected (403), missing Origin POST is rejected (403),
   #    and DNS-rebinding forged Host is rejected (403).
@@ -274,18 +301,20 @@ else
   PRIMARY_HOST="$(fmt_url_host "${LAN_IP:-127.0.0.1}")"
 fi
 
+CODE_FRAG="${ACCESS_CODE:+#code=${ACCESS_CODE}}"
 cat <<EOF
 
 ================================================================================
 LunaCast Multi-Machine Browser Video Meeting Ready!
   QUIC / WebTransport : https://${PRIMARY_HOST}:${QUIC_PORT}/moq (pinned via same-origin certSha256)
   Same-Origin WS QMUX : $( [[ "$SCHEME" == "https" ]] && echo "wss" || echo "ws" )://${PRIMARY_HOST}:${WEB_PORT}/ws (proxied to 127.0.0.1:${ADMIN_PORT})
-  Internal Admin HTTP : http://127.0.0.1:${ADMIN_PORT} (loopback only)
+  Internal Admin HTTP : http://127.0.0.1:${ADMIN_PORT} (loopback only, Ed25519 public-key auth)
+  Meeting Access Code : ${ACCESS_CODE:-<none: loopback-only mode>}
 
 Open on THIS computer or ANY computer on the same LAN:
-  LAN / Multi-PC URL  : ${SCHEME}://${PRIMARY_HOST}:${WEB_PORT}/meeting.html
-  Localhost Tab A     : ${SCHEME}://127.0.0.1:${WEB_PORT}/meeting.html?room=standup&uid=alice
-  Localhost Tab B     : ${SCHEME}://127.0.0.1:${WEB_PORT}/meeting.html?room=standup&uid=bob
+  LAN / Multi-PC URL  : ${SCHEME}://${PRIMARY_HOST}:${WEB_PORT}/meeting.html${CODE_FRAG}
+  Localhost Tab A     : ${SCHEME}://127.0.0.1:${WEB_PORT}/meeting.html?room=standup&uid=alice${CODE_FRAG}
+  Localhost Tab B     : ${SCHEME}://127.0.0.1:${WEB_PORT}/meeting.html?room=standup&uid=bob${CODE_FRAG}
 
 TLS / Certificate Notes:
   - External Let's Encrypt domain cert (`dns-01` -> LAN IP) or public `shortlived` IP cert:

@@ -13,6 +13,9 @@ pub struct EtcdDirectory {
   priv mut lease_id : String
   priv mut last_ttl_sec : Int64
   priv mut last_keepalive_ms : UInt64
+  priv mut policy_lease_id : String
+  priv mut policy_ttl_sec : Int64
+  priv mut policy_keepalive_ms : UInt64
 }
 
 ///|
@@ -53,6 +56,9 @@ pub fn EtcdDirectory::new(
     lease_id: "",
     last_ttl_sec: 0L,
     last_keepalive_ms: 0UL,
+    policy_lease_id: "",
+    policy_ttl_sec: 0L,
+    policy_keepalive_ms: 0UL,
   }
 }
 
@@ -218,6 +224,68 @@ async fn EtcdDirectory::ensure_lease(
 }
 
 ///|
+/// Grant or renew a node-independent etcd lease for governance records (`revocations/` & `mutes/`)
+/// so `remove_node` or a node restart NEVER erases active participant kicks or track mutes.
+async fn EtcdDirectory::ensure_policy_lease(
+  self : EtcdDirectory,
+  ttl_ms : UInt64,
+  now_ms : UInt64,
+) -> String {
+  if ttl_ms == 0UL {
+    return ""
+  }
+  let raw_s = (ttl_ms / 1000UL).reinterpret_as_int64()
+  let ttl_sec = if raw_s < 1L { 1L } else { raw_s }
+  if !self.policy_lease_id.is_empty() && self.policy_ttl_sec == ttl_sec {
+    if now_ms > 0UL &&
+      self.policy_keepalive_ms > 0UL &&
+      now_ms >= self.policy_keepalive_ms &&
+      (now_ms - self.policy_keepalive_ms) * 3UL < ttl_ms {
+      return self.policy_lease_id
+    }
+    let ka_req : Json = { "ID": Json::string(self.policy_lease_id) }
+    let ka_ok = Some(self.post_json("/v3/lease/keepalive", ka_req)) catch {
+      _ => None
+    }
+    if ka_ok is Some(ka_json) && etcd_keepalive_alive(ka_json) {
+      if now_ms > 0UL {
+        self.policy_keepalive_ms = now_ms
+      }
+      return self.policy_lease_id
+    }
+    self.policy_lease_id = ""
+    self.policy_keepalive_ms = 0UL
+  }
+  let grant_req : Json = { "TTL": Json::string(ttl_sec.to_string()) }
+  let resp = self.post_json("/v3/lease/grant", grant_req)
+  if resp is Object(obj) {
+    match obj.get("ID") {
+      Some(String(id_str)) =>
+        if !id_str.is_empty() && id_str != "0" {
+          self.policy_lease_id = id_str
+          self.policy_ttl_sec = ttl_sec
+          self.policy_keepalive_ms = now_ms
+          return id_str
+        }
+      Some(Number(id_num, repr~)) => {
+        let id_str = match repr {
+          Some(raw) => raw
+          None => id_num.to_int64().to_string()
+        }
+        if !id_str.is_empty() && id_str != "0" {
+          self.policy_lease_id = id_str
+          self.policy_ttl_sec = ttl_sec
+          self.policy_keepalive_ms = now_ms
+          return id_str
+        }
+      }
+      _ => ()
+    }
+  }
+  ""
+}
+
+///|
 async fn EtcdDirectory::kv_put(
   self : EtcdDirectory,
   key_str : String,
@@ -372,19 +440,89 @@ pub impl ClusterDirectory for EtcdDirectory with fn withdraw_route(
 }
 
 ///|
+pub impl ClusterDirectory for EtcdDirectory with fn publish_revocation(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rec.revision
+  }
+  let cur_floor = self.store.lookup_revocation(rec.subject, now_ms)
+  let eff_gen = if rec.revoke_below_gen > cur_floor {
+    rec.revoke_below_gen
+  } else {
+    cur_floor
+  }
+  let stamped : SubjectRevocation = {
+    subject: rec.subject,
+    revoke_below_gen: eff_gen,
+    revision: rev,
+    lease_until_ms: 0UL,
+  }
+  let lease = self.ensure_policy_lease(ttl_ms, now_ms)
+  let suffix = subject_kv_suffix(rec.subject)
+  let encoded = encode_subject_revocation(stamped)
+  self.kv_put(
+    "\{self.prefix}revocations/\{suffix}",
+    seal_directory_value(self.auth_secret[:], encoded[:]),
+    lease,
+  )
+  let local_exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  self.store.upsert_revocation({ ..stamped, lease_until_ms: local_exp, })
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn publish_track_mute(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rec.revision
+  }
+  let stamped : TrackMuteRecord = { ..rec, revision: rev, lease_until_ms: 0UL, }
+  let lease = self.ensure_policy_lease(ttl_ms, now_ms)
+  let suffix = track_kv_suffix(rec.track)
+  let encoded = encode_track_mute_record(stamped)
+  self.kv_put(
+    "\{self.prefix}mutes/\{suffix}",
+    seal_directory_value(self.auth_secret[:], encoded[:]),
+    lease,
+  )
+  let local_exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  self.store.upsert_track_mute({ ..stamped, lease_until_ms: local_exp, })
+}
+
+///|
 pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
   let mut cursor_key = string_to_utf8_bytes(self.prefix)
   let end_key = prefix_range_end_bytes(cursor_key)
   let page_limit = 512
   let remote_nodes : Array[NodeRecord] = []
   let remote_routes : Array[RouteOrigin] = []
+  let remote_revocations : Array[SubjectRevocation] = []
+  let remote_mutes : Array[TrackMuteRecord] = []
   let nodes_pfx = "\{self.prefix}nodes/"
   let routes_pfx = "\{self.prefix}routes/"
+  let rev_pfx = "\{self.prefix}revocations/"
+  let mute_pfx = "\{self.prefix}mutes/"
   let obs_ttl = default_lease_ttl_ms * 2UL
   let obs_exp = if obs_ttl > 0xFFFF_FFFF_FFFF_FFFFUL - now_ms {
     0xFFFF_FFFF_FFFF_FFFFUL
   } else {
     now_ms + obs_ttl
+  }
+  let pol_exp = if default_policy_ttl_ms > 0xFFFF_FFFF_FFFF_FFFFUL - now_ms {
+    0xFFFF_FFFF_FFFF_FFFFUL
+  } else {
+    now_ms + default_policy_ttl_ms
   }
   let mut snap_rev = ""
   let mut complete = false
@@ -458,6 +596,38 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
                 }
                 remote_routes.push(bounded_rt)
               }
+            } else if kstr.has_prefix(rev_pfx) {
+              guard open_directory_value(self.auth_secret[:], vraw[:])
+                is Some(verified) else {
+                continue
+              }
+              if (Some(decode_subject_revocation(verified[:])) catch {
+                  _ => None
+                })
+                is Some(rv) {
+                let bounded_rv = if rv.lease_until_ms == 0UL {
+                  { ..rv, lease_until_ms: pol_exp, }
+                } else {
+                  rv
+                }
+                remote_revocations.push(bounded_rv)
+              }
+            } else if kstr.has_prefix(mute_pfx) {
+              guard open_directory_value(self.auth_secret[:], vraw[:])
+                is Some(verified) else {
+                continue
+              }
+              if (Some(decode_track_mute_record(verified[:])) catch {
+                  _ => None
+                })
+                is Some(mt) {
+                let bounded_mt = if mt.lease_until_ms == 0UL {
+                  { ..mt, lease_until_ms: pol_exp, }
+                } else {
+                  mt
+                }
+                remote_mutes.push(bounded_mt)
+              }
             }
           }
         }
@@ -477,8 +647,29 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
   } else {
     self.store.merge_partial_snapshot(remote_nodes, remote_routes, now_ms)
   }
+  self.store.merge_remote_policies(
+    remote_revocations, remote_mutes, complete, now_ms,
+  )
   self.store.expire_stale(now_ms)
   self.store.take_deltas()
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn lookup_revocation(
+  self,
+  subject,
+  now_ms~,
+) {
+  self.store.lookup_revocation(subject, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn is_track_muted_in_dir(
+  self,
+  track,
+  now_ms~,
+) {
+  self.store.is_track_muted(track, now_ms)
 }
 
 ///|

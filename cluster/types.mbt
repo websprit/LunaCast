@@ -96,6 +96,8 @@ pub(all) enum ClusterDelta {
     namespace_prefix~ : @wire.TrackNamespace,
     origin_node~ : UInt16,
   )
+  SubjectRevoked(SubjectRevocation)
+  TrackMuteChanged(TrackMuteRecord)
 }
 
 ///|

@@ -199,7 +199,7 @@ flowchart TD
 | 维度 | Linux（主力生产：实体机 / VM / K8s） | macOS（主力开发 / 边缘轻节点） | Windows（MVP 后扩展槽位） |
 | --- | --- | --- | --- |
 | **构建链 / I/O 引擎** | `moonc native` + GCC/Clang / `epoll` | `moonc native` + Apple Clang / `kqueue` | `moonc native` + **MSVC** / `IOCP` |
-| **单端口多核 UDP 分流** | **双模式显式切换**：<br>1. `--dispatch=pure`（**纯 MoonBit 模式**，默认，零 C 依赖、无需特权，走纯 MoonBit `cid_router`，与 macOS/Windows 100% 一致）；<br>2. `--dispatch=ebpf`（可选内核零跳分流模块，由 `bpf/cid_reuseport.c` + `ebpf_attach_check.c` 独立校验；尚未集成进 `cmd/lunacast` 主进程，传入 `--dispatch=ebpf` 会直接报错退出，仅显式附加 `--ebpf-fallback=true` 时回退到 `pure`） | `--dispatch=pure`（纯 MoonBit 用户态前置 `cid_router`，同构 CID 解码） | `--dispatch=pure`（复用同一套纯 MoonBit `cid_router`） |
+| **单端口多核 UDP 分流** | **双模式显式切换**：<br>1. `--dispatch=pure`（**纯 MoonBit 模式**，默认，零 C 依赖、无需特权，走纯 MoonBit `cid_router`，内置 4,096 槽 8 路 15s-TTL 握手亲和表与零分配 `sockaddr` 哈希）；<br>2. `--dispatch=ebpf`（已通过 `driver/ebpf_reuseport.c` 原始 `bpf()` 系统调用与抽象 Unix 套接字 `SCM_RIGHTS` 直接集成进 `cmd/lunacast` 主进程，零 `-lbpf` 动态库依赖实现 `SO_ATTACH_REUSEPORT_EBPF` 内核零跳直通；附加 `--ebpf-fallback=true` 可在无 `CAP_BPF` 环境自动回退 `pure`） | `--dispatch=pure`（纯 MoonBit 用户态前置 `cid_router`，同构 CID 解码） | `--dispatch=pure`（复用同一套纯 MoonBit `cid_router`） |
 | **单核极简部署** | `workers = 1` 单进程直绑 UDP（0 路由跳） | `workers = 1` 单进程直绑 UDP（0 路由跳） | `workers = 1` 单进程直绑 UDP（0 路由跳） |
 | **同机跨 Worker 通道** | `127.0.0.1` Loopback TCP（32B 定长直通） | `127.0.0.1` Loopback TCP（32B 定长直通） | `127.0.0.1` Loopback TCP（32B 定长直通） |
 
@@ -233,7 +233,7 @@ flowchart TD
   - **Level 1（轻度拥塞）**：跳过 `Discardable=1` / 高 `TID` 非参考帧，不阻塞当前 GOP、不花屏（若 Subgroup 流已打开则遵循 `draft-23` §11.3.2 重置旧流并续开 `FIRST_OBJECT=0` 新流）；
   - **Level 2（重度拥塞：新关键帧 Group 已至且旧 Group 滞后超限或队列达 `128 KiB`）**：立即对旧视频流发 `RESET_STREAM(DELIVERY_TIMEOUT)`，直接切至最新关键帧 Group `Object 0`。
 - **MSF Catalog（`draft-ietf-moq-msf-02`）**：支持独立目录（`version: "draft-02"`）、`MSF_COMPRESSION (0x78)` GZIP 压缩与 `deltaUpdate` 操作（`add` / `remove` / `clone` / `update`）；房间聚合 `["lunacast", "v1", "room", room_id]` / `"catalog"` 轨道（JSON，`packaging: "loc"`，`renderGroup` 音画同步，`altGroup` 标识同一视频源的 Simulcast 清晰度轨道组，支持在 `Independent=1` 关键帧边界零黑屏切层）。跨 Worker 发现 `altGroup` 清晰度阶梯会依次读取本地 `RoomManager` 或本 Worker 缓存的房间目录（按 `group_id` 缓存解析结果）；若原生客户端未订阅房间目录且本地无 Room Admin 记录，则自动退化为单轨时域 SVC 分层。
-- **跨目标 Wasm-GC SDK（`wasm_sdk`，已完成）与零打包 `web/` Demo**：直接复用 `moqt` + `loc` + `msf` 与 500 ppm `SlewClock` / `SharedSyncPlayhead` / `LunaClient`（含 §8.8 确认态 Token Alias 状态机与 `on_stream_reset` 配额回收）编译为零宿主导入 `foreign_library` 工件（`web/lunacast_wasm.wasm`，约 237 KiB，由 `scripts/build_web_wasm.sh` 生成），直驱 `web/` 经 WebTransport（自动 `/certificate.sha256` + WebSocket `QMUX-v1` 降级）与 Annex-B WebCodecs 运行。
+- **跨目标 Wasm-GC SDK（`wasm_sdk`，已完成）与零打包 `web/` Demo**：直接复用 `moqt` + `loc` + `msf` 与 500 ppm `SlewClock` / `SharedSyncPlayhead` / `LunaClient`（含 §8.8 确认态 Token Alias 状态机与 `on_stream_reset` 配额回收）编译为零宿主导入 `foreign_library` 工件（`web/lunacast_wasm.wasm`，约 237 KiB，由 `scripts/build_web_wasm.sh` 生成），直驱 `web/` 经 WebTransport（自动 `/certificate.sha256` + WebSocket `QMUX-v1` 降级）、Annex-B WebCodecs 及可选客户端 WebCrypto `AES-128-GCM` 媒体端到端加密（`web/e2ee_crypto.js`）运行。
 
 ---
 
@@ -247,7 +247,7 @@ flowchart TD
    - 收到 `SIGTERM` → Worker 0 立刻通过 `ClusterDirectory` 将节点标为 `Draining`（拒接新 Initial）→ 所有 Worker 向在线连接下发 MOQT **`GOAWAY(new_session_uri)`** + WebTransport **`DRAIN_WEBTRANSPORT_SESSION (0x78ae)`**，触发客户端 `SessionDraining` 事件以便业务侧平滑重连至健康节点。
 3. **多实体机 / 多 VM 混合组网**：
    - 双地址分离：`--public-uri`（`public_uri`，外部客户端公网接入 URI）与 `--mesh-advertise`（`mesh_advertise` / `NodeRecord.mesh_addr`，内网高速跨机级联）；
-   - `ClusterDirectory`（Seam 5）提供四种零第三方依赖可插拔 Adapter：`EtcdDirectory`（标准 etcd v3 `/v3/lease/*` 与 `/v3/kv/*` HTTP/JSON 网关，生产首选）、`RedisDirectory`（标准 TCP RESP2 `AUTH` + 游标 `SCAN` + `MGET` + `SET PX`）、`StaticGossipDirectory`（256-bit `HMAC-SHA256` UDP 反熵组网）、`StandaloneDirectory`（单机内存）。
+   - `ClusterDirectory`（Seam 5）提供四种零第三方依赖可插拔 Adapter（`EtcdDirectory`、`RedisDirectory`、`StaticGossipDirectory` 256-bit `HMAC-SHA256`、`StandaloneDirectory`），在同步命名空间路由的同时全局复制集群治理策略（跨节点重启持久化的 Max-Semilattice `SubjectRevocation` 踢人作废世代 + 支持 `@role:<role>` 通配的 LWW `TrackMuteRecord` 轨道静音）。
 
 ---
 

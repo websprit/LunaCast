@@ -230,17 +230,17 @@ async test "3-Node cluster cascades over Raw QUIC mTLS (public certs only) and e
   let seed3 = Bytes::make(32, b'\xA3')
   let node_seeds = [seed1, seed2, seed3]
 
-  // Pre-derive ONLY public X.509 certificate DERs — NO node ever receives another node's private key or seed!
+  // Pre-derive ONLY public Cluster Mesh Root CA X.509 DERs — NO node ever receives another node's private key or seed!
   let trusted_mesh_ders : Array[Bytes] = []
   for idx = 0; idx < node_seeds.length(); idx = idx + 1 {
     let tmp_base = @server.LunaCastConfig::default()
-    let mc = @server.derive_mesh_cert(
+    let ca_der = @server.derive_mesh_ca_cert_der(
       tmp_base.with_overrides(
         node_id=(idx + 1).to_uint16(),
         cert_seed=node_seeds[idx],
       ),
     )
-    trusted_mesh_ders.push(mc.cert_der())
+    trusted_mesh_ders.push(ca_der)
   }
 
   // Shared live HTTP etcd v3 gateway backing all 3 nodes!
@@ -642,12 +642,12 @@ async test "regression: L2 and L3 cascade pulls reap cleanly to 0 when all downs
   let seed2 = Bytes::make(32, b'\xB2')
   let base_tmp = @server.LunaCastConfig::default()
   let trusted = [
-    @server.derive_mesh_cert(
+    @server.derive_mesh_ca_cert_der(
       base_tmp.with_overrides(node_id=1, cert_seed=seed1),
-    ).cert_der(),
-    @server.derive_mesh_cert(
+    ),
+    @server.derive_mesh_ca_cert_der(
       base_tmp.with_overrides(node_id=2, cert_seed=seed2),
-    ).cert_der(),
+    ),
   ]
   let shared = @cluster.StandaloneDirectory::new(local_node=1)
   let shared_dir : &@cluster.ClusterDirectory = shared
@@ -762,12 +762,12 @@ async test "TrackStatus returns LARGEST_OBJECT, cross-node SUBSCRIBE_NAMESPACE d
   let seed2 = Bytes::make(32, b'\xC2')
   let base_tmp = @server.LunaCastConfig::default()
   let trusted = [
-    @server.derive_mesh_cert(
+    @server.derive_mesh_ca_cert_der(
       base_tmp.with_overrides(node_id=1, cert_seed=seed1),
-    ).cert_der(),
-    @server.derive_mesh_cert(
+    ),
+    @server.derive_mesh_ca_cert_der(
       base_tmp.with_overrides(node_id=2, cert_seed=seed2),
-    ).cert_der(),
+    ),
   ]
   let shared = @cluster.StandaloneDirectory::new(local_node=1)
   let shared_dir : &@cluster.ClusterDirectory = shared

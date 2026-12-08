@@ -12,6 +12,10 @@ import {
 // Values
 pub fn addr_eq(@socket.Addr, @socket.Addr) -> Bool
 
+pub fn addr_hash64(@socket.Addr) -> UInt64
+
+pub fn assemble_mesh_node_cert(Bytes, BytesView) -> ServerCert raise
+
 pub fn build_mtls_client(ServerCert, ArrayView[Bytes], alpn? : Array[String]) -> @tls.Client raise
 
 pub fn build_mtls_server(ServerCert, ArrayView[Bytes], alpn? : Array[String]) -> @tls.Server raise
@@ -30,7 +34,13 @@ pub fn decode_udp_proxy_envelope(BytesView, auth_key? : BytesView, dir_tag? : By
 
 pub fn[A] earliest_paced_us(@conn.Endpoint[A], Int64) -> Int64?
 
+pub fn ebpf_bytecode_selftest() -> Int32
+
+pub fn ebpf_send_worker_fd(String, Int32, Int32, Bytes) -> Result[Unit, String]
+
 pub fn encode_udp_proxy_envelope(@socket.Addr, BytesView, auth_key? : BytesView, dir_tag? : BytesView) -> Bytes
+
+pub fn generate_ca_signed_mesh_cert(BytesView, BytesView, host? : String, valid_days? : Int32) -> (ServerCert, Bytes) raise
 
 pub fn generate_deterministic_p256_cert(BytesView, host? : String, valid_days? : Int32, serial_epoch? : UInt64, bucket_sec? : Int64) -> ServerCert raise
 
@@ -48,9 +58,11 @@ pub fn parse_trusted_certs(BytesView) -> Array[Bytes] raise
 
 pub fn random_cid_secret(config_rotation? : Byte) -> @cid.CidSecret raise
 
-pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, on_ready~ : (@socket.Addr) -> Unit, on_kick_ready? : (() -> Unit) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, on_shutdown? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
+pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, on_ready~ : (@socket.Addr) -> Unit, on_socket_bound? : (Int32, @socket.Addr) -> Unit raise, on_kick_ready? : (() -> Unit) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, on_shutdown? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
 
 pub fn system_rand(Int32) -> Bytes
+
+pub fn udp_server_raw_fd(@socket.UdpServer) -> Int32
 
 // Errors
 
@@ -64,6 +76,16 @@ pub(all) struct DriverStats {
   mut poll_out_errors : UInt64
 }
 pub fn DriverStats::new() -> Self
+
+pub struct EbpfSteering {
+  // private fields
+}
+pub fn EbpfSteering::attach_local_fd(Self, Int32, Int32) -> Result[Unit, String]
+pub fn EbpfSteering::close(Self) -> Unit
+pub fn EbpfSteering::poll_accept_worker(Self) -> Int32
+pub fn EbpfSteering::set_draining(Self, Bool) -> Unit
+pub fn EbpfSteering::set_worker_alive(Self, Int32, Bool) -> Unit
+pub fn EbpfSteering::try_create(node_id~ : UInt16, worker_count~ : Int32, secret~ : @cid.CidSecret, prev_secret? : @cid.CidSecret, sock_name? : String, auth_token? : Bytes) -> Result[Self, String]
 
 pub struct MonotonicClock {
   // private fields

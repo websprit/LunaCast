@@ -14,9 +14,23 @@ pub(open) trait ClusterDirectory {
   async fn remove_node(Self, UInt16) -> Unit
   async fn publish_route(Self, RouteOrigin, ttl_ms~ : UInt64, now_ms~ : UInt64) -> Bool
   async fn withdraw_route(Self, @wire.TrackNamespace, UInt16) -> Unit
+  async fn publish_revocation(
+    Self,
+    SubjectRevocation,
+    ttl_ms~ : UInt64,
+    now_ms~ : UInt64,
+  ) -> Bool
+  async fn publish_track_mute(
+    Self,
+    TrackMuteRecord,
+    ttl_ms~ : UInt64,
+    now_ms~ : UInt64,
+  ) -> Bool
   async fn sync(Self, now_ms~ : UInt64) -> Array[ClusterDelta]
   fn healthy_nodes(Self, now_ms~ : UInt64) -> Array[NodeRecord]
   fn get_node(Self, UInt16, now_ms~ : UInt64) -> NodeRecord?
+  fn lookup_revocation(Self, String, now_ms~ : UInt64) -> Int64
+  fn is_track_muted_in_dir(Self, @wire.FullTrackName, now_ms~ : UInt64) -> Bool
   fn lookup_route_origins(
     Self,
     @wire.TrackNamespace,
@@ -45,10 +59,13 @@ pub struct ClusterStateStore {
   priv local_node : UInt16
   priv max_nodes : Int32
   priv max_routes : Int32
+  priv max_policies : Int32
   priv max_hops : Byte
   priv max_pending_deltas : Int32
   priv nodes : Array[NodeRecord]
   priv routes : Array[RouteOrigin]
+  priv revocations : Array[SubjectRevocation]
+  priv mutes : Array[TrackMuteRecord]
   priv pending_deltas : Array[ClusterDelta]
   priv mut deltas_dropped : UInt64
   priv mut next_local_rev : UInt64
@@ -59,6 +76,7 @@ pub fn ClusterStateStore::new(
   local_node~ : UInt16,
   max_nodes~ : Int32 = default_max_nodes,
   max_routes~ : Int32 = default_max_routes,
+  max_policies~ : Int32 = default_max_policies,
   max_hops~ : Byte = default_max_hops,
   max_pending_deltas~ : Int32 = 4_096,
 ) -> ClusterStateStore {
@@ -74,6 +92,11 @@ pub fn ClusterStateStore::new(
     } else {
       max_routes
     },
+    max_policies: if max_policies < 1 {
+      1
+    } else {
+      max_policies
+    },
     max_hops,
     max_pending_deltas: if max_pending_deltas < 16 {
       16
@@ -82,6 +105,8 @@ pub fn ClusterStateStore::new(
     },
     nodes: [],
     routes: [],
+    revocations: [],
+    mutes: [],
     pending_deltas: [],
     deltas_dropped: 0UL,
     next_local_rev: 1UL,
@@ -283,6 +308,7 @@ pub fn ClusterStateStore::expire_stale(
   for j = 0; j < expired_nodes.length(); j = j + 1 {
     ignore(self.delete_node(expired_nodes[j]))
   }
+  self.expire_stale_policies(now_ms)
 }
 
 ///|
@@ -586,6 +612,56 @@ pub impl ClusterDirectory for StandaloneDirectory with fn withdraw_route(
   origin_node,
 ) {
   ignore(self.store.delete_route(ns, origin_node))
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn publish_revocation(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rec.revision
+  }
+  let exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  self.store.upsert_revocation({ ..rec, revision: rev, lease_until_ms: exp, })
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn publish_track_mute(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rec.revision
+  }
+  let exp = if ttl_ms == 0UL { 0UL } else { now_ms + ttl_ms }
+  self.store.upsert_track_mute({ ..rec, revision: rev, lease_until_ms: exp, })
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn lookup_revocation(
+  self,
+  subject,
+  now_ms~,
+) {
+  self.store.lookup_revocation(subject, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn is_track_muted_in_dir(
+  self,
+  track,
+  now_ms~,
+) {
+  self.store.is_track_muted(track, now_ms)
 }
 
 ///|

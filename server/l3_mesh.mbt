@@ -205,6 +205,27 @@ async fn WorkerRuntime::broadcast_dir_delta_to_siblings(
           )
         }
       }
+    SubjectRevoked(rv) => {
+      let ub = @cluster.string_to_utf8_bytes(rv.subject)
+      let rb = Buffer(capacity=8 + ub.length())
+      let gu = rv.revoke_below_gen.reinterpret_as_uint64()
+      for k = 7; k >= 0; k = k - 1 {
+        rb.write_byte(((gu >> (k * 8)) & 0xFFUL).to_byte())
+      }
+      rb.write_bytesview(ub[:])
+      self.broadcast_to_siblings(@cascade.loop_op_auth_revoke, rb.to_bytes()[:])
+    }
+    TrackMuteChanged(mt) =>
+      if (Some(@cascade.encode_track_name_body(mt.track)) catch { _ => None })
+        is Some(tb) {
+        let mb = Buffer(capacity=1 + tb.length())
+        mb.write_byte(if mt.muted { b'\x01' } else { b'\x00' })
+        mb.write_bytesview(tb[:])
+        self.broadcast_to_siblings(
+          @cascade.loop_op_track_mute,
+          mb.to_bytes()[:],
+        )
+      }
   }
 }
 
@@ -275,11 +296,8 @@ async fn WorkerRuntime::run_directory_sync_loop(
         }
       }
     }
-    while (self.pending_room_syncs.try_get() catch { _ => None })
-          is Some(sync_payload) {
-      self.broadcast_to_siblings(@cascade.loop_op_room_sync, sync_payload[:])
-    }
-    // Drain immediate namespace announcements.
+    // Drain immediate namespace announcements FIRST so sibling routing tables (`loop_op_pub_ns`)
+    // are always populated BEFORE any `loop_op_room_sync` triggers downstream MSF catalog updates!
     while true {
       let ns_opt = queue_get_timeout(ctx.pending_ns_announces, 20)
       guard ns_opt is Some(ns) else { break }
@@ -422,6 +440,30 @@ async fn WorkerRuntime::run_directory_sync_loop(
                 ctx, namespace_prefix, false, sync_now_us,
               )
             }
+          SubjectRevoked(rv) => {
+            ignore(
+              self.enforce_local_subject_revocation(
+                rv.subject,
+                rv.revoke_below_gen,
+                sync_now_us,
+              ),
+            )
+            for rid in self.rooms.room_ids() {
+              let r_tr = self.rooms.resolve_participant_tracks(
+                rid,
+                rv.subject,
+                "",
+              )
+              if self.rooms.kick_participant(rid, rv.subject, now_ms) is Ok(k) {
+                self.on_sfu_participant_removed(rid, rv.subject, r_tr, now_ms)
+                if k.catalog_update is Some(upd) {
+                  self.publish_room_catalog_update(upd, now_ms)
+                }
+              }
+            }
+          }
+          TrackMuteChanged(mt) =>
+            self.apply_local_track_or_role_mute(mt.track, mt.muted)
           _ => ()
         }
         if self.cfg.worker_slot == b'\x00' && self.cfg.workers > 1 {
@@ -484,6 +526,9 @@ async fn WorkerRuntime::run_l3_mesh_server(
         }
       }
       for cid in dead {
+        if ep.conns.get(cid) is Some(s) && s.phase == @conn.Phase::Active {
+          s.close(0UL, b"", now_us, application=true)
+        }
         if self.mesh_conns.get(cid) is Some(pc) {
           self.mesh_peer_to_cid.remove(pc.peer_id)
           self.cleanup_dead_peer(ctx, pc, now_us)
@@ -497,6 +542,9 @@ async fn WorkerRuntime::run_l3_mesh_server(
       let pc = match self.mesh_conns.get(sess.cid) {
         Some(c) => c
         None => {
+          if sess.phase != @conn.Phase::Active {
+            return
+          }
           guard self.relay.add_peer() is Some(pid) else {
             sess.close(@wire.err_internal_error, b"", now_us, application=true)
             return

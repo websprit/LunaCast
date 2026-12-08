@@ -54,6 +54,7 @@ def extract_supported_contract() -> tuple[set[str], set[str]]:
         "node-id-from-hostname",
         "auto-room-catalog",
         "allow-unauthenticated",
+        "allow-insecure-transport",
     ):
         if f'"--{bflag}"' in src:
             flags.add(bflag)

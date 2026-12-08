@@ -8,15 +8,34 @@ pub async fn WorkerRuntime::run(
   on_drain_triggered~ : (String) -> Unit = _ => (),
   shared_dir? : &@cluster.ClusterDirectory,
 ) -> Unit {
-  if self.cfg.dispatch == Ebpf && !self.cfg.ebpf_fallback_pure {
-    raise Failure::Failure(
-      "--dispatch=ebpf requires Linux kernel CAP_BPF SO_ATTACH_REUSEPORT_EBPF; pass --ebpf-fallback=true to use pure dispatcher",
-    )
+  let cid_secret = effective_cid_secret(self.cfg)
+  let mut single_ebpf_opt : @driver.EbpfSteering? = None
+  if self.cfg.dispatch == Ebpf && self.cfg.ebpf_sock_name.is_empty() {
+    match
+      @driver.EbpfSteering::try_create(
+        node_id=self.cfg.node_id,
+        worker_count=1,
+        secret=cid_secret,
+      ) {
+      Ok(st) => single_ebpf_opt = Some(st)
+      Err(reason) =>
+        if !self.cfg.ebpf_fallback_pure {
+          raise Failure::Failure(
+            "--dispatch=ebpf requires Linux kernel CAP_BPF SO_ATTACH_REUSEPORT_EBPF (\{reason}); pass --ebpf-fallback=true to use pure dispatcher",
+          )
+        } else {
+          println(
+            "[LunaCast] --dispatch=ebpf unavailable (\{reason}); falling back to --dispatch=pure",
+          )
+        }
+    }
   }
+  defer (if single_ebpf_opt is Some(st) { st.close() })
 
   let trusted_mesh_certs = load_trusted_peer_certs(
     self.cfg,
     self.mesh_cert.cert_der(),
+    mesh_ca_cert_der=self.mesh_ca_cert_der,
   )
   let (dir, gossip_opt) : (
     &@cluster.ClusterDirectory,
@@ -27,7 +46,6 @@ pub async fn WorkerRuntime::run(
   }
   defer (if gossip_opt is Some(g) { g.close() })
 
-  let cid_secret = cid_secret_from_cluster_secret(self.cfg.cluster_secret[:])
   let proxy_auth_key = effective_proxy_auth_key(self.cfg)
   let proxy_ret_opt : @socket.Addr? = if self.cfg.proxy_return_udp.is_empty() {
     None
@@ -50,9 +68,12 @@ pub async fn WorkerRuntime::run(
       cid_secret~,
     )
   }
+  let use_ebpf_reuseport = self.cfg.dispatch == Ebpf &&
+    (!self.cfg.ebpf_sock_name.is_empty() || single_ebpf_opt is Some(_))
   let quic_cfg : @driver.QuicServerConfig = {
     ..base_qcfg,
     alpn: ["moqt-23", "h3"],
+    reuse_port_lb: use_ebpf_reuseport,
     proxy_return_addr: proxy_ret_opt,
     proxy_auth_key: if proxy_ret_opt is Some(_) {
       proxy_auth_key
@@ -283,6 +304,35 @@ pub async fn WorkerRuntime::run(
     @driver.run_quic_udp_server(
       quic_cfg,
       self.cert,
+      on_socket_bound=(udp_fd, _baddr) => {
+        if !self.cfg.ebpf_sock_name.is_empty() {
+          match
+            @driver.ebpf_send_worker_fd(
+              self.cfg.ebpf_sock_name,
+              self.cfg.worker_slot.to_int(),
+              udp_fd,
+              self.cfg.local_l2_secret,
+            ) {
+            Ok(_) => ()
+            Err(msg) =>
+              raise Failure::Failure(
+                "worker slot \{self.cfg.worker_slot} failed to register SO_REUSEPORT socket with supervisor eBPF sockmap: \{msg}",
+              )
+          }
+        } else if single_ebpf_opt is Some(st) {
+          match st.attach_local_fd(0, udp_fd) {
+            Ok(_) => ()
+            Err(msg) =>
+              if !self.cfg.ebpf_fallback_pure {
+                raise Failure::Failure(
+                  "--dispatch=ebpf requires Linux kernel CAP_BPF SO_ATTACH_REUSEPORT_EBPF (\{msg}); pass --ebpf-fallback=true to use pure dispatcher",
+                )
+              } else {
+                st.close()
+              }
+          }
+        }
+      },
       on_kick_ready=kf => ctx.kick_quic_tx = kf,
       on_ready=qaddr => {
         ctx.bound_quic_addr = Some(qaddr)
@@ -307,6 +357,9 @@ pub async fn WorkerRuntime::run(
       },
       should_stop=() => self.stop_flag,
       on_shutdown=(_ep, now_us) => {
+        if single_ebpf_opt is Some(st) {
+          st.set_draining(true)
+        }
         let now_ms = (now_us / 1000L).reinterpret_as_uint64()
         let target_uri = if !self.drain_target_uri.is_empty() {
           self.drain_target_uri
@@ -357,6 +410,9 @@ pub async fn WorkerRuntime::run(
           }
         }
         for cid in dead {
+          if ep.conns.get(cid) is Some(s) && s.phase == @conn.Phase::Active {
+            s.close(0UL, b"", now_us, application=true)
+          }
           if self.conns.get(cid) is Some(pc) {
             self.peer_to_cid.remove(pc.peer_id)
             self.cleanup_dead_peer(ctx, pc, now_us)
@@ -385,6 +441,9 @@ pub async fn WorkerRuntime::run(
         let pc = match self.conns.get(sess.cid) {
           Some(c) => c
           None => {
+            if sess.phase != @conn.Phase::Active {
+              return
+            }
             if self.draining {
               sess.close(
                 @wire.err_goaway_timeout,

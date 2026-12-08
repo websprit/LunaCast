@@ -499,12 +499,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         let muted = body.unsafe_get(0) != b'\x00'
         if (Some(@cascade.decode_track_name_body(body[1:])) catch { _ => None })
           is Some(tr) {
-          self.relay.set_track_muted(tr, muted)
-          if parse_room_participant_ns(tr.track_ns) is Some((rid, uid)) {
-            if infer_track_source_role(tr.name) is Some(role) {
-              self.set_participant_role_muted(rid, uid, role, muted)
-            }
-          }
+          self.apply_local_track_or_role_mute(tr, muted)
         }
       }
     } else if hdr.op == @cascade.loop_op_room_sync {

@@ -24,10 +24,16 @@ let gossip_op_route_withdraw : Byte = b'\x04'
 let gossip_op_pull : Byte = b'\x05'
 
 ///|
+let gossip_op_revoke_upsert : Byte = b'\x06'
+
+///|
+let gossip_op_mute_upsert : Byte = b'\x07'
+
+///|
 let gossip_max_body_bytes : Int32 = 6000
 
 ///|
-let gossip_max_relative_ttl_ms : UInt64 = 3_600_000UL
+let gossip_max_relative_ttl_ms : UInt64 = 86_400_000UL
 
 ///|
 let gossip_hdr_bytes : Int32 = 23
@@ -462,6 +468,88 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
           sent_routes += 1
         }
       }
+      let mut sent_revs = 0
+      for i = 0
+          i < self.store.revocations.length() && sent_revs < 64
+          i = i + 1 {
+        let rv = self.store.revocations[i]
+        if rv.lease_until_ms > 0UL && rv.lease_until_ms <= now_ms {
+          continue
+        }
+        let rem = if rv.lease_until_ms > now_ms {
+          rv.lease_until_ms - now_ms
+        } else {
+          default_policy_ttl_ms
+        }
+        let enc_opt = Some(
+          encode_subject_revocation({ ..rv, lease_until_ms: rem, }),
+        ) catch {
+          _ => None
+        }
+        if enc_opt is Some(encoded) &&
+          self.seal_packet(gossip_op_revoke_upsert, encoded[:]) is Some(reply) {
+          self.sock.sendto(reply, from_addr) catch {
+            _ => ()
+          }
+          sent_revs += 1
+        }
+      }
+      let mut sent_mutes = 0
+      for i = 0; i < self.store.mutes.length() && sent_mutes < 64; i = i + 1 {
+        let mt = self.store.mutes[i]
+        if mt.lease_until_ms > 0UL && mt.lease_until_ms <= now_ms {
+          continue
+        }
+        let rem = if mt.lease_until_ms > now_ms {
+          mt.lease_until_ms - now_ms
+        } else {
+          default_policy_ttl_ms
+        }
+        let enc_opt = Some(
+          encode_track_mute_record({ ..mt, lease_until_ms: rem, }),
+        ) catch {
+          _ => None
+        }
+        if enc_opt is Some(encoded) &&
+          self.seal_packet(gossip_op_mute_upsert, encoded[:]) is Some(reply) {
+          self.sock.sendto(reply, from_addr) catch {
+            _ => ()
+          }
+          sent_mutes += 1
+        }
+      }
+    }
+    b'\x06' => {
+      let rv_opt = Some(decode_subject_revocation(body)) catch { _ => None }
+      if rv_opt is Some(rv) {
+        let ttl = clamp_gossip_ttl(rv.lease_until_ms, default_policy_ttl_ms)
+        let exp = if ttl > 0xFFFF_FFFF_FFFF_FFFFUL - now_ms {
+          0xFFFF_FFFF_FFFF_FFFFUL
+        } else {
+          now_ms + ttl
+        }
+        ignore(
+          Some(self.store.upsert_revocation({ ..rv, lease_until_ms: exp, })) catch {
+            _ => None
+          },
+        )
+      }
+    }
+    b'\x07' => {
+      let mt_opt = Some(decode_track_mute_record(body)) catch { _ => None }
+      if mt_opt is Some(mt) {
+        let ttl = clamp_gossip_ttl(mt.lease_until_ms, default_policy_ttl_ms)
+        let exp = if ttl > 0xFFFF_FFFF_FFFF_FFFFUL - now_ms {
+          0xFFFF_FFFF_FFFF_FFFFUL
+        } else {
+          now_ms + ttl
+        }
+        ignore(
+          Some(self.store.upsert_track_mute({ ..mt, lease_until_ms: exp, })) catch {
+            _ => None
+          },
+        )
+      }
     }
     _ => ()
   }
@@ -585,6 +673,95 @@ pub impl ClusterDirectory for StaticGossipDirectory with fn withdraw_route(
     self.broadcast_packet(pkt)
   }
   ignore(self.store.delete_route(ns, origin_node))
+}
+
+///|
+pub impl ClusterDirectory for StaticGossipDirectory with fn publish_revocation(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rec.revision
+  }
+  let cur_floor = self.store.lookup_revocation(rec.subject, now_ms)
+  let eff_gen = if rec.revoke_below_gen > cur_floor {
+    rec.revoke_below_gen
+  } else {
+    cur_floor
+  }
+  let eff_ttl = clamp_gossip_ttl(ttl_ms, default_policy_ttl_ms)
+  let wire_rv : SubjectRevocation = {
+    subject: rec.subject,
+    revoke_below_gen: eff_gen,
+    revision: rev,
+    lease_until_ms: eff_ttl,
+  }
+  let changed = self.store.upsert_revocation({
+    ..wire_rv,
+    lease_until_ms: now_ms + eff_ttl,
+  })
+  if self.seal_packet(
+      gossip_op_revoke_upsert,
+      encode_subject_revocation(wire_rv)[:],
+    )
+    is Some(pkt) {
+    self.broadcast_packet(pkt)
+  }
+  changed
+}
+
+///|
+pub impl ClusterDirectory for StaticGossipDirectory with fn publish_track_mute(
+  self,
+  rec,
+  ttl_ms~,
+  now_ms~,
+) {
+  let rev = if rec.revision == 0UL {
+    self.store.alloc_revision(now_ms~)
+  } else {
+    rec.revision
+  }
+  let eff_ttl = clamp_gossip_ttl(ttl_ms, default_policy_ttl_ms)
+  let wire_mt : TrackMuteRecord = {
+    ..rec,
+    revision: rev,
+    lease_until_ms: eff_ttl,
+  }
+  let changed = self.store.upsert_track_mute({
+    ..wire_mt,
+    lease_until_ms: now_ms + eff_ttl,
+  })
+  if self.seal_packet(
+      gossip_op_mute_upsert,
+      encode_track_mute_record(wire_mt)[:],
+    )
+    is Some(pkt) {
+    self.broadcast_packet(pkt)
+  }
+  changed
+}
+
+///|
+pub impl ClusterDirectory for StaticGossipDirectory with fn lookup_revocation(
+  self,
+  subject,
+  now_ms~,
+) {
+  self.store.lookup_revocation(subject, now_ms)
+}
+
+///|
+pub impl ClusterDirectory for StaticGossipDirectory with fn is_track_muted_in_dir(
+  self,
+  track,
+  now_ms~,
+) {
+  self.store.is_track_muted(track, now_ms)
 }
 
 ///|

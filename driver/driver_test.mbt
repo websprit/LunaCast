@@ -347,3 +347,88 @@ async test "Security regression: UDP proxy envelope fail-closed without >=16B ke
   assert_true(m90.not_before() <= now_s)
   assert_true(m90.not_after() > now_s + 50L * 86400L)
 }
+
+///|
+test "eBPF sk_reuseport loop-free DAG bytecode VM selftest & zero-alloc IPv6 addr_hash64" {
+  let insns = @driver.ebpf_bytecode_selftest()
+  assert_true(insns > 100 && insns < 512)
+
+  let v4_a = @socket.Addr::parse("192.0.2.10:5000")
+  let v4_b = @socket.Addr::parse("192.0.2.10:5000")
+  let v4_c = @socket.Addr::parse("192.0.2.10:5001")
+  assert_true(@driver.addr_eq(v4_a, v4_b))
+  assert_false(@driver.addr_eq(v4_a, v4_c))
+  assert_eq(@driver.addr_hash64(v4_a), @driver.addr_hash64(v4_b))
+  assert_true(@driver.addr_hash64(v4_a) != @driver.addr_hash64(v4_c))
+
+  let v6_a = @socket.Addr::parse("[2001:db8::42]:8443")
+  let v6_b = @socket.Addr::parse("[2001:db8::42]:8443")
+  let v6_c = @socket.Addr::parse("[2001:db8::43]:8443")
+  assert_true(@driver.addr_eq(v6_a, v6_b))
+  assert_false(@driver.addr_eq(v6_a, v6_c))
+  assert_eq(@driver.addr_hash64(v6_a), @driver.addr_hash64(v6_b))
+  assert_true(@driver.addr_hash64(v6_a) != @driver.addr_hash64(v6_c))
+}
+
+///|
+async test "Cluster Mesh Root CA signs distinct per-node leaf keys and rejects rogue cluster leaves" {
+  let ca_seed = Bytes::make(32, b'\x5A')
+  let node1_seed = Bytes::make(32, b'\x11')
+  let node2_seed = Bytes::make(32, b'\x22')
+  let rogue_ca_seed = Bytes::make(32, b'\x99')
+
+  let (c1, ca1_der) = @driver.generate_ca_signed_mesh_cert(
+    ca_seed[:],
+    node1_seed[:],
+    host="localhost",
+  )
+  let (c2, ca2_der) = @driver.generate_ca_signed_mesh_cert(
+    ca_seed[:],
+    node2_seed[:],
+    host="localhost",
+  )
+  let (rogue, _) = @driver.generate_ca_signed_mesh_cert(
+    rogue_ca_seed[:],
+    node2_seed[:],
+    host="localhost",
+  )
+  assert_eq(ca1_der, ca2_der)
+  assert_true(c1.cert_der() != c2.cert_der())
+
+  let roots = @x509.Roots::new(certs=[ca1_der][:])
+  let now_s = @async.now() / 1000L
+  let srv_pol = @x509.Policy::new(usage=Server)
+  let cli_pol = @x509.Policy::new(usage=Client)
+  assert_eq(
+    @x509.verify(
+      [c1.cert_der()][:],
+      roots,
+      now=now_s,
+      host="localhost",
+      policy=srv_pol,
+    ).length(),
+    2,
+  )
+  assert_eq(
+    @x509.verify([c2.cert_der()][:], roots, now=now_s, policy=cli_pol).length(),
+    2,
+  )
+  let rogue_ok = try {
+    ignore(
+      @x509.verify(
+        [rogue.cert_der()][:],
+        roots,
+        now=now_s,
+        host="localhost",
+        policy=srv_pol,
+      ),
+    )
+    true
+  } catch {
+    _ => false
+  }
+  assert_false(rogue_ok)
+
+  let rebuilt = @driver.assemble_mesh_node_cert(c1.cert_der(), node1_seed[:])
+  assert_eq(rebuilt.sha256_hex(), c1.sha256_hex())
+}

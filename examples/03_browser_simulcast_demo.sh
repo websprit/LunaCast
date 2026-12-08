@@ -37,19 +37,20 @@ LUNACAST="$ROOT_DIR/_build/native/release/build/cmd/lunacast/lunacast.exe"
 CLUSTER_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 CERT_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-JWT_SECRET="lunacast-browser-demo-$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
+ED25519_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+ED25519_PUB="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token --print-ed25519-pub)"
 
-ALICE_JWT="$(LUNACAST_AUTH_JWT_SECRET="$JWT_SECRET" "$LUNACAST" token \
-  --sub=alice --room=demo --ttl-sec=7200)"
-BOB_JWT="$(LUNACAST_AUTH_JWT_SECRET="$JWT_SECRET" "$LUNACAST" token \
-  --sub=bob --room=demo --can-publish=false --max-bitrate-bps=300000 --ttl-sec=7200)"
-CAROL_JWT="$(LUNACAST_AUTH_JWT_SECRET="$JWT_SECRET" "$LUNACAST" token \
-  --sub=carol --room=demo --can-publish=false --ttl-sec=7200)"
+ALICE_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
+  --alg=EdDSA --sub=alice --room=demo --sources=camera,microphone --ttl-sec=7200)"
+BOB_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
+  --alg=EdDSA --sub=bob --room=demo --can-publish=false --max-bitrate-bps=300000 --ttl-sec=7200)"
+CAROL_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
+  --alg=EdDSA --sub=carol --room=demo --can-publish=false --ttl-sec=7200)"
 
 LUNACAST_CLUSTER_SECRET="$CLUSTER_SECRET" \
 LUNACAST_CERT_SEED="$CERT_SEED" \
 LUNACAST_ADMIN_TOKEN="$ADMIN_TOKEN" \
-LUNACAST_AUTH_JWT_SECRET="$JWT_SECRET" \
+LUNACAST_AUTH_JWT_ED25519_PUB="$ED25519_PUB" \
 LUNACAST_AUTH_REQUIRED_ROOT="room" \
 "$LUNACAST" \
   --role=standalone \
@@ -90,15 +91,15 @@ LunaCast Browser Simulcast Room Ready!
   Static Web UI       : http://127.0.0.1:${WEB_PORT}
 
 Open two or three Chrome tabs and click "Join Room"
-(Note: JWTs are passed in URL query strings for local dev convenience ONLY — never pass JWTs in URLs in production):
+(Ed25519 JWTs are placed in URL fragments `#jwt=...` so they are never sent in HTTP requests or Referer headers, and are wiped from the address bar immediately on load):
   1) Alice (Simulcast Publisher: 180p + 360p):
-     ${BASE_WEB}&uid=alice&pub=simulcast&jwt=${ALICE_JWT}
+     ${BASE_WEB}&uid=alice&pub=simulcast#jwt=${ALICE_JWT}
 
   2) Bob (300 kbps Rate-Capped Subscriber -> SFU selects 320x180):
-     ${BASE_WEB}&uid=bob&pub=recvonly&jwt=${BOB_JWT}
+     ${BASE_WEB}&uid=bob&pub=recvonly#jwt=${BOB_JWT}
 
   3) Carol (Uncapped Subscriber -> SFU selects 640x360):
-     ${BASE_WEB}&uid=carol&pub=recvonly&jwt=${CAROL_JWT}
+     ${BASE_WEB}&uid=carol&pub=recvonly#jwt=${CAROL_JWT}
 ================================================================================
 EOF
 

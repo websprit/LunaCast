@@ -514,6 +514,162 @@ pub fn generate_mesh_mtls_cert(
 }
 
 ///|
+/// Deterministically derive a Cluster Mesh Root CA (`ca=true, pathLen=0, keyCertSign`) from
+/// `ca_seed32` and sign a per-node dual-EKU (`serverAuth` + `clientAuth`) P-256 leaf certificate
+/// whose private key is uniquely derived from `node_seed32`.
+/// Returns `(node_leaf_server_cert, cluster_ca_public_cert_der)` while discarding the transient CA
+/// private key so distinct cluster nodes never share leaf private keys yet mutually authenticate
+/// out-of-the-box in multi-Pod Kubernetes / multi-VM deployments.
+pub fn generate_ca_signed_mesh_cert(
+  ca_seed32 : BytesView,
+  node_seed32 : BytesView,
+  host~ : String = "localhost",
+  valid_days~ : Int32 = 90,
+) -> (ServerCert, Bytes) raise {
+  let ca_scalar = derive_valid_p256_scalar(
+    ca_seed32,
+    b"lunacast-mesh-ca-key-v1"[:],
+  )
+  let ca_priv = @x509.PrivateKey::Ec(@ecdsa.PrivateKey::new(ca_scalar[:]))
+  let leaf_scalar = derive_valid_p256_scalar(
+    node_seed32,
+    b"lunacast-mesh-key-v1"[:],
+  )
+  let leaf_ec = @ecdsa.PrivateKey::new(leaf_scalar[:])
+  let leaf_priv = @x509.PrivateKey::Ec(leaf_ec)
+
+  let wall_sec = @async.now() / 1000L
+  let bucket_days = if valid_days >= 30 { valid_days / 3 } else { 1 }
+  let bucket_sec = bucket_days.to_int64() * 86_400L
+  let bucket = wall_sec / bucket_sec
+  let anchor_sec = bucket * bucket_sec
+  let not_before = anchor_sec - 3600L
+  let leaf_not_after = anchor_sec + valid_days.to_int64() * 86_400L
+  let ca_not_after = anchor_sec + (valid_days * 2).to_int64() * 86_400L
+
+  let ca_cn = "LunaCast Cluster Mesh Root CA"
+  let ca_serial_raw = derive_cert_serial8(
+    ca_seed32,
+    b"lunacast-mesh-ca-serial-v1"[:],
+    bucket.reinterpret_as_uint64(),
+  )
+  let ca_serial = FixedArray::make(8, b'\x01')
+  for i = 0; i < 8 && i < ca_serial_raw.length(); i = i + 1 {
+    ca_serial[i] = ca_serial_raw[i]
+  }
+  ca_serial[0] = (ca_serial[0].to_int() & 0x7f).to_byte()
+  if ca_serial[0] == b'\x00' {
+    ca_serial[0] = b'\x01'
+  }
+  let ca_ku = @asn1.only(b"\x03\x02\x01\x06"[:]).bits()
+  let ca_exts : @x509.Exts = {
+    ..@x509.Exts::empty(),
+    ca: true,
+    path_len: Some(0),
+    key_usage: Some(ca_ku),
+  }
+  let ca_cert_der = @x509.self_signed(
+    key=ca_priv,
+    cn=ca_cn,
+    serial=Bytes::from_array(ca_serial[:]),
+    not_before~,
+    not_after=ca_not_after,
+    exts=ca_exts,
+  )
+
+  // Build template leaf via `build_ecdsa_self_signed` to reuse exact RFC 5280 SAN/EKU/Validity DER,
+  // then replace `issuer` with `ca_cn` and sign the TBSCertificate with `ca_priv`.
+  let leaf_serial = derive_cert_serial8(
+    node_seed32,
+    b"lunacast-mesh-serial-v1"[:],
+    bucket.reinterpret_as_uint64(),
+  )
+  let tmpl = build_ecdsa_self_signed(
+    leaf_ec,
+    leaf_serial,
+    host,
+    valid_days,
+    allow_client_auth=true,
+    anchor_epoch_sec=anchor_sec,
+  )
+  let tmpl_tbs_items = @asn1.only(tmpl.cert_der[:]).items()[0].items()
+  let validity_der = @asn1.tlv(
+    tmpl_tbs_items[4].tag,
+    tmpl_tbs_items[4].value.to_owned(),
+  )
+  let subject_der = @asn1.tlv(
+    tmpl_tbs_items[5].tag,
+    tmpl_tbs_items[5].value.to_owned(),
+  )
+  let spki_der = @asn1.tlv(
+    tmpl_tbs_items[6].tag,
+    tmpl_tbs_items[6].value.to_owned(),
+  )
+  let exts_der = @asn1.tlv(
+    tmpl_tbs_items[7].tag,
+    tmpl_tbs_items[7].value.to_owned(),
+  )
+  let sig_alg = @x509.signature_algorithm(ca_priv)
+  let serial_der = @asn1.tlv(
+    tmpl_tbs_items[1].tag,
+    tmpl_tbs_items[1].value.to_owned(),
+  )
+  let leaf_tbs = @asn1.sequence([
+    @asn1.explicit(0, @asn1.integer(b"\x02")),
+    serial_der,
+    sig_alg,
+    @x509.common_name(ca_cn),
+    validity_der,
+    subject_der,
+    spki_der,
+    exts_der,
+  ])
+  let leaf_sig = @x509.signature_value(ca_priv, leaf_tbs)
+  let leaf_cert_der = @asn1.sequence([
+    leaf_tbs,
+    sig_alg,
+    @asn1.bit_string(leaf_sig),
+  ])
+  let sha256_bytes = @sha2.hash(leaf_cert_der[:], kind=@sha2.Kind::Sha256)
+  (
+    {
+      cert_der: leaf_cert_der,
+      priv_key: leaf_priv,
+      sha256_bytes,
+      sha256_hex: bytes_to_hex(sha256_bytes[:]),
+      not_before,
+      not_after: leaf_not_after,
+    },
+    ca_cert_der,
+  )
+}
+
+///|
+/// Reconstruct a node's `ServerCert` inside a least-privilege child worker from its pre-signed
+/// `cert_der` and its node-scoped `node_seed32` without ever exposing the Cluster Mesh CA seed.
+pub fn assemble_mesh_node_cert(
+  cert_der : Bytes,
+  node_seed32 : BytesView,
+) -> ServerCert raise {
+  ignore(@x509.parse(cert_der[:]))
+  let leaf_scalar = derive_valid_p256_scalar(
+    node_seed32,
+    b"lunacast-mesh-key-v1"[:],
+  )
+  let leaf_priv = @x509.PrivateKey::Ec(@ecdsa.PrivateKey::new(leaf_scalar[:]))
+  let now_sec = @async.now() / 1000L
+  let sha256_bytes = @sha2.hash(cert_der[:], kind=@sha2.Kind::Sha256)
+  {
+    cert_der,
+    priv_key: leaf_priv,
+    sha256_bytes,
+    sha256_hex: bytes_to_hex(sha256_bytes[:]),
+    not_before: now_sec - 3600L,
+    not_after: now_sec + 60L * 86_400L,
+  }
+}
+
+///|
 /// Generate a fresh OS-CSPRNG dual-EKU node certificate for inter-node mTLS (no shared private key).
 pub fn generate_ephemeral_mesh_cert(
   host~ : String = "localhost",

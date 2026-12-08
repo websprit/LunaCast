@@ -802,3 +802,91 @@ test "PureCidRouter balances new Initials by worker load and preserves O(1) Spli
   router.set_worker_alive(b'\x02', false)
   assert_eq(router.classify_client_packet(init_pkt[:], c1), Some(w1))
 }
+
+///|
+test "PureCidRouter 4096-slot TTL affinity never overwrites active handshakes and evicts expired entries" {
+  let secret = @cid.CidSecret::new(0x1357_2468_ACE0_FDB9UL, config_rotation=1)
+  let w0 = try! @socket.Addr::parse("127.0.0.1:42000")
+  let w1 = try! @socket.Addr::parse("127.0.0.1:42001")
+  let w2 = try! @socket.Addr::parse("127.0.0.1:42002")
+  let w3 = try! @socket.Addr::parse("127.0.0.1:42003")
+  let router = @cascade.PureCidRouter::new(local_node=1, secret~, worker_addrs=[
+    w0, w1, w2, w3,
+  ])
+  let init_buf = Buffer(capacity=32)
+  init_buf.write_byte(b'\xC0')
+  init_buf.write_bytesview(b"\x00\x00\x00\x01"[:])
+  init_buf.write_byte(b'\x08')
+  init_buf.write_bytesview(b"\x01\x02\x03\x04\x05\x06\x07\x08"[:])
+  init_buf.write_byte(b'\x00')
+  let init_pkt = init_buf.to_bytes()
+
+  // 1. Find 10 distinct client addresses hashing to the exact same base bucket (`hash & 4095`).
+  let anchor = try! @socket.Addr::parse("10.99.0.1:10000")
+  let target_bucket = @driver.addr_hash64(anchor) & 4095UL
+  let colliding : Array[@socket.Addr] = [anchor]
+  let mut cand_port = 10001
+  while colliding.length() < 10 && cand_port < 65000 {
+    let cand = try! @socket.Addr::parse("10.99.0.1:\{cand_port}")
+    if (@driver.addr_hash64(cand) & 4095UL) == target_bucket {
+      colliding.push(cand)
+    }
+    cand_port += 1
+  }
+  assert_eq(colliding.length(), 10)
+
+  // Pin the first 8 colliding clients inside the 8-way bucket at t = 1_000 ms, biasing each to a
+  // specific worker via load so any accidental overwrite would route to a different worker!
+  let pinned_targets : Array[@socket.Addr] = []
+  for i = 0; i < 8; i = i + 1 {
+    router.set_worker_load(b'\x00', if i % 4 == 0 { 0 } else { 100 })
+    router.set_worker_load(b'\x01', if i % 4 == 1 { 0 } else { 100 })
+    router.set_worker_load(b'\x02', if i % 4 == 2 { 0 } else { 100 })
+    router.set_worker_load(b'\x03', if i % 4 == 3 { 0 } else { 100 })
+    let assigned = router
+      .classify_client_packet(init_pkt[:], colliding[i], now_ms=1_000UL)
+      .unwrap()
+    pinned_targets.push(assigned)
+  }
+
+  // Flip worker loads completely so any overwrite + re-pick would choose `w3`, then send 2 overflow
+  // colliding clients at t = 2_000 ms (within the 15s TTL).
+  router.set_worker_load(b'\x00', 500)
+  router.set_worker_load(b'\x01', 500)
+  router.set_worker_load(b'\x02', 500)
+  router.set_worker_load(b'\x03', 0)
+  let ov1 = router
+    .classify_client_packet(init_pkt[:], colliding[8], now_ms=2_000UL)
+    .unwrap()
+  let ov2 = router
+    .classify_client_packet(init_pkt[:], colliding[9], now_ms=2_000UL)
+    .unwrap()
+  // Overflow handshakes remain deterministically sticky via stateless consistent hash:
+  assert_eq(
+    router.classify_client_packet(init_pkt[:], colliding[8], now_ms=2_500UL),
+    Some(ov1),
+  )
+  assert_eq(
+    router.classify_client_packet(init_pkt[:], colliding[9], now_ms=2_500UL),
+    Some(ov2),
+  )
+  // NONE of the 8 active in-flight handshakes were overwritten!
+  for i = 0; i < 8; i = i + 1 {
+    assert_eq(
+      router.classify_client_packet(init_pkt[:], colliding[i], now_ms=3_000UL),
+      Some(pinned_targets[i]),
+    )
+  }
+
+  // 2. Advance past the 15s TTL (t = 20_000 ms) -> expired slots reclaim cleanly and use least-loaded `w3`!
+  assert_eq(
+    router.classify_client_packet(init_pkt[:], colliding[8], now_ms=20_000UL),
+    Some(w3),
+  )
+
+  // 3. Zero-allocation IPv6 `addr_eq` & `addr_hash64` equivalence across textual forms.
+  let v6_a = try! @socket.Addr::parse("[2001:db8:0:0::1]:4433")
+  let v6_b = try! @socket.Addr::parse("[2001:db8::1]:4433")
+  assert_true(@driver.addr_eq(v6_a, v6_b))
+  assert_eq(@driver.addr_hash64(v6_a), @driver.addr_hash64(v6_b))
+}

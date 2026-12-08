@@ -386,10 +386,10 @@ async fn handle_ws_qmux_session_core(
     }
   }
 
-  let drain_reset_only_ws = async fn() -> Unit {
+  let drain_reset_only_ws = async fn(now_ms : UInt64) -> Unit {
     let mut r_ops = 0
     while r_ops < 32 && !closed {
-      match rt.relay.poll_peer_reset_only(peer_id) {
+      match rt.relay.poll_peer_reset_only(peer_id, now_ms~) {
         ResetStream(stream_id=psid, code~) => {
           r_ops += 1
           if remove_pacer_uni_entry(psid) is Some(wsid) {
@@ -423,7 +423,7 @@ async fn handle_ws_qmux_session_core(
         rate_last_ms = now_ms
       }
       if rate_tokens_bytes <= 0L {
-        drain_reset_only_ws()
+        drain_reset_only_ws(now_ms)
         return
       }
     }
@@ -432,7 +432,7 @@ async fn handle_ws_qmux_session_core(
           !closed &&
           wp.tx_in_flight_bytes < max_ws_tx_in_flight_bytes {
       if wp.max_bitrate_bps > 0L && rate_tokens_bytes <= 0L {
-        drain_reset_only_ws()
+        drain_reset_only_ws(now_ms)
         break
       }
       match rt.relay.poll_peer_next(peer_id, now_ms) {
@@ -442,7 +442,7 @@ async fn handle_ws_qmux_session_core(
           if wp.max_bitrate_bps > 0L {
             rate_tokens_bytes -= dg.length().to_int64()
           }
-          ignore(send_frame(Datagram(data=dg.to_owned())))
+          ignore(send_frame(Datagram(data=shared_or_owned_bytes(dg))))
         }
         ResetStream(stream_id=psid, code~) => {
           ops += 1

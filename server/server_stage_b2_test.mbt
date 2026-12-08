@@ -351,9 +351,9 @@ async test "Stage B2: L3 multi-origin pull fails over automatically from primary
     cert_seed=seed3,
   )
   let trusted = [
-    @server.derive_mesh_cert(c1).cert_der(),
-    @server.derive_mesh_cert(c2).cert_der(),
-    @server.derive_mesh_cert(c3).cert_der(),
+    @server.derive_mesh_ca_cert_der(c1),
+    @server.derive_mesh_ca_cert_der(c2),
+    @server.derive_mesh_ca_cert_der(c3),
   ]
   let n1 = @server.WorkerRuntime::new(
     c1.with_overrides(

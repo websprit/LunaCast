@@ -15,7 +15,7 @@ English | [简体中文](./README.zh-CN.md)
 - **Built for MoQ, Free of Legacy WebRTC Baggage**: Traditional WebRTC SFUs carry five layers of historical complexity (`SDP + ICE + DTLS + SRTP + SCTP`). LunaCast unifies real-time media pub/sub directly over **QUIC**, **WebTransport over HTTP/3** (`draft-ietf-webtrans-http3-17`), and **WebSocket `QMUX-v1`** fallback using IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**.
 - **One Core, Dual Targets (Native + Wasm-GC)**: Wire codecs, session state machines, LOC fast metadata scanners, MSF catalog aggregators, and SFU schedulers are 100% Sans-I/O MoonBit. The exact same protocol core powers both the **native multi-worker server** and a **~237 KiB zero-host-import `wasm-gc` browser SDK** (`web/lunacast_wasm.wasm`).
 - **Zero-Allocation Hot Path & Bounded Memory**: Media forwarding uses `#valtype` descriptors, `SlotMap` $O(1)$ array indexing, and read-only `BytesView` slice pass-through (**0 steady-state `moonbit_malloc` calls** on Subgroup forwarding, **P50 `52.3 us` / P99 `116.6 us`** 1-to-100 fan-out latency, **`~59.8 KiB / live QUIC conn`**).
-- **E2EE-Compatible Conferencing Intelligence**: Extracts RFC 6464 audio levels and RFC 9626 video frame markings from `LOC` public/immutable properties (`0x0B`) without decrypting media payloads — driving dominant-speaker video priority boosts, MOQT `REQUEST_UPDATE` Dynacast, and atomic cross-track `altGroup` Simulcast cutovers.
+- **E2EE-Ready Conferencing Intelligence + Browser WebCrypto E2EE**: Extracts RFC 6464 audio levels and RFC 9626 video frame markings from `LOC` public/immutable properties (`0x0B`) without decrypting media payloads — driving dominant-speaker boosts, MOQT `REQUEST_UPDATE` Dynacast, and `altGroup` Simulcast cutovers even when browser participants enable end-to-end **WebCrypto `AES-128-GCM`** frame encryption (`web/e2ee_crypto.js`).
 
 ---
 
@@ -61,11 +61,13 @@ Secrets are passed strictly via environment variables or `--*-file` mounts (plai
 moon build --target native --release cmd/lunacast
 LUNACAST=./_build/native/release/build/cmd/lunacast/lunacast.exe
 
-# Mint an HS256 participant token using the built-in subcommand
-export LUNACAST_AUTH_JWT_SECRET="replace-with-at-least-16-byte-secret"
-ALICE_JWT="$("$LUNACAST" token --sub=alice --room=demo --sources=camera,microphone --ttl-sec=3600)"
+# Mint an Ed25519 (EdDSA) room JWT so media workers hold ONLY the 32-byte public key (zero signing secret on workers)
+export LUNACAST_AUTH_ED25519_SEED_HEX="$(openssl rand -hex 32)"
+export LUNACAST_AUTH_JWT_ED25519_PUB="$("$LUNACAST" token --print-ed25519-pub)"
+ALICE_JWT="$("$LUNACAST" token --alg=EdDSA --sub=alice --room=demo --sources=camera,microphone --ttl-sec=3600)"
+unset LUNACAST_AUTH_ED25519_SEED_HEX
 
-# Start a 4-worker standalone node with authenticated Admin HTTP + auto MSF room catalog synthesis
+# Start a 4-worker standalone node (use --dispatch=ebpf on Linux CAP_BPF hosts, or --dispatch=pure anywhere)
 LUNACAST_CLUSTER_SECRET="$(openssl rand -hex 32)" \
 LUNACAST_CERT_SEED="$(openssl rand -hex 32)" \
 LUNACAST_ADMIN_TOKEN="$(openssl rand -hex 16)" \
@@ -80,8 +82,8 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 ```
 
 > **Secure-by-Default Runtime Policy**:
-> - **Fail-Closed Authentication**: `lunacast` refuses to start unless a valid JWT verification key (`LUNACAST_AUTH_JWT_SECRET` / `--auth-jwt-secret-file` >= 16 bytes, or `LUNACAST_AUTH_JWT_ED25519_PUB` 32-byte hex) is configured. For local unauthenticated testing or benchmarks only, opt in explicitly with `--allow-unauthenticated=true` (or `LUNACAST_ALLOW_UNAUTHENTICATED=true`).
-> - **Debug HTTP Off by Default**: `--enable-debug-http` defaults to `false` (disabling `/announced` and `/fetch/*`). Pass `--enable-debug-http=true` only when debugging tracks locally.
+> - **Fail-Closed Auth & Key Isolation**: `lunacast` refuses to start without a valid JWT verification key (`LUNACAST_AUTH_JWT_ED25519_PUB` 32-byte hex or `LUNACAST_AUTH_JWT_SECRET` >= 16 bytes; opt in with `--allow-unauthenticated=true` for local dev only). Multi-worker supervisor passes secrets over a one-shot anonymous `stdin` pipe (`inherit_env=false`, zero secrets in `/proc/<pid>/environ`) and isolates non-0 workers to one-way KDF subkeys.
+> - **Transport & Debug HTTP Hardening**: Non-loopback plaintext `--admin-http`, TLS-less non-loopback `--ws-listen`, and non-loopback `http://` etcd or `redis://` endpoints are rejected by default unless `--allow-insecure-transport=true` is explicitly set. `--enable-debug-http` defaults to `false`.
 
 ---
 

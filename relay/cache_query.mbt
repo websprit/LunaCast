@@ -1,4 +1,17 @@
 ///|
+fn materialize_shared_bytes(v : BytesView) -> Bytes {
+  if v.length() == 0 {
+    return b""
+  }
+  let backing = v.data()
+  if v.start_offset() == 0 && v.length() == backing.length() {
+    backing
+  } else {
+    v.to_owned()
+  }
+}
+
+///|
 /// Feed one MOQT object or streaming object piece into `TrackCache`.
 /// Handles single-chunk objects in 0 intermediate copies and multi-chunk objects with strict
 /// chunk-by-chunk budget accounting. Status-only markers (`0x3` / `0x4`) update group/track
@@ -62,8 +75,8 @@ pub fn TrackCache::insert(self : TrackCache, obj : FastObjectRef) -> Bool {
       priority: obj.priority,
       is_datagram: obj.delivery == @wire.Datagram,
       meta: obj.meta,
-      raw_props: obj.raw_props.to_owned(),
-      payload: obj.payload.to_owned(),
+      raw_props: materialize_shared_bytes(obj.raw_props),
+      payload: materialize_shared_bytes(obj.payload),
       arrival_ms: obj.arrival_ms,
       accounted_bytes: need,
     }

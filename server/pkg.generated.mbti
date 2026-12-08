@@ -27,6 +27,8 @@ pub fn decode_hex_bytes(StringView) -> Bytes?
 
 pub fn decode_qmux_frame(BytesView) -> QmuxFrame?
 
+pub fn derive_mesh_ca_cert_der(LunaCastConfig) -> Bytes raise
+
 pub fn derive_mesh_cert(LunaCastConfig) -> @driver.ServerCert raise
 
 pub fn derive_node_id_from_identity(StringView) -> UInt16?
@@ -173,7 +175,7 @@ pub fn LunaCastConfig::require_origin(Self) -> Bool
 pub async fn LunaCastConfig::resolve_secret_files(Self) -> Result[Self, String]
 pub fn LunaCastConfig::role(Self) -> ServerRole
 pub fn LunaCastConfig::validate_runtime_security(Self) -> Result[Unit, String]
-pub fn LunaCastConfig::with_overrides(Self, role? : ServerRole, dispatch? : DispatchMode, ebpf_fallback_pure? : Bool, node_id? : UInt16, workers? : Int32, worker_slot? : Byte, listen_udp? : String, worker_addrs? : Array[String], public_uri? : String, mesh_listen_udp? : String, mesh_advertise? : String, mesh_sni? : String, loop_listen_tcp? : String, sibling_loops? : Array[(Byte, String)], supervisor_ctrl_tcp? : String, proxy_return_udp? : String, admin_http? : String, ws_listen_tcp? : String, tls_cert_file? : String, tls_key_file? : String, enable_debug_http? : Bool, admin_token? : String, drain_grace_ms? : Int32, cluster_kind? : DirectoryKind, cluster_endpoints? : Array[String], gossip_listen_udp? : String, redis_username? : String, redis_password? : String, cluster_secret? : Bytes, cert_seed? : Bytes, trusted_cert_files? : Array[String], trusted_cert_ders? : Array[Bytes], allowed_origins? : Array[String], require_origin? : Bool, high_throughput? : Bool, auth_jwt_secret? : Bytes, auth_jwt_ed25519_pub? : Bytes, auth_required_root? : String, allow_unauthenticated? : Bool, webhook_secret? : Bytes, allow_private_webhooks? : Bool, auto_room_catalog? : Bool) -> Self raise
+pub fn LunaCastConfig::with_overrides(Self, role? : ServerRole, dispatch? : DispatchMode, ebpf_fallback_pure? : Bool, node_id? : UInt16, workers? : Int32, worker_slot? : Byte, listen_udp? : String, worker_addrs? : Array[String], public_uri? : String, mesh_listen_udp? : String, mesh_advertise? : String, mesh_sni? : String, loop_listen_tcp? : String, sibling_loops? : Array[(Byte, String)], supervisor_ctrl_tcp? : String, proxy_return_udp? : String, admin_http? : String, ws_listen_tcp? : String, tls_cert_file? : String, tls_key_file? : String, enable_debug_http? : Bool, admin_token? : String, drain_grace_ms? : Int32, cluster_kind? : DirectoryKind, cluster_endpoints? : Array[String], gossip_listen_udp? : String, redis_username? : String, redis_password? : String, cluster_secret? : Bytes, cert_seed? : Bytes, trusted_cert_files? : Array[String], trusted_cert_ders? : Array[Bytes], allowed_origins? : Array[String], require_origin? : Bool, high_throughput? : Bool, auth_jwt_secret? : Bytes, auth_jwt_ed25519_pub? : Bytes, auth_required_root? : String, allow_unauthenticated? : Bool, webhook_secret? : Bytes, allow_private_webhooks? : Bool, allow_insecure_transport? : Bool, auto_room_catalog? : Bool) -> Self raise
 pub fn LunaCastConfig::worker_addrs(Self) -> Array[String]
 pub fn LunaCastConfig::worker_slot(Self) -> Byte
 pub fn LunaCastConfig::workers(Self) -> Int32

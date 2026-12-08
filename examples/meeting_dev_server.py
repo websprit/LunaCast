@@ -32,6 +32,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import selectors
 import shutil
 import socket
@@ -60,6 +61,103 @@ _RATE_LIMIT_LOCK = threading.Lock()
 _MAX_RATE_LIMIT_IPS = 10_000
 _ACCESS_CODE_FAILS: dict[str, list[float]] = {}
 _TOKEN_REQ_TIMESTAMPS: dict[str, list[float]] = {}
+
+
+class ParticipantIdentityLedger:
+    """Binds per-tab HMAC `identityToken` handles to `(room, uid)` with persistent monotonic `gen`."""
+
+    def __init__(self, state_path: pathlib.Path | None = None) -> None:
+        self._lock = threading.Lock()
+        self._state_path = state_path
+        self._hmac_key = secrets.token_bytes(32)
+        self._next_global_gen = 1
+        self._rooms: dict[str, dict[str, dict[str, object]]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self._state_path or not self._state_path.is_file():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                key_hex = str(raw.get("hmac_key_hex") or "")
+                if len(key_hex) == 64:
+                    self._hmac_key = bytes.fromhex(key_hex)
+                self._next_global_gen = max(1, int(raw.get("next_global_gen", 1)))
+                rooms = raw.get("rooms")
+                if isinstance(rooms, dict):
+                    self._rooms = rooms
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+
+    def _save_locked(self) -> None:
+        if not self._state_path:
+            return
+        try:
+            payload = {
+                "hmac_key_hex": self._hmac_key.hex(),
+                "next_global_gen": self._next_global_gen,
+                "rooms": self._rooms,
+            }
+            tmp = self._state_path.with_suffix(".tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                json.dump(payload, fp, separators=(",", ":"))
+            os.replace(tmp, self._state_path)
+        except OSError:
+            pass
+
+    def _sign_cid(self, cid: str) -> str:
+        mac = hmac.new(self._hmac_key, cid.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        return f"{cid}.{mac}"
+
+    def _verify_token(self, tok: str) -> str | None:
+        if not tok or "." not in tok:
+            return None
+        cid, mac = tok.split(".", 1)
+        if not cid or len(cid) > 64 or not IDENT_RE.match(cid):
+            return None
+        expected = hmac.new(self._hmac_key, cid.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        return cid if hmac.compare_digest(mac, expected) else None
+
+    def resolve_or_bind(
+        self, room: str, requested_uid: str, raw_identity_token: str
+    ) -> tuple[str, int, str] | None:
+        """Return `(effective_uid, authorized_gen, signed_identity_token)` or `None` on UID impersonation."""
+        cid = self._verify_token(raw_identity_token)
+        if not cid:
+            cid = "c_" + secrets.token_hex(12)
+        with self._lock:
+            rstate = self._rooms.setdefault(
+                room, {"uid_to_cid": {}, "cid_to_uid": {}, "uid_gen": {}}
+            )
+            uid_to_cid = rstate["uid_to_cid"]
+            cid_to_uid = rstate["cid_to_uid"]
+            uid_gen = rstate["uid_gen"]
+
+            # 1. If this client session already bound a UID in `room`, lock it so kicked users
+            #    cannot evade revocation by typing a different nickname in the same session!
+            bound = cid_to_uid.get(cid)
+            if isinstance(bound, str) and bound:
+                eff_uid = bound
+            else:
+                owner = uid_to_cid.get(requested_uid)
+                if isinstance(owner, str) and owner != cid:
+                    return None
+                eff_uid = requested_uid
+                uid_to_cid[eff_uid] = cid
+                cid_to_uid[cid] = eff_uid
+
+            gen_val = uid_gen.get(eff_uid)
+            if not isinstance(gen_val, int) or gen_val < 1:
+                gen_val = self._next_global_gen
+                self._next_global_gen += 1
+                uid_gen[eff_uid] = gen_val
+            self._save_locked()
+            return eff_uid, gen_val, self._sign_cid(cid)
+
+
+_IDENTITY_LEDGER = ParticipantIdentityLedger()
 
 
 def _prune_rate_map(table: dict[str, list[float]], now_m: float, window_sec: float) -> None:
@@ -502,14 +600,18 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class CertHashCache:
-    """Short-TTL cache fetching `/certificate.sha256` from loopback LunaCast `admin-http`."""
+    """Short-TTL cache fetching `/certificate.sha256` from LunaCast `admin-http` or native TLS WSS listener."""
 
-    def __init__(self, admin_base_url: str) -> None:
+    def __init__(self, admin_base_url: str, cafile: str = "") -> None:
         self._url = admin_base_url.rstrip("/") + "/certificate.sha256"
-        self._opener = urllib.request.build_opener(
+        handlers: list[urllib.request.BaseHandler] = [
             urllib.request.ProxyHandler({}),
             _NoRedirectHandler(),
-        )
+        ]
+        if cafile:
+            ssl_ctx = ssl.create_default_context(cafile=cafile)
+            handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+        self._opener = urllib.request.build_opener(*handlers)
         self._lock = threading.Lock()
         self._hex = ""
         self._expires_at = 0.0
@@ -737,6 +839,7 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
         listen_port: int,
         lunacast_bin: str,
         static_wt_url: str,
+        static_ws_url: str,
         quic_port: int,
         admin_url: str,
         upstream_ws_addr: tuple[str, int],
@@ -753,6 +856,7 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
         self._listen_port = listen_port
         self._lunacast_bin = lunacast_bin
         self._static_wt_url = static_wt_url
+        self._static_ws_url = static_ws_url
         self._quic_port = quic_port
         self._admin_url = admin_url
         self._upstream_ws_addr = upstream_ws_addr
@@ -843,7 +947,7 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
         port_sfx = "" if is_def else f":{self._listen_port}"
         origin_base = f"{self._scheme}://{url_host}{port_sfx}"
         ws_scheme = "wss" if self._scheme == "https" else "ws"
-        ws_url = f"{ws_scheme}://{url_host}{port_sfx}/ws"
+        ws_url = self._static_ws_url if self._static_ws_url else f"{ws_scheme}://{url_host}{port_sfx}/ws"
         if self._quic_port > 0:
             wt_url = f"https://{url_host}:{self._quic_port}/moq"
         else:
@@ -1103,34 +1207,80 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(400, {"error": "maxBitrateBps out of range (0..20000000)"})
             return
 
+        raw_id_tok = str(data.get("identityToken") or "").strip()
+        resolved = _IDENTITY_LEDGER.resolve_or_bind(room, uid, raw_id_tok)
+        if resolved is None:
+            self._send_json(
+                409,
+                {"error": f"participant uid '{uid}' is already claimed by another active session"},
+            )
+            return
+        uid, auth_gen, signed_id_tok = resolved
+
+        ed_seed_hex = os.environ.get("LUNACAST_AUTH_ED25519_SEED_HEX", "").strip()
         secret = os.environ.get("LUNACAST_AUTH_JWT_SECRET", "")
-        if len(secret.encode("utf-8")) < 16:
-            self._send_json(500, {"error": "server JWT secret not configured"})
+        allowed_sources = ["camera", "microphone", "screen"]
+
+        if len(ed_seed_hex) == 64:
+            cmd = [
+                self._lunacast_bin,
+                "token",
+                "--alg=EdDSA",
+                f"--sub={uid}",
+                f"--room={room}",
+                f"--gen={auth_gen}",
+                f"--sources={','.join(allowed_sources)}",
+                "--ttl-sec=7200",
+            ]
+            if max_bps > 0:
+                cmd.append(f"--max-bitrate-bps={max_bps}")
+            env_sub = {
+                "PATH": os.environ.get("PATH", ""),
+                "LUNACAST_AUTH_ED25519_SEED_HEX": ed_seed_hex,
+            }
+            with TOKEN_MINT_SEMAPHORE:
+                try:
+                    proc = subprocess.run(
+                        cmd, env=env_sub, capture_output=True, text=True, timeout=5, check=False
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    self._send_json(500, {"error": f"EdDSA token minting failed: {exc}"})
+                    return
+            if proc.returncode != 0 or not proc.stdout.strip():
+                self._send_json(500, {"error": "EdDSA token minting command failed"})
+                return
+            token = proc.stdout.strip()
+        elif len(secret.encode("utf-8")) >= 16:
+            now_sec = int(time.time())
+            claims: dict[str, object] = {
+                "uid": uid,
+                "root": f"room/{room}",
+                "pub": [uid],
+                "sub": [""],
+                "gen": auth_gen,
+                "can_pub_sources": allowed_sources,
+                "nbf": now_sec,
+                "exp": now_sec + 7200,
+            }
+            if max_bps > 0:
+                claims["rate"] = max_bps
+            hdr_b64 = base64.urlsafe_b64encode(
+                json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8")
+            ).rstrip(b"=").decode("ascii")
+            pay_b64 = base64.urlsafe_b64encode(
+                json.dumps(claims, separators=(",", ":")).encode("utf-8")
+            ).rstrip(b"=").decode("ascii")
+            signing_input = f"{hdr_b64}.{pay_b64}".encode("ascii")
+            sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+            sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+            token = f"{hdr_b64}.{pay_b64}.{sig_b64}"
+        else:
+            self._send_json(
+                500,
+                {"error": "server JWT signing key (LUNACAST_AUTH_ED25519_SEED_HEX or LUNACAST_AUTH_JWT_SECRET) not configured"},
+            )
             return
 
-        # Fast in-process HS256 JWT minting matching `server/token_cli.mbt` (~10us vs ~8ms subprocess fork).
-        now_sec = int(time.time())
-        claims: dict[str, object] = {
-            "uid": uid,
-            "root": f"room/{room}",
-            "pub": [uid],
-            "sub": [""],
-            "gen": 1,
-            "nbf": now_sec,
-            "exp": now_sec + 7200,
-        }
-        if max_bps > 0:
-            claims["rate"] = max_bps
-        hdr_b64 = base64.urlsafe_b64encode(
-            json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8")
-        ).rstrip(b"=").decode("ascii")
-        pay_b64 = base64.urlsafe_b64encode(
-            json.dumps(claims, separators=(",", ":")).encode("utf-8")
-        ).rstrip(b"=").decode("ascii")
-        signing_input = f"{hdr_b64}.{pay_b64}".encode("ascii")
-        sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
-        sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
-        token = f"{hdr_b64}.{pay_b64}.{sig_b64}"
         wt_url, same_origin_admin, ws_url = self._endpoints_for_host(req_hostname)
         self._send_json(
             200,
@@ -1138,6 +1288,8 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
                 "token": token,
                 "room": room,
                 "uid": uid,
+                "gen": auth_gen,
+                "identityToken": signed_id_tok,
                 "wtUrl": wt_url,
                 "adminUrl": same_origin_admin,
                 "wsUrl": ws_url,
@@ -1259,8 +1411,14 @@ def main() -> int:
     parser.add_argument("--web-dir", default="")
     parser.add_argument("--lunacast-bin", default="")
     parser.add_argument("--wt-url", default="")
+    parser.add_argument("--ws-url", default="", help="Optional direct SFU WSS URL (e.g. wss://<k8s-node>:8443/ws)")
     parser.add_argument("--quic-port", type=int, default=0)
     parser.add_argument("--admin-url", default="")
+    parser.add_argument(
+        "--upstream-tls-ca",
+        default="",
+        help="Optional CA/cert PEM file verifying an https:// --admin-url (e.g. K8s native TLS listener)",
+    )
     parser.add_argument("--print-lan-ip", action="store_true", help="Print primary physical LAN IPv4 and exit")
     parser.add_argument(
         "--print-all-lan-ips",
@@ -1289,7 +1447,17 @@ def main() -> int:
     parser.add_argument(
         "--access-code",
         default=os.environ.get("LUNACAST_MEETING_ACCESS_CODE", ""),
-        help="Optional shared access code required by POST /api/token",
+        help="Shared access code required by POST /api/token (auto-generated on non-loopback unless --allow-open-lan)",
+    )
+    parser.add_argument(
+        "--allow-open-lan",
+        action="store_true",
+        help="Explicitly allow unauthenticated LAN POST /api/token without an access code (dev only)",
+    )
+    parser.add_argument(
+        "--identity-state-file",
+        default=os.environ.get("LUNACAST_MEETING_STATE_FILE", ""),
+        help="Optional JSON file persisting participant identity bindings and monotonic JWT generations across restarts",
     )
     args = parser.parse_args()
     if args.print_lan_ip:
@@ -1366,13 +1534,23 @@ def main() -> int:
     if (scheme == "https" and args.port == 443) or (scheme == "http" and args.port == 80):
         allowed_origins |= {f"{scheme}://{format_url_host(h)}" for h in host_candidates}
 
+    global _IDENTITY_LEDGER  # noqa: PLW0603
+    state_file = pathlib.Path(args.identity_state_file).resolve() if args.identity_state_file else None
+    _IDENTITY_LEDGER = ParticipantIdentityLedger(state_file)
+
     if not bind_loopback and not args.access_code:
-        print(
-            "[LunaCast][SECURITY WARNING] meeting_dev_server is bound to a non-loopback address "
-            f"({args.host}:{args.port}) without LUNACAST_MEETING_ACCESS_CODE. Any LAN client can mint "
-            "room JWTs via POST /api/token. Set LUNACAST_MEETING_ACCESS_CODE for shared networks.",
-            file=sys.stderr,
-        )
+        if args.allow_open_lan:
+            print(
+                "[LunaCast][SECURITY WARNING] meeting_dev_server is running with --allow-open-lan on "
+                f"{args.host}:{args.port}; any LAN browser can mint room JWTs without an access code.",
+                file=sys.stderr,
+            )
+        else:
+            args.access_code = secrets.token_hex(4)
+            print(
+                f"[LunaCast] Non-loopback bind ({args.host}:{args.port}): auto-generated Meeting Access Code: {args.access_code}",
+                file=sys.stderr,
+            )
 
     # Build strict CSP `connect-src` restricted to same-origin + configured SFU / loopback dev targets.
     csp_sources: list[str] = ["'self'"]
@@ -1387,6 +1565,12 @@ def main() -> int:
         pwt = urllib.parse.urlparse(args.wt_url)
         if pwt.scheme and pwt.netloc:
             csp_sources.append(f"{pwt.scheme}://{pwt.netloc}")
+    if args.ws_url:
+        pws = urllib.parse.urlparse(args.ws_url)
+        if pws.scheme and pws.netloc:
+            csp_sources.append(f"{pws.scheme}://{pws.netloc}")
+            http_eq = "https" if pws.scheme == "wss" else "http"
+            csp_sources.append(f"{http_eq}://{pws.netloc}")
     if bind_loopback:
         # Preserve dev-mode `?wt=` / `?admin=` loopback port flexibility while blocking external hosts.
         for lh in ("127.0.0.1", "localhost", "[::1]"):
@@ -1421,7 +1605,7 @@ def main() -> int:
                         auto_renew_sans=host_candidates,
                     )
 
-        cert_cache = CertHashCache(args.admin_url)
+        cert_cache = CertHashCache(args.admin_url, cafile=args.upstream_tls_ca)
         upstream_ws_addr = parse_upstream_ws_addr(args.admin_url)
         handler = functools.partial(
             MeetingDevHandler,
@@ -1431,6 +1615,7 @@ def main() -> int:
             listen_port=args.port,
             lunacast_bin=args.lunacast_bin,
             static_wt_url=args.wt_url,
+            static_ws_url=args.ws_url,
             quic_port=quic_port,
             admin_url=args.admin_url,
             upstream_ws_addr=upstream_ws_addr,

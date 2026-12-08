@@ -35,6 +35,7 @@ Key capabilities:
   - Opus 48 kHz audio played through a persistent `AudioWorkletNode` ring jitter buffer (`web/audio_ring_worklet.js`) with `DynamicsCompressorNode` and RFC 6464 active-speaker halo.
   - Dynamic `1080p` screen sharing (with synthetic test-card fallback when camera/mic are absent).
   - Automatic mobile portrait camera rotation baking and dynamic portrait/landscape encoder switching.
+  - Optional **Browser Media End-to-End Encryption (E2EE)** (`web/e2ee_crypto.js`): derives a non-extractable room-bound WebCrypto `AES-128-GCM` key via `PBKDF2-HMAC-SHA256` (`100,000` iterations) with per-encoder CSPRNG IV prefixes and contextual AAD `(room, uid, kind, groupId, objectId, isKeyframe)`. The passphrase never leaves the browser, while public `LOC (0x0B)` metadata keeps SFU active-speaker ranking, Dynacast, and `altGroup` Simulcast switching intact.
 
 ---
 
@@ -87,15 +88,8 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 3. **First-time self-signed certificate prompt**: Click **Advanced → Proceed** (or Safari **Show Details → visit this website**) once on each device. HTTPS `SecureContext` is mandatory for browsers to expose Camera, Microphone, Screen Share, WebCodecs, and WebTransport on LAN IPs.
 4. Click **Join Meeting** and grant camera/microphone permissions.
 
-> **Security Tip on Shared / Untrusted Wi-Fi**
-> By default `POST /api/token` accepts same-origin LAN browsers. On shared Wi-Fi, require a room access code (rate-limited per client IP):
-> ```bash
-> LUNACAST_MEETING_ACCESS_CODE="my-room-secret" ./examples/04_browser_meeting_demo.sh
-> ```
-> Or restrict to loopback only:
-> ```bash
-> ./examples/04_browser_meeting_demo.sh --loopback-only
-> ```
+> **Default LAN Access Code & Session Identity Binding**
+> When listening on non-loopback LAN interfaces, `meeting_dev_server.py` automatically generates and prints a random 8-character **Room Access Code** by default (override via `LUNACAST_MEETING_ACCESS_CODE="my-room-secret"`, or restrict to loopback via `./examples/04_browser_meeting_demo.sh --loopback-only`). `POST /api/token` also issues an HMAC-signed `identityToken` persisted in `ParticipantIdentityLedger` to prevent UID impersonation (`409 Conflict`) and kick-evasion via mid-session UID renaming.
 
 ### 3.3 URL Query Parameters (`meeting.html`)
 
@@ -109,7 +103,8 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 | `rate` | `0` (or `500000`) | Optional receiver bitrate cap in bps (`0` = uncapped) |
 | `wt` | `https://host:4433/moq` | Dev override for WebTransport URL (auto-minted same-origin JWTs are blocked from being sent to untrusted external hosts) |
 | `admin` | `https://host:8443` | Dev override for `/certificate.sha256` & `/ws` base URL (same untrusted-host JWT exfiltration guard applies) |
-| `code` | `my-room-secret` | Pre-fill Room Access Code when required by server (stripped from the URL bar immediately via `history.replaceState`) |
+| `code` (or `#code=`) | `my-room-secret` | Pre-fill Room Access Code when required by server (stripped from the URL bar immediately via `history.replaceState`) |
+| `#e2ee` (fragment only) | `my-e2ee-passphrase` | Pre-fill client-side WebCrypto `AES-128-GCM` E2EE media key via URL fragment (stripped immediately via `history.replaceState`; never sent to HTTP server or SFU) |
 
 ### 3.4 Built-In Smoke Test & Headless Chrome E2E
 
@@ -289,7 +284,7 @@ sudo systemctl enable --now lunacast
 ### 5.5 Production Frontend Integration (Replacing `meeting_dev_server.py`)
 
 `examples/meeting_dev_server.py` is designed for local/LAN development. In production:
-1. Host `web/` (`meeting.html`, `meeting.js`, `audio_ring_worklet.js`, `lunacast_client.js`, `lunacast_wasm.js`, `lunacast_wasm.wasm`) on your CDN or Nginx/Caddy HTTPS server (`https://meet.example.com`).
+1. Host `web/` (`meeting.html`, `meeting.js`, `e2ee_crypto.js`, `audio_ring_worklet.js`, `lunacast_client.js`, `lunacast_wasm.js`, `lunacast_wasm.wasm`) on your CDN or Nginx/Caddy HTTPS server (`https://meet.example.com`).
 2. Add `https://meet.example.com` to `lunacast`'s `--allowed-origins`.
 3. Implement `POST /api/token` in your application backend to authenticate users and mint scoped HS256 or EdDSA room JWTs (matching `lunacast token --sub=<uid> --room=<room> --sources=camera,microphone,screen --ttl-sec=3600`).
 4. Return `wtUrl: "https://media.example.com:4433/moq"` and `adminUrl: "https://media.example.com:8443"` (native `lunacast --ws-listen` TLS port) from `/api/config`.

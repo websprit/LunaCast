@@ -26,6 +26,7 @@ pub fn token_cli_usage_text() -> String {
   "  --recorder=true|false         Active compliance recorder flag\n" +
   "  --alg=HS256|EdDSA             Signing algorithm (default: HS256)\n" +
   "  --secret-file=<path>          Read HS256 secret (>=16B) or EdDSA 32B hex seed from file\n" +
+  "  --print-ed25519-pub           Print 64-char hex Ed25519 public key derived from seed and exit\n" +
   "  --json                        Emit JSON envelope (with derived Ed25519 public key hex if EdDSA)\n" +
   "  -h, --help                    Print this help message\n\n" +
   "Environment secrets (plaintext CLI secret flags are strictly forbidden):\n" +
@@ -303,10 +304,14 @@ pub async fn run_token_subcommand(
   }
   let mut secret_file = ""
   let mut want_eddsa = false
+  let mut print_ed_pub = false
   for a in args {
     if a.has_prefix("--secret-file=") {
       secret_file = a[14:].to_owned()
     } else if a == "--alg=EdDSA" || a == "--alg=eddsa" || a == "--alg=Ed25519" {
+      want_eddsa = true
+    } else if a == "--print-ed25519-pub" {
+      print_ed_pub = true
       want_eddsa = true
     }
   }
@@ -322,14 +327,15 @@ pub async fn run_token_subcommand(
       None => return Err("LUNACAST_AUTH_JWT_SECRET_HEX is not valid hex")
     }
   }
-  if @env.get_env_var("LUNACAST_AUTH_ED25519_SEED_HEX") is Some(ehx) &&
-    !ehx.is_empty() {
-    match decode_hex_bytes(ehx[:]) {
-      Some(b) if b.length() == 32 => ed_seed = b
-      _ =>
-        return Err(
-          "LUNACAST_AUTH_ED25519_SEED_HEX must be 64 hex chars (32 bytes)",
-        )
+  for
+    env_name in [
+      "LUNACAST_AUTH_ED25519_SEED_HEX", "LUNACAST_AUTH_JWT_ED25519_SEED", "LUNACAST_AUTH_JWT_ED25519_SEED_HEX",
+    ] {
+    if @env.get_env_var(env_name) is Some(ehx) && !ehx.is_empty() {
+      match decode_hex_bytes(ehx[:]) {
+        Some(b) if b.length() == 32 => ed_seed = b
+        _ => return Err("\{env_name} must be 64 hex chars (32 bytes)")
+      }
     }
   }
   if !secret_file.is_empty() {
@@ -348,6 +354,15 @@ pub async fn run_token_subcommand(
         }
       Err(msg) => return Err(msg)
     }
+  }
+  if print_ed_pub {
+    if ed_seed.length() != 32 {
+      return Err(
+        "--print-ed25519-pub requires 32-byte seed via LUNACAST_AUTH_ED25519_SEED_HEX or --secret-file",
+      )
+    }
+    let pk = ed25519_public_key_from_seed(ed_seed[:])
+    return Ok(encode_hex_bytes(pk[:]))
   }
   let now_sec = @async.now() / 1000L
   match

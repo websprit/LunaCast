@@ -9,8 +9,10 @@ RUN curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
 ENV PATH="/root/.moon/bin:${PATH}"
 
 WORKDIR /src
+COPY moon.mod ./
+RUN moon update
 COPY . .
-RUN moon update && moon build --target native --release cmd/lunacast
+RUN moon build --target native --release cmd/lunacast
 
 FROM debian:bookworm-slim AS runtime
 

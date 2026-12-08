@@ -178,6 +178,27 @@ fn WorkerRuntime::apply_incoming_room_sync(
     return
   }
   if op == "pub" {
+    let pub_ns : @wire.TrackNamespace = {
+      parts: [
+        b"room",
+        @cluster.string_to_utf8_bytes(room_id),
+        @cluster.string_to_utf8_bytes(uid),
+      ],
+    }
+    let had_ns = self.has_any_sibling_ns(pub_ns)
+    self.record_sibling_ns(pub_ns, peer_slot)
+    if !had_ns {
+      self.fanout_external_ns_event(ctx, pub_ns, true, now_us)
+      if self.cfg.worker_slot == b'\x00' &&
+        self.cfg.workers > 1 &&
+        self.cfg.cluster_kind != StandaloneDir {
+        ignore(
+          ctx.pending_ext_ns_announces.try_put(pub_ns) catch {
+            _ => false
+          },
+        )
+      }
+    }
     self.record_sibling_room_track(peer_slot, room_id, uid, tname)
     let caps : @sfu.ParticipantCapabilities = {
       can_publish_sources: json_str_list_field(obj, "sources"),

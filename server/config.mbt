@@ -77,12 +77,21 @@ pub struct LunaCastConfig {
   priv auth_jwt_secret : Bytes
   priv auth_jwt_secret_file : String
   priv auth_jwt_ed25519_pub : Bytes
+  priv auth_jwt_ed25519_pub_file : String
   priv auth_required_root : String
   priv allow_unauthenticated : Bool
   priv webhook_secret : Bytes
   priv webhook_secret_file : String
   priv allow_private_webhooks : Bool
+  priv allow_insecure_transport : Bool
   priv auto_room_catalog : Bool
+  priv cid_subkey : Bytes
+  priv public_cert_subseed : Bytes
+  priv mesh_cert_subseed : Bytes
+  priv secrets_from_stdin : Bool
+  priv ebpf_sock_name : String
+  priv mesh_leaf_cert_der : Bytes
+  priv mesh_ca_cert_der : Bytes
 }
 
 ///|
@@ -159,10 +168,43 @@ pub fn LunaCastConfig::enable_debug_http(self : LunaCastConfig) -> Bool {
 
 ///|
 /// Enforce fail-closed runtime authentication invariants before starting any server worker.
+
+///|
+fn is_loopback_endpoint_url(ep : String, plain_prefix : String) -> Bool {
+  if !ep.has_prefix(plain_prefix) {
+    return true
+  }
+  let rest = ep[plain_prefix.length():]
+  let mut slash = rest.length()
+  for i = 0; i < rest.length(); i = i + 1 {
+    let c = rest.code_unit_at(i).to_int()
+    if c == 47 || c == 63 || c == 35 {
+      slash = i
+      break
+    }
+  }
+  let mut auth = rest[0:slash]
+  // Strip optional `user:pass@` userinfo in `redis://` URLs before checking host!
+  let mut at_pos = -1
+  for i = 0; i < auth.length(); i = i + 1 {
+    if auth.code_unit_at(i).to_int() == 64 {
+      at_pos = i
+    }
+  }
+  if at_pos >= 0 {
+    auth = auth[at_pos + 1:]
+  }
+  is_loopback_bind_addr(auth.to_owned())
+}
+
+///|
 pub fn LunaCastConfig::validate_runtime_security(
   self : LunaCastConfig,
 ) -> Result[Unit, String] {
-  if self.admin_token.length() < 16 {
+  let non_zero_worker_no_admin = self.role == Worker &&
+    self.worker_slot != b'\x00' &&
+    self.admin_http.is_empty()
+  if !non_zero_worker_no_admin && self.admin_token.length() < 16 {
     return Err("admin_token must be >= 16 bytes")
   }
   if !self.auth_jwt_secret.is_empty() && self.auth_jwt_secret.length() < 16 {
@@ -171,6 +213,39 @@ pub fn LunaCastConfig::validate_runtime_security(
   if !self.auth_jwt_ed25519_pub.is_empty() &&
     self.auth_jwt_ed25519_pub.length() != 32 {
     return Err("auth_jwt_ed25519_pub must be 32 bytes when enabled")
+  }
+  if !self.allow_insecure_transport {
+    if !self.admin_http.is_empty() && !is_loopback_bind_addr(self.admin_http) {
+      return Err(
+        "--admin-http (\{self.admin_http}) is plaintext HTTP and must bind to loopback (127.0.0.1 / [::1]); use a TLS reverse proxy or pass --allow-insecure-transport=true on isolated networks",
+      )
+    }
+    if !self.ws_listen_tcp.is_empty() &&
+      !is_loopback_bind_addr(self.ws_listen_tcp) &&
+      (self.tls_cert_file.is_empty() || self.tls_key_file.is_empty()) {
+      return Err(
+        "--ws-listen (\{self.ws_listen_tcp}) on a non-loopback address requires --tls-cert-file and --tls-key-file for WSS TLS (or --allow-insecure-transport=true for local testing)",
+      )
+    }
+    if self.cluster_kind == EtcdDir {
+      for ep in self.cluster_endpoints {
+        if ep.has_prefix("http://") && !is_loopback_endpoint_url(ep, "http://") {
+          return Err(
+            "non-loopback etcd endpoint (\{ep}) must use https:// (or pass --allow-insecure-transport=true)",
+          )
+        }
+      }
+    }
+    if self.cluster_kind == RedisDir {
+      for ep in self.cluster_endpoints {
+        if ep.has_prefix("redis://") &&
+          !is_loopback_endpoint_url(ep, "redis://") {
+          return Err(
+            "non-loopback Redis endpoint (\{ep}) must use rediss:// TLS (or pass --allow-insecure-transport=true)",
+          )
+        }
+      }
+    }
   }
   if self.role == Router {
     return Ok(())
@@ -293,12 +368,21 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     auth_jwt_secret: b"",
     auth_jwt_secret_file: "",
     auth_jwt_ed25519_pub: b"",
+    auth_jwt_ed25519_pub_file: "",
     auth_required_root: "",
     allow_unauthenticated: false,
     webhook_secret: b"",
     webhook_secret_file: "",
     allow_private_webhooks: false,
+    allow_insecure_transport: false,
     auto_room_catalog: false,
+    cid_subkey: b"",
+    public_cert_subseed: b"",
+    mesh_cert_subseed: b"",
+    secrets_from_stdin: false,
+    ebpf_sock_name: "",
+    mesh_leaf_cert_der: b"",
+    mesh_ca_cert_der: b"",
   }
 }
 
@@ -349,6 +433,7 @@ pub fn LunaCastConfig::with_overrides(
   allow_unauthenticated? : Bool,
   webhook_secret? : Bytes,
   allow_private_webhooks? : Bool,
+  allow_insecure_transport? : Bool,
   auto_room_catalog? : Bool,
 ) -> LunaCastConfig raise {
   let nid = node_id.unwrap_or(self.node_id)
@@ -457,6 +542,7 @@ pub fn LunaCastConfig::with_overrides(
     auth_jwt_secret: jwt_sec,
     auth_jwt_secret_file: self.auth_jwt_secret_file,
     auth_jwt_ed25519_pub: jwt_ed,
+    auth_jwt_ed25519_pub_file: self.auth_jwt_ed25519_pub_file,
     auth_required_root: auth_required_root.unwrap_or(self.auth_required_root),
     allow_unauthenticated: allow_unauthenticated.unwrap_or(
       self.allow_unauthenticated,
@@ -466,7 +552,17 @@ pub fn LunaCastConfig::with_overrides(
     allow_private_webhooks: allow_private_webhooks.unwrap_or(
       self.allow_private_webhooks,
     ),
+    allow_insecure_transport: allow_insecure_transport.unwrap_or(
+      self.allow_insecure_transport,
+    ),
     auto_room_catalog: auto_room_catalog.unwrap_or(self.auto_room_catalog),
+    cid_subkey: self.cid_subkey,
+    public_cert_subseed: self.public_cert_subseed,
+    mesh_cert_subseed: self.mesh_cert_subseed,
+    secrets_from_stdin: self.secrets_from_stdin,
+    ebpf_sock_name: self.ebpf_sock_name,
+    mesh_leaf_cert_der: self.mesh_leaf_cert_der,
+    mesh_ca_cert_der: self.mesh_ca_cert_der,
   }
 }
 
@@ -482,6 +578,25 @@ pub fn cid_secret_from_cluster_secret(
     k = (k << 8) | sub.unsafe_get(i).to_uint64()
   }
   @cid.CidSecret::new(k, config_rotation~)
+}
+
+///|
+/// Return the effective `CidSecret` for a worker: uses pre-derived `cid_subkey` when spawned as
+/// a least-privilege non-0 worker (so non-0 workers never hold raw `cluster_secret`), otherwise
+/// derives from `cluster_secret`.
+fn effective_cid_secret(
+  cfg : LunaCastConfig,
+  config_rotation~ : Byte = b'\x01',
+) -> @cid.CidSecret {
+  if cfg.cid_subkey.length() >= 8 {
+    let mut k = 0UL
+    for i = 0; i < 8; i = i + 1 {
+      k = (k << 8) | cfg.cid_subkey.unsafe_get(i).to_uint64()
+    }
+    @cid.CidSecret::new(k, config_rotation~)
+  } else {
+    cid_secret_from_cluster_secret(cfg.cluster_secret[:], config_rotation~)
+  }
 }
 
 ///|

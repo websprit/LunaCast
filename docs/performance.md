@@ -28,7 +28,7 @@ This document summarizes LunaCast's measured performance across microbenchmarks,
 - **Single-Core Encrypted UDP Downlink**: `scripts/bench_phase2_udp.sh` measures **median `358.2 Mbps` / peak `392.0 Mbps`** end-to-end encrypted UDP loopback on a single worker core.
 
 ### 2.2 Relay Fan-Out & Memory Bounds
-- **Zero-Allocation Media Hot Path**: Subgroup forwarding operates on `#valtype` stack descriptors (`FastObjectRef`), `SlotMap` $O(1)$ dense array handles, and read-only `BytesView` slices, achieving **`0` steady-state `moonbit_malloc` calls** and **P50 `52.3 us` / P99 `116.6 us`** for 1-to-100 4 KiB fan-out (`55.8 Gbps` logical slice throughput).
+- **Zero-Allocation Media Hot Path & Shared Outbound `Bytes`**: Subgroup forwarding operates on `#valtype` stack descriptors (`FastObjectRef`), `SlotMap` $O(1)$ dense array handles, and read-only `BytesView` slices (**`0` steady-state `moonbit_malloc` calls** inside `RelayEngine`, **P50 `52.3 us` / P99 `116.6 us`** for 1-to-100 4 KiB in-process fan-out). On the live QUIC/WS TX path, `RelayEngine`, `TrackCache`, and all $N$ subscriber `moonquic` stream queues share a **single materialized immutable `Bytes` payload reference** (eliminating $N$-way per-subscriber payload copies and per-connection scratch buffers), while token-bucket rate-limit pauses actively shed aged non-reference video frames and stale GOPs.
 - **Deterministic Memory Caps**:
   - Per-connection `PeerPacer` outbound queue hard cap: **`128 KiB`** (oldest non-keyframe / lower-priority frames shed first; audio tracks bypass video shedding).
   - Per-connection WS `QMUX-v1` in-flight TX watermark: **`64 KiB`** with dedicated bounded writer coroutine and real write-completion backpressure.
@@ -58,7 +58,9 @@ Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --disp
 ## 4. Key Optimization Architecture
 
 ### 4.1 Server & SFU Hot Path
-1. **Shared-Nothing Multi-Worker CID Routing**: Incoming UDP datagrams are routed directly to the owning worker by an 8-byte `SplitMix64` two-level Connection ID (`--dispatch=pure` in MoonBit or Linux kernel eBPF `SO_REUSEPORT` via `bpf/cid_reuseport.c`). Zero cross-worker lock contention on the media path.
+1. **Shared-Nothing Multi-Worker CID Routing (`--dispatch=ebpf` vs `--dispatch=pure`)**: Incoming UDP datagrams are routed directly to the owning worker by an 8-byte `SplitMix64` two-level Connection ID:
+   - **`--dispatch=ebpf` (Linux `CAP_BPF` zero-hop mode)**: Loads a 414-instruction loop-free DAG `BPF_PROG_TYPE_SK_REUSEPORT` program directly via the `bpf()` syscall (zero `-lbpf` runtime dependency) and registers each worker's `SO_REUSEPORT` UDP socket over an authenticated abstract Unix socket (`SCM_RIGHTS`), eliminating the user-space router hop and HMAC proxy envelopes so inbound/outbound UDP scales across cores.
+   - **`--dispatch=pure` (Cross-OS unprivileged mode)**: Routes packets in user space through `PureCidRouter` (4,096-slot 8-way set-associative Initial/0-RTT affinity table with 15s monotonic TTL, non-overwriting active handshake slots, and C-level zero-allocation IPv4/IPv6 `sockaddr` hashing); total node UDP ingress in `pure` mode is bounded by the single router thread.
 2. **Immediate Cross-Worker / Cascade Wakeup**: L2 Loopback TCP (`32 B` framed header), L3 Raw QUIC mTLS mesh, and WS `QMUX-v1` fan-out trigger `kick_quic_tx` immediately instead of waiting for the 10 ms periodic driver timer, eliminating 0–10 ms forwarding jitter.
 3. **$O(1)$ SFU Indexes**:
    - Audio ingress resolves dominant-speaker state via $O(1)$ `audio_speaker_tid_cache` instead of scanning room participants per packet.
@@ -83,7 +85,7 @@ Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --disp
 1. **Never Set `limits.cpu` in Kubernetes**: Always set `requests.cpu` only. Linux CFS CPU quota throttling causes periodic multi-millisecond stalls that directly degrade QUIC pacing and jitter.
 2. **Use `hostNetwork: true` on Linux/Kubernetes**: Eliminates `iptables` / `IPVS` conntrack table contention and NAT overhead on high-PPS UDP media streams.
 3. **Apply Kernel UDP Buffer Tuning**: Install [`deploy/systemd/99-lunacast-udp.conf`](../deploy/systemd/99-lunacast-udp.conf) (`rmem_max` / `wmem_max` = 16 MiB) before running high-concurrency rooms.
-4. **Worker Count Sizing**: Set `--workers` to the number of dedicated physical CPU cores (e.g. `4` or `8`), enable `--high-throughput`, and use `--dispatch=pure` (currently the production runtime dispatch mode; `bpf/cid_reuseport.c` validates standalone Linux eBPF `SO_REUSEPORT` steering, and `cmd/lunacast` rejects `--dispatch=ebpf` unless `--ebpf-fallback=true` is explicitly passed).
+4. **Worker Count & Dispatch Mode Sizing**: Set `--workers` to the number of dedicated physical CPU cores (e.g. `4` or `8`) and enable `--high-throughput`. On Linux hosts with `CAP_BPF` / `CAP_NET_ADMIN`, use `--dispatch=ebpf --ebpf-fallback=true` so kernel `SO_ATTACH_REUSEPORT_EBPF` steers packets directly into worker sockets without a single-core user-space proxy bottleneck while gracefully falling back to `--dispatch=pure` on unprivileged or non-Linux hosts.
 5. **Separate Control Plane from Public WSS**: Bind `--admin-http=127.0.0.1:8080` and terminate public browser fallback traffic on `--ws-listen=0.0.0.0:8443` with `--tls-cert-file` / `--tls-key-file`.
 
 ---

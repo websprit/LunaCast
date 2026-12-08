@@ -347,14 +347,24 @@ def main() -> int:
     if lan_ip:
         allowed_origins.append(f"https://{lan_ip}:{web_port}")
 
-    jwt_secret = "lunacast-meeting-e2e-" + secrets.token_hex(16)
+    ed_seed_hex = secrets.token_hex(32)
+    pub_proc = subprocess.run(
+        [str(lunacast_bin), "token", "--print-ed25519-pub"],
+        env={"PATH": os.environ.get("PATH", ""), "LUNACAST_AUTH_ED25519_SEED_HEX": ed_seed_hex},
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    ed_pub_hex = pub_proc.stdout.strip()
+    access_code = secrets.token_hex(4)
     srv_env = os.environ.copy()
     srv_env.update(
         {
             "LUNACAST_CLUSTER_SECRET": secrets.token_hex(32),
             "LUNACAST_CERT_SEED": secrets.token_hex(32),
             "LUNACAST_ADMIN_TOKEN": secrets.token_hex(16),
-            "LUNACAST_AUTH_JWT_SECRET": jwt_secret,
+            "LUNACAST_AUTH_JWT_ED25519_PUB": ed_pub_hex,
             "LUNACAST_AUTH_REQUIRED_ROOT": "room",
         }
     )
@@ -380,7 +390,9 @@ def main() -> int:
     )
 
     web_env = os.environ.copy()
-    web_env["LUNACAST_AUTH_JWT_SECRET"] = jwt_secret
+    web_env["LUNACAST_AUTH_ED25519_SEED_HEX"] = ed_seed_hex
+    web_env["LUNACAST_MEETING_ACCESS_CODE"] = access_code
+    state_file = tls_dir / "identity_ledger.json"
     web_proc = subprocess.Popen(
         [
             sys.executable,
@@ -395,6 +407,7 @@ def main() -> int:
             "--tls-mode=https",
             f"--tls-cert={cert_file}",
             f"--tls-key={key_file}",
+            f"--identity-state-file={state_file}",
         ],
         env=web_env,
         stdout=web_log,
@@ -429,12 +442,12 @@ def main() -> int:
         eval_await(
             cdp,
             alice_sid,
-            'window.__lunacastMeeting.join({ room: "standup", uid: "alice", mode: "wt", videoMode: "1080p" })',
+            f'window.__lunacastMeeting.join({{ room: "standup", uid: "alice", mode: "wt", videoMode: "1080p", accessCode: "{access_code}" }})',
         )
         eval_await(
             cdp,
             bob_sid,
-            'window.__lunacastMeeting.join({ room: "standup", uid: "bob", mode: "ws", videoMode: "720p" })',
+            f'window.__lunacastMeeting.join({{ room: "standup", uid: "bob", mode: "ws", videoMode: "720p", accessCode: "{access_code}" }})',
         )
 
         alice_av = poll_snapshot(
@@ -507,31 +520,77 @@ def main() -> int:
         )
         eval_await(cdp, bob_sid, "window.__lunacastMeeting.leave()")
 
-        # Both participants rejoin the emptied room `standup` -> monotonic `catalog_seq_floor` must deliver fresh catalog!
+        # Both participants rejoin the emptied room `standup` with WebCrypto AES-128-GCM E2EE enabled!
+        # First verify fail-closed key mismatch rejection (Bob uses wrong E2EE key -> 0 decoded frames, auth failures > 0).
+        e2ee_secret = "lunacast-room-e2ee-passphrase-2026"
         eval_await(
             cdp,
             alice_sid,
-            'window.__lunacastMeeting.join({ room: "standup", uid: "alice", mode: "wt", videoMode: "720p" })',
+            f'window.__lunacastMeeting.join({{ room: "standup", uid: "alice", mode: "wt", videoMode: "720p", accessCode: "{access_code}", e2eeKey: "{e2ee_secret}" }})',
         )
         eval_await(
             cdp,
             bob_sid,
-            'window.__lunacastMeeting.join({ room: "standup", uid: "bob", mode: "wt", videoMode: "720p" })',
+            f'window.__lunacastMeeting.join({{ room: "standup", uid: "bob", mode: "wt", videoMode: "720p", accessCode: "{access_code}", e2eeKey: "wrong-passphrase" }})',
+        )
+        mismatch_bob = poll_snapshot(
+            cdp,
+            bob_sid,
+            lambda s: (
+                s.get("joined")
+                and s.get("e2eeEnabled") is True
+                and s.get("stats", {}).get("e2eeAuthFailures", 0) >= 2
+                and s.get("stats", {}).get("decodedVideoFrames", 0) == 0
+                and s.get("stats", {}).get("decodedAudioFrames", 0) == 0
+            ),
+            "Bob rejecting Alice's E2EE ciphertext under mismatched passphrase (0 frames leaked)",
+            timeout=15.0,
+        )
+        print(
+            f"[PASS] E2EE Fail-Closed Key Mismatch Rejection: bob authFailures={mismatch_bob['stats']['e2eeAuthFailures']}, "
+            f"decV={mismatch_bob['stats']['decodedVideoFrames']}, decA={mismatch_bob['stats']['decodedAudioFrames']}"
+        )
+
+        # Now Bob rejoins with the matching E2EE passphrase -> full bidirectional AES-128-GCM AV decode!
+        eval_await(cdp, bob_sid, "window.__lunacastMeeting.leave()")
+        eval_await(
+            cdp,
+            bob_sid,
+            f'window.__lunacastMeeting.join({{ room: "standup", uid: "bob", mode: "wt", videoMode: "720p", accessCode: "{access_code}", e2eeKey: "{e2ee_secret}" }})',
         )
         rejoin_bob = poll_snapshot(
             cdp,
             bob_sid,
             lambda s: (
                 s.get("joined")
+                and s.get("e2eeEnabled") is True
                 and "alice" in s.get("remoteParticipants", [])
-                and s.get("stats", {}).get("decodedVideoFrames", 0) >= 1
+                and s.get("stats", {}).get("e2eeEncryptedFrames", 0) >= 4
+                and s.get("stats", {}).get("e2eeDecryptedFrames", 0) >= 4
+                and s.get("stats", {}).get("e2eeAuthFailures", 0) == 0
+                and s.get("stats", {}).get("decodedVideoFrames", 0) >= 2
+                and s.get("stats", {}).get("decodedAudioFrames", 0) >= 2
             ),
-            "Bob rediscovering Alice after full empty-room leave & rejoin",
+            "Bob rediscovering & AES-128-GCM decrypting Alice's AV after empty-room rejoin",
+            timeout=15.0,
+        )
+        rejoin_alice = poll_snapshot(
+            cdp,
+            alice_sid,
+            lambda s: (
+                s.get("joined")
+                and s.get("e2eeEnabled") is True
+                and s.get("e2eeFingerprint") == rejoin_bob.get("e2eeFingerprint")
+                and s.get("stats", {}).get("e2eeDecryptedFrames", 0) >= 2
+            ),
+            "Alice confirming matching E2EE fingerprint & decrypting Bob's AV",
             timeout=15.0,
         )
         print(
-            f"[PASS] Empty-Room Leave & Rejoin Recovery: bob remoteParticipants={rejoin_bob['remoteParticipants']}, "
-            f"decV={rejoin_bob['stats']['decodedVideoFrames']}"
+            f"[PASS] Empty-Room Rejoin + WebCrypto AES-128-GCM E2EE: "
+            f"kid={rejoin_bob['e2eeFingerprint']}, enc={rejoin_bob['stats']['e2eeEncryptedFrames']}, "
+            f"dec={rejoin_bob['stats']['e2eeDecryptedFrames']}, decV={rejoin_bob['stats']['decodedVideoFrames']}, "
+            f"aliceDec={rejoin_alice['stats']['e2eeDecryptedFrames']}"
         )
 
         # 4. Zero-downtime TLS certificate hot-reload via Let's Encrypt `live/` symlink retargeting!

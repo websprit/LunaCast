@@ -1133,3 +1133,107 @@ test "Security regression: reject empty/reserved namespace, block cross-peer pub
     _ => fail("expected Error(unauthorized) for muted track")
   }
 }
+
+///|
+test "1-to-N fan-out shares one materialized Bytes payload and poll_peer_reset_only sheds aged video while rate-limited" {
+  let eng = @relay.RelayEngine::new()
+  let pub_p = eng.add_peer().unwrap()
+  let s1 = eng.add_peer().unwrap()
+  let s2 = eng.add_peer().unwrap()
+  let tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"r1", b"alice"], },
+    name: b"video",
+  }
+  ignore(eng.register_publisher(pub_p, tr, 1UL, kind=Video))
+  ignore(eng.subscribe(s1, 0UL, tr))
+  ignore(eng.subscribe(s2, 0UL, tr))
+
+  // Pass a sub-slice (`big_buf[4:12]`) so `RelayEngine` materializes once and shares across cache + N subscribers.
+  let big_buf = b"XXXXshared8BYYYY"
+  let kf_buf = Buffer(capacity=16)
+  let kf_mark = Bytes::from_array([
+    @loc.frame_marking_byte0(
+      start_of_frame=true,
+      end_of_frame=true,
+      independent=true,
+      discardable=false,
+      base_layer_sync=true,
+      temporal_id=b'\x00',
+    ),
+  ])
+  try! @loc.encode_loc_properties(
+    kf_buf,
+    try! @loc.LocFastMeta::build(
+      timescale=90_000UL,
+      timestamp=0UL,
+      marking=kf_mark[:],
+    ),
+  )
+  let kf_props = kf_buf.to_bytes()
+  let ch0 : @wire.ObjectChunk = {
+    delivery: @wire.Subgroup,
+    track_alias: 1UL,
+    request_id: 0UL,
+    group_id: 1UL,
+    subgroup_id: 0UL,
+    object_id: 0UL,
+    priority: b'\x80',
+    default_priority: false,
+    end_of_group: false,
+    status: @wire.obj_status_normal,
+    properties: kf_props[:],
+    payload_len: 8,
+    offset: 0,
+    data: big_buf[4:12],
+  }
+  assert_eq(eng.on_object_chunk(pub_p, ch0, 100UL), 2)
+  match (eng.poll_peer_next(s1, 100UL), eng.poll_peer_next(s2, 100UL)) {
+    (SendSubgroupObject(payload=p1, ..), SendSubgroupObject(payload=p2, ..)) => {
+      // Both subscribers receive full-backing views (`start_offset == 0 && len == 8`, NOT pinning 16B `big_buf`!)
+      assert_eq(p1.start_offset(), 0)
+      assert_eq(p1.data().length(), 8)
+      assert_eq(p2.start_offset(), 0)
+      assert_eq(p2.data().length(), 8)
+      assert_eq(p1.data(), b"shared8B")
+    }
+    _ => fail("expected SendSubgroupObject on both subscribers")
+  }
+
+  // Enqueue a discardable delta frame on group 1, then a new keyframe on group 2 while `s1` is rate-limited
+  // (never calling `poll_peer_next`). `poll_peer_reset_only(now_ms=1000)` MUST proactively reset group 1
+  // without waiting for 128 KiB buffer exhaustion!
+  let dl_buf = Buffer(capacity=16)
+  let dl_mark = Bytes::from_array([
+    @loc.frame_marking_byte0(
+      start_of_frame=true,
+      end_of_frame=true,
+      independent=false,
+      discardable=true,
+      base_layer_sync=false,
+      temporal_id=b'\x01',
+    ),
+  ])
+  try! @loc.encode_loc_properties(
+    dl_buf,
+    try! @loc.LocFastMeta::build(
+      timescale=90_000UL,
+      timestamp=3000UL,
+      marking=dl_mark[:],
+    ),
+  )
+  ignore(
+    eng.on_object_chunk(
+      pub_p,
+      mk_chunk(1UL, 1UL, 0UL, 1UL, dl_buf.to_bytes(), b"delta1"),
+      120UL,
+    ),
+  )
+  ignore(
+    eng.on_object_chunk(
+      pub_p,
+      mk_chunk(1UL, 2UL, 0UL, 0UL, kf_props, b"idr_group2"),
+      150UL,
+    ),
+  )
+  assert_true(eng.poll_peer_reset_only(s1, now_ms=1_500UL) is ResetStream(..))
+}

@@ -6,6 +6,7 @@
 // LAN multi-machine HTTPS (`certSha256` + same-origin `/ws` QMUX fallback), and clean leave/rejoin.
 
 import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
+import { createRoomE2eeContext, isE2eeEnvelope } from "./e2ee_crypto.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -78,6 +79,8 @@ let currentRoom = "";
 let currentUid = "";
 let selfNs = "";
 let transportLabel = "-";
+let activeE2eeCtx = null;
+let lastE2eeWarnMs = 0;
 
 // Server-discovered defaults & dirty tracking so manual Advanced URL edits are never clobbered.
 let wtInputDirty = false;
@@ -181,6 +184,9 @@ const stats = {
   txVideoFrames: 0,
   txAudioFrames: 0,
   txScreenFrames: 0,
+  e2eeEncryptedFrames: 0,
+  e2eeDecryptedFrames: 0,
+  e2eeAuthFailures: 0,
 };
 
 function resetStats() {
@@ -193,6 +199,9 @@ function resetStats() {
   stats.txVideoFrames = 0;
   stats.txAudioFrames = 0;
   stats.txScreenFrames = 0;
+  stats.e2eeEncryptedFrames = 0;
+  stats.e2eeDecryptedFrames = 0;
+  stats.e2eeAuthFailures = 0;
 }
 
 function log(msg) {
@@ -276,13 +285,29 @@ async function initLobbyDefaults() {
   if (q.get("rate")) $("maxBitrateInput").value = q.get("rate");
   if (q.get("vmode")) $("videoModeSelect").value = q.get("vmode");
   if (q.get("codec") && $("codecSelect")) $("codecSelect").value = q.get("codec");
-  if (q.get("code") && $("accessCodeInput")) {
-    $("accessCodeInput").value = q.get("code");
+  const h = new URLSearchParams(location.hash.replace(/^#/, ""));
+  const incomingCode = h.get("code") || q.get("code") || "";
+  const incomingE2ee = h.get("e2ee") || "";
+  if (incomingCode && $("accessCodeInput")) {
+    $("accessCodeInput").value = incomingCode;
     if ($("accessCodeField")) $("accessCodeField").hidden = false;
+  }
+  if (incomingE2ee && $("e2eeKeyInput")) {
+    $("e2eeKeyInput").value = incomingE2ee;
+  }
+  if (incomingCode || incomingE2ee || q.has("e2ee")) {
     try {
       const cleanUrl = new URL(location.href);
       cleanUrl.searchParams.delete("code");
-      history.replaceState(null, "", cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+      cleanUrl.searchParams.delete("e2ee");
+      h.delete("code");
+      h.delete("e2ee");
+      const nextHash = h.toString();
+      history.replaceState(
+        null,
+        "",
+        cleanUrl.pathname + cleanUrl.search + (nextHash ? `#${nextHash}` : ""),
+      );
     } catch {}
   }
 }
@@ -328,6 +353,10 @@ async function resolveEncoderCodec(requestedChoice, width, height, bitrate, fram
 async function mintDevToken(room, uid, maxBitrateBps, accessCode = "") {
   const payload = { room, uid, maxBitrateBps };
   if (accessCode) payload.accessCode = accessCode;
+  try {
+    const savedIdTok = sessionStorage.getItem("lunacast_identity_token");
+    if (savedIdTok) payload.identityToken = savedIdTok;
+  } catch {}
   const resp = await fetch("/api/token", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -337,6 +366,11 @@ async function mintDevToken(room, uid, maxBitrateBps, accessCode = "") {
   const body = await resp.json().catch(() => ({}));
   if (!resp.ok || !body.token) {
     throw new Error(body.error || `Token endpoint returned HTTP ${resp.status}`);
+  }
+  if (body.identityToken) {
+    try {
+      sessionStorage.setItem("lunacast_identity_token", body.identityToken);
+    } catch {}
   }
   return body;
 }
@@ -836,6 +870,8 @@ function getOrCreateRemoteParticipant(uid, videoCodec = H264_CODEC, audioChannel
     dotEl,
     videoSlot: createVideoDecoderSlot(canvas, ctx, metaEl, `${uid}/video`, videoCodec || H264_CODEC, false),
     audioSlot: createAudioDecoderSlot(`${uid}/audio`, audioChannels || AUDIO_CHANNELS),
+    videoRxChain: Promise.resolve(),
+    audioRxChain: Promise.resolve(),
     speakTimer: null,
   };
   remoteParticipants.set(uid, p);
@@ -897,6 +933,7 @@ function getOrCreateRemoteScreen(uid, videoCodec = H264_CODEC) {
     ctx,
     metaEl,
     videoSlot: createVideoDecoderSlot(canvas, ctx, metaEl, `${uid}/screen`, videoCodec || H264_CODEC, true),
+    screenRxChain: Promise.resolve(),
   };
   remoteScreens.set(uid, s);
   return s;
@@ -1163,9 +1200,11 @@ function openVideoEncoder(
   codec = H264_CODEC,
   tsNormalizer = null,
   onBackpressureDrop = null,
+  frameEncryptor = null,
 ) {
   let groupId = 1n;
   let objectId = 0n;
+  let txChain = Promise.resolve();
   const normTs = tsNormalizer || createCaptureTimestampNormalizer();
   const enc = new VideoEncoder({
     output: (chunk) => {
@@ -1177,30 +1216,46 @@ function openVideoEncoder(
       } else {
         objectId += 1n;
       }
+      const curGid = groupId;
+      const curOid = objectId;
       const data = new Uint8Array(chunk.byteLength);
       chunk.copyTo(data);
       const alignedTsUs = normTs(chunk.timestamp);
-      activeSess
-        .publishLocFrame({
-          trackAlias: alias,
-          groupId,
-          objectId,
-          payload: data,
-          timestampUs: BigInt(alignedTsUs),
-          isKeyframe: isKf,
-          endOfGroup: false,
-          priority: isKf ? 0x20 : 0x80,
-        })
-        .then((res) => {
-          if (res && res.sent === false) {
-            if (onBackpressureDrop) onBackpressureDrop();
-          } else if (isScreen) {
-            stats.txScreenFrames += 1;
-          } else {
-            stats.txVideoFrames += 1;
-          }
-        })
-        .catch(() => {});
+      const sendPayload = (wireBytes) =>
+        activeSess
+          .publishLocFrame({
+            trackAlias: alias,
+            groupId: curGid,
+            objectId: curOid,
+            payload: wireBytes,
+            timestampUs: BigInt(alignedTsUs),
+            isKeyframe: isKf,
+            endOfGroup: false,
+            priority: isKf ? 0x20 : 0x80,
+          })
+          .then((res) => {
+            if (res && res.sent === false) {
+              if (onBackpressureDrop) onBackpressureDrop();
+            } else if (isScreen) {
+              stats.txScreenFrames += 1;
+            } else {
+              stats.txVideoFrames += 1;
+            }
+          })
+          .catch(() => {});
+
+      if (!frameEncryptor) {
+        sendPayload(data);
+      } else {
+        txChain = txChain
+          .then(async () => {
+            if (session !== activeSess) return;
+            const encrypted = await frameEncryptor(data, curGid, curOid, isKf);
+            stats.e2eeEncryptedFrames += 1;
+            await sendPayload(encrypted);
+          })
+          .catch(() => {});
+      }
     },
     error: (e) => log(`VideoEncoder (${label}, ${codec}) error: ${e.message}`),
   });
@@ -1363,6 +1418,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
         encH: r.h,
         needsKeyframe: true,
         encodedCount: 0,
+        frameEncryptor: activeE2eeCtx ? activeE2eeCtx.createStreamEncryptor(uid, "video") : null,
         enc: null,
       };
       item.enc = openVideoEncoder(
@@ -1379,6 +1435,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
         () => {
           item.needsKeyframe = true;
         },
+        item.frameEncryptor,
       );
       localVideoEncoders.push(item);
     }
@@ -1494,6 +1551,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
               () => {
                 item.needsKeyframe = true;
               },
+              item.frameEncryptor,
             );
           }
           if (
@@ -1573,6 +1631,8 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     let lastDbov = 0x7f;
     const publishedChannels = encChannels;
     const micTsNorm = createCaptureTimestampNormalizer();
+    const audioEncryptor = activeE2eeCtx ? activeE2eeCtx.createStreamEncryptor(uid, "audio") : null;
+    let audioTxChain = Promise.resolve();
 
     const createAndConfigureAudioEnc = (ch) => {
       const enc = new AudioEncoder({
@@ -1581,25 +1641,41 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
           const data = new Uint8Array(chunk.byteLength);
           chunk.copyTo(data);
           audioGroup += 1n;
+          const curGroup = audioGroup;
+          const curDbov = lastDbov;
           const alignedTsUs = micTsNorm(chunk.timestamp);
-          activeSess
-            .publishLocFrame({
-              trackAlias: audioAlias,
-              groupId: audioGroup,
-              objectId: 0n,
-              payload: data,
-              timestampUs: BigInt(alignedTsUs),
-              isKeyframe: true,
-              endOfGroup: true,
-              priority: 0x10,
-              audioLevelDbov: lastDbov,
-            })
-            .then((res) => {
-              if (!res || res.sent !== false) {
-                stats.txAudioFrames += 1;
-              }
-            })
-            .catch(() => {});
+          const sendAudio = (wireBytes) =>
+            activeSess
+              .publishLocFrame({
+                trackAlias: audioAlias,
+                groupId: curGroup,
+                objectId: 0n,
+                payload: wireBytes,
+                timestampUs: BigInt(alignedTsUs),
+                isKeyframe: true,
+                endOfGroup: true,
+                priority: 0x10,
+                audioLevelDbov: curDbov,
+              })
+              .then((res) => {
+                if (!res || res.sent !== false) {
+                  stats.txAudioFrames += 1;
+                }
+              })
+              .catch(() => {});
+
+          if (!audioEncryptor) {
+            sendAudio(data);
+          } else {
+            audioTxChain = audioTxChain
+              .then(async () => {
+                if (session !== activeSess) return;
+                const encrypted = await audioEncryptor(data, curGroup, 0n, true);
+                stats.e2eeEncryptedFrames += 1;
+                await sendAudio(encrypted);
+              })
+              .catch(() => {});
+          }
         },
         error: (e) => log(`AudioEncoder error: ${e.message}`),
       });
@@ -1865,6 +1941,7 @@ async function startScreenShare(forceSynthetic = false) {
         () => {
           screenNeedsKeyframe = true;
         },
+        activeE2eeCtx ? activeE2eeCtx.createStreamEncryptor(currentUid, "screen") : null,
       );
 
       const tileEl = document.createElement("article");
@@ -2116,11 +2193,13 @@ async function cleanupCurrentSessionResources() {
     audioCtx.suspend().catch(() => {});
   }
   transportLabel = "-";
+  activeE2eeCtx = null;
 
   $("meetingPanel").hidden = true;
   $("controlBar").hidden = true;
   $("lobbyPanel").hidden = false;
   $("badgeRoom").hidden = true;
+  if ($("badgeE2ee")) $("badgeE2ee").hidden = true;
   $("badgePeers").hidden = true;
   $("btnCopyInvite").hidden = true;
   $("badgeTransport").textContent = "Disconnected";
@@ -2145,13 +2224,14 @@ async function joinMeeting(overrides = {}) {
   const myEpoch = ++sessionEpoch;
   showLobbyError("");
 
-  const room = (overrides.room || $("roomInput").value || "").trim();
-  const uid = (overrides.uid || $("uidInput").value || "").trim();
+    const room = (overrides.room || $("roomInput").value || "").trim();
+    let uid = (overrides.uid || $("uidInput").value || "").trim();
   const mode = overrides.mode || $("transportSelect").value || "auto";
   const videoMode = overrides.videoMode || $("videoModeSelect").value || "720p";
   const codecChoice = overrides.codec || ($("codecSelect") && $("codecSelect").value) || "h264";
   const maxBitrateBps = Number(overrides.maxBitrateBps ?? $("maxBitrateInput").value) || 0;
   const accessCode = overrides.accessCode ?? ($("accessCodeInput") ? $("accessCodeInput").value : "");
+  const e2eeKey = String(overrides.e2eeKey ?? ($("e2eeKeyInput") ? $("e2eeKeyInput").value : ""));
 
   if (!/^[A-Za-z0-9_-]{1,32}$/.test(room) || !/^[A-Za-z0-9_-]{1,32}$/.test(uid)) {
     showLobbyError("Room ID and UID must match [A-Za-z0-9_-]{1,32}.");
@@ -2195,6 +2275,10 @@ async function joinMeeting(overrides = {}) {
       const minted = await mintDevToken(room, uid, maxBitrateBps, accessCode);
       if (sessionEpoch !== myEpoch) return;
       jwt = minted.token;
+      if (minted.uid) {
+        uid = minted.uid;
+        if ($("uidInput")) $("uidInput").value = uid;
+      }
       if (minted.wtUrl) recordTrustedEndpoint(minted.wtUrl);
       if (minted.adminUrl) recordTrustedEndpoint(minted.adminUrl);
       if (minted.wsUrl) recordTrustedEndpoint(minted.wsUrl);
@@ -2224,6 +2308,8 @@ async function joinMeeting(overrides = {}) {
     camEnabled = true;
     forceCameraKeyframe = true;
     resetStats();
+    activeE2eeCtx = e2eeKey ? await createRoomE2eeContext(room, e2eeKey) : null;
+    if (sessionEpoch !== myEpoch) return;
 
     newSess = new LunaCastSession({
       wasmUrl: "./lunacast_wasm.wasm",
@@ -2375,13 +2461,65 @@ async function joinMeeting(overrides = {}) {
           };
           if (mapped.uid === currentUid) return;
 
+          const logThrottledE2eeWarning = (msg) => {
+            const nowMs = performance.now();
+            if (nowMs - lastE2eeWarnMs >= 2500) {
+              lastE2eeWarnMs = nowMs;
+              log(msg);
+            }
+          };
+
+          const deliverFrameWithE2ee = (holder, chainKey, slot, kindName, onReady) => {
+            const e2eeNow = activeE2eeCtx;
+            if (!e2eeNow) {
+              if (isE2eeEnvelope(ev.payload)) {
+                stats.e2eeAuthFailures += 1;
+                logThrottledE2eeWarning(
+                  `E2EE required: dropped encrypted ${kindName} frame from "${mapped.uid}" (rejoin with the room E2EE key)`,
+                );
+                return;
+              }
+              onReady(ev);
+              return;
+            }
+            const wireCopy = new Uint8Array(ev.payload);
+            const evMeta = { ...ev, payload: wireCopy };
+            holder[chainKey] = holder[chainKey]
+              .then(async () => {
+                if (session !== newSess || activeE2eeCtx !== e2eeNow) return;
+                try {
+                  const plain = await e2eeNow.decryptFrame(
+                    wireCopy,
+                    mapped.uid,
+                    kindName,
+                    evMeta.groupId,
+                    evMeta.objectId,
+                    evMeta.isKeyframe,
+                  );
+                  stats.e2eeDecryptedFrames += 1;
+                  onReady({ ...evMeta, payload: plain });
+                } catch (err) {
+                  stats.e2eeAuthFailures += 1;
+                  if (slot && typeof slot.onDroppedFrame === "function") {
+                    slot.onDroppedFrame(evMeta);
+                  }
+                  logThrottledE2eeWarning(
+                    `E2EE auth rejected ${kindName} frame from "${mapped.uid}": ${err.message}`,
+                  );
+                }
+              })
+              .catch(() => {});
+          };
+
           if (mapped.kind === "audio") {
             stats.rxAudioFrames += 1;
             const p = getOrCreateRemoteParticipant(mapped.uid, undefined, mapped.channels);
-            p.audioSlot.decode(ev);
-            if (isSpeakingByte(ev.audioLevelDbov)) {
-              flashSpeakingTile(p.tileEl, p);
-            }
+            deliverFrameWithE2ee(p, "audioRxChain", p.audioSlot, "audio", (decEv) => {
+              p.audioSlot.decode(decEv);
+              if (isSpeakingByte(decEv.audioLevelDbov)) {
+                flashSpeakingTile(p.tileEl, p);
+              }
+            });
           } else if (mapped.kind === "screen") {
             const s = getOrCreateRemoteScreen(mapped.uid, mapped.codec || H264_CODEC);
             if (ev.schedule.kind === "DropLate") {
@@ -2389,7 +2527,9 @@ async function joinMeeting(overrides = {}) {
               return;
             }
             stats.rxScreenFrames += 1;
-            s.videoSlot.decode(ev);
+            deliverFrameWithE2ee(s, "screenRxChain", s.videoSlot, "screen", (decEv) => {
+              s.videoSlot.decode(decEv);
+            });
           } else {
             const p = getOrCreateRemoteParticipant(mapped.uid, mapped.codec || H264_CODEC, undefined);
             if (ev.schedule.kind === "DropLate") {
@@ -2397,7 +2537,9 @@ async function joinMeeting(overrides = {}) {
               return;
             }
             stats.rxVideoFrames += 1;
-            p.videoSlot.decode(ev);
+            deliverFrameWithE2ee(p, "videoRxChain", p.videoSlot, "video", (decEv) => {
+              p.videoSlot.decode(decEv);
+            });
           }
           if (!statsUiTimer) {
             statsUiTimer = setInterval(() => {
@@ -2439,6 +2581,15 @@ async function joinMeeting(overrides = {}) {
     $("controlBar").hidden = false;
     $("badgeRoom").hidden = false;
     $("badgeRoom").textContent = `Room: ${room}`;
+    if ($("badgeE2ee")) {
+      if (activeE2eeCtx) {
+        $("badgeE2ee").hidden = false;
+        $("badgeE2ee").textContent = `E2EE: AES-128-GCM · ${activeE2eeCtx.fingerprintHex.slice(0, 4)}`;
+        $("badgeE2ee").className = "pill ok";
+      } else {
+        $("badgeE2ee").hidden = true;
+      }
+    }
     $("badgePeers").hidden = false;
     $("btnCopyInvite").hidden = false;
     $("badgeTransport").textContent = `${transportLabel} (${info.protocol})`;
@@ -2458,7 +2609,11 @@ async function joinMeeting(overrides = {}) {
     }
     if (sessionEpoch !== myEpoch || session !== newSess) return;
 
-    log(`Joined room "${room}" as "${uid}" via ${transportLabel} (${activeVideoCodec})`);
+    log(
+      `Joined room "${room}" as "${uid}" via ${transportLabel} (${activeVideoCodec}${
+        activeE2eeCtx ? `, E2EE=${activeE2eeCtx.fingerprintHex}` : ""
+      })`,
+    );
   } catch (e) {
     if (pendingSession === newSess) pendingSession = null;
     if (newSess && session !== newSess) {
@@ -2509,6 +2664,17 @@ if ($("btnToggleAccessCode") && $("accessCodeInput")) {
     $("btnToggleAccessCode").setAttribute("aria-pressed", String(show));
     $("btnToggleAccessCode").setAttribute("aria-label", show ? "Hide access code" : "Show access code");
     $("btnToggleAccessCode").textContent = show ? "Hide" : "Show";
+  });
+}
+
+if ($("btnToggleE2eeKey") && $("e2eeKeyInput")) {
+  $("btnToggleE2eeKey").addEventListener("click", () => {
+    const inp = $("e2eeKeyInput");
+    const show = inp.type === "password";
+    inp.type = show ? "text" : "password";
+    $("btnToggleE2eeKey").setAttribute("aria-pressed", String(show));
+    $("btnToggleE2eeKey").setAttribute("aria-label", show ? "Hide E2EE media key" : "Show E2EE media key");
+    $("btnToggleE2eeKey").textContent = show ? "Hide" : "Show";
   });
 }
 
@@ -2596,6 +2762,8 @@ window.__lunacastMeeting = {
     videoCodec: activeVideoCodec,
     screenActive,
     audioUsingSynthetic,
+    e2eeEnabled: activeE2eeCtx !== null,
+    e2eeFingerprint: activeE2eeCtx ? activeE2eeCtx.fingerprintHex : "",
     remoteParticipants: Array.from(remoteParticipants.keys()),
     remoteScreens: Array.from(remoteScreens.keys()),
     stats: { ...stats },

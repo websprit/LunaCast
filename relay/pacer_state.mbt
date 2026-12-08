@@ -383,8 +383,80 @@ pub fn PeerPacer::pending_reset_count(self : PeerPacer) -> Int32 {
 }
 
 ///|
+fn PeerPacer::shed_aged_video_while_rate_limited(
+  self : PeerPacer,
+  now_ms : UInt64,
+) -> Unit {
+  let no_sub : SubKey = { req_id: 0UL, track: TrackId::invalid(), }
+  self.sweep_stale_video_groups(now_ms, false, no_sub, 0UL)
+  let mut s_idx = 0
+  while s_idx < self.streams.length() {
+    let st = self.streams[s_idx]
+    if st.kind != Video || st.ring.is_empty() {
+      s_idx += 1
+      continue
+    }
+    let head = st.ring.peek_front()
+    if head.is_first_piece &&
+      head.is_last_piece &&
+      !head.fin_only &&
+      !is_keyframe_object(head.meta, st.subgroup_id, head.object_id) &&
+      now_ms >= head.arrival_ms &&
+      now_ms - head.arrival_ms >= self.level1_lag_ms &&
+      head.meta.has_video_marking() &&
+      (
+        head.meta.is_discardable() ||
+        head.meta.temporal_id() >= self.level1_drop_min_tid
+      ) {
+      let item = st.ring.pop_front()
+      self.queued_bytes -= item.accounted_bytes
+      self.queued_chunks -= 1
+      self.l1_dropped_cnt += 1UL
+      if (item.fin_after || st.reset_on_drain) && st.ring.is_empty() {
+        st.finished = true
+        let old_sid = st.stream_id
+        let had_hdr = st.header_sent
+        ignore(self.streams.remove(s_idx))
+        if had_hdr {
+          self.pending_resets.push({
+            stream_id: old_sid,
+            code: @wire.reset_delivery_timeout,
+          })
+          self.l2_resets_cnt += 1UL
+        }
+        continue
+      }
+      if st.header_sent && !st.finished {
+        if !st.ring.is_empty() {
+          let nxt = st.ring.slots[st.ring.head]
+          st.ring.slots[st.ring.head] = {
+            ..nxt,
+            break_stream_before: true,
+            subgroup_first_object: false,
+          }
+        } else {
+          st.gap_pending = true
+        }
+      } else {
+        st.gap_pending = true
+      }
+      continue
+    }
+    s_idx += 1
+  }
+}
+
+///|
 /// Drain a single zero-byte `ResetStream` without touching media chunks (safe when rate-limited).
-pub fn PeerPacer::poll_reset_only(self : PeerPacer) -> PacerOp {
+/// When `now_ms` is supplied, proactively sheds aged Level-1 discardable video frames and Level-2
+/// stale GOPs so rate-capped peers drop frames cleanly without queueing up to 128 KiB.
+pub fn PeerPacer::poll_reset_only(
+  self : PeerPacer,
+  now_ms? : UInt64,
+) -> PacerOp {
+  if now_ms is Some(ts) && self.pending_resets.length() == 0 {
+    self.shed_aged_video_while_rate_limited(ts)
+  }
   if self.pending_resets.length() > 0 {
     let r = self.pending_resets.pop_front()
     ResetStream(stream_id=r.stream_id, code=r.code)

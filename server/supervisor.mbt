@@ -1,12 +1,12 @@
 ///|
 /// Multi-process production launcher (`--role=standalone --workers=N` with `N > 1`):
 /// - Spawns `N` OS child processes (`--role=worker --worker-slot=0..N-1`) from `exe_path`
-/// - Passes ALL sensitive secrets exclusively via `extra_env` (NEVER exposed in `argv` / `ps aux`)
-/// - Wires `127.0.0.1` Loopback TCP mesh + authenticated `PureCidRouter` (`--dispatch=pure`)
-/// - Propagates cluster directory, public URI, trusted cert files, WebTransport origin allowlists,
-///   and `drain_grace_ms` cleanly to child workers
-/// - Handles `SIGTERM` / cancellation gracefully: flips `router.set_draining(true)`, sends `SIGTERM`
-///   to workers via `graceful_cancel`, and guarantees full child cleanup via `defer`
+/// - Passes ALL sensitive secrets via one-shot anonymous `stdin` pipe (`inherit_env=false`,
+///   zero secrets in `argv` or `/proc/<pid>/environ`, strict per-slot KDF key isolation)
+/// - Supports both `--dispatch=ebpf` (Linux kernel `SO_ATTACH_REUSEPORT_EBPF` zero-hop steering)
+///   and `--dispatch=pure` (authenticated `PureCidRouter` + `127.0.0.1` Loopback TCP mesh)
+/// - Handles `SIGTERM` / cancellation gracefully: flips draining flag, sends `SIGTERM` to workers
+///   via `graceful_cancel`, and guarantees full child cleanup via `defer`
 
 ///|
 fn join_csv(items : ArrayView[String]) -> String {
@@ -31,6 +31,261 @@ fn cluster_kind_flag(kind : DirectoryKind) -> String {
 }
 
 ///|
+fn build_child_non_secret_env(cfg : LunaCastConfig) -> Map[String, String] {
+  let safe_os_vars = [
+    "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "TZ", "LANG", "LC_ALL", "USER", "LOGNAME",
+    "SYSTEMROOT", "WINDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
+  ]
+  let env : Map[String, String] = Map([])
+  for k in safe_os_vars {
+    if @env.get_env_var(k) is Some(v) && !v.is_empty() {
+      env[k] = v
+    }
+  }
+  if cfg.auth_jwt_ed25519_pub.length() == 32 {
+    env["LUNACAST_AUTH_JWT_ED25519_PUB"] = encode_hex_bytes(
+      cfg.auth_jwt_ed25519_pub[:],
+    )
+  }
+  if !cfg.auth_required_root.is_empty() {
+    env["LUNACAST_AUTH_REQUIRED_ROOT"] = cfg.auth_required_root
+  }
+  if cfg.auto_room_catalog {
+    env["LUNACAST_AUTO_ROOM_CATALOG"] = "true"
+  }
+  env
+}
+
+///|
+fn build_child_stdin_secrets(
+  cfg : LunaCastConfig,
+  local_l2_key : Bytes,
+  cid_subkey : Bytes,
+  pub_cert_subseed : Bytes,
+  mesh_cert_subseed : Bytes,
+  mesh_leaf_cert_der : Bytes,
+  mesh_ca_cert_der : Bytes,
+  slot : Int32,
+) -> Bytes {
+  let sb = StringBuilder(capacity=1536)
+  sb.write_string("LOCAL_L2_SECRET_HEX=\{encode_hex_bytes(local_l2_key[:])}\n")
+  sb.write_string(
+    "PUBLIC_CERT_SUBSEED_HEX=\{encode_hex_bytes(pub_cert_subseed[:])}\n",
+  )
+  sb.write_string(
+    "MESH_CERT_SUBSEED_HEX=\{encode_hex_bytes(mesh_cert_subseed[:])}\n",
+  )
+  sb.write_string(
+    "MESH_LEAF_CERT_HEX=\{encode_hex_bytes(mesh_leaf_cert_der[:])}\n",
+  )
+  sb.write_string("MESH_CA_CERT_HEX=\{encode_hex_bytes(mesh_ca_cert_der[:])}\n")
+  if slot == 0 {
+    sb.write_string(
+      "CLUSTER_SECRET_HEX=\{encode_hex_bytes(cfg.cluster_secret[:])}\n",
+    )
+    sb.write_string(
+      "ADMIN_TOKEN_HEX=\{encode_hex_bytes(@cluster.string_to_utf8_bytes(cfg.admin_token)[:])}\n",
+    )
+    if !cfg.redis_password.is_empty() {
+      sb.write_string(
+        "REDIS_PASSWORD_HEX=\{encode_hex_bytes(@cluster.string_to_utf8_bytes(cfg.redis_password)[:])}\n",
+      )
+    }
+    if !cfg.etcd_token.is_empty() {
+      sb.write_string(
+        "ETCD_TOKEN_HEX=\{encode_hex_bytes(@cluster.string_to_utf8_bytes(cfg.etcd_token)[:])}\n",
+      )
+    }
+    if !cfg.webhook_secret.is_empty() {
+      sb.write_string(
+        "WEBHOOK_SECRET_HEX=\{encode_hex_bytes(cfg.webhook_secret[:])}\n",
+      )
+    }
+  } else {
+    sb.write_string("CID_SUBKEY_HEX=\{encode_hex_bytes(cid_subkey[:])}\n")
+  }
+  if !cfg.auth_jwt_secret.is_empty() {
+    sb.write_string(
+      "AUTH_JWT_SECRET_HEX=\{encode_hex_bytes(cfg.auth_jwt_secret[:])}\n",
+    )
+  }
+  @cluster.string_to_utf8_bytes(sb.to_string())
+}
+
+///|
+fn append_worker_tail_args(
+  cfg : LunaCastConfig,
+  w : Int32,
+  fallback_pub_addr : String,
+  child_args : Array[String],
+) -> Unit {
+  if !cfg.public_uri.is_empty() {
+    child_args.push("--public-uri=\{cfg.public_uri}")
+  } else if !fallback_pub_addr.has_suffix(":0") {
+    child_args.push("--public-uri=moqt://\{fallback_pub_addr}")
+  }
+  if w == 0 && !cfg.cluster_endpoints.is_empty() {
+    child_args.push("--cluster-endpoints=\{join_csv(cfg.cluster_endpoints[:])}")
+  }
+  if w == 0 && !cfg.gossip_listen_udp.is_empty() {
+    child_args.push("--gossip-listen=\{cfg.gossip_listen_udp}")
+  }
+  if w == 0 && !cfg.redis_username.is_empty() {
+    child_args.push("--redis-username=\{cfg.redis_username}")
+  }
+  if !cfg.trusted_cert_files.is_empty() {
+    child_args.push(
+      "--trusted-cert-files=\{join_csv(cfg.trusted_cert_files[:])}",
+    )
+  }
+  if !cfg.allowed_origins.is_empty() {
+    child_args.push("--allowed-origins=\{join_csv(cfg.allowed_origins[:])}")
+  }
+  if cfg.require_origin {
+    child_args.push("--require-origin=true")
+  }
+  if w == 0 && !cfg.admin_http.is_empty() {
+    child_args.push("--admin-http=\{cfg.admin_http}")
+  }
+  if w == 0 && !cfg.ws_listen_tcp.is_empty() {
+    child_args.push("--ws-listen=\{cfg.ws_listen_tcp}")
+  }
+  if w == 0 && !cfg.tls_cert_file.is_empty() {
+    child_args.push("--tls-cert-file=\{cfg.tls_cert_file}")
+  }
+  if w == 0 && !cfg.tls_key_file.is_empty() {
+    child_args.push("--tls-key-file=\{cfg.tls_key_file}")
+  }
+  if cfg.enable_debug_http {
+    child_args.push("--enable-debug-http=true")
+  }
+  if cfg.allow_unauthenticated {
+    child_args.push("--allow-unauthenticated=true")
+  }
+  if w == 0 && !cfg.mesh_listen_udp.is_empty() {
+    child_args.push("--mesh-listen=\{cfg.mesh_listen_udp}")
+  }
+  if w == 0 && !cfg.mesh_advertise.is_empty() {
+    child_args.push("--mesh-advertise=\{cfg.mesh_advertise}")
+  }
+  if cfg.high_throughput {
+    child_args.push("--high-throughput")
+  }
+  if cfg.allow_private_webhooks {
+    child_args.push("--allow-private-webhooks=true")
+  }
+  if cfg.allow_insecure_transport {
+    child_args.push("--allow-insecure-transport=true")
+  }
+}
+
+///|
+fn parse_worker_ready_pair(
+  body : BytesView,
+  require_loopback_udp~ : Bool,
+) -> (@socket.Addr, String)? {
+  guard (Some(@cluster.decode_utf8_strict(body)) catch { _ => None })
+    is Some(pair_str) else {
+    return None
+  }
+  let mut bar = -1
+  let mut idx = 0
+  for ch in pair_str {
+    if ch == '|' {
+      bar = idx
+      break
+    }
+    idx += 1
+  }
+  if bar <= 0 || bar + 1 >= pair_str.length() {
+    return None
+  }
+  let u_str = pair_str[0:bar]
+  let l_str = pair_str[bar + 1:].to_owned()
+  if !is_loopback_bind_addr(l_str) {
+    return None
+  }
+  if require_loopback_udp && !is_loopback_bind_addr(u_str.to_owned()) {
+    return None
+  }
+  guard (Some(@socket.Addr::parse(u_str)) catch { _ => None }) is Some(u_addr) else {
+    return None
+  }
+  Some((u_addr, l_str))
+}
+
+///|
+fn encode_sibling_table_payload(
+  worker_loop_slots : FixedArray[String?],
+) -> Bytes {
+  let num_w = worker_loop_slots.length()
+  let sb = StringBuilder(capacity=num_w * 24)
+  let mut first = true
+  for w = 0; w < num_w; w = w + 1 {
+    if worker_loop_slots[w] is Some(laddr) {
+      if !first {
+        sb.write_char(',')
+      }
+      first = false
+      sb.write_string("\{w}@\{laddr}")
+    }
+  }
+  @cluster.string_to_utf8_bytes(sb.to_string())
+}
+
+///|
+async fn send_ctrl_to_worker(
+  local_l2_key : BytesView,
+  addr_str : String,
+  op : Byte,
+  payload : BytesView,
+) -> Bool {
+  let addr_opt = Some(@socket.Addr::parse(addr_str[:])) catch { _ => None }
+  guard addr_opt is Some(addr) else { return false }
+  let conn_opt = @async.with_timeout_opt(1000, () => @socket.Tcp::connect(addr)) catch {
+    _ => None
+  }
+  guard conn_opt is Some(tcp) else { return false }
+  defer tcp.close()
+  let hs_ok = Some(
+    @cascade.perform_loop_client_handshake(
+      tcp,
+      b'\xFF',
+      local_l2_key,
+      timeout_ms=1000,
+    ),
+  ) catch {
+    _ => None
+  }
+  guard hs_ok is Some(_) else { return false }
+  let hdr : @cascade.LoopHeader = {
+    op,
+    flags: b'\x00',
+    track_slot: 255U,
+    group_id: 0UL,
+    subgroup_id: 0U,
+    object_id: 0U,
+    priority: b'\x00',
+    status_byte: b'\x00',
+    loc_flags16: 0,
+    props_len: 0,
+    payload_len: 0,
+  }
+  guard (Some(@cascade.encode_loop_frame(hdr, b""[:], payload)) catch {
+      _ => None
+    })
+    is Some(frame) else {
+    return false
+  }
+  try {
+    tcp.write(frame)
+    true
+  } catch {
+    _ => false
+  }
+}
+
+///|
 /// Multi-process production launcher (`--role=standalone --workers=N` with `N > 1`).
 pub async fn run_multiprocess_cluster(
   exe_path : String,
@@ -38,66 +293,81 @@ pub async fn run_multiprocess_cluster(
   on_cluster_ready~ : (@socket.Addr, Array[Int32]) -> Unit = (_, _) => (),
   should_stop~ : () -> Bool = () => false,
 ) -> Unit {
-  if cfg.dispatch == Ebpf && !cfg.ebpf_fallback_pure {
-    raise Failure::Failure(
-      "--dispatch=ebpf requires Linux kernel SO_ATTACH_REUSEPORT_EBPF; pass --ebpf-fallback=true to use pure dispatcher",
-    )
-  }
   match cfg.validate_runtime_security() {
     Ok(_) => ()
     Err(msg) => raise Failure::Failure(msg)
   }
   let num_w = cfg.workers
   let cid_secret = cid_secret_from_cluster_secret(cfg.cluster_secret[:])
-  // Generate a fresh per-boot local L2 key for intra-node loopback TCP & UDP proxy auth,
-  // isolating same-host IPC from cross-node `cluster_secret`!
+  let cid_subkey = @cluster.derive_subkey(
+    cfg.cluster_secret[:],
+    b"lunacast-cid-v1"[:],
+  )
+  let pub_cert_subseed = @cluster.derive_subkey(
+    cfg.cert_seed[:],
+    b"lunacast-public-cert-v1"[:],
+  )
+  let mesh_domain = @cluster.string_to_utf8_bytes(
+    "lunacast-mesh-cert-v1:\{cfg.node_id}",
+  )
+  let mesh_cert_subseed = @cluster.derive_subkey(
+    cfg.cert_seed[:],
+    mesh_domain[:],
+  )
+  let mesh_ca_subseed = @cluster.derive_subkey(
+    cfg.cert_seed[:],
+    b"lunacast-mesh-ca-v1"[:],
+  )
+  let mesh_sni = if cfg.mesh_sni.is_empty() {
+    "localhost"
+  } else {
+    cfg.mesh_sni
+  }
+  let (mesh_leaf_cert, mesh_ca_cert_der) = @driver.generate_ca_signed_mesh_cert(
+    mesh_ca_subseed[:],
+    mesh_cert_subseed[:],
+    host=mesh_sni,
+    valid_days=90,
+  )
+  let mesh_leaf_cert_der = mesh_leaf_cert.cert_der()
   let local_l2_key = @driver.crypto_rand(32)
-  let proxy_auth_key = proxy_auth_key_from_cluster_secret(local_l2_key[:])
 
-  // Least-privilege per-slot environment builder: NEVER expose Admin/Redis/Etcd/Webhook
-  // secrets to non-0 workers (only Worker 0 owns Admin HTTP, Directory I/O & Webhooks).
-  let build_child_env = fn(slot : Int32) -> Map[String, String] {
-    let env : Map[String, String] = Map([
-      ("LUNACAST_CLUSTER_SECRET", encode_hex_bytes(cfg.cluster_secret[:])),
-      ("LUNACAST_LOCAL_L2_SECRET", encode_hex_bytes(local_l2_key[:])),
-      ("LUNACAST_CERT_SEED", encode_hex_bytes(cfg.cert_seed[:])),
-    ])
-    if slot == 0 {
-      env["LUNACAST_ADMIN_TOKEN"] = cfg.admin_token
-      if !cfg.redis_password.is_empty() {
-        env["LUNACAST_REDIS_PASSWORD"] = cfg.redis_password
-      }
-      if !cfg.etcd_token.is_empty() {
-        env["LUNACAST_ETCD_TOKEN"] = cfg.etcd_token
-      }
-      if !cfg.webhook_secret.is_empty() {
-        env["LUNACAST_WEBHOOK_SECRET_HEX"] = encode_hex_bytes(
-          cfg.webhook_secret[:],
+  if cfg.dispatch == Ebpf {
+    let rand_tok = encode_hex_bytes(@driver.crypto_rand(12)[:])
+    let ebpf_sock_name = "lunacast-ebpf-\{cfg.node_id}-\{rand_tok}"
+    match
+      @driver.EbpfSteering::try_create(
+        node_id=cfg.node_id,
+        worker_count=num_w,
+        secret=cid_secret,
+        sock_name=ebpf_sock_name,
+        auth_token=local_l2_key,
+      ) {
+      Ok(steering) => {
+        println(
+          "[LunaCast] Linux kernel SO_ATTACH_REUSEPORT_EBPF active (node=\{cfg.node_id}, workers=\{num_w})",
         )
+        run_multiprocess_cluster_ebpf(
+          exe_path, cfg, steering, ebpf_sock_name, local_l2_key, cid_subkey, pub_cert_subseed,
+          mesh_cert_subseed, mesh_leaf_cert_der, mesh_ca_cert_der, on_cluster_ready,
+          should_stop,
+        )
+        return
       }
+      Err(reason) =>
+        if !cfg.ebpf_fallback_pure {
+          raise Failure::Failure(
+            "--dispatch=ebpf requires Linux kernel SO_ATTACH_REUSEPORT_EBPF (\{reason}); pass --ebpf-fallback=true to use pure dispatcher",
+          )
+        } else {
+          println(
+            "[LunaCast] --dispatch=ebpf unavailable (\{reason}); falling back to --dispatch=pure",
+          )
+        }
     }
-    if !cfg.auth_jwt_secret.is_empty() {
-      env["LUNACAST_AUTH_JWT_SECRET_HEX"] = encode_hex_bytes(
-        cfg.auth_jwt_secret[:],
-      )
-    }
-    if cfg.auth_jwt_ed25519_pub.length() == 32 {
-      env["LUNACAST_AUTH_JWT_ED25519_PUB"] = encode_hex_bytes(
-        cfg.auth_jwt_ed25519_pub[:],
-      )
-    }
-    if !cfg.auth_required_root.is_empty() {
-      env["LUNACAST_AUTH_REQUIRED_ROOT"] = cfg.auth_required_root
-    }
-    if cfg.auto_room_catalog {
-      env["LUNACAST_AUTO_ROOM_CATALOG"] = "true"
-    }
-    env
   }
 
-  // Zero-TOCTOU port allocation: workers bind `127.0.0.1:0` directly inside their own processes
-  // and report their kernel-assigned `(udp_addr, loop_addr)` over the authenticated supervisor
-  // control channel (`loop_op_worker_ready`) before `on_cluster_ready` ever fires!
+  let proxy_auth_key = proxy_auth_key_from_cluster_secret(local_l2_key[:])
   let placeholder_addr = @socket.Addr::parse("127.0.0.1:9")
   let init_worker_addrs : Array[@socket.Addr] = Array::make(
     num_w, placeholder_addr,
@@ -108,8 +378,6 @@ pub async fn run_multiprocess_cluster(
   )
   let worker_loop_slots : FixedArray[String?] = FixedArray::make(num_w, None)
 
-  // Authenticated supervisor loopback control port: accepts `loop_op_worker_ready` registrations
-  // from child workers and `loop_op_drain_goaway` notifications from Worker 0 `/drain`.
   let sup_ctrl_srv = @socket.TcpServer(
     @socket.Addr::parse("127.0.0.1:0"),
     reuse_addr=true,
@@ -127,74 +395,6 @@ pub async fn run_multiprocess_cluster(
     router.set_worker_alive(w.to_byte(), false)
   }
 
-  let send_ctrl_to_worker = async fn(
-    addr_str : String,
-    op : Byte,
-    payload : BytesView,
-  ) -> Bool {
-    let addr_opt = Some(@socket.Addr::parse(addr_str[:])) catch { _ => None }
-    guard addr_opt is Some(addr) else { return false }
-    let conn_opt = @async.with_timeout_opt(1000, () => {
-      @socket.Tcp::connect(addr)
-    }) catch {
-      _ => None
-    }
-    guard conn_opt is Some(tcp) else { return false }
-    defer tcp.close()
-    let hs_ok = Some(
-      @cascade.perform_loop_client_handshake(
-        tcp,
-        b'\xFF',
-        local_l2_key[:],
-        timeout_ms=1000,
-      ),
-    ) catch {
-      _ => None
-    }
-    guard hs_ok is Some(_) else { return false }
-    let hdr : @cascade.LoopHeader = {
-      op,
-      flags: b'\x00',
-      track_slot: 255U,
-      group_id: 0UL,
-      subgroup_id: 0U,
-      object_id: 0U,
-      priority: b'\x00',
-      status_byte: b'\x00',
-      loc_flags16: 0,
-      props_len: 0,
-      payload_len: 0,
-    }
-    guard (Some(@cascade.encode_loop_frame(hdr, b""[:], payload)) catch {
-        _ => None
-      })
-      is Some(frame) else {
-      return false
-    }
-    let wrote = try {
-      tcp.write(frame)
-      true
-    } catch {
-      _ => false
-    }
-    wrote
-  }
-
-  let build_sibling_table_payload = fn() -> Bytes {
-    let sb = StringBuilder(capacity=num_w * 24)
-    let mut first = true
-    for w = 0; w < num_w; w = w + 1 {
-      if worker_loop_slots[w] is Some(laddr) {
-        if !first {
-          sb.write_char(',')
-        }
-        first = false
-        sb.write_string("\{w}@\{laddr}")
-      }
-    }
-    @cluster.string_to_utf8_bytes(sb.to_string())
-  }
-
   let procs : Array[@process.Process] = Array(capacity=num_w)
   let mut cluster_live = false
   let mut router_draining = false
@@ -210,7 +410,6 @@ pub async fn run_multiprocess_cluster(
   }
 
   @async.with_task_group(group => {
-    // Supervisor control listener: handles `loop_op_worker_ready` & `loop_op_drain_goaway`.
     group.spawn_bg(no_wait=true, () => {
       sup_ctrl_srv.run_forever(
         (conn, _peer) => {
@@ -237,35 +436,15 @@ pub async fn run_multiprocess_cluster(
             }
           } else if hdr.op == @cascade.loop_op_worker_ready {
             let slot_idx = peer_slot.to_int()
-            if slot_idx >= 0 && slot_idx < num_w {
-              if (Some(@cluster.decode_utf8_strict(body[:])) catch {
-                  _ => None
-                })
-                is Some(pair_str) {
-                let mut bar = -1
-                let mut idx = 0
-                for ch in pair_str {
-                  if ch == '|' {
-                    bar = idx
-                    break
-                  }
-                  idx += 1
-                }
-                if bar > 0 && bar + 1 < pair_str.length() {
-                  let u_str = pair_str[0:bar]
-                  let l_str = pair_str[bar + 1:].to_owned()
-                  if is_loopback_bind_addr(u_str.to_owned()) &&
-                    is_loopback_bind_addr(l_str) &&
-                    (Some(@socket.Addr::parse(u_str)) catch { _ => None })
-                    is Some(u_addr) {
-                    worker_udp_slots[slot_idx] = Some(u_addr)
-                    worker_loop_slots[slot_idx] = Some(l_str)
-                    router.update_worker_addr(peer_slot, u_addr)
-                    if !cluster_live {
-                      router.set_worker_alive(peer_slot, false)
-                    }
-                  }
-                }
+            if slot_idx >= 0 &&
+              slot_idx < num_w &&
+              parse_worker_ready_pair(body[:], require_loopback_udp=true)
+              is Some((u_addr, l_str)) {
+              worker_udp_slots[slot_idx] = Some(u_addr)
+              worker_loop_slots[slot_idx] = Some(l_str)
+              router.update_worker_addr(peer_slot, u_addr)
+              if !cluster_live {
+                router.set_worker_alive(peer_slot, false)
               }
             }
           }
@@ -296,8 +475,6 @@ pub async fn run_multiprocess_cluster(
     let pids : Array[Int32] = Array(capacity=num_w)
     let cancel_h = @process.graceful_cancel(timeout=cfg.drain_grace_ms)
     let spawn_slot = async fn(w : Int32) -> @process.Process {
-      // Worker 0 owns external ClusterDirectory I/O (`etcd` / `redis` / `gossip`) and replicates
-      // remote routes to sibling workers over L2 Loopback, preventing duplicate node_id replay wars!
       let w_cluster = if w == 0 {
         cluster_kind_flag(cfg.cluster_kind)
       } else {
@@ -306,6 +483,7 @@ pub async fn run_multiprocess_cluster(
       let child_args : Array[String] = [
         "--role=worker",
         "--dispatch=pure",
+        "--secrets-from-stdin",
         "--node-id=\{cfg.node_id}",
         "--workers=\{num_w}",
         "--worker-slot=\{w}",
@@ -317,71 +495,27 @@ pub async fn run_multiprocess_cluster(
         "--mesh-sni=\{cfg.mesh_sni}",
         "--drain-grace-ms=\{cfg.drain_grace_ms}",
       ]
-      if !cfg.public_uri.is_empty() {
-        child_args.push("--public-uri=\{cfg.public_uri}")
-      } else {
-        child_args.push("--public-uri=moqt://\{pub_addr}")
-      }
-      if w == 0 && !cfg.cluster_endpoints.is_empty() {
-        child_args.push(
-          "--cluster-endpoints=\{join_csv(cfg.cluster_endpoints[:])}",
-        )
-      }
-      if w == 0 && !cfg.gossip_listen_udp.is_empty() {
-        child_args.push("--gossip-listen=\{cfg.gossip_listen_udp}")
-      }
-      if w == 0 && !cfg.redis_username.is_empty() {
-        child_args.push("--redis-username=\{cfg.redis_username}")
-      }
-      if !cfg.trusted_cert_files.is_empty() {
-        child_args.push(
-          "--trusted-cert-files=\{join_csv(cfg.trusted_cert_files[:])}",
-        )
-      }
-      if !cfg.allowed_origins.is_empty() {
-        child_args.push("--allowed-origins=\{join_csv(cfg.allowed_origins[:])}")
-      }
-      if cfg.require_origin {
-        child_args.push("--require-origin=true")
-      }
-      if w == 0 && !cfg.admin_http.is_empty() {
-        child_args.push("--admin-http=\{cfg.admin_http}")
-      }
-      if w == 0 && !cfg.ws_listen_tcp.is_empty() {
-        child_args.push("--ws-listen=\{cfg.ws_listen_tcp}")
-      }
-      if w == 0 && !cfg.tls_cert_file.is_empty() {
-        child_args.push("--tls-cert-file=\{cfg.tls_cert_file}")
-      }
-      if w == 0 && !cfg.tls_key_file.is_empty() {
-        child_args.push("--tls-key-file=\{cfg.tls_key_file}")
-      }
-      if cfg.enable_debug_http {
-        child_args.push("--enable-debug-http=true")
-      }
-      if cfg.allow_unauthenticated {
-        child_args.push("--allow-unauthenticated=true")
-      }
-      if w == 0 && !cfg.mesh_listen_udp.is_empty() {
-        child_args.push("--mesh-listen=\{cfg.mesh_listen_udp}")
-      }
-      if w == 0 && !cfg.mesh_advertise.is_empty() {
-        child_args.push("--mesh-advertise=\{cfg.mesh_advertise}")
-      }
-      if cfg.high_throughput {
-        child_args.push("--high-throughput")
-      }
-      if cfg.allow_private_webhooks {
-        child_args.push("--allow-private-webhooks=true")
-      }
-      @process.spawn(
+      append_worker_tail_args(cfg, w, pub_addr.to_string(), child_args)
+      let (pipe_in, pipe_writer) = @process.write_to_process()
+      let proc = @process.spawn(
         group,
         exe_path[:],
         child_args[:],
-        extra_env=build_child_env(w),
+        extra_env=build_child_non_secret_env(cfg),
+        inherit_env=false,
+        stdin=pipe_in,
         cancel_handler=cancel_h,
         no_wait=true,
       )
+      let secret_blob = build_child_stdin_secrets(
+        cfg, local_l2_key, cid_subkey, pub_cert_subseed, mesh_cert_subseed, mesh_leaf_cert_der,
+        mesh_ca_cert_der, w,
+      )
+      pipe_writer.write(secret_blob) catch {
+        _ => ()
+      }
+      pipe_writer.close()
+      proc
     }
 
     for w = 0; w < num_w; w = w + 1 {
@@ -390,8 +524,6 @@ pub async fn run_multiprocess_cluster(
       pids.push(p.pid)
     }
 
-    // Wait for explicit `loop_op_worker_ready` registration from ALL `num_w` workers; fail fast
-    // if any child exits prematurely or times out so `on_cluster_ready` NEVER misfires!
     let mut all_ready = false
     for _tick = 0; _tick < 500; _tick = _tick + 1 {
       let mut ready_cnt = 0
@@ -417,11 +549,11 @@ pub async fn run_multiprocess_cluster(
       )
     }
 
-    // Push the complete verified sibling loopback table to every worker before opening traffic!
-    let sib_payload = build_sibling_table_payload()
+    let sib_payload = encode_sibling_table_payload(worker_loop_slots)
     for w = 0; w < num_w; w = w + 1 {
       let laddr = worker_loop_slots[w].unwrap()
       if !send_ctrl_to_worker(
+          local_l2_key[:],
           laddr,
           @cascade.loop_op_set_siblings,
           sib_payload[:],
@@ -437,8 +569,6 @@ pub async fn run_multiprocess_cluster(
     }
     on_cluster_ready(pub_addr, pids)
 
-    // Health & self-healing monitor: if a worker crashes while not draining, isolate its slot in
-    // `PureCidRouter`, respawn with fresh `:0` ports, and broadcast updated sibling addresses!
     while !should_stop() {
       for w = 0; w < num_w; w = w + 1 {
         if (Some(procs[w].try_wait()) catch { _ => None }) is Some(Some(_)) {
@@ -459,11 +589,14 @@ pub async fn run_multiprocess_cluster(
                 @async.sleep(10)
               }
               if recovered {
-                let updated_sib = build_sibling_table_payload()
+                let updated_sib = encode_sibling_table_payload(
+                  worker_loop_slots,
+                )
                 for peer_w = 0; peer_w < num_w; peer_w = peer_w + 1 {
                   if worker_loop_slots[peer_w] is Some(laddr) {
                     ignore(
                       send_ctrl_to_worker(
+                        local_l2_key[:],
                         laddr,
                         @cascade.loop_op_set_siblings,
                         updated_sib[:],

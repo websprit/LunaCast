@@ -185,7 +185,7 @@ pub fn MeshQuicClient::unsubscribe_track(Self, UInt16, @wire.FullTrackName, @rel
 pub struct PureCidRouter {
   // private fields
 }
-pub fn PureCidRouter::classify_client_packet(Self, BytesView, @socket.Addr) -> @socket.Addr?
+pub fn PureCidRouter::classify_client_packet(Self, BytesView, @socket.Addr, now_ms? : UInt64) -> @socket.Addr?
 pub fn PureCidRouter::is_draining(Self) -> Bool
 pub fn PureCidRouter::is_trusted_worker_addr(Self, @socket.Addr) -> Bool
 pub fn PureCidRouter::new(local_node~ : UInt16, secret~ : @cid.CidSecret, worker_addrs~ : Array[@socket.Addr], prev_secret? : @cid.CidSecret, proxy_auth_key? : Bytes) -> Self

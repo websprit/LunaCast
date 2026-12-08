@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Example 1: Single-Node Authenticated Room SFU + Built-in `lunacast token` JWT CLI
 # Demonstrates:
-#   1. Minting scoped HS256 room JWTs via `lunacast token` (zero plaintext CLI secrets)
+#   1. Minting scoped EdDSA (Ed25519) room JWTs via `lunacast token --alg=EdDSA` (server holds public key ONLY)
 #   2. Starting a single-core zero-hop LunaCast SFU (`--role=standalone --workers=1`)
 #   3. Verifying `/livez`, `/readyz`, `/certificate.sha256`, and Room Admin APIs
 #   4. Fetching the synthesized MSF Room Catalog (`altGroup=1` Simulcast ladder) with a participant JWT
@@ -19,7 +19,8 @@ LUNACAST="$ROOT_DIR/_build/native/release/build/cmd/lunacast/lunacast.exe"
 CLUSTER_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 CERT_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-JWT_SECRET="lunacast-example01-$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
+ED25519_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+ED25519_PUB="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token --print-ed25519-pub)"
 
 read -r QUIC_PORT ADMIN_PORT < <(python3 -c '
 import socket
@@ -29,19 +30,19 @@ print(s1.getsockname()[1], s2.getsockname()[1])
 s1.close(); s2.close()
 ')
 
-echo "=== 1. Minting Room JWTs via 'lunacast token' ==="
-ALICE_JWT="$(LUNACAST_AUTH_JWT_SECRET="$JWT_SECRET" "$LUNACAST" token \
-  --sub=alice --room=demo --sources=camera,microphone --ttl-sec=600)"
-BOB_JWT="$(LUNACAST_AUTH_JWT_SECRET="$JWT_SECRET" "$LUNACAST" token \
-  --sub=bob --room=demo --can-publish=false --max-bitrate-bps=350000 --ttl-sec=600)"
+echo "=== 1. Minting Ed25519 Room JWTs via 'lunacast token --alg=EdDSA' ==="
+ALICE_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
+  --alg=EdDSA --sub=alice --room=demo --sources=camera,microphone --ttl-sec=600)"
+BOB_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
+  --alg=EdDSA --sub=bob --room=demo --can-publish=false --max-bitrate-bps=350000 --ttl-sec=600)"
 echo "  Alice JWT (publisher):  ${ALICE_JWT:0:44}..."
 echo "  Bob JWT   (350kbps RX): ${BOB_JWT:0:44}..."
 
-echo "=== 2. Starting LunaCast Single-Node Authenticated SFU ==="
+echo "=== 2. Starting LunaCast Single-Node Authenticated SFU (Ed25519 Public Key Only) ==="
 LUNACAST_CLUSTER_SECRET="$CLUSTER_SECRET" \
 LUNACAST_CERT_SEED="$CERT_SEED" \
 LUNACAST_ADMIN_TOKEN="$ADMIN_TOKEN" \
-LUNACAST_AUTH_JWT_SECRET="$JWT_SECRET" \
+LUNACAST_AUTH_JWT_ED25519_PUB="$ED25519_PUB" \
 LUNACAST_AUTH_REQUIRED_ROOT="room" \
 "$LUNACAST" \
   --role=standalone \
