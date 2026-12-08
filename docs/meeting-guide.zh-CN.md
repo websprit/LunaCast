@@ -325,4 +325,6 @@ sudo systemctl enable --now lunacast
 - **局域网打开后无法调用摄像头 / 麦克风 / WebCodecs**：误用了明文 `http://`，请改用 `https://<LAN-IP>:8090/meeting.html` 并在浏览器中放行一次自签名证书。
 - **手机打不开局域网链接**：确认电脑与手机在同一 Wi-Fi（开启 AP 隔离的访客 Wi-Fi 会拦截设备间通信），并确认宿主机防火墙已放行 `8090/tcp`、`4433/udp`（生产原生 WSS 模式需放行 `8443/tcp`）。
 - **iOS Safari 加入后没有声音**：iOS 策略要求用户点击手势才能恢复 `AudioContext`，点击 **Join Meeting** 或入房后轻点一次 **Speaker** 按钮即可出声。
-- **自动降级到了 WS `QMUX-v1`**：在 iOS Safari、封禁 UDP 的网络或 WebTransport 证书指纹校验未通过时属于正常预期；可检查 `/certificate.sha256` 是否返回 200 及 64 位十六进制指纹。
+- **自动降级到了 WS `QMUX-v1`**：
+  - **iOS / iPadOS Safari**：Safari 本身不支持 WebTransport，会自动回落到 `WSS QMUX-v1`（属正常预期；也可在链接中附加 `&mode=ws` 跳过 3.5 秒 WebTransport 探测直接秒连）。
+  - **Android Chrome / 局域网其他 PC Chrome**：如果手机端或局域网设备未能连上 WebTransport 而回落到了 `WS QMUX-v1`，请依次排查：（1）macOS / Linux 宿主机防火墙是否拦截了局域网入站的 QUIC UDP 端口（默认 `4433/udp`，或自定义 `QUIC_PORT` 如 `14433/udp`）；（2）当前 Wi-Fi 路由器是否开启了 AP 隔离 / 客户端隔离；（3）确认 `/api/config` 下发的 `wtUrl`（`--wt-url`）指向宿主机真实局域网 IP，而非仅本机可见的容器/虚拟机私有网段 IP；（4）企业网络封禁 UDP 或 WebTransport 证书指纹校验未通过时，检查 `/certificate.sha256` 是否返回 `200` 及 64 位十六进制指纹。
