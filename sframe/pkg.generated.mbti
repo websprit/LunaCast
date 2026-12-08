@@ -1,0 +1,106 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "websprit/lunacast/sframe"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn aead_open(CipherSuite, BytesView, BytesView, BytesView, BytesView) -> Bytes raise SFrameError
+
+pub fn aead_seal(CipherSuite, BytesView, BytesView, BytesView, BytesView) -> Bytes raise SFrameError
+
+pub fn build_frame_metadata(String, String, String, UInt64, UInt64, Bool) -> Bytes
+
+pub fn decode_header(BytesView, strict_canonical? : Bool) -> (SFrameHeader, Int32) raise SFrameError
+
+pub fn derive_key_salt(CipherSuite, UInt64, BytesView) -> DerivedSecrets
+
+pub fn encode_header(kid~ : UInt64, ctr~ : UInt64) -> Bytes
+
+pub fn form_nonce(BytesView, UInt64) -> Bytes raise SFrameError
+
+pub fn ratchet_base_key(CipherSuite, BytesView) -> Bytes
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror SFrameError {
+  TruncatedHeader(String)
+  NonCanonicalHeader(String)
+  UnsupportedCipherSuite(UInt16)
+  InvalidKeyUsage(String)
+  MissingKey(UInt64)
+  CounterExhausted
+  ReplayDetected(UInt64)
+  AuthenticationFailed
+}
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum CipherSuite {
+  Aes128CtrHmacSha256_80
+  Aes128CtrHmacSha256_64
+  Aes128CtrHmacSha256_32
+  Aes128GcmSha256_128
+  Aes256GcmSha512_128
+  Aes256CtrHmacSha512_80
+  Aes256CtrHmacSha512_64
+  Aes256CtrHmacSha512_32
+}
+pub fn CipherSuite::from_id(UInt16) -> Self raise SFrameError
+pub fn CipherSuite::iana_name(Self) -> String
+pub fn CipherSuite::nh(Self) -> Int32
+pub fn CipherSuite::nk(Self) -> Int32
+pub fn CipherSuite::nka(Self) -> Int32
+pub fn CipherSuite::nn(Self) -> Int32
+pub fn CipherSuite::nt(Self) -> Int32
+pub fn CipherSuite::to_id(Self) -> UInt16
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DerivedSecrets {
+  sframe_key_label : Bytes
+  sframe_salt_label : Bytes
+  sframe_secret : Bytes
+  sframe_key : Bytes
+  sframe_salt : Bytes
+}
+
+pub struct RoomSFrameKeyring {
+  // private fields
+}
+pub fn RoomSFrameKeyring::cipher_suite(Self) -> CipherSuite
+pub fn RoomSFrameKeyring::create_stream_encryptor(Self, String, String, UInt64) -> RoomStreamEncryptor raise SFrameError
+pub fn RoomSFrameKeyring::decrypt_frame(Self, BytesView, String, String, UInt64, UInt64, Bool) -> Bytes raise SFrameError
+pub fn RoomSFrameKeyring::derive_stream_base_key(Self, String, String, UInt64) -> Bytes
+pub fn RoomSFrameKeyring::fingerprint_hex(Self) -> String
+pub fn RoomSFrameKeyring::from_passphrase(String, String, suite? : CipherSuite, anti_replay? : Bool) -> Self raise SFrameError
+
+pub struct RoomStreamEncryptor {
+  // private fields
+}
+pub fn RoomStreamEncryptor::encrypt_frame(Self, BytesView, UInt64, UInt64, Bool) -> Bytes raise SFrameError
+pub fn RoomStreamEncryptor::kid(Self) -> UInt64
+
+pub struct SFrameContext {
+  // private fields
+}
+pub fn SFrameContext::add_recv_key(Self, UInt64, BytesView) -> Unit raise SFrameError
+pub fn SFrameContext::add_send_key(Self, UInt64, BytesView) -> Unit raise SFrameError
+pub fn SFrameContext::cipher_suite(Self) -> CipherSuite
+pub fn SFrameContext::new(CipherSuite, anti_replay? : Bool) -> Self
+pub fn SFrameContext::protect(Self, UInt64, BytesView, metadata? : BytesView) -> Bytes raise SFrameError
+pub fn SFrameContext::protect_with_ctr(Self, UInt64, UInt64, BytesView, metadata? : BytesView) -> Bytes raise SFrameError
+pub fn SFrameContext::remove_key(Self, UInt64) -> Unit
+pub fn SFrameContext::unprotect(Self, BytesView, metadata? : BytesView) -> (UInt64, UInt64, Bytes) raise SFrameError
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SFrameHeader {
+  kid : UInt64
+  ctr : UInt64
+  raw : Bytes
+  is_canonical : Bool
+}
+
+// Type aliases
+
+// Traits

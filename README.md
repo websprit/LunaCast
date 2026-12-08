@@ -6,7 +6,7 @@ English | [简体中文](./README.zh-CN.md)
 
 > **Project Status: `v0.1.0` — Phases 0–7 Complete**
 >
-> All 21 packages (10 cross-target Sans-I/O packages + 11 Native runtime/cluster/benchmark packages), cross-stack interop against `meetecho/imquic` and headless Google Chrome, live SFU controllers (zero-decryption LOC active speaker, MOQT-native Dynacast, water-filling BWE, IDR-gated `altGroup` Simulcast switching, Room Admin & HMAC Webhooks), the zero-import `wasm-gc` browser SDK (`web/lunacast_wasm.wasm`), and structurally verified Kubernetes / systemd manifests are implemented.
+> All 22 packages (11 cross-target Sans-I/O packages + 11 Native runtime/cluster/benchmark packages), cross-stack interop against `meetecho/imquic` and headless Google Chrome, live SFU controllers (zero-decryption LOC active speaker, MOQT-native Dynacast, water-filling BWE, IDR-gated `altGroup` Simulcast switching, Room Admin & HMAC Webhooks), **RFC 9605 (`SFrame`) + RFC 10079** end-to-end media encryption (`sframe/` + `web/e2ee_crypto.js`), the zero-import `wasm-gc` browser SDK (`web/lunacast_wasm.wasm`), and structurally verified Kubernetes / systemd manifests are implemented.
 
 ---
 
@@ -15,7 +15,7 @@ English | [简体中文](./README.zh-CN.md)
 - **Built for MoQ, Free of Legacy WebRTC Baggage**: Traditional WebRTC SFUs carry five layers of historical complexity (`SDP + ICE + DTLS + SRTP + SCTP`). LunaCast unifies real-time media pub/sub directly over **QUIC**, **WebTransport over HTTP/3** (`draft-ietf-webtrans-http3-17`), and **WebSocket `QMUX-v1`** fallback using IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**.
 - **One Core, Dual Targets (Native + Wasm-GC)**: Wire codecs, session state machines, LOC fast metadata scanners, MSF catalog aggregators, and SFU schedulers are 100% Sans-I/O MoonBit. The exact same protocol core powers both the **native multi-worker server** and a **~237 KiB zero-host-import `wasm-gc` browser SDK** (`web/lunacast_wasm.wasm`).
 - **Zero-Allocation Hot Path & Bounded Memory**: Media forwarding uses `#valtype` descriptors, `SlotMap` $O(1)$ array indexing, and read-only `BytesView` slice pass-through (**0 steady-state `moonbit_malloc` calls** on Subgroup forwarding, **P50 `52.3 us` / P99 `116.6 us`** 1-to-100 fan-out latency, **`~59.8 KiB / live QUIC conn`**).
-- **E2EE-Ready Conferencing Intelligence + Browser WebCrypto E2EE**: Extracts RFC 6464 audio levels and RFC 9626 video frame markings from `LOC` public/immutable properties (`0x0B`) without decrypting media payloads — driving dominant-speaker boosts, MOQT `REQUEST_UPDATE` Dynacast, and `altGroup` Simulcast cutovers even when browser participants enable end-to-end **WebCrypto `AES-128-GCM`** frame encryption (`web/e2ee_crypto.js`).
+- **E2EE-Ready Conferencing Intelligence + Standard RFC 9605 (`SFrame`) E2EE**: Extracts RFC 6464 audio levels and RFC 9626 video frame markings from `LOC` public/immutable properties (`0x0B`) without decrypting media payloads — driving dominant-speaker boosts, MOQT `REQUEST_UPDATE` Dynacast, and isolated `altGroup` Simulcast cutovers (`encryptionScheme: "sframe"`) while media frames are protected end-to-end via **IETF RFC 9605 (`SFrame`) + RFC 10079** (`sframe/` Sans-I/O core & `web/e2ee_crypto.js` zero-dependency WebCrypto stack).
 
 ---
 
@@ -128,7 +128,7 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 | Path | Responsibility | Targets |
 | --- | --- | --- |
 | `.`, `cid/`, `webtransport_h3/` | Version metadata, 8B two-level routing CID (`SplitMix64`), HTTP/3 WebTransport (`draft-17` + Chrome compat) | Native, Wasm-GC |
-| `moqt/{wire,session}/`, `loc/`, `msf/` | MOQT `draft-23` wire codecs, session & §8.8 Token Alias FSM, LOC `0x0B` fast metadata, MSF `draft-02` catalog + GZIP | Native, Wasm-GC |
+| `moqt/{wire,session}/`, `loc/`, `msf/`, `sframe/` | MOQT `draft-23` wire codecs, session & §8.8 Token Alias FSM, LOC `0x0B` fast metadata, MSF `draft-02` catalog + GZIP, IETF `RFC 9605` / `RFC 10079` SFrame E2EE | Native, Wasm-GC |
 | `relay/` | Zero-copy `RelayEngine`, TTL + $O(1)$ LRU `TrackCache`, two-level `PeerPacer`, atomic `altGroup` track rebinding | Native, Wasm-GC |
 | `sfu/` | `ActiveSpeakerObserver`, `DynacastController`, water-filling `PeerBandwidthAllocator`, `SimulcastSwitcher`, `RoomManager` | Native, Wasm-GC |
 | `wasm_sdk/` & `web/` | Scalar-ABI `foreign_library` SDK (`LunaClient` + 500 ppm `SlewClock`) & zero-bundler Annex-B WebCodecs Simulcast demo | Wasm-GC / Browser |
@@ -161,9 +161,10 @@ python3 scripts/check_deploy_manifests.py
 make -C bpf selftest
 ./scripts/build_web_wasm.sh
 moon check --target native --deny-warn
-moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 moon test --target native
-moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+node scripts/test_sframe_webcrypto.mjs
 ./scripts/interop_phase2_chrome.sh
 ```
 

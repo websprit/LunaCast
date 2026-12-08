@@ -35,7 +35,7 @@ LunaCast 会议系统由纯 MoonBit 多进程 SFU 服务端（`cmd/lunacast`）�
   - Opus 48 kHz 音频采用常驻 `AudioWorkletNode` 环形抖动缓冲（`web/audio_ring_worklet.js`）+ `DynamicsCompressorNode` 混音防爆音 + RFC 6464 主讲人发光环。
   - 动态 `1080p` 屏幕共享（无摄像头/麦克风时自动回退合成测试音视频源）。
   - 移动端竖屏摄像头自动方向烘焙与横竖屏动态编码切换（通话中旋转手机不拉伸、不横躺）。
-  - 可选**浏览器媒体端到端加密（E2EE）**（`web/e2ee_crypto.js`）：基于标准 WebCrypto `PBKDF2-HMAC-SHA256`（`100,000` 次迭代）派生房间绑定的不可导出 `AES-128-GCM` 密钥，每路编码器采用独立随机 CSPRNG IV 前缀并绑定 `(room, uid, kind, groupId, objectId, isKeyframe)` 上下文 AAD；口令永不发往服务端或 `/api/token`，而公开 `LOC (0x0B)` 属性头继续驱动 SFU 零解密主讲人提权、Dynacast 与 `altGroup` 切层。
+  - 可选**标准 IETF `RFC 9605 (SFrame)` 媒体端到端加密（E2EE）**（`web/e2ee_crypto.js`，与纯 MoonBit `sframe/` 核心包 100% 比特级同构）：基于 WebCrypto `PBKDF2-HMAC-SHA256`（`100,000` 次迭代）派生房间主密钥，经 `HKDF` 为每条流派生独立 SFrame `base_key`（默认 `AES_128_GCM_SHA256_128`，完整支持 RFC 9605 + RFC 10079 全部 8 套密码套件），采用标准紧凑可变长 SFrame 帧头、64-bit `KID`、128 帧滑动防重放窗口及带长度前缀的 `(room, uid, kind, groupId, objectId, isKeyframe)` 上下文 `metadata` AAD；`*-sframe` 轨道在 MSF 目录中声明 `"encryptionScheme": "sframe"` 并使用独立 `altGroup` 隔离明文降级，口令永不离开浏览器，公开 `LOC (0x0B)` 属性头继续驱动 SFU 零解密主讲人提权、Dynacast 与跨轨切层。
 
 ---
 
@@ -86,27 +86,41 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
    - 电脑端：`https://<LAN-IP>:8090/meeting.html?room=standup&uid=pc`
    - 手机端：`https://<LAN-IP>:8090/meeting.html?room=standup&uid=phone`
 3. **首次信任自签名证书**：每台设备首次打开会提示“连接不安全”，点击 **高级 → 继续前往**（iOS Safari 点击 **显示详细信息 → 访问此网站**）即可解锁 `SecureContext`（摄像头、麦克风、屏幕共享、WebCodecs 与 WebTransport 在局域网 IP 下必须运行在 HTTPS 环境中）。
-4. 点击 **Join Meeting** 并允许摄像头与麦克风权限即可互通。
+4. **填写 `Server Access Code`（非回环模式必填）与可选 `E2EE Media Key`**：
+   - 在启动终端日志中找到 `auto-generated Meeting Access Code: <8位十六进制码>`（或管理员配置的 `LUNACAST_MEETING_ACCESS_CODE`），填入页面的 **`Server Access Code`** 框。
+   - 如需端到端媒体加密，同房间所有参会者在 **`E2EE Media Key`** 框中填入私下约定的相同口令（不需要加密则留空）。
+5. 点击 **Join Meeting** 并允许摄像头与麦克风权限即可互通（注意：每个浏览器窗口/设备必须使用**不同的 `UID`**）。
 
-> **局域网默认访问码保护与参会者身份防冒充**
-> 在非回环局域网地址监听时，`meeting_dev_server.py` 默认自动生成并打印随机 8 位**房间访问码**（亦可通过 `LUNACAST_MEETING_ACCESS_CODE="my-room-secret"` 指定，或用 `./examples/04_browser_meeting_demo.sh --loopback-only` 锁定仅本机访问）。同时 `POST /api/token` 维护持久化 `ParticipantIdentityLedger` 与 HMAC 签名 `identityToken`，拦截同名 UID 冒充（`409 Conflict`）及被踢后同会话改名绕过。
+### 3.3 `Server Access Code` 与 `E2EE Media Key` 的区别及使用方法
 
-### 3.3 页面 URL 查询参数速查（`meeting.html`）
+入会界面上的两个密码框职责完全独立，请勿混淆：
+
+| 对比维度 | `Server Access Code`（门户签票访问码） | `E2EE Media Key`（端到端媒体加密密钥） |
+| :--- | :--- | :--- |
+| **由谁决定** | **服务端部署者统一设定**（`LUNACAST_MEETING_ACCESS_CODE` / `--access-code`；非 `127.0.0.1` 绑定未指定时启动自动生成 8 位随机码打印在终端日志）<br><sub>注：它不是参会者建房时自定义的“房间密码”，不能随意填写。</sub> | **参会者自己私下约定**（任意字符串，可随意自定义）<br><sub>注：创建会议的人可与同伴约定任意口令，同房成员填一致即可。</sub> |
+| **是否必填** | 非回环（局域网 / K8s）默认**必填**（输入框自动显示）；纯本机 `--loopback-only` 默认免填隐藏 | **完全可选**（留空即关闭 E2EE，走常规 SFU 转发） |
+| **是否发往服务端** | **是**（仅发往门户 `POST /api/token`，用于防陌生人刷取 JWT 入会票） | **否，绝不离开浏览器**（仅在本地通过 WebCrypto `PBKDF2-HMAC-SHA256` + `HKDF-SHA256` 派生 RFC 9605 `SFrame` 流密钥） |
+| **填错或漏填的表现** | 无法入会，弹窗直接报错 `401 invalid or missing meeting access code` | 可以进入房间，但**无法解出任何远端画面与声音**（顶栏显示的 `E2EE: SFrame` 指纹不一致，明文降级轨在信令与帧层双重拦截，`e2eeAuthFailures` 递增，零明文泄露） |
+
+> **参会者身份防冒充（`ParticipantIdentityLedger`）与远端 K8s 对接**
+> `POST /api/token` 会为每个浏览器会话签发 HMAC 绑定的 `identityToken`：其他窗口试图抢注同一房间内已被占用的 `UID` 会返回 `409 Conflict`；被管理员 `/kick` 吊销后，同一会话即使尝试改名重领票也会被强制锁回原 `(uid, gen)`。当门户对接远端独立 K8s SFU Pod 时，还可通过 `--ws-url=wss://<k8s-node>:8443/ws` 与 `--upstream-tls-ca=<tls.crt>` 直连 SFU 原生 TLS 端口。
+
+### 3.4 页面 URL 查询参数速查（`meeting.html`）
 
 | 参数名 | 示例值 | 作用说明 |
 | :--- | :--- | :--- |
 | `room` | `standup` | 房间 ID（`[A-Za-z0-9_-]{1,32}`） |
-| `uid` | `alice` | 参会者 UID / 昵称（`[A-Za-z0-9_-]{1,32}`） |
+| `uid` | `alice` | 参会者 UID / 昵称（`[A-Za-z0-9_-]{1,32}`，同房间不同窗口须使用不同 UID） |
 | `mode` | `auto` \| `wt` \| `ws` | 传输模式（`auto` 优先 WebTransport，失败自动降级 WSS QMUX-v1） |
 | `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` | 视频清晰度与 Simulcast 档位 |
 | `codec` | `h264` \| `h265` | 视频编码器偏好（`h265` 探测硬件支持失败时自动回退 H.264） |
 | `rate` | `0`（或 `500000`） | 可选接收带宽上限（bps，`0` 表示不限） |
 | `wt` | `https://host:4433/moq` | 开发调试覆盖 WebTransport 地址（禁止将同源 `/api/token` 自动签发的 JWT 发往非可信外部主机） |
 | `admin` | `https://host:8443` | 开发调试覆盖 `/certificate.sha256` 与 `/ws` 基础地址（同样受非可信主机 JWT 防外泄保护） |
-| `code`（或 `#code=`） | `my-room-secret` | 预填服务端要求的房间访问码（页面读取后立即通过 `history.replaceState` 从地址栏剥离） |
-| `#e2ee`（仅限锚点） | `my-e2ee-passphrase` | 通过 URL `#` 锚点预填客户端 WebCrypto `AES-128-GCM` 媒体端到端加密口令（读取后即刻从地址栏抹除，绝不发往 HTTP 门户或 SFU） |
+| `code`（或 `#code=`） | `my-portal-code` | 预填服务端设定的 `Server Access Code`（页面读取后立即通过 `history.replaceState` 从地址栏剥离） |
+| `#e2ee`（仅限锚点） | `my-e2ee-passphrase` | 通过 URL `#` 锚点预填参会者约定的 `E2EE Media Key`（读取后即刻从地址栏抹除，绝不发往 HTTP 门户或 SFU） |
 
-### 3.4 内置自检与无头 Chrome 端到端测试
+### 3.5 内置自检与无头 Chrome 端到端测试
 
 ```bash
 # 快速非交互冒烟测试（HTTPS、跨源/重绑定安全守卫、HEAD 与主机名净化）
@@ -304,6 +318,9 @@ sudo systemctl enable --now lunacast
 
 ### 常见问题排查
 
+- **报错 `Failed to join meeting: invalid or missing meeting access code`（`401`）**：门户启用了签票口令保护，不能留空或随意填写。请查看门户启动日志输出的 `auto-generated Meeting Access Code: <口令>`（或部署时配置的 `LUNACAST_MEETING_ACCESS_CODE` / `--access-code`），填入页面的 **`Server Access Code`** 输入框。
+- **报错 `participant uid '...' is already claimed by another active session`（`409`）**：门户的 `ParticipantIdentityLedger` 已将该房间内的这个 `UID` 绑定给另一个浏览器窗口/设备以防止身份冒充；在新标签页、无痕窗口或另一台设备入会时请填写不同的 `UID`（例如 `alice`、`bob`）。
+- **开启 E2EE 后已进房但看不到对方画面 / 听不到声音**：请核对同房间所有参会者填写的 **`E2EE Media Key`** 是否完全一致（对比页面顶栏显示的 `E2EE: SFrame` 密钥指纹，一致才会解密；只要有一方漏填或填错就会被 RFC 9605 SFrame AEAD 认证直接拦截丢弃）。
 - **端口 `8080` 被占用**：启动时改用 `ADMIN_PORT=18080 ./examples/04_browser_meeting_demo.sh`。
 - **局域网打开后无法调用摄像头 / 麦克风 / WebCodecs**：误用了明文 `http://`，请改用 `https://<LAN-IP>:8090/meeting.html` 并在浏览器中放行一次自签名证书。
 - **手机打不开局域网链接**：确认电脑与手机在同一 Wi-Fi（开启 AP 隔离的访客 Wi-Fi 会拦截设备间通信），并确认宿主机防火墙已放行 `8090/tcp`、`4433/udp`（生产原生 WSS 模式需放行 `8443/tcp`）。

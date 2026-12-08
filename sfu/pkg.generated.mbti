@@ -18,6 +18,8 @@ pub fn dynacast_action_params(DynacastAction) -> Array[@wire.MessageParam]
 
 pub fn infer_simulcast_video_profile(String) -> (Int64, Int64, Int64, Int64)
 
+pub fn is_sframe_track_name(String) -> Bool
+
 // Errors
 
 // Types and methods

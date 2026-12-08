@@ -1,41 +1,226 @@
 // LunaCast Browser Media End-to-End Encryption (`web/e2ee_crypto.js`).
-// Implements SFrame-style authenticated frame encryption over WebCodecs encoded chunks
-// using standard WebCrypto `PBKDF2-HMAC-SHA256` + `AES-128-GCM` (zero external dependencies).
+// Pure W3C WebCrypto implementation of IETF RFC 9605 (Secure Frame / SFrame 1.0)
+// and RFC 10079 (256-bit SFrame Cipher Suites Registry update), bit-for-bit isomorphic
+// with the pure MoonBit `sframe` package (`sframe/header.mbt`, `sframe/crypto.mbt`, `sframe/room_keyring.mbt`).
 //
-// Security properties:
-// - Passphrase NEVER leaves the browser (never sent to `/api/token`, URL query, or SFU).
-// - Per-room domain-separated key derivation (`"lunacast-e2ee-v1:" + roomId`, 100,000 iterations)
-//   producing a non-extractable 128-bit `AES-GCM` `CryptoKey` + 4-byte visual key fingerprint.
-// - Zero IV-collision guarantee across multiple participants, Simulcast layers, and F5 rejoins:
-//   each encoder stream generates an independent 4-byte CSPRNG `senderSalt` combined with a
-//   strictly monotonic 64-bit frame counter (`12-byte IV = senderSalt4 || counterBe8`).
-// - Contextual AAD binds `(roomId, publisherUid, mediaKind, groupId, objectId, isKeyframe)` so a
-//   compromised SFU or local loopback sniffer cannot replay frames across rooms, spoof speakers,
-//   swap screen/camera streams, or tamper with keyframe flags, while public `LOC (0x0B)` metadata
-//   remains readable for SFU active-speaker ranking, Dynacast, and `altGroup` Simulcast switching.
+// Standards & security properties:
+// - Strict canonical RFC 9605 §4.2 & §4.3 framing (`[ConfigByte | KID... | CTR... | Ciphertext | Tag]`),
+//   rejecting non-minimal KID/CTR encodings by default (`strictCanonical = true`).
+// - RFC 9605 §4.4.2 HKDF key schedule + §4.5.1 Encrypt-then-MAC with 96-bit nonce + 32-bit AES-CTR block counter
+//   (`length: 32`, bounded at <= 64 MiB per frame) and constant-time HMAC verification prior to CTR decryption.
+// - Supports all 8 IANA SFrame Cipher Suites across RFC 9605 (`0x0001..0x0005`) and RFC 10079 (`0x0006..0x0008`),
+//   defaulting to `AES_128_GCM_SHA256_128` (`0x0004`).
+// - Race-free per-KID 128-frame sliding anti-replay bitmap (re-checked after `await` to eliminate async TOCTOU).
+// - Room passphrase keyring (`createRoomE2eeContext`):
+//   * Passphrase NEVER leaves the browser (never sent to `/api/token`, URL query, or SFU).
+//   * `PBKDF2-HMAC-SHA256` (100,000 iterations, `"lunacast-sframe-v1:" + roomId`) -> `roomEpochSecret` -> `roomPrk`.
+//   * Public UI fingerprint derived via `"LunaCast SFrame 1.0 Fingerprint"` (cryptographically isolated from media keys).
+//   * Every outbound encoder stream picks a unique 64-bit `KID` (`((Date.now() & 0xffffffff) << 32) | csprng32`)
+//     and derives an independent per-`(publisherUid, mediaKind, kid)` `base_key` with length-prefixed HKDF info,
+//     satisfying NIST SP 800-38D collision bounds across concurrent Simulcast layers and sub-second F5 reloads.
+//   * Length-prefixed binary `metadata` AAD (`aad = sframe_header || metadata`, RFC 9605 §4.4.3) unambiguously binds
+//     `(roomId, publisherUid, mediaKind, groupId, objectId, isKeyframe)` while preserving SFU `altGroup` layer cutovers.
+//   * Per-publisher isolated verified receiver buckets (`<= 8` KIDs per `publisherUid`, `<= 64` publisher buckets)
+//     plus per-publisher cold-path failure rate limiting prevent both unauthenticated random-KID WebCrypto DoS and
+//     insider cross-participant anti-replay eviction.
 
 const te = new TextEncoder();
 
-export const E2EE_MAGIC_0 = 0xe2;
-export const E2EE_MAGIC_1 = 0xee;
-export const E2EE_VERSION = 0x01;
-export const E2EE_HEADER_LEN = 16; // [0xE2, 0xEE, 0x01, keyId(1B), iv(12B)]
-export const E2EE_TAG_LEN = 16;    // 128-bit AES-GCM authentication tag
+export const SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_80 = 0x0001;
+export const SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_64 = 0x0002;
+export const SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_32 = 0x0003;
+export const SFRAME_SUITE_AES_128_GCM_SHA256_128 = 0x0004;
+export const SFRAME_SUITE_AES_256_GCM_SHA512_128 = 0x0005;
+export const SFRAME_SUITE_AES_256_CTR_HMAC_SHA512_80 = 0x0006;
+export const SFRAME_SUITE_AES_256_CTR_HMAC_SHA512_64 = 0x0007;
+export const SFRAME_SUITE_AES_256_CTR_HMAC_SHA512_32 = 0x0008;
 
-export function isE2eeEnvelope(payload) {
-  return (
-    payload instanceof Uint8Array &&
-    payload.byteLength >= E2EE_HEADER_LEN + E2EE_TAG_LEN &&
-    payload[0] === E2EE_MAGIC_0 &&
-    payload[1] === E2EE_MAGIC_1 &&
-    payload[2] === E2EE_VERSION
-  );
+export const SFRAME_CIPHER_SUITES = Object.freeze({
+  [SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_80]: Object.freeze({
+    id: 0x0001,
+    name: "AES_128_CTR_HMAC_SHA256_80",
+    hash: "SHA-256",
+    mode: "AES-CTR-HMAC",
+    nh: 32,
+    nka: 16,
+    nk: 48,
+    nn: 12,
+    nt: 10,
+  }),
+  [SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_64]: Object.freeze({
+    id: 0x0002,
+    name: "AES_128_CTR_HMAC_SHA256_64",
+    hash: "SHA-256",
+    mode: "AES-CTR-HMAC",
+    nh: 32,
+    nka: 16,
+    nk: 48,
+    nn: 12,
+    nt: 8,
+  }),
+  [SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_32]: Object.freeze({
+    id: 0x0003,
+    name: "AES_128_CTR_HMAC_SHA256_32",
+    hash: "SHA-256",
+    mode: "AES-CTR-HMAC",
+    nh: 32,
+    nka: 16,
+    nk: 48,
+    nn: 12,
+    nt: 4,
+  }),
+  [SFRAME_SUITE_AES_128_GCM_SHA256_128]: Object.freeze({
+    id: 0x0004,
+    name: "AES_128_GCM_SHA256_128",
+    hash: "SHA-256",
+    mode: "AES-GCM",
+    nh: 32,
+    nka: 0,
+    nk: 16,
+    nn: 12,
+    nt: 16,
+  }),
+  [SFRAME_SUITE_AES_256_GCM_SHA512_128]: Object.freeze({
+    id: 0x0005,
+    name: "AES_256_GCM_SHA512_128",
+    hash: "SHA-512",
+    mode: "AES-GCM",
+    nh: 64,
+    nka: 0,
+    nk: 32,
+    nn: 12,
+    nt: 16,
+  }),
+  [SFRAME_SUITE_AES_256_CTR_HMAC_SHA512_80]: Object.freeze({
+    id: 0x0006,
+    name: "AES_256_CTR_HMAC_SHA512_80",
+    hash: "SHA-512",
+    mode: "AES-CTR-HMAC",
+    nh: 64,
+    nka: 32,
+    nk: 96,
+    nn: 12,
+    nt: 10,
+  }),
+  [SFRAME_SUITE_AES_256_CTR_HMAC_SHA512_64]: Object.freeze({
+    id: 0x0007,
+    name: "AES_256_CTR_HMAC_SHA512_64",
+    hash: "SHA-512",
+    mode: "AES-CTR-HMAC",
+    nh: 64,
+    nka: 32,
+    nk: 96,
+    nn: 12,
+    nt: 8,
+  }),
+  [SFRAME_SUITE_AES_256_CTR_HMAC_SHA512_32]: Object.freeze({
+    id: 0x0008,
+    name: "AES_256_CTR_HMAC_SHA512_32",
+    hash: "SHA-512",
+    mode: "AES-CTR-HMAC",
+    nh: 64,
+    nka: 32,
+    nk: 96,
+    nn: 12,
+    nt: 4,
+  }),
+});
+
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+const MAX_SFRAME_PLAINTEXT_BYTES = 64 * 1024 * 1024; // 64 MiB hard frame ceiling (< 2^32 AES blocks)
+const REPLAY_WINDOW_SIZE = 128n;
+const REPLAY_WINDOW_MASK = (1n << REPLAY_WINDOW_SIZE) - 1n;
+const PBKDF2_ITERATIONS = 100_000;
+const MAX_VERIFIED_KIDS_PER_PUBLISHER = 8;
+const MAX_VERIFIED_PUBLISHER_BUCKETS = 64;
+const COLD_FAIL_WINDOW_MS = 200;
+const COLD_FAIL_BURST_CAP = 8;
+
+const LABEL_PREFIX_KEY = te.encode("SFrame 1.0 Secret key ");
+const LABEL_PREFIX_SALT = te.encode("SFrame 1.0 Secret salt ");
+const LABEL_RATCHET = te.encode("SFrame 1.0 Ratchet");
+const LABEL_ROOM_FP = te.encode("LunaCast SFrame 1.0 Fingerprint");
+const LABEL_ROOM_BASEKEY = te.encode("LunaCast SFrame 1.0 BaseKey ");
+const FRAME_META_MAGIC = te.encode("lc-sframe-v1\0");
+
+function requireSubtle() {
+  if (!globalThis.crypto || !globalThis.crypto.subtle) {
+    throw new Error("WebCrypto SubtleCrypto unavailable (HTTPS secure context required for SFrame E2EE)");
+  }
+  return globalThis.crypto.subtle;
 }
 
-function buildFrameAad(roomId, publisherUid, kind, groupId, objectId, isKeyframe) {
-  return te.encode(
-    `lc-e2ee-v1|${roomId}|${publisherUid}|${kind}|${groupId.toString()}|${objectId.toString()}|${isKeyframe ? "1" : "0"}`,
-  );
+export function resolveCipherSuite(suiteIdOrName = SFRAME_SUITE_AES_128_GCM_SHA256_128) {
+  if (typeof suiteIdOrName === "number") {
+    const s = SFRAME_CIPHER_SUITES[suiteIdOrName];
+    if (!s) throw new Error(`Unsupported SFrame cipher suite ID: 0x${suiteIdOrName.toString(16)}`);
+    return s;
+  }
+  if (typeof suiteIdOrName === "string") {
+    const upper = suiteIdOrName.trim().toUpperCase();
+    for (const s of Object.values(SFRAME_CIPHER_SUITES)) {
+      if (s.name === upper) return s;
+    }
+  }
+  throw new Error(`Unsupported SFrame cipher suite: ${String(suiteIdOrName)}`);
+}
+
+/**
+ * Return `true` when an MSF catalog track object or track name declares RFC 9605 SFrame protection.
+ */
+export function isSFrameTrack(trackOrName) {
+  if (!trackOrName) return false;
+  if (typeof trackOrName === "object") {
+    if (typeof trackOrName.encryptionScheme === "string") {
+      return trackOrName.encryptionScheme.toLowerCase() === "sframe";
+    }
+    return isSFrameTrack(trackOrName.name || "");
+  }
+  const low = String(trackOrName).toLowerCase();
+  return low === "sframe" || low.endsWith("-sframe") || low.endsWith("_sframe");
+}
+
+function toU64(value, fieldName) {
+  const n = typeof value === "bigint" ? value : BigInt(value);
+  if (n < 0n || n > MAX_U64) {
+    throw new RangeError(`${fieldName} must be an unsigned 64-bit integer`);
+  }
+  return n;
+}
+
+function minBeBytesLen(v) {
+  if (v <= 0xffn) return 1;
+  if (v <= 0xffffn) return 2;
+  if (v <= 0xff_ffffn) return 3;
+  if (v <= 0xffff_ffffn) return 4;
+  if (v <= 0xff_ffff_ffffn) return 5;
+  if (v <= 0xffff_ffff_ffffn) return 6;
+  if (v <= 0xff_ffff_ffff_ffffn) return 7;
+  return 8;
+}
+
+function writeBeUint(out, offset, v, len) {
+  for (let i = len - 1; i >= 0; i--) {
+    out[offset + (len - 1 - i)] = Number((v >> BigInt(i * 8)) & 0xffn);
+  }
+}
+
+function writeLp32Bytes(out, offset, bytes) {
+  const n = bytes.byteLength;
+  out[offset] = (n >>> 24) & 0xff;
+  out[offset + 1] = (n >>> 16) & 0xff;
+  out[offset + 2] = (n >>> 8) & 0xff;
+  out[offset + 3] = n & 0xff;
+  out.set(bytes, offset + 4);
+  return offset + 4 + n;
+}
+
+function readBeUint(bytes, offset, len) {
+  let acc = 0n;
+  for (let i = 0; i < len; i++) {
+    acc = (acc << 8n) | BigInt(bytes[offset + i]);
+  }
+  return acc;
 }
 
 function toHex(bytes) {
@@ -46,120 +231,754 @@ function toHex(bytes) {
   return out;
 }
 
+function asUint8View(buf) {
+  if (buf instanceof Uint8Array) return buf;
+  if (ArrayBuffer.isView(buf)) return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (buf instanceof ArrayBuffer) return new Uint8Array(buf);
+  throw new TypeError("Expected Uint8Array or ArrayBuffer");
+}
+
+function constantTimeEqual(a, b) {
+  if (a.byteLength !== b.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
 /**
- * Derive a room-bound non-extractable AES-128-GCM media encryption context from `passphrase`.
+ * Encode `(kid, ctr)` into a canonical minimal-length RFC 9605 §4.3 SFrame header (`1..17` bytes).
  */
-export async function createRoomE2eeContext(roomId, passphrase) {
-  const cleanPass = typeof passphrase === "string" ? passphrase : "";
-  if (!cleanPass) return null;
-  if (!globalThis.crypto || !globalThis.crypto.subtle) {
-    throw new Error("WebCrypto SubtleCrypto unavailable (HTTPS secure context required for E2EE)");
+export function encodeSFrameHeader(kid, ctr) {
+  const kVal = toU64(kid, "KID");
+  const cVal = toU64(ctr, "CTR");
+  const xBit = kVal < 8n ? 0 : 1;
+  const kLen = xBit === 0 ? 0 : minBeBytesLen(kVal);
+  const kField = xBit === 0 ? Number(kVal) : kLen - 1;
+
+  const yBit = cVal < 8n ? 0 : 1;
+  const cLen = yBit === 0 ? 0 : minBeBytesLen(cVal);
+  const cField = yBit === 0 ? Number(cVal) : cLen - 1;
+
+  const out = new Uint8Array(1 + kLen + cLen);
+  out[0] = (xBit << 7) | (kField << 4) | (yBit << 3) | cField;
+  if (kLen > 0) writeBeUint(out, 1, kVal, kLen);
+  if (cLen > 0) writeBeUint(out, 1 + kLen, cVal, cLen);
+  return out;
+}
+
+/**
+ * Decode an RFC 9605 §4.3 SFrame header from `input`, returning `{ kid, ctr, headerBytes, byteLength, isCanonical }`.
+ * Defaults to `strictCanonical = true` per RFC 9605 §4.3 (`MUST` minimal encoding).
+ */
+export function decodeSFrameHeader(input, { strictCanonical = true } = {}) {
+  const bytes = asUint8View(input);
+  if (bytes.byteLength < 1) {
+    throw new Error("Truncated SFrame header: empty packet");
+  }
+  const cfg = bytes[0];
+  const xFlag = (cfg >> 7) & 1;
+  const kBits = (cfg >> 4) & 0x07;
+  const yFlag = (cfg >> 3) & 1;
+  const cBits = cfg & 0x07;
+  const kLen = xFlag === 1 ? kBits + 1 : 0;
+  const cLen = yFlag === 1 ? cBits + 1 : 0;
+  const total = 1 + kLen + cLen;
+  if (bytes.byteLength < total) {
+    throw new Error(`Truncated SFrame header: need ${total} bytes, got ${bytes.byteLength}`);
+  }
+  let isCanonical = true;
+  let kid;
+  if (xFlag === 0) {
+    kid = BigInt(kBits);
+  } else {
+    kid = readBeUint(bytes, 1, kLen);
+    if (kid < 8n || (kLen > 1 && bytes[1] === 0)) isCanonical = false;
+  }
+  let ctr;
+  if (yFlag === 0) {
+    ctr = BigInt(cBits);
+  } else {
+    const off = 1 + kLen;
+    ctr = readBeUint(bytes, off, cLen);
+    if (ctr < 8n || (cLen > 1 && bytes[off] === 0)) isCanonical = false;
+  }
+  if (strictCanonical && !isCanonical) {
+    throw new Error("Non-canonical KID or CTR encoding in SFrame header");
+  }
+  return {
+    kid,
+    ctr,
+    headerBytes: bytes.subarray(0, total),
+    byteLength: total,
+    isCanonical,
+  };
+}
+
+/**
+ * RFC 9605 §4.4.3 nonce construction: `sframe_salt XOR encode_big_endian(CTR, 12)`.
+ */
+export function formSFrameNonce(sframeSalt, ctr) {
+  const salt = asUint8View(sframeSalt);
+  if (salt.byteLength !== 12) {
+    throw new RangeError(`sframeSalt must be exactly 12 bytes, got ${salt.byteLength}`);
+  }
+  const cVal = toU64(ctr, "CTR");
+  const nonce = new Uint8Array(12);
+  nonce.set(salt.subarray(0, 4), 0);
+  for (let i = 0; i < 8; i++) {
+    const cb = Number((cVal >> BigInt((7 - i) * 8)) & 0xffn);
+    nonce[4 + i] = salt[4 + i] ^ cb;
+  }
+  return nonce;
+}
+
+function buildHkdfLabel(prefixBytes, kidBig, suiteId) {
+  const out = new Uint8Array(prefixBytes.byteLength + 10);
+  out.set(prefixBytes, 0);
+  writeBeUint(out, prefixBytes.byteLength, kidBig, 8);
+  out[prefixBytes.byteLength + 8] = (suiteId >> 8) & 0xff;
+  out[prefixBytes.byteLength + 9] = suiteId & 0xff;
+  return out;
+}
+
+async function hkdfExtractPrk(subtle, hashName, nh, ikmBytes, saltBytes = null) {
+  const actualSalt = saltBytes && saltBytes.byteLength > 0 ? saltBytes : new Uint8Array(nh);
+  const hmacSaltKey = await subtle.importKey(
+    "raw",
+    actualSalt,
+    { name: "HMAC", hash: hashName },
+    false,
+    ["sign"],
+  );
+  const prkBuf = await subtle.sign("HMAC", hmacSaltKey, ikmBytes);
+  return new Uint8Array(prkBuf);
+}
+
+async function hkdfExpandFromPrkKey(subtle, prkHmacKey, nh, infoBytes, lenBytes) {
+  const rounds = Math.ceil(lenBytes / nh);
+  if (rounds > 255) {
+    throw new RangeError(`HKDF-Expand length ${lenBytes} exceeds 255 * ${nh}`);
+  }
+  const out = new Uint8Array(rounds * nh);
+  let prev = new Uint8Array(0);
+  const stepInput = new Uint8Array(nh + infoBytes.byteLength + 1);
+  for (let i = 1; i <= rounds; i++) {
+    const inLen = prev.byteLength + infoBytes.byteLength + 1;
+    const view = stepInput.subarray(0, inLen);
+    view.set(prev, 0);
+    view.set(infoBytes, prev.byteLength);
+    view[prev.byteLength + infoBytes.byteLength] = i;
+    prev = new Uint8Array(await subtle.sign("HMAC", prkHmacKey, view));
+    out.set(prev, (i - 1) * nh);
+  }
+  stepInput.fill(0);
+  prev.fill(0);
+  return out.subarray(0, lenBytes);
+}
+
+async function importPrkHmacKey(subtle, hashName, prkBytes) {
+  return subtle.importKey("raw", prkBytes, { name: "HMAC", hash: hashName }, false, ["sign"]);
+}
+
+/**
+ * RFC 9605 §4.4.2 `derive_key_salt(KID, base_key)`.
+ */
+export async function deriveSFrameKeySalt(cipherSuiteId, kid, baseKey) {
+  const subtle = requireSubtle();
+  const suite = resolveCipherSuite(cipherSuiteId);
+  const kidBig = toU64(kid, "KID");
+  const ikm = asUint8View(baseKey);
+
+  const sframeSecret = await hkdfExtractPrk(subtle, suite.hash, suite.nh, ikm);
+  const prkKey = await importPrkHmacKey(subtle, suite.hash, sframeSecret);
+  const sframeKeyLabel = buildHkdfLabel(LABEL_PREFIX_KEY, kidBig, suite.id);
+  const sframeSaltLabel = buildHkdfLabel(LABEL_PREFIX_SALT, kidBig, suite.id);
+
+  const sframeKey = new Uint8Array(await hkdfExpandFromPrkKey(subtle, prkKey, suite.nh, sframeKeyLabel, suite.nk));
+  const sframeSalt = new Uint8Array(await hkdfExpandFromPrkKey(subtle, prkKey, suite.nh, sframeSaltLabel, suite.nn));
+  return {
+    sframeKeyLabel,
+    sframeSaltLabel,
+    sframeSecret,
+    sframeKey,
+    sframeSalt,
+  };
+}
+
+/**
+ * RFC 9605 §5.1 forward-secrecy sender key ratchet (`"SFrame 1.0 Ratchet"`).
+ */
+export async function ratchetSFrameBaseKey(cipherSuiteId, baseKey) {
+  const subtle = requireSubtle();
+  const suite = resolveCipherSuite(cipherSuiteId);
+  const sframeSecret = await hkdfExtractPrk(subtle, suite.hash, suite.nh, asUint8View(baseKey));
+  const prkKey = await importPrkHmacKey(subtle, suite.hash, sframeSecret);
+  sframeSecret.fill(0);
+  return new Uint8Array(await hkdfExpandFromPrkKey(subtle, prkKey, suite.nh, LABEL_RATCHET, suite.nh));
+}
+
+function buildCtrHmacAuthData(nt, nonce, aad, innerCt) {
+  const buf = new Uint8Array(24 + nonce.byteLength + aad.byteLength + innerCt.byteLength);
+  writeBeUint(buf, 0, BigInt(aad.byteLength), 8);
+  writeBeUint(buf, 8, BigInt(innerCt.byteLength), 8);
+  writeBeUint(buf, 16, BigInt(nt), 8);
+  let off = 24;
+  buf.set(nonce, off);
+  off += nonce.byteLength;
+  buf.set(aad, off);
+  off += aad.byteLength;
+  buf.set(innerCt, off);
+  return buf;
+}
+
+async function prepareCryptoKeyMaterial(subtle, suite, rawSframeKey, usages) {
+  if (suite.mode === "AES-GCM") {
+    const aesGcmKey = await subtle.importKey(
+      "raw",
+      rawSframeKey,
+      { name: "AES-GCM", length: suite.nk * 8 },
+      false,
+      usages,
+    );
+    return { aesGcmKey, aesCtrKey: null, hmacKey: null };
+  }
+  const encSubkey = rawSframeKey.subarray(0, suite.nka);
+  const authSubkey = rawSframeKey.subarray(suite.nka, suite.nk);
+  const aesCtrKey = await subtle.importKey(
+    "raw",
+    encSubkey,
+    { name: "AES-CTR", length: suite.nka * 8 },
+    false,
+    usages,
+  );
+  const hmacKey = await subtle.importKey(
+    "raw",
+    authSubkey,
+    { name: "HMAC", hash: suite.hash },
+    false,
+    ["sign"],
+  );
+  return { aesGcmKey: null, aesCtrKey, hmacKey };
+}
+
+async function aeadSealWithPrepared(subtle, suite, keyMat, nonce, aad, plaintext) {
+  if (plaintext.byteLength > MAX_SFRAME_PLAINTEXT_BYTES) {
+    throw new RangeError(`Plaintext length ${plaintext.byteLength} exceeds maximum SFrame frame ceiling`);
+  }
+  if (suite.mode === "AES-GCM") {
+    const ctBuf = await subtle.encrypt(
+      { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: suite.nt * 8 },
+      keyMat.aesGcmKey,
+      plaintext,
+    );
+    return new Uint8Array(ctBuf);
+  }
+  const initialCounter = new Uint8Array(16);
+  initialCounter.set(nonce, 0);
+  const ctBuf = await subtle.encrypt(
+    { name: "AES-CTR", counter: initialCounter, length: 32 },
+    keyMat.aesCtrKey,
+    plaintext,
+  );
+  const innerCt = new Uint8Array(ctBuf);
+  const authData = buildCtrHmacAuthData(suite.nt, nonce, aad, innerCt);
+  const fullMac = new Uint8Array(await subtle.sign("HMAC", keyMat.hmacKey, authData));
+  const out = new Uint8Array(innerCt.byteLength + suite.nt);
+  out.set(innerCt, 0);
+  out.set(fullMac.subarray(0, suite.nt), innerCt.byteLength);
+  return out;
+}
+
+async function aeadOpenWithPrepared(subtle, suite, keyMat, nonce, aad, ciphertext) {
+  if (ciphertext.byteLength < suite.nt) {
+    throw new Error("SFrame ciphertext shorter than authentication tag");
+  }
+  if (ciphertext.byteLength - suite.nt > MAX_SFRAME_PLAINTEXT_BYTES) {
+    throw new RangeError("SFrame ciphertext exceeds maximum frame ceiling");
+  }
+  if (suite.mode === "AES-GCM") {
+    const ptBuf = await subtle.decrypt(
+      { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: suite.nt * 8 },
+      keyMat.aesGcmKey,
+      ciphertext,
+    );
+    return new Uint8Array(ptBuf);
+  }
+  const split = ciphertext.byteLength - suite.nt;
+  const innerCt = ciphertext.subarray(0, split);
+  const gotTag = ciphertext.subarray(split);
+  const authData = buildCtrHmacAuthData(suite.nt, nonce, aad, innerCt);
+  const fullMac = new Uint8Array(await subtle.sign("HMAC", keyMat.hmacKey, authData));
+  if (!constantTimeEqual(gotTag, fullMac.subarray(0, suite.nt))) {
+    throw new Error("SFrame HMAC authentication failed");
+  }
+  const initialCounter = new Uint8Array(16);
+  initialCounter.set(nonce, 0);
+  const ptBuf = await subtle.decrypt(
+    { name: "AES-CTR", counter: initialCounter, length: 32 },
+    keyMat.aesCtrKey,
+    innerCt,
+  );
+  return new Uint8Array(ptBuf);
+}
+
+/**
+ * Low-level RFC 9605 §4.5 / §4.5.1 AEAD encrypt (exposed for Appendix C.2 official vector verification).
+ */
+export async function sframeAeadSeal(cipherSuiteId, rawKey, nonce, aad, plaintext) {
+  const subtle = requireSubtle();
+  const suite = resolveCipherSuite(cipherSuiteId);
+  const keyBytes = asUint8View(rawKey);
+  const nonceBytes = asUint8View(nonce);
+  if (keyBytes.byteLength !== suite.nk || nonceBytes.byteLength !== suite.nn) {
+    throw new RangeError("Invalid AEAD key or nonce length");
+  }
+  const keyMat = await prepareCryptoKeyMaterial(subtle, suite, keyBytes, ["encrypt"]);
+  return aeadSealWithPrepared(subtle, suite, keyMat, nonceBytes, asUint8View(aad), asUint8View(plaintext));
+}
+
+/**
+ * Low-level RFC 9605 §4.5 / §4.5.1 AEAD decrypt (exposed for Appendix C.2 official vector verification).
+ */
+export async function sframeAeadOpen(cipherSuiteId, rawKey, nonce, aad, ciphertext) {
+  const subtle = requireSubtle();
+  const suite = resolveCipherSuite(cipherSuiteId);
+  const keyBytes = asUint8View(rawKey);
+  const nonceBytes = asUint8View(nonce);
+  if (keyBytes.byteLength !== suite.nk || nonceBytes.byteLength !== suite.nn) {
+    throw new RangeError("Invalid AEAD key or nonce length");
+  }
+  const keyMat = await prepareCryptoKeyMaterial(subtle, suite, keyBytes, ["decrypt"]);
+  return aeadOpenWithPrepared(subtle, suite, keyMat, nonceBytes, asUint8View(aad), asUint8View(ciphertext));
+}
+
+function concatBytes(a, b) {
+  if (!b || b.byteLength === 0) return a;
+  const out = new Uint8Array(a.byteLength + b.byteLength);
+  out.set(a, 0);
+  out.set(b, a.byteLength);
+  return out;
+}
+
+class ReplayWindow128 {
+  constructor() {
+    this.initialized = false;
+    this.maxCtr = 0n;
+    this.bitmap = 0n;
   }
 
-  const baseKey = await crypto.subtle.importKey(
-    "raw",
-    te.encode(cleanPass),
-    "PBKDF2",
-    false,
-    ["deriveBits"],
-  );
-  const salt = te.encode(`lunacast-e2ee-v1:${roomId}`);
-  const derivedBits = await crypto.subtle.deriveBits(
-    {
-      name: "PBKDF2",
-      hash: "SHA-256",
-      salt,
-      iterations: 100_000,
-    },
-    baseKey,
-    256,
-  );
-  const derived = new Uint8Array(derivedBits);
-  const rawAesKey = derived.subarray(0, 16);
-  const keyIdByte = derived[16];
-  const fingerprintHex = toHex(derived.subarray(16, 20));
+  isDuplicateOrTooOld(ctr) {
+    if (!this.initialized) return false;
+    if (ctr > this.maxCtr) return false;
+    const delta = this.maxCtr - ctr;
+    if (delta >= REPLAY_WINDOW_SIZE) return true;
+    return ((this.bitmap >> delta) & 1n) !== 0n;
+  }
 
-  const aesKey = await crypto.subtle.importKey(
-    "raw",
-    rawAesKey,
-    { name: "AES-GCM", length: 128 },
-    false,
-    ["encrypt", "decrypt"],
+  commitAuthenticated(ctr) {
+    if (!this.initialized) {
+      this.initialized = true;
+      this.maxCtr = ctr;
+      this.bitmap = 1n;
+      return;
+    }
+    if (ctr > this.maxCtr) {
+      const shift = ctr - this.maxCtr;
+      this.bitmap = shift >= REPLAY_WINDOW_SIZE ? 1n : ((this.bitmap << shift) | 1n) & REPLAY_WINDOW_MASK;
+      this.maxCtr = ctr;
+    } else {
+      const delta = this.maxCtr - ctr;
+      if (delta < REPLAY_WINDOW_SIZE) {
+        this.bitmap |= 1n << delta;
+      }
+    }
+  }
+}
+
+/**
+ * Standard RFC 9605 `SFrameContext` enforcing send/receive KID separation (§4.4.1),
+ * monotonic outbound counters (§9.1), and race-free per-KID 128-frame anti-replay (§9.3).
+ */
+export class SFrameContext {
+  constructor(cipherSuiteId = SFRAME_SUITE_AES_128_GCM_SHA256_128, { antiReplay = true } = {}) {
+    this.suite = resolveCipherSuite(cipherSuiteId);
+    this.antiReplay = Boolean(antiReplay);
+    this._sendKeys = new Map();
+    this._recvKeys = new Map();
+    this._pendingKids = new Set();
+  }
+
+  async addSendKey(kid, baseKey) {
+    const subtle = requireSubtle();
+    const kidBig = toU64(kid, "KID");
+    if (this._sendKeys.has(kidBig) || this._recvKeys.has(kidBig) || this._pendingKids.has(kidBig)) {
+      throw new Error(`KID ${kidBig} is already registered or pending (call removeKey before rotating)`);
+    }
+    this._pendingKids.add(kidBig);
+    try {
+      const derived = await deriveSFrameKeySalt(this.suite.id, kidBig, baseKey);
+      const keyMat = await prepareCryptoKeyMaterial(subtle, this.suite, derived.sframeKey, ["encrypt"]);
+      derived.sframeSecret.fill(0);
+      derived.sframeKey.fill(0);
+      if (this._sendKeys.has(kidBig) || this._recvKeys.has(kidBig)) {
+        throw new Error(`Concurrent KID ${kidBig} registration conflict`);
+      }
+      this._sendKeys.set(kidBig, {
+        keyMat,
+        salt: derived.sframeSalt,
+        nextCtr: 0n,
+        exhausted: false,
+      });
+    } finally {
+      this._pendingKids.delete(kidBig);
+    }
+  }
+
+  async addRecvKey(kid, baseKey) {
+    const subtle = requireSubtle();
+    const kidBig = toU64(kid, "KID");
+    if (this._sendKeys.has(kidBig) || this._recvKeys.has(kidBig) || this._pendingKids.has(kidBig)) {
+      throw new Error(`KID ${kidBig} is already registered or pending (RFC 9605 §4.4.1)`);
+    }
+    this._pendingKids.add(kidBig);
+    try {
+      const derived = await deriveSFrameKeySalt(this.suite.id, kidBig, baseKey);
+      const keyMat = await prepareCryptoKeyMaterial(subtle, this.suite, derived.sframeKey, ["decrypt"]);
+      derived.sframeSecret.fill(0);
+      derived.sframeKey.fill(0);
+      if (this._sendKeys.has(kidBig) || this._recvKeys.has(kidBig)) {
+        throw new Error(`Concurrent KID ${kidBig} registration conflict`);
+      }
+      this._recvKeys.set(kidBig, {
+        keyMat,
+        salt: derived.sframeSalt,
+        replay: new ReplayWindow128(),
+      });
+    } finally {
+      this._pendingKids.delete(kidBig);
+    }
+  }
+
+  removeKey(kid) {
+    const kidBig = toU64(kid, "KID");
+    this._sendKeys.delete(kidBig);
+    this._recvKeys.delete(kidBig);
+  }
+
+  async protect(kid, plaintext, metadata = new Uint8Array(0), explicitCtr = undefined) {
+    const subtle = requireSubtle();
+    const kidBig = toU64(kid, "KID");
+    const entry = this._sendKeys.get(kidBig);
+    if (!entry) throw new Error(`Missing SFrame send key for KID ${kidBig}`);
+    let ctr;
+    if (explicitCtr !== undefined) {
+      ctr = toU64(explicitCtr, "CTR");
+      if (entry.exhausted || ctr < entry.nextCtr) {
+        throw new Error("SFrame counter reuse or exhaustion rejected");
+      }
+    } else {
+      if (entry.exhausted) throw new Error("SFrame counter exhausted");
+      ctr = entry.nextCtr;
+    }
+    if (ctr === MAX_U64) {
+      entry.exhausted = true;
+    } else {
+      entry.nextCtr = ctr + 1n;
+    }
+
+    const header = encodeSFrameHeader(kidBig, ctr);
+    const nonce = formSFrameNonce(entry.salt, ctr);
+    const metaBytes = metadata ? asUint8View(metadata) : new Uint8Array(0);
+    const aad = concatBytes(header, metaBytes);
+    const ct = await aeadSealWithPrepared(subtle, this.suite, entry.keyMat, nonce, aad, asUint8View(plaintext));
+    return concatBytes(header, ct);
+  }
+
+  async unprotect(sframeCiphertext, metadata = new Uint8Array(0)) {
+    const subtle = requireSubtle();
+    const wire = asUint8View(sframeCiphertext);
+    const { kid, ctr, headerBytes, byteLength } = decodeSFrameHeader(wire, { strictCanonical: true });
+    const entry = this._recvKeys.get(kid);
+    if (!entry) throw new Error(`Missing SFrame receive key for KID ${kid}`);
+    if (this.antiReplay && entry.replay.isDuplicateOrTooOld(ctr)) {
+      throw new Error(`SFrame replay detected (KID=${kid}, CTR=${ctr})`);
+    }
+    const nonce = formSFrameNonce(entry.salt, ctr);
+    const metaBytes = metadata ? asUint8View(metadata) : new Uint8Array(0);
+    const aad = concatBytes(headerBytes, metaBytes);
+    const body = wire.subarray(byteLength);
+    const plaintext = await aeadOpenWithPrepared(subtle, this.suite, entry.keyMat, nonce, aad, body);
+    if (this.antiReplay) {
+      if (entry.replay.isDuplicateOrTooOld(ctr)) {
+        plaintext.fill(0);
+        throw new Error(`SFrame replay detected across concurrent unprotect (KID=${kid}, CTR=${ctr})`);
+      }
+      entry.replay.commitAuthenticated(ctr);
+    }
+    return { kid, ctr, plaintext };
+  }
+}
+
+/**
+ * Build the canonical length-prefixed binary `metadata` passed to RFC 9605 §4.4 `aad = header || metadata`.
+ */
+export function buildFrameMetadata(roomId, publisherUid, kind, groupId, objectId, isKeyframe) {
+  const r = te.encode(String(roomId));
+  const u = te.encode(String(publisherUid));
+  const k = te.encode(String(kind));
+  const out = new Uint8Array(
+    FRAME_META_MAGIC.byteLength + 12 + r.byteLength + u.byteLength + k.byteLength + 17,
   );
-  // Scrub intermediate raw key bytes in JS typed-array memory immediately after import.
-  derived.fill(0);
+  let off = 0;
+  out.set(FRAME_META_MAGIC, off);
+  off += FRAME_META_MAGIC.byteLength;
+  off = writeLp32Bytes(out, off, r);
+  off = writeLp32Bytes(out, off, u);
+  off = writeLp32Bytes(out, off, k);
+  writeBeUint(out, off, toU64(groupId, "groupId"), 8);
+  off += 8;
+  writeBeUint(out, off, toU64(objectId, "objectId"), 8);
+  off += 8;
+  out[off] = isKeyframe ? 1 : 0;
+  return out;
+}
+
+/**
+ * Derive a room-bound non-extractable RFC 9605 SFrame media encryption context from `passphrase`.
+ * Bit-for-bit interoperable with MoonBit `RoomSFrameKeyring::from_passphrase`.
+ */
+export async function createRoomE2eeContext(
+  roomId,
+  passphrase,
+  { cipherSuite = SFRAME_SUITE_AES_128_GCM_SHA256_128, antiReplay = true } = {},
+) {
+  const cleanPass = typeof passphrase === "string" ? passphrase : "";
+  if (!cleanPass) return null;
+  if (typeof roomId !== "string" || roomId.length === 0) {
+    throw new TypeError("roomId must be a non-empty string when creating SFrame E2EE context");
+  }
+  const subtle = requireSubtle();
+  const suite = resolveCipherSuite(cipherSuite);
+  const roomIdBytes = te.encode(roomId);
+
+  const pbkdfKey = await subtle.importKey("raw", te.encode(cleanPass), "PBKDF2", false, ["deriveBits"]);
+  const salt = te.encode(`lunacast-sframe-v1:${roomId}`);
+  const epochSecret = new Uint8Array(
+    await subtle.deriveBits(
+      { name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITERATIONS },
+      pbkdfKey,
+      256,
+    ),
+  );
+  const roomPrkBytes = await hkdfExtractPrk(subtle, suite.hash, suite.nh, epochSecret);
+  epochSecret.fill(0);
+  const roomPrkKey = await importPrkHmacKey(subtle, suite.hash, roomPrkBytes);
+  roomPrkBytes.fill(0);
+
+  const fpBytes = await hkdfExpandFromPrkKey(subtle, roomPrkKey, suite.nh, LABEL_ROOM_FP, 4);
+  const fingerprintHex = toHex(fpBytes);
+
+  const usedSendStreamIds = new Set();
+  const usedLocalRawKids = new Set();
+  // Map<publisherUid, Map<"kind#kid", { keyMat, salt, replay }>>
+  const publisherRecvBuckets = new Map();
+  // Map<publisherUid, { windowStartMs, failCount }> for cold-path random-KID flood throttling
+  const coldFailLimiter = new Map();
+
+  async function deriveStreamBaseKey(publisherUid, kind, kidBig) {
+    const uidBytes = te.encode(String(publisherUid));
+    const kindBytes = te.encode(String(kind));
+    const info = new Uint8Array(
+      LABEL_ROOM_BASEKEY.byteLength + 20 + roomIdBytes.byteLength + uidBytes.byteLength + kindBytes.byteLength,
+    );
+    let off = 0;
+    info.set(LABEL_ROOM_BASEKEY, off);
+    off += LABEL_ROOM_BASEKEY.byteLength;
+    off = writeLp32Bytes(info, off, roomIdBytes);
+    off = writeLp32Bytes(info, off, uidBytes);
+    off = writeLp32Bytes(info, off, kindBytes);
+    writeBeUint(info, off, kidBig, 8);
+    return new Uint8Array(await hkdfExpandFromPrkKey(subtle, roomPrkKey, suite.nh, info, suite.nk));
+  }
+
+  function allocateFreshStreamKid() {
+    const rand = new Uint8Array(4);
+    for (;;) {
+      globalThis.crypto.getRandomValues(rand);
+      const timeHi = BigInt(Date.now() >>> 0);
+      const randLo =
+        (BigInt(rand[0]) << 24n) |
+        (BigInt(rand[1]) << 16n) |
+        (BigInt(rand[2]) << 8n) |
+        BigInt(rand[3]);
+      let kid = (timeHi << 32n) | randLo;
+      if (kid === 0n) kid = 1n;
+      if (!usedLocalRawKids.has(kid)) {
+        usedLocalRawKids.add(kid);
+        return kid;
+      }
+    }
+  }
+
+  function checkColdPathRateLimit(publisherUid) {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const st = coldFailLimiter.get(publisherUid);
+    if (st && now - st.windowStartMs < COLD_FAIL_WINDOW_MS && st.failCount >= COLD_FAIL_BURST_CAP) {
+      throw new Error(`Throttled unauthenticated SFrame KID flood from "${publisherUid}"`);
+    }
+  }
+
+  function recordColdPathFailure(publisherUid) {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const st = coldFailLimiter.get(publisherUid);
+    if (!st || now - st.windowStartMs >= COLD_FAIL_WINDOW_MS) {
+      if (coldFailLimiter.size >= 256 && !coldFailLimiter.has(publisherUid)) {
+        coldFailLimiter.delete(coldFailLimiter.keys().next().value);
+      }
+      coldFailLimiter.set(publisherUid, { windowStartMs: now, failCount: 1 });
+    } else {
+      st.failCount += 1;
+    }
+  }
+
+  async function decryptFrameWithMeta(wireBytes, publisherUid, kind, groupId, objectId, isKeyframe) {
+    const wire = asUint8View(wireBytes);
+    const { kid, ctr, headerBytes, byteLength } = decodeSFrameHeader(wire, { strictCanonical: true });
+    if (wire.byteLength < byteLength + suite.nt) {
+      throw new Error("Truncated or unencrypted media frame rejected under RFC 9605 SFrame");
+    }
+    const meta = buildFrameMetadata(roomId, publisherUid, kind, groupId, objectId, isKeyframe);
+    const aad = concatBytes(headerBytes, meta);
+    const body = wire.subarray(byteLength);
+    const streamKey = `${kind}#${kid.toString()}`;
+
+    const existingBucket = publisherRecvBuckets.get(publisherUid);
+    const cached = existingBucket ? existingBucket.get(streamKey) : undefined;
+    if (cached) {
+      if (antiReplay && cached.replay.isDuplicateOrTooOld(ctr)) {
+        throw new Error(`SFrame replay detected (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
+      }
+      const nonce = formSFrameNonce(cached.salt, ctr);
+      const plaintext = await aeadOpenWithPrepared(subtle, suite, cached.keyMat, nonce, aad, body);
+      if (antiReplay) {
+        if (cached.replay.isDuplicateOrTooOld(ctr)) {
+          plaintext.fill(0);
+          throw new Error(`SFrame replay detected across concurrent decrypt (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
+        }
+        cached.replay.commitAuthenticated(ctr);
+      }
+      existingBucket.delete(streamKey);
+      existingBucket.set(streamKey, cached);
+      return { kid, ctr, plaintext };
+    }
+
+    checkColdPathRateLimit(publisherUid);
+    const baseKey = await deriveStreamBaseKey(publisherUid, kind, kid);
+    const derived = await deriveSFrameKeySalt(suite.id, kid, baseKey);
+    baseKey.fill(0);
+    const keyMat = await prepareCryptoKeyMaterial(subtle, suite, derived.sframeKey, ["decrypt"]);
+    derived.sframeSecret.fill(0);
+    derived.sframeKey.fill(0);
+
+    const nonce = formSFrameNonce(derived.sframeSalt, ctr);
+    let plaintext;
+    try {
+      plaintext = await aeadOpenWithPrepared(subtle, suite, keyMat, nonce, aad, body);
+    } catch (err) {
+      recordColdPathFailure(publisherUid);
+      throw err;
+    }
+
+    let bucket = publisherRecvBuckets.get(publisherUid);
+    if (!bucket) {
+      if (publisherRecvBuckets.size >= MAX_VERIFIED_PUBLISHER_BUCKETS) {
+        publisherRecvBuckets.delete(publisherRecvBuckets.keys().next().value);
+      }
+      bucket = new Map();
+      publisherRecvBuckets.set(publisherUid, bucket);
+    }
+    const raced = bucket.get(streamKey);
+    if (raced) {
+      if (antiReplay) {
+        if (raced.replay.isDuplicateOrTooOld(ctr)) {
+          plaintext.fill(0);
+          throw new Error(`SFrame replay detected across cold-path race (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
+        }
+        raced.replay.commitAuthenticated(ctr);
+      }
+      return { kid, ctr, plaintext };
+    }
+    const replay = new ReplayWindow128();
+    if (antiReplay) {
+      replay.commitAuthenticated(ctr);
+    }
+    if (bucket.size >= MAX_VERIFIED_KIDS_PER_PUBLISHER) {
+      bucket.delete(bucket.keys().next().value);
+    }
+    bucket.set(streamKey, { keyMat, salt: derived.sframeSalt, replay });
+    return { kid, ctr, plaintext };
+  }
 
   return {
     roomId,
-    keyIdByte,
     fingerprintHex,
+    cipherSuiteId: suite.id,
+    cipherSuiteName: suite.name,
+    deriveStreamBaseKey: (publisherUid, kind, kid) =>
+      deriveStreamBaseKey(publisherUid, kind, toU64(kid, "KID")),
 
     /**
-     * Create a per-encoder-stream encryptor with its own fresh 32-bit CSPRNG IV prefix
-     * and monotonic 64-bit frame counter so concurrent Simulcast layers never reuse nonces.
+     * Create a per-encoder-stream RFC 9605 encryptor with its own fresh 64-bit `KID`
+     * (or caller-supplied `explicitKid` for deterministic vector testing) and monotonic `CTR` (`0, 1, 2, ...`).
      */
-    createStreamEncryptor(publisherUid, kind) {
-      const senderSalt = new Uint8Array(4);
-      crypto.getRandomValues(senderSalt);
-      let counter = 0n;
+    createStreamEncryptor(publisherUid, kind, explicitKid = undefined) {
+      if (!publisherUid || !kind) {
+        throw new TypeError("publisherUid and kind must be non-empty strings");
+      }
+      const kidBig = explicitKid !== undefined ? toU64(explicitKid, "KID") : allocateFreshStreamKid();
+      const sendId = `${publisherUid}#${kind}#${kidBig.toString()}`;
+      if (usedSendStreamIds.has(sendId)) {
+        throw new Error(`Duplicate outbound SFrame KID ${kidBig} for (${publisherUid}, ${kind})`);
+      }
+      usedSendStreamIds.add(sendId);
 
-      return async function encryptFrame(plainBytes, groupId, objectId, isKeyframe) {
-        counter += 1n;
-        const iv = new Uint8Array(12);
-        iv.set(senderSalt, 0);
-        const dv = new DataView(iv.buffer, iv.byteOffset, iv.byteLength);
-        dv.setBigUint64(4, counter, false);
+      let nextCtr = 0n;
+      let exhausted = false;
+      const readyPromise = (async () => {
+        const baseKey = await deriveStreamBaseKey(publisherUid, kind, kidBig);
+        const derived = await deriveSFrameKeySalt(suite.id, kidBig, baseKey);
+        baseKey.fill(0);
+        const keyMat = await prepareCryptoKeyMaterial(subtle, suite, derived.sframeKey, ["encrypt"]);
+        derived.sframeSecret.fill(0);
+        derived.sframeKey.fill(0);
+        return { keyMat, salt: derived.sframeSalt };
+      })();
 
-        const aad = buildFrameAad(roomId, publisherUid, kind, groupId, objectId, isKeyframe);
-        const cipherBuf = await crypto.subtle.encrypt(
-          {
-            name: "AES-GCM",
-            iv,
-            additionalData: aad,
-            tagLength: 128,
-          },
-          aesKey,
-          plainBytes,
-        );
-        const cipherBytes = new Uint8Array(cipherBuf);
-        const out = new Uint8Array(E2EE_HEADER_LEN + cipherBytes.byteLength);
-        out[0] = E2EE_MAGIC_0;
-        out[1] = E2EE_MAGIC_1;
-        out[2] = E2EE_VERSION;
-        out[3] = keyIdByte;
-        out.set(iv, 4);
-        out.set(cipherBytes, E2EE_HEADER_LEN);
-        return out;
+      const encryptFrame = async function encryptFrame(plainBytes, groupId, objectId, isKeyframe) {
+        if (exhausted) throw new Error("SFrame stream counter exhausted");
+        const ctr = nextCtr;
+        if (ctr === MAX_U64) exhausted = true;
+        else nextCtr = ctr + 1n;
+
+        const { keyMat, salt } = await readyPromise;
+        const header = encodeSFrameHeader(kidBig, ctr);
+        const nonce = formSFrameNonce(salt, ctr);
+        const meta = buildFrameMetadata(roomId, publisherUid, kind, groupId, objectId, isKeyframe);
+        const aad = concatBytes(header, meta);
+        const ct = await aeadSealWithPrepared(subtle, suite, keyMat, nonce, aad, asUint8View(plainBytes));
+        return concatBytes(header, ct);
       };
+      encryptFrame.kid = kidBig;
+      return encryptFrame;
     },
 
-    /**
-     * Authenticate and decrypt an incoming media frame. Rejects unencrypted downgrade frames,
-     * mismatched `keyIdByte`, cross-room/cross-speaker replay, or tampered keyframe metadata.
-     */
+    decryptFrameWithMeta,
+
     async decryptFrame(wireBytes, publisherUid, kind, groupId, objectId, isKeyframe) {
-      if (!isE2eeEnvelope(wireBytes)) {
-        throw new Error("unencrypted media frame rejected while E2EE is enabled");
-      }
-      if (wireBytes[3] !== keyIdByte) {
-        throw new Error(
-          `E2EE key ID mismatch (got 0x${wireBytes[3].toString(16).padStart(2, "0")}, expected 0x${keyIdByte.toString(16).padStart(2, "0")})`,
-        );
-      }
-      const iv = wireBytes.subarray(4, 16);
-      const ciphertext = wireBytes.subarray(E2EE_HEADER_LEN);
-      const aad = buildFrameAad(roomId, publisherUid, kind, groupId, objectId, isKeyframe);
-      const plainBuf = await crypto.subtle.decrypt(
-        {
-          name: "AES-GCM",
-          iv,
-          additionalData: aad,
-          tagLength: 128,
-        },
-        aesKey,
-        ciphertext,
-      );
-      return new Uint8Array(plainBuf);
+      const res = await decryptFrameWithMeta(wireBytes, publisherUid, kind, groupId, objectId, isKeyframe);
+      return res.plaintext;
     },
   };
 }

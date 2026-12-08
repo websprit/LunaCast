@@ -64,7 +64,7 @@ function encodeQmuxVarInt(v) {
 function decodeQmuxVarInt(buf, off = 0) {
   if (off >= buf.length) return null;
   const b0 = buf[off];
-  if ((b0 & 0x80) === 0) return { value: BigInt(b0), size: 1 };
+  if ((b0 & 0x80) === 0) return { value: BigInt(b0), size: 1, next: off + 1 };
   let len = 9;
   let mask = 0x00;
   if ((b0 & 0xc0) === 0x80) { len = 2; mask = 0x3f; }
@@ -77,7 +77,7 @@ function decodeQmuxVarInt(buf, off = 0) {
   if (off + len > buf.length) return null;
   let acc = BigInt(b0 & mask);
   for (let i = 1; i < len; i++) acc = (acc << 8n) | BigInt(buf[off + i]);
-  return { value: acc, size: len };
+  return { value: acc, size: len, next: off + len };
 }
 
 function concatBytes(...parts) {
@@ -540,7 +540,7 @@ export class LunaCastSession {
         if (fin) this.rxUniFast.delete(streamId);
         return;
       }
-      st = { parsed: false, buf: new Uint8Array(0), trackAlias: 0n, groupId: 0n, subgroupId: 0n, hasProps: false, prevOid: null };
+      st = { parsed: false, buf: new Uint8Array(0), trackAlias: 0n, groupId: 0n, subgroupId: 0n, firstObjMode: false, hasProps: false, prevOid: null };
       this.rxUniFast.set(streamId, st);
     }
     let off = 0;
@@ -597,6 +597,7 @@ export class LunaCastSession {
       st.trackAlias = alRes.value;
       st.groupId = gRes.value;
       st.subgroupId = sgId;
+      st.firstObjMode = mode === 1;
       st.hasProps = (t & 0x01) !== 0;
     }
     const nowUs = this._nowUs();
@@ -624,6 +625,7 @@ export class LunaCastSession {
         if (!stRes) { off = startOff; break; }
         off = stRes.next;
         const oid = st.prevOid === null ? dRes.value : st.prevOid + dRes.value + 1n;
+        if (st.prevOid === null && st.firstObjMode) st.subgroupId = oid;
         st.prevOid = oid;
         continue;
       }
@@ -631,6 +633,7 @@ export class LunaCastSession {
       const payloadView = buf.subarray(off, off + payLen);
       off += payLen;
       const oid = st.prevOid === null ? dRes.value : st.prevOid + dRes.value + 1n;
+      if (st.prevOid === null && st.firstObjMode) st.subgroupId = oid;
       st.prevOid = oid;
       const meta = this.client.scheduleLocMeta({
         trackAlias: st.trackAlias,
@@ -743,6 +746,7 @@ export class LunaCastSession {
       this.flushActions().catch(() => {});
     };
     qmux.onStreamReset = (sid, code) => {
+      this.rxUniFast.delete(sid);
       if (this.closed || !this.client) return;
       this.client.onStreamReset(sid, code);
       this.drainEvents();
@@ -942,8 +946,12 @@ export class LunaCastSession {
     if (this.closed || !this.client) return;
     const events = this.client.pollEvents();
     for (const ev of events) {
-      if (ev.type === "SubscribeAccepted" && !this.catalogStreamIds.has(ev.streamId)) {
-        this.mediaTrackAliases.add(ev.trackAlias);
+      if (ev.type === "SubscribeAccepted") {
+        if (this.catalogStreamIds.has(ev.streamId)) {
+          this.mediaTrackAliases.delete(ev.trackAlias);
+        } else {
+          this.mediaTrackAliases.add(ev.trackAlias);
+        }
       }
       this.onEvent(ev);
     }

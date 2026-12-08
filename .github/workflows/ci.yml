@@ -58,7 +58,7 @@ jobs:
         run: |
           moon fmt --check
           moon check --target native --deny-warn
-          moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+          moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
           ./scripts/build_web_wasm.sh
           moon info --target native
           git diff --exit-code -- '*.mbti'
@@ -72,7 +72,8 @@ jobs:
       - name: Run Native & Wasm-GC unit test suites
         run: |
           moon test --target native -j 2
-          moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+          moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+          node scripts/test_sframe_webcrypto.mjs
 
       - name: Run Headless Chrome WebTransport + MOQT draft-23 E2E
         run: ./scripts/interop_phase2_chrome.sh

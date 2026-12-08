@@ -630,8 +630,12 @@ async fn handle_ws_qmux_session_core(
         if item.ack_bytes > 0 {
           rt.relay.on_peer_stream_acked(peer_id, item.ack_psid, item.ack_bytes)
         }
-        // Dynamic EWMA bitrate estimation from real socket drain latency (clamped 250 kbps .. 25 Mbps).
-        if dt_us >= 2000L && wlen >= 512L {
+        // Dynamic EWMA bitrate estimation from real TCP socket backpressure (clamped 250 kbps .. 25 Mbps).
+        // Only down-adjust when real kernel send-buffer backpressure occurs (`tx_in_flight_bytes >= 32 KiB`
+        // or large >= 16 KiB slice blocked >= 4 ms) so ordinary coroutine scheduling jitter on tiny audio /
+        // P-frame writes never falsely collapses `est_bitrate_bps` on healthy LAN/loopback WS sessions!
+        if dt_us >= 4000L &&
+          (wp.tx_in_flight_bytes >= 32_768L || wlen >= 16_384L) {
           let sample_bps = wlen * 8_000_000L / dt_us
           let clamped = if sample_bps < 250_000L {
             250_000L
@@ -641,7 +645,8 @@ async fn handle_ws_qmux_session_core(
             sample_bps
           }
           wp.est_bitrate_bps = (wp.est_bitrate_bps * 3L + clamped) / 4L
-        } else if wp.tx_in_flight_bytes == 0L &&
+        } else if wp.tx_in_flight_bytes < 16_384L &&
+          dt_us < 4000L &&
           wp.est_bitrate_bps < 12_000_000L {
           wp.est_bitrate_bps = wp.est_bitrate_bps + 250_000L
         }

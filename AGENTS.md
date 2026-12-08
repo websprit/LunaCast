@@ -14,6 +14,7 @@ Top-level packages follow a strict four-layer dependency DAG enforced by [`scrip
    - `moqt/session/` — MOQT `draft-23` session state machine & Token Alias cache (`session_{state,streams,requests,auth}.mbt`)
    - `loc/` — Low Overhead Media Container (`draft-ietf-moq-loc-05`) fast metadata parser/encoder (`IMMUTABLE_PROPERTIES 0x0B`, `timestamp_us`, RFC 9626/6464)
    - `msf/` — MOQ Streaming Format (`draft-ietf-moq-msf-02`) catalog codec, GZIP (`0x78`), and `CatalogAggregator` (`msf.mbt`, `msf_wire.mbt`)
+   - `sframe/` — RFC 9605 (SFrame) & RFC 10079 media frame encryption codec, HKDF key schedule, 128-frame anti-replay, and room passphrase keyring (`header.mbt`, `crypto.mbt`, `room_keyring.mbt`)
    - `relay/` — Zero-copy `RelayEngine`, `TrackCache` (TTL + LRU), `PeerPacer`, subscription & namespace routing (`types.mbt`, `trie.mbt`, `cache_{store,query}.mbt`, `pacer_{rings,state,sched}.mbt`, `engine_{state,publish,subscribe,media,query}.mbt`)
    - `sfu/` — Sans-I/O conferencing intelligence: `ActiveSpeakerObserver`, `DynacastController`, `PeerBandwidthAllocator`, `SimulcastSwitcher`, `RoomManager` (`active_speaker.mbt`, `dynacast.mbt`, `allocator.mbt`, `switcher.mbt`, `room.mbt`)
    - `wasm_sdk/` — Cross-target Wasm-GC `foreign_library` SDK reusing `moqt` + `loc` + `msf` with 500 ppm `SlewClock`, `SharedSyncPlayhead`, and scalar browser ABI (`sync_clock.mbt`, `client{,_streams}.mbt`, `wasm_bridge.mbt` -> `web/lunacast_wasm.wasm`)
@@ -46,14 +47,14 @@ python3 scripts/check_package_boundaries.py
 python3 scripts/check_deploy_manifests.py
 make -C bpf selftest
 moon fix --target native
-moon fix --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+moon fix --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 moon fmt
 moon info --target native
 moon check --target native --deny-warn
-moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 ./scripts/build_web_wasm.sh
 moon test --target native
-moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 ./scripts/interop_phase2_chrome.sh
 ```
 

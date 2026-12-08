@@ -8,7 +8,7 @@ Zero-bundler browser client directly powered by the compiled MoonBit Wasm-GC SDK
 
 ## Pages
 
-- [`meeting.html`](./meeting.html) + [`meeting.js`](./meeting.js): Minimal closed-loop multi-party video meeting (720p/1080p Camera Simulcast, optional H.265 with H.264 fallback, Opus 48kHz audio + RFC 6464 speaking ring, dynamic 1080p screen share, mic/cam/speaker controls). Recommended entry: `./examples/04_browser_meeting_demo.sh` (keeps `admin-http` strictly on `127.0.0.1` while serving LAN HTTPS, `/ws` QMUX proxy, and same-origin `POST /api/token`; pass `--access-code=<secret>` or `--loopback-only` on shared/untrusted networks).
+- [`meeting.html`](./meeting.html) + [`meeting.js`](./meeting.js) + [`e2ee_crypto.js`](./e2ee_crypto.js): Closed-loop multi-party video meeting (720p/1080p Camera Simulcast, optional H.265 with H.264 fallback, Opus 48kHz audio + RFC 6464 speaking ring, dynamic 1080p screen share, optional zero-dependency WebCrypto **RFC 9605 (`SFrame`)** end-to-end encryption, mic/cam/speaker controls). Recommended entry: `./examples/04_browser_meeting_demo.sh` (keeps `admin-http` strictly on `127.0.0.1` while serving LAN HTTPS, `/ws` QMUX proxy, and same-origin `POST /api/token`; pass `--access-code=<secret>` or `--loopback-only` on shared/untrusted networks).
 - [`index.html`](./index.html) + [`app.js`](./app.js): Low-level Simulcast & bandwidth-cap diagnostic stage (`./examples/03_browser_simulcast_demo.sh`).
 
 ## Quick Start (Local & Multi-Machine LAN HTTPS Video Meeting)

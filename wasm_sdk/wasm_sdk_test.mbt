@@ -1011,4 +1011,19 @@ test "Round 4 regression: PublisherUpdateRequested (PAUSED + NEW_GROUP_REQUEST),
     }
   }
   assert_true(saw_ls_delta_render)
+
+  // Plan A `schedule_loc_meta` MUST report `is_keyframe == true` for Opus audio objects
+  // (`group_id > 0 && object_id == 0`), matching `handle_complete_object` and SFrame AAD!
+  let aud_pbuf = Buffer(capacity=24)
+  let aud_meta = @loc.LocFastMeta::build(
+    timescale=1_000_000UL,
+    timestamp=120_020_000UL,
+    audio_level=b'\x25',
+  )
+  @loc.encode_loc_properties(aud_pbuf, aud_meta)
+  let aud_sched = cli
+    .schedule_loc_meta(41UL, 2UL, 0UL, 0UL, aud_pbuf.to_bytes()[:], 20_020_000L)
+    .unwrap()
+  assert_true(aud_sched.is_keyframe)
+  assert_eq(aud_sched.audio_level_dbov, Some(b'\x25'))
 }

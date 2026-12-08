@@ -40,6 +40,7 @@ SANS_IO_PACKAGES = {
     "loc",
     "msf",
     "relay",
+    "sframe",
     "sfu",
     "wasm_sdk",
 }
@@ -63,6 +64,7 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
     "loc": {"moqt/wire"},
     "msf": {"moqt/wire"},
     "relay": {"loc", "moqt/wire"},
+    "sframe": set(),
     "sfu": {"loc", "moqt/wire", "msf", "relay"},
     "wasm_sdk": {"loc", "moqt/session", "moqt/wire", "msf"},
     # Layer 2 — Native transport, directory, cascade & server runtime

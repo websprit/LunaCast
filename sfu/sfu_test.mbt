@@ -638,3 +638,66 @@ test "SFU RoomManager isolates H.264/H.265 altGroups, preserves monotonic catalo
     is Some(_),
   )
 }
+
+///|
+test "SFU RoomManager auto-registers RFC 9605 SFrame tracks with MSF encryptionScheme and isolated altGroup" {
+  let rm = @sfu.RoomManager::new()
+  let caps = @sfu.ParticipantCapabilities::standard()
+  assert_true(@sfu.is_sframe_track_name("video-720p-sframe"))
+  assert_true(@sfu.is_sframe_track_name("audio_sframe"))
+  assert_false(@sfu.is_sframe_track_name("video-720p"))
+
+  // Register both cleartext and SFrame Simulcast renditions -> altGroups MUST stay isolated (1 vs 101)!
+  assert_true(
+    rm.auto_register_published_track("e2ee", "alice", "video-720p", caps, 10UL)
+    is Some(_),
+  )
+  assert_true(
+    rm.auto_register_published_track(
+      "e2ee", "alice", "video-360p-sframe", caps, 20UL,
+    )
+    is Some(_),
+  )
+  assert_true(
+    rm.auto_register_published_track(
+      "e2ee", "alice", "video-720p-sframe", caps, 30UL,
+    )
+    is Some(_),
+  )
+  let upd = match
+    rm.auto_register_published_track(
+      "e2ee", "alice", "audio-sframe", caps, 40UL,
+    ) {
+    Some(u) => u
+    None => fail("expected SFrame audio catalog update")
+  }
+  let doc = try! @msf.decode_catalog_bytes(upd.snapshot_json[:])
+  match doc {
+    Independent(cat) => {
+      let mut sframe_count = 0
+      for tr in cat.tracks() {
+        if @sfu.is_sframe_track_name(tr.name()) {
+          assert_eq(tr.get_string("encryptionScheme"), Some("sframe"))
+          assert_eq(
+            tr.get_string("cipherSuite"),
+            Some("AES_128_GCM_SHA256_128"),
+          )
+          sframe_count = sframe_count + 1
+        } else {
+          assert_eq(tr.get_string("encryptionScheme"), None)
+        }
+      }
+      assert_eq(sframe_count, 3)
+    }
+    Delta(_) => fail("expected independent snapshot")
+  }
+  match rm.resolve_alt_group_layers("e2ee", "alice", "video-720p-sframe") {
+    Some((ag, layers)) => {
+      assert_true(ag.has_suffix("#alt101"))
+      assert_eq(layers.length(), 2)
+      assert_eq(layers[0].layer_id, "video-360p-sframe")
+      assert_eq(layers[1].layer_id, "video-720p-sframe")
+    }
+    None => fail("expected isolated SFrame altGroup=101 layers")
+  }
+}

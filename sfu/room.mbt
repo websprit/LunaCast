@@ -660,15 +660,28 @@ pub fn RoomManager::list_rooms_json(self : RoomManager) -> Json {
 }
 
 ///|
+/// Return `true` when `track_name` declares RFC 9605 SFrame media payload protection (`*-sframe`).
+pub fn is_sframe_track_name(track_name : String) -> Bool {
+  let low = track_name.to_lower()
+  low == "sframe" || low.has_suffix("-sframe") || low.has_suffix("_sframe")
+}
+
+///|
 /// Infer `(bitrate_bps, width, height, alt_group_id)` from a standard video track name convention
 /// (`video-180p` / `video-360p` / `video-720p` / `video-1080p` / `video_low` / `video_mid` / `video_high`).
 pub fn infer_simulcast_video_profile(
   track_name : String,
 ) -> (Int64, Int64, Int64, Int64) {
-  let low = track_name.to_lower()
+  let raw_low = track_name.to_lower()
+  let is_sframe = is_sframe_track_name(raw_low)
+  let low = if raw_low.has_suffix("-sframe") || raw_low.has_suffix("_sframe") {
+    raw_low[0:raw_low.length() - 7].to_owned()
+  } else {
+    raw_low
+  }
   let is_hevc = codec_family_tag(low) == "hevc"
   let is_scr = classify_track_source_role(low) == "screen"
-  let alt_id = if is_scr {
+  let base_alt_id = if is_scr {
     if is_hevc {
       12L
     } else {
@@ -679,6 +692,7 @@ pub fn infer_simulcast_video_profile(
   } else {
     1L
   }
+  let alt_id = if is_sframe { base_alt_id + 100L } else { base_alt_id }
   if low.contains("180") ||
     low.contains("low") ||
     low.has_suffix("-q") ||
@@ -731,6 +745,17 @@ pub fn RoomManager::auto_register_published_track(
   }
   let ns_str = "room/\{room_id}/\{uid}"
   let low = track_name.to_lower()
+  let is_sframe = is_sframe_track_name(low)
+  let enc_scheme : String? = if is_sframe {
+    Some(@msf.msf_encryption_sframe)
+  } else {
+    None
+  }
+  let enc_suite : String? = if is_sframe {
+    Some("AES_128_GCM_SHA256_128")
+  } else {
+    None
+  }
   let is_audio = classify_track_source_role(low) == "microphone"
   let new_mt = if is_audio {
     let is_stereo = low.contains("stereo") || low.contains("2ch")
@@ -742,6 +767,8 @@ pub fn RoomManager::auto_register_published_track(
       channel_config=if is_stereo { "2" } else { "1" },
       track_ns=ns_str,
       render_group=1L,
+      encryption_scheme?=enc_scheme,
+      cipher_suite?=enc_suite,
     ) catch {
       _ => return None
     }
@@ -764,6 +791,8 @@ pub fn RoomManager::auto_register_published_track(
       height=h,
       render_group=1L,
       alt_group=alt_id,
+      encryption_scheme?=enc_scheme,
+      cipher_suite?=enc_suite,
     ) catch {
       _ => return None
     }
@@ -825,6 +854,9 @@ pub fn RoomManager::resolve_alt_group_layers(
   }
   let mut target_alt : Int64? = None
   let mut target_family = codec_family_tag(track_name)
+  let mut target_enc_scheme : String? = None
+  let mut target_cipher_suite : String? = None
+  let target_is_sframe = is_sframe_track_name(track_name)
   for tr in part.tracks {
     if tr.name() == track_name {
       if tr.get_number("altGroup") is Some(ag_num) {
@@ -833,6 +865,8 @@ pub fn RoomManager::resolve_alt_group_layers(
       if tr.get_string("codec") is Some(c) {
         target_family = codec_family_tag(c)
       }
+      target_enc_scheme = tr.get_string("encryptionScheme")
+      target_cipher_suite = tr.get_string("cipherSuite")
       break
     }
   }
@@ -844,7 +878,10 @@ pub fn RoomManager::resolve_alt_group_layers(
         Some(c) => codec_family_tag(c)
         None => codec_family_tag(tr.name())
       }
-      if cand_family != target_family {
+      if cand_family != target_family ||
+        is_sframe_track_name(tr.name()) != target_is_sframe ||
+        tr.get_string("encryptionScheme") != target_enc_scheme ||
+        tr.get_string("cipherSuite") != target_cipher_suite {
         continue
       }
       guard (Some(tr.to_wire_track(default_ns)) catch { _ => None }) is Some(ft) else {

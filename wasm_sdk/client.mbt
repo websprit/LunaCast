@@ -779,7 +779,7 @@ pub fn LunaClient::schedule_loc_meta(
   let is_keyframe = if meta.has_video_marking() {
     meta.is_independent()
   } else {
-    object_id == 0UL && !is_audio
+    group_id > 0UL && object_id == 0UL
   }
   let media_ts_us = match meta.timestamp_us() {
     Some(t) =>

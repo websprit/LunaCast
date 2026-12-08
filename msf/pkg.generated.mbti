@@ -30,6 +30,8 @@ pub let msf_compression_gzip : UInt64
 
 pub let msf_compression_none : UInt64
 
+pub let msf_encryption_sframe : String
+
 pub let msf_packaging_loc : String
 
 pub let msf_prop_compression : UInt64
@@ -92,7 +94,7 @@ pub(all) struct MsfDelta {
 pub struct MsfTrack {
   // private fields
 }
-pub fn MsfTrack::audio(String, codec~ : String, bitrate~ : Int64, samplerate~ : Int64, channel_config~ : String, track_ns? : String, render_group? : Int64, target_latency_ms? : Int64, is_live? : Bool) -> Self raise MsfError
+pub fn MsfTrack::audio(String, codec~ : String, bitrate~ : Int64, samplerate~ : Int64, channel_config~ : String, track_ns? : String, render_group? : Int64, target_latency_ms? : Int64, encryption_scheme? : String, cipher_suite? : String, is_live? : Bool) -> Self raise MsfError
 pub fn MsfTrack::fields(Self) -> Map[String, @json.Json]
 pub fn MsfTrack::from_fields(Map[String, @json.Json]) -> Self raise MsfError
 pub fn MsfTrack::get_number(Self, String) -> Double?
@@ -102,7 +104,7 @@ pub fn MsfTrack::name(Self) -> String
 pub fn MsfTrack::to_wire_track(Self, @wire.TrackNamespace) -> @wire.FullTrackName raise MsfError
 pub fn MsfTrack::track_ns(Self) -> String?
 pub fn MsfTrack::track_ref(Self) -> TrackRef
-pub fn MsfTrack::video(String, codec~ : String, bitrate~ : Int64, framerate~ : Double, track_ns? : String, width? : Int64, height? : Int64, render_group? : Int64, alt_group? : Int64, target_latency_ms? : Int64, is_live? : Bool) -> Self raise MsfError
+pub fn MsfTrack::video(String, codec~ : String, bitrate~ : Int64, framerate~ : Double, track_ns? : String, width? : Int64, height? : Int64, render_group? : Int64, alt_group? : Int64, target_latency_ms? : Int64, encryption_scheme? : String, cipher_suite? : String, is_live? : Bool) -> Self raise MsfError
 
 #derive(Eq, @debug.Debug)
 pub(all) struct TrackRef {

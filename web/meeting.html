@@ -126,6 +126,12 @@
       font-size: 12px;
       color: var(--muted);
     }
+    .field-hint {
+      font-size: 11px;
+      line-height: 1.35;
+      color: var(--muted);
+      opacity: 0.82;
+    }
     .password-wrap {
       display: flex;
       align-items: stretch;
@@ -453,18 +459,20 @@
             <input id="uidInput" name="uid" value="" required pattern="[A-Za-z0-9_-]{1,32}" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" />
           </div>
           <div id="accessCodeField" class="field" hidden>
-            <label for="accessCodeInput">Room Access Code</label>
+            <label for="accessCodeInput">Server Access Code</label>
             <div class="password-wrap">
-              <input id="accessCodeInput" name="accessCode" type="password" autocomplete="current-password" placeholder="Required by server" enterkeyhint="done" />
-              <button id="btnToggleAccessCode" type="button" class="password-toggle" aria-pressed="false" aria-label="Show access code">Show</button>
+              <input id="accessCodeInput" name="accessCode" type="password" autocomplete="current-password" placeholder="Set by portal server" aria-describedby="accessCodeHint" enterkeyhint="done" />
+              <button id="btnToggleAccessCode" type="button" class="password-toggle" aria-pressed="false" aria-label="Show server access code">Show</button>
             </div>
+            <small id="accessCodeHint" class="field-hint">Set by portal server (not user-chosen; see startup log or <code>LUNACAST_MEETING_ACCESS_CODE</code>).</small>
           </div>
           <div class="field">
-            <label for="e2eeKeyInput">E2EE Media Key (Optional, never leaves browser)</label>
+            <label for="e2eeKeyInput">E2EE Media Key (Optional)</label>
             <div class="password-wrap">
-              <input id="e2eeKeyInput" name="e2eeKey" type="password" autocomplete="off" placeholder="Off (SFU sees cleartext)" enterkeyhint="done" />
+              <input id="e2eeKeyInput" name="e2eeKey" type="password" autocomplete="off" placeholder="Off (SFU sees cleartext)" aria-describedby="e2eeKeyHint" enterkeyhint="done" />
               <button id="btnToggleE2eeKey" type="button" class="password-toggle" aria-pressed="false" aria-label="Show E2EE media key">Show</button>
             </div>
+            <small id="e2eeKeyHint" class="field-hint">User-chosen shared passphrase (RFC 9605 SFrame E2EE; same key decrypts AV, never sent to server).</small>
           </div>
         </div>
 

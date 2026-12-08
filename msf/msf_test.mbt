@@ -451,3 +451,46 @@ test "MSF GZIP compression (0x78), scoped parentNamespace, and strict schema val
     @msf.msf_compression_gzip,
   )
 }
+
+///|
+test "SFrame encryptionScheme tracks serialize and enforce cipherSuite presence" {
+  let vt = @msf.MsfTrack::video(
+    "video-720p-sframe",
+    codec="avc1.42001f",
+    bitrate=1_200_000L,
+    framerate=24.0,
+    track_ns="room/r1/alice",
+    width=1280L,
+    height=720L,
+    alt_group=101L,
+    encryption_scheme=@msf.msf_encryption_sframe,
+    cipher_suite="AES_128_GCM_SHA256_128",
+  )
+  let at = @msf.MsfTrack::audio(
+    "audio-sframe",
+    codec="opus",
+    bitrate=48_000L,
+    samplerate=48_000L,
+    channel_config="1",
+    track_ns="room/r1/alice",
+    encryption_scheme=@msf.msf_encryption_sframe,
+    cipher_suite="AES_128_GCM_SHA256_128",
+  )
+  let cat = @msf.MsfCatalog::new([vt, at])
+  let encoded = @msf.encode_catalog(cat)
+  assert_true(encoded.contains("\"encryptionScheme\":\"sframe\""))
+  assert_true(encoded.contains("\"cipherSuite\":\"AES_128_GCM_SHA256_128\""))
+  assert_eq(independent(encoded), cat)
+
+  // Missing or empty cipherSuite when encryptionScheme is "sframe" MUST fail validation.
+  assert_true(
+    expect_invalid(
+      "{\"version\":\"draft-02\",\"tracks\":[{\"name\":\"audio-sframe\",\"packaging\":\"loc\",\"isLive\":true,\"role\":\"audio\",\"codec\":\"opus\",\"bitrate\":48000,\"samplerate\":48000,\"channelConfig\":\"1\",\"encryptionScheme\":\"sframe\"}]}",
+    ),
+  )
+  assert_true(
+    expect_invalid(
+      "{\"version\":\"draft-02\",\"tracks\":[{\"name\":\"audio-sframe\",\"packaging\":\"loc\",\"isLive\":true,\"role\":\"audio\",\"codec\":\"opus\",\"bitrate\":48000,\"samplerate\":48000,\"channelConfig\":\"1\",\"encryptionScheme\":\"sframe\",\"cipherSuite\":\"   \"}]}",
+    ),
+  )
+}

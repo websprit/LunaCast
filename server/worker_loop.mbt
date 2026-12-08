@@ -74,6 +74,27 @@ pub async fn WorkerRuntime::run(
     ..base_qcfg,
     alpn: ["moqt-23", "h3"],
     reuse_port_lb: use_ebpf_reuseport,
+    initial_max_data_bytes: if base_qcfg.initial_max_data_bytes < 4_194_304UL {
+      4_194_304UL
+    } else {
+      base_qcfg.initial_max_data_bytes
+    },
+    initial_max_stream_data_bytes: if base_qcfg.initial_max_stream_data_bytes <
+      262_144UL {
+      262_144UL
+    } else {
+      base_qcfg.initial_max_stream_data_bytes
+    },
+    streams_bidi: if base_qcfg.streams_bidi < 64UL {
+      64UL
+    } else {
+      base_qcfg.streams_bidi
+    },
+    streams_uni: if base_qcfg.streams_uni < 128UL {
+      128UL
+    } else {
+      base_qcfg.streams_uni
+    },
     proxy_return_addr: proxy_ret_opt,
     proxy_auth_key: if proxy_ret_opt is Some(_) {
       proxy_auth_key

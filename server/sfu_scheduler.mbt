@@ -37,8 +37,8 @@ fn parse_room_participant_ns(ns : @wire.TrackNamespace) -> (String, String)? {
 
 ///|
 fn is_audio_track_name(name : Bytes) -> Bool {
-  let s = (@cluster.decode_utf8_strict(name[:]) catch { _ => "" }).to_lower()
-  s == "audio" || s == "mic" || s == "microphone" || s.has_prefix("audio")
+  let s = @cluster.decode_utf8_strict(name[:]) catch { _ => return false }
+  @sfu.classify_track_source_role(s) == "microphone"
 }
 
 ///|
@@ -97,6 +97,9 @@ fn WorkerRuntime::resolve_alt_group_from_cached_catalog(
   let target_ns_str = "room/\{room_id}/\{uid}"
   let mut matched_alt : Int64? = None
   let mut target_family = @sfu.codec_family_tag(tname)
+  let mut target_enc_scheme : String? = None
+  let mut target_cipher_suite : String? = None
+  let target_is_sframe = @sfu.is_sframe_track_name(tname)
   for tr in cat.tracks() {
     if tr.track_ns() == Some(target_ns_str) && tr.name() == tname {
       if tr.get_number("altGroup") is Some(ag_num) {
@@ -105,6 +108,8 @@ fn WorkerRuntime::resolve_alt_group_from_cached_catalog(
       if tr.get_string("codec") is Some(c) {
         target_family = @sfu.codec_family_tag(c)
       }
+      target_enc_scheme = tr.get_string("encryptionScheme")
+      target_cipher_suite = tr.get_string("cipherSuite")
       break
     }
   }
@@ -121,7 +126,10 @@ fn WorkerRuntime::resolve_alt_group_from_cached_catalog(
         Some(c) => @sfu.codec_family_tag(c)
         None => @sfu.codec_family_tag(tr.name())
       }
-      if cand_family != target_family {
+      if cand_family != target_family ||
+        @sfu.is_sframe_track_name(tr.name()) != target_is_sframe ||
+        tr.get_string("encryptionScheme") != target_enc_scheme ||
+        tr.get_string("cipherSuite") != target_cipher_suite {
         continue
       }
       let tr_wire = tr.to_wire_track(ns_wire) catch { _ => continue }
@@ -188,7 +196,8 @@ fn WorkerRuntime::resolve_simulcast_demand_layers(
       let sname = @cluster.decode_utf8_strict(sib.name[:]) catch {
         _ => continue
       }
-      if @sfu.codec_family_tag(sname) != @sfu.codec_family_tag(tname) {
+      if @sfu.codec_family_tag(sname) != @sfu.codec_family_tag(tname) ||
+        @sfu.is_sframe_track_name(sname) != @sfu.is_sframe_track_name(tname) {
         continue
       }
       let (br, _, _, _) = @sfu.infer_simulcast_video_profile(sname)

@@ -6,7 +6,7 @@
 
 > **项目状态：`v0.1.0` — Phase 0–7 全部完成**
 >
-> 全仓 21 个模块包（10 个跨目标 Sans-I/O 核心包 + 11 个 Native 运行时/集群/基准测试包）、与 `meetecho/imquic` 及无头 Google Chrome 的双跨栈互操作、实时接线的 SFU 四大控制器（零解密 LOC 活跃发言人检测、MOQT 原生 Dynacast、横向水注式带宽分配、关键帧门控 MSF `altGroup` 真跨轨 Simulcast 切层、房间治理与防 SSRF 签名 Webhook）、零宿主导入 `wasm-gc` 浏览器 SDK（`web/lunacast_wasm.wasm`）以及经结构与契约校验的 Kubernetes / systemd 部署清单均已完成实现。
+> 全仓 22 个模块包（11 个跨目标 Sans-I/O 核心包 + 11 个 Native 运行时/集群/基准测试包）、与 `meetecho/imquic` 及无头 Google Chrome 的双跨栈互操作、实时接线的 SFU 四大控制器（零解密 LOC 活跃发言人检测、MOQT 原生 Dynacast、横向水注式带宽分配、关键帧门控 MSF `altGroup` 真跨轨 Simulcast 切层、房间治理与防 SSRF 签名 Webhook）、**IETF `RFC 9605 (SFrame)` + `RFC 10079`** 端到端媒体加密（`sframe/` 与 `web/e2ee_crypto.js`）、零宿主导入 `wasm-gc` 浏览器 SDK（`web/lunacast_wasm.wasm`）以及经结构与契约校验的 Kubernetes / systemd 部署清单均已完成实现。
 
 ---
 
@@ -15,7 +15,7 @@
 - **原生面向 MoQ，摆脱传统 WebRTC 历史包袱**：传统 WebRTC SFU 背负 `SDP + ICE + DTLS + SRTP + SCTP` 五层历史复杂度；LunaCast 基于 IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**，直接将实时媒体发布/订阅统一在 **QUIC**、**WebTransport over HTTP/3**（`draft-ietf-webtrans-http3-17`）与 **WebSocket `QMUX-v1`** 多路复用降级通道之上。
 - **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 237 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
 - **零堆分配热路径与确定性低内存**：媒体转发采用 `#valtype` 栈值描述符、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传——稳态 Subgroup 转发 **`0` 次 `moonbit_malloc`**，1 推 100 扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**，在线真实 UDP QUIC 全栈常驻内存仅 **`~59.8 KiB / conn`**。
-- **端到端加密（E2EE）与零解密会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人提权、MOQT `REQUEST_UPDATE` Dynacast 启停及 `altGroup` 关键帧边界跨轨切层；网页会议客户端原生内置基于 WebCrypto `AES-128-GCM` 的媒体端到端加密（`web/e2ee_crypto.js`）。
+- **标准 `RFC 9605 (SFrame)` 端到端加密与零解密会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人提权、MOQT `REQUEST_UPDATE` Dynacast 启停及隔离 `altGroup`（`encryptionScheme: "sframe"`）关键帧边界跨轨切层；双目标 `sframe/` 核心包与零依赖浏览器 WebCrypto 栈（`web/e2ee_crypto.js`）实现比特级同构的 **IETF `RFC 9605` + `RFC 10079` SFrame** 媒体端到端加密。
 
 ---
 
@@ -128,7 +128,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 | 路径 | 职责说明 | 目标后端 |
 | --- | --- | --- |
 | `.`、`cid/`、`webtransport_h3/` | 根元信息、8B 两级加密路由 CID（`SplitMix64`）、HTTP/3 WebTransport（`draft-17` + Chrome 兼容） | Native、Wasm-GC |
-| `moqt/{wire,session}/`、`loc/`、`msf/` | MOQT `draft-23` 编解码、会话与 §8.8 Token Alias 状态机、LOC `0x0B` 元数据、MSF `draft-02` 目录与 GZIP | Native、Wasm-GC |
+| `moqt/{wire,session}/`、`loc/`、`msf/`、`sframe/` | MOQT `draft-23` 编解码、会话与 §8.8 Token Alias 状态机、LOC `0x0B` 元数据、MSF `draft-02` 目录与 GZIP、IETF `RFC 9605`/`10079` SFrame E2EE | Native、Wasm-GC |
 | `relay/` | 零拷贝 `RelayEngine`、TTL + $O(1)$ LRU `TrackCache`、两级 `PeerPacer`、原子 `altGroup` 跨轨重绑定 | Native、Wasm-GC |
 | `sfu/` | `ActiveSpeakerObserver`、`DynacastController`、横向水注 `PeerBandwidthAllocator`、`SimulcastSwitcher`、`RoomManager` | Native、Wasm-GC |
 | `wasm_sdk/` 与 `web/` | 标量 ABI `foreign_library` SDK（`LunaClient` + 500 ppm `SlewClock`）及零打包 Annex-B WebCodecs 双流会议 Demo | Wasm-GC / Browser |
@@ -161,9 +161,10 @@ python3 scripts/check_deploy_manifests.py
 make -C bpf selftest
 ./scripts/build_web_wasm.sh
 moon check --target native --deny-warn
-moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 moon test --target native
-moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf relay sfu wasm_sdk
+moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+node scripts/test_sframe_webcrypto.mjs
 ./scripts/interop_phase2_chrome.sh
 ```
 

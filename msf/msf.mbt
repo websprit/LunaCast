@@ -16,6 +16,9 @@ pub let msf_version : String = "draft-02"
 pub let msf_packaging_loc : String = "loc"
 
 ///|
+pub let msf_encryption_sframe : String = "sframe"
+
+///|
 #derive(Eq, Debug)
 pub(all) suberror MsfError {
   MsfError(String)
@@ -267,11 +270,16 @@ fn check_full_track(m : Map[String, Json]) -> Unit raise MsfError {
       "track `\{name}` sets `eventType` outside `eventtimeline` packaging",
     )
   }
-  if opt_string(m, "encryptionScheme") is Some("moq-secure-objects") &&
-    !m.contains("cipherSuite") {
-    raise MsfError(
-      "track `\{name}` requires `cipherSuite` for `moq-secure-objects`",
-    )
+  match opt_string(m, "encryptionScheme") {
+    Some("moq-secure-objects") | Some("sframe") =>
+      match opt_string(m, "cipherSuite") {
+        Some(cs) if !cs.trim().is_empty() => ()
+        _ =>
+          raise MsfError(
+            "track `\{name}` requires non-empty `cipherSuite` when `encryptionScheme` is set",
+          )
+      }
+    _ => ()
   }
   match (packaging, opt_string(m, "role")) {
     ("loc", Some("audio")) =>
@@ -396,6 +404,8 @@ pub fn MsfTrack::video(
   render_group? : Int64,
   alt_group? : Int64,
   target_latency_ms? : Int64,
+  encryption_scheme? : String,
+  cipher_suite? : String,
   is_live~ : Bool = true,
 ) -> MsfTrack raise MsfError {
   let m : Map[String, Json] = Map([])
@@ -412,6 +422,8 @@ pub fn MsfTrack::video(
   put_opt_int(m, "renderGroup", render_group)
   put_opt_int(m, "altGroup", alt_group)
   put_opt_int(m, "targetLatency", target_latency_ms)
+  put_opt_str(m, "encryptionScheme", encryption_scheme)
+  put_opt_str(m, "cipherSuite", cipher_suite)
   MsfTrack::from_fields(m)
 }
 
@@ -426,6 +438,8 @@ pub fn MsfTrack::audio(
   track_ns? : String,
   render_group? : Int64,
   target_latency_ms? : Int64,
+  encryption_scheme? : String,
+  cipher_suite? : String,
   is_live~ : Bool = true,
 ) -> MsfTrack raise MsfError {
   let m : Map[String, Json] = Map([])
@@ -440,6 +454,8 @@ pub fn MsfTrack::audio(
   m["channelConfig"] = Json::string(channel_config)
   put_opt_int(m, "renderGroup", render_group)
   put_opt_int(m, "targetLatency", target_latency_ms)
+  put_opt_str(m, "encryptionScheme", encryption_scheme)
+  put_opt_str(m, "cipherSuite", cipher_suite)
   MsfTrack::from_fields(m)
 }
 

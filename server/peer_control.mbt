@@ -868,19 +868,32 @@ fn ActivePeerConn::dispatch_moqt_events(
 }
 
 ///|
-/// Defer `sess.release(sid)` by 2 seconds (and until send buffer drains) so late in-flight
+/// Defer `sess.release(sid)` briefly (and until send buffer drains) so late in-flight
 /// peer `MAX_STREAM_DATA` / `STOP_SENDING` frames on just-closed bidi/uni streams do not
-/// trigger `STREAM_STATE_ERROR ("a frame for a stream that does not exist")` in `moonquic`.
+/// trigger `STREAM_STATE_ERROR ("a frame for a stream that does not exist")` in `moonquic`,
+/// while keeping held slots strictly below `QuicServerConfig::default().streams_uni` (`32`)
+/// so per-frame unidirectional media publishers never stall on `MAX_STREAMS_UNI` credit!
 fn ActivePeerConn::queue_release(
   self : ActivePeerConn,
   sess : @conn.Session[@socket.Addr],
   sid : UInt64,
   now_us : Int64,
 ) -> Unit {
-  self.pending_releases.push((sid, now_us + 2_000_000L))
-  if self.pending_releases.length() > 64 {
-    let (old_sid, _) = self.pending_releases.remove(0)
-    sess.release(old_sid)
+  let is_client_uni = (sid & 0x3UL) == 0x2UL
+  let hold_us = if is_client_uni { 150_000L } else { 1_000_000L }
+  self.pending_releases.push((sid, now_us + hold_us))
+  if self.pending_releases.length() > 12 {
+    let mut k = 0
+    while k < self.pending_releases.length() &&
+          self.pending_releases.length() > 12 {
+      let (old_sid, _) = self.pending_releases[k]
+      if sess.buffered(old_sid) == 0 {
+        ignore(self.pending_releases.remove(k))
+        sess.release(old_sid)
+      } else {
+        k += 1
+      }
+    }
   }
 }
 

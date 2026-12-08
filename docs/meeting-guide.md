@@ -35,7 +35,7 @@ Key capabilities:
   - Opus 48 kHz audio played through a persistent `AudioWorkletNode` ring jitter buffer (`web/audio_ring_worklet.js`) with `DynamicsCompressorNode` and RFC 6464 active-speaker halo.
   - Dynamic `1080p` screen sharing (with synthetic test-card fallback when camera/mic are absent).
   - Automatic mobile portrait camera rotation baking and dynamic portrait/landscape encoder switching.
-  - Optional **Browser Media End-to-End Encryption (E2EE)** (`web/e2ee_crypto.js`): derives a non-extractable room-bound WebCrypto `AES-128-GCM` key via `PBKDF2-HMAC-SHA256` (`100,000` iterations) with per-encoder CSPRNG IV prefixes and contextual AAD `(room, uid, kind, groupId, objectId, isKeyframe)`. The passphrase never leaves the browser, while public `LOC (0x0B)` metadata keeps SFU active-speaker ranking, Dynacast, and `altGroup` Simulcast switching intact.
+  - Optional **IETF RFC 9605 (`SFrame`) End-to-End Media Encryption (E2EE)** (`web/e2ee_crypto.js`, bit-isomorphic with the MoonBit `sframe/` package): derives a room-bound PRK via `PBKDF2-HMAC-SHA256` (`100,000` iterations), HKDF-expands per-stream `base_key`s (`AES_128_GCM_SHA256_128` by default, supporting all 8 RFC 9605 + RFC 10079 cipher suites) with canonical variable-length SFrame headers, 64-bit `KID`s, 128-frame sliding anti-replay windows, and length-prefixed contextual `metadata` AAD `(room, uid, kind, groupId, objectId, isKeyframe)`. Published `*-sframe` tracks advertise `"encryptionScheme": "sframe"` in the MSF catalog with isolated `altGroup` IDs, while public `LOC (0x0B)` properties keep SFU active-speaker ranking, Dynacast, and Simulcast switching intact without decrypting payloads.
 
 ---
 
@@ -86,27 +86,41 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
    - PC: `https://<LAN-IP>:8090/meeting.html?room=standup&uid=pc`
    - Phone: `https://<LAN-IP>:8090/meeting.html?room=standup&uid=phone`
 3. **First-time self-signed certificate prompt**: Click **Advanced → Proceed** (or Safari **Show Details → visit this website**) once on each device. HTTPS `SecureContext` is mandatory for browsers to expose Camera, Microphone, Screen Share, WebCodecs, and WebTransport on LAN IPs.
-4. Click **Join Meeting** and grant camera/microphone permissions.
+4. **Enter `Server Access Code` (required on non-loopback) & optional `E2EE Media Key`**:
+   - Copy the `auto-generated Meeting Access Code: <8-hex-chars>` printed in the portal terminal log (or the operator's `LUNACAST_MEETING_ACCESS_CODE`) into **`Server Access Code`**.
+   - Optionally enter a shared passphrase agreed among participants into **`E2EE Media Key`** (leave blank for standard cleartext SFU forwarding).
+5. Click **Join Meeting** and grant camera/microphone permissions (use a **distinct `UID`** per browser window/device).
 
-> **Default LAN Access Code & Session Identity Binding**
-> When listening on non-loopback LAN interfaces, `meeting_dev_server.py` automatically generates and prints a random 8-character **Room Access Code** by default (override via `LUNACAST_MEETING_ACCESS_CODE="my-room-secret"`, or restrict to loopback via `./examples/04_browser_meeting_demo.sh --loopback-only`). `POST /api/token` also issues an HMAC-signed `identityToken` persisted in `ParticipantIdentityLedger` to prevent UID impersonation (`409 Conflict`) and kick-evasion via mid-session UID renaming.
+### 3.3 `Server Access Code` vs. `E2EE Media Key`
 
-### 3.3 URL Query Parameters (`meeting.html`)
+The two password fields on the lobby form serve completely different roles and must not be confused:
+
+| Dimension | `Server Access Code` (Portal Token-Minting Gate) | `E2EE Media Key` (End-to-End Media Passphrase) |
+| :--- | :--- | :--- |
+| **Who sets it?** | **Set centrally by the server operator** (`LUNACAST_MEETING_ACCESS_CODE` / `--access-code`, or auto-generated as an 8-hex-char code in startup logs on non-loopback binds)<br><sub>Note: NOT a per-room password chosen by the meeting creator; arbitrary values will fail.</sub> | **Chosen privately by the participants** (any arbitrary passphrase)<br><sub>Note: The meeting organizer and peers can agree on any secret string for their room.</sub> |
+| **Required?** | **Required** by default on non-loopback LAN/K8s binds (field auto-reveals); hidden on `--loopback-only` | **Optional** (leave empty to disable E2EE) |
+| **Sent to server?** | **Yes** (sent only to `POST /api/token` to block unauthorized strangers from minting room JWTs) | **Never leaves the browser** (derives RFC 9605 `SFrame` stream keys locally via WebCrypto `PBKDF2-HMAC-SHA256` + `HKDF-SHA256`) |
+| **What happens on mismatch?** | Join fails immediately with `401 invalid or missing meeting access code` | Participant enters the room, but **0 video/audio/screen frames decode** (top-bar `E2EE: SFrame` fingerprint differs, cleartext downgrade tracks are rejected at signaling & frame layers, and `e2eeAuthFailures` increments; zero plaintext leakage) |
+
+> **Session Identity Binding (`ParticipantIdentityLedger`) & Remote K8s SFU Peering**
+> `POST /api/token` binds each browser session via an HMAC-signed `identityToken`: another tab or device attempting to claim an active `UID` in the same room receives `409 Conflict`, and a `/kick`-revoked session cannot evade revocation by renaming its `UID`. When connecting the portal to a remote K8s SFU pod, pass `--ws-url=wss://<k8s-node>:8443/ws` and `--upstream-tls-ca=<tls.crt>` to target the SFU's native TLS listener directly.
+
+### 3.4 URL Query Parameters (`meeting.html`)
 
 | Parameter | Example | Description |
 | :--- | :--- | :--- |
 | `room` | `standup` | Room ID (`[A-Za-z0-9_-]{1,32}`) |
-| `uid` | `alice` | Participant UID / display name (`[A-Za-z0-9_-]{1,32}`) |
+| `uid` | `alice` | Participant UID / display name (`[A-Za-z0-9_-]{1,32}`, must be distinct per window/device in the same room) |
 | `mode` | `auto` \| `wt` \| `ws` | Transport mode (`auto` prefers WebTransport then falls back to WS QMUX-v1) |
 | `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` | Camera Simulcast / single-layer preset |
 | `codec` | `h264` \| `h265` | Video codec preference (`h265` probes HW support and falls back to H.264) |
 | `rate` | `0` (or `500000`) | Optional receiver bitrate cap in bps (`0` = uncapped) |
 | `wt` | `https://host:4433/moq` | Dev override for WebTransport URL (auto-minted same-origin JWTs are blocked from being sent to untrusted external hosts) |
 | `admin` | `https://host:8443` | Dev override for `/certificate.sha256` & `/ws` base URL (same untrusted-host JWT exfiltration guard applies) |
-| `code` (or `#code=`) | `my-room-secret` | Pre-fill Room Access Code when required by server (stripped from the URL bar immediately via `history.replaceState`) |
-| `#e2ee` (fragment only) | `my-e2ee-passphrase` | Pre-fill client-side WebCrypto `AES-128-GCM` E2EE media key via URL fragment (stripped immediately via `history.replaceState`; never sent to HTTP server or SFU) |
+| `code` (or `#code=`) | `my-portal-code` | Pre-fill operator-configured `Server Access Code` (stripped from the URL bar immediately via `history.replaceState`) |
+| `#e2ee` (fragment only) | `my-e2ee-passphrase` | Pre-fill participant-agreed `E2EE Media Key` via URL fragment (stripped immediately via `history.replaceState`; never sent to HTTP server or SFU) |
 
-### 3.4 Built-In Smoke Test & Headless Chrome E2E
+### 3.5 Built-In Smoke Test & Headless Chrome E2E
 
 ```bash
 # Fast non-interactive HTTPS + security guard + HEAD/host-sanitization smoke check
@@ -305,6 +319,9 @@ sudo systemctl enable --now lunacast
 
 ### Common Issues
 
+- **`Failed to join meeting: invalid or missing meeting access code` (`401`)**: The portal requires its operator-configured token-minting code; it cannot be left blank or filled arbitrarily. Check the portal startup log for `auto-generated Meeting Access Code: <code>` (or the configured `LUNACAST_MEETING_ACCESS_CODE` / `--access-code`) and enter it into **`Server Access Code`**.
+- **`participant uid '...' is already claimed by another active session` (`409`)**: `ParticipantIdentityLedger` binds each active `(room, uid)` to one browser session to prevent impersonation. Enter a different `UID` (e.g. `alice`, `bob`) when joining from a second tab, incognito window, or another device.
+- **Joined with E2EE enabled, but remote video is blank / no audio**: Confirm every participant in the room entered the exact same **`E2EE Media Key`** (verify the `E2EE: SFrame` key fingerprint in the top bar matches across peers; mismatched keys or unencrypted downgrade tracks are rejected by RFC 9605 SFrame AEAD verification).
 - **Port `8080` already in use**: Start with `ADMIN_PORT=18080 ./examples/04_browser_meeting_demo.sh`.
 - **Camera / Microphone / WebCodecs disabled on LAN IP**: You opened plain `http://` instead of `https://`. Always use `https://<LAN-IP>:8090/meeting.html` and accept the certificate once.
 - **Phone cannot reach the page**: Confirm both devices are on the same Wi-Fi (guest Wi-Fi with AP isolation blocks device-to-device traffic) and macOS/Linux firewall allows `8090/tcp`, `4433/udp` (and `8443/tcp` in native WSS mode).

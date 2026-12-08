@@ -6,7 +6,7 @@
 // LAN multi-machine HTTPS (`certSha256` + same-origin `/ws` QMUX fallback), and clean leave/rejoin.
 
 import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
-import { createRoomE2eeContext, isE2eeEnvelope } from "./e2ee_crypto.js";
+import { createRoomE2eeContext, isSFrameTrack } from "./e2ee_crypto.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -150,6 +150,7 @@ let screenCancelRequested = false;
 let screenStream = null;
 let screenSynthTimer = null;
 let screenEncoder = null;
+let screenEncoderState = null;
 let screenPubStreamId = null;
 let screenForceKeyframe = false;
 let screenDynacastPaused = false;
@@ -547,6 +548,7 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
     try {
       dec.configure({
         codec: slot.codec,
+        optimizeForLatency: true,
         hardwareAcceleration: isHevc ? "prefer-hardware" : "no-preference",
       });
     } catch (e) {
@@ -569,6 +571,7 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
   slot.resetContinuity = () => {
     slot.awaitingKeyframe = true;
     slot.curTrackName = "";
+    slot.curSframeKid = null;
     slot.curGroupId = -1n;
     slot.nextObjectId = 0n;
     slot.lastKeyframeTsUs = -1n;
@@ -601,10 +604,21 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
       return;
     }
     const trName = (ev.track && ev.track.name) || "";
+    const frameKid = ev.sframeKid !== undefined ? ev.sframeKid : null;
     if (ev.isKeyframe) {
-      // Only ignore exact duplicate keyframes; accept Simulcast cutover IDRs and F5 rejoins immediately!
+      // Reject regressed `groupId` replays under the exact same authenticated SFrame `KID`!
+      if (
+        frameKid !== null &&
+        slot.curSframeKid !== null &&
+        frameKid === slot.curSframeKid &&
+        ev.groupId < slot.curGroupId
+      ) {
+        return;
+      }
+      // Only ignore exact duplicate keyframes on the same rendition KID; accept Simulcast cutover IDRs immediately!
       const isExactDupKeyframe =
         trName === slot.curTrackName &&
+        frameKid === slot.curSframeKid &&
         ev.groupId === slot.curGroupId &&
         ev.timestampUs === slot.lastKeyframeTsUs &&
         ev.payload.length === slot.lastKeyframeLen;
@@ -615,14 +629,21 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
         if (!configure()) return;
       }
       slot.curTrackName = trName;
+      slot.curSframeKid = frameKid;
       slot.curGroupId = ev.groupId;
       slot.nextObjectId = ev.objectId + 1n;
       slot.lastKeyframeTsUs = ev.timestampUs;
       slot.lastKeyframeLen = ev.payload.length;
       slot.awaitingKeyframe = false;
     } else {
-      // Enforce strict single-GOP reference chain continuity across out-of-order QUIC uni streams!
-      if (slot.awaitingKeyframe || trName !== slot.curTrackName || ev.groupId !== slot.curGroupId) {
+      // Enforce strict single-GOP + same-KID reference chain continuity so late in-flight P-frames
+      // from a previous Simulcast layer (`KID_old`) never corrupt the newly switched decoder (`KID_new`)!
+      if (
+        slot.awaitingKeyframe ||
+        trName !== slot.curTrackName ||
+        frameKid !== slot.curSframeKid ||
+        ev.groupId !== slot.curGroupId
+      ) {
         return;
       }
       if (ev.objectId !== slot.nextObjectId) {
@@ -759,6 +780,7 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
   slot.resetContinuity = () => {
     slot.lastGroupId = -1n;
     slot.lastTimestampUs = -1n;
+    slot.curSframeKid = null;
     slot.nextPlayTime = 0;
   };
 
@@ -773,13 +795,19 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
 
   slot.decode = (ev) => {
     if (slot.closed || typeof AudioDecoder === "undefined" || ev.payload.length === 0) return;
+    const frameKid = ev.sframeKid !== undefined ? ev.sframeKid : null;
     if (ev.groupId <= slot.lastGroupId) {
+      // A genuine F5 reload rotates a fresh 64-bit SFrame KID; never accept regressed `groupId` under the SAME `KID`!
+      const sameSframeStream =
+        frameKid !== null && slot.curSframeKid !== null && frameKid === slot.curSframeKid;
       const restarted =
-        (ev.groupId <= 8n && slot.lastGroupId > 16n) ||
-        (slot.lastTimestampUs >= 0n && ev.timestampUs + 2_000_000n < slot.lastTimestampUs);
+        !sameSframeStream &&
+        ((ev.groupId <= 8n && slot.lastGroupId > 16n) ||
+          (slot.lastTimestampUs >= 0n && ev.timestampUs + 2_000_000n < slot.lastTimestampUs));
       if (!restarted) return;
       slot.resetContinuity();
     }
+    slot.curSframeKid = frameKid;
     slot.lastGroupId = ev.groupId;
     slot.lastTimestampUs = ev.timestampUs;
     if (slot.needsRebuild || !slot.decoder || slot.decoder.state !== "configured") {
@@ -995,6 +1023,9 @@ async function reconcileCatalogTracks(activeSess, tracks) {
   const desired = new Map();
   const bestVideoByAlt = new Map();
   const liveNamesByAlt = new Map();
+  const nextTrackMap = new Map();
+  const wantEncrypted = activeE2eeCtx !== null;
+  const expectedSuite = activeE2eeCtx ? activeE2eeCtx.cipherSuiteName : "";
 
   for (const tr of tracks) {
     if (!tr || !tr.namespace || !tr.name || tr.namespace === selfNs) continue;
@@ -1002,6 +1033,30 @@ async function reconcileCatalogTracks(activeSess, tracks) {
     const kind = classifyTrack(tr);
     const vCodec = kind === "audio" ? null : normalizeDecoderCodec(tr.codec, tr.name);
     const aChannels = kind === "audio" && String(tr.channelConfig) === "2" ? 2 : 1;
+    const sframeEncrypted = isSFrameTrack(tr);
+    const trSuite = typeof tr.cipherSuite === "string" ? tr.cipherSuite.trim().toUpperCase() : "";
+    const tkFull = `${tr.namespace}/${tr.name}`;
+    nextTrackMap.set(tkFull, {
+      uid,
+      kind,
+      codec: vCodec,
+      channels: aChannels,
+      encrypted: sframeEncrypted,
+      cipherSuite: trSuite,
+    });
+
+    // Enforce room E2EE policy at signaling time: never subscribe to cleartext downgrade tracks
+    // when SFrame E2EE is enabled (or encrypted tracks when local E2EE is off), preventing
+    // bandwidth waste and blank screen-share stage hijacking while recording security telemetry.
+    if (sframeEncrypted !== wantEncrypted) {
+      stats.e2eeAuthFailures += 1;
+      continue;
+    }
+    if (wantEncrypted && trSuite && trSuite !== expectedSuite) {
+      stats.e2eeAuthFailures += 1;
+      continue;
+    }
+
     if (kind === "video" && tr.altGroup !== undefined && tr.altGroup !== null) {
       const agKey = `${tr.namespace}#alt${tr.altGroup}`;
       let nameSet = liveNamesByAlt.get(agKey);
@@ -1014,9 +1069,8 @@ async function reconcileCatalogTracks(activeSess, tracks) {
       if (!prev || (Number(tr.bitrate) || 0) >= (Number(prev.bitrate) || 0)) {
         bestVideoByAlt.set(agKey, tr);
       }
-      trackKeyToSubKind.set(`${tr.namespace}/${tr.name}`, { uid, kind: "video", codec: vCodec, channels: 1 });
     } else {
-      const subKey = `${tr.namespace}/${tr.name}`;
+      const subKey = tkFull;
       desired.set(subKey, {
         nsParts: tr.namespace.split("/").filter(Boolean),
         name: tr.name,
@@ -1027,8 +1081,11 @@ async function reconcileCatalogTracks(activeSess, tracks) {
         channels: aChannels,
         trackKey: subKey,
       });
-      trackKeyToSubKind.set(subKey, { uid, kind, codec: vCodec, channels: aChannels });
     }
+  }
+  trackKeyToSubKind.clear();
+  for (const [k, v] of nextTrackMap.entries()) {
+    trackKeyToSubKind.set(k, v);
   }
 
   for (const [agKey, tr] of bestVideoByAlt.entries()) {
@@ -1201,28 +1258,28 @@ function openVideoEncoder(
   tsNormalizer = null,
   onBackpressureDrop = null,
   frameEncryptor = null,
+  streamState = null,
 ) {
-  let groupId = 1n;
-  let objectId = 0n;
-  let txChain = Promise.resolve();
+  const st = streamState || { groupId: 1n, objectId: 0n, txChain: Promise.resolve(), closed: false };
   const normTs = tsNormalizer || createCaptureTimestampNormalizer();
   const enc = new VideoEncoder({
     output: (chunk) => {
-      if (session !== activeSess) return;
+      if (session !== activeSess || st.closed) return;
       const isKf = chunk.type === "key";
       if (isKf) {
-        groupId += 1n;
-        objectId = 0n;
+        st.groupId += 1n;
+        st.objectId = 0n;
       } else {
-        objectId += 1n;
+        st.objectId += 1n;
       }
-      const curGid = groupId;
-      const curOid = objectId;
+      const curGid = st.groupId;
+      const curOid = st.objectId;
       const data = new Uint8Array(chunk.byteLength);
       chunk.copyTo(data);
       const alignedTsUs = normTs(chunk.timestamp);
-      const sendPayload = (wireBytes) =>
-        activeSess
+      const sendPayload = (wireBytes) => {
+        if (session !== activeSess || st.closed) return Promise.resolve();
+        return activeSess
           .publishLocFrame({
             trackAlias: alias,
             groupId: curGid,
@@ -1243,14 +1300,16 @@ function openVideoEncoder(
             }
           })
           .catch(() => {});
+      };
 
       if (!frameEncryptor) {
         sendPayload(data);
       } else {
-        txChain = txChain
+        st.txChain = st.txChain
           .then(async () => {
-            if (session !== activeSess) return;
+            if (session !== activeSess || st.closed) return;
             const encrypted = await frameEncryptor(data, curGid, curOid, isKf);
+            if (session !== activeSess || st.closed) return;
             stats.e2eeEncryptedFrames += 1;
             await sendPayload(encrypted);
           })
@@ -1406,7 +1465,8 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     const camTsNorm = createCaptureTimestampNormalizer();
     const orderedRenditions = profile.renditions.toReversed();
     for (const r of orderedRenditions) {
-      const trName = isHevc ? `${r.name}-h265` : r.name;
+      const baseTrName = isHevc ? `${r.name}-h265` : r.name;
+      const trName = activeE2eeCtx ? `${baseTrName}-sframe` : baseTrName;
       const sid = await activeSess.publishTrack(["room", roomId, uid], trName, r.alias);
       if (sessionEpoch !== myEpoch || session !== activeSess) return;
       localPublishedStreams.push({ streamId: sid, alias: r.alias, name: trName, kind: "video" });
@@ -1419,6 +1479,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
         needsKeyframe: true,
         encodedCount: 0,
         frameEncryptor: activeE2eeCtx ? activeE2eeCtx.createStreamEncryptor(uid, "video") : null,
+        streamState: { groupId: 1n, objectId: 0n, txChain: Promise.resolve(), closed: false },
         enc: null,
       };
       item.enc = openVideoEncoder(
@@ -1436,6 +1497,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
           item.needsKeyframe = true;
         },
         item.frameEncryptor,
+        item.streamState,
       );
       localVideoEncoders.push(item);
     }
@@ -1552,6 +1614,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
                 item.needsKeyframe = true;
               },
               item.frameEncryptor,
+              item.streamState,
             );
           }
           if (
@@ -1620,7 +1683,8 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     const aTrack = localMediaStream.getAudioTracks()[0];
     const aSettings = aTrack && aTrack.getSettings ? aTrack.getSettings() : {};
     const encChannels = aSettings.channelCount === 2 ? 2 : 1;
-    const audioTrackName = encChannels === 2 ? "audio-stereo" : "audio";
+    const baseAudioName = encChannels === 2 ? "audio-stereo" : "audio";
+    const audioTrackName = activeE2eeCtx ? `${baseAudioName}-sframe` : baseAudioName;
     const audioAlias = 2n;
 
     const audioSid = await activeSess.publishTrack(["room", roomId, uid], audioTrackName, audioAlias);
@@ -1908,7 +1972,8 @@ async function startScreenShare(forceSynthetic = false) {
 
       const alias = nextPublishAlias;
       nextPublishAlias += 1n;
-      const scrTrackName = scrCodec === H265_CODEC ? "screen-h265" : "screen";
+      const baseScrName = scrCodec === H265_CODEC ? "screen-h265" : "screen";
+      const scrTrackName = activeE2eeCtx ? `${baseScrName}-sframe` : baseScrName;
       publishedSid = await activeSess.publishTrack(["room", currentRoom, currentUid], scrTrackName, alias);
 
       if (sessionEpoch !== myEpoch || screenOpSeq !== myOp || session !== activeSess || screenCancelRequested) {
@@ -1927,6 +1992,7 @@ async function startScreenShare(forceSynthetic = false) {
       screenSynthTimer = localSynTimer;
       screenPubStreamId = publishedSid;
       screenActive = true;
+      screenEncoderState = { groupId: 1n, objectId: 0n, txChain: Promise.resolve(), closed: false };
       screenEncoder = openVideoEncoder(
         activeSess,
         alias,
@@ -1942,6 +2008,7 @@ async function startScreenShare(forceSynthetic = false) {
           screenNeedsKeyframe = true;
         },
         activeE2eeCtx ? activeE2eeCtx.createStreamEncryptor(currentUid, "screen") : null,
+        screenEncoderState,
       );
 
       const tileEl = document.createElement("article");
@@ -2072,9 +2139,17 @@ async function stopScreenShare() {
     clearInterval(screenSynthTimer);
     screenSynthTimer = null;
   }
+  const drainingScreenState = screenEncoderState;
+  if (drainingScreenState) {
+    drainingScreenState.closed = true;
+  }
+  screenEncoderState = null;
   if (screenEncoder) {
     try { if (screenEncoder.state !== "closed") screenEncoder.close(); } catch {}
     screenEncoder = null;
+  }
+  if (drainingScreenState) {
+    await drainingScreenState.txChain.catch(() => {});
   }
   if (screenStream) {
     screenStream.getTracks().forEach((t) => t.stop());
@@ -2151,8 +2226,10 @@ async function cleanupCurrentSessionResources() {
   if (fallbackCamFrameTimer) { clearInterval(fallbackCamFrameTimer); fallbackCamFrameTimer = null; }
   if (synthVideoTimer) { clearInterval(synthVideoTimer); synthVideoTimer = null; }
   if (synthAudioTimer) { clearInterval(synthAudioTimer); synthAudioTimer = null; }
+  if (statsUiTimer) { clearInterval(statsUiTimer); statsUiTimer = null; }
 
   for (const item of localVideoEncoders) {
+    if (item.streamState) item.streamState.closed = true;
     try { if (item.enc && item.enc.state !== "closed") item.enc.close(); } catch {}
   }
   localVideoEncoders = [];
@@ -2175,6 +2252,7 @@ async function cleanupCurrentSessionResources() {
   for (const uid of Array.from(remoteScreens.keys())) removeRemoteScreen(uid);
   activeSubs.clear();
   trackKeyToSubKind.clear();
+  lastIdrReqMs.clear();
   pendingCatalogUpdate = null;
 
   if (session) {
@@ -2308,8 +2386,9 @@ async function joinMeeting(overrides = {}) {
     camEnabled = true;
     forceCameraKeyframe = true;
     resetStats();
-    activeE2eeCtx = e2eeKey ? await createRoomE2eeContext(room, e2eeKey) : null;
+    const nextE2eeCtx = e2eeKey ? await createRoomE2eeContext(room, e2eeKey) : null;
     if (sessionEpoch !== myEpoch) return;
+    activeE2eeCtx = nextE2eeCtx;
 
     newSess = new LunaCastSession({
       wasmUrl: "./lunacast_wasm.wasm",
@@ -2458,6 +2537,7 @@ async function joinMeeting(overrides = {}) {
             kind: classifyTrack({ name: trName }),
             codec: normalizeDecoderCodec("", trName),
             channels: trName.includes("stereo") ? 2 : 1,
+            encrypted: isSFrameTrack(trName),
           };
           if (mapped.uid === currentUid) return;
 
@@ -2472,14 +2552,28 @@ async function joinMeeting(overrides = {}) {
           const deliverFrameWithE2ee = (holder, chainKey, slot, kindName, onReady) => {
             const e2eeNow = activeE2eeCtx;
             if (!e2eeNow) {
-              if (isE2eeEnvelope(ev.payload)) {
+              if (mapped.encrypted) {
                 stats.e2eeAuthFailures += 1;
                 logThrottledE2eeWarning(
-                  `E2EE required: dropped encrypted ${kindName} frame from "${mapped.uid}" (rejoin with the room E2EE key)`,
+                  `SFrame E2EE required: dropped encrypted ${kindName} frame from "${mapped.uid}" (rejoin with the room E2EE key)`,
                 );
                 return;
               }
               onReady(ev);
+              return;
+            }
+            if (!mapped.encrypted) {
+              stats.e2eeAuthFailures += 1;
+              logThrottledE2eeWarning(
+                `SFrame E2EE downgrade rejected: dropped unencrypted ${kindName} frame from "${mapped.uid}"`,
+              );
+              return;
+            }
+            if (mapped.cipherSuite && mapped.cipherSuite !== e2eeNow.cipherSuiteName) {
+              stats.e2eeAuthFailures += 1;
+              logThrottledE2eeWarning(
+                `SFrame cipher suite mismatch from "${mapped.uid}": got ${mapped.cipherSuite}, expected ${e2eeNow.cipherSuiteName}`,
+              );
               return;
             }
             const wireCopy = new Uint8Array(ev.payload);
@@ -2488,7 +2582,7 @@ async function joinMeeting(overrides = {}) {
               .then(async () => {
                 if (session !== newSess || activeE2eeCtx !== e2eeNow) return;
                 try {
-                  const plain = await e2eeNow.decryptFrame(
+                  const decRes = await e2eeNow.decryptFrameWithMeta(
                     wireCopy,
                     mapped.uid,
                     kindName,
@@ -2497,7 +2591,7 @@ async function joinMeeting(overrides = {}) {
                     evMeta.isKeyframe,
                   );
                   stats.e2eeDecryptedFrames += 1;
-                  onReady({ ...evMeta, payload: plain });
+                  onReady({ ...evMeta, payload: decRes.plaintext, sframeKid: decRes.kid });
                 } catch (err) {
                   stats.e2eeAuthFailures += 1;
                   if (slot && typeof slot.onDroppedFrame === "function") {
@@ -2584,10 +2678,12 @@ async function joinMeeting(overrides = {}) {
     if ($("badgeE2ee")) {
       if (activeE2eeCtx) {
         $("badgeE2ee").hidden = false;
-        $("badgeE2ee").textContent = `E2EE: AES-128-GCM · ${activeE2eeCtx.fingerprintHex.slice(0, 4)}`;
+        $("badgeE2ee").textContent = `E2EE: SFrame · ${activeE2eeCtx.fingerprintHex.slice(0, 4)}`;
+        $("badgeE2ee").title = `RFC 9605 SFrame (${activeE2eeCtx.cipherSuiteName}) · Key ID ${activeE2eeCtx.fingerprintHex}`;
         $("badgeE2ee").className = "pill ok";
       } else {
         $("badgeE2ee").hidden = true;
+        $("badgeE2ee").title = "";
       }
     }
     $("badgePeers").hidden = false;
@@ -2763,6 +2859,8 @@ window.__lunacastMeeting = {
     screenActive,
     audioUsingSynthetic,
     e2eeEnabled: activeE2eeCtx !== null,
+    e2eeScheme: activeE2eeCtx ? "sframe-rfc9605" : "",
+    e2eeCipherSuite: activeE2eeCtx ? activeE2eeCtx.cipherSuiteName : "",
     e2eeFingerprint: activeE2eeCtx ? activeE2eeCtx.fingerprintHex : "",
     remoteParticipants: Array.from(remoteParticipants.keys()),
     remoteScreens: Array.from(remoteScreens.keys()),

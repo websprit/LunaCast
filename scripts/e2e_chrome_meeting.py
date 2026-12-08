@@ -520,8 +520,8 @@ def main() -> int:
         )
         eval_await(cdp, bob_sid, "window.__lunacastMeeting.leave()")
 
-        # Both participants rejoin the emptied room `standup` with WebCrypto AES-128-GCM E2EE enabled!
-        # First verify fail-closed key mismatch rejection (Bob uses wrong E2EE key -> 0 decoded frames, auth failures > 0).
+        # Both participants rejoin the emptied room `standup` with RFC 9605 SFrame E2EE enabled!
+        # 3a. Verify fail-closed key mismatch rejection (Bob uses wrong E2EE key -> 0 decoded frames, auth failures > 0).
         e2ee_secret = "lunacast-room-e2ee-passphrase-2026"
         eval_await(
             cdp,
@@ -539,19 +539,61 @@ def main() -> int:
             lambda s: (
                 s.get("joined")
                 and s.get("e2eeEnabled") is True
+                and s.get("e2eeScheme") == "sframe-rfc9605"
                 and s.get("stats", {}).get("e2eeAuthFailures", 0) >= 2
                 and s.get("stats", {}).get("decodedVideoFrames", 0) == 0
                 and s.get("stats", {}).get("decodedAudioFrames", 0) == 0
             ),
-            "Bob rejecting Alice's E2EE ciphertext under mismatched passphrase (0 frames leaked)",
+            "Bob rejecting Alice's RFC 9605 SFrame ciphertext under mismatched passphrase (0 frames leaked)",
             timeout=15.0,
         )
         print(
-            f"[PASS] E2EE Fail-Closed Key Mismatch Rejection: bob authFailures={mismatch_bob['stats']['e2eeAuthFailures']}, "
+            f"[PASS] SFrame E2EE Key Mismatch Rejection: bob authFailures={mismatch_bob['stats']['e2eeAuthFailures']}, "
             f"decV={mismatch_bob['stats']['decodedVideoFrames']}, decA={mismatch_bob['stats']['decodedAudioFrames']}"
         )
 
-        # Now Bob rejoins with the matching E2EE passphrase -> full bidirectional AES-128-GCM AV decode!
+        # 3b. Verify bidirectional cleartext downgrade protection: Bob joins WITHOUT `e2eeKey` while Alice uses SFrame.
+        #     Bob drops Alice's SFrame tracks cleanly (`e2eeAuthFailures >= 2`, 0 decoded frames), AND Alice rejects
+        #     Bob's unencrypted cleartext tracks (`e2eeAuthFailures` increments, 0 Bob frames decoded)!
+        alice_fail_before = eval_await(cdp, alice_sid, "window.__lunacastMeeting.snapshot()")["stats"]["e2eeAuthFailures"]
+        eval_await(cdp, bob_sid, "window.__lunacastMeeting.leave()")
+        eval_await(
+            cdp,
+            bob_sid,
+            f'window.__lunacastMeeting.join({{ room: "standup", uid: "bob", mode: "wt", videoMode: "720p", accessCode: "{access_code}", e2eeKey: "" }})',
+        )
+        cleartext_bob = poll_snapshot(
+            cdp,
+            bob_sid,
+            lambda s: (
+                s.get("joined")
+                and s.get("e2eeEnabled") is False
+                and s.get("stats", {}).get("e2eeAuthFailures", 0) >= 2
+                and s.get("stats", {}).get("decodedVideoFrames", 0) == 0
+                and s.get("stats", {}).get("decodedAudioFrames", 0) == 0
+            ),
+            "Unencrypted Bob dropping Alice's SFrame tracks without feeding ciphertext into WebCodecs",
+            timeout=15.0,
+        )
+        downgrade_alice = poll_snapshot(
+            cdp,
+            alice_sid,
+            lambda s: (
+                s.get("joined")
+                and s.get("e2eeEnabled") is True
+                and s.get("stats", {}).get("e2eeAuthFailures", 0) > alice_fail_before
+                and s.get("stats", {}).get("decodedVideoFrames", 0) == 0
+                and s.get("stats", {}).get("decodedAudioFrames", 0) == 0
+            ),
+            "SFrame-enabled Alice rejecting Bob's unencrypted cleartext downgrade tracks",
+            timeout=15.0,
+        )
+        print(
+            f"[PASS] SFrame Bidirectional Downgrade Rejection: bobDrop={cleartext_bob['stats']['e2eeAuthFailures']}, "
+            f"aliceReject={downgrade_alice['stats']['e2eeAuthFailures'] - alice_fail_before}"
+        )
+
+        # 3c. Now Bob rejoins with the matching E2EE passphrase -> full bidirectional RFC 9605 SFrame AV decode!
         eval_await(cdp, bob_sid, "window.__lunacastMeeting.leave()")
         eval_await(
             cdp,
@@ -564,6 +606,8 @@ def main() -> int:
             lambda s: (
                 s.get("joined")
                 and s.get("e2eeEnabled") is True
+                and s.get("e2eeScheme") == "sframe-rfc9605"
+                and s.get("e2eeCipherSuite") == "AES_128_GCM_SHA256_128"
                 and "alice" in s.get("remoteParticipants", [])
                 and s.get("stats", {}).get("e2eeEncryptedFrames", 0) >= 4
                 and s.get("stats", {}).get("e2eeDecryptedFrames", 0) >= 4
@@ -571,7 +615,7 @@ def main() -> int:
                 and s.get("stats", {}).get("decodedVideoFrames", 0) >= 2
                 and s.get("stats", {}).get("decodedAudioFrames", 0) >= 2
             ),
-            "Bob rediscovering & AES-128-GCM decrypting Alice's AV after empty-room rejoin",
+            "Bob rediscovering & RFC 9605 SFrame decrypting Alice's AV after empty-room rejoin",
             timeout=15.0,
         )
         rejoin_alice = poll_snapshot(
@@ -580,15 +624,16 @@ def main() -> int:
             lambda s: (
                 s.get("joined")
                 and s.get("e2eeEnabled") is True
+                and s.get("e2eeScheme") == "sframe-rfc9605"
                 and s.get("e2eeFingerprint") == rejoin_bob.get("e2eeFingerprint")
                 and s.get("stats", {}).get("e2eeDecryptedFrames", 0) >= 2
             ),
-            "Alice confirming matching E2EE fingerprint & decrypting Bob's AV",
+            "Alice confirming matching SFrame fingerprint & decrypting Bob's AV",
             timeout=15.0,
         )
         print(
-            f"[PASS] Empty-Room Rejoin + WebCrypto AES-128-GCM E2EE: "
-            f"kid={rejoin_bob['e2eeFingerprint']}, enc={rejoin_bob['stats']['e2eeEncryptedFrames']}, "
+            f"[PASS] Empty-Room Rejoin + RFC 9605 SFrame ({rejoin_bob['e2eeCipherSuite']}): "
+            f"fp={rejoin_bob['e2eeFingerprint']}, enc={rejoin_bob['stats']['e2eeEncryptedFrames']}, "
             f"dec={rejoin_bob['stats']['e2eeDecryptedFrames']}, decV={rejoin_bob['stats']['decodedVideoFrames']}, "
             f"aliceDec={rejoin_alice['stats']['e2eeDecryptedFrames']}"
         )
