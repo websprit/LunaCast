@@ -103,7 +103,7 @@ The two password fields on the lobby form serve completely different roles and m
 | **What happens on mismatch?** | Join fails immediately with `401 invalid or missing meeting access code` | Participant enters the room, but **0 video/audio/screen frames decode** (top-bar `E2EE: SFrame` fingerprint differs, cleartext downgrade tracks are rejected at signaling & frame layers, and `e2eeAuthFailures` increments; zero plaintext leakage) |
 
 > **Session Identity Binding (`ParticipantIdentityLedger`) & Remote K8s SFU Peering**
-> `POST /api/token` binds each browser session via an HMAC-signed `identityToken`: another tab or device attempting to claim an active `UID` in the same room receives `409 Conflict`, and a `/kick`-revoked session cannot evade revocation by renaming its `UID`. When connecting the portal to a remote K8s SFU pod, pass `--ws-url=wss://<k8s-node>:8443/ws` and `--upstream-tls-ca=<tls.crt>` to target the SFU's native TLS listener directly.
+> `POST /api/token` binds each browser session via an HMAC-signed `identityToken`: another tab or device attempting to claim an active `UID` in the same room receives `409 Conflict`, and a `/kick`-revoked session cannot evade revocation by renaming its `UID`. Room Admin `POST /rooms/<id>/participants/<uid>/kick` revocations are strictly scoped to `(room_id, uid)` (never disconnecting a same-named `UID` in other rooms) and return `503` (`cluster_synced: false`) if cluster directory replication fails. When connecting the portal to a remote K8s SFU pod, pass `--ws-url=wss://<k8s-node>:8443/ws` and `--upstream-tls-ca=<tls.crt>` to target the SFU's native TLS listener directly.
 
 ### 3.4 URL Query Parameters (`meeting.html`)
 

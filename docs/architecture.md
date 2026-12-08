@@ -247,7 +247,7 @@ flowchart TD
    - On `SIGTERM`, Worker 0 marks the node `Draining` in `ClusterDirectory` (halting new Initial traffic) and all workers emit MOQT **`GOAWAY(new_session_uri)`** plus WebTransport **`DRAIN_WEBTRANSPORT_SESSION (0x78ae)`**, surfacing `SessionDraining` events so clients can reconnect to a healthy node before closing.
 3. **Bare-Metal / Multi-VM Hybrid Meshes**:
    - Split dual advertised endpoints: `--public-uri` (`public_uri`, external client ingress URI) and `--mesh-advertise` (`mesh_advertise` / `NodeRecord.mesh_addr`, private high-speed inter-node cascading);
-   - `ClusterDirectory` (Seam 5) ships four zero-third-party-dependency adapters (`EtcdDirectory`, `RedisDirectory`, `StaticGossipDirectory` 256-bit `HMAC-SHA256`, and `StandaloneDirectory`) replicating both namespace routes and cluster-wide governance policies (Max-Semilattice `SubjectRevocation` kick generations surviving node restarts + LWW `TrackMuteRecord` including `@role:<role>` wildcards).
+   - `ClusterDirectory` (Seam 5) ships four zero-third-party-dependency adapters (`EtcdDirectory`, `RedisDirectory`, `StaticGossipDirectory` 256-bit `HMAC-SHA256`, and `StandaloneDirectory`) replicating both namespace routes and cluster-wide governance policies (room-scoped `"room/<room_id>/<uid>"` Max-Semilattice `SubjectRevocation` kick generations surviving node restarts without affecting same-named `uid`s in other rooms, surfacing `503` / `cluster_synced: false` on directory publish failure + LWW `TrackMuteRecord` including `@role:<role>` wildcards).
 
 ---
 

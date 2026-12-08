@@ -321,6 +321,124 @@ pub fn AuthVerifier::next_revocation_gen(
 }
 
 ///|
+/// Build a canonical room-scoped revocation key `"room/<room_id>/<subject>"` so kicking `uid`
+/// in one room never revokes or disconnects a same-named `uid` in another room.
+pub fn encode_room_revocation_key(room_id : String, subject : String) -> String {
+  if !room_id.is_empty() &&
+    !subject.is_empty() &&
+    !room_id.contains("/") &&
+    !subject.contains("/") {
+    "room/\{room_id}/\{subject}"
+  } else {
+    subject
+  }
+}
+
+///|
+/// Parse a canonical room-scoped revocation key `"room/<room_id>/<subject>"`.
+/// Returns `None` for legacy/global bare `subject` revocation keys.
+pub fn parse_room_revocation_key(key : String) -> (String, String)? {
+  if !key.has_prefix("room/") {
+    return None
+  }
+  let segs = split_prefix_segments(key)
+  if segs.length() != 3 || segs[0] != b"room" {
+    return None
+  }
+  let rid = @cluster.decode_utf8_strict(segs[1][:]) catch { _ => return None }
+  let uid = @cluster.decode_utf8_strict(segs[2][:]) catch { _ => return None }
+  if rid.is_empty() || uid.is_empty() {
+    None
+  } else {
+    Some((rid, uid))
+  }
+}
+
+///|
+fn extract_room_id_from_root(root : String) -> String? {
+  let segs = split_prefix_segments(root)
+  if segs.length() >= 2 && segs[0] == b"room" {
+    let rid = @cluster.decode_utf8_strict(segs[1][:]) catch { _ => return None }
+    if !rid.is_empty() && !rid.contains("/") {
+      return Some(rid)
+    }
+  }
+  None
+}
+
+///|
+fn extract_room_id_from_ns(target_ns : @wire.TrackNamespace) -> String? {
+  if target_ns.parts.length() >= 2 && target_ns.parts[0] == b"room" {
+    let rid = @cluster.decode_utf8_strict(target_ns.parts[1][:]) catch {
+      _ => return None
+    }
+    if !rid.is_empty() {
+      return Some(rid)
+    }
+  } else if target_ns.parts.length() >= 4 &&
+    target_ns.parts[0] == b"lunacast" &&
+    target_ns.parts[1] == b"v1" &&
+    target_ns.parts[2] == b"room" {
+    let rid = @cluster.decode_utf8_strict(target_ns.parts[3][:]) catch {
+      _ => return None
+    }
+    if !rid.is_empty() {
+      return Some(rid)
+    }
+  }
+  None
+}
+
+///|
+/// Return the next strictly higher generation floor for a room-scoped `(room_id, subject)`.
+pub fn AuthVerifier::next_room_revocation_gen(
+  self : AuthVerifier,
+  room_id : String,
+  subject : String,
+) -> Int64 {
+  self.next_revocation_gen(encode_room_revocation_key(room_id, subject))
+}
+
+///|
+/// Immediately revoke all tokens for `subject` in `room_id` whose `gen < min_generation`.
+pub fn AuthVerifier::revoke_room_subject_below(
+  self : AuthVerifier,
+  room_id : String,
+  subject : String,
+  min_generation : Int64,
+) -> Unit {
+  self.revoke_subject_below(
+    encode_room_revocation_key(room_id, subject),
+    min_generation,
+  )
+}
+
+///|
+/// Check whether `(subject, generation)` is revoked globally or inside `room_id`.
+pub fn AuthVerifier::is_subject_revoked(
+  self : AuthVerifier,
+  subject : String,
+  generation : Int64,
+  room_id~ : String = "",
+) -> Bool {
+  if subject.is_empty() {
+    return false
+  }
+  if self.min_gen_by_subject.get(subject) is Some(min_g) && generation < min_g {
+    return true
+  }
+  if !room_id.is_empty() {
+    let rkey = encode_room_revocation_key(room_id, subject)
+    if rkey != subject &&
+      self.min_gen_by_subject.get(rkey) is Some(rmin_g) &&
+      generation < rmin_g {
+      return true
+    }
+  }
+  false
+}
+
+///|
 /// Immediately revoke all tokens for `subject` whose `gen < min_generation` (e.g. on Room Kick).
 pub fn AuthVerifier::revoke_subject_below(
   self : AuthVerifier,
@@ -419,7 +537,8 @@ fn AuthVerifier::verify_single_jwt(
     return ExpiredToken("JWT jti revoked")
   }
   if !subject.is_empty() {
-    if self.min_gen_by_subject.get(subject) is Some(min_g) && generation < min_g {
+    let root_room = extract_room_id_from_root(root).unwrap_or("")
+    if self.is_subject_revoked(subject, generation, room_id=root_room) {
       return ExpiredToken("JWT subject generation revoked")
     }
   }
@@ -579,7 +698,17 @@ pub fn AuthVerifier::authorize(
         continue
       }
       match self.verify_single_jwt(item.1[:], now_sec) {
-        Allowed(claims) =>
+        Allowed(claims) => {
+          if extract_room_id_from_ns(target_ns) is Some(target_room) &&
+            self.is_subject_revoked(
+              claims.subject,
+              claims.generation,
+              room_id=target_room,
+            ) {
+            saw_expired = true
+            last_err = "JWT room subject generation revoked"
+            continue
+          }
           match claims_grant_namespace(claims, action, target_ns, track_name) {
             Ok(_) => return Some(claims)
             Err(deny_msg) => {
@@ -587,6 +716,7 @@ pub fn AuthVerifier::authorize(
               last_err = deny_msg
             }
           }
+        }
         ExpiredToken(msg) => {
           saw_expired = true
           last_err = msg

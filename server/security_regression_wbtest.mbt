@@ -415,3 +415,189 @@ test "Security P1: non-loopback plaintext admin/WS/etcd/redis rejected by defaul
     "media.example.com",
   )
 }
+
+///|
+test "Security P1: room-scoped kick revocation isolates same-named uid across rooms" {
+  let secret = b"room-scoped-kick-test-secret-32b!"
+  let auth = AuthVerifier::new(hs256_secret=secret, required_root="room")
+  let now_sec = 1_800_000_000L
+
+  // Mint gen=1 tokens for `alice` in `room_a` and `room_b`, plus a broad `root="room"` token.
+  let tok_a = @cluster.string_to_utf8_bytes(
+    sign_hs256_jwt(
+      build_jwt_claims(
+        subject="alice",
+        jti="jti-a-1",
+        root="room/room_a",
+        pub_prefixes=["alice"],
+        sub_prefixes=["*"],
+        generation=1L,
+        exp_sec=now_sec + 3600L,
+      ),
+      secret[:],
+    ),
+  )
+  let tok_b = @cluster.string_to_utf8_bytes(
+    sign_hs256_jwt(
+      build_jwt_claims(
+        subject="alice",
+        jti="jti-b-1",
+        root="room/room_b",
+        pub_prefixes=["alice"],
+        sub_prefixes=["*"],
+        generation=1L,
+        exp_sec=now_sec + 3600L,
+      ),
+      secret[:],
+    ),
+  )
+  let tok_broad = @cluster.string_to_utf8_bytes(
+    sign_hs256_jwt(
+      build_jwt_claims(
+        subject="alice",
+        jti="jti-broad-1",
+        root="room",
+        pub_prefixes=["room_a/alice", "room_b/alice"],
+        sub_prefixes=["room_a", "room_b"],
+        generation=1L,
+        exp_sec=now_sec + 3600L,
+      ),
+      secret[:],
+    ),
+  )
+
+  let ns_a : @wire.TrackNamespace = { parts: [b"room", b"room_a", b"alice"], }
+  let ns_b : @wire.TrackNamespace = { parts: [b"room", b"room_b", b"alice"], }
+  let cat_a : @wire.TrackNamespace = {
+    parts: [b"lunacast", b"v1", b"room", b"room_a"],
+  }
+  let cat_b : @wire.TrackNamespace = {
+    parts: [b"lunacast", b"v1", b"room", b"room_b"],
+  }
+
+  // Before kick: both rooms succeed.
+  assert_true(
+    auth.authorize(PublishTrack, ns_a, [(0UL, tok_a)], [], now_sec~)
+    is Allowed(_),
+  )
+  assert_true(
+    auth.authorize(PublishTrack, ns_b, [(0UL, tok_b)], [], now_sec~)
+    is Allowed(_),
+  )
+
+  // Kick `alice` ONLY inside `room_a` (`gen < 2`).
+  let rev_a = encode_room_revocation_key("room_a", "alice")
+  assert_eq(parse_room_revocation_key(rev_a), Some(("room_a", "alice")))
+  assert_eq(parse_room_revocation_key("alice"), None)
+  auth.revoke_room_subject_below("room_a", "alice", 2L)
+
+  // `room_a` token is rejected (`ExpiredToken`), while `room_b` token remains `Allowed`!
+  assert_true(
+    auth.authorize(PublishTrack, ns_a, [(0UL, tok_a)], [], now_sec~)
+    is ExpiredToken(_),
+  )
+  assert_true(
+    auth.authorize(
+      SubscribeTrack,
+      cat_a,
+      [(0UL, tok_a)],
+      [],
+      now_sec~,
+      track_name=b"catalog",
+    )
+    is ExpiredToken(_),
+  )
+  assert_true(
+    auth.authorize(PublishTrack, ns_b, [(0UL, tok_b)], [], now_sec~)
+    is Allowed(_),
+  )
+  assert_true(
+    auth.authorize(
+      SubscribeTrack,
+      cat_b,
+      [(0UL, tok_b)],
+      [],
+      now_sec~,
+      track_name=b"catalog",
+    )
+    is Allowed(_),
+  )
+
+  // Broad `root="room"` token is also blocked in `room_a` (media + catalog) but allowed in `room_b`!
+  assert_true(
+    auth.authorize(PublishTrack, ns_a, [(0UL, tok_broad)], [], now_sec~)
+    is ExpiredToken(_),
+  )
+  assert_true(
+    auth.authorize(
+      SubscribeTrack,
+      cat_a,
+      [(0UL, tok_broad)],
+      [],
+      now_sec~,
+      track_name=b"catalog",
+    )
+    is ExpiredToken(_),
+  )
+  assert_true(
+    auth.authorize(PublishTrack, ns_b, [(0UL, tok_broad)], [], now_sec~)
+    is Allowed(_),
+  )
+
+  // Live session grant matching MUST disconnect `room_a`'s alice and spare `room_b`'s alice.
+  let grants_a : Array[StreamAuthGrant] = []
+  let grants_b : Array[StreamAuthGrant] = []
+  let claims_a : AuthClaims = {
+    subject: "alice",
+    jti: "jti-a-1",
+    root: "room/room_a",
+    pub_prefixes: ["alice"],
+    sub_prefixes: ["*"],
+    generation: 1L,
+    max_bitrate_bps: 0L,
+    hidden: false,
+    recorder: false,
+    can_publish_sources: [],
+    exp_sec: Some(now_sec + 3600L),
+  }
+  let claims_b : AuthClaims = {
+    ..claims_a,
+    jti: "jti-b-1",
+    root: "room/room_b",
+  }
+  record_grant_in_list(grants_a, 0UL, claims_a)
+  record_grant_in_list(grants_b, 0UL, claims_b)
+  assert_true(list_matches_revoked_subject(grants_a, Some(claims_a), rev_a, 2L))
+  assert_false(
+    list_matches_revoked_subject(grants_b, Some(claims_b), rev_a, 2L),
+  )
+  assert_true(
+    list_has_expired_or_revoked_grant(grants_a, Some(claims_a), auth, now_sec),
+  )
+  assert_false(
+    list_has_expired_or_revoked_grant(grants_b, Some(claims_b), auth, now_sec),
+  )
+  // Legacy global bare-subject revocation still matches both rooms.
+  assert_true(
+    list_matches_revoked_subject(grants_b, Some(claims_b), "alice", 2L),
+  )
+}
+
+///|
+async test "Security P1: kick_and_disconnect_cluster_subject surfaces directory publish failure" {
+  let rt = WorkerRuntime::new(
+    LunaCastConfig::default().with_overrides(allow_unauthenticated=true),
+  )
+  // Unreachable loopback port triggers deterministic `ClusterDirectory::publish_revocation` error.
+  let bad_dir = @cluster.EtcdDirectory::new(local_node=1U.to_uint16(), endpoints=[
+    "http://127.0.0.1:1",
+  ])
+  let rev_key = encode_room_revocation_key("room_a", "alice")
+  let (_kicked, dir_err) = rt.kick_and_disconnect_cluster_subject(
+    bad_dir, rev_key, 2L, 1_000_000L,
+  )
+  assert_true(dir_err is Some(_))
+  // Local revocation MUST still have been enforced even when remote directory publish failed.
+  assert_true(rt.auth.is_subject_revoked("alice", 1L, room_id="room_a"))
+  assert_false(rt.auth.is_subject_revoked("alice", 1L, room_id="room_b"))
+}

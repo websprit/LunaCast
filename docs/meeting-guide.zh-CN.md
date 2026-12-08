@@ -103,7 +103,7 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 | **填错或漏填的表现** | 无法入会，弹窗直接报错 `401 invalid or missing meeting access code` | 可以进入房间，但**无法解出任何远端画面与声音**（顶栏显示的 `E2EE: SFrame` 指纹不一致，明文降级轨在信令与帧层双重拦截，`e2eeAuthFailures` 递增，零明文泄露） |
 
 > **参会者身份防冒充（`ParticipantIdentityLedger`）与远端 K8s 对接**
-> `POST /api/token` 会为每个浏览器会话签发 HMAC 绑定的 `identityToken`：其他窗口试图抢注同一房间内已被占用的 `UID` 会返回 `409 Conflict`；被管理员 `/kick` 吊销后，同一会话即使尝试改名重领票也会被强制锁回原 `(uid, gen)`。当门户对接远端独立 K8s SFU Pod 时，还可通过 `--ws-url=wss://<k8s-node>:8443/ws` 与 `--upstream-tls-ca=<tls.crt>` 直连 SFU 原生 TLS 端口。
+> `POST /api/token` 会为每个浏览器会话签发 HMAC 绑定的 `identityToken`：其他窗口试图抢注同一房间内已被占用的 `UID` 会返回 `409 Conflict`；被管理员 `/kick` 吊销后，同一会话即使尝试改名重领票也会被强制锁回原 `(uid, gen)`。管理接口 `POST /rooms/<id>/participants/<uid>/kick` 的吊销严格按 `(room_id, uid)` 房间隔离（不会误断开其他房间中的同名 `UID`），若跨节点集群目录写入失败则会显式返回 `503`（`cluster_synced: false`）。当门户对接远端独立 K8s SFU Pod 时，还可通过 `--ws-url=wss://<k8s-node>:8443/ws` 与 `--upstream-tls-ca=<tls.crt>` 直连 SFU 原生 TLS 端口。
 
 ### 3.4 页面 URL 查询参数速查（`meeting.html`）
 

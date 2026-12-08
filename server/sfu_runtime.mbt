@@ -164,8 +164,13 @@ fn WorkerRuntime::enforce_local_subject_revocation(
   }
   if self.cfg.worker_slot != b'\x00' {
     let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-    for rid in self.rooms.room_ids() {
-      ignore(self.rooms.remove_participant(rid, uid, now_ms))
+    match parse_room_revocation_key(uid) {
+      Some((rid, part_uid)) =>
+        ignore(self.rooms.remove_participant(rid, part_uid, now_ms))
+      None =>
+        for rid in self.rooms.room_ids() {
+          ignore(self.rooms.remove_participant(rid, uid, now_ms))
+        }
     }
   }
   kicked_conns
@@ -174,18 +179,33 @@ fn WorkerRuntime::enforce_local_subject_revocation(
 ///|
 fn WorkerRuntime::has_local_session_for_subject(
   self : WorkerRuntime,
-  uid : String,
+  revocation_key : String,
 ) -> Bool {
-  self.max_live_generation_for(uid) > 0L ||
+  let (target_room, uid) = match parse_room_revocation_key(revocation_key) {
+    Some((r, u)) => (r, u)
+    None => ("", revocation_key)
+  }
+  self.max_live_generation_for(revocation_key) > 0L ||
   (for _, pc in self.conns {
-    if !pc.closed && pc.last_claims is Some(c) && c.subject == uid {
+    if !pc.closed &&
+      pc.last_claims is Some(c) &&
+      c.subject == uid &&
+      room_matches_scope(
+        extract_room_id_from_root(c.root).unwrap_or(""),
+        target_room,
+      ) {
       break true
     }
   } nobreak {
     false
   }) ||
   (for _, wp in self.ws_peers {
-    if wp.last_claims is Some(c) && c.subject == uid {
+    if wp.last_claims is Some(c) &&
+      c.subject == uid &&
+      room_matches_scope(
+        extract_room_id_from_root(c.root).unwrap_or(""),
+        target_room,
+      ) {
       break true
     }
   } nobreak {
@@ -228,35 +248,45 @@ fn WorkerRuntime::apply_local_track_or_role_mute(
 ///|
 /// Enforce subject revocation + live session disconnection across this worker, L2 siblings,
 /// and the cluster-wide `ClusterDirectory` (L3 mesh & restart persistence).
+/// Returns `(local_kicked_sessions, directory_publish_error)`.
 async fn WorkerRuntime::kick_and_disconnect_cluster_subject(
   self : WorkerRuntime,
   dir : &@cluster.ClusterDirectory,
-  uid : String,
+  revocation_key : String,
   revoke_below_gen : Int64,
   now_us : Int64,
-) -> Int32 {
+) -> (Int32, String?) {
   let local_kicked = self.enforce_local_subject_revocation(
-    uid, revoke_below_gen, now_us,
+    revocation_key, revoke_below_gen, now_us,
   )
-  let uid_bytes = @cluster.string_to_utf8_bytes(uid)
-  let buf = Buffer(capacity=8 + uid_bytes.length())
+  let key_bytes = @cluster.string_to_utf8_bytes(revocation_key)
+  let buf = Buffer(capacity=8 + key_bytes.length())
   let gu = revoke_below_gen.reinterpret_as_uint64()
   for i = 7; i >= 0; i = i - 1 {
     buf.write_byte(((gu >> (i * 8)) & 0xFFUL).to_byte())
   }
-  buf.write_bytesview(uid_bytes[:])
+  buf.write_bytesview(key_bytes[:])
   self.broadcast_to_siblings(@cascade.loop_op_auth_revoke, buf.to_bytes()[:])
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  let mut dir_err : String? = None
   ignore(
     dir.publish_revocation(
-      { subject: uid, revoke_below_gen, revision: 0UL, lease_until_ms: 0UL, },
+      {
+        subject: revocation_key,
+        revoke_below_gen,
+        revision: 0UL,
+        lease_until_ms: 0UL,
+      },
       ttl_ms=@cluster.default_policy_ttl_ms,
       now_ms~,
     ) catch {
-      _ => false
+      e => {
+        dir_err = Some("\{e}")
+        false
+      }
     },
   )
-  local_kicked
+  (local_kicked, dir_err)
 }
 
 ///|
@@ -544,19 +574,20 @@ async fn handle_room_admin_request(
     segs[4] == "kick" {
     let room_id = segs[1]
     let uid = segs[3]
+    let rev_key = encode_room_revocation_key(room_id, uid)
     let kick_tracks = rt.rooms.resolve_participant_tracks(room_id, uid, "")
     match rt.rooms.kick_participant(room_id, uid, now_ms) {
       Ok(k) => {
         rt.on_sfu_participant_removed(room_id, uid, kick_tracks, now_ms)
-        let dir_floor = ctx.dir.lookup_revocation(uid, now_ms~)
+        let dir_floor = ctx.dir.lookup_revocation(rev_key, now_ms~)
         let eff_gen = if k.revoke_below_gen > dir_floor {
           k.revoke_below_gen
         } else {
           dir_floor + 1L
         }
-        let kicked_sessions = rt.kick_and_disconnect_cluster_subject(
+        let (kicked_sessions, dir_err) = rt.kick_and_disconnect_cluster_subject(
           ctx.dir,
-          uid,
+          rev_key,
           eff_gen,
           clock.now_us(),
         )
@@ -564,24 +595,46 @@ async fn handle_room_admin_request(
           rt.publish_room_catalog_update(upd, now_ms)
         }
         rt.enqueue_pending_room_webhooks()
-        let resp : Json = {
-          "kicked": Json::boolean(true),
-          "uid": Json::string(uid),
-          "revoke_below_gen": Json::number(eff_gen.to_double()),
-          "sessions_disconnected": Json::number(kicked_sessions.to_double()),
+        match dir_err {
+          None => {
+            let resp : Json = {
+              "kicked": Json::boolean(true),
+              "room_id": Json::string(room_id),
+              "uid": Json::string(uid),
+              "revoke_below_gen": Json::number(eff_gen.to_double()),
+              "sessions_disconnected": Json::number(kicked_sessions.to_double()),
+              "cluster_synced": Json::boolean(true),
+            }
+            conn.send_response(200, "OK", extra_headers=hdrs)
+            conn.write(resp)
+          }
+          Some(err_msg) => {
+            let resp : Json = {
+              "kicked": Json::boolean(true),
+              "kicked_locally": Json::boolean(true),
+              "cluster_synced": Json::boolean(false),
+              "room_id": Json::string(room_id),
+              "uid": Json::string(uid),
+              "revoke_below_gen": Json::number(eff_gen.to_double()),
+              "sessions_disconnected": Json::number(kicked_sessions.to_double()),
+              "error": Json::string(
+                "failed to publish cluster revocation: \{err_msg}",
+              ),
+            }
+            conn.send_response(503, "Service Unavailable", extra_headers=hdrs)
+            conn.write(resp)
+          }
         }
-        conn.send_response(200, "OK", extra_headers=hdrs)
-        conn.write(resp)
       }
       Err(msg) =>
         if rt.cfg.workers > 1 ||
           rt.cfg.cluster_kind != StandaloneDir ||
-          rt.has_local_session_for_subject(uid) ||
+          rt.has_local_session_for_subject(rev_key) ||
           body_obj.contains("revoke_below_gen") {
           let revoke_gen = json_i64_field(body_obj, "revoke_below_gen").unwrap_or_else(() => {
-              let next_g = rt.auth.next_revocation_gen(uid)
-              let live_g = rt.max_live_generation_for(uid) + 1L
-              let dir_g = ctx.dir.lookup_revocation(uid, now_ms~) + 1L
+              let next_g = rt.auth.next_room_revocation_gen(room_id, uid)
+              let live_g = rt.max_live_generation_for(rev_key) + 1L
+              let dir_g = ctx.dir.lookup_revocation(rev_key, now_ms~) + 1L
               let m1 = if live_g > next_g { live_g } else { next_g }
               if dir_g > m1 {
                 dir_g
@@ -590,20 +643,46 @@ async fn handle_room_admin_request(
               }
             },
           )
-          let kicked_sessions = rt.kick_and_disconnect_cluster_subject(
+          let (kicked_sessions, dir_err) = rt.kick_and_disconnect_cluster_subject(
             ctx.dir,
-            uid,
+            rev_key,
             revoke_gen,
             clock.now_us(),
           )
-          let resp : Json = {
-            "kicked": Json::boolean(true),
-            "uid": Json::string(uid),
-            "revoke_below_gen": Json::number(revoke_gen.to_double()),
-            "sessions_disconnected": Json::number(kicked_sessions.to_double()),
+          match dir_err {
+            None => {
+              let resp : Json = {
+                "kicked": Json::boolean(true),
+                "room_id": Json::string(room_id),
+                "uid": Json::string(uid),
+                "revoke_below_gen": Json::number(revoke_gen.to_double()),
+                "sessions_disconnected": Json::number(
+                  kicked_sessions.to_double(),
+                ),
+                "cluster_synced": Json::boolean(true),
+              }
+              conn.send_response(200, "OK", extra_headers=hdrs)
+              conn.write(resp)
+            }
+            Some(err_msg) => {
+              let resp : Json = {
+                "kicked": Json::boolean(true),
+                "kicked_locally": Json::boolean(true),
+                "cluster_synced": Json::boolean(false),
+                "room_id": Json::string(room_id),
+                "uid": Json::string(uid),
+                "revoke_below_gen": Json::number(revoke_gen.to_double()),
+                "sessions_disconnected": Json::number(
+                  kicked_sessions.to_double(),
+                ),
+                "error": Json::string(
+                  "failed to publish cluster revocation: \{err_msg}",
+                ),
+              }
+              conn.send_response(503, "Service Unavailable", extra_headers=hdrs)
+              conn.write(resp)
+            }
           }
-          conn.send_response(200, "OK", extra_headers=hdrs)
-          conn.write(resp)
         } else {
           conn.send_response(404, "Not Found", extra_headers=hdrs)
           conn.write(json_err(msg))

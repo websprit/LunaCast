@@ -247,7 +247,7 @@ flowchart TD
    - 收到 `SIGTERM` → Worker 0 立刻通过 `ClusterDirectory` 将节点标为 `Draining`（拒接新 Initial）→ 所有 Worker 向在线连接下发 MOQT **`GOAWAY(new_session_uri)`** + WebTransport **`DRAIN_WEBTRANSPORT_SESSION (0x78ae)`**，触发客户端 `SessionDraining` 事件以便业务侧平滑重连至健康节点。
 3. **多实体机 / 多 VM 混合组网**：
    - 双地址分离：`--public-uri`（`public_uri`，外部客户端公网接入 URI）与 `--mesh-advertise`（`mesh_advertise` / `NodeRecord.mesh_addr`，内网高速跨机级联）；
-   - `ClusterDirectory`（Seam 5）提供四种零第三方依赖可插拔 Adapter（`EtcdDirectory`、`RedisDirectory`、`StaticGossipDirectory` 256-bit `HMAC-SHA256`、`StandaloneDirectory`），在同步命名空间路由的同时全局复制集群治理策略（跨节点重启持久化的 Max-Semilattice `SubjectRevocation` 踢人作废世代 + 支持 `@role:<role>` 通配的 LWW `TrackMuteRecord` 轨道静音）。
+   - `ClusterDirectory`（Seam 5）提供四种零第三方依赖可插拔 Adapter（`EtcdDirectory`、`RedisDirectory`、`StaticGossipDirectory` 256-bit `HMAC-SHA256`、`StandaloneDirectory`），在同步命名空间路由的同时全局复制集群治理策略（按房间 `"room/<room_id>/<uid>"` 隔离的 Max-Semilattice `SubjectRevocation` 踢人作废世代——跨节点重启持久化、不误伤其他房间同名 `uid`，目录写入失败显式返回 `503` / `cluster_synced: false` + 支持 `@role:<role>` 通配的 LWW `TrackMuteRecord` 轨道静音）。
 
 ---
 

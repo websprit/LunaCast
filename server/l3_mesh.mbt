@@ -448,18 +448,41 @@ async fn WorkerRuntime::run_directory_sync_loop(
                 sync_now_us,
               ),
             )
-            for rid in self.rooms.room_ids() {
-              let r_tr = self.rooms.resolve_participant_tracks(
-                rid,
-                rv.subject,
-                "",
-              )
-              if self.rooms.kick_participant(rid, rv.subject, now_ms) is Ok(k) {
-                self.on_sfu_participant_removed(rid, rv.subject, r_tr, now_ms)
-                if k.catalog_update is Some(upd) {
-                  self.publish_room_catalog_update(upd, now_ms)
+            match parse_room_revocation_key(rv.subject) {
+              Some((target_rid, target_uid)) => {
+                let r_tr = self.rooms.resolve_participant_tracks(
+                  target_rid, target_uid, "",
+                )
+                if self.rooms.kick_participant(target_rid, target_uid, now_ms)
+                  is Ok(k) {
+                  self.on_sfu_participant_removed(
+                    target_rid, target_uid, r_tr, now_ms,
+                  )
+                  if k.catalog_update is Some(upd) {
+                    self.publish_room_catalog_update(upd, now_ms)
+                  }
                 }
               }
+              None =>
+                for rid in self.rooms.room_ids() {
+                  let r_tr = self.rooms.resolve_participant_tracks(
+                    rid,
+                    rv.subject,
+                    "",
+                  )
+                  if self.rooms.kick_participant(rid, rv.subject, now_ms)
+                    is Ok(k) {
+                    self.on_sfu_participant_removed(
+                      rid,
+                      rv.subject,
+                      r_tr,
+                      now_ms,
+                    )
+                    if k.catalog_update is Some(upd) {
+                      self.publish_room_catalog_update(upd, now_ms)
+                    }
+                  }
+                }
             }
           }
           TrackMuteChanged(mt) =>

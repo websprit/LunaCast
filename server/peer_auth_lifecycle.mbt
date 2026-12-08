@@ -7,6 +7,7 @@
 priv struct StreamAuthGrant {
   stream_id : UInt64
   subject : String
+  room_id : String
   jti : String
   generation : Int64
   exp_sec : Int64?
@@ -24,6 +25,7 @@ fn record_grant_in_list(
   let g : StreamAuthGrant = {
     stream_id,
     subject: claims.subject,
+    room_id: extract_room_id_from_root(claims.root).unwrap_or(""),
     jti: claims.jti,
     generation: claims.generation,
     exp_sec: claims.exp_sec,
@@ -54,19 +56,34 @@ fn remove_grant_from_list(
 }
 
 ///|
+fn room_matches_scope(grant_room : String, target_room : String) -> Bool {
+  target_room.is_empty() || grant_room == target_room || grant_room.is_empty()
+}
+
+///|
 fn list_matches_revoked_subject(
   list : Array[StreamAuthGrant],
   last_claims : AuthClaims?,
-  uid : String,
+  revocation_key : String,
   revoke_below_gen : Int64,
 ) -> Bool {
+  let (target_room, uid) = match parse_room_revocation_key(revocation_key) {
+    Some((r, u)) => (r, u)
+    None => ("", revocation_key)
+  }
   if last_claims is Some(c) &&
     c.subject == uid &&
-    c.generation < revoke_below_gen {
+    c.generation < revoke_below_gen &&
+    room_matches_scope(
+      extract_room_id_from_root(c.root).unwrap_or(""),
+      target_room,
+    ) {
     return true
   }
   for g in list {
-    if g.subject == uid && g.generation < revoke_below_gen {
+    if g.subject == uid &&
+      g.generation < revoke_below_gen &&
+      room_matches_scope(g.room_id, target_room) {
       return true
     }
   }
@@ -77,14 +94,26 @@ fn list_matches_revoked_subject(
 fn list_max_gen_for_subject(
   list : Array[StreamAuthGrant],
   last_claims : AuthClaims?,
-  uid : String,
+  revocation_key : String,
 ) -> Int64 {
+  let (target_room, uid) = match parse_room_revocation_key(revocation_key) {
+    Some((r, u)) => (r, u)
+    None => ("", revocation_key)
+  }
   let mut best = 0L
-  if last_claims is Some(c) && c.subject == uid && c.generation > best {
+  if last_claims is Some(c) &&
+    c.subject == uid &&
+    room_matches_scope(
+      extract_room_id_from_root(c.root).unwrap_or(""),
+      target_room,
+    ) &&
+    c.generation > best {
     best = c.generation
   }
   for g in list {
-    if g.subject == uid && g.generation > best {
+    if g.subject == uid &&
+      room_matches_scope(g.room_id, target_room) &&
+      g.generation > best {
       best = g.generation
     }
   }
@@ -103,9 +132,7 @@ fn list_has_expired_or_revoked_grant(
     if !g.jti.is_empty() && auth.revoked_jti.contains(g.jti) {
       return true
     }
-    if !g.subject.is_empty() &&
-      auth.min_gen_by_subject.get(g.subject) is Some(min_gen) &&
-      g.generation < min_gen {
+    if auth.is_subject_revoked(g.subject, g.generation, room_id=g.room_id) {
       return true
     }
     if now_sec > 0L && g.exp_sec is Some(exp) && now_sec > exp + leeway_sec {
@@ -116,9 +143,8 @@ fn list_has_expired_or_revoked_grant(
     if !c.jti.is_empty() && auth.revoked_jti.contains(c.jti) {
       return true
     }
-    if !c.subject.is_empty() &&
-      auth.min_gen_by_subject.get(c.subject) is Some(min_gen) &&
-      c.generation < min_gen {
+    let c_room = extract_room_id_from_root(c.root).unwrap_or("")
+    if auth.is_subject_revoked(c.subject, c.generation, room_id=c_room) {
       return true
     }
     if list.is_empty() &&
