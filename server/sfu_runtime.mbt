@@ -190,10 +190,7 @@ fn WorkerRuntime::has_local_session_for_subject(
     if !pc.closed &&
       pc.last_claims is Some(c) &&
       c.subject == uid &&
-      room_matches_scope(
-        extract_room_id_from_root(c.root).unwrap_or(""),
-        target_room,
-      ) {
+      room_matches_scope(classify_root_room_scope(c.root), target_room) {
       break true
     }
   } nobreak {
@@ -202,10 +199,7 @@ fn WorkerRuntime::has_local_session_for_subject(
   (for _, wp in self.ws_peers {
     if wp.last_claims is Some(c) &&
       c.subject == uid &&
-      room_matches_scope(
-        extract_room_id_from_root(c.root).unwrap_or(""),
-        target_room,
-      ) {
+      room_matches_scope(classify_root_room_scope(c.root), target_room) {
       break true
     }
   } nobreak {

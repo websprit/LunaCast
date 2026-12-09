@@ -489,7 +489,7 @@ test "Security P1: room-scoped kick revocation isolates same-named uid across ro
   let rev_a = encode_room_revocation_key("room_a", "alice")
   assert_eq(parse_room_revocation_key(rev_a), Some(("room_a", "alice")))
   assert_eq(parse_room_revocation_key("alice"), None)
-  auth.revoke_room_subject_below("room_a", "alice", 2L)
+  auth.revoke_subject_below(rev_a, 2L)
 
   // `room_a` token is rejected (`ExpiredToken`), while `room_b` token remains `Allowed`!
   assert_true(
@@ -577,9 +577,88 @@ test "Security P1: room-scoped kick revocation isolates same-named uid across ro
   assert_false(
     list_has_expired_or_revoked_grant(grants_b, Some(claims_b), auth, now_sec),
   )
-  // Legacy global bare-subject revocation still matches both rooms.
+  // Canonical catalog root `lunacast/v1/room/room_b` MUST NOT be disconnected by a `room_a` kick,
+  // while `lunacast/v1/room/room_a` and broad `room` roots MUST match, and unrelated `live/ch1` MUST NOT.
+  let grants_cat_a : Array[StreamAuthGrant] = []
+  let grants_cat_b : Array[StreamAuthGrant] = []
+  let grants_broad : Array[StreamAuthGrant] = []
+  let grants_non_room : Array[StreamAuthGrant] = []
+  let claims_cat_a : AuthClaims = {
+    ..claims_a,
+    jti: "jti-cat-a-1",
+    root: "lunacast/v1/room/room_a",
+  }
+  let claims_cat_b : AuthClaims = {
+    ..claims_a,
+    jti: "jti-cat-b-1",
+    root: "lunacast/v1/room/room_b",
+  }
+  let claims_broad : AuthClaims = {
+    ..claims_a,
+    jti: "jti-broad-1",
+    root: "room",
+  }
+  let claims_non_room : AuthClaims = {
+    ..claims_a,
+    jti: "jti-live-1",
+    root: "live/ch1",
+  }
+  record_grant_in_list(grants_cat_a, 0UL, claims_cat_a)
+  record_grant_in_list(grants_cat_b, 0UL, claims_cat_b)
+  record_grant_in_list(grants_broad, 0UL, claims_broad)
+  record_grant_in_list(grants_non_room, 0UL, claims_non_room)
+  assert_true(
+    list_matches_revoked_subject(grants_cat_a, Some(claims_cat_a), rev_a, 2L),
+  )
+  assert_false(
+    list_matches_revoked_subject(grants_cat_b, Some(claims_cat_b), rev_a, 2L),
+  )
+  assert_true(
+    list_matches_revoked_subject(grants_broad, Some(claims_broad), rev_a, 2L),
+  )
+  assert_false(
+    list_matches_revoked_subject(
+      grants_non_room,
+      Some(claims_non_room),
+      rev_a,
+      2L,
+    ),
+  )
+  assert_true(
+    list_has_expired_or_revoked_grant(
+      grants_cat_a,
+      Some(claims_cat_a),
+      auth,
+      now_sec,
+    ),
+  )
+  assert_false(
+    list_has_expired_or_revoked_grant(
+      grants_cat_b,
+      Some(claims_cat_b),
+      auth,
+      now_sec,
+    ),
+  )
+  assert_false(
+    list_has_expired_or_revoked_grant(
+      grants_non_room,
+      Some(claims_non_room),
+      auth,
+      now_sec,
+    ),
+  )
+  // Legacy global bare-subject revocation still matches both rooms and unrelated roots.
   assert_true(
     list_matches_revoked_subject(grants_b, Some(claims_b), "alice", 2L),
+  )
+  assert_true(
+    list_matches_revoked_subject(
+      grants_non_room,
+      Some(claims_non_room),
+      "alice",
+      2L,
+    ),
   )
 }
 

@@ -323,7 +323,7 @@ pub fn AuthVerifier::next_revocation_gen(
 ///|
 /// Build a canonical room-scoped revocation key `"room/<room_id>/<subject>"` so kicking `uid`
 /// in one room never revokes or disconnects a same-named `uid` in another room.
-pub fn encode_room_revocation_key(room_id : String, subject : String) -> String {
+fn encode_room_revocation_key(room_id : String, subject : String) -> String {
   if !room_id.is_empty() &&
     !subject.is_empty() &&
     !room_id.contains("/") &&
@@ -337,7 +337,7 @@ pub fn encode_room_revocation_key(room_id : String, subject : String) -> String 
 ///|
 /// Parse a canonical room-scoped revocation key `"room/<room_id>/<subject>"`.
 /// Returns `None` for legacy/global bare `subject` revocation keys.
-pub fn parse_room_revocation_key(key : String) -> (String, String)? {
+fn parse_room_revocation_key(key : String) -> (String, String)? {
   if !key.has_prefix("room/") {
     return None
   }
@@ -362,8 +362,31 @@ fn extract_room_id_from_root(root : String) -> String? {
     if !rid.is_empty() && !rid.contains("/") {
       return Some(rid)
     }
+  } else if segs.length() >= 4 &&
+    segs[0] == b"lunacast" &&
+    segs[1] == b"v1" &&
+    segs[2] == b"room" {
+    let rid = @cluster.decode_utf8_strict(segs[3][:]) catch { _ => return None }
+    if !rid.is_empty() && !rid.contains("/") {
+      return Some(rid)
+    }
   }
   None
+}
+
+///|
+/// True when `root` is a broad cross-room ancestor prefix (`""`, `"room"`,
+/// `"lunacast"`, `"lunacast/v1"`, or `"lunacast/v1/room"`) that can authorize
+/// tracks across multiple rooms rather than a single room or unrelated namespace.
+fn is_broad_room_root(root : String) -> Bool {
+  let segs = split_prefix_segments(root)
+  match segs.length() {
+    0 => true
+    1 => segs[0] == b"room" || segs[0] == b"lunacast"
+    2 => segs[0] == b"lunacast" && segs[1] == b"v1"
+    3 => segs[0] == b"lunacast" && segs[1] == b"v1" && segs[2] == b"room"
+    _ => false
+  }
 }
 
 ///|
@@ -391,7 +414,7 @@ fn extract_room_id_from_ns(target_ns : @wire.TrackNamespace) -> String? {
 
 ///|
 /// Return the next strictly higher generation floor for a room-scoped `(room_id, subject)`.
-pub fn AuthVerifier::next_room_revocation_gen(
+fn AuthVerifier::next_room_revocation_gen(
   self : AuthVerifier,
   room_id : String,
   subject : String,
@@ -400,22 +423,8 @@ pub fn AuthVerifier::next_room_revocation_gen(
 }
 
 ///|
-/// Immediately revoke all tokens for `subject` in `room_id` whose `gen < min_generation`.
-pub fn AuthVerifier::revoke_room_subject_below(
-  self : AuthVerifier,
-  room_id : String,
-  subject : String,
-  min_generation : Int64,
-) -> Unit {
-  self.revoke_subject_below(
-    encode_room_revocation_key(room_id, subject),
-    min_generation,
-  )
-}
-
-///|
 /// Check whether `(subject, generation)` is revoked globally or inside `room_id`.
-pub fn AuthVerifier::is_subject_revoked(
+fn AuthVerifier::is_subject_revoked(
   self : AuthVerifier,
   subject : String,
   generation : Int64,
