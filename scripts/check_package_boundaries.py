@@ -94,7 +94,7 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
     # Layer 3 — Production CLI binary
     "cmd/lunacast": {"cascade", "server"},
     # Layer 4 — Test harness & benchmark/probe tools (never in production closure)
-    "testkit": {"cluster", "driver", "moqt/session", "moqt/wire"},
+    "testkit": {"driver", "moqt/session", "moqt/wire"},
     "bench/phase1_probe": set(),
     "bench/phase2_udp_bench": {"driver"},
     "bench/phase4_relay_bench": {

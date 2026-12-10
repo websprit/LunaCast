@@ -657,9 +657,7 @@ pub async fn MoqtNetClient::pump_once(
         }
       @session.FetchFinished(..) => self.fetch_finished_count += 1
       @session.GoawayReceived(new_session_uri~, ..) => {
-        let uri = @cluster.decode_utf8_strict(new_session_uri[:]) catch {
-          _ => ""
-        }
+        let uri = @utf8.decode(new_session_uri[:]) catch { _ => "" }
         self.goaway_uri = Some(uri)
       }
       _ => ()

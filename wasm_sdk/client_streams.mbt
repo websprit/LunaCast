@@ -446,3 +446,90 @@ pub fn LunaClient::active_data_streams(self : LunaClient) -> Int32 {
 pub fn LunaClient::rx_partial_buffered_bytes(self : LunaClient) -> Int32 {
   self.rx_partial_bytes
 }
+
+///|
+/// Reconstruct the full RFC 6464 audio-level byte (`bit 7 = V`, `bits 0..6 = -dBov`)
+/// from `LocFastMeta` when `AUDIO_LEVEL (0x0C)` is present, preserving voice activity for UIs.
+fn loc_audio_level_byte(meta : @loc.LocFastMeta) -> Byte? {
+  if !meta.has_audio_level() {
+    return None
+  }
+  let dbov = meta.audio_level_dbov().to_int() & 0x7F
+  let raw = if meta.voice_activity() { dbov | 0x80 } else { dbov }
+  Some(raw.to_byte())
+}
+
+///|
+fn append_utf8_segment(sb : StringBuilder, part : Bytes) -> Unit {
+  let len = part.length()
+  let mut j = 0
+  while j < len {
+    let b0 = part.unsafe_get(j).to_int()
+    if b0 == 0 {
+      j += 1
+      continue
+    }
+    if b0 < 0x80 {
+      sb.write_char(b0.unsafe_to_char())
+      j += 1
+    } else if (b0 & 0xE0) == 0xC0 && j + 1 < len {
+      let b1 = part.unsafe_get(j + 1).to_int()
+      if (b1 & 0xC0) == 0x80 {
+        let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        sb.write_char(if cp >= 0x80 { cp.unsafe_to_char() } else { '\uFFFD' })
+        j += 2
+      } else {
+        sb.write_char('\uFFFD')
+        j += 1
+      }
+    } else if (b0 & 0xF0) == 0xE0 && j + 2 < len {
+      let b1 = part.unsafe_get(j + 1).to_int()
+      let b2 = part.unsafe_get(j + 2).to_int()
+      if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+        let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        let ok = cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)
+        sb.write_char(if ok { cp.unsafe_to_char() } else { '\uFFFD' })
+        j += 3
+      } else {
+        sb.write_char('\uFFFD')
+        j += 1
+      }
+    } else if (b0 & 0xF8) == 0xF0 && j + 3 < len {
+      let b1 = part.unsafe_get(j + 1).to_int()
+      let b2 = part.unsafe_get(j + 2).to_int()
+      let b3 = part.unsafe_get(j + 3).to_int()
+      if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+        let cp = ((b0 & 0x07) << 18) |
+          ((b1 & 0x3F) << 12) |
+          ((b2 & 0x3F) << 6) |
+          (b3 & 0x3F)
+        sb.write_char(
+          if cp >= 0x10000 && cp <= 0x10FFFF {
+            cp.unsafe_to_char()
+          } else {
+            '\uFFFD'
+          },
+        )
+        j += 4
+      } else {
+        sb.write_char('\uFFFD')
+        j += 1
+      }
+    } else {
+      sb.write_char('\uFFFD')
+      j += 1
+    }
+  }
+}
+
+///|
+fn format_track_ns_string(ns : @wire.TrackNamespace) -> String {
+  let sb = StringBuilder(capacity=48)
+  for i = 0; i < ns.parts.length(); i = i + 1 {
+    if i > 0 {
+      sb.write_char('/')
+    }
+    append_utf8_segment(sb, ns.parts[i])
+  }
+  sb.to_string()
+}

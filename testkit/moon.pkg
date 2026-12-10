@@ -1,8 +1,8 @@
 import {
   "moonbitlang/async",
   "moonbitlang/async/socket",
+  "moonbitlang/core/encoding/utf8",
   "moonbitstack/moonquic/conn",
-  "websprit/lunacast/cluster",
   "websprit/lunacast/driver",
   "websprit/lunacast/moqt/session",
   "websprit/lunacast/moqt/wire",

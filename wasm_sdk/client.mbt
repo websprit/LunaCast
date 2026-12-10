@@ -72,81 +72,6 @@ pub(all) enum ClientEvent {
 }
 
 ///|
-fn append_utf8_segment(sb : StringBuilder, part : Bytes) -> Unit {
-  let len = part.length()
-  let mut j = 0
-  while j < len {
-    let b0 = part.unsafe_get(j).to_int()
-    if b0 == 0 {
-      j += 1
-      continue
-    }
-    if b0 < 0x80 {
-      sb.write_char(b0.unsafe_to_char())
-      j += 1
-    } else if (b0 & 0xE0) == 0xC0 && j + 1 < len {
-      let b1 = part.unsafe_get(j + 1).to_int()
-      if (b1 & 0xC0) == 0x80 {
-        let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-        sb.write_char(if cp >= 0x80 { cp.unsafe_to_char() } else { '\uFFFD' })
-        j += 2
-      } else {
-        sb.write_char('\uFFFD')
-        j += 1
-      }
-    } else if (b0 & 0xF0) == 0xE0 && j + 2 < len {
-      let b1 = part.unsafe_get(j + 1).to_int()
-      let b2 = part.unsafe_get(j + 2).to_int()
-      if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
-        let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-        let ok = cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)
-        sb.write_char(if ok { cp.unsafe_to_char() } else { '\uFFFD' })
-        j += 3
-      } else {
-        sb.write_char('\uFFFD')
-        j += 1
-      }
-    } else if (b0 & 0xF8) == 0xF0 && j + 3 < len {
-      let b1 = part.unsafe_get(j + 1).to_int()
-      let b2 = part.unsafe_get(j + 2).to_int()
-      let b3 = part.unsafe_get(j + 3).to_int()
-      if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
-        let cp = ((b0 & 0x07) << 18) |
-          ((b1 & 0x3F) << 12) |
-          ((b2 & 0x3F) << 6) |
-          (b3 & 0x3F)
-        sb.write_char(
-          if cp >= 0x10000 && cp <= 0x10FFFF {
-            cp.unsafe_to_char()
-          } else {
-            '\uFFFD'
-          },
-        )
-        j += 4
-      } else {
-        sb.write_char('\uFFFD')
-        j += 1
-      }
-    } else {
-      sb.write_char('\uFFFD')
-      j += 1
-    }
-  }
-}
-
-///|
-fn format_track_ns_string(ns : @wire.TrackNamespace) -> String {
-  let sb = StringBuilder(capacity=48)
-  for i = 0; i < ns.parts.length(); i = i + 1 {
-    if i > 0 {
-      sb.write_char('/')
-    }
-    append_utf8_segment(sb, ns.parts[i])
-  }
-  sb.to_string()
-}
-
-///|
 pub struct LunaClient {
   priv moqt : @session.MoqtSession
   priv target_buffer_ms : Int64
@@ -824,11 +749,7 @@ pub fn LunaClient::schedule_loc_meta(
     object_id,
     is_keyframe,
     timestamp_us: media_ts_us,
-    audio_level_dbov: if is_audio {
-      Some(meta.audio_level_dbov())
-    } else {
-      None
-    },
+    audio_level_dbov: loc_audio_level_byte(meta),
     schedule,
     payload: b"",
   })
@@ -928,7 +849,7 @@ fn LunaClient::handle_complete_object(
     is_audio~,
     is_keyframe=is_kf,
   )
-  let dbov_opt = if is_audio { Some(meta.audio_level_dbov()) } else { None }
+  let dbov_opt = loc_audio_level_byte(meta)
   self.pending_events.push(
     MediaFrame({
       track,

@@ -1026,4 +1026,36 @@ test "Round 4 regression: PublisherUpdateRequested (PAUSED + NEW_GROUP_REQUEST),
     .unwrap()
   assert_true(aud_sched.is_keyframe)
   assert_eq(aud_sched.audio_level_dbov, Some(b'\x25'))
+
+  // RFC 6464 bit 7 (voice activity flag, 0x80) MUST be preserved end-to-end across both
+  // `on_uni_data` and Plan A `schedule_loc_meta` so browser speaking indicators work.
+  let vad_pkt = try! tmp_pub.publish_loc_frame(
+    41UL,
+    3UL,
+    0UL,
+    b"opus-vad"[:],
+    timestamp_us=120_040_000UL,
+    is_keyframe=true,
+    audio_level_dbov=b'\x9E',
+  )
+  cli.on_uni_data(19UL, vad_pkt[:], true, now_local_us=20_040_000L)
+  let mut saw_vad_uni = false
+  for ev in cli.take_events() {
+    if ev is MediaFrame(f) && f.track == zs_aud && f.group_id == 3UL {
+      assert_eq(f.audio_level_dbov, Some(b'\x9E'))
+      saw_vad_uni = true
+    }
+  }
+  assert_true(saw_vad_uni)
+  let vad_pbuf = Buffer(capacity=24)
+  let vad_meta = @loc.LocFastMeta::build(
+    timescale=1_000_000UL,
+    timestamp=120_060_000UL,
+    audio_level=b'\x9E',
+  )
+  @loc.encode_loc_properties(vad_pbuf, vad_meta)
+  let vad_sched = cli
+    .schedule_loc_meta(41UL, 4UL, 0UL, 0UL, vad_pbuf.to_bytes()[:], 20_060_000L)
+    .unwrap()
+  assert_eq(vad_sched.audio_level_dbov, Some(b'\x9E'))
 }
