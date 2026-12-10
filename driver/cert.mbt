@@ -730,13 +730,24 @@ pub fn parse_trusted_certs(raw : BytesView) -> Array[Bytes] raise {
 
 ///|
 /// Build a standard one-way `@tls.Client` verifying server certificates against `trusted_certs`
-/// without generating an unused client ECDSA keypair.
+/// without generating an unused client ECDSA keypair. When `trusted_certs` is empty, verifies
+/// against the Mozilla root CA bundle (`@roots.mozilla()`).
 pub fn build_tls_client(
   trusted_certs : ArrayView[Bytes],
   alpn~ : Array[String] = ["moqt-23"],
+  insecure_skip_verify~ : Bool = false,
 ) -> @tls.Client raise {
-  let roots = @x509.Roots::new(certs=trusted_certs)
-  @tls.Client::new(roots, alpn~, suites=[
+  let roots = if trusted_certs.is_empty() {
+    @roots.mozilla()
+  } else {
+    @x509.Roots::new(certs=trusted_certs)
+  }
+  let verify : @tls.Verify = if insecure_skip_verify {
+    @tls.Verify::Custom(fn(_chain, _host) { () })
+  } else {
+    @tls.Verify::Chain
+  }
+  @tls.Client::new(roots, alpn~, verify~, suites=[
     @record.Suite::ChaCha20Poly1305,
     @record.Suite::Aes128Gcm,
     @record.Suite::Aes256Gcm,

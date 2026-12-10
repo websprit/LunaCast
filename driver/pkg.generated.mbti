@@ -22,7 +22,7 @@ pub fn build_mtls_server(ServerCert, ArrayView[Bytes], alpn? : Array[String]) ->
 
 pub fn[A] build_quic_endpoint(QuicServerConfig, ServerCert, rand? : (Int32) -> Bytes, address? : (A) -> Bytes) -> @conn.Endpoint[A] raise
 
-pub fn build_tls_client(ArrayView[Bytes], alpn? : Array[String]) -> @tls.Client raise
+pub fn build_tls_client(ArrayView[Bytes], alpn? : Array[String], insecure_skip_verify? : Bool) -> @tls.Client raise
 
 pub fn build_tls_server(ServerCert, alpn? : Array[String]) -> @tls.Server raise
 

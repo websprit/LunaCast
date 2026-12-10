@@ -1,0 +1,17 @@
+import {
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/async",
+  "moonbitlang/async/socket",
+  "moonbitstack/moonquic/conn",
+  "websprit/lunacast/driver",
+  "websprit/lunacast/loc",
+  "websprit/lunacast/moqt/session",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/sframe",
+}
+
+import {
+  "websprit/lunacast/server",
+} for "test"
+
+supported_targets = "native"

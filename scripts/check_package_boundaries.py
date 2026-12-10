@@ -67,9 +67,10 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
     "sframe": set(),
     "sfu": {"loc", "moqt/wire", "msf", "relay"},
     "wasm_sdk": {"loc", "moqt/session", "moqt/wire", "msf"},
-    # Layer 2 — Native transport, directory, cascade & server runtime
+    # Layer 2 — Native transport, directory, cascade, client & server runtime
     "driver": {"cid"},
     "cluster": {"moqt/wire"},
+    "client": {"driver", "loc", "moqt/session", "moqt/wire", "sframe"},
     "cascade": {
         "cid",
         "cluster",
@@ -91,10 +92,11 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
         "sfu",
         "webtransport_h3",
     },
-    # Layer 3 — Production CLI binary
+    # Layer 3 — Production CLI binaries
     "cmd/lunacast": {"cascade", "server"},
+    "cmd/lunacast-cli": {"client", "loc", "moqt/wire"},
     # Layer 4 — Test harness & benchmark/probe tools (never in production closure)
-    "testkit": {"driver", "moqt/session", "moqt/wire"},
+    "testkit": {"client", "moqt/wire"},
     "bench/phase1_probe": set(),
     "bench/phase2_udp_bench": {"driver"},
     "bench/phase4_relay_bench": {

@@ -148,6 +148,34 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 - [x] **Phase 5 — 多进程集群与跨机级联**：实现 `cluster`（`etcd`/`redis`/`gossip`/`standalone`）、L2 32B 回环 + L3 Raw QUIC mTLS 级联、中途 `SIGKILL` 自愈与 `GOAWAY` 排空（`bench/lunacast_bench`、`bpf/`）。
 - [x] **Phase 6 — SFU 会议层、浏览器 Wasm-GC SDK 与部署清单**：实现 `sfu/`、`wasm_sdk/`（`web/lunacast_wasm.wasm`）、`web/` WebTransport + WS `QMUX-v1` + WebCodecs 舞台、HS256/EdDSA/JWK JWT 鉴权、房间管理 API + 防 SSRF 签名 Webhook 及 K8s/systemd 清单。
 - [x] **Phase 7 — 真多轨 Simulcast 切层、内置 Token CLI 与交付闭环**：打通 MSF `altGroup` 关键帧边界跨轨原子重绑定（`rebind_subscription_track`）、内置 `lunacast token` 安全签发子命令、浏览器双档位 Simulcast 推流（含无摄像头合成源回退）及可运行 `examples/` 套件。
+- [x] **演进阶段 1–4 — 协议一致性底座、集群治理、纯 Relay 模式与 Native CLI 生态**：完成机器校验 `docs/protocol-matrix.json`、四包 Fuzz/一致性套件、MoonBit <-> WebCrypto 扁平双槽 SFrame Epoch 轮换与 E2EE 默认隐藏音量头模式、向后兼容 `LO`/`LS` `hop_path`/成本/`node_epoch` 防护、多租户配额/`429` 限流/脱敏 `[AUDIT]` JSON、`--server-mode=relay` 纯 MoQ 模式、全节点 L2 Prometheus 指标聚合、跨平台无 root 弱网矩阵 `scripts/bench_netem_matrix.sh`、Layer 2 `client/` 与 `cmd/lunacast-cli`（支持 FFmpeg/AI 管道推拉流、`fetch` 与 `probe`）。
+
+---
+
+## Native 媒体与 AI 管道 CLI（`lunacast-cli`）
+
+```sh
+moon build --target native --release cmd/lunacast-cli
+CLI=./_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe
+
+# 1. 探测 QUIC 握手与 MOQT SETUP 延迟及服务端标识
+"$CLI" probe --addr 127.0.0.1:4433 --ca-cert cert.pem --json
+
+# 2. 将 FFmpeg 实时 H.264 Annex-B 流通过管道推入 MoQ Relay（可选 RFC 9605 SFrame E2EE）
+ffmpeg -re -i input.mp4 -c:v libx264 -f h264 - | \
+  E2EE_PASS="shared-secret" "$CLI" publish \
+    --addr 127.0.0.1:4433 --ca-cert cert.pem \
+    --ns room/demo/cam1 --track video-sframe \
+    --framing annexb --media-kind video \
+    --sframe-room demo --sframe-passphrase-env E2EE_PASS
+
+# 3. 订阅拉流并透明解密后直接管道输出给 ffplay 播放或落盘录制
+E2EE_PASS="shared-secret" "$CLI" subscribe \
+  --addr 127.0.0.1:4433 --ca-cert cert.pem \
+  --ns room/demo/cam1 --track video-sframe \
+  --framing raw --media-kind video \
+  --sframe-room demo --sframe-passphrase-env E2EE_PASS | ffplay -f h264 -
+```
 
 ---
 
@@ -157,6 +185,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 ```sh
 python3 scripts/check_package_boundaries.py
+python3 scripts/check_protocol_matrix.py
 python3 scripts/check_deploy_manifests.py
 make -C bpf selftest
 ./scripts/build_web_wasm.sh
@@ -166,6 +195,8 @@ moon test --target native
 moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 node scripts/test_sframe_webcrypto.mjs
 ./scripts/interop_phase2_chrome.sh
+./scripts/test_cli_e2e.sh
+QUICK=1 ./scripts/bench_netem_matrix.sh
 ```
 
 ---

@@ -148,6 +148,34 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 - [x] **Phase 5 — Multi-Process Cluster & Cascading**: Implemented `cluster` (`etcd`/`redis`/`gossip`/`standalone`), L2 32B Loopback TCP + L3 Raw QUIC mTLS cascade, `SIGKILL` survival, and `GOAWAY` drain (`bench/lunacast_bench`, `bpf/`).
 - [x] **Phase 6 — SFU Layer, Browser Wasm-GC SDK & Deploy Manifests**: Implemented `sfu/`, `wasm_sdk/` (`web/lunacast_wasm.wasm`), `web/` WebTransport + WS `QMUX-v1` + WebCodecs stage, HS256/EdDSA/JWK JWT auth, Room Admin APIs + SSRF-safe HMAC Webhooks, and K8s/systemd manifests.
 - [x] **Phase 7 — True Multi-Track Simulcast, Token CLI & Delivery Polish**: Wired atomic MSF `altGroup` cross-track IDR cutover (`rebind_subscription_track`), built-in `lunacast token` CLI, dual-rendition browser Simulcast with synthetic fallback, and runnable `examples/`.
+- [x] **Evolution Stages 1–4 — Protocol Conformance, Cluster Governance, Pure Relay & Native CLI Ecosystem**: Added machine-checked `docs/protocol-matrix.json`, 4-package Fuzz/conformance suites, MoonBit <-> WebCrypto flat dual-slot SFrame epoch rotation & E2EE hidden audio-level privacy mode, backward-compatible `LO`/`LS` `hop_path`/cost/`node_epoch` fencing, multi-tenant quotas + `429` rate limits + redacted `[AUDIT]` JSON, `--server-mode=relay` pure MoQ mode, whole-node L2 Prometheus histogram aggregation, rootless `scripts/bench_netem_matrix.sh`, Layer 2 `client/`, and `cmd/lunacast-cli` (`publish` / `subscribe` / `fetch` / `probe` for FFmpeg & AI pipes).
+
+---
+
+## Native Media & AI Pipeline CLI (`lunacast-cli`)
+
+```sh
+moon build --target native --release cmd/lunacast-cli
+CLI=./_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe
+
+# 1. Probe QUIC handshake & MOQT SETUP latency
+"$CLI" probe --addr 127.0.0.1:4433 --ca-cert cert.pem --json
+
+# 2. Pipe live FFmpeg H.264 Annex-B into a MOQT Relay (with optional RFC 9605 SFrame E2EE)
+ffmpeg -re -i input.mp4 -c:v libx264 -f h264 - | \
+  E2EE_PASS="shared-secret" "$CLI" publish \
+    --addr 127.0.0.1:4433 --ca-cert cert.pem \
+    --ns room/demo/cam1 --track video-sframe \
+    --framing annexb --media-kind video \
+    --sframe-room demo --sframe-passphrase-env E2EE_PASS
+
+# 3. Subscribe & pipe decrypted Annex-B directly into ffplay or recorder file
+E2EE_PASS="shared-secret" "$CLI" subscribe \
+  --addr 127.0.0.1:4433 --ca-cert cert.pem \
+  --ns room/demo/cam1 --track video-sframe \
+  --framing raw --media-kind video \
+  --sframe-room demo --sframe-passphrase-env E2EE_PASS | ffplay -f h264 -
+```
 
 ---
 
@@ -157,6 +185,7 @@ LunaCast targets **MoonBit `v1.0.0-rc1` or later** (`moon` CLI) on Linux (`x86_6
 
 ```sh
 python3 scripts/check_package_boundaries.py
+python3 scripts/check_protocol_matrix.py
 python3 scripts/check_deploy_manifests.py
 make -C bpf selftest
 ./scripts/build_web_wasm.sh
@@ -166,6 +195,8 @@ moon test --target native
 moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 node scripts/test_sframe_webcrypto.mjs
 ./scripts/interop_phase2_chrome.sh
+./scripts/test_cli_e2e.sh
+QUICK=1 ./scripts/bench_netem_matrix.sh
 ```
 
 ---

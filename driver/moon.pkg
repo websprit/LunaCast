@@ -5,6 +5,7 @@ import {
   "moonbitstack/mooncrypt/asn1",
   "moonbitstack/mooncrypt/hash/sha2",
   "moonbitstack/mooncrypt/sign/ecdsa",
+  "moonbitstack/mooncred/roots",
   "moonbitstack/mooncred/x509",
   "moonbitstack/moonseed",
   "moonbitstack/moonseed/system",
