@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0)'
+        description: 'Release tag name (e.g. v0.2.0)'
         required: true
         type: string
       prerelease:
@@ -39,9 +39,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Resolve release tag
+      - name: Validate and resolve release tag
         id: meta
-        run: echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+        env:
+          RAW_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$RAW_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid release tag: '$RAW_TAG' (allowed: A-Z a-z 0-9 . _ -)" >&2
+            exit 1
+          fi
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Install Linux native build dependencies
         if: runner.os == 'Linux'
@@ -58,10 +65,10 @@ jobs:
       - name: Update Mooncakes registry
         run: moon update
 
-      - name: Build release binary and Wasm-GC browser SDK
+      - name: Build release binaries and Wasm-GC browser SDK
         run: |
           ./scripts/build_web_wasm.sh
-          moon build --target native --release cmd/lunacast
+          moon build --target native --release cmd/lunacast cmd/lunacast-cli
 
       - name: Package release archive
         env:
@@ -71,9 +78,11 @@ jobs:
           STAGE="dist/lunacast-${TAG}-${TARGET}"
           mkdir -p "${STAGE}/bin" "${STAGE}/web" "${STAGE}/examples"
           cp _build/native/release/build/cmd/lunacast/lunacast.exe "${STAGE}/bin/lunacast"
-          chmod 0755 "${STAGE}/bin/lunacast"
-          # Smoke check built executable
+          cp _build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe "${STAGE}/bin/lunacast-cli"
+          chmod 0755 "${STAGE}/bin/lunacast" "${STAGE}/bin/lunacast-cli"
+          # Smoke check built executables
           "${STAGE}/bin/lunacast" --help >/dev/null
+          "${STAGE}/bin/lunacast-cli" --help >/dev/null
           cp web/*.html web/*.js web/lunacast_wasm.wasm "${STAGE}/web/"
           cp examples/meeting_dev_server.py "${STAGE}/examples/"
           cp README.md README.zh-CN.md LICENSE "${STAGE}/"
@@ -104,10 +113,19 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      - name: Resolve release tag
+      - name: Validate and resolve release tag
         id: meta
-        run: echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+        env:
+          RAW_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$RAW_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid release tag: '$RAW_TAG'" >&2
+            exit 1
+          fi
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Download all release archives
         uses: actions/download-artifact@v4
@@ -122,21 +140,45 @@ jobs:
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create or update GitHub Release
+      - name: Sync git tag and create/update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
+          # Keep the Git tag pointing at the exact commit built by this workflow run
+          # so Release source archives and commit badges never stay stale on re-runs.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$TAG"
+
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
-          else
-            EXTRA_ARGS=()
+            EDIT_ARGS=(
+              --title "LunaCast ${TAG}"
+              --target "$GITHUB_SHA"
+              --notes "Built from commit \`${SHORT_SHA}\` at ${BUILD_UTC}."
+            )
             if [ "$PRERELEASE" = "true" ]; then
-              EXTRA_ARGS+=(--prerelease)
+              EDIT_ARGS+=(--prerelease=true)
+            else
+              EDIT_ARGS+=(--prerelease=false --latest)
             fi
-            gh release create "$TAG" release-assets/* \
-              --title "LunaCast ${TAG}" \
-              --generate-notes \
-              "${EXTRA_ARGS[@]}"
+            gh release edit "$TAG" "${EDIT_ARGS[@]}"
+          else
+            CREATE_ARGS=(
+              --title "LunaCast ${TAG}"
+              --target "$GITHUB_SHA"
+              --generate-notes
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            else
+              CREATE_ARGS+=(--latest)
+            fi
+            gh release create "$TAG" release-assets/* "${CREATE_ARGS[@]}"
           fi
