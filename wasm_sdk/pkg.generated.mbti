@@ -110,14 +110,14 @@ pub struct LunaClient {
 pub fn LunaClient::active_data_streams(Self) -> Int32
 pub fn LunaClient::catalog_tracks(Self) -> Array[@msf.MsfTrack]
 pub fn LunaClient::clock_offset_us(Self) -> Int64
-pub fn LunaClient::encode_loc_frame_header(Self, UInt64, UInt64, UInt64, UInt64?, Int32, timestamp_us~ : UInt64, is_keyframe? : Bool, audio_level_dbov? : Byte, priority? : Byte, end_of_group? : Bool, include_subgroup_header? : Bool) -> Bytes raise
+pub fn LunaClient::encode_loc_frame_header(Self, UInt64, UInt64, UInt64, UInt64?, Int32, timestamp_us~ : UInt64, is_keyframe? : Bool, audio_level_dbov? : Byte, omit_video_marking? : Bool, priority? : Byte, end_of_group? : Bool, include_subgroup_header? : Bool) -> Bytes raise
 pub fn LunaClient::new(transport? : @session.Transport, auth_jwt? : Bytes, target_buffer_ms? : Int64) -> Self
 pub fn LunaClient::on_bidi_data(Self, UInt64, BytesView, Bool) -> Unit
 pub fn LunaClient::on_datagram(Self, BytesView, now_local_us? : Int64) -> Unit
 pub fn LunaClient::on_stop_sending(Self, UInt64, code? : UInt64) -> Unit
 pub fn LunaClient::on_stream_reset(Self, UInt64, code? : UInt64) -> Unit
 pub fn LunaClient::on_uni_data(Self, UInt64, BytesView, Bool, now_local_us? : Int64) -> Unit
-pub fn LunaClient::publish_loc_frame(Self, UInt64, UInt64, UInt64, BytesView, timestamp_us? : UInt64, is_keyframe? : Bool, audio_level_dbov? : Byte, priority? : Byte, end_of_group? : Bool) -> Bytes raise
+pub fn LunaClient::publish_loc_frame(Self, UInt64, UInt64, UInt64, BytesView, timestamp_us? : UInt64, is_keyframe? : Bool, audio_level_dbov? : Byte, omit_video_marking? : Bool, priority? : Byte, end_of_group? : Bool) -> Bytes raise
 pub fn LunaClient::publish_track(Self, @wire.FullTrackName, UInt64, track_properties? : Array[@wire.KeyValuePair]) -> UInt64?
 pub fn LunaClient::rotate_auth_jwt(Self, Bytes) -> Unit
 pub fn LunaClient::rx_partial_buffered_bytes(Self) -> Int32

@@ -1059,3 +1059,123 @@ test "Round 4 regression: PublisherUpdateRequested (PAUSED + NEW_GROUP_REQUEST),
     .unwrap()
   assert_eq(vad_sched.audio_level_dbov, Some(b'\x9E'))
 }
+
+///|
+test "e2ee_hidden_audio_level_omits_0x0C_and_0x09_and_classifies_audio_via_catalog" {
+  let cli = @wasm_sdk.LunaClient::new()
+  let srv = @session.MoqtSession::new(Server, transport=WebTransport)
+  let c_setup = try! cli.start_handshake()
+  let s_setup = try! srv.build_setup()
+  srv.on_uni_stream_data(2UL, c_setup[:], false, _ => ())
+  cli.on_uni_data(3UL, s_setup[:], false, now_local_us=1_000_000L)
+  ignore(cli.take_actions())
+  ignore(cli.take_events())
+  ignore(srv.take_events())
+
+  // Subscribe to room catalog + Alice's SFrame audio track.
+  let cat_sid = cli.subscribe_room_catalog(b"priv").unwrap()
+  let aud_track : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"priv", b"alice"], },
+    name: b"audio-sframe",
+  }
+  let aud_sid = cli.subscribe_track(aud_track).unwrap()
+  for a in cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) {
+      srv.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  ignore(srv.take_events())
+  assert_true(srv.respond_subscribe_ok(cat_sid, 1UL))
+  assert_true(srv.respond_subscribe_ok(aud_sid, 2UL))
+  for a in srv.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  ignore(cli.take_events())
+
+  // Feed an MSF catalog declaring `room/priv/alice/audio-sframe` as Opus SFrame audio.
+  let cat = try! @msf.MsfCatalog::new([
+    @msf.MsfTrack::audio(
+      "audio-sframe",
+      track_ns="room/priv/alice",
+      codec="opus",
+      bitrate=48_000L,
+      samplerate=48_000L,
+      channel_config="1",
+      encryption_scheme="sframe",
+      cipher_suite="AES_128_GCM_SHA256_128",
+    ),
+  ])
+  let cat_json = @msf.encode_catalog(cat)
+  let cat_buf = Buffer(capacity=cat_json.length() + 32)
+  let cat_hdr : @wire.SubgroupHeader = {
+    has_properties: false,
+    subgroup_id_mode: @wire.Zero,
+    end_of_group: true,
+    default_priority: false,
+    first_object: true,
+    track_alias: 1UL,
+    group_id: 1UL,
+    subgroup_id: 0UL,
+    priority: b'\x10',
+  }
+  @wire.encode_subgroup_header(cat_buf, cat_hdr)
+  let csw = @wire.SubgroupWriter::new(cat_hdr)
+  let cat_bytes = Bytes::from_iter(
+    cat_json.iter().map(fn(ch) { ch.to_int().to_byte() }),
+  )
+  try! csw.write_object(cat_buf, 0UL, b""[:], cat_bytes[:])
+  cli.on_uni_data(11UL, cat_buf.to_bytes()[:], true, now_local_us=1_000_000L)
+  let cat_evs = cli.take_events()
+  assert_true(cat_evs.any(fn(e) { e is CatalogUpdated(_) }))
+
+  // Publish an E2EE privacy-mode audio frame: NO audio_level_dbov, omit_video_marking=true!
+  let pub_cli = @wasm_sdk.LunaClient::new()
+  let priv_pkt = try! pub_cli.publish_loc_frame(
+    2UL,
+    5UL,
+    0UL,
+    b"encrypted-opus"[:],
+    timestamp_us=2_000_000UL,
+    is_keyframe=true,
+    omit_video_marking=true,
+    end_of_group=true,
+  )
+  // Verify wire LOC properties carry ONLY TIMESCALE (0x08) and TIMESTAMP (0x10) — no 0x0C, no 0x09!
+  let (uhdr, ulen) = (try! @wire.parse_uni_stream_header(priv_pkt[:])).unwrap()
+  guard uhdr is @wire.UniStreamHeader::Subgroup(sh) else {
+    fail("expected subgroup header")
+  }
+  let sgr = @wire.SubgroupReader::new(sh)
+  let mut got_props : Bytes = b""
+  try! sgr.feed(priv_pkt[ulen:], true, ch => {
+    got_props = ch.properties.to_owned()
+  })
+  let parsed_meta = try! @loc.parse_loc_properties(got_props[:])
+  assert_false(parsed_meta.has_audio_level())
+  assert_false(parsed_meta.has_video_marking())
+  assert_eq(parsed_meta.timestamp_us(), Some(2_000_000UL))
+
+  // Plan A `schedule_loc_meta` MUST return `audio_level_dbov = None` and `is_keyframe = true`
+  // while still scheduling on the audio playhead (never dropped as late video!).
+  let sched = cli
+    .schedule_loc_meta(2UL, 5UL, 0UL, 0UL, got_props[:], 5_000_000L)
+    .unwrap()
+  assert_eq(sched.audio_level_dbov, None)
+  assert_true(sched.is_keyframe)
+  assert_true(sched.schedule is RenderAt(..))
+
+  // Full `on_uni_data` path MUST also yield `audio_level_dbov = None` & `is_keyframe = true`.
+  cli.on_uni_data(15UL, priv_pkt[:], true, now_local_us=5_020_000L)
+  let mut saw_priv = false
+  for ev in cli.take_events() {
+    if ev is MediaFrame(f) && f.track == aud_track && f.group_id == 5UL {
+      assert_eq(f.audio_level_dbov, None)
+      assert_true(f.is_keyframe)
+      assert_true(f.schedule is RenderAt(..))
+      saw_priv = true
+    }
+  }
+  assert_true(saw_priv)
+}

@@ -46,6 +46,10 @@ pub fn namespace_from_string(String) -> @wire.TrackNamespace raise MsfError
 
 pub fn room_catalog_track(Bytes) -> @wire.FullTrackName raise MsfError
 
+pub fn validate_catalog(MsfCatalog) -> Result[Unit, Array[String]]
+
+pub fn validate_delta(MsfDelta) -> Result[Unit, Array[String]]
+
 // Errors
 #derive(Eq, @debug.Debug)
 pub(all) suberror MsfError {

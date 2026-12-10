@@ -131,6 +131,7 @@ const MAX_SFRAME_PLAINTEXT_BYTES = 64 * 1024 * 1024; // 64 MiB hard frame ceilin
 const REPLAY_WINDOW_SIZE = 128n;
 const REPLAY_WINDOW_MASK = (1n << REPLAY_WINDOW_SIZE) - 1n;
 const PBKDF2_ITERATIONS = 100_000;
+const MAX_RATCHET_STEPS = 64;
 const MAX_VERIFIED_KIDS_PER_PUBLISHER = 8;
 const MAX_VERIFIED_PUBLISHER_BUCKETS = 64;
 const COLD_FAIL_WINDOW_MS = 200;
@@ -141,6 +142,8 @@ const LABEL_PREFIX_SALT = te.encode("SFrame 1.0 Secret salt ");
 const LABEL_RATCHET = te.encode("SFrame 1.0 Ratchet");
 const LABEL_ROOM_FP = te.encode("LunaCast SFrame 1.0 Fingerprint");
 const LABEL_ROOM_BASEKEY = te.encode("LunaCast SFrame 1.0 BaseKey ");
+const LABEL_ROOM_EPOCH_BASEKEY = te.encode("LunaCast SFrame 1.0 EpochBaseKey ");
+const LABEL_ROOM_EPOCH_RATCHET = te.encode("LunaCast SFrame 1.0 EpochRatchet");
 const FRAME_META_MAGIC = te.encode("lc-sframe-v1\0");
 
 function requireSubtle() {
@@ -202,6 +205,17 @@ function minBeBytesLen(v) {
 function writeBeUint(out, offset, v, len) {
   for (let i = len - 1; i >= 0; i--) {
     out[offset + (len - 1 - i)] = Number((v >> BigInt(i * 8)) & 0xffn);
+  }
+}
+
+function u32be(v) {
+  const n = Number(v) >>> 0;
+  return new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+}
+
+function assertValidEpoch(epoch) {
+  if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffff_ffff) {
+    throw new RangeError("epoch must be an unsigned 32-bit integer");
   }
 }
 
@@ -745,26 +759,12 @@ export function buildFrameMetadata(roomId, publisherUid, kind, groupId, objectId
   return out;
 }
 
-/**
- * Derive a room-bound non-extractable RFC 9605 SFrame media encryption context from `passphrase`.
- * Bit-for-bit interoperable with MoonBit `RoomSFrameKeyring::from_passphrase`.
- */
-export async function createRoomE2eeContext(
-  roomId,
-  passphrase,
-  { cipherSuite = SFRAME_SUITE_AES_128_GCM_SHA256_128, antiReplay = true } = {},
-) {
-  const cleanPass = typeof passphrase === "string" ? passphrase : "";
-  if (!cleanPass) return null;
-  if (typeof roomId !== "string" || roomId.length === 0) {
-    throw new TypeError("roomId must be a non-empty string when creating SFrame E2EE context");
-  }
-  const subtle = requireSubtle();
-  const suite = resolveCipherSuite(cipherSuite);
-  const roomIdBytes = te.encode(roomId);
-
-  const pbkdfKey = await subtle.importKey("raw", te.encode(cleanPass), "PBKDF2", false, ["deriveBits"]);
-  const salt = te.encode(`lunacast-sframe-v1:${roomId}`);
+async function deriveEpochPrkKeyFromPassphrase(subtle, suite, roomId, passphrase, epoch) {
+  assertValidEpoch(epoch);
+  const pbkdfKey = await subtle.importKey("raw", te.encode(passphrase), "PBKDF2", false, ["deriveBits"]);
+  const salt = te.encode(
+    epoch === 0 ? `lunacast-sframe-v1:${roomId}` : `lunacast-sframe-v1:${roomId}:e${epoch}`,
+  );
   const epochSecret = new Uint8Array(
     await subtle.deriveBits(
       { name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITERATIONS },
@@ -774,33 +774,79 @@ export async function createRoomE2eeContext(
   );
   const roomPrkBytes = await hkdfExtractPrk(subtle, suite.hash, suite.nh, epochSecret);
   epochSecret.fill(0);
-  const roomPrkKey = await importPrkHmacKey(subtle, suite.hash, roomPrkBytes);
+  const prkKey = await importPrkHmacKey(subtle, suite.hash, roomPrkBytes);
   roomPrkBytes.fill(0);
+  return prkKey;
+}
 
-  const fpBytes = await hkdfExpandFromPrkKey(subtle, roomPrkKey, suite.nh, LABEL_ROOM_FP, 4);
-  const fingerprintHex = toHex(fpBytes);
+async function deriveEpochPrkKeyFromRawSecret(subtle, suite, rawSecret) {
+  const secretView = asUint8View(rawSecret);
+  if (secretView.byteLength !== 32) {
+    throw new RangeError(`rawSecret must be exactly 32 bytes, got ${secretView.byteLength}`);
+  }
+  const roomPrkBytes = await hkdfExtractPrk(subtle, suite.hash, suite.nh, secretView);
+  const prkKey = await importPrkHmacKey(subtle, suite.hash, roomPrkBytes);
+  roomPrkBytes.fill(0);
+  return prkKey;
+}
+
+async function createEpochSlot(subtle, suite, epoch, prkKey) {
+  const fpInfo = epoch === 0 ? LABEL_ROOM_FP : concatBytes(LABEL_ROOM_FP, u32be(epoch));
+  const fpBytes = await hkdfExpandFromPrkKey(subtle, prkKey, suite.nh, fpInfo, 4);
+  return {
+    epoch,
+    prkKey,
+    fingerprintHex: toHex(fpBytes),
+    // Map<publisherUid, Map<"kind#kid", { keyMat, salt, replay }>>
+    publisherRecvBuckets: new Map(),
+  };
+}
+
+function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiReplay, initialSlot) {
+  let activeSlot = initialSlot;
+  // Flat single-slot grace window (`{ slot, expiresAtMs }` or `null`). Never chained.
+  let prevSlotEntry = null;
 
   const usedSendStreamIds = new Set();
   const usedLocalRawKids = new Set();
-  // Map<publisherUid, Map<"kind#kid", { keyMat, salt, replay }>>
-  const publisherRecvBuckets = new Map();
-  // Map<publisherUid, { windowStartMs, failCount }> for cold-path random-KID flood throttling
+  // Map<publisherUid, { windowStartMs, failCount }> shared across active & previous slots.
   const coldFailLimiter = new Map();
 
-  async function deriveStreamBaseKey(publisherUid, kind, kidBig) {
+  async function deriveStreamBaseKeyForSlot(slot, publisherUid, kind, kidBig) {
     const uidBytes = te.encode(String(publisherUid));
     const kindBytes = te.encode(String(kind));
+    const prefix = slot.epoch === 0 ? LABEL_ROOM_BASEKEY : LABEL_ROOM_EPOCH_BASEKEY;
+    const epochBytes = slot.epoch === 0 ? 0 : 4;
     const info = new Uint8Array(
-      LABEL_ROOM_BASEKEY.byteLength + 20 + roomIdBytes.byteLength + uidBytes.byteLength + kindBytes.byteLength,
+      prefix.byteLength + epochBytes + 20 + roomIdBytes.byteLength + uidBytes.byteLength + kindBytes.byteLength,
     );
     let off = 0;
-    info.set(LABEL_ROOM_BASEKEY, off);
-    off += LABEL_ROOM_BASEKEY.byteLength;
+    info.set(prefix, off);
+    off += prefix.byteLength;
+    if (slot.epoch !== 0) {
+      info.set(u32be(slot.epoch), off);
+      off += 4;
+    }
     off = writeLp32Bytes(info, off, roomIdBytes);
     off = writeLp32Bytes(info, off, uidBytes);
     off = writeLp32Bytes(info, off, kindBytes);
     writeBeUint(info, off, kidBig, 8);
-    return new Uint8Array(await hkdfExpandFromPrkKey(subtle, roomPrkKey, suite.nh, info, suite.nk));
+    return new Uint8Array(await hkdfExpandFromPrkKey(subtle, slot.prkKey, suite.nh, info, suite.nk));
+  }
+
+  function installNextSlot(nextSlot, nowMs, graceMs) {
+    const prior = activeSlot;
+    activeSlot = nextSlot;
+    if (!Number.isFinite(graceMs) || graceMs <= 0) {
+      prior.publisherRecvBuckets.clear();
+      prevSlotEntry = null;
+    } else {
+      if (prevSlotEntry) {
+        prevSlotEntry.slot.publisherRecvBuckets.clear();
+      }
+      prevSlotEntry = { slot: prior, expiresAtMs: nowMs + graceMs };
+    }
+    return activeSlot.epoch;
   }
 
   function allocateFreshStreamKid() {
@@ -843,39 +889,29 @@ export async function createRoomE2eeContext(
     }
   }
 
-  async function decryptFrameWithMeta(wireBytes, publisherUid, kind, groupId, objectId, isKeyframe) {
-    const wire = asUint8View(wireBytes);
-    const { kid, ctr, headerBytes, byteLength } = decodeSFrameHeader(wire, { strictCanonical: true });
-    if (wire.byteLength < byteLength + suite.nt) {
-      throw new Error("Truncated or unencrypted media frame rejected under RFC 9605 SFrame");
-    }
-    const meta = buildFrameMetadata(roomId, publisherUid, kind, groupId, objectId, isKeyframe);
-    const aad = concatBytes(headerBytes, meta);
-    const body = wire.subarray(byteLength);
-    const streamKey = `${kind}#${kid.toString()}`;
-
-    const existingBucket = publisherRecvBuckets.get(publisherUid);
+  async function tryCachedSlotDecrypt(slot, publisherUid, streamKey, kid, ctr, aad, body) {
+    const existingBucket = slot.publisherRecvBuckets.get(publisherUid);
     const cached = existingBucket ? existingBucket.get(streamKey) : undefined;
-    if (cached) {
-      if (antiReplay && cached.replay.isDuplicateOrTooOld(ctr)) {
-        throw new Error(`SFrame replay detected (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
-      }
-      const nonce = formSFrameNonce(cached.salt, ctr);
-      const plaintext = await aeadOpenWithPrepared(subtle, suite, cached.keyMat, nonce, aad, body);
-      if (antiReplay) {
-        if (cached.replay.isDuplicateOrTooOld(ctr)) {
-          plaintext.fill(0);
-          throw new Error(`SFrame replay detected across concurrent decrypt (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
-        }
-        cached.replay.commitAuthenticated(ctr);
-      }
-      existingBucket.delete(streamKey);
-      existingBucket.set(streamKey, cached);
-      return { kid, ctr, plaintext };
+    if (!cached) return null;
+    if (antiReplay && cached.replay.isDuplicateOrTooOld(ctr)) {
+      throw new Error(`SFrame replay detected (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
     }
+    const nonce = formSFrameNonce(cached.salt, ctr);
+    const plaintext = await aeadOpenWithPrepared(subtle, suite, cached.keyMat, nonce, aad, body);
+    if (antiReplay) {
+      if (cached.replay.isDuplicateOrTooOld(ctr)) {
+        plaintext.fill(0);
+        throw new Error(`SFrame replay detected across concurrent decrypt (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
+      }
+      cached.replay.commitAuthenticated(ctr);
+    }
+    existingBucket.delete(streamKey);
+    existingBucket.set(streamKey, cached);
+    return { kid, ctr, plaintext };
+  }
 
-    checkColdPathRateLimit(publisherUid);
-    const baseKey = await deriveStreamBaseKey(publisherUid, kind, kid);
+  async function coldDecryptAndAdmit(slot, publisherUid, kind, streamKey, kid, ctr, aad, body) {
+    const baseKey = await deriveStreamBaseKeyForSlot(slot, publisherUid, kind, kid);
     const derived = await deriveSFrameKeySalt(suite.id, kid, baseKey);
     baseKey.fill(0);
     const keyMat = await prepareCryptoKeyMaterial(subtle, suite, derived.sframeKey, ["decrypt"]);
@@ -883,21 +919,15 @@ export async function createRoomE2eeContext(
     derived.sframeKey.fill(0);
 
     const nonce = formSFrameNonce(derived.sframeSalt, ctr);
-    let plaintext;
-    try {
-      plaintext = await aeadOpenWithPrepared(subtle, suite, keyMat, nonce, aad, body);
-    } catch (err) {
-      recordColdPathFailure(publisherUid);
-      throw err;
-    }
+    const plaintext = await aeadOpenWithPrepared(subtle, suite, keyMat, nonce, aad, body);
 
-    let bucket = publisherRecvBuckets.get(publisherUid);
+    let bucket = slot.publisherRecvBuckets.get(publisherUid);
     if (!bucket) {
-      if (publisherRecvBuckets.size >= MAX_VERIFIED_PUBLISHER_BUCKETS) {
-        publisherRecvBuckets.delete(publisherRecvBuckets.keys().next().value);
+      if (slot.publisherRecvBuckets.size >= MAX_VERIFIED_PUBLISHER_BUCKETS) {
+        slot.publisherRecvBuckets.delete(slot.publisherRecvBuckets.keys().next().value);
       }
       bucket = new Map();
-      publisherRecvBuckets.set(publisherUid, bucket);
+      slot.publisherRecvBuckets.set(publisherUid, bucket);
     }
     const raced = bucket.get(streamKey);
     if (raced) {
@@ -921,17 +951,147 @@ export async function createRoomE2eeContext(
     return { kid, ctr, plaintext };
   }
 
+  async function decryptFrameWithMeta(
+    wireBytes,
+    publisherUid,
+    kind,
+    groupId,
+    objectId,
+    isKeyframe,
+    nowMs = Date.now(),
+  ) {
+    // Lazily erase expired previous epoch slot before decrypting.
+    if (prevSlotEntry && nowMs > prevSlotEntry.expiresAtMs) {
+      prevSlotEntry.slot.publisherRecvBuckets.clear();
+      prevSlotEntry = null;
+    }
+
+    const wire = asUint8View(wireBytes);
+    const { kid, ctr, headerBytes, byteLength } = decodeSFrameHeader(wire, { strictCanonical: true });
+    if (wire.byteLength < byteLength + suite.nt) {
+      throw new Error("Truncated or unencrypted media frame rejected under RFC 9605 SFrame");
+    }
+    const meta = buildFrameMetadata(roomId, publisherUid, kind, groupId, objectId, isKeyframe);
+    const aad = concatBytes(headerBytes, meta);
+    const body = wire.subarray(byteLength);
+    const streamKey = `${kind}#${kid.toString()}`;
+
+    // 1. Hot path: active epoch verified bucket.
+    const activeHit = await tryCachedSlotDecrypt(activeSlot, publisherUid, streamKey, kid, ctr, aad, body);
+    if (activeHit) return activeHit;
+
+    // 2. Hot path: previous epoch verified bucket (in-flight frames inside grace window).
+    const activePrev = prevSlotEntry;
+    if (activePrev) {
+      const prevHit = await tryCachedSlotDecrypt(activePrev.slot, publisherUid, streamKey, kid, ctr, aad, body);
+      if (prevHit) return prevHit;
+    }
+
+    // 3. Cold path: bounded by one unified per-publisher failure rate limiter across both slots.
+    checkColdPathRateLimit(publisherUid);
+    const curActive = activeSlot;
+    try {
+      return await coldDecryptAndAdmit(curActive, publisherUid, kind, streamKey, kid, ctr, aad, body);
+    } catch (activeErr) {
+      if (activePrev && nowMs <= activePrev.expiresAtMs) {
+        try {
+          return await coldDecryptAndAdmit(activePrev.slot, publisherUid, kind, streamKey, kid, ctr, aad, body);
+        } catch {
+          recordColdPathFailure(publisherUid);
+          throw activeErr;
+        }
+      }
+      recordColdPathFailure(publisherUid);
+      throw activeErr;
+    }
+  }
+
   return {
     roomId,
-    fingerprintHex,
     cipherSuiteId: suite.id,
     cipherSuiteName: suite.name,
-    deriveStreamBaseKey: (publisherUid, kind, kid) =>
-      deriveStreamBaseKey(publisherUid, kind, toU64(kid, "KID")),
+    get epoch() {
+      return activeSlot.epoch;
+    },
+    get currentEpoch() {
+      return activeSlot.epoch;
+    },
+    get fingerprintHex() {
+      return activeSlot.fingerprintHex;
+    },
+    get hasPreviousEpoch() {
+      return prevSlotEntry !== null;
+    },
 
     /**
-     * Create a per-encoder-stream RFC 9605 encryptor with its own fresh 64-bit `KID`
-     * (or caller-supplied `explicitKid` for deterministic vector testing) and monotonic `CTR` (`0, 1, 2, ...`).
+     * Path A: One-way forward-secrecy epoch ratchet (`1 <= steps <= 64`).
+     */
+    async rotateRatchet({ steps = 1, nowMs = Date.now(), graceMs = 10_000 } = {}) {
+      if (!Number.isInteger(steps) || steps < 1 || steps > MAX_RATCHET_STEPS) {
+        throw new RangeError(`ratchet steps must be in 1..${MAX_RATCHET_STEPS}, got ${steps}`);
+      }
+      if (activeSlot.epoch > 0xffff_ffff - steps) {
+        throw new RangeError("SFrame epoch overflow");
+      }
+      let curEpoch = activeSlot.epoch;
+      let curPrkKey = activeSlot.prkKey;
+      for (let i = 0; i < steps; i += 1) {
+        const nextEpoch = curEpoch + 1;
+        const info = concatBytes(LABEL_ROOM_EPOCH_RATCHET, u32be(nextEpoch));
+        const nextSecret = await hkdfExpandFromPrkKey(subtle, curPrkKey, suite.nh, info, 32);
+        const nextPrkBytes = await hkdfExtractPrk(subtle, suite.hash, suite.nh, nextSecret);
+        nextSecret.fill(0);
+        curPrkKey = await importPrkHmacKey(subtle, suite.hash, nextPrkBytes);
+        nextPrkBytes.fill(0);
+        curEpoch = nextEpoch;
+      }
+      const nextSlot = await createEpochSlot(subtle, suite, curEpoch, curPrkKey);
+      return installNextSlot(nextSlot, nowMs, graceMs);
+    },
+
+    /**
+     * Path B (Passphrase): Post-compromise rotation injecting a new passphrase at `epoch + 1`.
+     */
+    async rotatePassphrase(newPassphrase, { nowMs = Date.now(), graceMs = 10_000 } = {}) {
+      const clean = typeof newPassphrase === "string" ? newPassphrase : "";
+      if (!clean) {
+        throw new TypeError("newPassphrase must be a non-empty string");
+      }
+      if (activeSlot.epoch === 0xffff_ffff) {
+        throw new RangeError("SFrame epoch overflow");
+      }
+      const nextEpoch = activeSlot.epoch + 1;
+      const nextPrkKey = await deriveEpochPrkKeyFromPassphrase(subtle, suite, roomId, clean, nextEpoch);
+      const nextSlot = await createEpochSlot(subtle, suite, nextEpoch, nextPrkKey);
+      return installNextSlot(nextSlot, nowMs, graceMs);
+    },
+
+    /**
+     * Path B (Raw Secret): Post-compromise rotation injecting a 32-byte external secret at `epoch + 1`.
+     */
+    async rotateRawSecret(rawSecret, { nowMs = Date.now(), graceMs = 10_000 } = {}) {
+      if (activeSlot.epoch === 0xffff_ffff) {
+        throw new RangeError("SFrame epoch overflow");
+      }
+      const nextEpoch = activeSlot.epoch + 1;
+      const nextPrkKey = await deriveEpochPrkKeyFromRawSecret(subtle, suite, rawSecret);
+      const nextSlot = await createEpochSlot(subtle, suite, nextEpoch, nextPrkKey);
+      return installNextSlot(nextSlot, nowMs, graceMs);
+    },
+
+    dropPreviousEpoch() {
+      if (prevSlotEntry) {
+        prevSlotEntry.slot.publisherRecvBuckets.clear();
+        prevSlotEntry = null;
+      }
+    },
+
+    deriveStreamBaseKey: (publisherUid, kind, kid) =>
+      deriveStreamBaseKeyForSlot(activeSlot, publisherUid, kind, toU64(kid, "KID")),
+
+    /**
+     * Create a per-encoder-stream RFC 9605 encryptor bound to the current active epoch with a fresh
+     * 64-bit `KID` (or caller-supplied `explicitKid` for deterministic vector testing) and monotonic `CTR`.
      */
     createStreamEncryptor(publisherUid, kind, explicitKid = undefined) {
       if (!publisherUid || !kind) {
@@ -944,10 +1104,11 @@ export async function createRoomE2eeContext(
       }
       usedSendStreamIds.add(sendId);
 
+      const boundSlot = activeSlot;
       let nextCtr = 0n;
       let exhausted = false;
       const readyPromise = (async () => {
-        const baseKey = await deriveStreamBaseKey(publisherUid, kind, kidBig);
+        const baseKey = await deriveStreamBaseKeyForSlot(boundSlot, publisherUid, kind, kidBig);
         const derived = await deriveSFrameKeySalt(suite.id, kidBig, baseKey);
         baseKey.fill(0);
         const keyMat = await prepareCryptoKeyMaterial(subtle, suite, derived.sframeKey, ["encrypt"]);
@@ -971,14 +1132,66 @@ export async function createRoomE2eeContext(
         return concatBytes(header, ct);
       };
       encryptFrame.kid = kidBig;
+      encryptFrame.epoch = boundSlot.epoch;
       return encryptFrame;
     },
 
     decryptFrameWithMeta,
 
-    async decryptFrame(wireBytes, publisherUid, kind, groupId, objectId, isKeyframe) {
-      const res = await decryptFrameWithMeta(wireBytes, publisherUid, kind, groupId, objectId, isKeyframe);
+    async decryptFrame(wireBytes, publisherUid, kind, groupId, objectId, isKeyframe, nowMs = Date.now()) {
+      const res = await decryptFrameWithMeta(
+        wireBytes,
+        publisherUid,
+        kind,
+        groupId,
+        objectId,
+        isKeyframe,
+        nowMs,
+      );
       return res.plaintext;
     },
   };
+}
+
+/**
+ * Derive a room-bound non-extractable RFC 9605 SFrame media encryption context from `passphrase`.
+ * Bit-for-bit interoperable with MoonBit `RoomSFrameKeyring::from_passphrase`.
+ */
+export async function createRoomE2eeContext(
+  roomId,
+  passphrase,
+  { cipherSuite = SFRAME_SUITE_AES_128_GCM_SHA256_128, antiReplay = true, epoch = 0 } = {},
+) {
+  const cleanPass = typeof passphrase === "string" ? passphrase : "";
+  if (!cleanPass) return null;
+  if (typeof roomId !== "string" || roomId.length === 0) {
+    throw new TypeError("roomId must be a non-empty string when creating SFrame E2EE context");
+  }
+  const subtle = requireSubtle();
+  const suite = resolveCipherSuite(cipherSuite);
+  const roomIdBytes = te.encode(roomId);
+  const prkKey = await deriveEpochPrkKeyFromPassphrase(subtle, suite, roomId, cleanPass, epoch);
+  const slot = await createEpochSlot(subtle, suite, epoch, prkKey);
+  return buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiReplay, slot);
+}
+
+/**
+ * Derive a room-bound non-extractable RFC 9605 SFrame context from an external 32-byte root secret.
+ * Bit-for-bit interoperable with MoonBit `RoomSFrameKeyring::from_raw_secret`.
+ */
+export async function createRoomE2eeContextFromRawSecret(
+  roomId,
+  rawSecret,
+  { cipherSuite = SFRAME_SUITE_AES_128_GCM_SHA256_128, antiReplay = true, epoch = 0 } = {},
+) {
+  if (typeof roomId !== "string" || roomId.length === 0) {
+    throw new TypeError("roomId must be a non-empty string when creating SFrame E2EE context");
+  }
+  assertValidEpoch(epoch);
+  const subtle = requireSubtle();
+  const suite = resolveCipherSuite(cipherSuite);
+  const roomIdBytes = te.encode(roomId);
+  const prkKey = await deriveEpochPrkKeyFromRawSecret(subtle, suite, rawSecret);
+  const slot = await createEpochSlot(subtle, suite, epoch, prkKey);
+  return buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiReplay, slot);
 }

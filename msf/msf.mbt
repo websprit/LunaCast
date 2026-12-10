@@ -791,7 +791,11 @@ pub fn decode_catalog(raw : String) -> CatalogDoc raise MsfError {
       kept[k] = v
     }
   }
-  Independent({ root: kept, tracks, })
+  let cat = { root: kept, tracks, }
+  match validate_catalog(cat) {
+    Ok(_) => Independent(cat)
+    Err(errors) => raise MsfError(errors.join("; "))
+  }
 }
 
 ///|
@@ -828,6 +832,10 @@ pub fn apply_delta(
   d : MsfDelta,
   catalog_ns? : String,
 ) -> MsfCatalog raise MsfError {
+  match validate_delta(d) {
+    Ok(_) => ()
+    Err(errors) => raise MsfError(errors.join("; "))
+  }
   let tracks = cat.tracks.copy()
   let complete = cat.is_complete()
   for op in d.ops {
@@ -890,7 +898,11 @@ pub fn apply_delta(
     root[k] = v
   }
   root["generatedAt"] = Json::number(d.generated_at_ms.to_double())
-  { root, tracks, }
+  let next = { root, tracks, }
+  match validate_catalog(next) {
+    Ok(_) => next
+    Err(errors) => raise MsfError(errors.join("; "))
+  }
 }
 
 // ---------------------------------------------------------------------------

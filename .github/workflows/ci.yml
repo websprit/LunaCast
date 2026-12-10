@@ -43,6 +43,7 @@ jobs:
         run: |
           python3 scripts/check_package_boundaries.py
           python3 scripts/check_deploy_manifests.py
+          python3 scripts/check_protocol_matrix.py
           en_lines=$(wc -l < docs/architecture.md | tr -d ' ')
           zh_lines=$(wc -l < docs/architecture.zh-CN.md | tr -d ' ')
           test "$en_lines" = "$zh_lines"

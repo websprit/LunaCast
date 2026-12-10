@@ -377,6 +377,7 @@ export class WasmLunaClient {
     endOfGroup = true,
     priority = 0x80,
     audioLevelDbov = null,
+    omitVideoMarking = false,
     returnWire = true,
   }) {
     this._ensureOpen();
@@ -385,6 +386,7 @@ export class WasmLunaClient {
     if (isKeyframe) flags |= 1;
     if (endOfGroup) flags |= 2;
     if (audioLevelDbov !== null && audioLevelDbov !== undefined) flags |= 4;
+    if (omitVideoMarking) flags |= 32;
     const len = this.mod.e.lunacast_client_publish_loc_frame(
       this.handle,
       toI64BigInt(trackAlias, true),
@@ -415,6 +417,7 @@ export class WasmLunaClient {
     endOfGroup = false,
     priority = 0x80,
     audioLevelDbov = null,
+    omitVideoMarking = false,
     includeSubgroupHeader = true,
   }) {
     this._ensureOpen();
@@ -424,6 +427,7 @@ export class WasmLunaClient {
     if (audioLevelDbov !== null && audioLevelDbov !== undefined) flags |= 4;
     if (includeSubgroupHeader) flags |= 8;
     if (prevObjectId !== null && prevObjectId !== undefined) flags |= 16;
+    if (omitVideoMarking) flags |= 32;
     const len = this.mod.e.lunacast_client_encode_loc_header(
       this.handle,
       toI64BigInt(trackAlias, true),

@@ -15,6 +15,7 @@ import {
   sframeAeadOpen,
   SFrameContext,
   createRoomE2eeContext,
+  createRoomE2eeContextFromRawSecret,
   isSFrameTrack,
 } from "../web/e2ee_crypto.js";
 
@@ -203,3 +204,114 @@ for (let mkid = 500n; mkid < 532n; mkid++) {
 }
 await assert.rejects(() => bobCtx.decryptFrame(wire0, "alice", "video", 10n, 0n, true), /replay/);
 console.log("[PASS] Cross-language MoonBit <-> WebCrypto RoomSFrameKeyring bit-for-bit vectors & bucket isolation");
+
+// Cross-language MoonBit <-> WebCrypto Epoch Rotation (Path A ratchet, Path B passphrase/rawSecret,
+// flat dual-slot grace window, graceMs=0 immediate drop, expiry lazy erasure, unified cold-path throttling).
+const rotTx = await createRoomE2eeContext("standup", "correct-horse-battery-staple");
+const rotRx = await createRoomE2eeContext("standup", "correct-horse-battery-staple");
+assert.equal(rotTx.epoch, 0);
+assert.equal(rotTx.fingerprintHex, "57e629d0");
+
+const encE0 = rotTx.createStreamEncryptor("alice", "video", 0x1000n);
+const e0Frame0 = await encE0(Buffer.from("e0-f0"), 1n, 0n, true);
+const e0Frame1 = await encE0(Buffer.from("e0-f1"), 1n, 1n, false);
+const e0Frame2 = await encE0(Buffer.from("e0-f2"), 1n, 2n, false);
+assert.equal(
+  Buffer.from(await rotRx.decryptFrame(e0Frame0, "alice", "video", 1n, 0n, true, 500)).toString("utf8"),
+  "e0-f0",
+);
+
+// Path A: 1-step forward-secrecy ratchet (0 -> 1) with 5s grace window.
+assert.equal(await rotTx.rotateRatchet({ steps: 1, nowMs: 1000, graceMs: 5000 }), 1);
+assert.equal(await rotRx.rotateRatchet({ steps: 1, nowMs: 1000, graceMs: 5000 }), 1);
+assert.equal(rotTx.fingerprintHex, "d4a5c411");
+assert.equal(rotRx.fingerprintHex, "d4a5c411");
+assert.equal(rotRx.hasPreviousEpoch, true);
+const encE1 = rotTx.createStreamEncryptor("alice", "video", 0x11223344n);
+const e1Wire = await encE1(Buffer.from("ratchet-e1-frame"), 20n, 0n, true);
+assert.equal(
+  hex(e1Wire),
+  "b01122334461590c399bb883205fca73f01e8bfc7592fbad15d23d5dc4464a423127e802b0",
+);
+// In-flight epoch-0 frame decrypts inside grace window (nowMs=5500 <= 6000).
+assert.equal(
+  Buffer.from(await rotRx.decryptFrame(e0Frame1, "alice", "video", 1n, 1n, false, 5500)).toString("utf8"),
+  "e0-f1",
+);
+// Epoch-1 frame decrypts under active slot.
+assert.equal(
+  Buffer.from(await rotRx.decryptFrame(e1Wire, "alice", "video", 20n, 0n, true, 5500)).toString("utf8"),
+  "ratchet-e1-frame",
+);
+// After grace expiry (nowMs=6001 > 6000), epoch-0 frame fails and prev slot is lazily erased!
+await assert.rejects(() => rotRx.decryptFrame(e0Frame2, "alice", "video", 1n, 2n, false, 6001));
+assert.equal(rotRx.hasPreviousEpoch, false);
+
+// Multi-step ratchet validation + graceMs=0 immediate drop.
+await assert.rejects(() => rotTx.rotateRatchet({ steps: 0, nowMs: 2000 }));
+await assert.rejects(() => rotTx.rotateRatchet({ steps: 65, nowMs: 2000 }));
+assert.equal(await rotTx.rotateRatchet({ steps: 2, nowMs: 2000, graceMs: 0 }), 3);
+assert.equal(rotTx.hasPreviousEpoch, false);
+assert.equal(rotTx.fingerprintHex, "b4008e4a");
+const encE3 = rotTx.createStreamEncryptor("alice", "audio", 0x22334455n);
+const e3Wire = await encE3(Buffer.from("ratchet-e3-audio"), 30n, 0n, true);
+assert.equal(
+  hex(e3Wire),
+  "b022334455f8b13692db5d1612324b180bd8089caaf0d8046df98322ed66ae6571fbe7de7b",
+);
+
+// Path B (Passphrase): Post-compromise rotation to epoch 4.
+assert.equal(await rotTx.rotatePassphrase("post-kick-pass-2026", { nowMs: 3000, graceMs: 5000 }), 4);
+assert.equal(rotTx.fingerprintHex, "30e30ece");
+const encE4 = rotTx.createStreamEncryptor("alice", "video", 0x33445566n);
+const e4Wire = await encE4(Buffer.from("pcs-e4-frame"), 40n, 0n, true);
+assert.equal(
+  hex(e4Wire),
+  "b033445566f6d49f3517f7e33086cfb9181e6fa30fda64f46c1d2e7ad554af1c9c",
+);
+const freshE4 = await createRoomE2eeContext("standup", "post-kick-pass-2026", { epoch: 4 });
+assert.equal(freshE4.fingerprintHex, "30e30ece");
+assert.equal(
+  Buffer.from(await freshE4.decryptFrame(e4Wire, "alice", "video", 40n, 0n, true, 3100)).toString("utf8"),
+  "pcs-e4-frame",
+);
+// Kicked peer on old epoch cannot decrypt post-compromise epoch 4.
+await assert.rejects(() => rotRx.decryptFrame(e4Wire, "alice", "video", 40n, 0n, true, 3100));
+
+// Path B (Raw 32B secret): External KMS/MLS secret rotation to epoch 5.
+const rawSecret = new Uint8Array(32).fill(0xa7);
+await assert.rejects(() => rotTx.rotateRawSecret(new Uint8Array(16), { nowMs: 4000 }));
+assert.equal(await rotTx.rotateRawSecret(rawSecret, { nowMs: 4000, graceMs: 5000 }), 5);
+assert.equal(rotTx.fingerprintHex, "8051afd2");
+const encE5 = rotTx.createStreamEncryptor("alice", "video", 0x44556677n);
+const e5Wire = await encE5(Buffer.from("raw-e5-frame"), 50n, 0n, true);
+assert.equal(
+  hex(e5Wire),
+  "b0445566776f02bd8854af213d0a65a67be99498d49642736f01e7bf4549514b4c",
+);
+const mlsPeer = await createRoomE2eeContextFromRawSecret("standup", rawSecret, { epoch: 5 });
+assert.equal(mlsPeer.fingerprintHex, "8051afd2");
+assert.equal(
+  Buffer.from(await mlsPeer.decryptFrame(e5Wire, "alice", "video", 50n, 0n, true, 4100)).toString("utf8"),
+  "raw-e5-frame",
+);
+rotTx.dropPreviousEpoch();
+assert.equal(rotTx.hasPreviousEpoch, false);
+
+// Unified cold-path failure throttling MUST still trigger while previous epoch grace is active.
+const floodCtx = await createRoomE2eeContext("flood-room", "flood-pass");
+await floodCtx.rotateRatchet({ steps: 1, nowMs: 1000, graceMs: 10_000 });
+let sawThrottle = false;
+for (let i = 0; i < 12; i += 1) {
+  const bogus = unhex("b0010001" + i.toString(16).padStart(2, "0") + "00".repeat(24));
+  try {
+    await floodCtx.decryptFrame(bogus, "attacker", "video", 1n, 0n, true, 1500);
+  } catch (err) {
+    if (String(err.message || err).includes("Throttled")) {
+      sawThrottle = true;
+      break;
+    }
+  }
+}
+assert.equal(sawThrottle, true);
+console.log("[PASS] Cross-language MoonBit <-> WebCrypto RoomSFrameKeyring epoch ratchet, PCS & flat grace window");

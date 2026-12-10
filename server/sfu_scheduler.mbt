@@ -643,6 +643,10 @@ fn WorkerRuntime::on_sfu_media_ingested(
     }
     return
   }
+  if !fobj.meta.has_video_marking() && is_audio_track_name(track.name) {
+    // E2EE privacy mode omits cleartext LOC Audio Level (0x0C); skip video dynacast/switcher paths.
+    return
+  }
   let is_kf = if fobj.meta.has_video_marking() {
     fobj.meta.is_independent()
   } else {

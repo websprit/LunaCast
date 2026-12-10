@@ -533,3 +533,51 @@ fn format_track_ns_string(ns : @wire.TrackNamespace) -> String {
   }
   sb.to_string()
 }
+
+///|
+fn format_full_track_key(track : @wire.FullTrackName) -> String {
+  let sb = StringBuilder(capacity=64)
+  for i = 0; i < track.track_ns.parts.length(); i = i + 1 {
+    if i > 0 {
+      sb.write_char('/')
+    }
+    append_utf8_segment(sb, track.track_ns.parts[i])
+  }
+  sb.write_char('/')
+  append_utf8_segment(sb, track.name)
+  sb.to_string()
+}
+
+///|
+/// Rebuild the O(1) audio-track lookup cache whenever the room MSF Catalog changes.
+fn LunaClient::rebuild_audio_track_cache(
+  self : LunaClient,
+  cat : @msf.MsfCatalog,
+  catalog_ns : @wire.TrackNamespace,
+) -> Unit {
+  self.audio_track_keys.clear()
+  for item in cat.tracks() {
+    let role_audio = item.get_string("role") is Some("audio")
+    let codec_audio = match item.get_string("codec") {
+      Some(c) => c.to_lower().contains("opus")
+      None => false
+    }
+    if role_audio || codec_audio {
+      if (Some(item.to_wire_track(catalog_ns)) catch { _ => None }) is Some(wtr) {
+        self.audio_track_keys[format_full_track_key(wtr)] = true
+      }
+    }
+  }
+}
+
+///|
+/// Return `true` when `track` is classified as an audio track in the active MSF Catalog.
+fn LunaClient::is_known_audio_track(
+  self : LunaClient,
+  track : @wire.FullTrackName,
+) -> Bool {
+  if self.audio_track_keys.is_empty() {
+    return false
+  }
+  self.audio_track_keys.contains(format_full_track_key(track))
+}

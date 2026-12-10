@@ -1028,7 +1028,10 @@ export class LunaCastSession {
 
   async publishLocFrame(frameOpts) {
     if (!this.client || this.closed) return { sent: false };
-    const isAudio = frameOpts.audioLevelDbov !== undefined && frameOpts.audioLevelDbov !== null;
+    const isAudio = Boolean(frameOpts.isAudio) ||
+      (frameOpts.audioLevelDbov !== undefined && frameOpts.audioLevelDbov !== null);
+    const omitVideoMarking = Boolean(frameOpts.omitVideoMarking) ||
+      Boolean(frameOpts.isAudio && frameOpts.omitAudioLevel);
     const isKeyframe = Boolean(frameOpts.isKeyframe);
     if (!this.canSendMedia(isAudio, isKeyframe)) {
       return { sent: false, backpressure: isAudio || isKeyframe ? "hard" : "soft" };
@@ -1047,6 +1050,7 @@ export class LunaCastSession {
         endOfGroup: Boolean(frameOpts.endOfGroup),
         priority: frameOpts.priority ?? 0x80,
         audioLevelDbov: frameOpts.audioLevelDbov ?? null,
+        omitVideoMarking,
         includeSubgroupHeader: true,
       });
       const sendOrder = isAudio ? 100 : (isKeyframe ? 50 : 10);
@@ -1068,7 +1072,7 @@ export class LunaCastSession {
       );
       return { sent: true };
     }
-    this.client.publishLocFrame({ ...frameOpts, returnWire: false });
+    this.client.publishLocFrame({ ...frameOpts, omitVideoMarking, returnWire: false });
     await this.flushActions();
     return { sent: true };
   }

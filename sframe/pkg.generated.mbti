@@ -70,15 +70,23 @@ pub struct RoomSFrameKeyring {
 }
 pub fn RoomSFrameKeyring::cipher_suite(Self) -> CipherSuite
 pub fn RoomSFrameKeyring::create_stream_encryptor(Self, String, String, UInt64) -> RoomStreamEncryptor raise SFrameError
-pub fn RoomSFrameKeyring::decrypt_frame(Self, BytesView, String, String, UInt64, UInt64, Bool) -> Bytes raise SFrameError
+pub fn RoomSFrameKeyring::current_epoch(Self) -> UInt32
+pub fn RoomSFrameKeyring::decrypt_frame(Self, BytesView, String, String, UInt64, UInt64, Bool, now_ms? : UInt64) -> Bytes raise SFrameError
 pub fn RoomSFrameKeyring::derive_stream_base_key(Self, String, String, UInt64) -> Bytes
+pub fn RoomSFrameKeyring::drop_previous_epoch(Self) -> Unit
 pub fn RoomSFrameKeyring::fingerprint_hex(Self) -> String
-pub fn RoomSFrameKeyring::from_passphrase(String, String, suite? : CipherSuite, anti_replay? : Bool) -> Self raise SFrameError
+pub fn RoomSFrameKeyring::from_passphrase(String, String, suite? : CipherSuite, anti_replay? : Bool, epoch? : UInt32) -> Self raise SFrameError
+pub fn RoomSFrameKeyring::from_raw_secret(String, BytesView, suite? : CipherSuite, anti_replay? : Bool, epoch? : UInt32) -> Self raise SFrameError
+pub fn RoomSFrameKeyring::has_previous_epoch(Self) -> Bool
+pub fn RoomSFrameKeyring::rotate_passphrase(Self, String, now_ms? : UInt64, grace_ms? : UInt64) -> UInt32 raise SFrameError
+pub fn RoomSFrameKeyring::rotate_ratchet(Self, steps? : UInt32, now_ms? : UInt64, grace_ms? : UInt64) -> UInt32 raise SFrameError
+pub fn RoomSFrameKeyring::rotate_raw_secret(Self, BytesView, now_ms? : UInt64, grace_ms? : UInt64) -> UInt32 raise SFrameError
 
 pub struct RoomStreamEncryptor {
   // private fields
 }
 pub fn RoomStreamEncryptor::encrypt_frame(Self, BytesView, UInt64, UInt64, Bool) -> Bytes raise SFrameError
+pub fn RoomStreamEncryptor::epoch(Self) -> UInt32
 pub fn RoomStreamEncryptor::kid(Self) -> UInt64
 
 pub struct SFrameContext {

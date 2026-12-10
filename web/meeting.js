@@ -80,7 +80,78 @@ let currentUid = "";
 let selfNs = "";
 let transportLabel = "-";
 let activeE2eeCtx = null;
+let e2eeHideAudioLevel = true;
+const activeEncryptorRefs = []; // { uid, kind, fn, active }
 let lastE2eeWarnMs = 0;
+
+function createManagedEncryptorRef(uid, kind) {
+  if (!activeE2eeCtx) return null;
+  const ref = {
+    uid,
+    kind,
+    fn: activeE2eeCtx.createStreamEncryptor(uid, kind),
+    active: true,
+  };
+  activeEncryptorRefs.push(ref);
+  return ref;
+}
+
+function refreshManagedEncryptors() {
+  if (!activeE2eeCtx) return;
+  for (let i = activeEncryptorRefs.length - 1; i >= 0; i -= 1) {
+    const ref = activeEncryptorRefs[i];
+    if (!ref.active) {
+      activeEncryptorRefs.splice(i, 1);
+      continue;
+    }
+    ref.fn = activeE2eeCtx.createStreamEncryptor(ref.uid, ref.kind);
+  }
+}
+
+function syncE2eeBadgeAndControls() {
+  const badge = $("badgeE2ee");
+  const btnRatchet = $("btnRotateE2eeRatchet");
+  const btnPass = $("btnRotateE2eePass");
+  if (activeE2eeCtx && session) {
+    if (badge) {
+      badge.hidden = false;
+      badge.textContent = `E2EE: e${activeE2eeCtx.epoch} · ${activeE2eeCtx.fingerprintHex.slice(0, 4)}`;
+      badge.title = `RFC 9605 SFrame (${activeE2eeCtx.cipherSuiteName}) · Epoch ${activeE2eeCtx.epoch} · Key ID ${activeE2eeCtx.fingerprintHex}`;
+      badge.className = "pill ok";
+    }
+    if (btnRatchet) btnRatchet.hidden = false;
+    if (btnPass) btnPass.hidden = false;
+  } else {
+    if (badge) {
+      badge.hidden = true;
+      badge.title = "";
+    }
+    if (btnRatchet) btnRatchet.hidden = true;
+    if (btnPass) btnPass.hidden = true;
+  }
+}
+
+async function rotateE2eeRatchet({ steps = 1, graceMs = 10_000 } = {}) {
+  if (!activeE2eeCtx) throw new Error("E2EE is not active in this session");
+  const nextEpoch = await activeE2eeCtx.rotateRatchet({ steps, graceMs });
+  refreshManagedEncryptors();
+  forceCameraKeyframe = true;
+  screenForceKeyframe = true;
+  syncE2eeBadgeAndControls();
+  log(`E2EE ratcheted to epoch ${nextEpoch} (Key ID ${activeE2eeCtx.fingerprintHex}, grace=${graceMs}ms)`);
+  return { epoch: nextEpoch, fingerprintHex: activeE2eeCtx.fingerprintHex };
+}
+
+async function rotateE2eePassphrase(newPassphrase, { graceMs = 10_000 } = {}) {
+  if (!activeE2eeCtx) throw new Error("E2EE is not active in this session");
+  const nextEpoch = await activeE2eeCtx.rotatePassphrase(newPassphrase, { graceMs });
+  refreshManagedEncryptors();
+  forceCameraKeyframe = true;
+  screenForceKeyframe = true;
+  syncE2eeBadgeAndControls();
+  log(`E2EE rotated with new passphrase to epoch ${nextEpoch} (Key ID ${activeE2eeCtx.fingerprintHex}, grace=${graceMs}ms)`);
+  return { epoch: nextEpoch, fingerprintHex: activeE2eeCtx.fingerprintHex };
+}
 
 // Server-discovered defaults & dirty tracking so manual Advanced URL edits are never clobbered.
 let wtInputDirty = false;
@@ -188,6 +259,7 @@ const stats = {
   e2eeEncryptedFrames: 0,
   e2eeDecryptedFrames: 0,
   e2eeAuthFailures: 0,
+  rxHiddenAudioLevelFrames: 0,
 };
 
 function resetStats() {
@@ -203,6 +275,7 @@ function resetStats() {
   stats.e2eeEncryptedFrames = 0;
   stats.e2eeDecryptedFrames = 0;
   stats.e2eeAuthFailures = 0;
+  stats.rxHiddenAudioLevelFrames = 0;
 }
 
 function log(msg) {
@@ -692,6 +765,8 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
     lastTimestampUs: -1n,
     needsRebuild: true,
     closed: false,
+    useLocalVad: false,
+    onAudioLevel: null,
   };
   const ensureWorkletNode = (ctx) => {
     if (slot.workletNode) return slot.workletNode;
@@ -719,9 +794,20 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
       output: (audioData) => {
         try {
           stats.decodedAudioFrames += 1;
+          const frames = audioData.numberOfFrames;
+          if (slot.useLocalVad && slot.onAudioLevel && frames > 0) {
+            const sampleCount = Math.min(256, frames);
+            const sampleProbe = new Float32Array(sampleCount);
+            audioData.copyTo(sampleProbe, {
+              planeIndex: 0,
+              frameOffset: 0,
+              frameCount: sampleCount,
+              format: "f32-planar",
+            });
+            slot.onAudioLevel(computeRfc6464Dbov(sampleProbe));
+          }
           const ctx = ensureAudioContext(false);
           if (!ctx || !masterGain || ctx.state !== "running") return;
-          const frames = audioData.numberOfFrames;
           const sr = audioData.sampleRate || AUDIO_SAMPLE_RATE;
           const wNode = ensureWorkletNode(ctx);
           if (wNode) {
@@ -901,6 +987,11 @@ function getOrCreateRemoteParticipant(uid, videoCodec = H264_CODEC, audioChannel
     videoRxChain: Promise.resolve(),
     audioRxChain: Promise.resolve(),
     speakTimer: null,
+  };
+  p.audioSlot.onAudioLevel = (dbovByte) => {
+    if (isSpeakingByte(dbovByte)) {
+      flashSpeakingTile(p.tileEl, p);
+    }
   };
   remoteParticipants.set(uid, p);
   updateParticipantCount();
@@ -1308,7 +1399,8 @@ function openVideoEncoder(
         st.txChain = st.txChain
           .then(async () => {
             if (session !== activeSess || st.closed) return;
-            const encrypted = await frameEncryptor(data, curGid, curOid, isKf);
+            const encFn = typeof frameEncryptor === "function" ? frameEncryptor : frameEncryptor.fn;
+            const encrypted = await encFn(data, curGid, curOid, isKf);
             if (session !== activeSess || st.closed) return;
             stats.e2eeEncryptedFrames += 1;
             await sendPayload(encrypted);
@@ -1478,7 +1570,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
         encH: r.h,
         needsKeyframe: true,
         encodedCount: 0,
-        frameEncryptor: activeE2eeCtx ? activeE2eeCtx.createStreamEncryptor(uid, "video") : null,
+        frameEncryptor: createManagedEncryptorRef(uid, "video"),
         streamState: { groupId: 1n, objectId: 0n, txChain: Promise.resolve(), closed: false },
         enc: null,
       };
@@ -1695,7 +1787,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     let lastDbov = 0x7f;
     const publishedChannels = encChannels;
     const micTsNorm = createCaptureTimestampNormalizer();
-    const audioEncryptor = activeE2eeCtx ? activeE2eeCtx.createStreamEncryptor(uid, "audio") : null;
+    const audioEncryptorRef = createManagedEncryptorRef(uid, "audio");
     let audioTxChain = Promise.resolve();
 
     const createAndConfigureAudioEnc = (ch) => {
@@ -1707,6 +1799,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
           audioGroup += 1n;
           const curGroup = audioGroup;
           const curDbov = lastDbov;
+          const hideLevel = Boolean(activeE2eeCtx && e2eeHideAudioLevel);
           const alignedTsUs = micTsNorm(chunk.timestamp);
           const sendAudio = (wireBytes) =>
             activeSess
@@ -1719,7 +1812,9 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
                 isKeyframe: true,
                 endOfGroup: true,
                 priority: 0x10,
-                audioLevelDbov: curDbov,
+                isAudio: true,
+                omitAudioLevel: hideLevel,
+                audioLevelDbov: hideLevel ? null : curDbov,
               })
               .then((res) => {
                 if (!res || res.sent !== false) {
@@ -1728,13 +1823,13 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
               })
               .catch(() => {});
 
-          if (!audioEncryptor) {
+          if (!audioEncryptorRef) {
             sendAudio(data);
           } else {
             audioTxChain = audioTxChain
               .then(async () => {
                 if (session !== activeSess) return;
-                const encrypted = await audioEncryptor(data, curGroup, 0n, true);
+                const encrypted = await audioEncryptorRef.fn(data, curGroup, 0n, true);
                 stats.e2eeEncryptedFrames += 1;
                 await sendAudio(encrypted);
               })
@@ -2007,7 +2102,7 @@ async function startScreenShare(forceSynthetic = false) {
         () => {
           screenNeedsKeyframe = true;
         },
-        activeE2eeCtx ? activeE2eeCtx.createStreamEncryptor(currentUid, "screen") : null,
+        createManagedEncryptorRef(currentUid, "screen"),
         screenEncoderState,
       );
 
@@ -2272,12 +2367,14 @@ async function cleanupCurrentSessionResources() {
   }
   transportLabel = "-";
   activeE2eeCtx = null;
+  for (const ref of activeEncryptorRefs) ref.active = false;
+  activeEncryptorRefs.length = 0;
 
   $("meetingPanel").hidden = true;
   $("controlBar").hidden = true;
   $("lobbyPanel").hidden = false;
   $("badgeRoom").hidden = true;
-  if ($("badgeE2ee")) $("badgeE2ee").hidden = true;
+  syncE2eeBadgeAndControls();
   $("badgePeers").hidden = true;
   $("btnCopyInvite").hidden = true;
   $("badgeTransport").textContent = "Disconnected";
@@ -2310,6 +2407,9 @@ async function joinMeeting(overrides = {}) {
   const maxBitrateBps = Number(overrides.maxBitrateBps ?? $("maxBitrateInput").value) || 0;
   const accessCode = overrides.accessCode ?? ($("accessCodeInput") ? $("accessCodeInput").value : "");
   const e2eeKey = String(overrides.e2eeKey ?? ($("e2eeKeyInput") ? $("e2eeKeyInput").value : ""));
+  e2eeHideAudioLevel = overrides.e2eeHideAudioLevel !== undefined
+    ? Boolean(overrides.e2eeHideAudioLevel)
+    : Boolean(!$("e2eeHideAudioLevel") || $("e2eeHideAudioLevel").checked);
 
   if (!/^[A-Za-z0-9_-]{1,32}$/.test(room) || !/^[A-Za-z0-9_-]{1,32}$/.test(uid)) {
     showLobbyError("Room ID and UID must match [A-Za-z0-9_-]{1,32}.");
@@ -2609,8 +2709,14 @@ async function joinMeeting(overrides = {}) {
             stats.rxAudioFrames += 1;
             const p = getOrCreateRemoteParticipant(mapped.uid, undefined, mapped.channels);
             deliverFrameWithE2ee(p, "audioRxChain", p.audioSlot, "audio", (decEv) => {
+              const hasWireLevel =
+                decEv.audioLevelDbov !== null && decEv.audioLevelDbov !== undefined;
+              p.audioSlot.useLocalVad = !hasWireLevel;
+              if (!hasWireLevel) {
+                stats.rxHiddenAudioLevelFrames += 1;
+              }
               p.audioSlot.decode(decEv);
-              if (isSpeakingByte(decEv.audioLevelDbov)) {
+              if (hasWireLevel && isSpeakingByte(decEv.audioLevelDbov)) {
                 flashSpeakingTile(p.tileEl, p);
               }
             });
@@ -2675,17 +2781,7 @@ async function joinMeeting(overrides = {}) {
     $("controlBar").hidden = false;
     $("badgeRoom").hidden = false;
     $("badgeRoom").textContent = `Room: ${room}`;
-    if ($("badgeE2ee")) {
-      if (activeE2eeCtx) {
-        $("badgeE2ee").hidden = false;
-        $("badgeE2ee").textContent = `E2EE: SFrame · ${activeE2eeCtx.fingerprintHex.slice(0, 4)}`;
-        $("badgeE2ee").title = `RFC 9605 SFrame (${activeE2eeCtx.cipherSuiteName}) · Key ID ${activeE2eeCtx.fingerprintHex}`;
-        $("badgeE2ee").className = "pill ok";
-      } else {
-        $("badgeE2ee").hidden = true;
-        $("badgeE2ee").title = "";
-      }
-    }
+    syncE2eeBadgeAndControls();
     $("badgePeers").hidden = false;
     $("btnCopyInvite").hidden = false;
     $("badgeTransport").textContent = `${transportLabel} (${info.protocol})`;
@@ -2841,6 +2937,27 @@ $("btnLeave").addEventListener("click", () => {
   leaveMeeting().catch(() => {});
 });
 
+if ($("btnRotateE2eeRatchet")) {
+  $("btnRotateE2eeRatchet").addEventListener("click", () => {
+    rotateE2eeRatchet().catch((e) => log(`E2EE ratchet failed: ${e.message}`));
+  });
+}
+
+if ($("btnRotateE2eePass")) {
+  $("btnRotateE2eePass").addEventListener("click", () => {
+    const nextPass = window.prompt("Enter new shared room E2EE passphrase (post-compromise rotation):");
+    if (nextPass && nextPass.trim()) {
+      rotateE2eePassphrase(nextPass.trim()).catch((e) => log(`E2EE passphrase update failed: ${e.message}`));
+    }
+  });
+}
+
+if ($("e2eeHideAudioLevel")) {
+  $("e2eeHideAudioLevel").addEventListener("change", (ev) => {
+    e2eeHideAudioLevel = Boolean(ev.target && ev.target.checked);
+  });
+}
+
 window.addEventListener("beforeunload", () => {
   if (session) session.close({ notify: false });
 });
@@ -2850,6 +2967,12 @@ window.__lunacastMeeting = {
   leave: () => leaveMeeting(),
   startScreenShare: (synthetic = false) => startScreenShare(synthetic),
   stopScreenShare: () => stopScreenShare(),
+  rotateE2eeRatchet: (opts) => rotateE2eeRatchet(opts),
+  rotateE2eePassphrase: (pass, opts) => rotateE2eePassphrase(pass, opts),
+  setE2eeHideAudioLevel: (hide) => {
+    e2eeHideAudioLevel = Boolean(hide);
+    if ($("e2eeHideAudioLevel")) $("e2eeHideAudioLevel").checked = e2eeHideAudioLevel;
+  },
   snapshot: () => ({
     joined: session !== null,
     room: currentRoom,
@@ -2862,6 +2985,9 @@ window.__lunacastMeeting = {
     e2eeScheme: activeE2eeCtx ? "sframe-rfc9605" : "",
     e2eeCipherSuite: activeE2eeCtx ? activeE2eeCtx.cipherSuiteName : "",
     e2eeFingerprint: activeE2eeCtx ? activeE2eeCtx.fingerprintHex : "",
+    e2eeEpoch: activeE2eeCtx ? activeE2eeCtx.epoch : 0,
+    e2eeHasPreviousEpoch: activeE2eeCtx ? activeE2eeCtx.hasPreviousEpoch : false,
+    e2eeHideAudioLevel,
     remoteParticipants: Array.from(remoteParticipants.keys()),
     remoteScreens: Array.from(remoteScreens.keys()),
     stats: { ...stats },

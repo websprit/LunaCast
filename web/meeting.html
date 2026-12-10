@@ -473,6 +473,10 @@
               <button id="btnToggleE2eeKey" type="button" class="password-toggle" aria-pressed="false" aria-label="Show E2EE media key">Show</button>
             </div>
             <small id="e2eeKeyHint" class="field-hint">User-chosen shared passphrase (RFC 9605 SFrame E2EE; same key decrypts AV, never sent to server).</small>
+            <label for="e2eeHideAudioLevel" style="display:flex;align-items:center;gap:8px;margin-top:6px;font-size:12px;font-weight:500;cursor:pointer;">
+              <input id="e2eeHideAudioLevel" type="checkbox" checked style="width:auto;min-block-size:auto;" />
+              Privacy mode: hide cleartext LOC audio level when E2EE is enabled (recommended)
+            </label>
           </div>
         </div>
 
@@ -564,6 +568,8 @@
     <button id="btnToggleCam" type="button" class="active" aria-pressed="true">Cam: On</button>
     <button id="btnToggleScreen" type="button" aria-pressed="false">Share Screen</button>
     <button id="btnToggleSpeaker" type="button" class="active" aria-pressed="true">Speaker: On</button>
+    <button id="btnRotateE2eeRatchet" type="button" hidden title="Advance RFC 9605 SFrame epoch via one-way ratchet">Ratchet Key</button>
+    <button id="btnRotateE2eePass" type="button" hidden title="Rotate RFC 9605 SFrame epoch with a fresh passphrase">Update Key</button>
     <button id="btnToggleLog" type="button" aria-expanded="false" aria-controls="logPanel">Log</button>
     <button id="btnLeave" type="button" class="danger">Leave</button>
   </footer>

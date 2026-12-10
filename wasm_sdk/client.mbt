@@ -84,6 +84,9 @@ pub struct LunaClient {
   priv mut next_bidi_sid : UInt64
   priv mut catalog_track : @wire.FullTrackName?
   priv mut current_catalog : @msf.MsfCatalog?
+  /// Prebuilt set of known audio track keys from the active MSF Catalog so E2EE privacy mode
+  /// can omit cleartext LOC Audio Level (`0x0C`) without misclassifying audio as video.
+  priv audio_track_keys : Map[String, Bool]
   /// Monotonic `(group_id, object_id)` high-water mark preventing out-of-order QUIC uni streams
   /// from rolling the room catalog back to an older snapshot/delta.
   priv mut last_catalog_loc : (UInt64, UInt64)?
@@ -129,6 +132,7 @@ pub fn LunaClient::new(
     next_bidi_sid: 0UL,
     catalog_track: None,
     current_catalog: None,
+    audio_track_keys: Map([]),
     last_catalog_loc: None,
     auth_state: Unregistered,
     next_auth_alias_id: 1UL,
@@ -527,6 +531,7 @@ pub fn LunaClient::publish_loc_frame(
   timestamp_us~ : UInt64 = 0UL,
   is_keyframe~ : Bool = false,
   audio_level_dbov? : Byte,
+  omit_video_marking~ : Bool = false,
   priority~ : Byte = b'\x80',
   end_of_group~ : Bool = false,
 ) -> Bytes raise {
@@ -538,6 +543,8 @@ pub fn LunaClient::publish_loc_frame(
         timestamp=timestamp_us,
         audio_level=dbov,
       )
+    None if omit_video_marking =>
+      @loc.LocFastMeta::build(timescale=1_000_000UL, timestamp=timestamp_us)
     None => {
       let b0 = @loc.frame_marking_byte0(
         start_of_frame=true,
@@ -607,6 +614,7 @@ pub fn LunaClient::encode_loc_frame_header(
   timestamp_us~ : UInt64,
   is_keyframe~ : Bool = false,
   audio_level_dbov? : Byte,
+  omit_video_marking~ : Bool = false,
   priority~ : Byte = b'\x80',
   end_of_group~ : Bool = false,
   include_subgroup_header~ : Bool = true,
@@ -619,6 +627,8 @@ pub fn LunaClient::encode_loc_frame_header(
         timestamp=timestamp_us,
         audio_level=dbov,
       )
+    None if omit_video_marking =>
+      @loc.LocFastMeta::build(timescale=1_000_000UL, timestamp=timestamp_us)
     None => {
       let b0 = @loc.frame_marking_byte0(
         start_of_frame=true,
@@ -700,7 +710,8 @@ pub fn LunaClient::schedule_loc_meta(
   let meta = @loc.parse_loc_properties(props) catch {
     _ => @loc.LocFastMeta::empty()
   }
-  let is_audio = meta.has_audio_level()
+  let is_audio = meta.has_audio_level() ||
+    (!meta.has_video_marking() && self.is_known_audio_track(tr))
   let is_keyframe = if meta.has_video_marking() {
     meta.is_independent()
   } else {
@@ -780,6 +791,7 @@ fn LunaClient::handle_complete_object(
           return
         }
         self.current_catalog = Some(cat)
+        self.rebuild_audio_track_cache(cat, track.track_ns)
         self.last_catalog_loc = Some((group_id, object_id))
         self.pending_events.push(CatalogUpdated(cat.tracks()))
       }
@@ -796,6 +808,7 @@ fn LunaClient::handle_complete_object(
             })
             is Some(next_cat) {
             self.current_catalog = Some(next_cat)
+            self.rebuild_audio_track_cache(next_cat, track.track_ns)
             self.last_catalog_loc = Some((group_id, object_id))
             self.pending_events.push(CatalogUpdated(next_cat.tracks()))
           }
@@ -807,7 +820,8 @@ fn LunaClient::handle_complete_object(
   let meta = @loc.parse_loc_properties(props) catch {
     _ => @loc.LocFastMeta::empty()
   }
-  let is_audio = meta.has_audio_level()
+  let is_audio = meta.has_audio_level() ||
+    (!meta.has_video_marking() && self.is_known_audio_track(track))
   let ts_us = match meta.timestamp_us() {
     Some(t) =>
       if t > 0x7FFF_FFFF_FFFF_FFFFUL {

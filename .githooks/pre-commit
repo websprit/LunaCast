@@ -32,6 +32,9 @@ fi
 printf '%s\n' 'pre-commit: python3 scripts/check_package_boundaries.py'
 python3 scripts/check_package_boundaries.py
 
+printf '%s\n' 'pre-commit: python3 scripts/check_protocol_matrix.py'
+python3 scripts/check_protocol_matrix.py
+
 printf '%s\n' 'pre-commit: python3 scripts/check_deploy_manifests.py'
 python3 scripts/check_deploy_manifests.py
 

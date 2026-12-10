@@ -377,7 +377,8 @@ pub fn lunacast_client_update_pause(
 
 ///|
 /// Encode a LOC-05 + MOQT `draft-23` Subgroup object from media payload staged in `in_buf`.
-/// `flags`: bit 0 = `is_keyframe`, bit 1 = `end_of_group`, bit 2 = `has_audio_level`.
+/// `flags`: bit 0 = `is_keyframe`, bit 1 = `end_of_group`, bit 2 = `has_audio_level`,
+///          bit 5 (0x20) = `omit_video_marking` (E2EE privacy mode for audio without `0x0C`).
 /// Stages the encoded wire bytes in `out_buf` (and queues `OpenUniDataStream`).
 #export_name("lunacast_client_publish_loc_frame")
 pub fn lunacast_client_publish_loc_frame(
@@ -395,6 +396,7 @@ pub fn lunacast_client_publish_loc_frame(
   let is_keyframe = (flags & 1) != 0
   let end_of_group = (flags & 2) != 0
   let has_audio = (flags & 4) != 0
+  let omit_video_marking = (flags & 32) != 0
   let prio = (priority & 0xFF).to_byte()
   let wire_opt = if has_audio {
     Some(
@@ -406,6 +408,7 @@ pub fn lunacast_client_publish_loc_frame(
         timestamp_us=timestamp_us.reinterpret_as_uint64(),
         is_keyframe~,
         audio_level_dbov=(audio_level_dbov & 0xFF).to_byte(),
+        omit_video_marking~,
         priority=prio,
         end_of_group~,
       ),
@@ -421,6 +424,7 @@ pub fn lunacast_client_publish_loc_frame(
         payload[:],
         timestamp_us=timestamp_us.reinterpret_as_uint64(),
         is_keyframe~,
+        omit_video_marking~,
         priority=prio,
         end_of_group~,
       ),
@@ -436,7 +440,8 @@ pub fn lunacast_client_publish_loc_frame(
 ///|
 /// Plan A TX Zero-Copy Header Encoder: encodes ONLY ~22B MOQT Subgroup + LOC-05 header into `out_buf`.
 /// `flags`: bit 0 = is_keyframe, bit 1 = end_of_group, bit 2 = has_audio_level,
-///          bit 3 = include_subgroup_header, bit 4 = has_prev_object_id.
+///          bit 3 = include_subgroup_header, bit 4 = has_prev_object_id,
+///          bit 5 (0x20) = omit_video_marking.
 #export_name("lunacast_client_encode_loc_header")
 pub fn lunacast_client_encode_loc_header(
   handle : Int32,
@@ -460,6 +465,7 @@ pub fn lunacast_client_encode_loc_header(
   } else {
     None
   }
+  let omit_video_marking = (flags & 32) != 0
   let prio = (priority & 0xFF).to_byte()
   let wire_opt = if has_audio {
     Some(
@@ -472,6 +478,7 @@ pub fn lunacast_client_encode_loc_header(
         timestamp_us=timestamp_us.reinterpret_as_uint64(),
         is_keyframe~,
         audio_level_dbov=(audio_level_dbov & 0xFF).to_byte(),
+        omit_video_marking~,
         priority=prio,
         end_of_group~,
         include_subgroup_header~,
@@ -489,6 +496,7 @@ pub fn lunacast_client_encode_loc_header(
         payload_len,
         timestamp_us=timestamp_us.reinterpret_as_uint64(),
         is_keyframe~,
+        omit_video_marking~,
         priority=prio,
         end_of_group~,
         include_subgroup_header~,

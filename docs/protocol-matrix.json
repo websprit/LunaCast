@@ -1,0 +1,193 @@
+{
+  "schema_version": 1,
+  "baseline_commit": "56de354",
+  "protocols": [
+    {
+      "id": "moqt-transport",
+      "spec": "draft-ietf-moq-transport-23",
+      "ietf_status": "wg-draft",
+      "capabilities": [
+        {
+          "feature": "Control message, varint, subgroup, fetch, and datagram codecs",
+          "section": "§6-§11",
+          "status": "implemented",
+          "bound_tests": [
+            "moqt/wire/fuzz_conformance_test.mbt::fuzz_wire_control_messages",
+            "moqt/wire/fuzz_conformance_test.mbt::fuzz_wire_subgroup_fetch_datagram_kvp_and_varint"
+          ]
+        },
+        {
+          "feature": "SUBSCRIBE / REQUEST_OK / PUBLISH_DONE / REQUEST_UPDATE",
+          "section": "§9.7-§9.11",
+          "status": "implemented",
+          "bound_tests": [
+            "relay/relay_engine_test.mbt::relay emits PUBLISH_DONE with exact stream_count",
+            "server/server_e2e_test.mbt::REQUEST_UPDATE returns REQUEST_OK"
+          ]
+        },
+        {
+          "feature": "FETCH cache miss proxying and FILL_PARAMETERS",
+          "section": "§9.12/§9.19",
+          "status": "implemented",
+          "bound_tests": [
+            "server/server_phase_a_test.mbt::Stage A3: FETCH cache miss proxies upstream",
+            "server/server_phase_a_test.mbt::Stage A3: SUBSCRIBE with FILL_PARAMETERS"
+          ]
+        },
+        {
+          "feature": "Namespace discovery and TrackStatus",
+          "section": "§9.15-§9.18",
+          "status": "implemented",
+          "bound_tests": [
+            "relay/relay_engine_test.mbt::relay namespace discovery delivers existing and live announcements",
+            "server/server_e2e_test.mbt::TrackStatus returns LARGEST_OBJECT"
+          ]
+        }
+      ],
+      "intentional_non_goals": [
+        "Legacy draft-07 SETUP and non-23 control framing"
+      ]
+    },
+    {
+      "id": "webtransport-http3",
+      "spec": "draft-ietf-webtrans-http3-17",
+      "ietf_status": "wg-draft",
+      "capabilities": [
+        {
+          "feature": "SETTINGS_WT_ENABLED, Extended CONNECT, stream demultiplexing, and datagrams",
+          "section": "§3/§4/§5",
+          "status": "implemented",
+          "bound_tests": [
+            "webtransport_h3/webtransport_h3_test.mbt::server_init_streams advertises draft-17 SETTINGS_WT_ENABLED",
+            "webtransport_h3/webtransport_h3_test.mbt::draft-17 webtransport-h3, SETTINGS gating, passthrough, datagram"
+          ]
+        },
+        {
+          "feature": "Origin enforcement, session rejection, and mutated-frame fuzzing",
+          "section": "§5/§8",
+          "status": "implemented",
+          "bound_tests": [
+            "webtransport_h3/webtransport_h3_test.mbt::Origin check, excess session H3_REQUEST_REJECTED",
+            "webtransport_h3/webtransport_h3_test.mbt::fuzz: 20,000 mutated HTTP/3 & WebTransport frames never panic"
+          ]
+        }
+      ],
+      "intentional_non_goals": [
+        "QUIC RESET_STREAM_AT until moonquic exposes the transport primitive"
+      ]
+    },
+    {
+      "id": "loc",
+      "spec": "draft-ietf-moq-loc-05",
+      "ietf_status": "wg-draft",
+      "capabilities": [
+        {
+          "feature": "Standard LOC properties, single-level IMMUTABLE_PROPERTIES (0x0B), and private properties passthrough",
+          "section": "§2.3/§3.1",
+          "status": "implemented",
+          "bound_tests": [
+            "loc/loc_conformance_test.mbt::loc_immutable_nesting_and_private_properties_conformance"
+          ]
+        },
+        {
+          "feature": "Overflow-safe timestamp normalization and E2EE hidden audio-level privacy mode",
+          "section": "§2.3.1/§2.3.3",
+          "status": "implemented",
+          "bound_tests": [
+            "loc/loc_conformance_test.mbt::loc_timestamp_overflow_and_e2ee_hidden_audio_level_bytes",
+            "wasm_sdk/wasm_sdk_test.mbt::e2ee_hidden_audio_level_omits_0x0C_and_0x09_and_classifies_audio_via_catalog"
+          ]
+        }
+      ],
+      "intentional_non_goals": [
+        "Application-defined private LOC property semantics beyond lossless relay passthrough"
+      ]
+    },
+    {
+      "id": "msf",
+      "spec": "draft-ietf-moq-msf-02",
+      "ietf_status": "wg-draft",
+      "capabilities": [
+        {
+          "feature": "Independent and delta catalogs, structured validation, and 500-step state-machine equivalence",
+          "section": "§5.1-§5.3",
+          "status": "implemented",
+          "bound_tests": [
+            "msf/conformance_test.mbt::msf_validator_rules_and_security_invariants",
+            "msf/conformance_test.mbt::msf_delta_state_machine_500_step_equivalence"
+          ]
+        },
+        {
+          "feature": "Room catalog auto-aggregation and altGroup cross-track Simulcast switching",
+          "section": "§5.2.4/§5.2.15",
+          "status": "implemented",
+          "bound_tests": [
+            "server/server_sfu_test.mbt::Stage C1: Room Admin API publishes virtual MSF catalog",
+            "server/server_sfu_test.mbt::Phase 7: Auto MSF Room Catalog + True Multi-Track altGroup Simulcast IDR Cutover"
+          ]
+        }
+      ],
+      "intentional_non_goals": [
+        "Server-side codec parsing or media transcoding"
+      ]
+    },
+    {
+      "id": "sframe",
+      "spec": "RFC 9605 + RFC 10079",
+      "ietf_status": "standard",
+      "capabilities": [
+        {
+          "feature": "All 8 IANA cipher suites (0x0001..0x0008), 128-frame anti-replay, and per-publisher bucket isolation",
+          "section": "§4-§5/§7.4",
+          "status": "implemented",
+          "bound_tests": [
+            "sframe/conformance_test.mbt::sframe_all_eight_cipher_suites_roundtrip_and_aad_binding",
+            "sframe/conformance_test.mbt::sframe_anti_replay_128_window_boundaries_and_forged_ctr_isolation",
+            "sframe/conformance_test.mbt::sframe_room_keyring_bucket_isolation_and_64_publisher_cap"
+          ]
+        },
+        {
+          "feature": "Room epoch key rotation (forward-secrecy ratchet + PCS passphrase/raw secret) with flat dual-slot grace window",
+          "section": "§5.1/LunaCast-1.0",
+          "status": "implemented",
+          "bound_tests": [
+            "sframe/conformance_test.mbt::sframe_room_keyring_epoch_ratchet_pcs_and_flat_grace_window",
+            "sframe/conformance_test.mbt::sframe_cross_language_moonbit_webcrypto_epoch_vectors",
+            "scripts/test_sframe_webcrypto.mjs::RoomSFrameKeyring epoch ratchet, PCS & flat grace window"
+          ]
+        }
+      ],
+      "intentional_non_goals": [
+        "Built-in MLS group key agreement (supported externally via 32-byte raw_secret injection)"
+      ]
+    },
+    {
+      "id": "lunacast-cluster",
+      "spec": "LunaCast cluster control plane (L1 CID / L2 Loopback / L3 Raw QUIC mTLS)",
+      "ietf_status": "project-defined",
+      "capabilities": [
+        {
+          "feature": "Room-scoped JWT revocation, mute replication, and fail-closed sync error surfacing",
+          "section": "cluster-policy",
+          "status": "implemented",
+          "bound_tests": [
+            "server/security_regression_wbtest.mbt::Security P1: room-scoped kick revocation isolates same-named uid across rooms",
+            "server/security_regression_wbtest.mbt::Security P1: kick_and_disconnect_cluster_subject surfaces directory publish failure"
+          ]
+        },
+        {
+          "feature": "L1 CID routing, L2 loopback cascade, L3 mTLS mesh cascade, and GOAWAY migration",
+          "section": "cluster-routing",
+          "status": "implemented",
+          "bound_tests": [
+            "server/server_e2e_test.mbt::4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP",
+            "server/server_e2e_test.mbt::3-Node cluster cascades over Raw QUIC mTLS"
+          ]
+        }
+      ],
+      "intentional_non_goals": [
+        "Wire compatibility with unadopted draft-lcurley-moq-cluster-01"
+      ]
+    }
+  ]
+}
