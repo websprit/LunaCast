@@ -18,8 +18,9 @@ fn cli_help() -> String {
   "  --insecure-dev-cert             Skip cert verify ONLY on loopback endpoints\n" +
   "  --ns <seg1/seg2/...>            MOQT Track Namespace\n" +
   "  --track <name>                  MOQT Track Name\n" +
-  "  --token <jwt>                   MOQT Authorization JWT (prefer --token-env)\n" +
+  "  --token <jwt>                   MOQT Authorization JWT (prefer --token-env/--token-file)\n" +
   "  --token-env <VAR>               Read MOQT JWT from environment variable\n" +
+  "  --token-file <path>             Read MOQT JWT from file\n" +
   "  --framing len32|annexb|line|raw Framing mode (publish: len32|annexb|line; sub: len32|raw|line)\n" +
   "  --media-kind video|audio|data   Media kind for LOC-05 properties & SFrame AAD\n" +
   "  --sframe-room <room>            Enable RFC 9605 SFrame E2EE for room\n" +
@@ -46,6 +47,7 @@ priv struct CliOpts {
   mut track : String
   mut token : String
   mut token_env : String
+  mut token_file : String
   mut framing : @client.FramingMode
   mut media_kind : @client.MediaKind
   mut sframe_room : String
@@ -103,13 +105,14 @@ fn parse_media_kind(s : String) -> @client.MediaKind? {
 fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
   let opts : CliOpts = {
     addr: "",
-    sni: "localhost",
+    sni: "",
     ca_cert: "",
     insecure_dev_cert: false,
     ns: "",
     track: "",
     token: "",
     token_env: "",
+    token_file: "",
     framing: @client.Len32,
     media_kind: @client.Data,
     sframe_room: "",
@@ -166,6 +169,7 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
       "track" => opts.track = val
       "token" => opts.token = val
       "token-env" => opts.token_env = val
+      "token-file" => opts.token_file = val
       "framing" =>
         match parse_framing(val) {
           Some(f) => opts.framing = f
@@ -229,7 +233,9 @@ async fn build_client_config(opts : CliOpts) -> @client.MoqtClientConfig {
   } else {
     []
   }
-  let jwt_str = if !opts.token_env.is_empty() {
+  let jwt_str = if !opts.token_file.is_empty() {
+    @fs.read_file(opts.token_file).text().trim().to_owned()
+  } else if !opts.token_env.is_empty() {
     @env.get_env_var(opts.token_env).unwrap_or("")
   } else {
     opts.token
@@ -383,8 +389,8 @@ async fn run_publish(opts : CliOpts) -> Unit {
     }
   }
 
+  let scratch = FixedArray::make(16_384, b'\x00')
   if opts.input_path == "-" {
-    let scratch = FixedArray::make(16_384, b'\x00')
     while true {
       let n = @stdio.stdin.read(scratch, offset=0, max_len=16_384)
       if n <= 0 {
@@ -396,9 +402,17 @@ async fn run_publish(opts : CliOpts) -> Unit {
       }
     }
   } else {
-    let all = @fs.read_file(opts.input_path).binary()
-    for frame in splitter.feed(all[:]) {
-      send_one(frame.0, frame.1)
+    let in_file = @fs.open(opts.input_path, mode=ReadOnly)
+    defer in_file.close()
+    while true {
+      let n = in_file.read(scratch, offset=0, max_len=16_384)
+      if n <= 0 {
+        break
+      }
+      let view = scratch.unsafe_reinterpret_as_bytes()[0:n]
+      for frame in splitter.feed(view) {
+        send_one(frame.0, frame.1)
+      }
     }
   }
   for frame in splitter.flush() {
@@ -414,15 +428,10 @@ async fn run_publish(opts : CliOpts) -> Unit {
 }
 
 ///|
-async fn write_output_bytes(
-  opts : CliOpts,
-  accum : Buffer,
-  chunk : Bytes,
-) -> Unit {
-  if opts.output_path == "-" {
-    @stdio.stdout.write(chunk)
-  } else {
-    accum.write_bytesview(chunk[:])
+async fn write_output_bytes(out_file : @fs.File?, chunk : Bytes) -> Unit {
+  match out_file {
+    Some(f) => f.write(chunk)
+    None => @stdio.stdout.write(chunk)
   }
 }
 
@@ -455,7 +464,14 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
     raise Failure::Failure("SUBSCRIBE timed out awaiting SUBSCRIBE_OK")
   }
 
-  let file_accum = Buffer(capacity=4096)
+  let out_file : @fs.File? = if opts.output_path == "-" {
+    None
+  } else {
+    Some(
+      @fs.open(opts.output_path, mode=WriteOnly, create_mode=CreateOrTruncate),
+    )
+  }
+  defer (if out_file is Some(f) { f.close() })
   let mut rx_count = 0
   let mut idle_ms = 0
   while !cli.is_closed() {
@@ -499,7 +515,7 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
         None => obj.payload
       }
       let out_bytes = @client.encode_framed_output(opts.framing, plain[:])
-      write_output_bytes(opts, file_accum, out_bytes)
+      write_output_bytes(out_file, out_bytes)
       rx_count += 1
       if opts.max_objects > 0 && rx_count >= opts.max_objects {
         break
@@ -508,13 +524,6 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
     if opts.max_objects > 0 && rx_count >= opts.max_objects {
       break
     }
-  }
-  if opts.output_path != "-" {
-    @fs.write_file(
-      opts.output_path,
-      file_accum.to_bytes(),
-      create_mode=CreateOrTruncate,
-    )
   }
 }
 
@@ -548,7 +557,14 @@ async fn run_fetch(opts : CliOpts) -> Unit {
   guard cli.send_fetch(track, params) is Some(_) else {
     raise Failure::Failure("failed sending FETCH request")
   }
-  let file_accum = Buffer(capacity=4096)
+  let out_file : @fs.File? = if opts.output_path == "-" {
+    None
+  } else {
+    Some(
+      @fs.open(opts.output_path, mode=WriteOnly, create_mode=CreateOrTruncate),
+    )
+  }
+  defer (if out_file is Some(f) { f.close() })
   let max_steps = opts.timeout_ms / 10 + 20
   for _i = 0; _i < max_steps && cli.fetch_finished_count() == 0; _i = _i + 1 {
     cli.pump_once(wait_ms=10)
@@ -568,7 +584,7 @@ async fn run_fetch(opts : CliOpts) -> Unit {
         None => obj.payload
       }
       let out_bytes = @client.encode_framed_output(opts.framing, plain[:])
-      write_output_bytes(opts, file_accum, out_bytes)
+      write_output_bytes(out_file, out_bytes)
     }
   }
   for obj in cli.take_received_objects() {
@@ -584,19 +600,13 @@ async fn run_fetch(opts : CliOpts) -> Unit {
       None => obj.payload
     }
     let out_bytes = @client.encode_framed_output(opts.framing, plain[:])
-    write_output_bytes(opts, file_accum, out_bytes)
-  }
-  if opts.output_path != "-" {
-    @fs.write_file(
-      opts.output_path,
-      file_accum.to_bytes(),
-      create_mode=CreateOrTruncate,
-    )
+    write_output_bytes(out_file, out_bytes)
   }
 }
 
 ///|
 async fn main {
+  @signal.set_global_cancellation_signals([SIGINT, SIGTERM])
   let raw_args = @env.args()
   if raw_args.length() < 2 || raw_args[1] == "--help" || raw_args[1] == "-h" {
     println(cli_help())

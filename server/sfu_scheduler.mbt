@@ -293,6 +293,9 @@ fn WorkerRuntime::dispatch_dynacast_action(
   now_us : Int64,
   forward_l2~ : Bool = true,
 ) -> Unit {
+  if self.cfg.server_mode == Relay {
+    return
+  }
   let target_track = match act {
     @sfu.ResumeUpstream(track~, ..)
     | @sfu.SeedKeyframe(track~, ..)
@@ -385,6 +388,27 @@ fn WorkerRuntime::apply_peer_switch_action(
 ///|
 /// Register a newly published local track with room `ActiveSpeakerObserver`, `DynacastController`,
 /// and (when `--auto-room-catalog` is enabled) synthesize the room's MSF catalog automatically.
+/// Reconcile local Dynacast subscriber demand on L2 sibling sink join/leave (no-op in Relay mode).
+fn WorkerRuntime::refresh_l2_track_dynacast(
+  self : WorkerRuntime,
+  track : @wire.FullTrackName,
+  now_us : Int64,
+) -> Unit {
+  if self.cfg.server_mode == Relay {
+    return
+  }
+  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  for
+    act in self.dynacast.set_subscriber_count(
+      track,
+      self.total_downstream_demand(track),
+      now_ms,
+    ) {
+    self.dispatch_dynacast_action(act, now_us, forward_l2=false)
+  }
+}
+
+///|
 fn WorkerRuntime::on_sfu_track_published(
   self : WorkerRuntime,
   peer_id : @relay.PeerId,
@@ -401,9 +425,18 @@ fn WorkerRuntime::on_sfu_track_published(
   }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) {
+    if self.cfg.auto_room_catalog &&
+      check_room_participant_quota(self.rooms, self.cfg, room_id, uid)
+      is Some(q_err) {
+      self.audit("quota_exceeded", uid, room_id, uid, 429, detail=q_err)
+      return
+    }
     let obs = match self.room_speakers.get(room_id) {
       Some(o) => o
       None => {
+        if self.room_speakers.length() >= self.cfg.max_rooms_per_node {
+          self.room_speakers.clear()
+        }
         let o = @sfu.ActiveSpeakerObserver::new()
         self.room_speakers[room_id] = o
         o
@@ -413,11 +446,6 @@ fn WorkerRuntime::on_sfu_track_published(
       obs.bind_participant_video(uid, Some(track))
     }
     if self.cfg.auto_room_catalog {
-      if check_room_participant_quota(self.rooms, self.cfg, room_id, uid)
-        is Some(q_err) {
-        emit_admin_audit("quota_exceeded", uid, room_id, uid, 429, detail=q_err)
-        return
-      }
       if (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
         is Some(tname) {
         let (caps, gen) : (@sfu.ParticipantCapabilities, Int64) = match

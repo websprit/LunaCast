@@ -99,7 +99,7 @@ fn check_unique_tracks(tracks : Array[MsfTrack]) -> Array[String] {
 ///|
 fn check_alt_group_encryption(tracks : Array[MsfTrack]) -> Array[String] {
   let errors : Array[String] = []
-  let modes : Map[Int64, Bool] = Map([])
+  let modes : Map[String, String] = Map([])
   for track in tracks {
     match track.fields.get("altGroup") {
       Some(Number(group, ..)) =>
@@ -107,11 +107,22 @@ fn check_alt_group_encryption(tracks : Array[MsfTrack]) -> Array[String] {
           errors.push("track `\{track.name()}` has non-integer `altGroup`")
         } else {
           let gid = group.to_int64()
-          let encrypted = track.get_string("encryptionScheme") is Some("sframe")
-          match modes.get(gid) {
-            Some(prev) if prev != encrypted =>
-              errors.push("altGroup \{gid} mixes cleartext and SFrame tracks")
-            _ => modes[gid] = encrypted
+          let ns_scope = track.track_ns().unwrap_or("")
+          let scope_key = "\{ns_scope}#\{gid}"
+          let mode_sig = match track.get_string("encryptionScheme") {
+            Some("sframe") => {
+              let cs = track.get_string("cipherSuite").unwrap_or("")
+              "sframe:\{cs}"
+            }
+            Some(other) => other
+            None => "cleartext"
+          }
+          match modes.get(scope_key) {
+            Some(prev) if prev != mode_sig =>
+              errors.push(
+                "altGroup \{gid} mixes incompatible encryption/cipherSuite modes (`\{prev}` vs `\{mode_sig}`)",
+              )
+            _ => modes[scope_key] = mode_sig
           }
         }
       Some(_) =>

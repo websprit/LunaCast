@@ -212,6 +212,7 @@ fn execute_ws_subscribe_once(
   allow_hold : Bool,
   cur_us : Int64,
   cur_ms : UInt64,
+  started_ms~ : UInt64 = 0UL,
 ) -> Bool {
   let mut triggered_cascade = false
   if rt.relay.find_track(track) is None {
@@ -299,6 +300,12 @@ fn execute_ws_subscribe_once(
             track_properties=tprops,
           ),
         )
+        let setup_dur = if started_ms > 0UL && cur_ms >= started_ms {
+          cur_ms - started_ms
+        } else {
+          0UL
+        }
+        rt.observe_sub_setup_ms(setup_dur)
       }
       true
     }
@@ -328,6 +335,7 @@ fn execute_ws_subscribe_once(
             request_id,
             track,
             params,
+            created_ms: cur_ms,
             deadline_ms: cur_ms + hold_ms,
             is_cascade_wait: triggered_cascade && rv_ms == 0UL,
           })
@@ -405,6 +413,14 @@ async fn dispatch_ws_moqt_events(
                     reason=b"request stream limit reached",
                   ),
                 )
+              } else if rt.check_sfu_publish_quota(track) is Some(q_err) {
+                ignore(
+                  moqt.respond_error(
+                    stream_id,
+                    @wire.req_err_excessive_load,
+                    reason=@cluster.string_to_utf8_bytes(q_err),
+                  ),
+                )
               } else {
                 let (ws_kind, ws_cache) = @relay.classify_track_kind_and_cache(
                   track,
@@ -424,6 +440,7 @@ async fn dispatch_ws_moqt_events(
                   wp.published_tracks.push(track)
                   wp.req_streams.push((stream_id, PubTrack(track, track_alias)))
                   ignore(moqt.respond_ok(stream_id))
+                  rt.note_track_published_for_metrics(track, cur_us)
                   rt.on_sfu_track_published(
                     wp.peer_id,
                     track,
@@ -469,8 +486,19 @@ async fn dispatch_ws_moqt_events(
               ) {
               ignore(
                 execute_ws_subscribe_once(
-                  rt, ctx, wp, moqt, pending_rv, stream_id, request_id, track, params,
-                  true, cur_us, cur_ms,
+                  rt,
+                  ctx,
+                  wp,
+                  moqt,
+                  pending_rv,
+                  stream_id,
+                  request_id,
+                  track,
+                  params,
+                  true,
+                  cur_us,
+                  cur_ms,
+                  started_ms=cur_ms,
                 ),
               )
             }

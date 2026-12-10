@@ -46,6 +46,8 @@ fn ActivePeerConn::dispatch_moqt_events(
     Bytes,
     Array[@wire.KeyValuePair],
   ) -> Unit = (_, _, _, _, _) => (),
+  check_publish_quota~ : (@wire.FullTrackName) -> String? = _ => None,
+  on_sub_ok_ms~ : (UInt64) -> Unit = _ => (),
 ) -> Unit {
   let deliver_ns_notify = fn(note : @relay.NamespaceNotify) -> Unit {
     deliver_ns_notify_to_peer(note, now_us, find_conn_by_peer, on_ws_ns~)
@@ -124,6 +126,14 @@ fn ActivePeerConn::dispatch_moqt_events(
                   reason=b"track limit reached",
                 ),
               )
+            } else if !self.is_mesh && check_publish_quota(track) is Some(q_err) {
+              ignore(
+                self.moqt.respond_error(
+                  stream_id,
+                  @wire.req_err_excessive_load,
+                  reason=@cluster.string_to_utf8_bytes(q_err),
+                ),
+              )
             } else {
               let (tr_kind, tr_cache) = @relay.classify_track_kind_and_cache(
                 track,
@@ -199,8 +209,19 @@ fn ActivePeerConn::dispatch_moqt_events(
             }
             ignore(
               self.execute_subscribe_once(
-                sess, relay, stream_id, request_id, track, params, true, now_us,
-                on_local_sub_miss, find_conn_by_peer, find_inflight_pull_by_track,
+                sess,
+                relay,
+                stream_id,
+                request_id,
+                track,
+                params,
+                true,
+                now_us,
+                on_local_sub_miss,
+                find_conn_by_peer,
+                find_inflight_pull_by_track,
+                started_ms=now_ms,
+                on_sub_ok_ms~,
               ),
             )
             if self.closed {

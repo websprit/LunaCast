@@ -41,6 +41,44 @@ test "msf_validator_rules_and_security_invariants" {
   assert_true(
     (Some(@msf.decode_catalog(mixed_json)) catch { _ => None }) is None,
   )
+  let alice_clear = @msf.MsfTrack::video(
+    "v1",
+    track_ns="room/r1/alice",
+    codec="avc1.420028",
+    bitrate=800_000L,
+    framerate=30.0,
+    alt_group=1L,
+  )
+  let bob_sframe = @msf.MsfTrack::video(
+    "v1-sf",
+    track_ns="room/r1/bob",
+    codec="avc1.420028",
+    bitrate=800_000L,
+    framerate=30.0,
+    alt_group=1L,
+    encryption_scheme="sframe",
+    cipher_suite="AES_128_GCM_SHA256_128",
+  )
+  assert_true(
+    @msf.validate_catalog(try! @msf.MsfCatalog::new([alice_clear, bob_sframe]))
+    is Ok(_),
+  )
+  let bob_sframe_256 = @msf.MsfTrack::video(
+    "v2-sf",
+    track_ns="room/r1/bob",
+    codec="avc1.420028",
+    bitrate=1_500_000L,
+    framerate=30.0,
+    alt_group=1L,
+    encryption_scheme="sframe",
+    cipher_suite="AES_256_GCM_SHA512_128",
+  )
+  assert_true(
+    @msf.validate_catalog(
+      try! @msf.MsfCatalog::new([bob_sframe, bob_sframe_256]),
+    )
+    is Err(_),
+  )
 
   // 2. All 8 official RFC 9605 + RFC 10079 SFrame cipher suites MUST pass; unknown names fail.
   let valid_suites = [

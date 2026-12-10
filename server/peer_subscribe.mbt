@@ -21,6 +21,8 @@ fn ActivePeerConn::execute_subscribe_once(
     @conn.Session[@socket.Addr],
   )?,
   find_inflight_pull_by_track : (@relay.TrackId) -> (ActivePeerConn, UInt64)?,
+  started_ms~ : UInt64 = 0UL,
+  on_sub_ok_ms~ : (UInt64) -> Unit = _ => (),
 ) -> Bool {
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   let mut triggered_cascade = false
@@ -113,6 +115,12 @@ fn ActivePeerConn::execute_subscribe_once(
             track_properties=tprops,
           ),
         )
+        let setup_dur = if started_ms > 0UL && now_ms >= started_ms {
+          now_ms - started_ms
+        } else {
+          0UL
+        }
+        on_sub_ok_ms(setup_dur)
         if extract_fill_parameters(params) is Some(fill_p) {
           self.emit_fill_fetch_stream(
             sess, relay, request_id, track, params, fill_p, now_ms,
@@ -156,6 +164,7 @@ fn ActivePeerConn::execute_subscribe_once(
               request_id,
               track,
               params,
+              created_ms: now_ms,
               deadline_ms: now_ms + hold_ms,
               is_cascade_wait: triggered_cascade && rv_ms == 0UL,
             })

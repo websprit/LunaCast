@@ -50,10 +50,11 @@ if [[ -z "$READY_LINE" ]]; then
   exit 1
 fi
 QUIC_ADDR="$(echo "$READY_LINE" | sed -E 's/.*listen=([^ ]+).*/\1/')"
+QUIC_PORT="${QUIC_ADDR##*:}"
 echo "[1/4] Relay ready on ${QUIC_ADDR}"
 
-# 1. `probe --json`
-PROBE_OUT="$("$CLI" probe --addr "$QUIC_ADDR" --insecure-dev-cert --json)"
+# 1. `probe --json` using DNS hostname `localhost:${QUIC_PORT}`
+PROBE_OUT="$("$CLI" probe --addr "localhost:${QUIC_PORT}" --insecure-dev-cert --json)"
 echo "      probe: ${PROBE_OUT}"
 python3 - "$PROBE_OUT" <<'PY'
 import json, sys
@@ -92,11 +93,13 @@ echo "[2/4] Plaintext publish->subscribe SHA-256 matched: ${IN_SHA}"
 # 3. SFrame E2EE `publish` -> `subscribe` (epoch=2, Annex-B frames) SHA-256 match + wrong passphrase rejected
 python3 - "$TMPD/annexb_in.h264" <<'PY'
 import sys
-# Two Annex-B units: IDR keyframe (0x65) + non-IDR P-frame (0x41)
+# FFmpeg-style Annex-B stream: SPS (0x67) + PPS (0x68) + IDR (0x65) coalesced into AU 1, plus P-frame (0x41) AU 2
+sps = b"\x00\x00\x00\x01\x67\x64\x00\x1f"
+pps = b"\x00\x00\x00\x01\x68\xeb\xe3\xcb"
 u1 = b"\x00\x00\x00\x01\x65" + b"\xAA" * 3000
 u2 = b"\x00\x00\x00\x01\x41" + b"\xBB" * 512
 with open(sys.argv[1], "wb") as fp:
-    fp.write(u1 + u2)
+    fp.write(sps + pps + u1 + u2)
 PY
 E2EE_PASS="cli-sframe-pass-2026" "$CLI" subscribe \
   --addr "$QUIC_ADDR" --insecure-dev-cert \

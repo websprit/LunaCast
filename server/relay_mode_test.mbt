@@ -183,9 +183,19 @@ async test "Phase 3.1/3.2: --server-mode=relay forwards arbitrary namespaces, re
     assert_eq(r_m.code, 200)
     let prom = b_m.text()
     assert_true(prom.contains("lunacast_subscribe_setup_duration_ms_bucket{"))
+    assert_true(
+      prom.contains(
+        "lunacast_subscribe_setup_duration_ms_count{node_id=\"1\",worker_slot=\"0\"} 1",
+      ),
+    )
     assert_true(prom.contains("le=\"250\"}"))
     assert_true(prom.contains("le=\"+Inf\"}"))
     assert_true(prom.contains("lunacast_first_frame_latency_ms_bucket{"))
+    assert_true(
+      prom.contains(
+        "lunacast_first_frame_latency_ms_count{node_id=\"1\",worker_slot=\"0\"} 1",
+      ),
+    )
     assert_true(prom.contains("le=\"500\"}"))
     assert_true(
       prom.contains(

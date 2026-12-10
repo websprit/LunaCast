@@ -162,15 +162,97 @@ fn find_annexb_start_code(buf : BytesView, from : Int32) -> Int32 {
 }
 
 ///|
+let max_splitter_frame_bytes : Int32 = 16_777_216
+
+///|
+/// Return `true` when a single Annex-B NALU is a non-VCL prefix header (`SPS`/`PPS`/`VPS`/`AUD`/`SEI`)
+/// that should be coalesced onto the immediately following VCL slice access unit.
+fn annexb_is_non_vcl_prefix_unit(unit : BytesView) -> Bool {
+  let n = unit.length()
+  let sc_len = if n > 3 &&
+    unit.unsafe_get(0) == b'\x00' &&
+    unit.unsafe_get(1) == b'\x00' {
+    if unit.unsafe_get(2) == b'\x01' {
+      3
+    } else if n > 4 &&
+      unit.unsafe_get(2) == b'\x00' &&
+      unit.unsafe_get(3) == b'\x01' {
+      4
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+  if sc_len == 0 || sc_len >= n {
+    return false
+  }
+  let hdr = unit.unsafe_get(sc_len).to_int()
+  let h264_type = hdr & 0x1F
+  if (hdr & 0x80) == 0 &&
+    (h264_type == 6 || h264_type == 7 || h264_type == 8 || h264_type == 9) {
+    return true
+  }
+  if (hdr & 0x81) == 0 && sc_len + 1 < n {
+    let b1 = unit.unsafe_get(sc_len + 1).to_int()
+    if (b1 & 0xF8) == 0 && (b1 & 0x07) != 0 {
+      let h265_type = (hdr >> 1) & 0x3F
+      if h265_type == 32 ||
+        h265_type == 33 ||
+        h265_type == 34 ||
+        h265_type == 35 ||
+        h265_type == 39 ||
+        h265_type == 40 {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
 /// Incremental byte-stream frame splitter emitting `(payload, is_keyframe)` pairs.
+/// In `AnnexB` mode, non-VCL prefix NALUs (`SPS`/`PPS`/`VPS`/`AUD`/`SEI`) are coalesced with their
+/// following VCL slice so every keyframe MOQT Object is self-decodable on Late-Join / `FETCH`.
 pub struct FrameSplitter {
   priv mode : FramingMode
   priv mut pending : Bytes
+  priv mut annexb_prefix : Bytes
 }
 
 ///|
 pub fn FrameSplitter::new(mode : FramingMode) -> FrameSplitter {
-  { mode, pending: b"", }
+  { mode, pending: b"", annexb_prefix: b"", }
+}
+
+///|
+fn FrameSplitter::emit_or_hold_annexb_unit(
+  self : FrameSplitter,
+  unit : Bytes,
+  out : Array[(Bytes, Bool)],
+) -> Unit {
+  if annexb_is_non_vcl_prefix_unit(unit[:]) &&
+    self.annexb_prefix.length() + unit.length() <= max_splitter_frame_bytes {
+    if self.annexb_prefix.is_empty() {
+      self.annexb_prefix = unit
+    } else {
+      let b = Buffer(capacity=self.annexb_prefix.length() + unit.length())
+      b.write_bytesview(self.annexb_prefix[:])
+      b.write_bytesview(unit[:])
+      self.annexb_prefix = b.to_bytes()
+    }
+    return
+  }
+  if self.annexb_prefix.is_empty() {
+    out.push((unit, annexb_is_keyframe_unit(unit[:])))
+  } else {
+    let b = Buffer(capacity=self.annexb_prefix.length() + unit.length())
+    b.write_bytesview(self.annexb_prefix[:])
+    b.write_bytesview(unit[:])
+    let au = b.to_bytes()
+    self.annexb_prefix = b""
+    out.push((au, annexb_is_keyframe_unit(au[:])))
+  }
 }
 
 ///|
@@ -184,6 +266,12 @@ pub fn FrameSplitter::feed(
   }
   if self.mode == Raw {
     out.push((chunk.to_owned(), true))
+    return out
+  }
+  if self.pending.length() + chunk.length() > max_splitter_frame_bytes * 2 {
+    // Hard memory cap against unterminated / malformed > 32 MiB frames.
+    self.pending = b""
+    self.annexb_prefix = b""
     return out
   }
   let combined = Buffer(capacity=self.pending.length() + chunk.length())
@@ -200,7 +288,7 @@ pub fn FrameSplitter::feed(
         (data.unsafe_get(off + 1).to_uint() << 16) |
         (data.unsafe_get(off + 2).to_uint() << 8) |
         data.unsafe_get(off + 3).to_uint()).reinterpret_as_int()
-        if len < 0 || len > 16_777_216 {
+        if len < 0 || len > max_splitter_frame_bytes {
           // Malformed length prefix: reset buffer safely.
           self.pending = b""
           return out
@@ -230,7 +318,8 @@ pub fn FrameSplitter::feed(
           start = i + 1
         }
       }
-      self.pending = if start < data.length() {
+      let rem_len = data.length() - start
+      self.pending = if rem_len > 0 && rem_len <= max_splitter_frame_bytes {
         data[start:].to_owned()
       } else {
         b""
@@ -254,10 +343,15 @@ pub fn FrameSplitter::feed(
           break
         }
         let unit = data[cur:next].to_owned()
-        out.push((unit, annexb_is_keyframe_unit(unit[:])))
+        self.emit_or_hold_annexb_unit(unit, out)
         cur = next
       }
-      self.pending = data[cur:].to_owned()
+      let rem_len = data.length() - cur
+      self.pending = if rem_len <= max_splitter_frame_bytes {
+        data[cur:].to_owned()
+      } else {
+        b""
+      }
     }
     Raw => ()
   }
@@ -268,14 +362,23 @@ pub fn FrameSplitter::feed(
 /// Flush any trailing buffered bytes at EOF (for `AnnexB` and `Line` streams).
 pub fn FrameSplitter::flush(self : FrameSplitter) -> Array[(Bytes, Bool)] {
   let out : Array[(Bytes, Bool)] = []
-  if self.pending.is_empty() {
-    return out
-  }
   let tail = self.pending
   self.pending = b""
   match self.mode {
-    AnnexB => out.push((tail, annexb_is_keyframe_unit(tail[:])))
-    Line => out.push((tail, true))
+    AnnexB =>
+      if !tail.is_empty() {
+        self.emit_or_hold_annexb_unit(tail, out)
+        if !self.annexb_prefix.is_empty() {
+          let rem = self.annexb_prefix
+          self.annexb_prefix = b""
+          out.push((rem, annexb_is_keyframe_unit(rem[:])))
+        }
+      } else if !self.annexb_prefix.is_empty() {
+        let rem = self.annexb_prefix
+        self.annexb_prefix = b""
+        out.push((rem, annexb_is_keyframe_unit(rem[:])))
+      }
+    Line => if !tail.is_empty() { out.push((tail, true)) }
     Len32 | Raw => ()
   }
   out

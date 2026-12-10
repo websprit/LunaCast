@@ -28,7 +28,7 @@ pub(all) struct MoqtClientConfig {
 ///|
 pub fn MoqtClientConfig::new(
   endpoint : String,
-  server_name~ : String = "localhost",
+  server_name~ : String = "",
   trusted_cert_ders~ : Array[Bytes] = [],
   insecure_dev_cert~ : Bool = false,
   auth_jwt~ : Bytes = b"",
@@ -67,10 +67,64 @@ priv struct PartialRxObject {
 }
 
 ///|
+fn split_endpoint_host_port(ep : String) -> (String, Int32)? {
+  if ep.is_empty() {
+    return None
+  }
+  let (host, port_view) = if ep.has_prefix("[") {
+    let mut close_idx = -1
+    for i = 1; i < ep.length(); i = i + 1 {
+      if ep.code_unit_at(i).to_int() == 93 {
+        close_idx = i
+        break
+      }
+    }
+    if close_idx <= 1 ||
+      close_idx + 2 >= ep.length() ||
+      ep.code_unit_at(close_idx + 1).to_int() != 58 {
+      return None
+    }
+    (ep[1:close_idx].to_owned(), ep[close_idx + 2:])
+  } else {
+    let mut colon = -1
+    for i = ep.length() - 1; i >= 0; i = i - 1 {
+      if ep.code_unit_at(i).to_int() == 58 {
+        colon = i
+        break
+      }
+    }
+    if colon <= 0 || colon + 1 >= ep.length() {
+      return None
+    }
+    (ep[0:colon].to_owned(), ep[colon + 1:])
+  }
+  let mut p = 0
+  for ch in port_view {
+    let c = ch.to_int()
+    if c < 48 || c > 57 {
+      return None
+    }
+    p = p * 10 + (c - 48)
+    if p > 65_535 {
+      return None
+    }
+  }
+  if p < 1 {
+    None
+  } else {
+    Some((host, p))
+  }
+}
+
+///|
 pub fn is_loopback_endpoint(ep : String) -> Bool {
-  ep.has_prefix("127.0.0.1:") ||
-  ep.has_prefix("[::1]:") ||
-  ep.has_prefix("localhost:")
+  match split_endpoint_host_port(ep) {
+    Some((h, _)) => {
+      let low = h.to_lower()
+      low == "127.0.0.1" || low == "::1" || low == "localhost"
+    }
+    None => false
+  }
 }
 
 ///|
@@ -121,7 +175,19 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
       "insecure_dev_cert is only allowed for loopback endpoints (127.0.0.1 / [::1] / localhost)",
     )
   }
-  let server_addr = @socket.Addr::parse(cfg.endpoint[:])
+  let server_addr = match
+    (Some(@socket.Addr::parse(cfg.endpoint[:])) catch { _ => None }) {
+    Some(a) => a
+    None =>
+      match split_endpoint_host_port(cfg.endpoint) {
+        Some((host, port)) =>
+          @socket.Addr::resolve(host, port~, protocol=FavorV4)
+        None =>
+          raise Failure::Failure(
+            "invalid MOQT endpoint '\{cfg.endpoint}' (expected host:port)",
+          )
+      }
+  }
   let max_data = if cfg.high_throughput { 16_000_000UL } else { 524_288UL }
   let max_sdata = if cfg.high_throughput { 983_040UL } else { 131_072UL }
   let quic_cfg : @conn.Config = {
@@ -153,10 +219,20 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
     alpn=["moqt-23"],
     insecure_skip_verify=cfg.insecure_dev_cert,
   )
-  let sni = if cfg.server_name.is_empty() {
-    "localhost"
-  } else {
+  let sni = if !cfg.server_name.is_empty() {
     cfg.server_name
+  } else {
+    match split_endpoint_host_port(cfg.endpoint) {
+      Some((h, _)) => {
+        let low = h.to_lower()
+        if low == "127.0.0.1" || low == "::1" || low.is_empty() {
+          "localhost"
+        } else {
+          h
+        }
+      }
+      None => "localhost"
+    }
   }
   let clock = @driver.MonotonicClock::start()
   let quic = @conn.Client::new(

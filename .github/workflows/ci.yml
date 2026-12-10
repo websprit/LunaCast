@@ -75,6 +75,7 @@ jobs:
           moon test --target native -j 2
           moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
           node scripts/test_sframe_webcrypto.mjs
+          ./scripts/test_cli_e2e.sh
 
       - name: Run Headless Chrome WebTransport + MOQT draft-23 E2E
         run: ./scripts/interop_phase2_chrome.sh

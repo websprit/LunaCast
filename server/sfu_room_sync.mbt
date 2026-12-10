@@ -143,6 +143,9 @@ fn WorkerRuntime::apply_incoming_room_sync(
   raw : BytesView,
   now_us : Int64,
 ) -> Unit {
+  if self.cfg.server_mode == Relay {
+    return
+  }
   let txt = @cluster.decode_utf8_strict(raw) catch { _ => return }
   guard (Some(@json.parse(txt[:])) catch { _ => None }) is Some(Object(obj)) else {
     return

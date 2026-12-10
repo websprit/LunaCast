@@ -63,7 +63,7 @@ pub fn WorkerRuntime::publish_room_catalog_update(
   }
   let snap = upd.snapshot_json
   if !catalog_within_size_limit(self.cfg, snap[:]) {
-    emit_admin_audit(
+    self.audit(
       "catalog_quota_exceeded",
       "system",
       upd.room_id,
@@ -400,7 +400,7 @@ async fn handle_room_admin_request(
   let actor_fp = redacted_actor_fingerprint(req.headers)
   if !verify_admin_token(req.headers, rt.cfg.admin_token) {
     drain_bounded_body(body_reader)
-    emit_admin_audit("auth_failed", actor_fp, "", "", 401, detail=clean_path)
+    rt.audit("auth_failed", actor_fp, "", "", 401, detail=clean_path)
     conn.send_response(401, "Unauthorized", extra_headers=hdrs)
     conn.write(json_err("missing or invalid admin bearer token"))
     conn.end_response()
@@ -462,14 +462,7 @@ async fn handle_room_admin_request(
       (@http.CaseInsensitiveString("content-type"), "application/json"),
       (@http.CaseInsensitiveString("retry-after"), retry_after_sec.to_string()),
     ])
-    emit_admin_audit(
-      "admin_rate_limited",
-      actor_fp,
-      "",
-      "",
-      429,
-      detail=clean_path,
-    )
+    rt.audit("admin_rate_limited", actor_fp, "", "", 429, detail=clean_path)
     conn.send_response(429, "Too Many Requests", extra_headers=rl_hdrs)
     conn.write(json_err("admin write rate limit exceeded"))
     conn.end_response()
@@ -540,14 +533,7 @@ async fn handle_room_admin_request(
     let uid = json_str_field(body_obj, "uid")
     if check_room_participant_quota(rt.rooms, rt.cfg, room_id, uid)
       is Some(q_err) {
-      emit_admin_audit(
-        "quota_exceeded",
-        actor_fp,
-        room_id,
-        uid,
-        429,
-        detail=q_err,
-      )
+      rt.audit("quota_exceeded", actor_fp, room_id, uid, 429, detail=q_err)
       conn.send_response(429, "Too Many Requests", extra_headers=hdrs)
       conn.write(json_err(q_err))
       conn.end_response()
@@ -651,7 +637,7 @@ async fn handle_room_admin_request(
               workers_notified: true,
               directory_persisted: true,
             }
-            emit_admin_audit(
+            rt.audit(
               "room_kick",
               actor_fp,
               room_id,
@@ -679,7 +665,7 @@ async fn handle_room_admin_request(
               workers_notified: true,
               directory_persisted: false,
             }
-            emit_admin_audit(
+            rt.audit(
               "room_kick",
               actor_fp,
               room_id,
@@ -737,7 +723,7 @@ async fn handle_room_admin_request(
                 workers_notified: true,
                 directory_persisted: true,
               }
-              emit_admin_audit(
+              rt.audit(
                 "room_kick",
                 actor_fp,
                 room_id,
@@ -767,7 +753,7 @@ async fn handle_room_admin_request(
                 workers_notified: true,
                 directory_persisted: false,
               }
-              emit_admin_audit(
+              rt.audit(
                 "room_kick",
                 actor_fp,
                 room_id,
@@ -864,7 +850,7 @@ async fn handle_room_admin_request(
           directory_persisted: mute_dir_err is None,
         }
         let http_st = if mute_dir_err is None { 200 } else { 503 }
-        emit_admin_audit(
+        rt.audit(
           "room_mute",
           actor_fp,
           room_id,
@@ -932,7 +918,7 @@ async fn handle_room_admin_request(
               directory_persisted: mute_dir_err is None,
             }
             let http_st = if mute_dir_err is None { 200 } else { 503 }
-            emit_admin_audit(
+            rt.audit(
               "room_mute",
               actor_fp,
               room_id,

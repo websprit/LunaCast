@@ -306,17 +306,19 @@ def main() -> int:
                     f"Sans-I/O package {src_rel} must not depend on non-Sans-I/O package {label(dst_rel)}"
                 )
 
-    # 3. Verify `cmd/lunacast` full transitive production closure.
-    entry_ids = [nid for nid in local_ids if nodes[nid]["rel"] == "cmd/lunacast"]
-    if len(entry_ids) != 1:
-        failures.append("Expected exactly one `cmd/lunacast` entrypoint package")
-    else:
+    # 3. Verify `cmd/lunacast` & `cmd/lunacast-cli` full transitive production closures.
+    prod_adj: dict[int, list[int]] = {}
+    for edge in graph["edges"]:
+        if "source" in edge["kinds"]:
+            prod_adj.setdefault(edge["from"], []).append(edge["to"])
+
+    def verify_binary_closure(entry_rel: str, extra_forbidden: set[str]) -> None:
+        ids = [nid for nid in local_ids if nodes[nid]["rel"] == entry_rel]
+        if len(ids) != 1:
+            failures.append(f"Expected exactly one `{entry_rel}` entrypoint package")
+            return
         visited: set[int] = set()
-        stack = [entry_ids[0]]
-        prod_adj: dict[int, list[int]] = {}
-        for edge in graph["edges"]:
-            if "source" in edge["kinds"]:
-                prod_adj.setdefault(edge["from"], []).append(edge["to"])
+        stack = [ids[0]]
         while stack:
             cur = stack.pop()
             if cur in visited:
@@ -324,13 +326,23 @@ def main() -> int:
             visited.add(cur)
             if cur in local_ids:
                 rel = nodes[cur]["rel"]
-                if rel == "testkit" or rel.startswith("bench/"):
+                if (
+                    rel == "testkit"
+                    or rel.startswith("bench/")
+                    or rel in extra_forbidden
+                ):
                     failures.append(
-                        f"Production binary cmd/lunacast must not transitively include {rel}"
+                        f"Production binary {entry_rel} must not transitively include {rel}"
                     )
             for nxt in prod_adj.get(cur, ()):
                 if nxt not in visited:
                     stack.append(nxt)
+
+    verify_binary_closure("cmd/lunacast", {"client", "cmd/lunacast-cli"})
+    verify_binary_closure(
+        "cmd/lunacast-cli",
+        {"server", "cascade", "cluster", "cmd/lunacast"},
+    )
 
     # 4. Verify Sans-I/O packages do not restrict supported_targets to native-only.
     for pkg in sorted(SANS_IO_PACKAGES):

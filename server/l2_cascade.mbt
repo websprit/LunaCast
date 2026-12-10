@@ -670,16 +670,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
       }
       bucket.push(sink)
       self.sibling_sink_count += 1
-      let join_us = ctx.clock.now_us()
-      let join_ms = (join_us / 1000L).reinterpret_as_uint64()
-      for
-        act in self.dynacast.set_subscriber_count(
-          tr,
-          self.total_downstream_demand(tr),
-          join_ms,
-        ) {
-        self.dispatch_dynacast_action(act, join_us, forward_l2=false)
-      }
+      self.refresh_l2_track_dynacast(tr, ctx.clock.now_us())
       defer {
         sink.active = false
         if self.sibling_sinks.get(tkey) is Some(b) {
@@ -698,16 +689,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
             self.sibling_sinks.remove(tkey)
           }
         }
-        let leave_us = ctx.clock.now_us()
-        let leave_ms = (leave_us / 1000L).reinterpret_as_uint64()
-        for
-          act in self.dynacast.set_subscriber_count(
-            tr,
-            self.total_downstream_demand(tr),
-            leave_ms,
-          ) {
-          self.dispatch_dynacast_action(act, leave_us, forward_l2=false)
-        }
+        self.refresh_l2_track_dynacast(tr, ctx.clock.now_us())
       }
       let ack_ok = Some(conn.write(ack_wire)) catch { _ => None }
       if ack_ok is None {
@@ -823,6 +805,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
     )
     return
   }
+  let pull_start_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
   let req_body_opt = Some(@cascade.encode_track_name_body(track)) catch {
     _ => None
   }
@@ -894,6 +877,9 @@ async fn WorkerRuntime::pull_track_from_sibling(
   }
   bound_alias = Some(v_alias)
   let opened_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
+  if opened_ms >= pull_start_ms {
+    self.observe_sub_setup_ms(opened_ms - pull_start_ms)
+  }
   let stop_q : @async.Queue[Unit] = @async.Queue(kind=Blocking(1))
   self.active_l2_pulls[tkey] = {
     track,
@@ -904,6 +890,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
   self.wake_all_rendezvous(ctx, ctx.clock.now_us())
 
   let rx_tracker = @cascade.LoopRxStreamTracker::new()
+  let mut saw_first_l2_frame = false
   @async.with_task_group(pull_grp => {
     pull_grp.spawn_bg(no_wait=true, () => {
       ignore(stop_q.get() catch { _ => () })
@@ -916,6 +903,12 @@ async fn WorkerRuntime::pull_track_from_sibling(
       let now_ms = (now_us / 1000L).reinterpret_as_uint64()
       if fhdr.op == @cascade.loop_op_object_slice {
         self.cascade_bytes_total += fpay.length().to_uint64()
+        if !saw_first_l2_frame {
+          saw_first_l2_frame = true
+          if now_ms >= pull_start_ms {
+            self.observe_first_frame_ms(now_ms - pull_start_ms)
+          }
+        }
         if (Some(
             rx_tracker.decode_to_fast_object(tid, fhdr, fprops, fpay, now_ms),
           ) catch {

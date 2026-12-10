@@ -740,6 +740,7 @@ async fn handle_ws_qmux_session_core(
                   false,
                   now_us,
                   now_ms,
+                  started_ms=item.created_ms,
                 ),
               )
             }
@@ -809,6 +810,11 @@ async fn handle_ws_qmux_session_core(
                 tr,
                 fobj,
               ) => {
+                rt.note_first_frame_for_metrics(
+                  tr,
+                  fobj.is_first_piece(),
+                  cur_us,
+                )
                 rt.on_sfu_media_ingested(tr, fobj, cur_us)
                 rt.push_to_sibling_sinks(tr, fobj)
               }) >

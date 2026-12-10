@@ -256,6 +256,7 @@ pub struct WorkerRuntime {
   priv mut directory_full_resyncs_cached : UInt64
   priv sub_setup_hist : FixedHistogram8
   priv first_frame_hist : FixedHistogram8
+  priv track_pub_start_ms : Map[Bytes, UInt64]
   /// Plan B whole-node metrics cache on Worker 0 (`sibling_slot -> WorkerMetricsSnapshot`).
   priv sibling_metrics : Map[Byte, WorkerMetricsSnapshot]
 }
@@ -371,6 +372,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     directory_full_resyncs_cached: 0UL,
     sub_setup_hist: FixedHistogram8::new(),
     first_frame_hist: FixedHistogram8::new(),
+    track_pub_start_ms: Map([]),
     sibling_metrics: Map([]),
   }
 }

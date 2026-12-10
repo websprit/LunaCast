@@ -814,6 +814,7 @@ fn ActivePeerConn::tick_rendezvous(
   find_inflight_pull_by_track~ : (@relay.TrackId) -> (ActivePeerConn, UInt64)? = _ => {
     None
   },
+  on_sub_ok_ms~ : (UInt64) -> Unit = _ => (),
 ) -> Unit {
   if self.closed {
     return
@@ -848,6 +849,8 @@ fn ActivePeerConn::tick_rendezvous(
             on_local_sub_miss,
             find_conn_by_peer,
             find_inflight_pull_by_track,
+            started_ms=rv.created_ms,
+            on_sub_ok_ms~,
           ),
         )
       }

@@ -52,6 +52,7 @@ priv struct PendingRendezvous {
   request_id : UInt64
   track : @wire.FullTrackName
   params : Array[@wire.MessageParam]
+  created_ms : UInt64
   deadline_ms : UInt64
   is_cascade_wait : Bool
 }
@@ -679,6 +680,8 @@ fn ActivePeerConn::on_quic_session_wake(
     Array[@wire.KeyValuePair],
   ) -> Unit = (_, _, _, _, _) => (),
   track_rate_limiter~ : TrackRateLimiter? = None,
+  check_publish_quota~ : (@wire.FullTrackName) -> String? = _ => None,
+  on_sub_ok_ms~ : (UInt64) -> Unit = _ => (),
 ) -> Unit {
   if self.closed {
     return
@@ -910,6 +913,8 @@ fn ActivePeerConn::on_quic_session_wake(
     on_ws_ns~,
     on_ws_pull_ok~,
     on_ws_pull_err~,
+    check_publish_quota~,
+    on_sub_ok_ms~,
   )
   if self.closed {
     return

@@ -42,6 +42,15 @@
             "relay/relay_engine_test.mbt::relay namespace discovery delivers existing and live announcements",
             "server/server_e2e_test.mbt::TrackStatus returns LARGEST_OBJECT"
           ]
+        },
+        {
+          "feature": "Pure MoQ Relay mode (--server-mode=relay) and Native QUIC client/CLI pipeline",
+          "section": "§3-§11",
+          "status": "implemented",
+          "bound_tests": [
+            "server/relay_mode_test.mbt::Phase 3.1/3.2: --server-mode=relay forwards arbitrary namespaces",
+            "client/client_e2e_test.mbt::Phase 4.1: MoqtClient E2E plaintext, large object reassembly, FETCH, and SFrame epoch ratchet"
+          ]
         }
       ],
       "intentional_non_goals": [
@@ -192,7 +201,8 @@
             "cluster/cluster_test.mbt::Phase 2.1: v1 LN/LR backward decode, v2 LO/LS roundtrip, hop_path anti-loop",
             "cluster/cluster_test.mbt::Phase 2.2: ClusterStateStore node_epoch fencing",
             "cluster/cluster_test.mbt::Phase 2.2: StaticGossipDirectory resets SeqWindow",
-            "server/security_regression_wbtest.mbt::Phase 2.3: Admin HTTP enforces 429 rate limit"
+            "server/security_regression_wbtest.mbt::Phase 2.3: Admin HTTP enforces 429 rate limit",
+            "server/relay_mode_test.mbt::Phase 3.2: Plan B multi-worker L2 metrics aggregation"
           ]
         }
       ],

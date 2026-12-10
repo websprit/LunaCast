@@ -432,6 +432,7 @@ pub async fn WorkerRuntime::run(
               on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
               find_conn_by_peer=find_conn,
               find_inflight_pull_by_track=find_pull,
+              on_sub_ok_ms=dur => self.observe_sub_setup_ms(dur),
             )
             pc.pump_media_out(s, self.relay, now_ms)
           }
@@ -510,6 +511,7 @@ pub async fn WorkerRuntime::run(
           self.relay,
           now_us,
           on_local_track_published=tr => {
+            self.note_track_published_for_metrics(tr, now_us)
             self.on_sfu_track_published(pc.peer_id, tr, now_us, ctx=Some(ctx))
             self.notify_local_publish(ctx, tr.track_ns)
           },
@@ -530,6 +532,7 @@ pub async fn WorkerRuntime::run(
           },
           on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
           on_object_ingested=(tr, fobj) => {
+            self.note_first_frame_for_metrics(tr, fobj.is_first_piece(), now_us)
             self.on_sfu_media_ingested(tr, fobj, now_us)
             self.push_to_sibling_sinks(tr, fobj)
           },
@@ -561,6 +564,8 @@ pub async fn WorkerRuntime::run(
           } else {
             None
           },
+          check_publish_quota=tr => self.check_sfu_publish_quota(tr),
+          on_sub_ok_ms=dur => self.observe_sub_setup_ms(dur),
         )
       },
     )

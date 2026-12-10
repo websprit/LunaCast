@@ -3,6 +3,7 @@ import {
   "moonbitlang/core/env",
   "moonbitlang/async",
   "moonbitlang/async/fs",
+  "moonbitlang/async/signal",
   "moonbitlang/async/stdio",
   "websprit/lunacast/client",
   "websprit/lunacast/loc",

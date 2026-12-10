@@ -663,3 +663,50 @@ fn log_event(
 ) -> Unit {
   println(format_log_event(format, level, component, msg, fields, @async.now()))
 }
+
+///|
+fn WorkerRuntime::observe_sub_setup_ms(
+  self : WorkerRuntime,
+  dur_ms : UInt64,
+) -> Unit {
+  self.sub_setup_hist.observe_ms(sub_setup_bucket_bounds, dur_ms)
+}
+
+///|
+fn WorkerRuntime::observe_first_frame_ms(
+  self : WorkerRuntime,
+  dur_ms : UInt64,
+) -> Unit {
+  self.first_frame_hist.observe_ms(first_frame_bucket_bounds, dur_ms)
+}
+
+///|
+fn WorkerRuntime::note_track_published_for_metrics(
+  self : WorkerRuntime,
+  track : @wire.FullTrackName,
+  now_us : Int64,
+) -> Unit {
+  if self.track_pub_start_ms.length() >= 4_096 {
+    self.track_pub_start_ms.clear()
+  }
+  self.track_pub_start_ms[@relay.encode_track_key(track)] = (now_us / 1000L).reinterpret_as_uint64()
+}
+
+///|
+fn WorkerRuntime::note_first_frame_for_metrics(
+  self : WorkerRuntime,
+  track : @wire.FullTrackName,
+  is_first_piece : Bool,
+  now_us : Int64,
+) -> Unit {
+  if !is_first_piece || self.track_pub_start_ms.is_empty() {
+    return
+  }
+  let tkey = @relay.encode_track_key(track)
+  if self.track_pub_start_ms.get(tkey) is Some(start_ms) {
+    self.track_pub_start_ms.remove(tkey)
+    let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+    let dur = if now_ms >= start_ms { now_ms - start_ms } else { 0UL }
+    self.observe_first_frame_ms(dur)
+  }
+}

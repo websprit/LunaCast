@@ -32,6 +32,21 @@ test "client FrameSplitter handles Len32, AnnexB IDR detection, and Line streams
   assert_eq(tail[0].0, b"\x00\x00\x01\x41delta-data")
   assert_false(tail[0].1)
 
+  // 2b. FFmpeg H.264 SPS (0x67) + PPS (0x68) + IDR (0x65) MUST coalesce into ONE self-decodable keyframe!
+  let ff_sp = @client.FrameSplitter::new(@client.AnnexB)
+  let ff_stream = b"\x00\x00\x00\x01\x67sps\x00\x00\x00\x01\x68pps\x00\x00\x00\x01\x65idr\x00\x00\x00\x01\x41pframe"
+  let ff_part1 = ff_sp.feed(ff_stream[:])
+  assert_eq(ff_part1.length(), 1)
+  assert_eq(
+    ff_part1[0].0,
+    b"\x00\x00\x00\x01\x67sps\x00\x00\x00\x01\x68pps\x00\x00\x00\x01\x65idr",
+  )
+  assert_true(ff_part1[0].1)
+  let ff_tail = ff_sp.flush()
+  assert_eq(ff_tail.length(), 1)
+  assert_eq(ff_tail[0].0, b"\x00\x00\x00\x01\x41pframe")
+  assert_false(ff_tail[0].1)
+
   // 3. Line framing (newline-delimited JSON / AI Agent stream).
   let line_sp = @client.FrameSplitter::new(@client.Line)
   let lines = line_sp.feed(b"{\"role\":\"agent\"}\r\n{\"tok\":\"hi\"}"[:])

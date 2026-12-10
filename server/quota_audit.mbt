@@ -245,3 +245,48 @@ fn emit_admin_audit(
     Text => println("[AUDIT] \{line}")
   }
 }
+
+///|
+fn WorkerRuntime::audit(
+  self : WorkerRuntime,
+  action : String,
+  actor_hint : String,
+  room_id : String,
+  target_uid : String,
+  http_status : Int32,
+  sync_state? : GovernanceSyncState,
+  detail~ : String = "",
+) -> Unit {
+  emit_admin_audit(
+    action,
+    actor_hint,
+    room_id,
+    target_uid,
+    http_status,
+    sync_state?,
+    detail~,
+    format=self.cfg.log_format,
+  )
+}
+
+///|
+/// Enforce room & participant quotas at MOQT `PUBLISH` admission when SFU auto-room-catalog is active.
+fn WorkerRuntime::check_sfu_publish_quota(
+  self : WorkerRuntime,
+  track : @wire.FullTrackName,
+) -> String? {
+  if self.cfg.server_mode == Relay || !self.cfg.auto_room_catalog {
+    return None
+  }
+  match parse_room_participant_ns(track.track_ns) {
+    Some((room_id, uid)) =>
+      match check_room_participant_quota(self.rooms, self.cfg, room_id, uid) {
+        Some(q_err) => {
+          self.audit("quota_exceeded", uid, room_id, uid, 429, detail=q_err)
+          Some(q_err)
+        }
+        None => None
+      }
+    None => None
+  }
+}

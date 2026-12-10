@@ -2254,6 +2254,12 @@ async function stopScreenShare() {
     screenTileEl.remove();
     screenTileEl = null;
   }
+  for (let i = activeEncryptorRefs.length - 1; i >= 0; i -= 1) {
+    if (activeEncryptorRefs[i].kind === "screen") {
+      activeEncryptorRefs[i].active = false;
+      activeEncryptorRefs.splice(i, 1);
+    }
+  }
   const sid = screenPubStreamId;
   screenPubStreamId = null;
   syncControlButtons();

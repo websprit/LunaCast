@@ -321,7 +321,7 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
   // 64-packet `SeqWindow` (handling NTP step-back or sub-millisecond restart) and schedule pull.
   let mut predecoded_node : NodeRecord? = None
   let mut epoch_advanced = false
-  if op == gossip_op_node_upsert {
+  if op == gossip_op_node_upsert && seq > 0UL {
     if (Some(decode_node_record(body)) catch { _ => None }) is Some(nd) {
       predecoded_node = Some(nd)
       let known_ep = self.store.known_node_epoch(sender_node)
