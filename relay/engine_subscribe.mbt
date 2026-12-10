@@ -149,6 +149,12 @@ fn validate_and_parse_params(
     Ok(v) => v
     Err(code) => return Err(code)
   }
+  if has_fill_params {
+    if validate_fill_range_filters(params, range_filter, max_filter_ranges)
+      is Err(code) {
+      return Err(code)
+    }
+  }
   if rf_updated {
     filter_updated = true
   }

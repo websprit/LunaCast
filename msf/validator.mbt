@@ -46,6 +46,75 @@ fn non_empty_string_field(m : Map[String, Json], key : String) -> Bool {
 }
 
 ///|
+fn validate_encryption_fields(
+  fields : Map[String, Json],
+  label : String,
+  allow_inline_track_base_key : Bool,
+  require_scheme_fields : Bool,
+  errors : Array[String],
+) -> Unit {
+  // Security guardrail: plaintext Catalogs/Deltas MUST NOT leak raw `trackBaseKey` key material.
+  if fields.contains("trackBaseKey") && !allow_inline_track_base_key {
+    errors.push(
+      "track `\{label}` MUST NOT include plaintext `trackBaseKey` in an unencrypted Catalog",
+    )
+  }
+  match fields.get("encryptionScheme") {
+    Some(String("sframe")) =>
+      match fields.get("cipherSuite") {
+        Some(String(s)) if valid_sframe_cipher_suite(s) => ()
+        Some(String(s)) =>
+          errors.push(
+            "track `\{label}` has unsupported SFrame cipherSuite `\{s}`",
+          )
+        None if !require_scheme_fields => ()
+        _ =>
+          errors.push(
+            "track `\{label}` requires RFC 9605/10079 cipherSuite for SFrame encryption",
+          )
+      }
+    Some(String("moq-secure-objects")) => {
+      match fields.get("cipherSuite") {
+        Some(String(s)) if valid_secure_objects_cipher_suite(s) => ()
+        Some(String(s)) =>
+          errors.push(
+            "track `\{label}` has unsupported moq-secure-objects cipherSuite `\{s}`",
+          )
+        None if !require_scheme_fields => ()
+        _ =>
+          errors.push(
+            "track `\{label}` requires a valid lowercase cipherSuite for moq-secure-objects",
+          )
+      }
+      match fields.get("keyId") {
+        Some(String(k)) if !k.trim().is_empty() => ()
+        Some(_) =>
+          errors.push("track `\{label}` has empty or non-string `keyId`")
+        None =>
+          if require_scheme_fields {
+            errors.push("track `\{label}` has empty or non-string `keyId`")
+          }
+      }
+    }
+    _ =>
+      // Even in partial Update/Clone patches without encryptionScheme, reject empty/bogus cipherSuite or keyId.
+      if !require_scheme_fields {
+        if fields.get("cipherSuite") is Some(String(cs)) &&
+          !valid_sframe_cipher_suite(cs) &&
+          !valid_secure_objects_cipher_suite(cs) {
+          errors.push("track `\{label}` has unsupported cipherSuite `\{cs}`")
+        }
+        if fields.get("keyId") is Some(kv) {
+          match kv {
+            String(k) if !k.trim().is_empty() => ()
+            _ => errors.push("track `\{label}` has empty or non-string `keyId`")
+          }
+        }
+      }
+  }
+}
+
+///|
 fn track_validation_errors(
   track : MsfTrack,
   allow_inline_track_base_key~ : Bool = false,
@@ -56,56 +125,49 @@ fn track_validation_errors(
   if name.is_empty() {
     errors.push("track has an empty name")
   }
-  // Security guardrail: plaintext Catalogs MUST NOT leak raw `trackBaseKey` key material.
-  if fields.contains("trackBaseKey") && !allow_inline_track_base_key {
-    errors.push(
-      "track `\{name}` MUST NOT include plaintext `trackBaseKey` in an unencrypted Catalog",
-    )
-  }
-  match fields.get("encryptionScheme") {
-    Some(String("sframe")) =>
-      match fields.get("cipherSuite") {
-        Some(String(s)) if valid_sframe_cipher_suite(s) => ()
-        Some(String(s)) =>
-          errors.push(
-            "track `\{name}` has unsupported SFrame cipherSuite `\{s}`",
-          )
+  validate_encryption_fields(
+    fields, name, allow_inline_track_base_key, true, errors,
+  )
+  match fields.get("packaging") {
+    Some(String("loc")) =>
+      match fields.get("role") {
+        Some(String("video"))
+        | Some(String("audio"))
+        | Some(String("audiodescription"))
+        | Some(String("signlanguage")) =>
+          if !non_empty_string_field(fields, "codec") {
+            errors.push(
+              "LOC media track `\{name}` requires a non-empty `codec`",
+            )
+          }
+        _ => ()
+      }
+    Some(String("eventtimeline")) =>
+      if !non_empty_string_field(fields, "eventType") {
+        errors.push(
+          "eventtimeline track `\{name}` requires a non-empty `eventType`",
+        )
+      }
+    Some(String("mediatimeline")) =>
+      match fields.get("depends") {
+        Some(Array(deps)) if !deps.is_empty() => ()
         _ =>
           errors.push(
-            "track `\{name}` requires RFC 9605/10079 cipherSuite for SFrame encryption",
+            "mediatimeline track `\{name}` requires a non-empty `depends` array",
           )
       }
-    Some(String("moq-secure-objects")) => {
-      match fields.get("cipherSuite") {
-        Some(String(s)) if valid_secure_objects_cipher_suite(s) => ()
-        Some(String(s)) =>
-          errors.push(
-            "track `\{name}` has unsupported moq-secure-objects cipherSuite `\{s}`",
-          )
-        _ =>
-          errors.push(
-            "track `\{name}` requires a valid lowercase cipherSuite for moq-secure-objects",
-          )
-      }
-      match fields.get("keyId") {
-        Some(String(k)) if !k.trim().is_empty() => ()
-        Some(_) =>
-          errors.push("track `\{name}` has empty or non-string `keyId`")
-        None => ()
-      }
-    }
     _ => ()
   }
-  if fields.get("packaging") is Some(String("loc")) {
-    match fields.get("role") {
-      Some(String("video"))
-      | Some(String("audio"))
-      | Some(String("audiodescription"))
-      | Some(String("signlanguage")) =>
-        if !non_empty_string_field(fields, "codec") {
-          errors.push("LOC media track `\{name}` requires a non-empty `codec`")
-        }
-      _ => ()
+  if fields.get("template") is Some(tpl_json) {
+    let tpl_res : Result[MediaTimeline, MsfError] = Ok(
+      decode_media_timeline(tpl_json.stringify()),
+    ) catch {
+      e => Err(e)
+    }
+    if !(tpl_res is Ok(Template(_))) {
+      errors.push(
+        "track `\{name}` has invalid 6-tuple media timeline `template`",
+      )
     }
   }
   for key in ["width", "height", "samplerate"] {
@@ -238,12 +300,26 @@ pub fn validate_delta(
           if !non_empty_string_field(entry, "name") {
             errors.push("clone operation requires non-empty `name`")
           }
+          validate_encryption_fields(
+            entry,
+            "clone",
+            allow_inline_track_base_key,
+            entry.contains("encryptionScheme"),
+            errors,
+          )
         }
       Update(entries) =>
         for entry in entries {
           if !non_empty_string_field(entry, "parentName") {
             errors.push("update operation requires non-empty `parentName`")
           }
+          validate_encryption_fields(
+            entry,
+            "update",
+            allow_inline_track_base_key,
+            entry.contains("encryptionScheme"),
+            errors,
+          )
         }
     }
   }

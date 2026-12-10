@@ -22,15 +22,29 @@ test "loc private properties (0x0A) & immutable KID (0x0B/0x02) round-trip" {
   assert_true(decoded.meta.voice_activity())
   assert_eq(decoded.meta.audio_level_dbov(), b'\x1E')
 
-  // Immutable KID property (0x0B wrapping 0x02).
+  // Immutable KID property (0x0B wrapping 0x02 + optional extra_kvps).
   let (outer_props, inner_imm) = @loc.encode_secure_object_immutable_props(
     0x1234_5678UL,
+    extra_kvps=[IntPair(@loc.prop_timescale, 48000UL)],
   )
   assert_eq(
     @loc.extract_immutable_properties(outer_props[:]).map(fn(v) { v.to_owned() }),
     Some(inner_imm),
   )
   assert_eq(@loc.extract_secure_object_kid(outer_props[:]), Some(0x1234_5678UL))
+
+  // Duplicate 0x0B (delta=0) or nested 0x0B inside 0x0B MUST return None (`draft-23` §10.7 AAD safety).
+  let dup_buf = Buffer()
+  @wire.encode_kvps(dup_buf, [
+    BytesPair(@loc.prop_immutable_properties, inner_imm),
+    BytesPair(@loc.prop_immutable_properties, inner_imm),
+  ])
+  assert_eq(@loc.extract_immutable_properties(dup_buf.to_bytes()[:]), None)
+  let nested_buf = Buffer()
+  @wire.encode_kvps(nested_buf, [
+    BytesPair(@loc.prop_immutable_properties, outer_props),
+  ])
+  assert_eq(@loc.extract_immutable_properties(nested_buf.to_bytes()[:]), None)
 
   // Corrupted / truncated Private Properties tag or length MUST fail with LocError.
   let bad_tag : Result[@loc.PrivateLocPayload, @loc.LocError] = Ok(

@@ -137,4 +137,23 @@ test "moq-secure-objects: deterministic cross-language MoonBit <-> WebCrypto gol
     so_bytes_to_hex(ct_ctr),
     "600f171dc0e2288630ca1ca27515d9ebe918c58a6bf85c74d9b06af8100f",
   )
+
+  // Duplicate or regressing (group_id, object_id) on the same sender context MUST fail-closed (no AEAD nonce reuse!).
+  let dup_nonce : Result[Bytes, @sframe.SFrameError] = Ok(
+    ctx128.seal_object(10UL, 2UL, imm[:], pt[:]),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(dup_nonce is Err(_))
+  let reg_nonce : Result[Bytes, @sframe.SFrameError] = Ok(
+    ctx128.seal_object(9UL, 99UL, imm[:], pt[:]),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(reg_nonce is Err(_))
+  // Advancing object_id or group_id succeeds.
+  assert_eq(
+    ctx128.seal_object(10UL, 3UL, imm[:], pt[:]).length(),
+    pt.length() + 16,
+  )
 }

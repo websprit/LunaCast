@@ -15,7 +15,7 @@ fn H3WebTransportServer::replenish_wt_credits(
   closed_uni : Bool,
   closed_bidi : Bool,
 ) -> Unit {
-  if self.closed || self.max_sessions <= 1UL {
+  if self.closed || self.max_sessions <= 1UL || !self.peer_wt_flow_control {
     return
   }
   guard self.stream_get(session_id) is Some(WtConnectActive(st)) else { return }
@@ -89,7 +89,7 @@ fn H3WebTransportServer::on_wt_peer_blocked(
   st : ConnectStreamState,
   ctype : UInt64,
 ) -> Unit {
-  if self.closed || self.max_sessions <= 1UL {
+  if self.closed || self.max_sessions <= 1UL || !self.peer_wt_flow_control {
     return
   }
   if ctype == capsule_wt_data_blocked {

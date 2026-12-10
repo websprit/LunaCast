@@ -127,7 +127,7 @@ fn RelayEngine::dispatch_object_piece(
   for i = 0; i < subs.length(); i = i + 1 {
     let sub = subs[i]
     let sub_key : SubKey = { req_id: sub.req_id, track: tid, }
-    let rf_rejected = fan_obj.is_first_piece() &&
+    let rf_rejected = if fan_obj.is_first_piece() {
       sub.range_filter is Some(rf) &&
       !rf.matches_object(
         fan_obj.subgroup_id,
@@ -135,6 +135,20 @@ fn RelayEngine::dispatch_object_piece(
         eff_pub_prio,
         fan_obj.raw_props,
       )
+    } else if sub.range_filter is Some(_) {
+      match self.peers.get(sub.peer_id.key) {
+        Some(sp) =>
+          !sp.pacer.has_active_multi_chunk(
+            sub_key,
+            fan_obj.group_id,
+            fan_obj.subgroup_id,
+            fan_obj.object_id,
+          )
+        None => true
+      }
+    } else {
+      false
+    }
     if sub.paused ||
       sub.sfu_congestion_paused ||
       rf_rejected ||
@@ -550,6 +564,7 @@ pub fn RelayEngine::handle_fetch(
   descending~ : Bool = false,
   now_ms~ : UInt64 = 0UL,
   params~ : Array[@wire.MessageParam] = [],
+  inherit_sub_req_id~ : UInt64? = None,
   buf : Buffer,
 ) -> FetchResult {
   if is_forbidden_relay_namespace(track.track_ns) {
@@ -569,10 +584,21 @@ pub fn RelayEngine::handle_fetch(
       reason="FETCH forbids relative LOCATION_FILTER",
     )
   }
+  let mut base_rf : CompiledFilterSet? = None
+  if inherit_sub_req_id is Some(srid) &&
+    self.find_track(track) is Some(stid) &&
+    self.tracks.get(stid.key) is Some(shub) {
+    for i = 0; i < shub.subs.length(); i = i + 1 {
+      if shub.subs[i].peer_id == peer && shub.subs[i].req_id == srid {
+        base_rf = shub.subs[i].range_filter
+        break
+      }
+    }
+  }
   let fetch_rf = match
     compile_or_update_range_filters(
       params,
-      None,
+      base_rf,
       self.config.max_filter_ranges,
       allow_track_prop=false,
       allow_remove=false,

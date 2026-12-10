@@ -165,7 +165,8 @@
           "bound_tests": [
             "msf/timeline_test.mbt::msf eventtimeline: T/L/M round-trip, GZIP, 0x7B header property, and strict validation",
             "msf/timeline_test.mbt::msf mediatimeline: explicit & 6-tuple template round-trip, DVR seek, incremental merge",
-            "msf/conformance_test.mbt::msf_validator_moq_secure_objects_and_trackBaseKey_guardrail"
+            "msf/conformance_test.mbt::msf_validator_moq_secure_objects_and_trackBaseKey_guardrail",
+            "wasm_sdk/wasm_sdk_test.mbt::LunaClient publishes and auto-decodes MSF eventtimeline tracks with 0x7B header and GZIP"
           ]
         }
       ],
@@ -205,7 +206,7 @@
           "bound_tests": [
             "sframe/secure_objects_test.mbt::moq-secure-objects: all 3 MSF cipher suites round-trip and reject AAD/ciphertext tampering",
             "sframe/secure_objects_test.mbt::moq-secure-objects: deterministic cross-language MoonBit <-> WebCrypto golden vectors",
-            "scripts/test_sframe_webcrypto.mjs::moq-secure-objects golden vectors"
+            "scripts/test_sframe_webcrypto.mjs::moq-secure-objects & LOC 0x0A golden vectors"
           ]
         }
       ],

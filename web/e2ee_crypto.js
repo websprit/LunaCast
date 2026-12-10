@@ -1369,18 +1369,129 @@ export async function createSecureObjectsContext(
   const encKeyMat = await prepareCryptoKeyMaterial(subtle, suite, key, ["encrypt"]);
   const decKeyMat = await prepareCryptoKeyMaterial(subtle, suite, key, ["decrypt"]);
   key.fill(0);
+  let hasSealed = false;
+  let lastGroupId = 0n;
+  let lastObjectId = 0n;
   return {
     kid: kBig,
     suiteId: suite.id,
     async sealObject(groupId, objectId, immutableProps, plaintext) {
-      const nonce = formSecureObjectNonce(salt, groupId, objectId);
-      const aad = buildSecureObjectAad(suite.id, ns, tn, groupId, objectId, kBig, immutableProps);
-      return aeadSealWithPrepared(subtle, suite, encKeyMat, nonce, aad, asUint8View(plaintext));
+      const gBig = toU64(groupId, "groupId");
+      const oBig = toU64(objectId, "objectId");
+      if (
+        hasSealed &&
+        (gBig < lastGroupId || (gBig === lastGroupId && oBig <= lastObjectId))
+      ) {
+        throw new RangeError(
+          "secure object (groupId, objectId) must strictly increase per sender context",
+        );
+      }
+      const nonce = formSecureObjectNonce(salt, gBig, oBig);
+      const aad = buildSecureObjectAad(suite.id, ns, tn, gBig, oBig, kBig, immutableProps);
+      const ct = await aeadSealWithPrepared(
+        subtle,
+        suite,
+        encKeyMat,
+        nonce,
+        aad,
+        asUint8View(plaintext),
+      );
+      hasSealed = true;
+      lastGroupId = gBig;
+      lastObjectId = oBig;
+      return ct;
     },
     async openObject(groupId, objectId, immutableProps, ciphertext) {
       const nonce = formSecureObjectNonce(salt, groupId, objectId);
       const aad = buildSecureObjectAad(suite.id, ns, tn, groupId, objectId, kBig, immutableProps);
       return aeadOpenWithPrepared(subtle, suite, decKeyMat, nonce, aad, asUint8View(ciphertext));
     },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// LOC-05 Private Properties (`0x0A`) E2EE Payload Framing
+// Bit-for-bit interoperable with MoonBit `loc/private_props.mbt`.
+// ---------------------------------------------------------------------------
+
+export const LOC_PROP_PRIVATE_PROPERTIES = 0x0an;
+
+function encodeQuicVarint(val) {
+  const v = BigInt(val);
+  if (v < 0n || v > 0x3fffffffffffffffn) {
+    throw new RangeError(`QUIC varint out of range: ${val}`);
+  }
+  if (v <= 63n) return new Uint8Array([Number(v)]);
+  if (v <= 16383n) {
+    return new Uint8Array([0x40 | Number((v >> 8n) & 0x3fn), Number(v & 0xffn)]);
+  }
+  if (v <= 1073741823n) {
+    return new Uint8Array([
+      0x80 | Number((v >> 24n) & 0x3fn),
+      Number((v >> 16n) & 0xffn),
+      Number((v >> 8n) & 0xffn),
+      Number(v & 0xffn),
+    ]);
+  }
+  const out = new Uint8Array(8);
+  out[0] = 0xc0 | Number((v >> 56n) & 0x3fn);
+  for (let i = 1; i < 8; i++) {
+    out[i] = Number((v >> BigInt((7 - i) * 8)) & 0xffn);
+  }
+  return out;
+}
+
+function decodeQuicVarint(buf, offset = 0) {
+  if (offset >= buf.byteLength) {
+    throw new Error("Truncated QUIC varint");
+  }
+  const first = buf[offset];
+  const prefix = first >>> 6;
+  const len = 1 << prefix;
+  if (offset + len > buf.byteLength) {
+    throw new Error("Truncated QUIC varint");
+  }
+  let v = BigInt(first & 0x3f);
+  for (let i = 1; i < len; i++) {
+    v = (v << 8n) | BigInt(buf[offset + i]);
+  }
+  return { value: v, bytesRead: len };
+}
+
+export function encodePrivateLocPayload(privatePropsKvp, mediaPayload) {
+  const kvp = asUint8View(privatePropsKvp);
+  const media = asUint8View(mediaPayload);
+  const tagBytes = encodeQuicVarint(LOC_PROP_PRIVATE_PROPERTIES);
+  const lenBytes = encodeQuicVarint(kvp.byteLength);
+  const out = new Uint8Array(
+    tagBytes.byteLength + lenBytes.byteLength + kvp.byteLength + media.byteLength,
+  );
+  let off = 0;
+  out.set(tagBytes, off);
+  off += tagBytes.byteLength;
+  out.set(lenBytes, off);
+  off += lenBytes.byteLength;
+  out.set(kvp, off);
+  off += kvp.byteLength;
+  out.set(media, off);
+  return out;
+}
+
+export function decodePrivateLocPayload(plaintext) {
+  const raw = asUint8View(plaintext);
+  const tagRes = decodeQuicVarint(raw, 0);
+  if (tagRes.value !== LOC_PROP_PRIVATE_PROPERTIES) {
+    throw new Error(`Expected LOC Private Properties tag 0x0A, got 0x${tagRes.value.toString(16)}`);
+  }
+  const lenRes = decodeQuicVarint(raw, tagRes.bytesRead);
+  const off = tagRes.bytesRead + lenRes.bytesRead;
+  const rem = BigInt(raw.byteLength - off);
+  if (lenRes.value > rem) {
+    throw new Error("LOC Private Properties length exceeds decrypted payload");
+  }
+  const propLen = Number(lenRes.value);
+  return {
+    privatePropsRaw: raw.subarray(off, off + propLen),
+    mediaPayload: raw.subarray(off + propLen),
   };
 }

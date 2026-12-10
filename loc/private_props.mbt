@@ -70,34 +70,68 @@ pub fn decode_private_loc_payload(
 }
 
 ///|
-/// Encode MOQT `IMMUTABLE_PROPERTIES (0x0B)` containing `SecureObjectKID (0x02)` (plus any
-/// optional caller-supplied delta-encoded immutable KVP bytes if `extra_immutable_kvps` is empty).
+/// Encode MOQT `IMMUTABLE_PROPERTIES (0x0B)` containing `SecureObjectKID (0x02)` plus any
+/// optional caller-supplied immutable KVPs (`extra_kvps`).
 /// Returns `(outer_object_property_bytes, inner_immutable_bytes_for_aad)`.
-pub fn encode_secure_object_immutable_props(kid : UInt64) -> (Bytes, Bytes) {
-  let inner = Buffer(capacity=10)
-  @wire.encode_kvps(inner, [IntPair(prop_secure_object_kid, kid)]) catch {
-    _ => ()
+pub fn encode_secure_object_immutable_props(
+  kid : UInt64,
+  extra_kvps~ : Array[@wire.KeyValuePair] = [],
+) -> (Bytes, Bytes) raise LocError {
+  let kvps : Array[@wire.KeyValuePair] = Array(capacity=1 + extra_kvps.length())
+  kvps.push(IntPair(prop_secure_object_kid, kid))
+  for kv in extra_kvps {
+    let k = kv.key()
+    if k == prop_immutable_properties || k == prop_secure_object_kid {
+      raise LocError(
+        "extra_kvps cannot nest IMMUTABLE_PROPERTIES (0x0B) or duplicate KID (0x02)",
+      )
+    }
+    kvps.push(kv)
+  }
+  let inner = Buffer(capacity=16)
+  @wire.encode_kvps(inner, kvps) catch {
+    @wire.WireError(_, why) => raise LocError(why)
   }
   let inner_bytes = inner.to_bytes()
   let outer = Buffer(capacity=inner_bytes.length() + 4)
   @wire.encode_kvps(outer, [BytesPair(prop_immutable_properties, inner_bytes)]) catch {
-    _ => ()
+    @wire.WireError(_, why) => raise LocError(why)
   }
   (outer.to_bytes(), inner_bytes)
 }
 
 ///|
 /// Zero-copy extract the raw inner bytes of `IMMUTABLE_PROPERTIES (0x0B)` from MOQT Object Properties.
+/// Strictly rejects duplicate `0x0B`, nested `0x0B`, or malformed KVPs (`draft-23` §10.7).
 pub fn extract_immutable_properties(raw_obj_props : BytesView) -> BytesView? {
   let mut found : BytesView? = None
-  @wire.each_kvp(raw_obj_props, @wire.err_malformed_message, fn(k, _, bv) {
-    if k == prop_immutable_properties && found is None {
-      found = Some(bv)
+  let mut valid = true
+  @wire.each_kvp(raw_obj_props, @wire.err_malformed_message, fn(
+    k,
+    _,
+    bv,
+  ) raise @wire.WireError {
+    if k == prop_immutable_properties {
+      if found is Some(_) {
+        valid = false
+      } else {
+        // Verify inner KVPs are well-formed and contain no nested 0x0B.
+        @wire.each_kvp(bv, @wire.err_malformed_message, fn(ik, _, _) {
+          if ik == prop_immutable_properties {
+            valid = false
+          }
+        })
+        found = Some(bv)
+      }
     }
   }) catch {
     _ => return None
   }
-  found
+  if valid {
+    found
+  } else {
+    None
+  }
 }
 
 ///|

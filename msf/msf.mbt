@@ -298,7 +298,7 @@ fn check_full_track(m : Map[String, Json]) -> Unit raise MsfError {
       for k in ["codec", "framerate"] {
         require(m, k, name)
       }
-    ("eventtimeline", Some("eventtimeline")) => require(m, "eventType", name)
+    ("eventtimeline", _) => require(m, "eventType", name)
     _ => ()
   }
 }

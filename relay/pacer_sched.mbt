@@ -317,13 +317,21 @@ pub fn PeerPacer::enqueue_routed(
     let tid = obj.meta.temporal_id()
     let can_upswitch = obj.meta.is_independent() || obj.meta.base_layer_sync()
     // Recovery gate: once temporal or spatial layers were shed, NEVER admit higher layers until
-    // an independent frame (`I=1`) or RFC 9626 `base_layer_sync` (`B=1`) arrives under calm load.
+    // a reference-clean up-switch point arrives under calm load.
+    // Note: `B=1` on `LID=0` only synchronizes temporal layers; spatial `LID > active_max_lid`
+    // only upgrades when THAT spatial layer itself carries `I=1` or `B=1` (or on `is_base_keyframe`).
     if !congested && can_upswitch {
       if wm.active_max_tid < wm.target_max_tid {
         wm.active_max_tid = wm.target_max_tid
       }
-      if wm.active_max_lid < wm.target_max_lid {
-        wm.active_max_lid = wm.target_max_lid
+      if obj_lid is Some(lid) &&
+        lid > wm.active_max_lid &&
+        wm.active_max_lid < wm.target_max_lid {
+        wm.active_max_lid = if lid < wm.target_max_lid {
+          lid
+        } else {
+          wm.target_max_lid
+        }
       }
     }
     let mut shed = false
@@ -803,20 +811,46 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
     self.queued_bytes -= item.accounted_bytes
     self.queued_chunks -= 1
 
-    // Re-check Level 1 lag on aged single-chunk non-keyframe video frames right before send.
+    // Re-check Level 1 lag on aged single-chunk non-base-keyframe video frames right before send.
+    let item_lid = item.meta.layer_id()
+    let item_is_base_kf = is_keyframe_object(
+        item.meta,
+        st.subgroup_id,
+        item.object_id,
+      ) &&
+      (item_lid is None || item_lid == Some(b'\x00'))
     if item.is_first_piece &&
       item.is_last_piece &&
       !item.fin_only &&
       st.kind == Video &&
-      !is_keyframe_object(item.meta, st.subgroup_id, item.object_id) &&
+      !item_is_base_kf &&
       now_ms >= item.arrival_ms &&
       now_ms - item.arrival_ms >= self.level1_lag_ms &&
       item.meta.has_video_marking() &&
       (
         item.meta.is_discardable() ||
         item.meta.temporal_id() >= self.level1_drop_min_tid ||
-        (item.meta.layer_id() is Some(lid) && lid > b'\x00')
+        (item_lid is Some(lid) && lid > b'\x00')
       ) {
+      let wm = self.get_or_add_watermark(st.sub)
+      let itid = item.meta.temporal_id()
+      if itid >= self.level1_drop_min_tid {
+        let lower_cap = if self.level1_drop_min_tid.to_int() > 0 {
+          (self.level1_drop_min_tid.to_int() - 1).to_byte()
+        } else {
+          b'\x00'
+        }
+        if lower_cap < wm.active_max_tid {
+          wm.active_max_tid = lower_cap
+        }
+      } else if !item.meta.is_discardable() &&
+        item_lid is Some(lid) &&
+        lid > b'\x00' {
+        let lower_lid = (lid.to_int() - 1).to_byte()
+        if lower_lid < wm.active_max_lid {
+          wm.active_max_lid = lower_lid
+        }
+      }
       self.l1_dropped_cnt += 1UL
       if (item.fin_after || st.reset_on_drain) && st.ring.is_empty() {
         st.finished = true

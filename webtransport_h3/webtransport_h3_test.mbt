@@ -933,4 +933,42 @@ test "WebTransport max_sessions > 1 automatically replenishes WT_MAX_DATA and WT
     ignore(srv.take_events())
   }
   assert_true(saw_streams_credit)
+
+  // draft-17 §5.1: Single non-zero initial setting enables flow control, whereas all-zero settings do NOT.
+  let one_nz = @webtransport_h3.H3WebTransportServer::new(max_sessions=4UL)
+  one_nz.on_stream_data(
+    2UL,
+    @http3.control([
+      (@webtransport_h3.setting_enable_connect_protocol, 1UL),
+      (@webtransport_h3.setting_h3_datagram, 1UL),
+      (@webtransport_h3.setting_wt_enabled, 1UL),
+      (@webtransport_h3.setting_wt_initial_max_data, 65_536UL),
+    ]),
+    false,
+  )
+  one_nz.on_stream_data(0UL, req, false)
+  assert_true(one_nz.accept_session(0UL))
+  one_nz.on_stream_data(4UL, req, false)
+  assert_true(one_nz.accept_session(4UL))
+
+  let all_zero = @webtransport_h3.H3WebTransportServer::new(max_sessions=4UL)
+  all_zero.on_stream_data(
+    2UL,
+    @http3.control([
+      (@webtransport_h3.setting_enable_connect_protocol, 1UL),
+      (@webtransport_h3.setting_h3_datagram, 1UL),
+      (@webtransport_h3.setting_wt_enabled, 1UL),
+      (@webtransport_h3.setting_wt_initial_max_data, 0UL),
+      (@webtransport_h3.setting_wt_initial_max_streams_uni, 0UL),
+      (@webtransport_h3.setting_wt_initial_max_streams_bidi, 0UL),
+    ]),
+    false,
+  )
+  all_zero.on_stream_data(0UL, req, false)
+  assert_true(all_zero.accept_session(0UL))
+  ignore(all_zero.take_actions())
+  all_zero.on_stream_data(6UL, first, false)
+  all_zero.on_stream_data(6UL, chunk, false)
+  // No WT_MAX_DATA capsule emitted when peer did not negotiate non-zero flow control!
+  assert_eq(all_zero.take_actions().length(), 0)
 }

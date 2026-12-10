@@ -29,7 +29,7 @@ pub fn decode_control_msg(BytesView, max_body? : Int32) -> (ControlMsg, Int32)? 
 
 pub fn decode_kvps(BytesView, UInt64) -> Array[KeyValuePair] raise WireError
 
-pub fn decode_range_filter(UInt64, BytesView) -> RangeFilterSpec raise WireError
+pub fn decode_range_filter(UInt64, BytesView, max_ranges? : Int32) -> RangeFilterSpec raise WireError
 
 pub fn decode_varint(BytesView) -> (UInt64, Int32)?
 

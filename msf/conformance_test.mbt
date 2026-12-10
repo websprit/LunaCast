@@ -401,4 +401,45 @@ test "msf_validator_moq_secure_objects_and_trackBaseKey_guardrail" {
     @msf.validate_catalog(try! @msf.MsfCatalog::new([ok_tr, sframe_tr]))
     is Err(_),
   )
+
+  // 5. Delta Clone / Update smuggling `trackBaseKey` in plaintext mode MUST also be rejected!
+  let smug_upd : @msf.MsfDelta = {
+    generated_at_ms: 10L,
+    ops: [
+      @msf.DeltaOp::Update([
+        Map([
+          ("parentName", Json::string("v-hd")),
+          ("trackBaseKey", Json::string("WlpZWlpZWlpZWlpZWlpZWg==")),
+        ]),
+      ]),
+    ],
+  }
+  assert_true(@msf.validate_delta(smug_upd) is Err(_))
+  assert_true(
+    @msf.validate_delta(smug_upd, allow_inline_track_base_key=true) is Ok(_),
+  )
+
+  // 6. eventtimeline without role still requires `eventType`; mediatimeline requires non-empty `depends`.
+  let bad_ev_res : Result[@msf.MsfTrack, @msf.MsfError] = Ok(
+    @msf.MsfTrack::from_fields(
+      Map([
+        ("name", Json::string("telemetry")),
+        ("packaging", Json::string("eventtimeline")),
+        ("isLive", Json::boolean(true)),
+      ]),
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(bad_ev_res is Err(_))
+  let bad_mtl = try! @msf.MsfTrack::from_fields(
+    Map([
+      ("name", Json::string("mtl")),
+      ("packaging", Json::string("mediatimeline")),
+      ("isLive", Json::boolean(true)),
+    ]),
+  )
+  assert_true(
+    @msf.validate_catalog(try! @msf.MsfCatalog::new([bad_mtl])) is Err(_),
+  )
 }

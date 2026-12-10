@@ -110,9 +110,11 @@ pub fn encode_range_filter(spec : RangeFilterSpec) -> Bytes raise WireError {
 
 ///|
 /// Decode a Range Filter parameter's `LenBytes` body per `draft-23` §3.4 & §8.
+/// Enforces `max_ranges` during decoding to prevent O(N) allocation DoS on large payloads.
 pub fn decode_range_filter(
   param_type : UInt64,
   raw : BytesView,
+  max_ranges~ : Int32 = 256,
 ) -> RangeFilterSpec raise WireError {
   if !is_range_filter_param(param_type) {
     raise WireError(req_err_invalid_filter, "not a Range Filter parameter type")
@@ -125,6 +127,11 @@ pub fn decode_range_filter(
       ranges: [],
       is_remove: true,
     }
+  }
+  if max_ranges <= 0 {
+    raise WireError(
+      req_err_invalid_filter, "Range Filter range count exceeds limit",
+    )
   }
   let c = Cursor::new(raw, req_err_invalid_filter)
   let set_id = c.byte()
@@ -160,6 +167,11 @@ pub fn decode_range_filter(
   let max_u64 = 0xFFFF_FFFF_FFFF_FFFFUL
   let mut prev_end = 0UL
   while c.remaining() > 0 {
+    if ranges.length() >= max_ranges {
+      raise WireError(
+        req_err_invalid_filter, "Range Filter range count exceeds limit",
+      )
+    }
     let start_delta = c.u64() catch {
       _ => raise WireError(req_err_invalid_filter, "truncated Range Start")
     }

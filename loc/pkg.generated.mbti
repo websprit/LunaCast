@@ -14,7 +14,7 @@ pub fn encode_loc_properties(@buffer.Buffer, LocFastMeta, configs? : LocConfigRe
 
 pub fn encode_private_loc_payload(BytesView, BytesView) -> Bytes
 
-pub fn encode_secure_object_immutable_props(UInt64) -> (Bytes, Bytes)
+pub fn encode_secure_object_immutable_props(UInt64, extra_kvps? : Array[@wire.KeyValuePair]) -> (Bytes, Bytes) raise LocError
 
 pub fn extract_immutable_properties(BytesView) -> BytesView?
 

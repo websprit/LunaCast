@@ -17,6 +17,8 @@ import {
   createRoomE2eeContext,
   createRoomE2eeContextFromRawSecret,
   createSecureObjectsContext,
+  encodePrivateLocPayload,
+  decodePrivateLocPayload,
   isSFrameTrack,
 } from "../web/e2ee_crypto.js";
 
@@ -335,5 +337,17 @@ for (const [suiteName, wantHex] of soGolden) {
   const dec = await ctx.openObject(10n, 2n, soImm, ct);
   assert.equal(Buffer.from(dec).toString("utf8"), "hello-secure-objects");
   await assert.rejects(() => ctx.openObject(10n, 2n, new Uint8Array([0x02, 0x2b]), ct));
+  // Monotonic (groupId, objectId) nonce-reuse guard on sealObject.
+  await assert.rejects(() => ctx.sealObject(10n, 2n, soImm, soPt));
+  await assert.rejects(() => ctx.sealObject(9n, 99n, soImm, soPt));
 }
-console.log("[PASS] Cross-language MoonBit <-> WebCrypto moq-secure-objects golden vectors");
+// Cross-language LOC Private Properties (0x0A) + moq-secure-objects payload framing round-trip.
+const privKvp = new Uint8Array([0x08, 0x40 | (48000 >> 8), 48000 & 0xff]);
+const mediaRaw = Buffer.from("opus-frame");
+const packed0a = encodePrivateLocPayload(privKvp, mediaRaw);
+assert.equal(packed0a[0], 0x0a);
+assert.equal(packed0a[1], privKvp.byteLength);
+const unpacked0a = decodePrivateLocPayload(packed0a);
+assert.equal(hex(unpacked0a.privatePropsRaw), hex(privKvp));
+assert.equal(Buffer.from(unpacked0a.mediaPayload).toString("utf8"), "opus-frame");
+console.log("[PASS] Cross-language MoonBit <-> WebCrypto moq-secure-objects & LOC 0x0A golden vectors");

@@ -567,6 +567,11 @@ fn LunaClient::rebuild_audio_track_cache(
         self.audio_track_keys[format_full_track_key(wtr)] = true
       }
     }
+    if item.get_string("packaging") is Some("eventtimeline") {
+      if (Some(item.to_wire_track(catalog_ns)) catch { _ => None }) is Some(wtr) {
+        self.event_timeline_track_keys[format_full_track_key(wtr)] = true
+      }
+    }
   }
 }
 

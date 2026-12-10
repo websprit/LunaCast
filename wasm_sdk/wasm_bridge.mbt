@@ -759,6 +759,15 @@ pub fn lunacast_client_poll_events(handle : Int32) -> Int32 {
         write_u32_le(buf, jb.length())
         buf.write_bytesview(jb[:])
       }
+      EventTimelineUpdated(track~, group_id~, object_id~, records~) => {
+        let jb = utf8_encode_str(@msf.encode_event_timeline(records))
+        buf.write_byte(b'\x0A')
+        encode_track_name_le(buf, track)
+        write_u64_le(buf, group_id)
+        write_u64_le(buf, object_id)
+        write_u32_le(buf, jb.length())
+        buf.write_bytesview(jb[:])
+      }
       MediaFrame(f) => {
         buf.write_byte(b'\x06')
         encode_track_name_le(buf, f.track)
@@ -813,4 +822,58 @@ pub fn lunacast_client_poll_events(handle : Int32) -> Int32 {
 pub fn lunacast_client_clock_offset_us(handle : Int32) -> Int64 {
   guard get_client(handle) is Some(cli) else { return 0L }
   cli.clock_offset_us()
+}
+
+///|
+/// Subscribe to an MSF `eventtimeline` track (staged in `in_buf` via `encode_track_name_le`).
+#export_name("lunacast_client_subscribe_event_timeline")
+pub fn lunacast_client_subscribe_event_timeline(
+  handle : Int32,
+  paused : Int32,
+  rendezvous_ms : Int32,
+) -> Int64 {
+  let raw = take_in_bytes()
+  guard get_client(handle) is Some(cli) else { return -1L }
+  guard decode_track_name_le(raw[:]) is Some(tr) else { return -1L }
+  let rto = if rendezvous_ms > 0 { rendezvous_ms.to_uint64() } else { 0UL }
+  match
+    cli.subscribe_event_timeline_track(
+      tr,
+      paused=paused != 0,
+      rendezvous_timeout_ms=rto,
+    ) {
+    Some(sid) => sid.reinterpret_as_int64()
+    None => -1L
+  }
+}
+
+///|
+/// Publish an MSF `eventtimeline` JSON array payload (staged as UTF-8 JSON text in `in_buf`).
+/// Returns `1` on success, `0` on parse/handle failure.
+#export_name("lunacast_client_publish_event_timeline")
+pub fn lunacast_client_publish_event_timeline(
+  handle : Int32,
+  track_alias : Int64,
+  group_id : Int64,
+  object_id : Int64,
+  gzip : Int32,
+) -> Int32 {
+  let raw = take_in_bytes()
+  guard get_client(handle) is Some(cli) else { return 0 }
+  let records = @msf.decode_event_timeline_bytes(raw[:]) catch { _ => return 0 }
+  let res : Result[Bytes, Error] = Ok(
+    cli.publish_event_timeline(
+      track_alias.reinterpret_as_uint64(),
+      group_id.reinterpret_as_uint64(),
+      object_id.reinterpret_as_uint64(),
+      records,
+      gzip=gzip != 0,
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  match res {
+    Ok(_) => 1
+    Err(_) => 0
+  }
 }

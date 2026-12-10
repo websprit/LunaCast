@@ -67,6 +67,12 @@ pub(all) enum ClientEvent {
     request_keyframe~ : Bool,
   )
   CatalogUpdated(Array[@msf.MsfTrack])
+  EventTimelineUpdated(
+    track~ : @wire.FullTrackName,
+    group_id~ : UInt64,
+    object_id~ : UInt64,
+    records~ : Array[@msf.EventRecord],
+  )
   MediaFrame(DecodedMediaFrame)
   Goaway(new_session_uri~ : Bytes, timeout_ms~ : UInt64)
 }
@@ -87,6 +93,8 @@ pub struct LunaClient {
   /// Prebuilt set of known audio track keys from the active MSF Catalog so E2EE privacy mode
   /// can omit cleartext LOC Audio Level (`0x0C`) without misclassifying audio as video.
   priv audio_track_keys : Map[String, Bool]
+  /// Prebuilt set of known MSF `eventtimeline` track keys (from explicit subscription or Catalog).
+  priv event_timeline_track_keys : Map[String, Bool]
   /// Monotonic `(group_id, object_id)` high-water mark preventing out-of-order QUIC uni streams
   /// from rolling the room catalog back to an older snapshot/delta.
   priv mut last_catalog_loc : (UInt64, UInt64)?
@@ -133,6 +141,7 @@ pub fn LunaClient::new(
     catalog_track: None,
     current_catalog: None,
     audio_track_keys: Map([]),
+    event_timeline_track_keys: Map([]),
     last_catalog_loc: None,
     auth_state: Unregistered,
     next_auth_alias_id: 1UL,
@@ -815,6 +824,11 @@ fn LunaClient::handle_complete_object(
         }
       None => ()
     }
+    return
+  }
+  if self.try_deliver_event_timeline_object(
+      track, group_id, object_id, props, payload,
+    ) {
     return
   }
   let meta = @loc.parse_loc_properties(props) catch {

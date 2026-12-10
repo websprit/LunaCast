@@ -31,6 +31,8 @@ pub fn lunacast_client_poll_actions(Int32) -> Int32
 
 pub fn lunacast_client_poll_events(Int32) -> Int32
 
+pub fn lunacast_client_publish_event_timeline(Int32, Int64, Int64, Int64, Int32) -> Int32
+
 pub fn lunacast_client_publish_loc_frame(Int32, Int64, Int64, Int64, Int64, Int32, Int32, Int32) -> Int32
 
 pub fn lunacast_client_publish_track(Int32, Int64) -> Int64
@@ -40,6 +42,8 @@ pub fn lunacast_client_rotate_jwt(Int32) -> Int32
 pub fn lunacast_client_schedule_loc_meta(Int32, Int64, Int64, Int64, Int64, Int64) -> Int32
 
 pub fn lunacast_client_start_handshake(Int32) -> Int32
+
+pub fn lunacast_client_subscribe_event_timeline(Int32, Int32, Int32) -> Int64
 
 pub fn lunacast_client_subscribe_room_catalog(Int32) -> Int64
 
@@ -87,6 +91,7 @@ pub(all) enum ClientEvent {
   TrackEnded(stream_id~ : UInt64, status_code~ : UInt64, reason~ : Bytes)
   PublisherUpdateRequested(stream_id~ : UInt64, paused~ : Bool?, request_keyframe~ : Bool)
   CatalogUpdated(Array[@msf.MsfTrack])
+  EventTimelineUpdated(track~ : @wire.FullTrackName, group_id~ : UInt64, object_id~ : UInt64, records~ : Array[@msf.EventRecord])
   MediaFrame(DecodedMediaFrame)
   Goaway(new_session_uri~ : Bytes, timeout_ms~ : UInt64)
 }
@@ -117,12 +122,15 @@ pub fn LunaClient::on_datagram(Self, BytesView, now_local_us? : Int64) -> Unit
 pub fn LunaClient::on_stop_sending(Self, UInt64, code? : UInt64) -> Unit
 pub fn LunaClient::on_stream_reset(Self, UInt64, code? : UInt64) -> Unit
 pub fn LunaClient::on_uni_data(Self, UInt64, BytesView, Bool, now_local_us? : Int64) -> Unit
+pub fn LunaClient::publish_event_timeline(Self, UInt64, UInt64, UInt64, Array[@msf.EventRecord], gzip? : Bool, priority? : Byte, end_of_group? : Bool) -> Bytes raise
+pub fn LunaClient::publish_event_timeline_track(Self, @wire.FullTrackName, UInt64, header_bytes? : Bytes) -> UInt64?
 pub fn LunaClient::publish_loc_frame(Self, UInt64, UInt64, UInt64, BytesView, timestamp_us? : UInt64, is_keyframe? : Bool, audio_level_dbov? : Byte, omit_video_marking? : Bool, priority? : Byte, end_of_group? : Bool) -> Bytes raise
 pub fn LunaClient::publish_track(Self, @wire.FullTrackName, UInt64, track_properties? : Array[@wire.KeyValuePair]) -> UInt64?
 pub fn LunaClient::rotate_auth_jwt(Self, Bytes) -> Unit
 pub fn LunaClient::rx_partial_buffered_bytes(Self) -> Int32
 pub fn LunaClient::schedule_loc_meta(Self, UInt64, UInt64, UInt64, UInt64, BytesView, Int64) -> DecodedMediaFrame?
 pub fn LunaClient::start_handshake(Self) -> Bytes raise @wire.WireError
+pub fn LunaClient::subscribe_event_timeline_track(Self, @wire.FullTrackName, paused? : Bool, rendezvous_timeout_ms? : UInt64) -> UInt64?
 pub fn LunaClient::subscribe_room_catalog(Self, Bytes) -> UInt64?
 pub fn LunaClient::subscribe_track(Self, @wire.FullTrackName, paused? : Bool, rendezvous_timeout_ms? : UInt64) -> UInt64?
 pub fn LunaClient::take_actions(Self) -> Array[ClientAction]

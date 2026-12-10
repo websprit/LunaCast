@@ -123,7 +123,7 @@ fn ActivePeerConn::execute_subscribe_once(
         on_sub_ok_ms(setup_dur)
         if extract_fill_parameters(params) is Some(fill_p) {
           self.emit_fill_fetch_stream(
-            sess, relay, request_id, track, params, fill_p, now_ms,
+            sess, relay, request_id, request_id, track, params, fill_p, now_ms,
           )
         }
       }
@@ -234,7 +234,7 @@ fn ActivePeerConn::handle_request_update(
         if extract_fill_parameters(params) is Some(fill_p) &&
           relay.subscription_track(self.peer_id, orig_req_id) is Some(sub_track) {
           self.emit_fill_fetch_stream(
-            sess, relay, upd_req_id, sub_track, params, fill_p, now_ms,
+            sess, relay, orig_req_id, upd_req_id, sub_track, params, fill_p, now_ms,
           )
         }
       } else {

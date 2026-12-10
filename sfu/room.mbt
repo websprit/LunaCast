@@ -376,6 +376,26 @@ pub fn RoomManager::upsert_participant_tracks(
       return Err("track source denied by can_publish_sources capability")
     }
   }
+  // Security guardrail: validate against plaintext Catalog rules (`allow_inline_track_base_key=false`)
+  // BEFORE mutating room state so raw `trackBaseKey` or invalid E2EE suites can never leak in public catalogs.
+  let cand_tracks : Array[@msf.MsfTrack] = []
+  for entry in r.participants {
+    let (other_uid, other_part) = entry
+    if other_uid != uid {
+      for t in other_part.tracks {
+        cand_tracks.push(t)
+      }
+    }
+  }
+  for t in tracks {
+    cand_tracks.push(t)
+  }
+  let cand_cat = @msf.MsfCatalog::new(cand_tracks) catch {
+    @msf.MsfError(msg) => return Err("catalog validation failed: \{msg}")
+  }
+  if @msf.validate_catalog(cand_cat) is Err(errs) {
+    return Err("catalog validation failed: \{errs[0]}")
+  }
   let delta_opt = r.aggregator.upsert_publisher(
     uid,
     tracks,

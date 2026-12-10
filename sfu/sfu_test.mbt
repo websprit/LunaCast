@@ -750,4 +750,27 @@ test "PeerBandwidthAllocator: progressive single-track SVC shedding (TID first o
   )
   assert_eq(r2[0].max_tid, b'\x00')
   assert_eq(r2[0].max_lid, b'\x00')
+
+  // Security regression: RoomManager::upsert_participant_tracks MUST reject `trackBaseKey` in public room catalogs!
+  let rm = @sfu.RoomManager::new()
+  assert_true(rm.join_participant("sec-room", "alice", now_ms=20UL) is Ok(_))
+  let leaky_tr = try! @msf.MsfTrack::from_fields(
+    Map([
+      ("name", Json::string("v-leak")),
+      ("packaging", Json::string("loc")),
+      ("isLive", Json::boolean(true)),
+      ("role", Json::string("video")),
+      ("codec", Json::string("avc1.42e01e")),
+      ("bitrate", Json::number(800000.0)),
+      ("framerate", Json::number(30.0)),
+      ("encryptionScheme", Json::string("moq-secure-objects")),
+      ("cipherSuite", Json::string("aes-128-gcm-sha256")),
+      ("keyId", Json::string("k1")),
+      ("trackBaseKey", Json::string("WlpZWlpZWlpZWlpZWlpZWg==")),
+    ]),
+  )
+  assert_true(
+    rm.upsert_participant_tracks("sec-room", "alice", [leaky_tr], 30UL)
+    is Err(_),
+  )
 }

@@ -123,13 +123,28 @@ pub fn encode_event_timeline_header_prop(
 }
 
 ///|
-/// Extract invariant `MSF_EVENT_TIMELINE_HEADER (0x7B)` payload from Track Properties.
+/// Extract invariant `MSF_EVENT_TIMELINE_HEADER (0x7B)` payload from Track Properties,
+/// searching both top-level properties and `IMMUTABLE_PROPERTIES (0x0B)` (`draft-23` §10.7).
 pub fn extract_event_timeline_header(
   track_props : Array[@wire.KeyValuePair],
 ) -> Bytes? {
   for p in track_props {
     match p {
       BytesPair(k, v) if k == msf_prop_event_timeline_header => return Some(v)
+      BytesPair(k, raw) if k == @wire.prop_immutable_properties => {
+        let mut inner_found : Bytes? = None
+        let mut ok = true
+        @wire.each_kvp(raw[:], @wire.err_malformed_object, fn(ik, _, ibv) {
+          if ik == msf_prop_event_timeline_header && inner_found is None {
+            inner_found = Some(ibv.to_owned())
+          }
+        }) catch {
+          _ => ok = false
+        }
+        if ok && inner_found is Some(v) {
+          return Some(v)
+        }
+      }
       _ => ()
     }
   }
@@ -369,17 +384,57 @@ pub fn decode_media_timeline_bytes(
 }
 
 ///|
-/// Evaluate zero-based entry `n` of a `MediaTimelineTemplate`.
+fn sat_add_i64_mul(start : Int64, n : UInt64, delta : Int64) -> Int64 {
+  if delta <= 0L || n == 0UL {
+    return start
+  }
+  let max_i64 = 0x7FFF_FFFF_FFFF_FFFFL
+  let max_u64_i = max_i64.reinterpret_as_uint64()
+  if n > max_u64_i {
+    return max_i64
+  }
+  let n_i = n.reinterpret_as_int64()
+  let rem = max_i64 - start
+  if n_i > rem / delta {
+    max_i64
+  } else {
+    start + n_i * delta
+  }
+}
+
+///|
+fn sat_add_u64_mul(start : UInt64, n : UInt64, delta : UInt64) -> UInt64 {
+  if delta == 0UL || n == 0UL {
+    return start
+  }
+  let max_u64 = 0xFFFF_FFFF_FFFF_FFFFUL
+  let rem = max_u64 - start
+  if n > rem / delta {
+    max_u64
+  } else {
+    start + n * delta
+  }
+}
+
+///|
+/// Evaluate zero-based entry `n` of a `MediaTimelineTemplate` (saturating on integer overflow).
 pub fn MediaTimelineTemplate::entry_at(
   self : MediaTimelineTemplate,
   n : UInt64,
 ) -> MediaTimelineEntry {
-  let n_i64 = n.reinterpret_as_int64()
   {
-    media_pts_ms: self.start_media_time_ms + n_i64 * self.delta_media_time_ms,
-    group_id: self.start_group_id + n * self.delta_group_id,
-    object_id: self.start_object_id + n * self.delta_object_id,
-    wallclock_ms: self.start_wallclock_ms + n_i64 * self.delta_wallclock_ms,
+    media_pts_ms: sat_add_i64_mul(
+      self.start_media_time_ms,
+      n,
+      self.delta_media_time_ms,
+    ),
+    group_id: sat_add_u64_mul(self.start_group_id, n, self.delta_group_id),
+    object_id: sat_add_u64_mul(self.start_object_id, n, self.delta_object_id),
+    wallclock_ms: sat_add_i64_mul(
+      self.start_wallclock_ms,
+      n,
+      self.delta_wallclock_ms,
+    ),
   }
 }
 

@@ -3,6 +3,15 @@ test "msf eventtimeline: T/L/M round-trip, GZIP, 0x7B header property, and stric
   let header_json = b"{\"crs\":\"WGS84\",\"fields\":[\"lat\",\"lon\"]}"
   let hdr_prop = @msf.encode_event_timeline_header_prop(header_json[:])
   assert_eq(@msf.extract_event_timeline_header([hdr_prop]), Some(header_json))
+  // Also discoverable when placed inside IMMUTABLE_PROPERTIES (0x0B)!
+  let imm_buf = Buffer()
+  @wire.encode_kvps(imm_buf, [hdr_prop])
+  assert_eq(
+    @msf.extract_event_timeline_header([
+      BytesPair(@wire.prop_immutable_properties, imm_buf.to_bytes()),
+    ]),
+    Some(header_json),
+  )
   assert_eq(@msf.extract_event_timeline_header([]), None)
 
   let records : Array[@msf.EventRecord] = [
@@ -151,4 +160,9 @@ test "msf mediatimeline: explicit & 6-tuple template round-trip, DVR seek, incre
     e => Err(e)
   }
   assert_true(bad_tpl is Err(_))
+  // Overflow guard on MediaTimelineTemplate::entry_at with huge index saturates safely (never wraps negative).
+  if tpl is Template(t) {
+    let huge = t.entry_at(0xFFFF_FFFF_FFFF_FFFFUL)
+    assert_true(huge.media_pts_ms > 0L)
+  }
 }

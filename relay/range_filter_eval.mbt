@@ -233,6 +233,9 @@ fn compile_or_update_range_filters(
   // Track duplicates within this single message: `(ptype, set_id, has_prop, prop_type)`.
   let seen_keys : Array[(UInt64, Byte, Bool, UInt64)] = []
   let seen_removes : Array[UInt64] = []
+  // draft-23 §3.4: In REQUEST_UPDATE (or FILL_PARAMETERS override), a non-zero filter parameter
+  // replaces that filter parameter type ENTIRELY across all prior SetIDs.
+  let replaced_ptypes : Array[UInt64] = []
 
   for p in params {
     if !@wire.is_range_filter_param(p.ptype) {
@@ -245,7 +248,11 @@ fn compile_or_update_range_filters(
       @wire.LenBytes(b) => b
       _ => return Err(@wire.req_err_invalid_filter)
     }
-    let spec = @wire.decode_range_filter(p.ptype, raw[:]) catch {
+    let spec = @wire.decode_range_filter(
+      p.ptype,
+      raw[:],
+      max_ranges=max_filter_ranges,
+    ) catch {
       _ => return Err(@wire.req_err_invalid_filter)
     }
     if spec.is_remove {
@@ -277,6 +284,11 @@ fn compile_or_update_range_filters(
       return Err(@wire.req_err_invalid_filter)
     }
     seen_keys.push(key)
+
+    if base is Some(_) && !replaced_ptypes.contains(p.ptype) {
+      replaced_ptypes.push(p.ptype)
+      remove_param_type_from_sets(sets, p.ptype)
+    }
 
     let g = find_or_add_set(sets, spec.set_id)
     if p.ptype == @wire.param_subgroup_filter {
@@ -327,8 +339,35 @@ fn compile_or_update_range_filters(
 }
 
 ///|
-/// Zero-allocation check whether `raw_props` carries even property `target_prop` whose integer
-/// value lies inside `ranges`.
+/// Validate any nested `FILL_PARAMETERS (0x23)` Range Filters merged against the subscription's
+/// compiled `base` Range Filters (`draft-23` §3.4 Fill Semantics).
+fn validate_fill_range_filters(
+  params : Array[@wire.MessageParam],
+  base : CompiledFilterSet?,
+  max_filter_ranges : Int32,
+) -> Result[Unit, UInt64] {
+  for p in params {
+    if p.ptype == @wire.param_fill_parameters && p.value is @wire.Nested(inner) {
+      match
+        compile_or_update_range_filters(
+          inner,
+          base,
+          max_filter_ranges,
+          allow_track_prop=false,
+          allow_remove=false,
+        ) {
+        Ok(_) => ()
+        Err(code) => return Err(code)
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+/// Zero-allocation check whether `raw_props` carries even property `target_prop` (either in
+/// top-level mutable properties or inside `IMMUTABLE_PROPERTIES 0x0B` per `draft-23` §10.7)
+/// whose integer value lies inside `ranges`.
 fn raw_props_match_one(
   raw_props : BytesView,
   target_prop : UInt64,
@@ -339,9 +378,19 @@ fn raw_props_match_one(
   }
   let mut matched = false
   let mut ok = true
-  @wire.each_kvp(raw_props, @wire.err_malformed_message, fn(k, v, _) {
+  @wire.each_kvp(raw_props, @wire.err_malformed_message, fn(
+    k,
+    v,
+    bv,
+  ) raise @wire.WireError {
     if k == target_prop && ranges_contain(ranges, v) {
       matched = true
+    } else if k == @wire.prop_immutable_properties {
+      @wire.each_kvp(bv, @wire.err_malformed_message, fn(ik, iv, _) {
+        if ik == target_prop && ranges_contain(ranges, iv) {
+          matched = true
+        }
+      })
     }
   }) catch {
     _ => ok = false
@@ -362,13 +411,12 @@ fn CompiledFilterSet::matches_object(
     return true
   }
   let prio_u64 = eff_pub_prio.to_int().to_uint64()
-  let mut saw_obj_set = false
   for i = 0; i < self.sets.length(); i = i + 1 {
     let g = self.sets[i]
     if !g.has_object_predicates() {
-      continue
+      // An active set with zero object predicates imposes no object constraints -> TRUE.
+      return true
     }
-    saw_obj_set = true
     if g.subgroup is Some(sr) && !ranges_contain(sr, subgroup_id) {
       continue
     }
@@ -390,47 +438,111 @@ fn CompiledFilterSet::matches_object(
       return true
     }
   }
-  !saw_obj_set
+  false
+}
+
+///|
+fn track_props_match_one(
+  track_props : Array[@wire.KeyValuePair],
+  target_prop : UInt64,
+  ranges : Array[@wire.FilterRange],
+) -> Bool {
+  for k = 0; k < track_props.length(); k = k + 1 {
+    match track_props[k] {
+      IntPair(pk, pv) if pk == target_prop && ranges_contain(ranges, pv) =>
+        return true
+      BytesPair(pk, raw) if pk == @wire.prop_immutable_properties => {
+        let mut hit = false
+        let mut ok = true
+        @wire.each_kvp(raw[:], @wire.err_malformed_message, fn(ik, iv, _) {
+          if ik == target_prop && ranges_contain(ranges, iv) {
+            hit = true
+          }
+        }) catch {
+          _ => ok = false
+        }
+        if ok && hit {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn FilterSetGroup::matches_track(
+  self : FilterSetGroup,
+  track_props : Array[@wire.KeyValuePair],
+) -> Bool {
+  for j = 0; j < self.track_props.length(); j = j + 1 {
+    let pf = self.track_props[j]
+    if !track_props_match_one(track_props, pf.property_type, pf.ranges) {
+      return false
+    }
+  }
+  true
 }
 
 ///|
 /// Evaluate `TRACK_PROPERTY_FILTER (0x29)` against a track's published Track Properties.
+/// Under `draft-23` §3.4: `Pass(T) = OR_g TrackPred_g(T)` (where empty `g.track_props` => `true`).
 fn CompiledFilterSet::matches_track_properties(
   self : CompiledFilterSet,
   track_props : Array[@wire.KeyValuePair],
 ) -> Bool {
-  if !self.has_track_prop_filters {
+  if !self.has_track_prop_filters || self.sets.is_empty() {
     return true
   }
-  let mut saw_trk_set = false
   for i = 0; i < self.sets.length(); i = i + 1 {
-    let g = self.sets[i]
-    if g.track_props.is_empty() {
-      continue
-    }
-    saw_trk_set = true
-    let mut all_ok = true
-    for j = 0; j < g.track_props.length(); j = j + 1 {
-      let pf = g.track_props[j]
-      let mut found = false
-      for k = 0; k < track_props.length(); k = k + 1 {
-        match track_props[k] {
-          IntPair(pk, pv) if pk == pf.property_type &&
-            ranges_contain(pf.ranges, pv) => {
-            found = true
-            break
-          }
-          _ => ()
-        }
-      }
-      if !found {
-        all_ok = false
-        break
-      }
-    }
-    if all_ok {
+    if self.sets[i].matches_track(track_props) {
       return true
     }
   }
-  !saw_trk_set
+  false
+}
+
+///|
+/// Project `SUBSCRIBE_TRACKS` parameters onto a specific matched track's `track_props`, keeping
+/// only object Range Filters belonging to `SetID`s whose `TRACK_PROPERTY_FILTER` matched `track_props`
+/// (or omitting object Range Filters altogether if any matched `SetID` has no object constraints).
+fn project_subscribe_tracks_params_for_track(
+  base_fwd_params : Array[@wire.MessageParam],
+  track_filter : CompiledFilterSet?,
+  track_props : Array[@wire.KeyValuePair],
+) -> Array[@wire.MessageParam] {
+  guard track_filter is Some(rf) && rf.has_track_prop_filters else {
+    return base_fwd_params
+  }
+  let matched_sets : Array[Byte] = []
+  for i = 0; i < rf.sets.length(); i = i + 1 {
+    let g = rf.sets[i]
+    if g.matches_track(track_props) {
+      if !g.has_object_predicates() {
+        // `TrackPred_g(T) && true == true` -> all objects of this track pass!
+        let stripped : Array[@wire.MessageParam] = []
+        for p in base_fwd_params {
+          if !@wire.is_range_filter_param(p.ptype) {
+            stripped.push(p)
+          }
+        }
+        return stripped
+      }
+      matched_sets.push(g.set_id)
+    }
+  }
+  let out : Array[@wire.MessageParam] = []
+  for p in base_fwd_params {
+    if @wire.is_range_filter_param(p.ptype) {
+      if p.value is @wire.LenBytes(raw) &&
+        raw.length() > 0 &&
+        matched_sets.contains(raw[0]) {
+        out.push(p)
+      }
+    } else {
+      out.push(p)
+    }
+  }
+  out
 }

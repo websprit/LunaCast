@@ -184,6 +184,9 @@ pub struct SecureObjectsContext {
   priv kid : UInt64
   priv key : Bytes
   priv salt : Bytes
+  priv mut has_sealed : Bool
+  priv mut last_group_id : UInt64
+  priv mut last_object_id : UInt64
 }
 
 ///|
@@ -204,6 +207,9 @@ pub fn SecureObjectsContext::new(
     kid,
     key: derived.key,
     salt: derived.salt,
+    has_sealed: false,
+    last_group_id: 0UL,
+    last_object_id: 0UL,
   }
 }
 
@@ -220,6 +226,7 @@ pub fn SecureObjectsContext::suite(self : SecureObjectsContext) -> CipherSuite {
 ///|
 /// Encrypt `plaintext` (typically `[PrivateProperties || LOC Payload]`) with authenticated
 /// MOQT track identity, location `(group_id, object_id)`, `kid`, and `immutable_props`.
+/// Enforces strictly increasing `(group_id, object_id)` to prevent catastrophic AEAD nonce reuse.
 pub fn SecureObjectsContext::seal_object(
   self : SecureObjectsContext,
   group_id : UInt64,
@@ -227,6 +234,15 @@ pub fn SecureObjectsContext::seal_object(
   immutable_props : BytesView,
   plaintext : BytesView,
 ) -> Bytes raise SFrameError {
+  if self.has_sealed &&
+    (
+      group_id < self.last_group_id ||
+      (group_id == self.last_group_id && object_id <= self.last_object_id)
+    ) {
+    raise InvalidKeyUsage(
+      "secure object (group_id, object_id) must strictly increase per sender context",
+    )
+  }
   let nonce = form_secure_object_nonce(self.salt[:], group_id, object_id)
   let aad = build_secure_object_aad(
     self.suite,
@@ -237,7 +253,11 @@ pub fn SecureObjectsContext::seal_object(
     self.kid,
     immutable_props,
   )
-  aead_seal(self.suite, self.key[:], nonce[:], aad[:], plaintext)
+  let ct = aead_seal(self.suite, self.key[:], nonce[:], aad[:], plaintext)
+  self.has_sealed = true
+  self.last_group_id = group_id
+  self.last_object_id = object_id
+  ct
 }
 
 ///|

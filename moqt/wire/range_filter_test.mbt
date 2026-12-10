@@ -175,4 +175,25 @@ test "range filter codec: rejects odd property type, priority > 255, missing ran
     ovf_res is Err(@wire.WireError(code, _)) &&
     code == @wire.req_err_invalid_filter,
   )
+
+  // `max_ranges` cap aborts O(1) before allocating excess FilterRange elements.
+  let many = Buffer()
+  many.write_byte(b'\x00')
+  for _i = 0; _i < 10; _i = _i + 1 {
+    @wire.write_varint(many, 1UL)
+    @wire.write_varint(many, 0UL)
+  }
+  let many_res : Result[@wire.RangeFilterSpec, @wire.WireError] = Ok(
+    @wire.decode_range_filter(
+      @wire.param_subgroup_filter,
+      many.to_bytes()[:],
+      max_ranges=4,
+    ),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(
+    many_res is Err(@wire.WireError(code, _)) &&
+    code == @wire.req_err_invalid_filter,
+  )
 }

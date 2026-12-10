@@ -416,11 +416,17 @@ fn H3WebTransportServer::feed_control_bytes(
             wt_max = 1UL
           }
         } else if k == setting_wt_initial_max_data {
-          saw_init_data = true
+          if v > 0UL {
+            saw_init_data = true
+          }
         } else if k == setting_wt_initial_max_streams_uni {
-          saw_init_uni = true
+          if v > 0UL {
+            saw_init_uni = true
+          }
         } else if k == setting_wt_initial_max_streams_bidi {
-          saw_init_bidi = true
+          if v > 0UL {
+            saw_init_bidi = true
+          }
         } else if k == setting_enable_webtransport_draft02 {
           if v == 1UL {
             draft02 = true
@@ -435,7 +441,8 @@ fn H3WebTransportServer::feed_control_bytes(
           }
         }
       }
-      self.peer_wt_flow_control = saw_init_data && saw_init_uni && saw_init_bidi
+      // draft-17 §5.1: flow control is enabled when both endpoints send at least one non-zero initial setting.
+      self.peer_wt_flow_control = saw_init_data || saw_init_uni || saw_init_bidi
       let ps : PeerH3Settings = {
         enable_connect_protocol: ecp,
         h3_datagram: dgram,

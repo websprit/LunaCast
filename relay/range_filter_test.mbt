@@ -257,3 +257,208 @@ test "relay range filters: SUBSCRIBE_TRACKS filters live and future tracks by TR
   )
   assert_eq(matched, [b"hd", b"4k"])
 }
+
+///|
+test "relay range filters: REQUEST_UPDATE full-type replacement, IMMUTABLE_PROPERTIES 0x0B search, mixed SetID SUBSCRIBE_TRACKS, FILL_PARAMETERS, and multi-chunk skip" {
+  let eng = @relay.RelayEngine::new()
+  let pub_p = eng.add_peer().unwrap()
+  let sub_p = eng.add_peer().unwrap()
+  let tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"rf2"], },
+    name: b"stream",
+  }
+  let tid = eng
+    .register_publisher(
+      pub_p,
+      tr,
+      1UL,
+      kind=Video,
+      cache_mode=Windowed,
+      cache_cap_bytes=65_536,
+    )
+    .unwrap()
+
+  // 1. SUBSCRIBE with SetID=0 (sg=0) and SetID=1 (sg=2), plus PRIORITY_FILTER on SetID=0 (prio<=64).
+  assert_true(
+    eng.subscribe(sub_p, 10UL, tr, params=[
+      rf_make_param(@wire.param_subgroup_filter, b'\x00', [
+        { start: 0UL, end_inclusive: 0UL, },
+      ]),
+      rf_make_param(@wire.param_subgroup_filter, b'\x01', [
+        { start: 2UL, end_inclusive: 2UL, },
+      ]),
+      rf_make_param(@wire.param_priority_filter, b'\x00', [
+        { start: 0UL, end_inclusive: 64UL, },
+      ]),
+    ])
+    is Ok(..),
+  )
+  // REQUEST_UPDATE sending non-zero SUBGROUP_FILTER ONLY on SetID=0 (sg=1) MUST replace SetID=1's old sg=2!
+  assert_true(
+    eng.update_subscription(sub_p, 10UL, [
+      rf_make_param(@wire.param_subgroup_filter, b'\x00', [
+        { start: 1UL, end_inclusive: 1UL, },
+      ]),
+    ]),
+  )
+  let mk = fn(
+    sg : UInt64,
+    oid : UInt64,
+    prio : Byte,
+    props : Bytes,
+  ) -> @relay.FastObjectRef {
+    {
+      track_id: tid,
+      delivery: @wire.Subgroup,
+      group_id: 1UL,
+      subgroup_id: sg,
+      object_id: oid,
+      priority: prio,
+      default_priority: false,
+      status: @wire.obj_status_normal,
+      subgroup_first_object: oid == 0UL,
+      subgroup_end_of_group: false,
+      meta: @loc.LocFastMeta::empty(),
+      raw_props: props[:],
+      payload_len: 4,
+      offset: 0,
+      payload: b"data"[:],
+      arrival_ms: 10UL,
+    }
+  }
+  // Old SetID=1 (sg=2) MUST NO LONGER match!
+  assert_eq(eng.on_fast_object(mk(2UL, 0UL, b'\x20', b""), 10UL), 0)
+  // SetID=0 now requires sg=1 AND preserved prio<=64!
+  assert_eq(eng.on_fast_object(mk(1UL, 1UL, b'\x80', b""), 11UL), 0)
+  assert_eq(eng.on_fast_object(mk(1UL, 2UL, b'\x20', b""), 12UL), 1)
+
+  // 2. OBJECT_PROPERTY_FILTER MUST search inside IMMUTABLE_PROPERTIES (0x0B) (`draft-23` §10.7).
+  let imm_inner = rf_encode_int_prop(0x02UL, 99UL)
+  let imm_outer_buf = Buffer()
+  try! @wire.encode_kvps(imm_outer_buf, [
+    BytesPair(@wire.prop_immutable_properties, imm_inner),
+  ])
+  let imm_outer = imm_outer_buf.to_bytes()
+  assert_true(
+    eng.update_subscription(sub_p, 10UL, [
+      rf_make_param(@wire.param_subgroup_filter, b'\x00', [], is_remove=true),
+      rf_make_param(@wire.param_priority_filter, b'\x00', [], is_remove=true),
+      rf_make_param(
+        @wire.param_object_property_filter,
+        b'\x00',
+        [{ start: 99UL, end_inclusive: 99UL, }],
+        property_type=Some(0x02UL),
+      ),
+    ]),
+  )
+  assert_eq(eng.on_fast_object(mk(0UL, 3UL, b'\x20', imm_outer), 13UL), 1)
+
+  // 3. Multi-chunk filtered object MUST NOT increment `stale_dropped` on continuation pieces!
+  let before_stale = eng.peer_stats(sub_p).unwrap().stale_dropped
+  let chunk0 : @relay.FastObjectRef = {
+    ..mk(0UL, 4UL, b'\x20', b""),
+    payload_len: 8,
+    offset: 0,
+    payload: b"1234"[:],
+  }
+  let chunk1 : @relay.FastObjectRef = {
+    ..mk(0UL, 4UL, b'\x20', b""),
+    payload_len: 8,
+    offset: 4,
+    payload: b"5678"[:],
+  }
+  assert_eq(eng.on_fast_object(chunk0, 14UL), 0)
+  assert_eq(eng.on_fast_object(chunk1, 15UL), 0)
+  assert_eq(eng.peer_stats(sub_p).unwrap().stale_dropped, before_stale)
+
+  // 4. SUBSCRIBE with malformed Range Filter inside FILL_PARAMETERS (0x23) MUST fail upfront with INVALID_FILTER.
+  let bad_fill : @wire.MessageParam = {
+    ptype: @wire.param_fill_parameters,
+    value: @wire.Nested([
+      { ptype: @wire.param_subgroup_filter, value: @wire.LenBytes(b"\x00"), },
+    ]),
+  }
+  assert_true(
+    eng.subscribe(sub_p, 12UL, tr, params=[bad_fill]) is Rejected(code~, ..) &&
+    code == @wire.req_err_invalid_filter,
+  )
+
+  // 5. handle_fetch with `inherit_sub_req_id` inherits subscription's filter (0x02==99 -> 1 cached object).
+  let fbuf = Buffer()
+  let flt : @wire.LocationFilter = {
+    filter_type: @wire.loc_filter_absolute_start,
+    start_group: 1UL,
+    start_object: 0UL,
+    end_group_delta: 0UL,
+    end_object: 0UL,
+  }
+  match
+    eng.handle_fetch(sub_p, 30UL, tr, flt, inherit_sub_req_id=Some(10UL), fbuf) {
+    ServedFromCache(objects_written~, ..) => assert_eq(objects_written, 1)
+    _ => fail("expected inherited filter ServedFromCache")
+  }
+
+  // 6. SUBSCRIBE_TRACKS mixed SetID boolean projection:
+  //    Set 0: track prop 0x100 (inside 0x0B!) >= 720 (unconstrained objects)
+  //    Set 1: track prop 0x100 == 360 AND subgroup == 0
+  let ns : @wire.TrackNamespace = { parts: [b"mix"], }
+  let tr720 : @wire.FullTrackName = { track_ns: ns, name: b"v720", }
+  let tr360 : @wire.FullTrackName = { track_ns: ns, name: b"v360", }
+  ignore(
+    eng.register_publisher(pub_p, tr720, 2UL, track_properties=[
+      BytesPair(
+        @wire.prop_immutable_properties,
+        rf_encode_int_prop(0x100UL, 720UL),
+      ),
+    ]),
+  )
+  let tid360 = eng
+    .register_publisher(pub_p, tr360, 3UL, track_properties=[
+      IntPair(0x100UL, 360UL),
+    ])
+    .unwrap()
+  let tid720 = eng.find_track(tr720).unwrap()
+  assert_true(
+    eng.subscribe_tracks(sub_p, 60UL, ns, params=[
+      rf_make_param(
+        @wire.param_track_property_filter,
+        b'\x00',
+        [{ start: 720UL, end_inclusive: 2160UL, }],
+        property_type=Some(0x100UL),
+      ),
+      rf_make_param(
+        @wire.param_track_property_filter,
+        b'\x01',
+        [{ start: 360UL, end_inclusive: 360UL, }],
+        property_type=Some(0x100UL),
+      ),
+      rf_make_param(@wire.param_subgroup_filter, b'\x01', [
+        { start: 0UL, end_inclusive: 0UL, },
+      ]),
+    ])
+    is Ok(..),
+  )
+  // v720 matched Set 0 (no object constraints) -> subgroup 3 passes!
+  assert_eq(
+    eng.on_fast_object(
+      { ..mk(3UL, 0UL, b'\x20', b""), track_id: tid720, },
+      20UL,
+    ),
+    1,
+  )
+  // v360 matched ONLY Set 1 (subgroup == 0) -> subgroup 3 rejected, subgroup 0 passes!
+  assert_eq(
+    eng.on_fast_object(
+      { ..mk(3UL, 0UL, b'\x20', b""), track_id: tid360, },
+      21UL,
+    ),
+    0,
+  )
+  assert_eq(
+    eng.on_fast_object(
+      { ..mk(0UL, 1UL, b'\x20', b""), track_id: tid360, },
+      22UL,
+    ),
+    1,
+  )
+}

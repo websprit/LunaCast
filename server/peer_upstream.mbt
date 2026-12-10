@@ -335,6 +335,7 @@ fn ActivePeerConn::emit_fill_fetch_stream(
   self : ActivePeerConn,
   sess : @conn.Session[@socket.Addr],
   relay : @relay.RelayEngine,
+  sub_req_id : UInt64,
   fill_req_id : UInt64,
   track : @wire.FullTrackName,
   sub_params : Array[@wire.MessageParam],
@@ -404,21 +405,6 @@ fn ActivePeerConn::emit_fill_fetch_stream(
         lf
       }
   }
-  let eff_rf_params : Array[@wire.MessageParam] = []
-  let mut has_fill_rf = false
-  for p in fill_params {
-    if @wire.is_range_filter_param(p.ptype) {
-      has_fill_rf = true
-      eff_rf_params.push(p)
-    }
-  }
-  if !has_fill_rf {
-    for p in sub_params {
-      if @wire.is_range_filter_param(p.ptype) {
-        eff_rf_params.push(p)
-      }
-    }
-  }
   let fbuf = Buffer(capacity=1024)
   if relay.handle_fetch(
       self.peer_id,
@@ -427,7 +413,8 @@ fn ActivePeerConn::emit_fill_fetch_stream(
       abs_flt,
       descending=desc,
       now_ms~,
-      params=eff_rf_params,
+      params=fill_params,
+      inherit_sub_req_id=Some(sub_req_id),
       fbuf,
     )
     is @relay.ServedFromCache(objects_written~, ..) &&

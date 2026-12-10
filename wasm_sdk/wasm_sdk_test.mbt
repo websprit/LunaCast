@@ -1179,3 +1179,102 @@ test "e2ee_hidden_audio_level_omits_0x0C_and_0x09_and_classifies_audio_via_catal
   }
   assert_true(saw_priv)
 }
+
+///|
+test "LunaClient publishes and auto-decodes MSF eventtimeline tracks with 0x7B header and GZIP" {
+  let pub_cli = @wasm_sdk.LunaClient::new()
+  let sub_cli = @wasm_sdk.LunaClient::new()
+  let srv_pub = @session.MoqtSession::new(Server, transport=WebTransport)
+  let srv_sub = @session.MoqtSession::new(Server, transport=WebTransport)
+
+  // Complete handshakes for both publisher and subscriber clients.
+  srv_pub.on_uni_stream_data(2UL, (try! pub_cli.start_handshake())[:], false, _ => {
+    ()
+  })
+  pub_cli.on_uni_data(3UL, (try! srv_pub.build_setup())[:], false)
+  ignore(pub_cli.take_actions())
+  ignore(pub_cli.take_events())
+  ignore(srv_pub.take_events())
+
+  srv_sub.on_uni_stream_data(2UL, (try! sub_cli.start_handshake())[:], false, _ => {
+    ()
+  })
+  sub_cli.on_uni_data(3UL, (try! srv_sub.build_setup())[:], false)
+  ignore(sub_cli.take_actions())
+  ignore(sub_cli.take_events())
+  ignore(srv_sub.take_events())
+
+  let ev_track : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"ai1", b"agent"], },
+    name: b"events",
+  }
+  let hdr_json = b"{\"schema\":\"com.lunacast.agent.v1\"}"
+  let pub_sid = pub_cli
+    .publish_event_timeline_track(ev_track, 9UL, header_bytes=hdr_json)
+    .unwrap()
+  for a in pub_cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) {
+      srv_pub.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  let mut got_hdr : Bytes? = None
+  for ev in srv_pub.take_events() {
+    if ev
+      is @session.RequestReceived(
+        msg=@wire.ControlMsg::Publish(track_properties~, ..),
+        ..
+      ) {
+      got_hdr = @msf.extract_event_timeline_header(track_properties)
+    }
+  }
+  assert_eq(got_hdr, Some(hdr_json))
+  assert_true(srv_pub.respond_ok(pub_sid))
+  for a in srv_pub.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      pub_cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  ignore(pub_cli.take_events())
+
+  // Subscriber subscribes to eventtimeline track.
+  let sub_sid = sub_cli.subscribe_event_timeline_track(ev_track).unwrap()
+  for a in sub_cli.take_actions() {
+    if a is WriteStream(stream_id~, data~, fin~) {
+      srv_sub.on_bidi_stream_data(stream_id, data[:], fin)
+    }
+  }
+  assert_true(srv_sub.respond_subscribe_ok(sub_sid, 9UL))
+  for a in srv_sub.take_actions() {
+    if a is WriteStream(sid, data, fin) {
+      sub_cli.on_bidi_data(sid, data[:], fin)
+    }
+  }
+  ignore(sub_cli.take_events())
+
+  // Publisher sends GZIP-compressed eventtimeline object -> subscriber auto-emits EventTimelineUpdated!
+  let recs : Array[@msf.EventRecord] = [
+    {
+      index: Wallclock(1750000000123L),
+      data: Json::object(Map([("transcript", Json::string("hello agent"))])),
+    },
+  ]
+  let wire_obj = try! pub_cli.publish_event_timeline(
+    9UL,
+    1UL,
+    0UL,
+    recs,
+    gzip=true,
+  )
+  sub_cli.on_uni_data(11UL, wire_obj[:], true)
+  let evs = sub_cli.take_events()
+  assert_eq(evs.length(), 1)
+  assert_eq(
+    evs[0],
+    EventTimelineUpdated(
+      track=ev_track,
+      group_id=1UL,
+      object_id=0UL,
+      records=recs,
+    ),
+  )
+}

@@ -581,6 +581,23 @@ pub fn PeerPacer::subscription_active_max_lid(
 }
 
 ///|
+/// Return true when `sub` currently has an active in-progress multi-chunk object `(group_id, subgroup_id, object_id)`.
+pub fn PeerPacer::has_active_multi_chunk(
+  self : PeerPacer,
+  sub : SubKey,
+  group_id : UInt64,
+  subgroup_id : UInt64,
+  object_id : UInt64,
+) -> Bool {
+  let idx = self.find_stream_idx(sub, group_id, subgroup_id)
+  if idx < 0 {
+    return false
+  }
+  let s = self.streams[idx]
+  !s.finished && s.in_multi_chunk_obj && s.multi_chunk_oid == object_id
+}
+
+///|
 /// Return the exact count of downstream data streams opened for `sub` (`PUBLISH_DONE` §9.9).
 pub fn PeerPacer::subscription_stream_count(
   self : PeerPacer,

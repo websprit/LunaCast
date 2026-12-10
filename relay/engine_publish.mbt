@@ -233,7 +233,7 @@ pub fn RelayEngine::subscribe_tracks(
   self.sub_tracks.push(entry)
 
   // Immediately bind all currently live published tracks under `prefix` matching `0x29` filter.
-  let matching_tracks : Array[@wire.FullTrackName] = []
+  let matching_tracks : Array[(@wire.FullTrackName, Array[@wire.KeyValuePair])] = []
   self.tracks.each(fn(_, hub) {
     let prop_ok = match entry.track_filter {
       Some(rf) => rf.matches_track_properties(hub.track_properties)
@@ -243,17 +243,22 @@ pub fn RelayEngine::subscribe_tracks(
       hub.publisher_peer != peer &&
       namespace_has_prefix(hub.full_name.track_ns, prefix) &&
       prop_ok {
-      matching_tracks.push(hub.full_name)
+      matching_tracks.push((hub.full_name, hub.track_properties.copy()))
     }
   })
-  let (fwd_params, include_props) = filter_subscribe_tracks_publish_params(
+  let (base_fwd_params, include_props) = filter_subscribe_tracks_publish_params(
     params,
   )
   let mut total_replayed = 0
   for i = 0; i < matching_tracks.length(); i = i + 1 {
-    let tr = matching_tracks[i]
+    let (tr, raw_tprops) = matching_tracks[i]
+    let tr_fwd_params = project_subscribe_tracks_params_for_track(
+      base_fwd_params,
+      entry.track_filter,
+      raw_tprops,
+    )
     let sub_req_id = p.alloc_local_sub_req_id()
-    if self.subscribe(peer, sub_req_id, tr, params=fwd_params, now_ms~)
+    if self.subscribe(peer, sub_req_id, tr, params=tr_fwd_params, now_ms~)
       is Ok(track_id=tid, tx_alias~, largest~, late_join_objects~, ..) {
       entry.spawned_req_ids.push(sub_req_id)
       total_replayed += late_join_objects
@@ -266,7 +271,7 @@ pub fn RelayEngine::subscribe_tracks(
           track=tr,
           tx_alias~,
           largest~,
-          params=fwd_params,
+          params=tr_fwd_params,
           track_properties=tprops,
         ),
       )
@@ -417,8 +422,13 @@ pub fn RelayEngine::register_publisher(
         namespace_has_prefix(track.track_ns, st.prefix) &&
         prop_ok &&
         self.peers.get(st.peer_id.key) is Some(sp) {
-        let (fwd_params, include_props) = filter_subscribe_tracks_publish_params(
+        let (base_fwd_params, include_props) = filter_subscribe_tracks_publish_params(
           st.params,
+        )
+        let fwd_params = project_subscribe_tracks_params_for_track(
+          base_fwd_params,
+          st.track_filter,
+          hub.track_properties,
         )
         let sub_req_id = sp.alloc_local_sub_req_id()
         if self.subscribe(

@@ -115,13 +115,13 @@ test "relay SVC single-track LID + TID shedding drops TID first, then LID, and g
     DroppedLevel1,
   )
 
-  // 6. Calm load + RFC 9626 base_layer_sync (B=1) restores LID & TID cleanly!
+  // 6. Calm load + B=1 on LID=0 ONLY upgrades TID (NEVER unlocks LID=1 prematurely!).
   assert_eq(
     p.enqueue_routed(
       mk(
         1UL,
         5UL,
-        svc_meta(base_layer_sync=true, tid=b'\x01', lid=b'\x01'),
+        svc_meta(base_layer_sync=true, tid=b'\x01', lid=b'\x00'),
         220UL,
       ),
       route,
@@ -129,14 +129,56 @@ test "relay SVC single-track LID + TID shedding drops TID first, then LID, and g
     ),
     Enqueued,
   )
-  assert_eq(p.subscription_active_max_lid(sub), b'\xFF')
   assert_eq(p.subscription_active_max_tid(sub), b'\x07')
+  assert_eq(p.subscription_active_max_lid(sub), b'\x00')
+  // Non-sync LID=1 frame right after LID=0 B=1 MUST still be dropped!
+  assert_eq(
+    p.enqueue_routed(
+      mk(1UL, 6UL, svc_meta(tid=b'\x00', lid=b'\x01'), 225UL),
+      route,
+      225UL,
+    ),
+    DroppedLevel1,
+  )
+  // Now LID=1 itself carries B=1 -> unlocks LID up to 1 (while keeping higher LID=2 gated until synced)!
+  assert_eq(
+    p.enqueue_routed(
+      mk(
+        1UL,
+        7UL,
+        svc_meta(base_layer_sync=true, tid=b'\x01', lid=b'\x01'),
+        230UL,
+      ),
+      route,
+      230UL,
+    ),
+    Enqueued,
+  )
+  assert_eq(p.subscription_active_max_lid(sub), b'\x01')
+  assert_eq(
+    p.enqueue_routed(
+      mk(1UL, 8UL, svc_meta(tid=b'\x00', lid=b'\x02'), 235UL),
+      route,
+      235UL,
+    ),
+    DroppedLevel1,
+  )
+  // Base-layer keyframe (LID=0, I=1) restores LID all the way to target (0xFF).
+  assert_eq(
+    p.enqueue_routed(
+      mk(2UL, 0UL, svc_meta(independent=true, tid=b'\x00', lid=b'\x00'), 240UL),
+      route,
+      240UL,
+    ),
+    Enqueued,
+  )
+  assert_eq(p.subscription_active_max_lid(sub), b'\xFF')
 
   // 7. Explicit SFU target cap `max_lid = 0` MUST shed even an independent enhancement keyframe (LID=1, I=1)!
   p.set_subscription_max_layers(sub, b'\x00', b'\x00')
   assert_eq(
     p.enqueue_routed(
-      mk(2UL, 0UL, svc_meta(independent=true, tid=b'\x00', lid=b'\x00'), 300UL),
+      mk(3UL, 0UL, svc_meta(independent=true, tid=b'\x00', lid=b'\x00'), 300UL),
       route,
       300UL,
     ),
@@ -144,10 +186,35 @@ test "relay SVC single-track LID + TID shedding drops TID first, then LID, and g
   )
   assert_eq(
     p.enqueue_routed(
-      mk(2UL, 1UL, svc_meta(independent=true, tid=b'\x00', lid=b'\x01'), 300UL),
+      mk(3UL, 1UL, svc_meta(independent=true, tid=b'\x00', lid=b'\x01'), 300UL),
       route,
       300UL,
     ),
     DroppedLevel1,
   )
+
+  // 8. Dequeue-time secondary Level-1 lag drop MUST also lower `active_max_lid` so dependent frames stay gated!
+  p.set_subscription_max_layers(sub, b'\xFF', b'\x07')
+  assert_eq(
+    p.enqueue_routed(
+      mk(4UL, 0UL, svc_meta(independent=true, tid=b'\x00', lid=b'\x00'), 400UL),
+      route,
+      400UL,
+    ),
+    Enqueued,
+  )
+  // Enqueue LID=1, TID=0 under calm load (t=405), then poll after lag >= 50ms (t=500) -> dropped at dequeue!
+  assert_eq(
+    p.enqueue_routed(
+      mk(4UL, 1UL, svc_meta(tid=b'\x00', lid=b'\x01'), 405UL),
+      route,
+      405UL,
+    ),
+    Enqueued,
+  )
+  while p.poll_next(500UL)
+        is SendSubgroupObject(stream_id~, prefix~, payload~, ..) {
+    p.on_stream_acked(stream_id, prefix.length() + payload.length())
+  }
+  assert_eq(p.subscription_active_max_lid(sub), b'\x00')
 }
