@@ -608,6 +608,7 @@ fn WorkerRuntime::on_sfu_track_unpublished(
         is Some(upd) {
         if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
           self.publish_room_catalog_update(upd, now_ms)
+          self.maybe_reset_room_agent_dispatch(room_id)
           self.enqueue_pending_room_webhooks()
         }
         if self.cfg.workers > 1 {
@@ -638,6 +639,7 @@ fn WorkerRuntime::on_sfu_participant_removed(
   for tr in tracks {
     self.on_sfu_track_unpublished(tr, now_ms)
   }
+  self.maybe_reset_room_agent_dispatch(room_id)
 }
 
 ///|

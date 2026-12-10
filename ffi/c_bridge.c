@@ -1,6 +1,8 @@
 #include "include/lunacast.h"
 #include <string.h>
 
+#define LC_MAX_STAGE_BYTES ((size_t)16777216u)
+
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
 static INIT_ONCE g_lc_init_once = INIT_ONCE_STATIC_INIT;
@@ -79,9 +81,12 @@ static void lc_lock_leave(void) {
 }
 #endif
 
-static void lc_stage_bytes(int32_t slot, const uint8_t *buf, size_t len) {
+static int32_t lc_stage_bytes(int32_t slot, const uint8_t *buf, size_t len) {
+  if (len > LC_MAX_STAGE_BYTES || (len > 0 && buf == NULL)) {
+    return LC_ERR_INVALID_ARG;
+  }
   mbt_lc_stage_reset(slot);
-  if (buf == NULL || len == 0) return;
+  if (len == 0) return LC_OK;
   size_t off = 0;
   while (off + 4 <= len) {
     uint32_t w = (uint32_t)buf[off]
@@ -99,20 +104,25 @@ static void lc_stage_bytes(int32_t slot, const uint8_t *buf, size_t len) {
     }
     mbt_lc_stage_push_u32(slot, w, rem);
   }
+  return LC_OK;
 }
 
-static void lc_stage_cstr(int32_t slot, const char *s) {
+static int32_t lc_stage_cstr(int32_t slot, const char *s) {
   if (s == NULL) {
     mbt_lc_stage_reset(slot);
-    return;
+    return LC_OK;
   }
-  lc_stage_bytes(slot, (const uint8_t *)s, strlen(s));
+  return lc_stage_bytes(slot, (const uint8_t *)s, strlen(s));
 }
 
 static int32_t lc_copy_out(uint8_t *out_buf, size_t out_cap) {
   int32_t n = mbt_lc_out_len();
-  if (n < 0) return n;
+  if (n < 0) {
+    mbt_lc_stage_reset(0);
+    return n;
+  }
   if ((size_t)n > out_cap || (n > 0 && out_buf == NULL)) {
+    mbt_lc_stage_reset(0);
     return LC_ERR_BUFFER_SMALL;
   }
   int32_t off = 0;
@@ -130,6 +140,8 @@ static int32_t lc_copy_out(uint8_t *out_buf, size_t out_cap) {
       out_buf[off + i] = (uint8_t)((w >> (i * 8)) & 0xFFu);
     }
   }
+  /* Release staged plaintext/ciphertext from global FFI state immediately after copy. */
+  mbt_lc_stage_reset(0);
   return n;
 }
 
@@ -174,7 +186,10 @@ int32_t lc_varint_decode(
     size_t *out_consumed) {
   if (in_buf == NULL || in_len == 0) return LC_ERR_INVALID_ARG;
   lc_lock_enter();
-  lc_stage_bytes(1, in_buf, in_len);
+  if (lc_stage_bytes(1, in_buf, in_len) != LC_OK) {
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t used = mbt_lc_varint_decode();
   if (used > 0) {
     if (out_val) *out_val = mbt_lc_out_u64(0);
@@ -216,7 +231,10 @@ int32_t lc_loc_decode_properties(
     lc_loc_meta_t *out_meta) {
   if ((in_len > 0 && in_buf == NULL) || out_meta == NULL) return LC_ERR_INVALID_ARG;
   lc_lock_enter();
-  lc_stage_bytes(1, in_buf, in_len);
+  if (lc_stage_bytes(1, in_buf, in_len) != LC_OK) {
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t rc = mbt_lc_loc_decode_properties();
   if (rc == 0) lc_read_loc_meta(out_meta);
   lc_lock_leave();
@@ -234,8 +252,12 @@ int32_t lc_loc_pack_private_0a(
     return LC_ERR_INVALID_ARG;
   }
   lc_lock_enter();
-  lc_stage_bytes(1, priv_kvps, priv_len);
-  lc_stage_bytes(2, media_payload, media_len);
+  if (lc_stage_bytes(1, priv_kvps, priv_len) != LC_OK ||
+      lc_stage_bytes(2, media_payload, media_len) != LC_OK) {
+    mbt_lc_stage_reset(0);
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t rc = mbt_lc_loc_pack_private_0a();
   if (rc >= 0) rc = lc_copy_out(out_buf, out_cap);
   lc_lock_leave();
@@ -250,7 +272,10 @@ int32_t lc_loc_unpack_private_0a(
     size_t out_media_cap) {
   if (plaintext == NULL || plain_len == 0) return LC_ERR_INVALID_ARG;
   lc_lock_enter();
-  lc_stage_bytes(1, plaintext, plain_len);
+  if (lc_stage_bytes(1, plaintext, plain_len) != LC_OK) {
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t rc = mbt_lc_loc_unpack_private_0a();
   if (rc >= 0) {
     lc_read_loc_meta(out_meta);
@@ -268,18 +293,26 @@ int32_t lc_msf_validate_catalog(
     size_t err_cap) {
   if (catalog_json == NULL || json_len == 0) return LC_ERR_INVALID_ARG;
   lc_lock_enter();
-  lc_stage_bytes(1, (const uint8_t *)catalog_json, json_len);
+  if (lc_stage_bytes(1, (const uint8_t *)catalog_json, json_len) != LC_OK) {
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t rc = mbt_lc_msf_validate_catalog(allow_inline_track_base_key);
   if (rc != 0 && err_buf != NULL && err_cap > 0) {
     int32_t elen = mbt_lc_out_len();
     size_t copy_max = err_cap - 1;
-    if ((size_t)elen < copy_max) copy_max = (size_t)elen;
+    if (elen <= 0) {
+      copy_max = 0;
+    } else if ((size_t)elen < copy_max) {
+      copy_max = (size_t)elen;
+    }
     for (size_t i = 0; i < copy_max; i++) {
       uint32_t w = mbt_lc_out_read_u32((int32_t)(i & ~(size_t)3));
       err_buf[i] = (char)((w >> ((i & 3u) * 8u)) & 0xFFu);
     }
     err_buf[copy_max] = '\0';
   }
+  mbt_lc_stage_reset(0);
   lc_lock_leave();
   return rc;
 }
@@ -289,7 +322,10 @@ int32_t lc_msf_count_event_timeline_records(
     size_t json_len) {
   if (timeline_json == NULL || json_len == 0) return LC_ERR_INVALID_ARG;
   lc_lock_enter();
-  lc_stage_bytes(1, (const uint8_t *)timeline_json, json_len);
+  if (lc_stage_bytes(1, (const uint8_t *)timeline_json, json_len) != LC_OK) {
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t rc = mbt_lc_msf_count_event_timeline_records();
   lc_lock_leave();
   return rc;
@@ -302,8 +338,11 @@ int32_t lc_sframe_keyring_create_passphrase(
     uint32_t epoch) {
   if (room_id == NULL || passphrase == NULL) return LC_ERR_INVALID_ARG;
   lc_lock_enter();
-  lc_stage_cstr(1, room_id);
-  lc_stage_cstr(2, passphrase);
+  if (lc_stage_cstr(1, room_id) != LC_OK || lc_stage_cstr(2, passphrase) != LC_OK) {
+    mbt_lc_stage_reset(0);
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t h = mbt_lc_sframe_keyring_create_passphrase((int32_t)suite_id, epoch);
   lc_lock_leave();
   return h;
@@ -317,8 +356,11 @@ int32_t lc_sframe_keyring_create_raw_secret(
     uint32_t epoch) {
   if (room_id == NULL || raw_secret == NULL || secret_len < 32) return LC_ERR_INVALID_ARG;
   lc_lock_enter();
-  lc_stage_cstr(1, room_id);
-  lc_stage_bytes(2, raw_secret, secret_len);
+  if (lc_stage_cstr(1, room_id) != LC_OK || lc_stage_bytes(2, raw_secret, secret_len) != LC_OK) {
+    mbt_lc_stage_reset(0);
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t h = mbt_lc_sframe_keyring_create_raw_secret((int32_t)suite_id, epoch);
   lc_lock_leave();
   return h;
@@ -342,8 +384,11 @@ int32_t lc_sframe_encryptor_create(
     uint64_t kid) {
   if (publisher_uid == NULL || media_kind == NULL) return LC_ERR_INVALID_ARG;
   lc_lock_enter();
-  lc_stage_cstr(1, publisher_uid);
-  lc_stage_cstr(2, media_kind);
+  if (lc_stage_cstr(1, publisher_uid) != LC_OK || lc_stage_cstr(2, media_kind) != LC_OK) {
+    mbt_lc_stage_reset(0);
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t h = mbt_lc_sframe_encryptor_create(keyring_handle, kid);
   lc_lock_leave();
   return h;
@@ -360,7 +405,10 @@ int32_t lc_sframe_encryptor_seal(
     size_t out_cap) {
   if (plain_len > 0 && plain == NULL) return LC_ERR_INVALID_ARG;
   lc_lock_enter();
-  lc_stage_bytes(1, plain, plain_len);
+  if (lc_stage_bytes(1, plain, plain_len) != LC_OK) {
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t rc = mbt_lc_sframe_encryptor_seal(enc_handle, group_id, object_id, is_keyframe);
   if (rc >= 0) rc = lc_copy_out(out_buf, out_cap);
   lc_lock_leave();
@@ -383,9 +431,13 @@ int32_t lc_sframe_keyring_open(
     return LC_ERR_INVALID_ARG;
   }
   lc_lock_enter();
-  lc_stage_cstr(1, publisher_uid);
-  lc_stage_cstr(2, media_kind);
-  lc_stage_bytes(3, cipher, cipher_len);
+  if (lc_stage_cstr(1, publisher_uid) != LC_OK ||
+      lc_stage_cstr(2, media_kind) != LC_OK ||
+      lc_stage_bytes(3, cipher, cipher_len) != LC_OK) {
+    mbt_lc_stage_reset(0);
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t rc = mbt_lc_sframe_keyring_open(
       keyring_handle, group_id, object_id, is_keyframe, now_ms);
   if (rc >= 0) rc = lc_copy_out(out_buf, out_cap);
@@ -416,11 +468,19 @@ int32_t lc_secure_objects_create(
     const uint8_t *track_name,
     size_t name_len,
     uint64_t kid) {
-  if (track_base_key == NULL || key_len < 16) return LC_ERR_INVALID_ARG;
+  if (track_base_key == NULL || key_len < 16 ||
+      (ns_len > 0 && track_ns_wire == NULL) ||
+      (name_len > 0 && track_name == NULL)) {
+    return LC_ERR_INVALID_ARG;
+  }
   lc_lock_enter();
-  lc_stage_bytes(1, track_base_key, key_len);
-  lc_stage_bytes(2, track_ns_wire, ns_len);
-  lc_stage_bytes(3, track_name, name_len);
+  if (lc_stage_bytes(1, track_base_key, key_len) != LC_OK ||
+      lc_stage_bytes(2, track_ns_wire, ns_len) != LC_OK ||
+      lc_stage_bytes(3, track_name, name_len) != LC_OK) {
+    mbt_lc_stage_reset(0);
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t h = mbt_lc_secure_objects_create((int32_t)suite_id, kid);
   lc_lock_leave();
   return h;
@@ -436,9 +496,16 @@ int32_t lc_secure_objects_seal(
     size_t plain_len,
     uint8_t *out_buf,
     size_t out_cap) {
+  if ((imm_len > 0 && immutable_props == NULL) || (plain_len > 0 && plain == NULL)) {
+    return LC_ERR_INVALID_ARG;
+  }
   lc_lock_enter();
-  lc_stage_bytes(1, immutable_props, imm_len);
-  lc_stage_bytes(2, plain, plain_len);
+  if (lc_stage_bytes(1, immutable_props, imm_len) != LC_OK ||
+      lc_stage_bytes(2, plain, plain_len) != LC_OK) {
+    mbt_lc_stage_reset(0);
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t rc = mbt_lc_secure_objects_seal(so_handle, group_id, object_id);
   if (rc >= 0) rc = lc_copy_out(out_buf, out_cap);
   lc_lock_leave();
@@ -455,10 +522,16 @@ int32_t lc_secure_objects_open(
     size_t cipher_len,
     uint8_t *out_buf,
     size_t out_cap) {
-  if (cipher == NULL || cipher_len == 0) return LC_ERR_INVALID_ARG;
+  if (cipher == NULL || cipher_len == 0 || (imm_len > 0 && immutable_props == NULL)) {
+    return LC_ERR_INVALID_ARG;
+  }
   lc_lock_enter();
-  lc_stage_bytes(1, immutable_props, imm_len);
-  lc_stage_bytes(2, cipher, cipher_len);
+  if (lc_stage_bytes(1, immutable_props, imm_len) != LC_OK ||
+      lc_stage_bytes(2, cipher, cipher_len) != LC_OK) {
+    mbt_lc_stage_reset(0);
+    lc_lock_leave();
+    return LC_ERR_INVALID_ARG;
+  }
   int32_t rc = mbt_lc_secure_objects_open(so_handle, group_id, object_id);
   if (rc >= 0) rc = lc_copy_out(out_buf, out_cap);
   lc_lock_leave();

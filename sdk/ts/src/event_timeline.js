@@ -64,10 +64,12 @@ export class EventTimelineClient {
     this._recordListeners = new Set();
     this._abortListeners = new Set();
     this._nextGroupByAlias = new Map();
+    this._disposed = false;
 
-    const prevOnEvent = session.onEvent || (() => {});
-    session.onEvent = (ev) => {
-      prevOnEvent(ev);
+    this._prevOnEvent = session.onEvent || (() => {});
+    this._wrappedOnEvent = (ev) => {
+      this._prevOnEvent(ev);
+      if (this._disposed) return;
       if (ev && ev.type === "EventTimelineUpdated") {
         for (const fn of this._recordListeners) {
           fn(ev);
@@ -78,6 +80,17 @@ export class EventTimelineClient {
         }
       }
     };
+    session.onEvent = this._wrappedOnEvent;
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    this._recordListeners.clear();
+    this._abortListeners.clear();
+    if (this.session.onEvent === this._wrappedOnEvent) {
+      this.session.onEvent = this._prevOnEvent;
+    }
   }
 
   onRecords(listener) {

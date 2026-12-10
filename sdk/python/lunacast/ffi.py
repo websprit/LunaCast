@@ -107,6 +107,31 @@ class CoreFfi:
         ]
         lib.lc_msf_validate_catalog.restype = ctypes.c_int32
 
+        lib.lc_loc_pack_private_0a.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.lc_loc_pack_private_0a.restype = ctypes.c_int32
+
+        lib.lc_loc_unpack_private_0a.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(_LcLocMeta),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.lc_loc_unpack_private_0a.restype = ctypes.c_int32
+
+        lib.lc_msf_count_event_timeline_records.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.lc_msf_count_event_timeline_records.restype = ctypes.c_int32
+
         lib.lc_secure_objects_create.argtypes = [
             ctypes.c_uint16,
             ctypes.c_char_p,
@@ -218,6 +243,42 @@ class CoreFfi:
         )
         if rc != 0:
             raise ValueError(err.value.decode("utf-8", errors="replace") or f"MSF validation error {rc}")
+
+    def count_event_timeline_records(self, timeline_json: str) -> int:
+        raw = timeline_json.encode("utf-8")
+        n = self._lib.lc_msf_count_event_timeline_records(raw, len(raw))
+        if n < 0:
+            raise ValueError(f"lc_msf_count_event_timeline_records failed: {n}")
+        return int(n)
+
+    def pack_private_0a(self, priv_kvps: bytes, media_payload: bytes) -> bytes:
+        cap = len(priv_kvps) + len(media_payload) + 16
+        out = ctypes.create_string_buffer(cap)
+        n = self._lib.lc_loc_pack_private_0a(
+            priv_kvps, len(priv_kvps), media_payload, len(media_payload), out, cap
+        )
+        if n < 0:
+            raise ValueError(f"lc_loc_pack_private_0a failed: {n}")
+        return out.raw[:n]
+
+    def unpack_private_0a(self, plaintext: bytes) -> tuple[LocMeta, bytes]:
+        m = _LcLocMeta()
+        out = ctypes.create_string_buffer(len(plaintext) + 1)
+        n = self._lib.lc_loc_unpack_private_0a(
+            plaintext, len(plaintext), ctypes.byref(m), out, len(out)
+        )
+        if n < 0:
+            raise ValueError(f"lc_loc_unpack_private_0a failed: {n}")
+        meta = LocMeta(
+            timescale=int(m.timescale),
+            timestamp=int(m.timestamp),
+            is_independent=bool(m.is_independent),
+            temporal_id=int(m.temporal_id),
+            spatial_layer_id=None if m.spatial_layer_id < 0 else int(m.spatial_layer_id),
+            audio_level_dbov=None if m.audio_level_dbov < 0 else int(m.audio_level_dbov),
+            voice_activity=bool(m.voice_activity),
+        )
+        return meta, out.raw[:n]
 
     def secure_objects_seal_once(
         self,

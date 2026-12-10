@@ -50,10 +50,12 @@ pub fn parse_track_namespace(ns_str : String) -> @wire.TrackNamespace? {
 
 ///|
 /// Build compact LOC-05 Object Properties for CLI/SDK publishing.
+/// Pass `audio_level` (RFC 6464 byte: bit 7 = voice activity, bits 0..6 = dBov) to emit `0x0C`.
 pub fn build_loc_properties(
   kind : MediaKind,
   timestamp_us : UInt64,
   is_keyframe : Bool,
+  audio_level? : Byte,
 ) -> Bytes {
   let buf = Buffer(capacity=24)
   let meta_opt = match kind {
@@ -77,7 +79,29 @@ pub fn build_loc_properties(
         _ => None
       }
     }
-    Audio | Data =>
+    Audio =>
+      match audio_level {
+        Some(al) =>
+          Some(
+            @loc.LocFastMeta::build(
+              timescale=1_000_000UL,
+              timestamp=timestamp_us,
+              audio_level=al,
+            ),
+          ) catch {
+            _ => None
+          }
+        None =>
+          Some(
+            @loc.LocFastMeta::build(
+              timescale=1_000_000UL,
+              timestamp=timestamp_us,
+            ),
+          ) catch {
+            _ => None
+          }
+      }
+    Data =>
       Some(
         @loc.LocFastMeta::build(timescale=1_000_000UL, timestamp=timestamp_us),
       ) catch {
@@ -517,6 +541,30 @@ pub fn SFrameMediaAdapter::decrypt_frame(
     wire_bytes,
     self.publisher_uid,
     self.media_kind,
+    group_id,
+    object_id,
+    is_keyframe,
+    now_ms~,
+  )
+}
+
+///|
+/// Decrypt an incoming SFrame payload from a specific remote `(publisher_uid, media_kind)` in a
+/// multi-participant E2EE room without re-deriving the room keyring.
+pub fn SFrameMediaAdapter::decrypt_frame_for(
+  self : SFrameMediaAdapter,
+  wire_bytes : BytesView,
+  publisher_uid : String,
+  media_kind : String,
+  group_id : UInt64,
+  object_id : UInt64,
+  is_keyframe : Bool,
+  now_ms~ : UInt64 = 0UL,
+) -> Bytes raise @sframe.SFrameError {
+  self.keyring.decrypt_frame(
+    wire_bytes,
+    publisher_uid,
+    media_kind,
     group_id,
     object_id,
     is_keyframe,

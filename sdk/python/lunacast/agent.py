@@ -153,10 +153,16 @@ class AgentSession:
                 role = str(tr.get("role", ""))
                 if packaging == "eventtimeline":
                     self._subscribed_keys.add(key)
-                    await self.client.subscribe_event_timeline(ns, name)
+                    try:
+                        await self.client.subscribe_event_timeline(ns, name)
+                    except Exception:
+                        self._subscribed_keys.discard(key)
                 elif role == "audio" or "audio" in name or "mic" in name:
                     self._subscribed_keys.add(key)
-                    await self.client.subscribe_track(ns, name)
+                    try:
+                        await self.client.subscribe_track(ns, name)
+                    except Exception:
+                        self._subscribed_keys.discard(key)
 
     async def _audio_watcher(self) -> None:
         while True:

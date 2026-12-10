@@ -131,12 +131,11 @@ fn WorkerRuntime::maybe_auto_dispatch_room_agent(
   if self.agent_dispatched_rooms.length() >= self.cfg.max_rooms_per_node {
     return
   }
-  self.agent_dispatched_rooms[room_id] = now_ms
-  ignore(
-    self.enqueue_agent_dispatch_event(
+  if self.enqueue_agent_dispatch_event(
       target_url, room_id, uid, "default", "first_participant_join", now_ms,
-    ),
-  )
+    ) {
+    self.agent_dispatched_rooms[room_id] = now_ms
+  }
 }
 
 ///|
@@ -171,6 +170,16 @@ async fn handle_room_agent_dispatch_http(
     }
   }
   let part_uid = json_str_field(body_obj, "participant_uid")
+  if room_id.length() > 128 ||
+    agent_profile.length() > 128 ||
+    part_uid.length() > 128 {
+    conn.send_response(400, "Bad Request", extra_headers=hdrs)
+    conn.write(
+      json_err("room_id/agent_profile/participant_uid exceeds 128 chars"),
+    )
+    conn.end_response()
+    return
+  }
   let target_url = if !override_url.is_empty() {
     override_url
   } else if !rt.cfg.agent_dispatch_webhook.is_empty() {

@@ -76,6 +76,17 @@ test("@lunacast/client: MSF eventtimeline validation & EventTimelineClient dispa
   assert.equal(receivedRecords.length, 1);
   assert.equal(receivedAborts.length, 1);
   assert.equal(receivedAborts[0].code, 0n);
+
+  // dispose() detaches listener chain cleanly without breaking original session handler.
+  tl.dispose();
+  mockSession.onEvent({
+    type: "SubgroupAborted",
+    track: { namespace: ["room", "demo", "bot"], name: "audio" },
+    groupId: 6n,
+    subgroupId: 0n,
+    code: 0n,
+  });
+  assert.equal(receivedAborts.length, 1);
 });
 
 test("@lunacast/client: Wasm-GC module loads in Node and decodes EventTimeline (0x0A) & SubgroupAborted (0x0B)", async () => {

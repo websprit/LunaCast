@@ -86,6 +86,8 @@ class SubgroupStream:
         media_kind: str = "audio",
         timestamp_us: int = 0,
         is_keyframe: bool | None = None,
+        audio_level_dbov: int | None = None,
+        voice_activity: bool | None = None,
         fin: bool = False,
     ) -> None:
         if self.closed:
@@ -93,19 +95,21 @@ class SubgroupStream:
         oid = self.next_object_id
         self.next_object_id += 1
         kf = (oid == 0) if is_keyframe is None else is_keyframe
-        await self._client._request(
-            {
-                "op": "write_subgroup_object",
-                "stream_id": self.stream_id,
-                "group_id": self.group_id,
-                "object_id": oid,
-                "media_kind": media_kind,
-                "timestamp_us": timestamp_us,
-                "is_keyframe": kf,
-                "fin": fin,
-            },
-            payload,
-        )
+        req: dict[str, Any] = {
+            "op": "write_subgroup_object",
+            "stream_id": self.stream_id,
+            "group_id": self.group_id,
+            "object_id": oid,
+            "media_kind": media_kind,
+            "timestamp_us": timestamp_us,
+            "is_keyframe": kf,
+            "fin": fin,
+        }
+        if audio_level_dbov is not None:
+            req["audio_level_dbov"] = int(audio_level_dbov)
+        if voice_activity is not None:
+            req["voice_activity"] = bool(voice_activity)
+        await self._client._request(req, payload)
         if fin:
             self.closed = True
 
@@ -258,8 +262,15 @@ class AsyncMoqtClient:
                     fut.set_exception(ConnectionError("agent-stdio closed"))
             self._pending_acks.clear()
             for q in (self.objects, self.event_timelines, self.subgroup_resets, self.catalogs):
-                if not q.full():
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
                     q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
 
     def _dispatch_event(self, meta: dict[str, Any], payload: bytes) -> None:
         ev = meta.get("ev")
@@ -344,7 +355,10 @@ class AsyncMoqtClient:
             frame = struct.pack(">II", flen, len(jbytes)) + jbytes + payload
             self._proc.stdin.write(frame)
             await self._proc.stdin.drain()
-        return await asyncio.wait_for(fut, timeout=timeout)
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending_acks.pop(seq, None)
 
     async def publish_track(
         self, ns: str, track: str, alias: int, *, event_header: str = ""
@@ -407,20 +421,24 @@ class AsyncMoqtClient:
         media_kind: str = "audio",
         timestamp_us: int = 0,
         is_keyframe: bool | None = None,
+        audio_level_dbov: int | None = None,
+        voice_activity: bool | None = None,
     ) -> None:
         kf = (object_id == 0) if is_keyframe is None else is_keyframe
-        await self._request(
-            {
-                "op": "send_object",
-                "alias": alias,
-                "group_id": group_id,
-                "object_id": object_id,
-                "media_kind": media_kind,
-                "timestamp_us": timestamp_us,
-                "is_keyframe": kf,
-            },
-            payload,
-        )
+        req: dict[str, Any] = {
+            "op": "send_object",
+            "alias": alias,
+            "group_id": group_id,
+            "object_id": object_id,
+            "media_kind": media_kind,
+            "timestamp_us": timestamp_us,
+            "is_keyframe": kf,
+        }
+        if audio_level_dbov is not None:
+            req["audio_level_dbov"] = int(audio_level_dbov)
+        if voice_activity is not None:
+            req["voice_activity"] = bool(voice_activity)
+        await self._request(req, payload)
 
     async def open_subgroup(
         self, alias: int, group_id: int, *, subgroup_id: int = 0, priority: int = 128

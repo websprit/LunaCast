@@ -137,6 +137,7 @@ export declare class EventTimelineClient {
     opts?: { gzip?: boolean },
   ): Promise<boolean>;
   sendBargeIn(trackAlias: bigint | number, reason?: string): Promise<boolean>;
+  dispose(): void;
 }
 
 export declare function validateEventTimelineRecords<T = unknown>(
@@ -180,6 +181,40 @@ export declare function decodePrivateLocPayload(plaintext: Uint8Array): {
   mediaPayload: Uint8Array;
 };
 
+export interface WasmLunaClient {
+  startHandshake(): Uint8Array;
+  publishTrack(nsParts: string[], trackName: string, trackAlias?: bigint): bigint;
+  subscribeTrack(
+    nsParts: string[],
+    trackName: string,
+    opts?: { paused?: boolean; rendezvousMs?: number },
+  ): bigint;
+  subscribeEventTimeline(
+    nsParts: string[],
+    trackName: string,
+    opts?: { paused?: boolean; rendezvousMs?: number },
+  ): bigint;
+  publishEventTimeline(opts: {
+    trackAlias?: bigint;
+    groupId?: bigint;
+    objectId?: bigint;
+    records: EventTimelineRecord[] | string;
+    gzip?: boolean;
+  }): boolean;
+  pollActions(): Array<Record<string, unknown>>;
+  pollEvents(): LunaClientEvent[];
+  clockOffsetUs(): bigint;
+  close(): void;
+}
+
+export interface WasmLunaModule {
+  createClient(opts?: {
+    transport?: "webtransport" | "native";
+    authJwt?: string;
+    targetBufferMs?: number;
+  }): WasmLunaClient;
+}
+
 export declare function loadLunaCastWasm(
   wasmUrl?: string | ArrayBuffer | Uint8Array,
-): Promise<unknown>;
+): Promise<WasmLunaModule>;

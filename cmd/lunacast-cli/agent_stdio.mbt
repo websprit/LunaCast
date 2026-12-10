@@ -138,6 +138,54 @@ fn parse_cmd_media_kind(m : Map[String, Json]) -> @client.MediaKind {
 }
 
 ///|
+fn parse_cmd_audio_level(m : Map[String, Json]) -> Byte? {
+  let has_db = m.contains("audio_level_dbov")
+  let has_vad = m.contains("voice_activity")
+  if !has_db && !has_vad {
+    return None
+  }
+  let dbov = match m.get("audio_level_dbov") {
+    Some(Number(n, ..)) if !n.is_nan() && !n.is_inf() && n >= 0.0 && n <= 127.0 =>
+      n.to_int() & 0x7F
+    _ => 30
+  }
+  let vad_bit = if json_get_bool(m, "voice_activity", false) { 0x80 } else { 0 }
+  Some((vad_bit | dbov).to_byte())
+}
+
+///|
+fn infer_remote_sframe_identity(
+  ns_s : String,
+  tr_s : String,
+  fallback_uid : String,
+  fallback_kind : String,
+) -> (String, String) {
+  let mut uid = fallback_uid
+  if ns_s.has_prefix("room/") {
+    let segs : Array[String] = []
+    for seg in ns_s.split("/") {
+      if seg.length() > 0 {
+        segs.push(seg.to_owned())
+      }
+    }
+    if segs.length() >= 3 {
+      uid = segs[2]
+    }
+  }
+  let low = tr_s.to_lower()
+  let kind = if low.contains("audio") || low.contains("mic") {
+    "audio"
+  } else if low.contains("screen") || low.contains("share") {
+    "screen"
+  } else if low.contains("video") || low.contains("cam") {
+    "video"
+  } else {
+    fallback_kind
+  }
+  (uid, kind)
+}
+
+///|
 async fn run_agent_stdio(opts : CliOpts) -> Unit {
   if opts.addr.is_empty() {
     raise Failure::Failure("--addr <host:port> is required for agent-stdio")
@@ -165,12 +213,14 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
   let catalog_tracks : Map[String, Bool] = Map([])
   let event_tracks : Map[String, Bool] = Map([])
   let mut cur_catalog : @msf.MsfCatalog? = None
+  let mut last_catalog_loc : (UInt64, UInt64)? = None
 
   @async.with_task_group(group => {
-    // Dedicated stdin frame reader coroutine (never wrapped in `with_timeout`).
+    // Dedicated O(N) stdin frame reader coroutine (never wrapped in `with_timeout`).
     group.spawn_bg(no_wait=true, () => {
       let scratch = FixedArray::make(16_384, b'\x00')
-      let mut acc : Bytes = b""
+      let acc_buf = Buffer(capacity=16_384)
+      let mut read_pos = 0
       while true {
         let n = @stdio.stdin.read(scratch, offset=0, max_len=16_384) catch {
           _ => 0
@@ -180,19 +230,18 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
           break
         }
         let chunk = scratch.unsafe_reinterpret_as_bytes()[0:n]
-        let merged = Buffer(capacity=acc.length() + chunk.length())
-        merged.write_bytesview(acc[:])
-        merged.write_bytesview(chunk)
-        let buf_bytes = merged.to_bytes()
-        let mut off = 0
+        acc_buf.write_bytesview(chunk)
+        let buf_bytes = acc_buf.to_bytes()
+        let total_len = buf_bytes.length()
+        let mut off = read_pos
         let mut malformed = false
-        while buf_bytes.length() - off >= 4 {
+        while total_len - off >= 4 {
           let flen = read_u32_be_view(buf_bytes[:], off)
           if flen < 4 || flen > max_agent_stdio_frame_bytes {
             malformed = true
             break
           }
-          if buf_bytes.length() - off < 4 + flen {
+          if total_len - off < 4 + flen {
             break
           }
           let jlen = read_u32_be_view(buf_bytes[:], off + 4)
@@ -214,7 +263,17 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
           ignore(cmd_q.put(None) catch { _ => () })
           break
         }
-        acc = buf_bytes[off:buf_bytes.length()].to_owned()
+        if off == total_len {
+          acc_buf.reset()
+          read_pos = 0
+        } else if off >= 65_536 {
+          let rem = buf_bytes[off:total_len].to_owned()
+          acc_buf.reset()
+          acc_buf.write_bytesview(rem[:])
+          read_pos = 0
+        } else {
+          read_pos = off
+        }
       }
     })
 
@@ -311,19 +370,35 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             let kind = parse_cmd_media_kind(m)
             let ts_us = json_get_u64(m, "timestamp_us", 0UL)
             let is_kf = json_get_bool(m, "is_keyframe", oid == 0UL)
-            let wire_pay = match sframe_opt {
-              Some(sf) => sf.encrypt_frame(bbytes[:], gid, oid, is_kf)
-              None => bbytes
+            let audio_level = parse_cmd_audio_level(m)
+            let enc_res : Result[Bytes, Error] = try {
+              match sframe_opt {
+                Some(sf) => Ok(sf.encrypt_frame(bbytes[:], gid, oid, is_kf))
+                None => Ok(bbytes)
+              }
+            } catch {
+              e => Err(e)
             }
-            let props = @client.build_loc_properties(kind, ts_us, is_kf)
-            cli.send_subgroup_object(
-              track_alias,
-              gid,
-              oid,
-              props[:],
-              wire_pay[:],
-            )
-            emit_stdio_ack(seq, true)
+            match enc_res {
+              Err(e) =>
+                emit_stdio_ack(seq, false, error="sframe encrypt failed: \{e}")
+              Ok(wire_pay) => {
+                let props = @client.build_loc_properties(
+                  kind,
+                  ts_us,
+                  is_kf,
+                  audio_level?,
+                )
+                cli.send_subgroup_object(
+                  track_alias,
+                  gid,
+                  oid,
+                  props[:],
+                  wire_pay[:],
+                )
+                emit_stdio_ack(seq, true)
+              }
+            }
           }
           "open_subgroup" => {
             let track_alias = json_get_u64(m, "alias", 0UL)
@@ -346,23 +421,39 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             let ts_us = json_get_u64(m, "timestamp_us", 0UL)
             let is_kf = json_get_bool(m, "is_keyframe", oid == 0UL)
             let fin = json_get_bool(m, "fin", false)
-            let wire_pay = match sframe_opt {
-              Some(sf) => sf.encrypt_frame(bbytes[:], gid, oid, is_kf)
-              None => bbytes
+            let audio_level = parse_cmd_audio_level(m)
+            let enc_res : Result[Bytes, Error] = try {
+              match sframe_opt {
+                Some(sf) => Ok(sf.encrypt_frame(bbytes[:], gid, oid, is_kf))
+                None => Ok(bbytes)
+              }
+            } catch {
+              e => Err(e)
             }
-            let props = @client.build_loc_properties(kind, ts_us, is_kf)
-            let ok = cli.write_subgroup_object(
-              usid,
-              oid,
-              props[:],
-              wire_pay[:],
-              fin~,
-            )
-            emit_stdio_ack(
-              seq,
-              ok,
-              error=if ok { "" } else { "write_subgroup_object failed" },
-            )
+            match enc_res {
+              Err(e) =>
+                emit_stdio_ack(seq, false, error="sframe encrypt failed: \{e}")
+              Ok(wire_pay) => {
+                let props = @client.build_loc_properties(
+                  kind,
+                  ts_us,
+                  is_kf,
+                  audio_level?,
+                )
+                let ok = cli.write_subgroup_object(
+                  usid,
+                  oid,
+                  props[:],
+                  wire_pay[:],
+                  fin~,
+                )
+                emit_stdio_ack(
+                  seq,
+                  ok,
+                  error=if ok { "" } else { "write_subgroup_object failed" },
+                )
+              }
+            }
           }
           "finish_subgroup" => {
             let usid = json_get_u64(m, "stream_id", 0UL)
@@ -446,18 +537,31 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             })
             is Some(doc) {
             let next_cat_opt : @msf.MsfCatalog? = match doc {
-              @msf.Independent(c) => Some(c)
+              @msf.Independent(c) =>
+                if last_catalog_loc is Some((prev_g, prev_o)) &&
+                  (
+                    obj.group_id < prev_g ||
+                    (obj.group_id == prev_g && obj.object_id <= prev_o)
+                  ) {
+                  None
+                } else {
+                  Some(c)
+                }
               @msf.Delta(d) =>
-                match cur_catalog {
-                  Some(prev) =>
-                    Some(@msf.apply_delta(prev, d, catalog_ns=ns_s)) catch {
-                      _ => None
-                    }
-                  None => None
+                if cur_catalog is Some(prev) &&
+                  last_catalog_loc is Some((prev_g, prev_o)) &&
+                  obj.group_id == prev_g &&
+                  obj.object_id == prev_o + 1UL {
+                  Some(@msf.apply_delta(prev, d, catalog_ns=ns_s)) catch {
+                    _ => None
+                  }
+                } else {
+                  None
                 }
             }
             if next_cat_opt is Some(cat) {
               cur_catalog = Some(cat)
+              last_catalog_loc = Some((obj.group_id, obj.object_id))
               let tracks_j : Array[Json] = []
               for item in cat.tracks() {
                 if item.get_string("packaging") is Some("eventtimeline") &&
@@ -512,10 +616,18 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
           }
           let is_kf = is_object_keyframe(obj)
           let plain_opt : Bytes? = match sframe_opt {
-            Some(sf) =>
+            Some(sf) => {
+              let (rem_uid, rem_kind) = infer_remote_sframe_identity(
+                ns_s,
+                tr_s,
+                opts.sframe_publisher,
+                opts.media_kind.as_str(),
+              )
               Some(
-                sf.decrypt_frame(
+                sf.decrypt_frame_for(
                   obj.payload[:],
+                  rem_uid,
+                  rem_kind,
                   obj.group_id,
                   obj.object_id,
                   is_kf,
@@ -524,6 +636,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
               ) catch {
                 _ => None
               }
+            }
             None => Some(obj.payload)
           }
           if plain_opt is Some(plain) {

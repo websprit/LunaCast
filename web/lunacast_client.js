@@ -368,7 +368,9 @@ export class LunaCastSession {
     this.rxUniFast = new Map();
     this.catalogStreamIds = new Set();
     this.mediaTrackAliases = new Set();
+    this.eventTimelineTrackKeys = new Set();
     this.streamIdToTrack = new Map();
+    this.streamIdToAlias = new Map();
     this.aliasToTrack = new Map();
     this.nextServerUniId = 3n;
     this.qmux = null;
@@ -970,18 +972,40 @@ export class LunaCastSession {
     }
   }
 
+  _cleanupSubStream(streamId) {
+    this.catalogStreamIds.delete(streamId);
+    this.streamIdToTrack.delete(streamId);
+    const al = this.streamIdToAlias.get(streamId);
+    if (al !== undefined) {
+      this.streamIdToAlias.delete(streamId);
+      this.aliasToTrack.delete(al);
+      this.mediaTrackAliases.delete(al);
+    }
+  }
+
   drainEvents() {
     if (this.closed || !this.client) return;
     const events = this.client.pollEvents();
     for (const ev of events) {
-      if (ev.type === "SubscribeAccepted") {
+      if (ev.type === "CatalogUpdated" && Array.isArray(ev.tracks)) {
+        this.eventTimelineTrackKeys.clear();
+        for (const t of ev.tracks) {
+          if (t && t.packaging === "eventtimeline" && t.namespace && t.name) {
+            this.eventTimelineTrackKeys.add(`${t.namespace}/${t.name}`);
+          }
+        }
+      } else if (ev.type === "SubscribeAccepted") {
         const trInfo = this.streamIdToTrack.get(ev.streamId);
+        this.streamIdToAlias.set(ev.streamId, ev.trackAlias);
         if (trInfo) this.aliasToTrack.set(ev.trackAlias, trInfo);
-        if (this.catalogStreamIds.has(ev.streamId)) {
+        const trKey = trInfo ? `${trInfo.namespace.join("/")}/${trInfo.name}` : "";
+        if (this.catalogStreamIds.has(ev.streamId) || (trKey && this.eventTimelineTrackKeys.has(trKey))) {
           this.mediaTrackAliases.delete(ev.trackAlias);
         } else {
           this.mediaTrackAliases.add(ev.trackAlias);
         }
+      } else if (ev.type === "TrackEnded" || ev.type === "RequestRejected") {
+        this._cleanupSubStream(ev.streamId);
       }
       this.onEvent(ev);
     }
@@ -1040,6 +1064,7 @@ export class LunaCastSession {
 
   async unsubscribeTrack(streamId) {
     if (!this.client || this.closed) return false;
+    this._cleanupSubStream(streamId);
     const ok = this.client.unsubscribeTrack(streamId);
     await this.flushActions();
     return ok;
@@ -1135,6 +1160,12 @@ export class LunaCastSession {
     if (this.closed) return;
     this.closed = true;
     this.uniQueue.length = 0;
+    this.streamIdToTrack.clear();
+    this.streamIdToAlias.clear();
+    this.aliasToTrack.clear();
+    this.catalogStreamIds.clear();
+    this.mediaTrackAliases.clear();
+    this.eventTimelineTrackKeys.clear();
     this._notifyUniIdleIfDrained();
     if (this.wt) {
       try { this.wt.close(); } catch {}

@@ -8,7 +8,7 @@ import {
 }
 
 // Values
-pub fn build_loc_properties(MediaKind, UInt64, Bool) -> Bytes
+pub fn build_loc_properties(MediaKind, UInt64, Bool, audio_level? : Byte) -> Bytes
 
 pub fn encode_framed_output(FramingMode, BytesView) -> Bytes
 
@@ -127,6 +127,7 @@ pub struct SFrameMediaAdapter {
 }
 pub fn SFrameMediaAdapter::current_epoch(Self) -> UInt32
 pub fn SFrameMediaAdapter::decrypt_frame(Self, BytesView, UInt64, UInt64, Bool, now_ms? : UInt64) -> Bytes raise @sframe.SFrameError
+pub fn SFrameMediaAdapter::decrypt_frame_for(Self, BytesView, String, String, UInt64, UInt64, Bool, now_ms? : UInt64) -> Bytes raise @sframe.SFrameError
 pub fn SFrameMediaAdapter::encrypt_frame(Self, BytesView, UInt64, UInt64, Bool) -> Bytes raise @sframe.SFrameError
 pub fn SFrameMediaAdapter::fingerprint_hex(Self) -> String
 pub fn SFrameMediaAdapter::from_passphrase(String, String, String, String, epoch? : UInt32, initial_kid? : UInt64) -> Self raise @sframe.SFrameError

@@ -1017,6 +1017,39 @@ async test "Stage 6: agent.dispatch webhook SSRF guard, supervisor passthrough, 
     }
     assert_eq(received.length(), 2)
 
+    // Kick all participants so room empties -> auto-dispatch marker resets and a fresh session re-dispatches!
+    ignore(
+      @http.post(
+        "\{base}/rooms/ai-room/participants/observer/kick",
+        b"{}",
+        headers=auth_hdr,
+      ),
+    )
+    ignore(
+      @http.post(
+        "\{base}/rooms/ai-room/participants/alice/kick",
+        b"{}",
+        headers=auth_hdr,
+      ),
+    )
+    ignore(
+      @http.post(
+        "\{base}/rooms/ai-room/participants/bob/kick",
+        b"{}",
+        headers=auth_hdr,
+      ),
+    )
+    let (r3, _) = @http.post(
+      "\{base}/rooms/ai-room/participants",
+      b"{\"uid\":\"carol\"}",
+      headers=auth_hdr,
+    )
+    assert_eq(r3.code, 200)
+    for _w = 0; _w < 30 && received.length() < 3; _w = _w + 1 {
+      @async.sleep(20)
+    }
+    assert_eq(received.length(), 3)
+
     worker.stop_flag = true
   })
 }

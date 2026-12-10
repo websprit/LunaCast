@@ -126,6 +126,7 @@ fn WorkerRuntime::purge_restarted_sibling_rooms(
         is Some(upd) {
         if self.cfg.worker_slot == b'\x00' {
           self.publish_room_catalog_update(upd, now_ms)
+          self.maybe_reset_room_agent_dispatch(room_id)
           self.enqueue_pending_room_webhooks()
         }
       }

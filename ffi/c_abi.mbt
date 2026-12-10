@@ -446,6 +446,9 @@ pub fn mbt_lc_sframe_keyring_rotate_ratchet(
   let ep = kr.rotate_ratchet(steps~, now_ms~, grace_ms~) catch {
     _ => return -4
   }
+  if ep > 0x7FFF_FFFFU {
+    return -4
+  }
   ep.reinterpret_as_int()
 }
 

@@ -15,6 +15,9 @@ pub(all) struct ReceivedSubgroupReset {
 }
 
 ///|
+let max_client_tx_subgroups : Int32 = 256
+
+///|
 priv struct OpenTxSubgroup {
   writer : @wire.SubgroupWriter
 }
@@ -31,6 +34,20 @@ pub fn MoqtClient::open_subgroup_stream(
   has_properties~ : Bool = true,
   end_of_group~ : Bool = false,
 ) -> UInt64 {
+  if self.tx_subgroups.length() >= max_client_tx_subgroups {
+    let mut oldest_sid : UInt64? = None
+    for entry in self.tx_subgroups {
+      match oldest_sid {
+        None => oldest_sid = Some(entry.0)
+        Some(prev) if entry.0 < prev => oldest_sid = Some(entry.0)
+        _ => ()
+      }
+    }
+    if oldest_sid is Some(evict) {
+      self.tx_subgroups.remove(evict)
+      self.quic.sender.abandon(evict, @wire.reset_cancelled)
+    }
+  }
   let sid = self.quic.open_uni()
   let sg_mode : @wire.SubgroupIdMode = if subgroup_id == 0UL {
     @wire.Zero

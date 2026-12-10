@@ -331,6 +331,8 @@ pub async fn MoqtClient::migrate_udp_socket(self : MoqtClient) -> Int32 {
 pub fn MoqtClient::close(self : MoqtClient) -> Unit {
   if !self.closed {
     self.closed = true
+    self.tx_subgroups.clear()
+    self.partial_rx.clear()
     self.quic.close(0UL, b"", self.clock.now_us(), application=true)
     self.udp.close()
   }
@@ -834,6 +836,10 @@ pub async fn MoqtClient::pump_once(
       @conn.Event::Reset(sid, code) => {
         self.partial_rx.remove(sid)
         self.moqt.on_stream_reset(sid, code~)
+      }
+      @conn.Event::Stopped(sid, _) => {
+        self.tx_subgroups.remove(sid)
+        self.moqt.on_stop_sending(sid)
       }
       @conn.Event::Closed(_) => self.closed = true
       _ => ()

@@ -112,6 +112,12 @@ int main(void) {
       so, 10ULL, 2ULL, imm, sizeof(imm), so_ct, (size_t)so_ct_len, so_dec, sizeof(so_dec));
   assert(so_dec_len == (int32_t)(sizeof(so_pt) - 1));
   assert(memcmp(so_dec, so_pt, sizeof(so_pt) - 1) == 0);
+
+  /* 6. Boundary & safety guards: NULL+nonzero len, >16MiB oversize rejection, buffer-too-small */
+  assert(lc_secure_objects_seal(so, 11ULL, 0ULL, NULL, 4, so_pt, 5, so_ct, sizeof(so_ct)) == LC_ERR_INVALID_ARG);
+  assert(lc_secure_objects_seal(so, 11ULL, 0ULL, imm, sizeof(imm), so_pt, 16777217u, so_ct, sizeof(so_ct)) == LC_ERR_INVALID_ARG);
+  assert(lc_varint_encode(15293ULL, vbuf, 1) == LC_ERR_BUFFER_SMALL);
+
   assert(lc_secure_objects_free(so) == LC_OK);
 
   printf("C_FFI_SMOKE_TEST_OK (%s)\n", lc_version());

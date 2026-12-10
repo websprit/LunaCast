@@ -44,6 +44,14 @@ class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta.audio_level_dbov, 0x14)
         self.assertTrue(meta.voice_activity)
 
+        packed = ffi.pack_private_0a(loc_raw, b"priv-opus-frame")
+        unpacked_meta, unpacked_media = ffi.unpack_private_0a(packed)
+        self.assertEqual(unpacked_media, b"priv-opus-frame")
+        self.assertEqual(unpacked_meta.spatial_layer_id, 2)
+        self.assertEqual(
+            ffi.count_event_timeline_records('[{"T":1,"data":"a"},{"M":2,"data":"b"}]'), 2
+        )
+
         # Cross-language moq-secure-objects golden vector check
         ct = ffi.secure_objects_seal_once(
             CoreFfi.SUITE_AES_128_GCM_SHA256_128,
@@ -168,6 +176,30 @@ class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
                 ev_int = await asyncio.wait_for(human_cli.event_timelines.get(), timeout=3.0)
                 assert ev_int is not None
                 self.assertEqual(ev_int.records[0]["data"]["type"], "agent_interrupted")
+
+                # 3. RFC 6464 Audio VAD auto-barge-in (`voice_activity=True` triggers RESET_STREAM!)
+                sg2 = await agent.begin_tts_utterance("Second turn before human speaks...")
+                await sg2.write_object(b"opus-tts-turn2-0", timestamp_us=60_000)
+                rx_t2 = await asyncio.wait_for(human_cli.objects.get(), timeout=3.0)
+                assert rx_t2 is not None and rx_t2.payload == b"opus-tts-turn2-0"
+                _ev_sp2 = await asyncio.wait_for(human_cli.event_timelines.get(), timeout=3.0)
+
+                await human_cli.send_object(
+                    1,
+                    10,
+                    0,
+                    b"human-speech-opus",
+                    media_kind="audio",
+                    timestamp_us=80_000,
+                    audio_level_dbov=18,
+                    voice_activity=True,
+                )
+                rst2 = await asyncio.wait_for(human_cli.subgroup_resets.get(), timeout=3.0)
+                assert rst2 is not None
+                self.assertEqual(rst2.group_id, 2)
+                self.assertEqual(rst2.code, RESET_CANCELLED)
+                self.assertEqual(agent.barge_in_count, 2)
+                self.assertEqual(barge_reasons[-1], "vad:alice")
 
                 await agent.stop()
         finally:

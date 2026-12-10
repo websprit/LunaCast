@@ -762,6 +762,7 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
     channels: initialChannels === 2 ? 2 : 1,
     nextPlayTime: 0,
     lastGroupId: -1n,
+    lastObjectId: -1n,
     lastTimestampUs: -1n,
     needsRebuild: true,
     closed: false,
@@ -865,6 +866,7 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
 
   slot.resetContinuity = () => {
     slot.lastGroupId = -1n;
+    slot.lastObjectId = -1n;
     slot.lastTimestampUs = -1n;
     slot.curSframeKid = null;
     slot.nextPlayTime = 0;
@@ -889,8 +891,14 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
   slot.decode = (ev) => {
     if (slot.closed || typeof AudioDecoder === "undefined" || ev.payload.length === 0) return;
     const frameKid = ev.sframeKid !== undefined ? ev.sframeKid : null;
-    if (ev.groupId <= slot.lastGroupId) {
-      // A genuine F5 reload rotates a fresh 64-bit SFrame KID; never accept regressed `groupId` under the SAME `KID`!
+    const objId = typeof ev.objectId === "bigint" ? ev.objectId : BigInt(ev.objectId || 0);
+    // Monotonic check on full MOQT Location tuple `(groupId, objectId)` so both per-frame groups
+    // (`(g,0), (g+1,0)`) AND multi-object streaming TTS Subgroups (`(g,0), (g,1), (g,2)...`) decode!
+    const isStaleLoc =
+      ev.groupId < slot.lastGroupId ||
+      (ev.groupId === slot.lastGroupId && objId <= slot.lastObjectId);
+    if (isStaleLoc) {
+      // A genuine F5 reload rotates a fresh 64-bit SFrame KID; never accept regressed location under the SAME `KID`!
       const sameSframeStream =
         frameKid !== null && slot.curSframeKid !== null && frameKid === slot.curSframeKid;
       const restarted =
@@ -902,6 +910,7 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
     }
     slot.curSframeKid = frameKid;
     slot.lastGroupId = ev.groupId;
+    slot.lastObjectId = objId;
     slot.lastTimestampUs = ev.timestampUs;
     if (slot.needsRebuild || !slot.decoder || slot.decoder.state !== "configured") {
       if (!configure()) return;
