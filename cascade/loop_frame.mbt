@@ -80,6 +80,9 @@ pub let loop_op_track_mute : Byte = b'\x14'
 pub let loop_op_room_sync : Byte = b'\x15'
 
 ///|
+pub let loop_op_metrics_snapshot : Byte = b'\x16'
+
+///|
 pub let loop_flag_first_piece : Byte = b'\x01'
 
 ///|

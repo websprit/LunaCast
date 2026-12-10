@@ -225,7 +225,7 @@ fn format_admin_audit_json(
 }
 
 ///|
-/// Emit a structured single-line audit record (`[AUDIT] {...}`).
+/// Emit a structured single-line audit record (`[AUDIT] {...}` in text mode, pure JSON in json mode).
 fn emit_admin_audit(
   action : String,
   actor_hint : String,
@@ -234,10 +234,14 @@ fn emit_admin_audit(
   http_status : Int32,
   sync_state? : GovernanceSyncState,
   detail~ : String = "",
+  format~ : LogFormat = Text,
 ) -> Unit {
   let ts_ms = @async.now()
   let line = format_admin_audit_json(
     action, actor_hint, room_id, target_uid, http_status, sync_state, detail, ts_ms,
   )
-  println("[AUDIT] \{line}")
+  match format {
+    Json => println(line)
+    Text => println("[AUDIT] \{line}")
+  }
 }

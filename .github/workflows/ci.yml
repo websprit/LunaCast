@@ -87,3 +87,26 @@ jobs:
 
       - name: Run Phase 5 4-Worker SIGKILL survival & live QUIC RSS verification
         run: ./scripts/bench_phase5_cluster.sh
+
+  windows-compile-probe:
+    name: Windows Compile Probe (non-blocking)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install MoonBit toolchain
+        shell: pwsh
+        run: |
+          Set-ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
+          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
+          echo "$HOME\.moon\bin" >> $env:GITHUB_PATH
+
+      - name: Probe Native & Wasm-GC compile status on Windows
+        shell: pwsh
+        run: |
+          moon version
+          moon update
+          moon check --target native
+          moon check --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk

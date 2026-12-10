@@ -663,3 +663,25 @@ fn write_u32_be(buf : Buffer, v : Int32) -> Unit {
   buf.write_byte(((u >> 8) & 0xFFU).to_byte())
   buf.write_byte((u & 0xFFU).to_byte())
 }
+
+///|
+/// Monotonic scalar telemetry accumulators held by `RelayEngine` (zero hot-path heap traffic).
+/// Absorbs final `PeerPacer` drop counts on `remove_peer` so Prometheus Counters NEVER decrease.
+priv struct RelayTelemetryTotals {
+  mut cache_hits : UInt64
+  mut cache_misses : UInt64
+  mut exited_pacer_budget : UInt64
+  mut exited_pacer_ttl : UInt64
+  mut exited_pacer_stale : UInt64
+}
+
+///|
+fn RelayTelemetryTotals::new() -> RelayTelemetryTotals {
+  {
+    cache_hits: 0UL,
+    cache_misses: 0UL,
+    exited_pacer_budget: 0UL,
+    exited_pacer_ttl: 0UL,
+    exited_pacer_stale: 0UL,
+  }
+}

@@ -275,6 +275,7 @@ pub struct PeerPacer {
   priv mut l1_dropped_cnt : UInt64
   priv mut l2_resets_cnt : UInt64
   priv mut l2_dropped_cnt : UInt64
+  priv mut ttl_dropped_cnt : UInt64
   priv mut stale_dropped_cnt : UInt64
   priv mut overcap_dropped_cnt : UInt64
 }
@@ -333,9 +334,15 @@ pub fn PeerPacer::new(
     l1_dropped_cnt: 0UL,
     l2_resets_cnt: 0UL,
     l2_dropped_cnt: 0UL,
+    ttl_dropped_cnt: 0UL,
     stale_dropped_cnt: 0UL,
     overcap_dropped_cnt: 0UL,
   }
+}
+
+///|
+pub fn PeerPacer::ttl_dropped(self : PeerPacer) -> UInt64 {
+  self.ttl_dropped_cnt
 }
 
 ///|

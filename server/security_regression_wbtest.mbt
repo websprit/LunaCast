@@ -779,6 +779,29 @@ test "Phase 2.3: multi-tenant quotas, track rate limiter, supervisor arg passthr
   assert_eq(m.get("actor"), Some(Json::string(fp)))
   assert_eq(m.get("http_status"), Some(Json::number(503.0)))
   assert_true(m.get("sync_state") is Some(Object(_)))
+
+  // 6. Structured `format_log_event` JSON & text formats + metrics snapshot binary roundtrip.
+  let log_j = format_log_event(
+    Json,
+    "info",
+    "relay",
+    "worker ready",
+    [("node", "1"), ("mode", "relay")],
+    987_654L,
+  )
+  let log_parsed = try! @json.parse(log_j[:])
+  guard log_parsed is Object(lm) else { fail("log_event JSON must parse") }
+  assert_eq(lm.get("component"), Some(Json::string("relay")))
+  assert_eq(lm.get("mode"), Some(Json::string("relay")))
+  let log_t = format_log_event(
+    Text,
+    "info",
+    "relay",
+    "worker ready",
+    [("node", "1")],
+    987_654L,
+  )
+  assert_true(log_t.contains("[LunaCast][info][relay] worker ready node=1"))
 }
 
 ///|

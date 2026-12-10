@@ -90,7 +90,19 @@ Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --disp
 
 ---
 
-## 6. Reproducing Benchmarks
+## 6. Reproducible Weak-Network Impairment Matrix (`scripts/bench_netem_matrix.sh`)
+
+Using the rootless deterministic `bench/udp_netem_proxy` (`--loss-pct`, `--rtt-ms`, `--jitter-ms`, `--reorder-pct`, `--seed`) fronting `lunacast --server-mode=relay`, `QUICK=1 ./scripts/bench_netem_matrix.sh` produces repeatable end-to-end QUIC + MOQT + RFC 9605 SFrame comparisons on both macOS and unprivileged Linux containers:
+
+| Profile | Subs | Bitrate | SFrame | Delivery | FF P50 (ms) | E2E P50 / P95 / P99 (ms) | Server RSS (KiB) |
+| --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| `clean` (`0%` loss / `0 ms` RTT) | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 9.6 / 4.1 | `11.7 / 19.4 / 20.6` · `7.7 / 14.5 / 15.4` | 7,280 / 7,472 |
+| `loss1_rtt30` (`1%` loss / `30 ms` RTT) | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 37.8 / 38.3 | `42.4 / 49.4 / 49.6` · `41.0 / 94.6 / 96.4` | 6,384 / 6,544 |
+| `loss5_rtt60_reord2` (`5%` loss / `60 ms` RTT / `2%` reorder) | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 73.8 / 69.1 | `69.6 / 81.5 / 86.4` · `79.3 / 2185.7 / 2187.3` | 6,992 / 7,280 |
+
+---
+
+## 7. Reproducing Benchmarks
 
 ```bash
 # 1. Single-core encrypted UDP loopback throughput
@@ -107,4 +119,7 @@ Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --disp
 
 # 5. Measure Wasm-GC SDK binary size
 ./scripts/build_web_wasm.sh
+
+# 6. Reproducible weak-network impairment matrix (add QUICK=1 for fast smoke run)
+QUICK=1 ./scripts/bench_netem_matrix.sh
 ```

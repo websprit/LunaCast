@@ -24,8 +24,12 @@ pub async fn WorkerRuntime::run(
             "--dispatch=ebpf requires Linux kernel CAP_BPF SO_ATTACH_REUSEPORT_EBPF (\{reason}); pass --ebpf-fallback=true to use pure dispatcher",
           )
         } else {
-          println(
-            "[LunaCast] --dispatch=ebpf unavailable (\{reason}); falling back to --dispatch=pure",
+          log_event(
+            self.cfg.log_format,
+            "warn",
+            "dispatch",
+            "ebpf unavailable, falling back to pure dispatcher",
+            fields=[("reason", reason)],
           )
         }
     }
@@ -223,8 +227,10 @@ pub async fn WorkerRuntime::run(
       self.run_l3_mesh_puller(ctx, group, trusted_mesh_certs)
     })
 
-    // Coroutine G: Bounded Asynchronous SFU Webhook Dispatcher (HMAC-SHA256 signed).
-    group.spawn_bg(no_wait=true, () => self.run_webhook_dispatcher())
+    // Coroutine G: Bounded Asynchronous SFU Webhook Dispatcher (skipped in pure Relay mode).
+    if self.cfg.server_mode == Sfu {
+      group.spawn_bg(no_wait=true, () => self.run_webhook_dispatcher())
+    }
 
     // Coroutine F: Authenticated Admin / Observability & Graceful Drain HTTP Server (`--admin-http`).
     // Uses 512 slots while `/ws` caps itself at 256 so `/livez` & `/readyz` probes can NEVER starve!
@@ -441,9 +447,11 @@ pub async fn WorkerRuntime::run(
           self.conns.remove(cid)
           self.sess_refs.remove(cid)
         }
-        self.tick_sfu_controllers(ctx, now_us)
+        if self.cfg.server_mode == Sfu {
+          self.tick_sfu_controllers(ctx, now_us)
+          self.reap_empty_room_catalogs(ctx, now_us)
+        }
         self.reap_idle_cascade_pulls(now_ms)
-        self.reap_empty_room_catalogs(ctx, now_us)
         if self.cert_last_rotate_ms == 0UL ||
           now_ms >= self.cert_last_rotate_ms + 1_000UL {
           self.cert_last_rotate_ms = now_ms

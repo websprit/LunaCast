@@ -107,7 +107,8 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
         "webtransport_h3",
     },
     "bench/wt_echo": {"driver", "webtransport_h3"},
-    "bench/lunacast_bench": {"loc", "moqt/wire", "server", "testkit"},
+    "bench/lunacast_bench": {"loc", "moqt/wire", "server", "sframe", "testkit"},
+    "bench/udp_netem_proxy": {"driver"},
 }
 
 

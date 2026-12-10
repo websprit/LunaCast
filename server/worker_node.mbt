@@ -251,6 +251,13 @@ pub struct WorkerRuntime {
   priv l3_origin_penalty_until_ms : Map[UInt16, UInt64]
   priv admin_limiter : AdminRateLimiter
   priv track_rate_limiter : TrackRateLimiter
+  priv mut cascade_upstream_pulls_total : UInt64
+  priv mut cascade_bytes_total : UInt64
+  priv mut directory_full_resyncs_cached : UInt64
+  priv sub_setup_hist : FixedHistogram8
+  priv first_frame_hist : FixedHistogram8
+  /// Plan B whole-node metrics cache on Worker 0 (`sibling_slot -> WorkerMetricsSnapshot`).
+  priv sibling_metrics : Map[Byte, WorkerMetricsSnapshot]
 }
 
 ///|
@@ -359,6 +366,12 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     l3_origin_penalty_until_ms: Map([]),
     admin_limiter: AdminRateLimiter::new(cfg.admin_rate_limit_rpm),
     track_rate_limiter: TrackRateLimiter::new(cfg.max_publish_ops_per_track),
+    cascade_upstream_pulls_total: 0UL,
+    cascade_bytes_total: 0UL,
+    directory_full_resyncs_cached: 0UL,
+    sub_setup_hist: FixedHistogram8::new(),
+    first_frame_hist: FixedHistogram8::new(),
+    sibling_metrics: Map([]),
   }
 }
 

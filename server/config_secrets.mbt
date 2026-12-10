@@ -273,6 +273,8 @@ pub fn cli_usage_text() -> String {
   "Usage: lunacast [OPTIONS]\n\n" +
   "Core options:\n" +
   "  --role=standalone|worker|router   Server role (default: standalone)\n" +
+  "  --server-mode=sfu|relay           Runtime mode: full SFU or pure MoQ Relay (default: sfu)\n" +
+  "  --log-format=text|json            Control-plane log output format (default: text)\n" +
   "  --dispatch=pure|ebpf              Packet dispatch mode (default: pure)\n" +
   "  --node-id=<1..65535|auto>         Cluster node ID or 'auto' from hostname\n" +
   "  --node-id-from-hostname           Derive node ID from POD_NAME / HOSTNAME\n" +

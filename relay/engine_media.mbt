@@ -562,6 +562,7 @@ pub fn RelayEngine::handle_fetch(
   guard self.find_track(track) is Some(tid) else {
     let upstream = self.find_upstream_publisher(track.track_ns, peer)
     if upstream.is_valid() {
+      self.telemetry.cache_misses += 1UL
       return CacheMiss(track_id=TrackId::invalid(), upstream_peer=upstream)
     }
     return Error(
@@ -577,6 +578,7 @@ pub fn RelayEngine::handle_fetch(
   }
   let has_upstream = hub.publisher_peer.is_valid() && hub.publisher_peer != peer
   if hub.cache.mode() == Disabled && has_upstream {
+    self.telemetry.cache_misses += 1UL
     return CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
   }
   // Validate syntactic range legality before deciding between local cache and upstream FETCH proxy.
@@ -589,6 +591,7 @@ pub fn RelayEngine::handle_fetch(
   }
   if !local_largest.present {
     if has_upstream {
+      self.telemetry.cache_misses += 1UL
       return CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
     }
     return Error(
@@ -605,6 +608,7 @@ pub fn RelayEngine::handle_fetch(
     ) >
     0 {
     if has_upstream {
+      self.telemetry.cache_misses += 1UL
       return CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
     }
     return Error(
@@ -620,6 +624,7 @@ pub fn RelayEngine::handle_fetch(
   match res {
     Ok(n) =>
       if n > 0 {
+        self.telemetry.cache_hits += 1UL
         ServedFromCache(track_id=tid, objects_written=n)
       } else if now_ms > 0UL &&
         hub.cache.max_cache_duration_ms() > 0UL &&
@@ -629,11 +634,14 @@ pub fn RelayEngine::handle_fetch(
           0
         ) {
         // Matched cached objects existed locally but expired past MAX_CACHE_DURATION (§10.3).
+        self.telemetry.cache_hits += 1UL
         ServedFromCache(track_id=tid, objects_written=0)
       } else if has_upstream {
         buf.reset()
+        self.telemetry.cache_misses += 1UL
         CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
       } else {
+        self.telemetry.cache_hits += 1UL
         ServedFromCache(track_id=tid, objects_written=n)
       }
     Err(e) => {

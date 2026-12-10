@@ -296,10 +296,12 @@ LunaCast/
 │   ├── phase2_udp_bench/             # 已完成：Phase 2 单核/双进程 UDP 吞吐压测基准
 │   ├── phase4_relay_bench/           # 已完成：Phase 4 1 推 100 转发延迟、千连接 RSS 与 64 MiB 总闸压测基准
 │   ├── wt_echo/                      # 已完成：Phase 2 WebTransport over HTTP/3 Echo 与 Chrome 实测服务
-│   └── lunacast_bench/               # 已完成：自动化多连接端口迁移与真实 QUIC RSS 压测 Bot
+│   ├── lunacast_bench/               # 已完成：自动化多连接端口迁移、真实 QUIC RSS 与弱网压测 Bot
+│   └── udp_netem_proxy/              # 已完成：跨平台无 root 确定性 UDP 丢包/延迟/抖动/乱序代理
 ├── scripts/
 │   ├── check_package_boundaries.py   # 基于 moon tree 的机器包边界与 Sans-I/O / testkit 隔离守卫
 │   ├── check_deploy_manifests.py     # K8s / systemd / Windows CLI 与环境变量契约校验器
+│   ├── check_protocol_matrix.py      # 协议兼容矩阵 JSON 与正则绑定测试守卫
 │   ├── build_web_wasm.sh             # 构建零宿主导入 Wasm-GC SDK -> web/lunacast_wasm.wasm
 │   ├── e2e_chrome_webtransport.py    # 零第三方依赖 CDP 管道无头 Chrome WebTransport + MOQT-23 E2E 驱动
 │   ├── e2e_chrome_meeting.py         # 局域网 HTTPS 多方 Chrome 会议 E2E（WT <-> WSS、屏幕共享、TLS 热重载）
@@ -307,6 +309,7 @@ LunaCast/
 │   ├── bench_phase2_udp.sh           # 可复现多轮 Phase 2 UDP 吞吐压测脚本
 │   ├── bench_phase4_relay.sh         # 可复现 Phase 4 1 推 100 延迟、OS RSS 与零泄漏长稳压测脚本
 │   ├── bench_phase5_cluster.sh       # 可复现 Phase 5 4-Worker 强杀 + 端口迁移 + 百连接真实 QUIC RSS 压测脚本
+│   ├── bench_netem_matrix.sh         # 可复现弱网损伤矩阵基准（丢包/RTT/乱序 x SFrame 开关）
 │   └── interop_phase5_imquic.sh      # 可复现 meetecho/imquic 跨栈 MOQT draft-23 互操作验证脚本
 └── web/                              # 已完成：零打包 meeting.html + AudioWorklet + index.html（web/lunacast_wasm.wasm）
 ```
@@ -326,3 +329,4 @@ LunaCast/
 | **Phase 5（已完成）** | `cluster` + `cascade` + `server` + `testkit` + `cmd/lunacast` + `bench/lunacast_bench` + `bpf/{cid_reuseport.c,ebpf_attach_check.c}` + `scripts/*` | 1. **零 TOCTOU 纯 MoonBit 多核模式（`--workers=4 --dispatch=pure`）**：子进程自绑 `:0` 并经 `loop_op_worker_ready` 认证汇报、禁绝明文 CLI 密钥（`argv` 与 `.mbti` 零密钥暴露）、16B 全载荷 HMAC-SHA256 代理信封、Prometheus `0.0.4` `/metrics` 指标导出，并在**第 10 组中途 `SIGKILL (-9)` 强杀 Worker 3** 叠加 **18 次 UDP 源端口迁移**下 6/6 存活订阅端 `198` 对象零丢帧；100 条在线 UDP QUIC 会话常驻内存 **`~57 KiB / conn`**（严守 `< 64 KiB`） ✅；<br>2. **双跨栈 MOQT `draft-23` 实测互操作（`meetecho/imquic` C/`picoquic` + 无头 Chrome）**：**Raw QUIC 7/7 + WebTransport 7/7 全绿**，Subgroup/Datagram/WT-QUIC 桥接、4-Worker 推拉流、`TrackStatus(LARGEST_OBJECT)`、跨节点 `SUBSCRIBE_NAMESPACE` 服务发现及 Chrome `wt.draining` + `GOAWAY` 全部通过 ✅；<br>3. **集群目录、零私钥共享 mTLS、分离角色与 eBPF 验证器**：四种适配器（`etcd`、`Redis`、`StaticGossip` 64 槽防重放、`Standalone`）+ 3 节点 Raw QUIC 双向 mTLS 1.3 级联 + 分离 `--role=router`/`worker` + 19 包边界守卫在 Native（**131/131**）与 Wasm-GC（**84/84**）全绿且通过 `--deny-warn` 与 `moon fix` ✅；`bpf/ebpf_attach_check.c` 在 Linux CI 校验 ELF/BTF 结构并在 `CAP_BPF` 主机执行真实 `SO_ATTACH_REUSEPORT_EBPF` 4-Worker 内核分流校验 ✅ |
 | **Phase 6（已完成）** | `sfu` + `sframe` + `wasm_sdk`（`foreign_library` -> `web/lunacast_wasm.wasm`）+ `web/` + `deploy/{k8s,systemd,windows}` + 阶段 A/B 协议补齐、JWT 鉴权、DX/WebSocket `QMUX-v1`、L3 自动回退与房间管理/Webhook | 1. **22 包依赖边界守卫（11 Sans-I/O + 11 Native）**、`check_deploy_manifests.py`（9 个 K8s YAML + systemd + Windows CLI/环境变量/kustomize 契约、动态 `node-id`、禁 `limits.cpu`、禁命令行密钥）、`--deny-warn`、`moon fmt`、`wc -l <= 1,000`、RFC 9605 Appendix C.1/C.2/C.3 官方测试向量及双目标全量单测全绿 ✅；<br>2. 无头 Chrome 三套件 E2E（`scripts/interop_phase2_chrome.sh`）通过 `WebAssembly.instantiateStreaming` 真实实例化约 237 KiB 零导入 `web/lunacast_wasm.wasm`，跑通 WebTransport + 统一控制面 WebSocket `QMUX-v1` 跨传输扇出、Rendezvous 唤醒 MSF 房间目录解析、LOC-05 关键帧闭环与 500 ppm `SlewClock` 调度，并完成 `WorkerRuntime` 100ms 实时接线的 SFU 四大控制器（LOC `ActiveSpeakerObserver`、`DynacastController`、`moonquic` `PeerBandwidthAllocator`、`SimulcastSwitcher`）、JWT + §8.8 Token Alias 状态机、3 节点 L3 自动回退、跨核 `/kick` 断连与数据面真 `/mute` 静音，以及防 SSRF 域分离签名 Webhook ✅ |
 | **Phase 7（已完成）** | `RelayEngine::rebind_subscription_track` 原子跨轨重绑 + MSF `altGroup` 真多流切层 + `lunacast token` 子命令 + 双档位 `web/` + `examples/` | 1. 真多清晰度 MSF `altGroup` Simulcast（`video-180p` + `video-720p`）在干净 IDR 关键帧（`Independent=1`）边界复用原 `tx_alias` 零黑屏无缝切轨，并支持可选 `--auto-room-catalog` 自动目录合成 ✅；<br>2. 内置 `lunacast token` 子命令签发 HS256/EdDSA 房间票据（零命令行密钥、自动授予同房目录只读权限），配套双编码器 Annex-B 浏览器 Simulcast（含合成测试源回退）与实测通过的 `examples/` 套件 ✅ |
+| **演进阶段 1–3（已完成）** | 协议矩阵与四包 Fuzz + SFrame 双槽 Epoch 轮换 + E2EE 隐藏音量头 + LO/LS `hop_path`/成本/fencing + 多租户配额审计 + `--server-mode=relay` + 方案 B 全节点 L2 指标聚合与直方图 + `bench/udp_netem_proxy` | 1. 机器校验 `docs/protocol-matrix.json`（`check_protocol_matrix.py`）、MoonBit <-> WebCrypto 位级同构 Epoch 棘轮与 PCS 轮换、以及 E2EE 默认隐藏 `0x0C` 音量头配本地解密说话人检测均已通过 K8s 4-Worker eBPF 实测 ✅；<br>2. 向后兼容 `LO`/`LS` v2 集群线格式、`Healthy > Draining` + `route_cost` + `hop_path` 防环选路、`node_epoch` fencing、以及 Admin `429` 限流与脱敏 `[AUDIT]` JSON ✅；<br>3. 纯 MoQ `--server-mode=relay` 解耦、单调防倒退 PeerPacer 裁剪 Counter + 全节点 L2 `/metrics` 聚合（完整暴露 `worker_slot="0..N-1"`）、`--log-format=json`、无 root 弱网矩阵 `scripts/bench_netem_matrix.sh` 与 Windows CI 编译探针 ✅ |

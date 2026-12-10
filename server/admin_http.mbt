@@ -103,92 +103,6 @@ async fn drain_bounded_body(reader : &@io.Reader) -> Unit {
 }
 
 ///|
-/// Render worker telemetry in Prometheus Text Exposition Format (`0.0.4`).
-fn render_prometheus_metrics(rt : WorkerRuntime) -> String {
-  let st = rt.relay.stats()
-  let nid = rt.cfg.node_id
-  let slot = rt.cfg.worker_slot.to_int()
-  let labels = "node_id=\"\{nid}\",worker_slot=\"\{slot}\""
-  let drain_val = if rt.draining { 1 } else { 0 }
-  let pulls = rt.active_cascade_pull_count()
-  let sb = StringBuilder(capacity=1536)
-  sb.write_string(
-    "# HELP lunacast_node_draining Whether this worker is draining (1) or healthy (0).\n",
-  )
-  sb.write_string("# TYPE lunacast_node_draining gauge\n")
-  sb.write_string("lunacast_node_draining{\{labels}} \{drain_val}\n")
-  sb.write_string(
-    "# HELP lunacast_active_peers Current connected external MOQT peer sessions on this worker.\n",
-  )
-  sb.write_string("# TYPE lunacast_active_peers gauge\n")
-  let ext_peers = rt.relay.external_peer_count()
-  sb.write_string("lunacast_active_peers{\{labels}} \{ext_peers}\n")
-  sb.write_string(
-    "# HELP lunacast_active_tracks Current active published/pulled tracks on this worker.\n",
-  )
-  sb.write_string("# TYPE lunacast_active_tracks gauge\n")
-  sb.write_string("lunacast_active_tracks{\{labels}} \{st.active_tracks}\n")
-  sb.write_string(
-    "# HELP lunacast_cascade_active_pulls Active outbound L2 loopback + L3 mesh pulls.\n",
-  )
-  sb.write_string("# TYPE lunacast_cascade_active_pulls gauge\n")
-  sb.write_string("lunacast_cascade_active_pulls{\{labels}} \{pulls}\n")
-  sb.write_string(
-    "# HELP lunacast_cache_bytes_used Current group cache memory used in bytes.\n",
-  )
-  sb.write_string("# TYPE lunacast_cache_bytes_used gauge\n")
-  sb.write_string(
-    "lunacast_cache_bytes_used{\{labels}} \{st.cache_bytes_used}\n",
-  )
-  sb.write_string(
-    "# HELP lunacast_cache_cap_bytes Configured worker global cache budget in bytes.\n",
-  )
-  sb.write_string("# TYPE lunacast_cache_cap_bytes gauge\n")
-  sb.write_string("lunacast_cache_cap_bytes{\{labels}} \{st.cache_cap_bytes}\n")
-  sb.write_string(
-    "# HELP lunacast_objects_in_total Total MOQT media objects ingested.\n",
-  )
-  sb.write_string("# TYPE lunacast_objects_in_total counter\n")
-  sb.write_string(
-    "lunacast_objects_in_total{\{labels}} \{st.total_objects_in}\n",
-  )
-  sb.write_string(
-    "# HELP lunacast_bytes_in_total Total MOQT media payload bytes ingested.\n",
-  )
-  sb.write_string("# TYPE lunacast_bytes_in_total counter\n")
-  sb.write_string("lunacast_bytes_in_total{\{labels}} \{st.total_bytes_in}\n")
-  sb.write_string(
-    "# HELP lunacast_objects_fanned_out_total Total MOQT media object deliveries fanned out.\n",
-  )
-  sb.write_string("# TYPE lunacast_objects_fanned_out_total counter\n")
-  sb.write_string(
-    "lunacast_objects_fanned_out_total{\{labels}} \{st.total_objects_fanned_out}\n",
-  )
-  sb.write_string(
-    "# HELP lunacast_upstream_dedup_hits_total Downstream subscriptions served via deduplicated upstream pull.\n",
-  )
-  sb.write_string("# TYPE lunacast_upstream_dedup_hits_total counter\n")
-  sb.write_string(
-    "lunacast_upstream_dedup_hits_total{\{labels}} \{st.upstream_dedup_hits}\n",
-  )
-  sb.write_string(
-    "# HELP lunacast_late_join_replays_total Cached objects replayed on late-join subscriptions.\n",
-  )
-  sb.write_string("# TYPE lunacast_late_join_replays_total counter\n")
-  sb.write_string(
-    "lunacast_late_join_replays_total{\{labels}} \{st.late_join_replays}\n",
-  )
-  sb.write_string(
-    "# HELP lunacast_cache_evicted_groups_total Groups evicted from TrackCache by per-track or global LRU caps.\n",
-  )
-  sb.write_string("# TYPE lunacast_cache_evicted_groups_total counter\n")
-  sb.write_string(
-    "lunacast_cache_evicted_groups_total{\{labels}} \{st.cache_evicted_groups}\n",
-  )
-  sb.to_string()
-}
-
-///|
 fn strip_query_string(path : String) -> String {
   for i = 0; i < path.length(); i = i + 1 {
     if path.code_unit_at(i).to_int() == 63 {
@@ -364,6 +278,13 @@ async fn handle_admin_request(
 
   // Authenticated SFU Room Governance Admin API (`/rooms` & `/rooms/...`).
   if clean_path == "/rooms" || clean_path.has_prefix("/rooms/") {
+    if rt.cfg.server_mode == Relay {
+      drain_bounded_body(body_reader)
+      conn.send_response(404, "Not Found", extra_headers=hdrs)
+      conn.write(json_err("room control plane disabled in relay mode"))
+      conn.end_response()
+      return
+    }
     handle_room_admin_request(
       rt, ctx, clock, req, body_reader, conn, clean_path,
     )
@@ -658,7 +579,8 @@ async fn handle_admin_request(
     ])
     conn.send_response(200, "OK", extra_headers=prom_hdrs)
     if req.meth == Get {
-      conn.write(render_prometheus_metrics(rt))
+      let now_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
+      conn.write(render_prometheus_metrics(rt, now_ms~))
     }
     conn.end_response()
     return
@@ -680,7 +602,15 @@ async fn handle_admin_request(
     }
     let actor_fp = redacted_actor_fingerprint(req.headers)
     if !verify_admin_token(req.headers, rt.cfg.admin_token) {
-      emit_admin_audit("auth_failed", actor_fp, "", "", 401, detail="/drain")
+      emit_admin_audit(
+        "auth_failed",
+        actor_fp,
+        "",
+        "",
+        401,
+        detail="/drain",
+        format=rt.cfg.log_format,
+      )
       conn.send_response(401, "Unauthorized", extra_headers=err_close_headers())
       conn.write(json_err("missing or invalid admin bearer token"))
       conn.end_response()
@@ -704,6 +634,7 @@ async fn handle_admin_request(
         "",
         429,
         detail="/drain",
+        format=rt.cfg.log_format,
       )
       conn.send_response(429, "Too Many Requests", extra_headers=rl_hdrs)
       conn.write(json_err("admin write rate limit exceeded"))
@@ -782,7 +713,15 @@ async fn handle_admin_request(
     rt.broadcast_to_siblings(@cascade.loop_op_drain_goaway, ub[:])
     rt.notify_supervisor_drain(ub[:])
     on_drain_triggered(target_uri)
-    emit_admin_audit("node_drain", actor_fp, "", "", 200, detail=target_uri)
+    emit_admin_audit(
+      "node_drain",
+      actor_fp,
+      "",
+      "",
+      200,
+      detail=target_uri,
+      format=rt.cfg.log_format,
+    )
     let resp : Json = {
       "draining": Json::boolean(true),
       "new_session_uri": Json::string(target_uri),

@@ -63,6 +63,8 @@ pub let loop_op_dir_route_withdraw : Byte
 
 pub let loop_op_drain_goaway : Byte
 
+pub let loop_op_metrics_snapshot : Byte
+
 pub let loop_op_object_slice : Byte
 
 pub let loop_op_ping : Byte

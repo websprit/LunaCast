@@ -222,11 +222,227 @@ async fn run_rss_clients(
 }
 
 ///|
+fn percentile_ms(samples : Array[Double], pct : Int32) -> Double {
+  if samples.is_empty() {
+    return 0.0
+  }
+  let sorted = samples.copy()
+  for i = 1; i < sorted.length(); i = i + 1 {
+    let cur = sorted[i]
+    let mut j = i - 1
+    while j >= 0 && sorted[j] > cur {
+      sorted[j + 1] = sorted[j]
+      j -= 1
+    }
+    sorted[j + 1] = cur
+  }
+  let idx = (sorted.length() - 1) * pct / 100
+  sorted[idx]
+}
+
+///|
+/// Run one reproducible weak-network benchmark cell against `server_ep` (optionally fronted by
+/// `udp_netem_proxy`), measuring first-frame latency, E2E object P50/P95/P99 latency, and delivery
+/// ratio with `sframe_on = 0|1` (RFC 9605 AES-128-GCM).
+async fn run_netem_cell(
+  server_ep : String,
+  cert_der : Bytes,
+  num_subs : Int32,
+  bitrate_mbps : Int32,
+  sframe_on : Bool,
+  num_frames : Int32,
+) -> Unit {
+  let tag = (@async.now() & 0xFFFF_FFFFL).to_string()
+  let track : @wire.FullTrackName = {
+    track_ns: {
+      parts: [
+        b"bench",
+        b"netem",
+        Bytes::from_iter(tag.iter().map(fn(ch) { ch.to_int().to_byte() })),
+      ],
+    },
+    name: if sframe_on {
+      b"video-sframe"
+    } else {
+      b"video"
+    },
+  }
+  let payload_size = if bitrate_mbps >= 10 { 2400 } else { 900 }
+  let raw_payload = Bytes::make(payload_size, b'\x7A')
+  let tx_kr = if sframe_on {
+    Some(
+      @sframe.RoomSFrameKeyring::from_passphrase(
+        "bench-netem", "bench-pass-2026",
+      ),
+    )
+  } else {
+    None
+  }
+  let tx_enc = match tx_kr {
+    Some(kr) => Some(kr.create_stream_encryptor("pub", "video", 101UL))
+    None => None
+  }
+  let rx_krs : Array[@sframe.RoomSFrameKeyring?] = Array(capacity=num_subs)
+  for _i = 0; _i < num_subs; _i = _i + 1 {
+    if sframe_on {
+      rx_krs.push(
+        Some(
+          @sframe.RoomSFrameKeyring::from_passphrase(
+            "bench-netem", "bench-pass-2026",
+          ),
+        ),
+      )
+    } else {
+      rx_krs.push(None)
+    }
+  }
+
+  let pub_cli = @testkit.MoqtNetClient::connect(
+    server_ep,
+    cert_der,
+    high_throughput=true,
+  )
+  if !pub_cli.wait_established(max_steps=400) {
+    abort("netem publisher failed handshake")
+  }
+  ignore(pub_cli.publish_track(track, 0UL))
+  for _i = 0; _i < 120 && pub_cli.pub_ok_count() == 0; _i = _i + 1 {
+    pub_cli.pump_once(wait_ms=10)
+  }
+
+  let subs : Array[@testkit.MoqtNetClient] = Array(capacity=num_subs)
+  let first_frame_ms : Array[Double] = []
+  let sub_saw_first = FixedArray::make(num_subs, false)
+  let sub_t0 = @bench.monotonic_clock_start()
+  for i = 0; i < num_subs; i = i + 1 {
+    let sc = @testkit.MoqtNetClient::connect(
+      server_ep,
+      cert_der,
+      high_throughput=true,
+    )
+    if !sc.wait_established(max_steps=400) {
+      abort("netem subscriber \{i} failed handshake")
+    }
+    ignore(sc.subscribe_track(track))
+    pub_cli.pump_once(wait_ms=2)
+    subs.push(sc)
+  }
+  for _step = 0; _step < 150; _step = _step + 1 {
+    let mut ready = 0
+    for sc in subs {
+      if sc.sub_ok_count() > 0 {
+        ready += 1
+      } else {
+        sc.pump_once(wait_ms=8)
+      }
+    }
+    pub_cli.pump_once(wait_ms=2)
+    if ready == num_subs {
+      break
+    }
+  }
+
+  let send_ts : Map[UInt64, @bench.Timestamp] = Map([])
+  let e2e_samples : Array[Double] = []
+  let mut total_rx = 0
+  let mut auth_errs = 0
+  let t_send_start = @bench.monotonic_clock_start()
+  for f = 1; f <= num_frames; f = f + 1 {
+    let g = f.to_uint64()
+    let props = mk_kf_props(g * 20_000UL)
+    let wire_payload = match tx_enc {
+      Some(enc) => enc.encrypt_frame(raw_payload[:], g, 0UL, true)
+      None => raw_payload
+    }
+    send_ts[g] = @bench.monotonic_clock_start()
+    pub_cli.send_subgroup_object(0UL, g, 0UL, props[:], wire_payload[:])
+    pub_cli.pump_once(wait_ms=4)
+    for i = 0; i < subs.length(); i = i + 1 {
+      subs[i].pump_once(wait_ms=2)
+      for obj in subs[i].take_received_objects() {
+        let (gid, oid, data) = obj
+        if rx_krs[i] is Some(rkr) {
+          let dec_ok = (Some(
+              rkr.decrypt_frame(data[:], "pub", "video", gid, oid, true),
+            ) catch {
+              _ => None
+            })
+            is Some(_)
+          if !dec_ok {
+            auth_errs += 1
+            continue
+          }
+        }
+        total_rx += 1
+        if !sub_saw_first[i] {
+          sub_saw_first[i] = true
+          first_frame_ms.push(@bench.monotonic_clock_end(t_send_start) / 1000.0)
+        }
+        if send_ts.get(gid) is Some(ts0) {
+          e2e_samples.push(@bench.monotonic_clock_end(ts0) / 1000.0)
+        }
+      }
+    }
+  }
+  // Drain tail in-flight objects under delayed/lossy links, exiting early once all arrive.
+  let expected_rx = num_subs * num_frames
+  for _tail = 0; _tail < 120 && total_rx < expected_rx; _tail = _tail + 1 {
+    pub_cli.pump_once(wait_ms=8)
+    for i = 0; i < subs.length(); i = i + 1 {
+      subs[i].pump_once(wait_ms=6)
+      for obj in subs[i].take_received_objects() {
+        let (gid, oid, data) = obj
+        if rx_krs[i] is Some(rkr) {
+          let dec_ok = (Some(
+              rkr.decrypt_frame(data[:], "pub", "video", gid, oid, true),
+            ) catch {
+              _ => None
+            })
+            is Some(_)
+          if !dec_ok {
+            auth_errs += 1
+            continue
+          }
+        }
+        total_rx += 1
+        if !sub_saw_first[i] {
+          sub_saw_first[i] = true
+          first_frame_ms.push(@bench.monotonic_clock_end(t_send_start) / 1000.0)
+        }
+        if send_ts.get(gid) is Some(ts0) {
+          e2e_samples.push(@bench.monotonic_clock_end(ts0) / 1000.0)
+        }
+      }
+    }
+  }
+  let total_elapsed_ms = @bench.monotonic_clock_end(sub_t0) / 1000.0
+  let delivery_pct = if expected_rx > 0 {
+    total_rx.to_double() * 100.0 / expected_rx.to_double()
+  } else {
+    0.0
+  }
+  let ff_p50 = percentile_ms(first_frame_ms, 50)
+  let ff_p95 = percentile_ms(first_frame_ms, 95)
+  let e2e_p50 = percentile_ms(e2e_samples, 50)
+  let e2e_p95 = percentile_ms(e2e_samples, 95)
+  let e2e_p99 = percentile_ms(e2e_samples, 99)
+
+  pub_cli.close()
+  for sc in subs {
+    sc.close()
+  }
+  let sf_str = if sframe_on { "true" } else { "false" }
+  @stdio.stdout.write(
+    "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"elapsed_ms\":\{total_elapsed_ms}}\n",
+  )
+}
+
+///|
 async fn main {
   let args = @env.args()
   if args.length() < 4 {
     println(
-      "Usage: lunacast_bench <e2e-4w|rss-clients> <server_addr> <cert_seed_hex> [count] [hold_ms]",
+      "Usage: lunacast_bench <e2e-4w|rss-clients|netem-cell> <server_addr> <cert_seed_hex> [args...]",
     )
     return
   }
@@ -252,6 +468,16 @@ async fn main {
       600
     }
     run_rss_clients(server_ep, cert.cert_der(), cnt, hold)
+  } else if mode == "netem-cell" {
+    let subs = if args.length() >= 5 { parse_int_arg(args[4][:], 1) } else { 1 }
+    let mbps = if args.length() >= 6 { parse_int_arg(args[5][:], 2) } else { 2 }
+    let sf = args.length() >= 7 && (args[6] == "1" || args[6] == "true")
+    let frames = if args.length() >= 8 {
+      parse_int_arg(args[7][:], 12)
+    } else {
+      12
+    }
+    run_netem_cell(server_ep, cert.cert_der(), subs, mbps, sf, frames)
   } else {
     abort("unknown mode: \{mode}")
   }

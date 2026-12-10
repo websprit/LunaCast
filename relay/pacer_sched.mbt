@@ -15,6 +15,9 @@ fn PeerPacer::reset_video_group(
       self.queued_chunks -= c
       freed += b
       self.l2_dropped_cnt += c.to_uint64()
+      if s.delivery_timeout_ms > 0UL {
+        self.ttl_dropped_cnt += c.to_uint64()
+      }
       if s.header_sent && !s.finished {
         self.pending_resets.push({ stream_id: s.stream_id, code, })
         self.l2_resets_cnt += 1UL

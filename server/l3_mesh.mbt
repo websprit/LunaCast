@@ -220,6 +220,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
 ) -> Unit {
   let mut last_sync_ms = 0UL
   let mut last_gossip_pull_ms = 0UL
+  let mut last_metrics_push_ms = 0UL
   while !self.stop_flag {
     // Replay local published namespaces onto newly registered or restarted L2 siblings!
     while (self.pending_sibling_resync.try_get() catch { _ => None })
@@ -410,6 +411,23 @@ async fn WorkerRuntime::run_directory_sync_loop(
         }
       }
       let deltas = ctx.dir.sync(now_ms~) catch { _ => [] }
+      if self.cfg.worker_slot == b'\x00' {
+        self.directory_full_resyncs_cached = ctx.dir.full_resync_count()
+      } else if last_metrics_push_ms == 0UL ||
+        now_ms - last_metrics_push_ms >= 1_000UL {
+        if self.lookup_sibling_addr(b'\x00') is Some(w0_addr) {
+          last_metrics_push_ms = now_ms
+          let snap_wire = encode_worker_metrics_snapshot(
+            self.capture_local_metrics_snapshot(now_ms),
+          )
+          self.send_l2_ctrl_frame(
+            w0_addr,
+            @cascade.loop_op_metrics_snapshot,
+            self.cfg.worker_slot.to_uint(),
+            snap_wire[:],
+          )
+        }
+      }
       let sync_now_us = ctx.clock.now_us()
       for d in deltas {
         match d {
@@ -710,11 +728,20 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
 
   let rbuf = FixedArray::make(65536, b'\x00')
   let on_sub_ok = fn(
-    _tr : @wire.FullTrackName,
+    tr : @wire.FullTrackName,
     _alias : UInt64,
     _largest : @wire.Location?,
   ) {
-    self.wake_all_rendezvous(ctx, ctx.clock.now_us())
+    let now_us = ctx.clock.now_us()
+    let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+    if self.active_l3_pulls.get(@relay.encode_track_key(tr)) is Some(l3) &&
+      now_ms >= l3.opened_ms {
+      self.sub_setup_hist.observe_ms(
+        sub_setup_bucket_bounds,
+        now_ms - l3.opened_ms,
+      )
+    }
+    self.wake_all_rendezvous(ctx, now_us)
   }
   let on_sub_error = fn(tr : @wire.FullTrackName, code : UInt64, msg : String) {
     self.fail_or_failover_l3_pull(
@@ -728,8 +755,27 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     self.active_l3_pulls.remove(@relay.encode_track_key(tr))
     self.close_sibling_sinks_for_track(tr)
   }
+  let seen_l3_first_frame : Map[Bytes, Bool] = Map([])
   let on_ingested = fn(tr : @wire.FullTrackName, fobj : @relay.FastObjectRef) {
-    self.on_sfu_media_ingested(tr, fobj, ctx.clock.now_us())
+    let now_us = ctx.clock.now_us()
+    self.cascade_bytes_total += fobj.payload.length().to_uint64()
+    if fobj.is_first_piece() {
+      let tk = @relay.encode_track_key(tr)
+      if !seen_l3_first_frame.contains(tk) {
+        if seen_l3_first_frame.length() >= 4096 {
+          seen_l3_first_frame.clear()
+        }
+        seen_l3_first_frame[tk] = true
+        let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+        if self.active_l3_pulls.get(tk) is Some(l3) && now_ms >= l3.opened_ms {
+          self.first_frame_hist.observe_ms(
+            first_frame_bucket_bounds,
+            now_ms - l3.opened_ms,
+          )
+        }
+      }
+    }
+    self.on_sfu_media_ingested(tr, fobj, now_us)
     self.push_to_sibling_sinks(tr, fobj)
   }
   let on_sg_fin = fn(

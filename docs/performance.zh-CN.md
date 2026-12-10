@@ -90,7 +90,19 @@
 
 ---
 
-## 6. 复现全部基准测试
+## 6. 弱网可重复损伤矩阵基准（`scripts/bench_netem_matrix.sh`）
+
+基于跨平台无 root 确定性损伤代理 `bench/udp_netem_proxy`（`--loss-pct`、`--rtt-ms`、`--jitter-ms`、`--reorder-pct`、`--seed`）前置 `lunacast --server-mode=relay`，可在 macOS 与无特权 Linux 容器内 100% 复现弱网 QUIC + MOQT + RFC 9605 SFrame 对照实验（`QUICK=1 ./scripts/bench_netem_matrix.sh` 实测）：
+
+| 损伤档位 | 订阅数 | 码率 | SFrame | 送达率 | 首帧 P50 (ms) | E2E P50 / P95 / P99 (ms) | 服务端 RSS (KiB) |
+| --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| `clean`（`0%` 丢包 / `0 ms` RTT） | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 9.6 / 4.1 | `11.7 / 19.4 / 20.6` · `7.7 / 14.5 / 15.4` | 7,280 / 7,472 |
+| `loss1_rtt30`（`1%` 丢包 / `30 ms` RTT） | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 37.8 / 38.3 | `42.4 / 49.4 / 49.6` · `41.0 / 94.6 / 96.4` | 6,384 / 6,544 |
+| `loss5_rtt60_reord2`（`5%` 丢包 / `60 ms` RTT / `2%` 乱序） | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 73.8 / 69.1 | `69.6 / 81.5 / 86.4` · `79.3 / 2185.7 / 2187.3` | 6,992 / 7,280 |
+
+---
+
+## 7. 复现全部基准测试
 
 ```bash
 # 1. 单核加密 UDP 回环吞吐基准
@@ -107,4 +119,7 @@
 
 # 5. 构建并查看 Wasm-GC SDK 体积
 ./scripts/build_web_wasm.sh
+
+# 6. 可复现弱网损伤矩阵基准（加 QUICK=1 可快速冒烟运行）
+QUICK=1 ./scripts/bench_netem_matrix.sh
 ```

@@ -27,6 +27,20 @@ pub(all) enum DirectoryKind {
 }
 
 ///|
+#derive(Eq, Debug)
+pub(all) enum ServerMode {
+  Sfu
+  Relay
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) enum LogFormat {
+  Text
+  Json
+}
+
+///|
 /// Validated server configuration keeping runtime secrets (`cluster_secret`, `cert_seed`,
 /// `admin_token`, `redis_password`, `auth_jwt_secret`, `webhook_secret`) strictly private.
 pub struct LunaCastConfig {
@@ -98,6 +112,18 @@ pub struct LunaCastConfig {
   priv max_publish_ops_per_track : Int32
   priv max_catalog_bytes : Int32
   priv admin_rate_limit_rpm : Int32
+  priv server_mode : ServerMode
+  priv log_format : LogFormat
+}
+
+///|
+pub fn LunaCastConfig::server_mode(self : LunaCastConfig) -> ServerMode {
+  self.server_mode
+}
+
+///|
+pub fn LunaCastConfig::log_format(self : LunaCastConfig) -> LogFormat {
+  self.log_format
 }
 
 ///|
@@ -395,6 +421,8 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     max_publish_ops_per_track: 0,
     max_catalog_bytes: 262_144,
     admin_rate_limit_rpm: 120,
+    server_mode: Sfu,
+    log_format: Text,
   }
 }
 
@@ -453,6 +481,8 @@ pub fn LunaCastConfig::with_overrides(
   max_publish_ops_per_track? : Int32,
   max_catalog_bytes? : Int32,
   admin_rate_limit_rpm? : Int32,
+  server_mode? : ServerMode,
+  log_format? : LogFormat,
 ) -> LunaCastConfig raise {
   let nid = node_id.unwrap_or(self.node_id)
   if nid == 0 {
@@ -611,6 +641,8 @@ pub fn LunaCastConfig::with_overrides(
     max_publish_ops_per_track: mpo,
     max_catalog_bytes: mcb,
     admin_rate_limit_rpm: arl,
+    server_mode: server_mode.unwrap_or(self.server_mode),
+    log_format: log_format.unwrap_or(self.log_format),
   }
 }
 

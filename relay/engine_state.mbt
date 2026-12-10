@@ -128,6 +128,11 @@ pub(all) struct RelayStats {
   cache_bytes_used : Int64
   cache_cap_bytes : Int64
   cache_evicted_groups : UInt64
+  cache_hits : UInt64
+  cache_misses : UInt64
+  pacer_dropped_budget : UInt64
+  pacer_dropped_ttl : UInt64
+  pacer_dropped_stale_group : UInt64
 }
 
 ///|
@@ -471,6 +476,7 @@ pub struct RelayEngine {
   priv mut upstream_dedup_hits : UInt64
   priv mut late_join_replays : UInt64
   priv mut internal_peer_count : Int32
+  priv telemetry : RelayTelemetryTotals
 }
 
 ///|
@@ -493,11 +499,13 @@ pub fn RelayEngine::new(
     upstream_dedup_hits: 0UL,
     late_join_replays: 0UL,
     internal_peer_count: 0,
+    telemetry: RelayTelemetryTotals::new(),
   }
 }
 
 ///|
 pub fn RelayEngine::stats(self : RelayEngine) -> RelayStats {
+  let (drop_budget, drop_ttl, drop_stale) = self.aggregate_pacer_drops()
   {
     active_peers: self.peers.length(),
     active_tracks: self.tracks.length(),
@@ -509,6 +517,11 @@ pub fn RelayEngine::stats(self : RelayEngine) -> RelayStats {
     cache_bytes_used: self.budget.total_bytes(),
     cache_cap_bytes: self.budget.cap_bytes(),
     cache_evicted_groups: self.budget.evicted_groups(),
+    cache_hits: self.telemetry.cache_hits,
+    cache_misses: self.telemetry.cache_misses,
+    pacer_dropped_budget: drop_budget,
+    pacer_dropped_ttl: drop_ttl,
+    pacer_dropped_stale_group: drop_stale,
   }
 }
 

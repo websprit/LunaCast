@@ -121,6 +121,7 @@ fn WorkerRuntime::handle_sub_miss(
           ignore(self.loop_pulls.release(track, owner_worker=owner_slot))
           return false
         }
+        self.cascade_upstream_pulls_total += 1UL
       }
       return true
     }
@@ -160,6 +161,7 @@ fn WorkerRuntime::handle_sub_miss(
               ignore(self.loop_pulls.release(track, owner_worker=rw))
               return false
             }
+            self.cascade_upstream_pulls_total += 1UL
           }
           return true
         }
@@ -172,6 +174,7 @@ fn WorkerRuntime::handle_sub_miss(
       _ => false
     }
     if put_ok {
+      self.cascade_upstream_pulls_total += 1UL
       self.active_l3_pulls[tkey] = {
         track,
         origin_node: first_node,

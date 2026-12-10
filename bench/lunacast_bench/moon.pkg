@@ -6,6 +6,7 @@ import {
   "websprit/lunacast/loc",
   "websprit/lunacast/moqt/wire",
   "websprit/lunacast/server",
+  "websprit/lunacast/sframe",
   "websprit/lunacast/testkit",
 }
 

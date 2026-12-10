@@ -947,6 +947,7 @@ pub fn RelayEngine::remove_peer(
   if p.is_internal && self.internal_peer_count > 0 {
     self.internal_peer_count -= 1
   }
+  self.absorb_exited_peer_pacer(p)
   ignore(self.peers.remove(peer.key))
   true
 }

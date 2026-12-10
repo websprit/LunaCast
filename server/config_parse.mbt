@@ -213,6 +213,8 @@ pub fn parse_cli_args(
   let mut max_publish_ops_per_track = base.max_publish_ops_per_track
   let mut max_catalog_bytes = base.max_catalog_bytes
   let mut admin_rate_limit_rpm = base.admin_rate_limit_rpm
+  let mut server_mode = base.server_mode
+  let mut log_format = base.log_format
 
   // 1. Ingest configuration & secrets from environment variables (never CLI argv).
   if @env.get_env_var("LUNACAST_NODE_ID") is Some(nid_env) &&
@@ -395,6 +397,20 @@ pub fn parse_cli_args(
     match parse_u32_simple(v[:]) {
       Some(n) if n >= 0 && n <= 100_000 => admin_rate_limit_rpm = n
       _ => return Err("LUNACAST_ADMIN_RATE_LIMIT_RPM must be in 0..100000")
+    }
+  }
+  if @env.get_env_var("LUNACAST_SERVER_MODE") is Some(v) && !v.is_empty() {
+    match v.to_lower() {
+      "sfu" => server_mode = Sfu
+      "relay" => server_mode = Relay
+      _ => return Err("LUNACAST_SERVER_MODE must be 'sfu' or 'relay'")
+    }
+  }
+  if @env.get_env_var("LUNACAST_LOG_FORMAT") is Some(v) && !v.is_empty() {
+    match v.to_lower() {
+      "text" => log_format = Text
+      "json" => log_format = Json
+      _ => return Err("LUNACAST_LOG_FORMAT must be 'text' or 'json'")
     }
   }
 
@@ -662,6 +678,18 @@ pub fn parse_cli_args(
           Some(n) if n >= 0 && n <= 100_000 => admin_rate_limit_rpm = n
           _ => return Err("--admin-rate-limit-rpm must be in 0..100000")
         }
+      "server-mode" =>
+        match val.to_owned().to_lower() {
+          "sfu" => server_mode = Sfu
+          "relay" => server_mode = Relay
+          _ => return Err("--server-mode must be 'sfu' or 'relay'")
+        }
+      "log-format" =>
+        match val.to_owned().to_lower() {
+          "text" => log_format = Text
+          "json" => log_format = Json
+          _ => return Err("--log-format must be 'text' or 'json'")
+        }
       _ => return Err("unknown flag: --\{key}")
     }
   }
@@ -749,6 +777,8 @@ pub fn parse_cli_args(
     max_publish_ops_per_track,
     max_catalog_bytes,
     admin_rate_limit_rpm,
+    server_mode,
+    log_format,
   })
 }
 

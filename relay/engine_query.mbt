@@ -364,3 +364,41 @@ pub fn RelayEngine::rebind_subscription_track(
   }
   true
 }
+
+///|
+fn pacer_drop_breakdown(pacer : PeerPacer) -> (UInt64, UInt64, UInt64) {
+  let st = pacer.stats()
+  let ttl = pacer.ttl_dropped()
+  let l2_non_ttl = if st.l2_dropped > ttl { st.l2_dropped - ttl } else { 0UL }
+  let budget = st.l1_dropped + l2_non_ttl + st.overcap_dropped
+  (budget, ttl, st.stale_dropped)
+}
+
+///|
+/// Absorb a disconnecting peer's final `PeerPacer` drop counters into monotonic worker totals
+/// so exported Prometheus Counters never drop when peers detach.
+fn RelayEngine::absorb_exited_peer_pacer(
+  self : RelayEngine,
+  p : PeerState,
+) -> Unit {
+  let (b, t, s) = pacer_drop_breakdown(p.pacer)
+  self.telemetry.exited_pacer_budget += b
+  self.telemetry.exited_pacer_ttl += t
+  self.telemetry.exited_pacer_stale += s
+}
+
+///|
+fn RelayEngine::aggregate_pacer_drops(
+  self : RelayEngine,
+) -> (UInt64, UInt64, UInt64) {
+  let mut b = self.telemetry.exited_pacer_budget
+  let mut t = self.telemetry.exited_pacer_ttl
+  let mut s = self.telemetry.exited_pacer_stale
+  self.peers.each(fn(_k, p) {
+    let (pb, pt, ps) = pacer_drop_breakdown(p.pacer)
+    b += pb
+    t += pt
+    s += ps
+  })
+  (b, t, s)
+}

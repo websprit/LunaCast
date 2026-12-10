@@ -209,6 +209,7 @@ pub fn PeerPacer::stats(Self) -> PacerStats
 pub fn PeerPacer::stream_in_flight_by_id(Self, UInt64) -> Int32
 pub fn PeerPacer::subscription_active_max_tid(Self, SubKey) -> Byte
 pub fn PeerPacer::subscription_stream_count(Self, SubKey) -> UInt64
+pub fn PeerPacer::ttl_dropped(Self) -> UInt64
 pub fn PeerPacer::update_subscription_priority(Self, SubKey, Byte, UInt64) -> Unit
 
 pub(all) struct RelayConfig {
@@ -303,6 +304,11 @@ pub(all) struct RelayStats {
   cache_bytes_used : Int64
   cache_cap_bytes : Int64
   cache_evicted_groups : UInt64
+  cache_hits : UInt64
+  cache_misses : UInt64
+  pacer_dropped_budget : UInt64
+  pacer_dropped_ttl : UInt64
+  pacer_dropped_stale_group : UInt64
 }
 
 #derive(Eq, @debug.Debug)

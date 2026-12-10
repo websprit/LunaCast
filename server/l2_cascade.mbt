@@ -511,6 +511,10 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           ctx.clock.now_us(),
         )
       }
+    } else if hdr.op == @cascade.loop_op_metrics_snapshot {
+      if peer_is_worker {
+        self.ingest_sibling_metrics_snapshot(peer_slot, body[:], now_ms)
+      }
     } else if hdr.op == @cascade.loop_op_sub_track {
       if !peer_is_worker {
         return
@@ -911,6 +915,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
       let now_us = ctx.clock.now_us()
       let now_ms = (now_us / 1000L).reinterpret_as_uint64()
       if fhdr.op == @cascade.loop_op_object_slice {
+        self.cascade_bytes_total += fpay.length().to_uint64()
         if (Some(
             rx_tracker.decode_to_fast_object(tid, fhdr, fprops, fpay, now_ms),
           ) catch {

@@ -392,7 +392,8 @@ fn WorkerRuntime::on_sfu_track_published(
   now_us : Int64,
   ctx~ : WorkerRunCtx? = None,
 ) -> Unit {
-  if is_system_reserved_namespace(track.track_ns) {
+  if self.cfg.server_mode == Relay ||
+    is_system_reserved_namespace(track.track_ns) {
     return
   }
   if self.is_track_role_muted(track) {
@@ -538,7 +539,8 @@ fn WorkerRuntime::on_sfu_track_unpublished(
   track : @wire.FullTrackName,
   now_ms : UInt64,
 ) -> Unit {
-  if is_system_reserved_namespace(track.track_ns) {
+  if self.cfg.server_mode == Relay ||
+    is_system_reserved_namespace(track.track_ns) {
     return
   }
   if self.is_track_role_muted(track) {
@@ -613,7 +615,9 @@ fn WorkerRuntime::on_sfu_media_ingested(
   fobj : @relay.FastObjectRef,
   now_us : Int64,
 ) -> Unit {
-  if !fobj.is_first_piece() || fobj.status != @wire.obj_status_normal {
+  if self.cfg.server_mode == Relay ||
+    !fobj.is_first_piece() ||
+    fobj.status != @wire.obj_status_normal {
     return
   }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
