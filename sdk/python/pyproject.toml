@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lunacast"
+version = "0.2.0"
+description = "Zero-dependency Python asyncio & ctypes SDK for LunaCast IETF MOQT draft-23, MSF, LOC-05, and SFrame/Secure-Objects AI Agents"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lunacast*"]

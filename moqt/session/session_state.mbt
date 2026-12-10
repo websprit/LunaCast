@@ -76,6 +76,7 @@ pub(all) enum SessionEvent {
     track_alias~ : UInt64,
     group_id~ : UInt64,
     subgroup_id~ : UInt64,
+    code~ : UInt64,
   )
   /// Fetch stream ended with FIN.
   FetchFinished(stream_id~ : UInt64, request_id~ : UInt64)

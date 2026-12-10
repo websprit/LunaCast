@@ -5,12 +5,13 @@
 
 ///|
 fn cli_help() -> String {
-  "Usage: lunacast-cli <publish|subscribe|fetch|probe> [OPTIONS]\n\n" +
+  "Usage: lunacast-cli <publish|subscribe|fetch|probe|agent-stdio> [OPTIONS]\n\n" +
   "Subcommands:\n" +
   "  publish     Publish framed stdin/file stream to a MOQT track (FFmpeg/AI pipe ready)\n" +
   "  subscribe   Subscribe to a MOQT track and write framed frames to stdout/file\n" +
   "  fetch       Fetch cached groups/catalog from a MOQT relay\n" +
-  "  probe       Measure QUIC handshake & MOQT SETUP latency + server implementation\n\n" +
+  "  probe       Measure QUIC handshake & MOQT SETUP latency + server implementation\n" +
+  "  agent-stdio Multiplexed binary Length-Prefixed AI Agent & SDK sidecar loop\n\n" +
   "Common options:\n" +
   "  --addr <ip:port>                Relay UDP endpoint (required)\n" +
   "  --sni <hostname>                TLS SNI hostname (default: localhost)\n" +
@@ -625,6 +626,7 @@ async fn main {
           "publish" => Ok(run_publish(opts))
           "subscribe" => Ok(run_subscribe(opts))
           "fetch" => Ok(run_fetch(opts))
+          "agent-stdio" => Ok(run_agent_stdio(opts))
           _ => Err(Failure::Failure("unknown subcommand: \{subcmd}"))
         }
       } catch {

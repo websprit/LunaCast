@@ -50,6 +50,8 @@ pub fn MoqtClientConfig::new(
 /// Complete reassembled MOQT media/data object received over a Subgroup, Fetch, or Datagram.
 #derive(Eq, Debug)
 pub(all) struct ReceivedObject {
+  track : @wire.FullTrackName?
+  track_alias : UInt64
   group_id : UInt64
   subgroup_id : UInt64
   object_id : UInt64
@@ -59,6 +61,7 @@ pub(all) struct ReceivedObject {
 
 ///|
 priv struct PartialRxObject {
+  track_alias : UInt64
   group_id : UInt64
   subgroup_id : UInt64
   object_id : UInt64
@@ -144,6 +147,8 @@ pub struct MoqtClient {
   priv auth_jwt : Bytes
   priv partial_rx : Map[UInt64, PartialRxObject]
   priv received_objects : Array[ReceivedObject]
+  priv tx_subgroups : Map[UInt64, OpenTxSubgroup]
+  priv subgroup_resets : Array[ReceivedSubgroupReset]
   priv mut next_bidi_sid : UInt64
   priv mut ctrl_sid : UInt64?
   priv mut setup_sent : Bool
@@ -262,6 +267,8 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
     auth_jwt: cfg.auth_jwt,
     partial_rx: Map([]),
     received_objects: [],
+    tx_subgroups: Map([]),
+    subgroup_resets: [],
     next_bidi_sid: 0UL,
     ctrl_sid: None,
     setup_sent: false,
@@ -432,6 +439,8 @@ fn MoqtClient::ingest_chunk(
   }
   if ch.is_first() && ch.is_last() {
     self.received_objects.push({
+      track: self.moqt.rx_track_for_alias(ch.track_alias),
+      track_alias: ch.track_alias,
       group_id: ch.group_id,
       subgroup_id: ch.subgroup_id,
       object_id: ch.object_id,
@@ -448,6 +457,7 @@ fn MoqtClient::ingest_chunk(
     let buf = Buffer(capacity=cap)
     buf.write_bytesview(ch.data)
     self.partial_rx[stream_id] = {
+      track_alias: ch.track_alias,
       group_id: ch.group_id,
       subgroup_id: ch.subgroup_id,
       object_id: ch.object_id,
@@ -465,6 +475,8 @@ fn MoqtClient::ingest_chunk(
     if ch.is_last() {
       self.partial_rx.remove(stream_id)
       self.received_objects.push({
+        track: self.moqt.rx_track_for_alias(part.track_alias),
+        track_alias: part.track_alias,
         group_id: part.group_id,
         subgroup_id: part.subgroup_id,
         object_id: part.object_id,
@@ -819,6 +831,10 @@ pub async fn MoqtClient::pump_once(
         for dg in self.quic.take_datagrams() {
           self.moqt.on_datagram(dg[:], ch => self.ingest_chunk(0UL, ch))
         }
+      @conn.Event::Reset(sid, code) => {
+        self.partial_rx.remove(sid)
+        self.moqt.on_stream_reset(sid, code~)
+      }
       @conn.Event::Closed(_) => self.closed = true
       _ => ()
     }
@@ -905,6 +921,16 @@ pub async fn MoqtClient::pump_once(
           _ => ()
         }
       @session.FetchFinished(..) => self.fetch_finished_count += 1
+      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, code~, ..) =>
+        if self.subgroup_resets.length() < 4_096 {
+          self.subgroup_resets.push({
+            track: self.moqt.rx_track_for_alias(track_alias),
+            track_alias,
+            group_id,
+            subgroup_id,
+            code,
+          })
+        }
       @session.GoawayReceived(new_session_uri~, ..) => {
         let uri = @utf8.decode(new_session_uri[:]) catch { _ => "" }
         self.goaway_uri = Some(uri)

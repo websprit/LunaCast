@@ -598,9 +598,14 @@ async fn WorkerRuntime::run_l3_mesh_server(
             tr_name, @cascade.loop_op_subgroup_fin, gid, sgid, eog,
           )
         },
-        on_subgroup_reset=(tr_name, gid, sgid) => {
+        on_subgroup_reset=(tr_name, gid, sgid, code) => {
           self.broadcast_subgroup_ctl_to_sinks(
-            tr_name, @cascade.loop_op_subgroup_reset, gid, sgid, false,
+            tr_name,
+            @cascade.loop_op_subgroup_reset,
+            gid,
+            sgid,
+            false,
+            reset_code=code,
           )
         },
         find_conn_by_peer=find_conn,

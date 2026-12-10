@@ -206,6 +206,31 @@ async test "Phase 4.1: MoqtClient E2E plaintext, large object reassembly, FETCH,
     }
     assert_true(fetched.length() >= 1)
 
+    // Stage 6.3: Streaming Subgroup `abort_subgroup_stream(code=reset_cancelled)` propagates exact code=0!
+    let sg_sid = pub_cli.open_subgroup_stream(0UL, 99UL)
+    assert_true(
+      pub_cli.write_subgroup_object(sg_sid, 0UL, b""[:], b"tts-chunk-0"[:]),
+    )
+    for _k = 0; _k < 10; _k = _k + 1 {
+      pub_cli.pump_once(wait_ms=5)
+      sub_cli.pump_once(wait_ms=5)
+    }
+    ignore(sub_cli.take_received_objects())
+    assert_true(
+      pub_cli.abort_subgroup_stream(sg_sid, code=@wire.reset_cancelled),
+    )
+    let mut saw_cancelled_rst = false
+    for _k = 0; _k < 30 && !saw_cancelled_rst; _k = _k + 1 {
+      pub_cli.pump_once(wait_ms=5)
+      sub_cli.pump_once(wait_ms=5)
+      for r in sub_cli.take_subgroup_resets() {
+        if r.group_id == 99UL && r.code == @wire.reset_cancelled {
+          saw_cancelled_rst = true
+        }
+      }
+    }
+    assert_true(saw_cancelled_rst)
+
     pub_cli.close()
     sub_cli.close()
     fetch_cli.close()

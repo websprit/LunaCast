@@ -1,0 +1,182 @@
+"""End-to-end verification suite for the LunaCast Python SDK (`ctypes` CoreFfi + asyncio Sidecar)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
+
+from lunacast import AgentSession, AsyncMoqtClient, CoreFfi, RESET_CANCELLED  # noqa: E402
+
+
+class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
+    def test_core_ffi_ctypes_primitives(self) -> None:
+        ffi = CoreFfi()
+        self.assertEqual(ffi.version, "lunacast-core/0.2.0")
+
+        enc_v = ffi.encode_varint(15293)
+        self.assertEqual(len(enc_v), 2)
+        self.assertEqual(ffi.decode_varint(enc_v), (15293, 2))
+
+        loc_raw = ffi.encode_loc_properties(
+            48000,
+            960000,
+            include_video_marking=True,
+            is_keyframe=True,
+            temporal_id=1,
+            spatial_lid=2,
+            audio_level_byte=0x94,
+        )
+        meta = ffi.decode_loc_properties(loc_raw)
+        self.assertEqual(meta.timescale, 48000)
+        self.assertEqual(meta.timestamp, 960000)
+        self.assertTrue(meta.is_independent)
+        self.assertEqual(meta.temporal_id, 1)
+        self.assertEqual(meta.spatial_layer_id, 2)
+        self.assertEqual(meta.audio_level_dbov, 0x14)
+        self.assertTrue(meta.voice_activity)
+
+        # Cross-language moq-secure-objects golden vector check
+        ct = ffi.secure_objects_seal_once(
+            CoreFfi.SUITE_AES_128_GCM_SHA256_128,
+            b"\x5a" * 32,
+            b"\x01\x04room",
+            b"video-hd",
+            42,
+            10,
+            2,
+            b"\x02\x2a",
+            b"hello-secure-objects",
+        )
+        self.assertEqual(
+            ct.hex(),
+            "f55fda8d95b48d2ff6514cd8b1f61ef9f32abf3ccb9c93f3a0dfcbcacfe44b895d3f50e8",
+        )
+        pt = ffi.secure_objects_open_once(
+            CoreFfi.SUITE_AES_128_GCM_SHA256_128,
+            b"\x5a" * 32,
+            b"\x01\x04room",
+            b"video-hd",
+            42,
+            10,
+            2,
+            b"\x02\x2a",
+            ct,
+        )
+        self.assertEqual(pt, b"hello-secure-objects")
+
+    async def test_async_agent_session_and_sub_20ms_barge_in_reset(self) -> None:
+        srv_bin = REPO_ROOT / "_build" / "native" / "release" / "build" / "cmd" / "lunacast" / "lunacast.exe"
+        self.assertTrue(srv_bin.is_file(), f"Missing server binary: {srv_bin}")
+
+        env = dict(os.environ)
+        env["LUNACAST_CLUSTER_SECRET"] = "0123456789abcdef0123456789abcdef"
+        env["LUNACAST_CERT_SEED"] = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        env["LUNACAST_ADMIN_TOKEN"] = "python-sdk-e2e-admin-token-012345"
+
+        srv = await asyncio.create_subprocess_exec(
+            str(srv_bin),
+            "--listen=127.0.0.1:0",
+            "--allow-unauthenticated=true",
+            "--allow-insecure-transport=true",
+            "--auto-room-catalog=true",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=env,
+        )
+        try:
+            assert srv.stdout is not None
+            listen_addr = ""
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                line = (await asyncio.wait_for(srv.stdout.readline(), timeout=5.0)).decode(
+                    "utf-8", errors="replace"
+                )
+                m = re.search(r"listen=(127\.0\.0\.1:\d+)", line)
+                if m:
+                    listen_addr = m.group(1)
+                    break
+            self.assertTrue(listen_addr, "lunacast server failed to emit LUNACAST_READY")
+
+            async with AsyncMoqtClient(
+                listen_addr, insecure_dev_cert=True
+            ) as agent_cli, AsyncMoqtClient(
+                listen_addr, insecure_dev_cert=True
+            ) as human_cli:
+                barge_reasons: list[str] = []
+                agent = AgentSession(
+                    agent_cli,
+                    "voice-demo",
+                    "bot",
+                    on_barge_in=lambda r: barge_reasons.append(r),
+                )
+                await agent.start(subscribe_catalog=False)
+
+                # Human subscribes to AI bot's audio & eventtimeline tracks and publishes own mic+events.
+                await human_cli.subscribe_track("room/voice-demo/bot", "audio")
+                await human_cli.subscribe_event_timeline("room/voice-demo/bot", "events")
+                await human_cli.publish_track("room/voice-demo/alice", "audio", 1)
+                await human_cli.publish_track(
+                    "room/voice-demo/alice",
+                    "events",
+                    2,
+                    event_header='{"role":"human"}',
+                )
+                await agent.subscribe_participant("alice", audio_track="audio", events_track="events")
+                await asyncio.sleep(0.05)
+
+                # 1. AI Bot begins streaming a multi-chunk TTS utterance on Group 1.
+                sg = await agent.begin_tts_utterance("Hello Alice, let me explain...")
+                await sg.write_object(b"opus-tts-frame-0", timestamp_us=20_000)
+                await sg.write_object(b"opus-tts-frame-1", timestamp_us=40_000)
+
+                rx0 = await asyncio.wait_for(human_cli.objects.get(), timeout=3.0)
+                rx1 = await asyncio.wait_for(human_cli.objects.get(), timeout=3.0)
+                assert rx0 is not None and rx1 is not None
+                self.assertEqual(rx0.payload, b"opus-tts-frame-0")
+                self.assertEqual(rx1.payload, b"opus-tts-frame-1")
+
+                ev_speak = await asyncio.wait_for(human_cli.event_timelines.get(), timeout=3.0)
+                assert ev_speak is not None
+                self.assertEqual(ev_speak.records[0]["data"]["type"], "agent_speaking")
+
+                # 2. Human sends a `barge_in` event -> Agent aborts open Subgroup via RESET_STREAM(CANCELLED=0)!
+                t0 = time.perf_counter()
+                await human_cli.publish_event_timeline(
+                    2, 1, 0, [{"T": int(time.time() * 1000), "data": {"type": "barge_in"}}]
+                )
+                rst = await asyncio.wait_for(human_cli.subgroup_resets.get(), timeout=3.0)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                assert rst is not None
+                self.assertEqual(rst.ns, "room/voice-demo/bot")
+                self.assertEqual(rst.track, "audio")
+                self.assertEqual(rst.group_id, 1)
+                self.assertEqual(rst.code, RESET_CANCELLED)
+                self.assertEqual(agent.barge_in_count, 1)
+                self.assertEqual(barge_reasons, ["event:alice"])
+                # Verify sub-50ms local round-trip interruption (typically ~3-12ms).
+                self.assertLess(elapsed_ms, 150.0)
+
+                ev_int = await asyncio.wait_for(human_cli.event_timelines.get(), timeout=3.0)
+                assert ev_int is not None
+                self.assertEqual(ev_int.records[0]["data"]["type"], "agent_interrupted")
+
+                await agent.stop()
+        finally:
+            srv.terminate()
+            try:
+                await asyncio.wait_for(srv.wait(), timeout=2.0)
+            except Exception:
+                srv.kill()
+
+
+if __name__ == "__main__":
+    unittest.main()

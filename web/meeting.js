@@ -870,6 +870,13 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
     slot.nextPlayTime = 0;
   };
 
+  slot.flushBuffer = () => {
+    if (slot.workletNode) {
+      try { slot.workletNode.port.postMessage({ type: "clear" }); } catch {}
+    }
+    slot.nextPlayTime = 0;
+  };
+
   slot.setChannels = (ch) => {
     const norm = ch === 2 ? 2 : 1;
     if (norm !== slot.channels) {
@@ -1072,6 +1079,14 @@ function removeRemoteScreen(uid) {
 // =============================================================================
 
 function classifyTrack(tr) {
+  const pkg = String(tr.packaging || "").toLowerCase();
+  const role = String(tr.role || "").toLowerCase();
+  if (pkg === "eventtimeline" || role === "eventtimeline") {
+    return "eventtimeline";
+  }
+  if (pkg === "mediatimeline" || role === "mediatimeline") {
+    return "mediatimeline";
+  }
   const name = (tr.name || "").toLowerCase();
   if (name.includes("audio") || name.includes("mic")) {
     return "audio";
@@ -1122,7 +1137,8 @@ async function reconcileCatalogTracks(activeSess, tracks) {
     if (!tr || !tr.namespace || !tr.name || tr.namespace === selfNs) continue;
     const uid = parseUidFromNs(tr.namespace);
     const kind = classifyTrack(tr);
-    const vCodec = kind === "audio" ? null : normalizeDecoderCodec(tr.codec, tr.name);
+    if (kind === "mediatimeline") continue;
+    const vCodec = kind === "audio" || kind === "eventtimeline" ? null : normalizeDecoderCodec(tr.codec, tr.name);
     const aChannels = kind === "audio" && String(tr.channelConfig) === "2" ? 2 : 1;
     const sframeEncrypted = isSFrameTrack(tr);
     const trSuite = typeof tr.cipherSuite === "string" ? tr.cipherSuite.trim().toUpperCase() : "";
@@ -1136,16 +1152,17 @@ async function reconcileCatalogTracks(activeSess, tracks) {
       cipherSuite: trSuite,
     });
 
-    // Enforce room E2EE policy at signaling time: never subscribe to cleartext downgrade tracks
-    // when SFrame E2EE is enabled (or encrypted tracks when local E2EE is off), preventing
-    // bandwidth waste and blank screen-share stage hijacking while recording security telemetry.
-    if (sframeEncrypted !== wantEncrypted) {
-      stats.e2eeAuthFailures += 1;
-      continue;
-    }
-    if (wantEncrypted && trSuite && trSuite !== expectedSuite) {
-      stats.e2eeAuthFailures += 1;
-      continue;
+    // Enforce room E2EE policy at signaling time on media tracks: never subscribe to cleartext
+    // downgrade media tracks when SFrame E2EE is enabled (or encrypted tracks when local E2EE is off).
+    if (kind !== "eventtimeline") {
+      if (sframeEncrypted !== wantEncrypted) {
+        stats.e2eeAuthFailures += 1;
+        continue;
+      }
+      if (wantEncrypted && trSuite && trSuite !== expectedSuite) {
+        stats.e2eeAuthFailures += 1;
+        continue;
+      }
     }
 
     if (kind === "video" && tr.altGroup !== undefined && tr.altGroup !== null) {
@@ -1238,7 +1255,7 @@ async function reconcileCatalogTracks(activeSess, tracks) {
     if (d.kind === "screen") {
       const s = getOrCreateRemoteScreen(d.uid, d.codec || H264_CODEC);
       s.videoSlot.resetContinuity();
-    } else {
+    } else if (d.kind === "video" || d.kind === "audio") {
       const p = getOrCreateRemoteParticipant(
         d.uid,
         d.kind === "video" ? d.codec || H264_CODEC : undefined,
@@ -1259,7 +1276,9 @@ async function reconcileCatalogTracks(activeSess, tracks) {
     activeSubs.set(subKey, entry);
     log(`Subscribing ${d.kind}: ${d.uid}/${d.name}`);
     try {
-      const sid = await activeSess.subscribeTrack(d.nsParts, d.name, { rendezvousMs: 5000 });
+      const sid = d.kind === "eventtimeline"
+        ? await activeSess.subscribeEventTimeline(d.nsParts, d.name, { rendezvousMs: 5000 })
+        : await activeSess.subscribeTrack(d.nsParts, d.name, { rendezvousMs: 5000 });
       if (activeSess !== session) return;
       if (activeSubs.get(subKey) === entry) {
         entry.streamId = sid;
@@ -2539,6 +2558,25 @@ async function joinMeeting(overrides = {}) {
           }
         } else if (ev.type === "Goaway") {
           log(`Server GOAWAY received (newUri=${ev.newSessionUri || "-"}, timeoutMs=${ev.timeoutMs})`);
+        } else if (ev.type === "SubgroupAborted") {
+          if (ev.track) {
+            const nsStr = (ev.track.namespace || []).join("/");
+            const uid = parseUidFromNs(nsStr);
+            const p = remoteParticipants.get(uid);
+            if (p && p.audioSlot && typeof p.audioSlot.flushBuffer === "function") {
+              p.audioSlot.flushBuffer();
+            }
+          }
+        } else if (ev.type === "EventTimelineUpdated") {
+          if (ev.track && Array.isArray(ev.records)) {
+            const nsStr = (ev.track.namespace || []).join("/");
+            const uid = parseUidFromNs(nsStr);
+            for (const rec of ev.records) {
+              if (rec && rec.data && typeof rec.data === "object" && rec.data.text) {
+                log(`[${uid}] ${rec.data.text}`);
+              }
+            }
+          }
         } else if (ev.type === "TrackEnded") {
           log(`Track ended sid=${ev.streamId} status=${ev.statusCode}: ${ev.reason}`);
           if (catalogStreamId !== null && ev.streamId === catalogStreamId) {

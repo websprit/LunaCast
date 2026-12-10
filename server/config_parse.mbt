@@ -216,6 +216,7 @@ pub fn parse_cli_args(
   let mut server_mode = base.server_mode
   let mut log_format = base.log_format
   let mut wt_max_sessions = base.wt_max_sessions
+  let mut agent_dispatch_webhook = base.agent_dispatch_webhook
 
   // 1. Ingest configuration & secrets from environment variables (never CLI argv).
   if @env.get_env_var("LUNACAST_NODE_ID") is Some(nid_env) &&
@@ -419,6 +420,14 @@ pub fn parse_cli_args(
       Some(n) if n >= 1 && n <= 16 => wt_max_sessions = n.to_uint64()
       _ => return Err("LUNACAST_WT_MAX_SESSIONS must be in 1..16")
     }
+  }
+  if @env.get_env_var("LUNACAST_AGENT_DISPATCH_WEBHOOK") is Some(v) &&
+    !v.is_empty() {
+    agent_dispatch_webhook = v
+  }
+  if @env.get_env_var("LUNACAST_ALLOW_PRIVATE_WEBHOOKS") is Some(v) &&
+    !v.is_empty() {
+    allow_private_webhooks = v == "true" || v == "1"
   }
 
   // 2. Parse CLI flags (`args[0]` program name skipped when invoked from `@env.args()`).
@@ -702,6 +711,7 @@ pub fn parse_cli_args(
           Some(n) if n >= 1 && n <= 16 => wt_max_sessions = n.to_uint64()
           _ => return Err("--wt-max-sessions must be in 1..16")
         }
+      "agent-dispatch-webhook" => agent_dispatch_webhook = val.to_owned()
       _ => return Err("unknown flag: --\{key}")
     }
   }
@@ -792,6 +802,7 @@ pub fn parse_cli_args(
     server_mode,
     log_format,
     wt_max_sessions,
+    agent_dispatch_webhook,
   })
 }
 

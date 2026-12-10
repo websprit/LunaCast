@@ -221,6 +221,13 @@ fn WorkerRuntime::apply_incoming_room_sync(
       is Some(upd) {
       if self.cfg.worker_slot == b'\x00' {
         self.publish_room_catalog_update(upd, now_ms)
+        self.maybe_auto_dispatch_room_agent(
+          room_id,
+          uid,
+          caps.hidden,
+          caps.recorder,
+          now_ms,
+        )
         self.enqueue_pending_room_webhooks()
         self.notify_local_publish(ctx, upd.catalog_track.track_ns)
         self.wake_all_rendezvous(ctx, now_us)
@@ -237,6 +244,7 @@ fn WorkerRuntime::apply_incoming_room_sync(
       is Some(upd) {
       if self.cfg.worker_slot == b'\x00' {
         self.publish_room_catalog_update(upd, now_ms)
+        self.maybe_reset_room_agent_dispatch(room_id)
         self.enqueue_pending_room_webhooks()
       }
     }

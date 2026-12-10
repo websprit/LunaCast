@@ -73,6 +73,12 @@ pub(all) enum ClientEvent {
     object_id~ : UInt64,
     records~ : Array[@msf.EventRecord],
   )
+  SubgroupAborted(
+    track~ : @wire.FullTrackName,
+    group_id~ : UInt64,
+    subgroup_id~ : UInt64,
+    code~ : UInt64,
+  )
   MediaFrame(DecodedMediaFrame)
   Goaway(new_session_uri~ : Bytes, timeout_ms~ : UInt64)
 }

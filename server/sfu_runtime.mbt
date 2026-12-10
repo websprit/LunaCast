@@ -593,6 +593,13 @@ async fn handle_room_admin_request(
         }
       }
     }
+    rt.maybe_auto_dispatch_room_agent(
+      room_id,
+      uid,
+      caps.hidden,
+      caps.recorder,
+      now_ms,
+    )
     rt.enqueue_pending_room_webhooks()
     conn.send_response(200, "OK", extra_headers=hdrs)
     conn.write(
@@ -951,6 +958,23 @@ async fn handle_room_admin_request(
         }
     }
     conn.end_response()
+    return
+  }
+
+  // `POST /rooms/<id>/agents/dispatch`
+  if segs.length() == 4 &&
+    segs[0] == "rooms" &&
+    segs[2] == "agents" &&
+    segs[3] == "dispatch" {
+    handle_room_agent_dispatch_http(
+      rt,
+      conn,
+      hdrs,
+      actor_fp,
+      segs[1],
+      body_obj,
+      now_ms,
+    )
     return
   }
 

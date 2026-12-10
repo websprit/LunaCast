@@ -768,6 +768,13 @@ pub fn lunacast_client_poll_events(handle : Int32) -> Int32 {
         write_u32_le(buf, jb.length())
         buf.write_bytesview(jb[:])
       }
+      SubgroupAborted(track~, group_id~, subgroup_id~, code~) => {
+        buf.write_byte(b'\x0B')
+        encode_track_name_le(buf, track)
+        write_u64_le(buf, group_id)
+        write_u64_le(buf, subgroup_id)
+        write_u64_le(buf, code)
+      }
       MediaFrame(f) => {
         buf.write_byte(b'\x06')
         encode_track_name_le(buf, f.track)

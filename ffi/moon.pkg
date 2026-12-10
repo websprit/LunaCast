@@ -1,0 +1,15 @@
+import {
+  "moonbitlang/core/encoding/utf8",
+  "websprit/lunacast/loc",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/msf",
+  "websprit/lunacast/sframe",
+}
+
+supported_targets = "native"
+
+options(
+  "native-stub": [ "c_bridge.c" ],
+)
+
+pkgtype(kind: "foreign_library")

@@ -827,17 +827,22 @@ async fn dispatch_ws_moqt_events(
           )
         }
       }
-      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, ..) => {
+      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, code~, ..) => {
         rt.relay.on_upstream_stream_reset(
           wp.peer_id,
           track_alias,
           group_id,
           subgroup_id,
-          code=@wire.reset_delivery_timeout,
+          code~,
         )
         if moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
           rt.broadcast_subgroup_ctl_to_sinks(
-            tr_name, @cascade.loop_op_subgroup_reset, group_id, subgroup_id, false,
+            tr_name,
+            @cascade.loop_op_subgroup_reset,
+            group_id,
+            subgroup_id,
+            false,
+            reset_code=code,
           )
         }
       }

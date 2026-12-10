@@ -231,6 +231,34 @@ function decodeEventsTLV(u8) {
       const reqKf = u8[off++] !== 0;
       const paused = pByte === 0xff ? null : pByte !== 0;
       events.push({ type: "PublisherUpdateRequested", streamId, paused, requestKeyframe: reqKf });
+    } else if (tag === 10) {
+      const trParsed = decodeTrackNameLE(u8, off);
+      if (!trParsed) break;
+      const { track, nextOff } = trParsed;
+      off = nextOff;
+      if (off + 20 > u8.length) break;
+      const groupId = readU64LE(u8, off); off += 8;
+      const objectId = readU64LE(u8, off); off += 8;
+      const len = readU32LE(u8, off); off += 4;
+      if (off + len > u8.length) break;
+      const jsonText = td.decode(u8.subarray(off, off + len)); off += len;
+      events.push({
+        type: "EventTimelineUpdated",
+        track,
+        groupId,
+        objectId,
+        records: JSON.parse(jsonText),
+      });
+    } else if (tag === 11) {
+      const trParsed = decodeTrackNameLE(u8, off);
+      if (!trParsed) break;
+      const { track, nextOff } = trParsed;
+      off = nextOff;
+      if (off + 24 > u8.length) break;
+      const groupId = readU64LE(u8, off); off += 8;
+      const subgroupId = readU64LE(u8, off); off += 8;
+      const code = readU64LE(u8, off); off += 8;
+      events.push({ type: "SubgroupAborted", track, groupId, subgroupId, code });
     } else {
       break;
     }
@@ -339,6 +367,39 @@ export class WasmLunaClient {
     const sid = this.mod.e.lunacast_client_subscribe_room_catalog(this.handle);
     if (sid < 0n) throw new Error("lunacast_client_subscribe_room_catalog rejected");
     return sid;
+  }
+
+  subscribeEventTimeline(nsParts, trackName, { paused = false, rendezvousMs = 3000 } = {}) {
+    this._ensureOpen();
+    this.mod.stageIn(encodeTrackNameLE(nsParts, trackName));
+    if (typeof this.mod.e.lunacast_client_subscribe_event_timeline !== "function") {
+      return this.subscribeTrack(nsParts, trackName, { paused, rendezvousMs });
+    }
+    const sid = this.mod.e.lunacast_client_subscribe_event_timeline(
+      this.handle,
+      paused ? 1 : 0,
+      rendezvousMs | 0,
+    );
+    if (sid < 0n) throw new Error("lunacast_client_subscribe_event_timeline rejected");
+    return sid;
+  }
+
+  publishEventTimeline({ trackAlias = 0n, groupId = 0n, objectId = 0n, records = [], gzip = false }) {
+    this._ensureOpen();
+    if (typeof this.mod.e.lunacast_client_publish_event_timeline !== "function") {
+      throw new Error("Wasm module missing lunacast_client_publish_event_timeline");
+    }
+    const jsonBytes = typeof records === "string" ? te.encode(records) : te.encode(JSON.stringify(records));
+    this.mod.stageIn(jsonBytes);
+    const ok = this.mod.e.lunacast_client_publish_event_timeline(
+      this.handle,
+      toI64BigInt(trackAlias, true),
+      toI64BigInt(groupId, true),
+      toI64BigInt(objectId, true),
+      gzip ? 1 : 0,
+    );
+    if (ok !== 1) throw new Error("lunacast_client_publish_event_timeline rejected");
+    return true;
   }
 
   unpublishTrack(streamId) {
@@ -562,6 +623,13 @@ const moduleCache = new Map();
  * Caches compiled `WasmLunaModule` promises keyed by `wasmUrl`.
  */
 export async function loadLunaCastWasm(wasmUrl = "./lunacast_wasm.wasm") {
+  if (wasmUrl instanceof ArrayBuffer || ArrayBuffer.isView(wasmUrl)) {
+    const bytes = wasmUrl instanceof ArrayBuffer
+      ? wasmUrl
+      : new Uint8Array(wasmUrl.buffer, wasmUrl.byteOffset, wasmUrl.byteLength);
+    const result = await WebAssembly.instantiate(bytes, {});
+    return new WasmLunaModule(result.instance.exports);
+  }
   let promise = moduleCache.get(wasmUrl);
   if (!promise) {
     promise = (async () => {

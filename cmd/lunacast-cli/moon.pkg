@@ -1,6 +1,7 @@
 import {
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/env",
+  "moonbitlang/core/json",
   "moonbitlang/async",
   "moonbitlang/async/fs",
   "moonbitlang/async/signal",
@@ -8,6 +9,7 @@ import {
   "websprit/lunacast/client",
   "websprit/lunacast/loc",
   "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/msf",
 }
 
 pkgtype(kind: "executable")

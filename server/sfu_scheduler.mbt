@@ -473,6 +473,13 @@ fn WorkerRuntime::on_sfu_track_published(
           is Some(upd) {
           if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
             self.publish_room_catalog_update(upd, now_ms)
+            self.maybe_auto_dispatch_room_agent(
+              room_id,
+              uid,
+              caps.hidden,
+              caps.recorder,
+              now_ms,
+            )
             self.enqueue_pending_room_webhooks()
             if ctx is Some(c) {
               self.notify_local_publish(c, upd.catalog_track.track_ns)

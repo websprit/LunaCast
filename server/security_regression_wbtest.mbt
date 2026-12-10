@@ -891,3 +891,132 @@ test "Stage 5: --wt-max-sessions bounds check and supervisor worker passthrough"
   append_worker_tail_args(ok_cfg, 1, "127.0.0.1:4433", tail)
   assert_true(tail.contains("--wt-max-sessions=4"))
 }
+
+///|
+async test "Stage 6: agent.dispatch webhook SSRF guard, supervisor passthrough, auto-dispatch, and HMAC-signed POST /rooms/<id>/agents/dispatch" {
+  // 1. SSRF guard MUST reject loopback/IMDS agent_dispatch_webhook when allow_private_webhooks=false.
+  let ssrf_cfg = LunaCastConfig::default().with_overrides(
+    allow_unauthenticated=true,
+    agent_dispatch_webhook="http://169.254.169.254/latest/meta-data",
+  )
+  assert_true(ssrf_cfg.validate_runtime_security() is Err(_))
+
+  let pub_cfg = LunaCastConfig::default().with_overrides(
+    allow_unauthenticated=true,
+    allow_private_webhooks=true,
+    agent_dispatch_webhook="http://127.0.0.1:9999/dispatch",
+  )
+  assert_true(pub_cfg.validate_runtime_security() is Ok(_))
+  let tail : Array[String] = []
+  append_worker_tail_args(pub_cfg, 1, "127.0.0.1:4433", tail)
+  assert_true(
+    tail.contains("--agent-dispatch-webhook=http://127.0.0.1:9999/dispatch"),
+  )
+  assert_true(tail.contains("--allow-private-webhooks=true"))
+
+  // 2. Live WorkerRuntime auto-dispatch + explicit POST /rooms/<id>/agents/dispatch + SSRF override block!
+  let hook_srv = @http.Server(
+    @socket.Addr::parse("127.0.0.1:0"),
+    reuse_addr=true,
+  )
+  let hook_url = "http://\{hook_srv.addr}/agent-hook"
+  let received : Array[(String, String)] = []
+  defer hook_srv.close()
+
+  let admin_tok = "stage6-agent-dispatch-admin-token"
+  let wh_secret = b"stage6-agent-webhook-hmac-secret!"
+  let cfg_live = LunaCastConfig::default().with_overrides(
+    listen_udp="127.0.0.1:0",
+    loop_listen_tcp="127.0.0.1:0",
+    admin_http="127.0.0.1:0",
+    admin_token=admin_tok,
+    allow_unauthenticated=true,
+    allow_private_webhooks=true,
+    webhook_secret=wh_secret,
+    agent_dispatch_webhook=hook_url,
+  )
+  let worker = WorkerRuntime::new(cfg_live)
+  let ready_q : @async.Queue[WorkerReadyInfo] = @async.Queue(kind=Blocking(1))
+
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => {
+      hook_srv.run_forever(
+        (req, body_reader, conn) => {
+          let sig = req.headers
+            .get(@http.CaseInsensitiveString("x-lunacast-signature"))
+            .unwrap_or("")
+          let raw = body_reader.read_all().text()
+          received.push((sig, raw))
+          conn.send_response(200, "OK")
+          conn.end_response()
+        },
+        allow_failure=true,
+      )
+    })
+    group.spawn_bg(no_wait=true, () => {
+      worker.run(on_ready=info => {
+        ignore(ready_q.try_put(info) catch { _ => false })
+      })
+    })
+    let info = ready_q.get()
+    let base = "http://\{info.admin_addr.unwrap()}"
+    let auth_hdr : Map[@http.CaseInsensitiveString, String] = Map([
+      (@http.CaseInsensitiveString("Authorization"), "Bearer \{admin_tok}"),
+      (@http.CaseInsensitiveString("Content-Type"), "application/json"),
+    ])
+
+    // Hidden participant joining MUST NOT trigger auto-dispatch.
+    let (rh, _) = @http.post(
+      "\{base}/rooms/ai-room/participants",
+      b"{\"uid\":\"observer\",\"hidden\":true}",
+      headers=auth_hdr,
+    )
+    assert_eq(rh.code, 200)
+    @async.sleep(80)
+    assert_eq(received.length(), 0)
+
+    // First visible human `alice` joining MUST trigger exactly ONE signed `agent.dispatch` webhook!
+    let (r1, _) = @http.post(
+      "\{base}/rooms/ai-room/participants",
+      b"{\"uid\":\"alice\"}",
+      headers=auth_hdr,
+    )
+    assert_eq(r1.code, 200)
+    // Second human `bob` joining the same active room MUST NOT duplicate auto-dispatch.
+    let (r2, _) = @http.post(
+      "\{base}/rooms/ai-room/participants",
+      b"{\"uid\":\"bob\"}",
+      headers=auth_hdr,
+    )
+    assert_eq(r2.code, 200)
+    for _w = 0; _w < 30 && received.is_empty(); _w = _w + 1 {
+      @async.sleep(20)
+    }
+    assert_eq(received.length(), 1)
+    let (sig0, body0) = received[0]
+    let expected_mac = @hmac.mac(
+      wh_secret[:],
+      @cluster.string_to_utf8_bytes(body0)[:],
+      () => @sha2.Hasher::new(kind=@sha2.Sha256),
+    )
+    let expected_hex = encode_hex_bytes(expected_mac[:])
+    assert_true(sig0.has_suffix(expected_hex))
+    assert_true(body0.contains("\"agent.dispatch\""))
+    assert_true(body0.contains("lunacast/v1/room/ai-room/catalog"))
+
+    // Explicit `POST /rooms/ai-room/agents/dispatch` returns 202 Accepted and delivers webhook #2!
+    let (rd, bd) = @http.post(
+      "\{base}/rooms/ai-room/agents/dispatch",
+      b"{\"agent_profile\":\"summarizer-v2\"}",
+      headers=auth_hdr,
+    )
+    assert_eq(rd.code, 202)
+    assert_true(bd.text().contains("\"summarizer-v2\""))
+    for _w = 0; _w < 30 && received.length() < 2; _w = _w + 1 {
+      @async.sleep(20)
+    }
+    assert_eq(received.length(), 2)
+
+    worker.stop_flag = true
+  })
+}

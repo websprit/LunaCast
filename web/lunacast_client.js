@@ -368,6 +368,8 @@ export class LunaCastSession {
     this.rxUniFast = new Map();
     this.catalogStreamIds = new Set();
     this.mediaTrackAliases = new Set();
+    this.streamIdToTrack = new Map();
+    this.aliasToTrack = new Map();
     this.nextServerUniId = 3n;
     this.qmux = null;
     this.actionChain = Promise.resolve();
@@ -676,12 +678,25 @@ export class LunaCastSession {
           this._handleUniChunk(streamId, value, false);
         }
       } catch (err) {
+        const fastSt = this.rxUniFast.get(streamId);
         this.rxUniFast.delete(streamId);
         if (!this.closed && this.client) {
           const resetCode = err && typeof err.streamErrorCode === "number" ? BigInt(err.streamErrorCode >>> 0) : 0n;
-          this.client.onStreamReset(streamId, resetCode);
-          this.drainEvents();
-          this.flushActions().catch(() => {});
+          if (fastSt && typeof fastSt === "object" && fastSt.parsed) {
+            const tr = this.aliasToTrack.get(fastSt.trackAlias) || null;
+            this.onEvent({
+              type: "SubgroupAborted",
+              track: tr,
+              trackAlias: fastSt.trackAlias,
+              groupId: fastSt.groupId,
+              subgroupId: fastSt.subgroupId,
+              code: resetCode,
+            });
+          } else {
+            this.client.onStreamReset(streamId, resetCode);
+            this.drainEvents();
+            this.flushActions().catch(() => {});
+          }
         }
       } finally {
         this.wtUniReaders.delete(streamId);
@@ -746,8 +761,21 @@ export class LunaCastSession {
       this.flushActions().catch(() => {});
     };
     qmux.onStreamReset = (sid, code) => {
+      const fastSt = this.rxUniFast.get(sid);
       this.rxUniFast.delete(sid);
       if (this.closed || !this.client) return;
+      if (fastSt && typeof fastSt === "object" && fastSt.parsed) {
+        const tr = this.aliasToTrack.get(fastSt.trackAlias) || null;
+        this.onEvent({
+          type: "SubgroupAborted",
+          track: tr,
+          trackAlias: fastSt.trackAlias,
+          groupId: fastSt.groupId,
+          subgroupId: fastSt.subgroupId,
+          code,
+        });
+        return;
+      }
       this.client.onStreamReset(sid, code);
       this.drainEvents();
       this.flushActions().catch(() => {});
@@ -947,6 +975,8 @@ export class LunaCastSession {
     const events = this.client.pollEvents();
     for (const ev of events) {
       if (ev.type === "SubscribeAccepted") {
+        const trInfo = this.streamIdToTrack.get(ev.streamId);
+        if (trInfo) this.aliasToTrack.set(ev.trackAlias, trInfo);
         if (this.catalogStreamIds.has(ev.streamId)) {
           this.mediaTrackAliases.delete(ev.trackAlias);
         } else {
@@ -965,8 +995,28 @@ export class LunaCastSession {
 
   async subscribeTrack(nsParts, trackName, opts = {}) {
     const sid = this.client.subscribeTrack(nsParts, trackName, opts);
+    if (sid !== null && sid !== undefined) {
+      this.streamIdToTrack.set(sid, { namespace: [...nsParts], name: trackName });
+    }
     await this.flushActions();
     return sid;
+  }
+
+  async subscribeEventTimeline(nsParts, trackName, opts = {}) {
+    const sid = this.client.subscribeEventTimeline(nsParts, trackName, opts);
+    if (sid !== null && sid !== undefined) {
+      this.catalogStreamIds.add(sid);
+      this.streamIdToTrack.set(sid, { namespace: [...nsParts], name: trackName });
+    }
+    await this.flushActions();
+    return sid;
+  }
+
+  async publishEventTimeline(opts) {
+    if (!this.client || this.closed) return false;
+    this.client.publishEventTimeline(opts);
+    await this.flushActions();
+    return true;
   }
 
   async subscribeRoomCatalog(roomId) {

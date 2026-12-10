@@ -853,7 +853,8 @@ async fn handle_ws_qmux_session_core(
               } else {
                 moqt.on_bidi_stream_data(stream_id, data[:], fin)
               }
-            ResetStream(stream_id~, ..) => moqt.on_stream_reset(stream_id)
+            ResetStream(stream_id~, code~) =>
+              moqt.on_stream_reset(stream_id, code~)
             StopSending(stream_id~, ..) => moqt.on_stop_sending(stream_id)
             Datagram(data~) => moqt.on_datagram(data[:], on_chunk)
             Close(..) => closed = true

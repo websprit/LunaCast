@@ -1,0 +1,28 @@
+{
+  "name": "@lunacast/client",
+  "version": "0.2.0",
+  "description": "Standard Browser & Node ESM/TypeScript SDK for LunaCast IETF MOQT draft-23, MSF draft-02 EventTimeline, LOC-05, and SFrame/Secure-Objects E2EE",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.js"
+    },
+    "./timeline": {
+      "import": "./src/event_timeline.js"
+    },
+    "./e2ee": {
+      "import": "../../web/e2ee_crypto.js"
+    }
+  },
+  "files": [
+    "src/",
+    "types/"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "Apache-2.0"
+}

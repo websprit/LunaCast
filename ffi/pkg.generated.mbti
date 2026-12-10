@@ -1,0 +1,63 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "websprit/lunacast/ffi"
+
+// Values
+pub fn mbt_lc_loc_decode_properties() -> Int32
+
+pub fn mbt_lc_loc_encode_properties(UInt64, UInt64, Int32, Int32, Int32, Int32, Int32) -> Int32
+
+pub fn mbt_lc_loc_pack_private_0a() -> Int32
+
+pub fn mbt_lc_loc_unpack_private_0a() -> Int32
+
+pub fn mbt_lc_msf_count_event_timeline_records() -> Int32
+
+pub fn mbt_lc_msf_validate_catalog(Int32) -> Int32
+
+pub fn mbt_lc_out_i32(Int32) -> Int32
+
+pub fn mbt_lc_out_len() -> Int32
+
+pub fn mbt_lc_out_read_u32(Int32) -> UInt32
+
+pub fn mbt_lc_out_u64(Int32) -> UInt64
+
+pub fn mbt_lc_secure_objects_create(Int32, UInt64) -> Int32
+
+pub fn mbt_lc_secure_objects_free(Int32) -> Int32
+
+pub fn mbt_lc_secure_objects_open(Int32, UInt64, UInt64) -> Int32
+
+pub fn mbt_lc_secure_objects_seal(Int32, UInt64, UInt64) -> Int32
+
+pub fn mbt_lc_sframe_encryptor_create(Int32, UInt64) -> Int32
+
+pub fn mbt_lc_sframe_encryptor_free(Int32) -> Int32
+
+pub fn mbt_lc_sframe_encryptor_seal(Int32, UInt64, UInt64, Int32) -> Int32
+
+pub fn mbt_lc_sframe_keyring_create_passphrase(Int32, UInt32) -> Int32
+
+pub fn mbt_lc_sframe_keyring_create_raw_secret(Int32, UInt32) -> Int32
+
+pub fn mbt_lc_sframe_keyring_free(Int32) -> Int32
+
+pub fn mbt_lc_sframe_keyring_open(Int32, UInt64, UInt64, Int32, UInt64) -> Int32
+
+pub fn mbt_lc_sframe_keyring_rotate_ratchet(Int32, UInt32, UInt64, UInt64) -> Int32
+
+pub fn mbt_lc_stage_push_u32(Int32, UInt32, Int32) -> Unit
+
+pub fn mbt_lc_stage_reset(Int32) -> Unit
+
+pub fn mbt_lc_varint_decode() -> Int32
+
+pub fn mbt_lc_varint_encode(UInt64) -> Int32
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

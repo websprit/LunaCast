@@ -268,7 +268,7 @@ fn WorkerRuntime::push_to_sibling_sinks(
           track_slot: sink.track_slot,
           group_id: fobj.group_id,
           subgroup_id: fobj.subgroup_id.to_uint(),
-          object_id: 0U,
+          object_id: @wire.reset_delivery_timeout.to_uint(),
           priority: b'\x00',
           status_byte: b'\x00',
           loc_flags16: 0,
@@ -299,6 +299,7 @@ fn WorkerRuntime::broadcast_subgroup_ctl_to_sinks(
   group_id : UInt64,
   subgroup_id : UInt64,
   end_of_group : Bool,
+  reset_code~ : UInt64 = @wire.reset_delivery_timeout,
 ) -> Unit {
   if subgroup_id > 0xFFFF_FFFFUL {
     return
@@ -306,6 +307,7 @@ fn WorkerRuntime::broadcast_subgroup_ctl_to_sinks(
   let tkey = @relay.encode_track_key(tr_name)
   guard self.sibling_sinks.get(tkey) is Some(bucket) else { return }
   let flags = if end_of_group { @cascade.loop_flag_sg_eog } else { b'\x00' }
+  let oid_code = (reset_code & 0xFFFF_FFFFUL).to_uint()
   for sink in bucket {
     if sink.active {
       let hdr : @cascade.LoopHeader = {
@@ -314,7 +316,7 @@ fn WorkerRuntime::broadcast_subgroup_ctl_to_sinks(
         track_slot: sink.track_slot,
         group_id,
         subgroup_id: subgroup_id.to_uint(),
-        object_id: 0U,
+        object_id: oid_code,
         priority: b'\x00',
         status_byte: b'\x00',
         loc_flags16: 0,
@@ -947,6 +949,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
           v_alias,
           fhdr.group_id,
           fhdr.subgroup_id.to_uint64(),
+          code=fhdr.object_id.to_uint64(),
         )
       }
     }

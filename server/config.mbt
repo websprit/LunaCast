@@ -115,6 +115,7 @@ pub struct LunaCastConfig {
   priv server_mode : ServerMode
   priv log_format : LogFormat
   priv wt_max_sessions : UInt64
+  priv agent_dispatch_webhook : String
 }
 
 ///|
@@ -130,6 +131,11 @@ pub fn LunaCastConfig::log_format(self : LunaCastConfig) -> LogFormat {
 ///|
 pub fn LunaCastConfig::wt_max_sessions(self : LunaCastConfig) -> UInt64 {
   self.wt_max_sessions
+}
+
+///|
+pub fn LunaCastConfig::agent_dispatch_webhook(self : LunaCastConfig) -> String {
+  self.agent_dispatch_webhook
 }
 
 ///|
@@ -288,6 +294,13 @@ pub fn LunaCastConfig::validate_runtime_security(
   if self.role == Router {
     return Ok(())
   }
+  if validate_agent_dispatch_webhook_syntax(
+      self.agent_dispatch_webhook,
+      self.allow_private_webhooks,
+    )
+    is Err(ad_err) {
+    return Err(ad_err)
+  }
   let has_auth_key = self.auth_jwt_secret.length() >= 16 ||
     self.auth_jwt_ed25519_pub.length() == 32
   if !has_auth_key {
@@ -430,6 +443,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     server_mode: Sfu,
     log_format: Text,
     wt_max_sessions: 1UL,
+    agent_dispatch_webhook: "",
   }
 }
 
@@ -491,6 +505,7 @@ pub fn LunaCastConfig::with_overrides(
   server_mode? : ServerMode,
   log_format? : LogFormat,
   wt_max_sessions? : UInt64,
+  agent_dispatch_webhook? : String,
 ) -> LunaCastConfig raise {
   let nid = node_id.unwrap_or(self.node_id)
   if nid == 0 {
@@ -656,6 +671,9 @@ pub fn LunaCastConfig::with_overrides(
     server_mode: server_mode.unwrap_or(self.server_mode),
     log_format: log_format.unwrap_or(self.log_format),
     wt_max_sessions: wtms,
+    agent_dispatch_webhook: agent_dispatch_webhook.unwrap_or(
+      self.agent_dispatch_webhook,
+    ),
   }
 }
 

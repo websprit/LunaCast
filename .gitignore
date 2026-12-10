@@ -13,3 +13,4 @@ web/lunacast_wasm.wasm
 *.pem
 __pycache__/
 *.py[cod]
+*.egg-info/

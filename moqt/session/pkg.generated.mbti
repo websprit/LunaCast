@@ -30,7 +30,7 @@ pub fn MoqtSession::next_request_id(Self) -> UInt64
 pub fn MoqtSession::on_bidi_stream_data(Self, UInt64, BytesView, Bool) -> Unit
 pub fn MoqtSession::on_datagram(Self, BytesView, (@wire.ObjectChunk) -> Unit) -> Unit
 pub fn MoqtSession::on_stop_sending(Self, UInt64) -> Unit
-pub fn MoqtSession::on_stream_reset(Self, UInt64) -> Unit
+pub fn MoqtSession::on_stream_reset(Self, UInt64, code? : UInt64) -> Unit
 pub fn MoqtSession::on_timer(Self, UInt64) -> Unit
 pub fn MoqtSession::on_uni_stream_data(Self, UInt64, BytesView, Bool, (@wire.ObjectChunk) -> Unit, on_subgroup_header? : (@wire.SubgroupHeader) -> Unit) -> Unit
 pub fn MoqtSession::open_request_streams(Self) -> Int32
@@ -83,7 +83,7 @@ pub(all) enum SessionEvent {
   RequestClosed(stream_id~ : UInt64, complete~ : Bool)
   SubgroupHeaderReceived(stream_id~ : UInt64, hdr~ : @wire.SubgroupHeader)
   SubgroupFinished(stream_id~ : UInt64, track_alias~ : UInt64, group_id~ : UInt64, subgroup_id~ : UInt64, last_object_id~ : UInt64?, end_of_group~ : Bool)
-  SubgroupReset(stream_id~ : UInt64, track_alias~ : UInt64, group_id~ : UInt64, subgroup_id~ : UInt64)
+  SubgroupReset(stream_id~ : UInt64, track_alias~ : UInt64, group_id~ : UInt64, subgroup_id~ : UInt64, code~ : UInt64)
   FetchFinished(stream_id~ : UInt64, request_id~ : UInt64)
 }
 

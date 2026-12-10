@@ -27,9 +27,12 @@ fn ActivePeerConn::dispatch_moqt_events(
   query_external_ns_suffixes~ : (@wire.TrackNamespace, UInt64) -> Array[
     @wire.TrackNamespace,
   ] = (_, _) => [],
-  on_subgroup_reset~ : (@wire.FullTrackName, UInt64, UInt64) -> Unit = (_, _, _) => {
-    ()
-  },
+  on_subgroup_reset~ : (@wire.FullTrackName, UInt64, UInt64, UInt64) -> Unit = (
+    _,
+    _,
+    _,
+    _,
+  ) => (),
   on_ws_dc~ : (@relay.DownstreamControl) -> Unit = _ => (),
   on_ws_ns~ : (@relay.NamespaceNotify) -> Unit = _ => (),
   on_ws_pull_ok~ : (
@@ -872,16 +875,16 @@ fn ActivePeerConn::dispatch_moqt_events(
           on_subgroup_finished(tr_name, group_id, subgroup_id, end_of_group)
         }
       }
-      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, ..) => {
+      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, code~, ..) => {
         relay.on_upstream_stream_reset(
           self.peer_id,
           track_alias,
           group_id,
           subgroup_id,
-          code=@wire.reset_delivery_timeout,
+          code~,
         )
         if self.moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
-          on_subgroup_reset(tr_name, group_id, subgroup_id)
+          on_subgroup_reset(tr_name, group_id, subgroup_id, code)
         }
       }
       _ => ()

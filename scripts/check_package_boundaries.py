@@ -92,9 +92,10 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
         "sfu",
         "webtransport_h3",
     },
-    # Layer 3 — Production CLI binaries
+    # Layer 3 — Production CLI binaries & pure synchronous C ABI library
     "cmd/lunacast": {"cascade", "server"},
-    "cmd/lunacast-cli": {"client", "loc", "moqt/wire"},
+    "cmd/lunacast-cli": {"client", "loc", "moqt/wire", "msf"},
+    "ffi": {"loc", "moqt/wire", "msf", "sframe"},
     # Layer 4 — Test harness & benchmark/probe tools (never in production closure)
     "testkit": {"client", "moqt/wire"},
     "bench/phase1_probe": set(),
@@ -338,10 +339,22 @@ def main() -> int:
                 if nxt not in visited:
                     stack.append(nxt)
 
-    verify_binary_closure("cmd/lunacast", {"client", "cmd/lunacast-cli"})
+    verify_binary_closure("cmd/lunacast", {"client", "cmd/lunacast-cli", "ffi"})
     verify_binary_closure(
         "cmd/lunacast-cli",
-        {"server", "cascade", "cluster", "cmd/lunacast"},
+        {"server", "cascade", "cluster", "cmd/lunacast", "ffi"},
+    )
+    verify_binary_closure(
+        "ffi",
+        {
+            "server",
+            "cascade",
+            "cluster",
+            "driver",
+            "client",
+            "cmd/lunacast",
+            "cmd/lunacast-cli",
+        },
     )
 
     # 4. Verify Sans-I/O packages do not restrict supported_targets to native-only.

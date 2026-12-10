@@ -14,7 +14,16 @@ class LunaAudioRingProcessor extends AudioWorkletProcessor {
     this.maxBufferedSamples = 12000; // 250 ms latency cap
     this.lastSample = 0;
     this.port.onmessage = (ev) => {
-      const pcm = ev.data;
+      const msg = ev.data;
+      if (msg && typeof msg === "object" && msg.type === "clear") {
+        // Barge-In `< 1 ms` flush: discard queued TTS/audio tail immediately while
+        // preserving `this.lastSample` for click-free exponential decay in `process()`.
+        this.readPos = this.writePos;
+        this.buffered = 0;
+        this.primed = false;
+        return;
+      }
+      const pcm = msg;
       if (!(pcm instanceof Float32Array) || pcm.length === 0) return;
       // Drop oldest buffered audio smoothly when jitter queue exceeds latency ceiling.
       if (this.buffered + pcm.length > this.maxBufferedSamples) {

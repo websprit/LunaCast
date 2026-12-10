@@ -47,11 +47,13 @@ pub fn MediaKind::as_str(Self) -> String
 pub struct MoqtClient {
   // private fields
 }
+pub async fn MoqtClient::abort_subgroup_stream(Self, UInt64, code? : UInt64) -> Bool
 pub fn MoqtClient::cancel_request_stream(Self, UInt64) -> Bool
 pub fn MoqtClient::close(Self) -> Unit
 pub fn MoqtClient::close_request_stream(Self, UInt64) -> Bool
 pub async fn MoqtClient::connect(MoqtClientConfig) -> Self
 pub fn MoqtClient::fetch_finished_count(Self) -> Int32
+pub fn MoqtClient::finish_subgroup_stream(Self, UInt64) -> Bool
 pub fn MoqtClient::goaway_uri(Self) -> String?
 pub fn MoqtClient::is_closed(Self) -> Bool
 pub fn MoqtClient::is_established(Self) -> Bool
@@ -63,6 +65,7 @@ pub async fn MoqtClient::migrate_udp_socket(Self) -> Int32
 pub fn MoqtClient::moqt_setup_ms(Self) -> Double
 pub fn MoqtClient::ns_announced(Self) -> Array[@wire.TrackNamespace]
 pub fn MoqtClient::ns_done(Self) -> Array[@wire.TrackNamespace]
+pub fn MoqtClient::open_subgroup_stream(Self, UInt64, UInt64, subgroup_id? : UInt64, priority? : Byte, has_properties? : Bool, end_of_group? : Bool) -> UInt64
 pub fn MoqtClient::peer_implementation(Self) -> String
 pub fn MoqtClient::pub_ok_count(Self) -> Int32
 pub fn MoqtClient::publish_done_count(Self) -> Int32
@@ -83,7 +86,9 @@ pub fn MoqtClient::subscribe_namespace(Self, @wire.TrackNamespace) -> UInt64?
 pub fn MoqtClient::subscribe_track(Self, @wire.FullTrackName, rendezvous_timeout_ms? : UInt64) -> Bool
 pub fn MoqtClient::subscribe_track_with_params(Self, @wire.FullTrackName, Array[@wire.MessageParam]) -> UInt64?
 pub fn MoqtClient::take_received_objects(Self) -> Array[ReceivedObject]
+pub fn MoqtClient::take_subgroup_resets(Self) -> Array[ReceivedSubgroupReset]
 pub async fn MoqtClient::wait_established(Self, max_steps? : Int32) -> Bool
+pub fn MoqtClient::write_subgroup_object(Self, UInt64, UInt64, BytesView, BytesView, fin? : Bool) -> Bool
 
 #derive(Eq, @debug.Debug)
 pub(all) struct MoqtClientConfig {
@@ -99,11 +104,22 @@ pub fn MoqtClientConfig::new(String, server_name? : String, trusted_cert_ders? :
 
 #derive(Eq, @debug.Debug)
 pub(all) struct ReceivedObject {
+  track : @wire.FullTrackName?
+  track_alias : UInt64
   group_id : UInt64
   subgroup_id : UInt64
   object_id : UInt64
   properties : Bytes
   payload : Bytes
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ReceivedSubgroupReset {
+  track : @wire.FullTrackName?
+  track_alias : UInt64
+  group_id : UInt64
+  subgroup_id : UInt64
+  code : UInt64
 }
 
 pub struct SFrameMediaAdapter {

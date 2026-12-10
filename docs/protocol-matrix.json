@@ -246,7 +246,8 @@
             "cluster/cluster_test.mbt::Phase 2.2: ClusterStateStore node_epoch fencing",
             "cluster/cluster_test.mbt::Phase 2.2: StaticGossipDirectory resets SeqWindow",
             "server/security_regression_wbtest.mbt::Phase 2.3: Admin HTTP enforces 429 rate limit",
-            "server/relay_mode_test.mbt::Phase 3.2: Plan B multi-worker L2 metrics aggregation"
+            "server/relay_mode_test.mbt::Phase 3.2: Plan B multi-worker L2 metrics aggregation",
+            "server/security_regression_wbtest.mbt::Stage 6: agent.dispatch webhook SSRF guard, supervisor passthrough, auto-dispatch, and HMAC-signed POST /rooms/<id>/agents/dispatch"
           ]
         }
       ],

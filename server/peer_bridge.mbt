@@ -669,9 +669,12 @@ fn ActivePeerConn::on_quic_session_wake(
   query_external_ns_suffixes~ : (@wire.TrackNamespace, UInt64) -> Array[
     @wire.TrackNamespace,
   ] = (_, _) => [],
-  on_subgroup_reset~ : (@wire.FullTrackName, UInt64, UInt64) -> Unit = (_, _, _) => {
-    ()
-  },
+  on_subgroup_reset~ : (@wire.FullTrackName, UInt64, UInt64, UInt64) -> Unit = (
+    _,
+    _,
+    _,
+    _,
+  ) => (),
   on_ws_dc~ : (@relay.DownstreamControl) -> Unit = _ => (),
   on_ws_ns~ : (@relay.NamespaceNotify) -> Unit = _ => (),
   on_ws_pull_ok~ : (
@@ -799,7 +802,7 @@ fn ActivePeerConn::on_quic_session_wake(
             wt_srv.on_stream_reset(sid, code)
           }
         } else {
-          self.moqt.on_stream_reset(sid)
+          self.moqt.on_stream_reset(sid, code~)
         }
       @conn.Event::Stopped(sid, _code) =>
         if !self.is_wt {
@@ -882,9 +885,13 @@ fn ActivePeerConn::on_quic_session_wake(
           if self.wt_session_id == Some(wsid) {
             self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
           }
-        @webtransport_h3.WtEvent::StreamReset(wsid, sid, _code) =>
+        @webtransport_h3.WtEvent::StreamReset(wsid, sid, h3_code) =>
           if self.wt_session_id == Some(wsid) {
-            self.moqt.on_stream_reset(sid)
+            let app_code = match @webtransport_h3.h3_code_to_wt_app(h3_code) {
+              Some(c) => c.to_uint64()
+              None => @wire.reset_delivery_timeout
+            }
+            self.moqt.on_stream_reset(sid, code=app_code)
           }
         @webtransport_h3.WtEvent::Datagram(wsid, view) =>
           if self.wt_session_id == Some(wsid) {

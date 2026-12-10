@@ -200,6 +200,12 @@ fn append_worker_tail_args(
     },
   )
   child_args.push("--wt-max-sessions=\{cfg.wt_max_sessions}")
+  if !cfg.agent_dispatch_webhook.is_empty() {
+    child_args.push("--agent-dispatch-webhook=\{cfg.agent_dispatch_webhook}")
+  }
+  if cfg.allow_private_webhooks {
+    child_args.push("--allow-private-webhooks=true")
+  }
 }
 
 ///|

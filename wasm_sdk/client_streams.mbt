@@ -215,6 +215,12 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
           )
         }
       }
+      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, code~, ..) =>
+        if self.moqt.rx_track_for_alias(track_alias) is Some(tr) {
+          self.pending_events.push(
+            SubgroupAborted(track=tr, group_id~, subgroup_id~, code~),
+          )
+        }
       @session.GoawayReceived(new_session_uri~, timeout_ms~) =>
         self.pending_events.push(Goaway(new_session_uri~, timeout_ms~))
       _ => ()
@@ -376,7 +382,7 @@ pub fn LunaClient::on_stream_reset(
   }
   ignore(self.remove_pending_sub_sid(stream_id))
   self.flush_early_uni()
-  self.moqt.on_stream_reset(stream_id)
+  self.moqt.on_stream_reset(stream_id, code~)
   self.drain_moqt_events()
   self.drain_moqt_actions()
 }

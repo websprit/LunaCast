@@ -1,0 +1,129 @@
+///|
+/// Streaming Subgroup Writer & `<20ms` Barge-In `RESET_STREAM` Primitives (`client/subgroup_stream.mbt`):
+/// Allows AI Voice/Multimodal Agents (and low-latency live encoders) to stream multiple sequential
+/// objects onto one open QUIC Subgroup stream and immediately abort in-flight speech/generation
+/// via `RESET_STREAM(CANCELLED = 0x0)` when human barge-in occurs.
+
+///|
+#derive(Eq, Debug)
+pub(all) struct ReceivedSubgroupReset {
+  track : @wire.FullTrackName?
+  track_alias : UInt64
+  group_id : UInt64
+  subgroup_id : UInt64
+  code : UInt64
+}
+
+///|
+priv struct OpenTxSubgroup {
+  writer : @wire.SubgroupWriter
+}
+
+///|
+/// Open a multi-object unidirectional MOQT Subgroup stream and transmit its `SUBGROUP_HEADER`.
+/// Returns the QUIC unidirectional `stream_id`.
+pub fn MoqtClient::open_subgroup_stream(
+  self : MoqtClient,
+  track_alias : UInt64,
+  group_id : UInt64,
+  subgroup_id~ : UInt64 = 0UL,
+  priority~ : Byte = b'\x80',
+  has_properties~ : Bool = true,
+  end_of_group~ : Bool = false,
+) -> UInt64 {
+  let sid = self.quic.open_uni()
+  let sg_mode : @wire.SubgroupIdMode = if subgroup_id == 0UL {
+    @wire.Zero
+  } else {
+    @wire.Explicit
+  }
+  let hdr : @wire.SubgroupHeader = {
+    has_properties,
+    subgroup_id_mode: sg_mode,
+    end_of_group,
+    default_priority: false,
+    first_object: true,
+    track_alias,
+    group_id,
+    subgroup_id,
+    priority,
+  }
+  let buf = Buffer(capacity=24)
+  @wire.encode_subgroup_header(buf, hdr)
+  let writer = @wire.SubgroupWriter::new(hdr)
+  self.tx_subgroups[sid] = { writer, }
+  self.quic.write(sid, buf.to_bytes(), fin=false)
+  sid
+}
+
+///|
+/// Write one object onto an open Subgroup stream (`fin=true` closes the Subgroup cleanly after this object).
+pub fn MoqtClient::write_subgroup_object(
+  self : MoqtClient,
+  stream_id : UInt64,
+  object_id : UInt64,
+  props : BytesView,
+  payload : BytesView,
+  fin~ : Bool = false,
+) -> Bool {
+  guard self.tx_subgroups.get(stream_id) is Some(st) else { return false }
+  let buf = Buffer(capacity=24 + props.length() + payload.length())
+  let ok = try {
+    st.writer.write_object(buf, object_id, props, payload)
+    true
+  } catch {
+    _ => false
+  }
+  if !ok {
+    return false
+  }
+  if fin {
+    self.tx_subgroups.remove(stream_id)
+  }
+  self.quic.write(stream_id, buf.to_bytes(), fin~)
+  true
+}
+
+///|
+/// Gracefully close an open Subgroup stream with QUIC FIN.
+pub fn MoqtClient::finish_subgroup_stream(
+  self : MoqtClient,
+  stream_id : UInt64,
+) -> Bool {
+  guard self.tx_subgroups.contains(stream_id) else { return false }
+  self.tx_subgroups.remove(stream_id)
+  self.quic.write(stream_id, b"", fin=true)
+  true
+}
+
+///|
+/// Immediately abort an open Subgroup stream via QUIC `RESET_STREAM` (default `CANCELLED = 0x0`),
+/// flushing the reset packet onto the UDP socket immediately for `<20ms` AI Barge-In interruption!
+pub async fn MoqtClient::abort_subgroup_stream(
+  self : MoqtClient,
+  stream_id : UInt64,
+  code~ : UInt64 = @wire.reset_cancelled,
+) -> Bool {
+  guard self.tx_subgroups.contains(stream_id) else { return false }
+  self.tx_subgroups.remove(stream_id)
+  self.quic.sender.abandon(stream_id, code)
+  for pkt in self.quic.poll_out(self.clock.now_us()) {
+    self.udp.send(pkt) catch {
+      _ => ()
+    }
+  }
+  true
+}
+
+///|
+/// Drain any received peer Subgroup `RESET_STREAM` notifications.
+pub fn MoqtClient::take_subgroup_resets(
+  self : MoqtClient,
+) -> Array[ReceivedSubgroupReset] {
+  if self.subgroup_resets.is_empty() {
+    return []
+  }
+  let out = self.subgroup_resets.copy()
+  self.subgroup_resets.clear()
+  out
+}

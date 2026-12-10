@@ -560,7 +560,11 @@ fn MoqtSession::on_responder_msg(
 
 ///|
 /// Handle `RESET_STREAM` from the peer on any stream.
-pub fn MoqtSession::on_stream_reset(self : MoqtSession, sid : UInt64) -> Unit {
+pub fn MoqtSession::on_stream_reset(
+  self : MoqtSession,
+  sid : UInt64,
+  code~ : UInt64 = @wire.reset_delivery_timeout,
+) -> Unit {
   if self.state is Closed(_) {
     return
   }
@@ -586,6 +590,7 @@ pub fn MoqtSession::on_stream_reset(self : MoqtSession, sid : UInt64) -> Unit {
               track_alias=ta,
               group_id=gid,
               subgroup_id=sgid,
+              code~,
             ),
           )
         }

@@ -76,6 +76,10 @@ jobs:
           moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
           node scripts/test_sframe_webcrypto.mjs
           ./scripts/test_cli_e2e.sh
+          ./scripts/build_ffi.sh
+          python3 sdk/python/tests/test_python_sdk.py -v
+          node --test sdk/ts/test/*.test.mjs
+          ./examples/05_ai_voice_agent_demo.sh --smoke-check
 
       - name: Run Headless Chrome WebTransport + MOQT draft-23 E2E
         run: ./scripts/interop_phase2_chrome.sh
