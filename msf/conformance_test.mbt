@@ -319,3 +319,86 @@ test "msf_delta_state_machine_500_step_equivalence" {
     }
   }
 }
+
+///|
+test "msf_validator_moq_secure_objects_and_trackBaseKey_guardrail" {
+  // 1. Valid moq-secure-objects track without inline trackBaseKey passes default validation.
+  let ok_tr = try! @msf.MsfTrack::from_fields(
+    Map([
+      ("name", Json::string("v-hd")),
+      ("packaging", Json::string("loc")),
+      ("isLive", Json::boolean(true)),
+      ("role", Json::string("video")),
+      ("codec", Json::string("avc1.42e01e")),
+      ("bitrate", Json::number(1500000.0)),
+      ("framerate", Json::number(30.0)),
+      ("altGroup", Json::number(1.0)),
+      ("encryptionScheme", Json::string("moq-secure-objects")),
+      ("cipherSuite", Json::string("aes-128-gcm-sha256")),
+      ("keyId", Json::string("kid-epoch-1")),
+    ]),
+  )
+  let ok_cat = try! @msf.MsfCatalog::new([ok_tr])
+  assert_true(@msf.validate_catalog(ok_cat) is Ok(_))
+
+  // 2. Uppercase SFrame cipherSuite MUST be rejected on moq-secure-objects.
+  let bad_case = try! @msf.MsfTrack::from_fields(
+    Map([
+      ("name", Json::string("v-bad-suite")),
+      ("packaging", Json::string("loc")),
+      ("isLive", Json::boolean(true)),
+      ("role", Json::string("video")),
+      ("codec", Json::string("avc1.42e01e")),
+      ("bitrate", Json::number(1500000.0)),
+      ("framerate", Json::number(30.0)),
+      ("encryptionScheme", Json::string("moq-secure-objects")),
+      ("cipherSuite", Json::string("AES_128_GCM_SHA256_128")),
+    ]),
+  )
+  assert_true(
+    @msf.validate_catalog(try! @msf.MsfCatalog::new([bad_case])) is Err(_),
+  )
+
+  // 3. Plaintext Catalog with `trackBaseKey` MUST fail by default (fail-closed key leak prevention),
+  //    and ONLY pass when `allow_inline_track_base_key=true` (encrypted Catalog).
+  let inline_key_tr = try! @msf.MsfTrack::from_fields(
+    Map([
+      ("name", Json::string("v-inline-key")),
+      ("packaging", Json::string("loc")),
+      ("isLive", Json::boolean(true)),
+      ("role", Json::string("video")),
+      ("codec", Json::string("avc1.42e01e")),
+      ("bitrate", Json::number(1500000.0)),
+      ("framerate", Json::number(30.0)),
+      ("encryptionScheme", Json::string("moq-secure-objects")),
+      ("cipherSuite", Json::string("aes-256-gcm-sha512")),
+      ("keyId", Json::string("k1")),
+      ("trackBaseKey", Json::string("WlpZWlpZWlpZWlpZWlpZWg==")),
+    ]),
+  )
+  let key_cat = try! @msf.MsfCatalog::new([inline_key_tr])
+  assert_true(@msf.validate_catalog(key_cat) is Err(_))
+  assert_true(
+    @msf.validate_catalog(key_cat, allow_inline_track_base_key=true) is Ok(_),
+  )
+
+  // 4. Mixing `sframe` and `moq-secure-objects` inside the same (namespace, altGroup) MUST fail.
+  let sframe_tr = try! @msf.MsfTrack::from_fields(
+    Map([
+      ("name", Json::string("v-ld")),
+      ("packaging", Json::string("loc")),
+      ("isLive", Json::boolean(true)),
+      ("role", Json::string("video")),
+      ("codec", Json::string("avc1.42e01e")),
+      ("bitrate", Json::number(500000.0)),
+      ("framerate", Json::number(30.0)),
+      ("altGroup", Json::number(1.0)),
+      ("encryptionScheme", Json::string("sframe")),
+      ("cipherSuite", Json::string("AES_128_GCM_SHA256_128")),
+    ]),
+  )
+  assert_true(
+    @msf.validate_catalog(try! @msf.MsfCatalog::new([ok_tr, sframe_tr]))
+    is Err(_),
+  )
+}

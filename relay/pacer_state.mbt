@@ -85,6 +85,11 @@ priv struct SubWatermark {
   mut active_max_tid : Byte
   /// Target temporal-layer cap requested by the SFU bandwidth allocator (`b'\x07'` = uncapped).
   mut target_max_tid : Byte
+  /// Upper spatial-layer cap allowed for this subscription (RFC 9626 LID 0..255; `0xFF` = uncapped).
+  /// Lowered on sustained congestion after TID shedding; raised only on keyframe or `base_layer_sync`.
+  mut active_max_lid : Byte
+  /// Target spatial-layer cap requested by the SFU bandwidth allocator (`b'\xFF'` = uncapped).
+  mut target_max_lid : Byte
 }
 
 ///|
@@ -497,6 +502,8 @@ fn PeerPacer::get_or_add_watermark(
     opened_streams: 0UL,
     active_max_tid: b'\x07',
     target_max_tid: b'\x07',
+    active_max_lid: b'\xFF',
+    target_max_lid: b'\xFF',
   }
   self.watermarks.push(wm)
   wm
@@ -533,6 +540,47 @@ pub fn PeerPacer::subscription_active_max_tid(
 }
 
 ///|
+/// Dynamically configure the target spatial layer ceiling (`0..255`, `0xFF` = uncapped) for `sub`.
+/// Downgrades take effect immediately; upgrades wait for an independent keyframe or `base_layer_sync`.
+pub fn PeerPacer::set_subscription_max_lid(
+  self : PeerPacer,
+  sub : SubKey,
+  max_lid : Byte,
+) -> Unit {
+  let wm = self.get_or_add_watermark(sub)
+  wm.target_max_lid = max_lid
+  if max_lid < wm.active_max_lid {
+    wm.active_max_lid = max_lid
+  }
+}
+
+///|
+/// Atomically configure both spatial (`LID`) and temporal (`TID`) layer ceilings for `sub`.
+pub fn PeerPacer::set_subscription_max_layers(
+  self : PeerPacer,
+  sub : SubKey,
+  max_lid : Byte,
+  max_tid : Byte,
+) -> Unit {
+  self.set_subscription_max_lid(sub, max_lid)
+  self.set_subscription_max_tid(sub, max_tid)
+}
+
+///|
+/// Return the currently active spatial layer cap (`0..255`, `0xFF` = uncapped) enforced for `sub`.
+pub fn PeerPacer::subscription_active_max_lid(
+  self : PeerPacer,
+  sub : SubKey,
+) -> Byte {
+  for i = 0; i < self.watermarks.length(); i = i + 1 {
+    if self.watermarks[i].sub == sub {
+      return self.watermarks[i].active_max_lid
+    }
+  }
+  b'\xFF'
+}
+
+///|
 /// Return the exact count of downstream data streams opened for `sub` (`PUBLISH_DONE` §9.9).
 pub fn PeerPacer::subscription_stream_count(
   self : PeerPacer,
@@ -558,6 +606,7 @@ pub fn PeerPacer::reset_track_watermarks(
       self.watermarks[i].has_keyframe = false
       self.watermarks[i].latest_keyframe_group = 0UL
       self.watermarks[i].active_max_tid = self.watermarks[i].target_max_tid
+      self.watermarks[i].active_max_lid = self.watermarks[i].target_max_lid
     }
   }
 }

@@ -16,6 +16,7 @@ import {
   SFrameContext,
   createRoomE2eeContext,
   createRoomE2eeContextFromRawSecret,
+  createSecureObjectsContext,
   isSFrameTrack,
 } from "../web/e2ee_crypto.js";
 
@@ -315,3 +316,24 @@ for (let i = 0; i < 12; i += 1) {
 }
 assert.equal(sawThrottle, true);
 console.log("[PASS] Cross-language MoonBit <-> WebCrypto RoomSFrameKeyring epoch ratchet, PCS & flat grace window");
+
+// Cross-language MoonBit <-> WebCrypto `moq-secure-objects` golden vectors (all 3 MSF cipher suites).
+const soBaseKey = new Uint8Array(32).fill(0x5a);
+const soNs = new Uint8Array([1, 4, ...Buffer.from("room")]);
+const soTr = Buffer.from("video-hd");
+const soImm = new Uint8Array([0x02, 0x2a]);
+const soPt = Buffer.from("hello-secure-objects");
+const soGolden = [
+  ["aes-128-gcm-sha256", "f55fda8d95b48d2ff6514cd8b1f61ef9f32abf3ccb9c93f3a0dfcbcacfe44b895d3f50e8"],
+  ["aes-256-gcm-sha512", "f43651f66fcf2ee4728a4726fad17d203b4ec8ed7dce86a69cf6feb753ed7e5320967594"],
+  ["aes-128-ctr-hmac-sha256-80", "600f171dc0e2288630ca1ca27515d9ebe918c58a6bf85c74d9b06af8100f"],
+];
+for (const [suiteName, wantHex] of soGolden) {
+  const ctx = await createSecureObjectsContext(suiteName, soBaseKey, soNs, soTr, 42n);
+  const ct = await ctx.sealObject(10n, 2n, soImm, soPt);
+  assert.equal(hex(ct), wantHex);
+  const dec = await ctx.openObject(10n, 2n, soImm, ct);
+  assert.equal(Buffer.from(dec).toString("utf8"), "hello-secure-objects");
+  await assert.rejects(() => ctx.openObject(10n, 2n, new Uint8Array([0x02, 0x2b]), ct));
+}
+console.log("[PASS] Cross-language MoonBit <-> WebCrypto moq-secure-objects golden vectors");

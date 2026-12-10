@@ -584,6 +584,7 @@ pub fn H3WebTransportServer::on_stream_data(
     Some(WtClientUni(session_id)) => {
       if self.active_sessions.contains(session_id) {
         self.push_event(ClientUniData(session_id, sid, data[:], fin))
+        self.replenish_wt_credits(session_id, data.length(), fin, false)
       }
       if fin {
         self.retire_stream(sid)
@@ -592,6 +593,7 @@ pub fn H3WebTransportServer::on_stream_data(
     Some(WtClientBidi(session_id)) => {
       if self.active_sessions.contains(session_id) {
         self.push_event(ClientBidiData(session_id, sid, data[:], fin))
+        self.replenish_wt_credits(session_id, data.length(), false, fin)
       }
       if fin {
         // Keep bidirectional stream bound to `session_id` while server write half may stay open.
@@ -601,6 +603,7 @@ pub fn H3WebTransportServer::on_stream_data(
     Some(WtServerBidi(session_id)) => {
       if self.active_sessions.contains(session_id) {
         self.push_event(ServerBidiData(session_id, sid, data[:], fin))
+        self.replenish_wt_credits(session_id, data.length(), false, false)
       }
       if fin {
         self.stream_set(sid, WtBidiReadClosed(session_id))
@@ -712,10 +715,21 @@ pub fn H3WebTransportServer::on_stream_reset(
       self.teardown_session_children(session_id)
       self.retire_stream(sid)
     }
-    Some(WtClientUni(session_id))
-    | Some(WtClientBidi(session_id))
-    | Some(WtServerBidi(session_id))
-    | Some(WtBidiReadClosed(session_id)) => {
+    Some(WtClientUni(session_id)) => {
+      self.retire_stream(sid)
+      if self.active_sessions.contains(session_id) {
+        self.push_event(StreamReset(session_id, sid, error_code))
+        self.replenish_wt_credits(session_id, 0, true, false)
+      }
+    }
+    Some(WtClientBidi(session_id)) => {
+      self.retire_stream(sid)
+      if self.active_sessions.contains(session_id) {
+        self.push_event(StreamReset(session_id, sid, error_code))
+        self.replenish_wt_credits(session_id, 0, false, true)
+      }
+    }
+    Some(WtServerBidi(session_id)) | Some(WtBidiReadClosed(session_id)) => {
       self.retire_stream(sid)
       if self.active_sessions.contains(session_id) {
         self.push_event(StreamReset(session_id, sid, error_code))
@@ -789,6 +803,25 @@ pub fn H3WebTransportServer::accept_session(
   self.push_action(WriteStream(session_id, resp, false))
   self.active_sessions[session_id] = true
 
+  let st : ConnectStreamState = {
+    session_id,
+    hdr_buf: b"",
+    data_remaining: 0UL,
+    skip_remaining: 0UL,
+    capsule_skip_remaining: 0UL,
+    capsule_buf: b"",
+    peer_max_data: 0UL,
+    peer_max_streams_bidi: 0UL,
+    peer_max_streams_uni: 0UL,
+    local_rx_data_consumed: 0UL,
+    local_max_data_sent: default_wt_initial_max_data,
+    local_closed_uni_streams: 0UL,
+    local_max_streams_uni_sent: default_wt_initial_max_streams_uni,
+    local_closed_bidi_streams: 0UL,
+    local_max_streams_bidi_sent: default_wt_initial_max_streams_bidi,
+  }
+  self.stream_set(session_id, WtConnectActive(st))
+
   let ready_sids : Array[UInt64] = []
   for sid, entry in self.early_streams {
     if entry.session_id == session_id {
@@ -811,16 +844,30 @@ pub fn H3WebTransportServer::accept_session(
         let chunk_view = entry.chunks[i][:]
         if entry.is_bidi {
           self.push_event(ClientBidiData(session_id, sid, chunk_view, is_fin))
+          self.replenish_wt_credits(
+            session_id,
+            chunk_view.length(),
+            false,
+            is_fin,
+          )
         } else {
           self.push_event(ClientUniData(session_id, sid, chunk_view, is_fin))
+          self.replenish_wt_credits(
+            session_id,
+            chunk_view.length(),
+            is_fin,
+            false,
+          )
         }
         emitted = true
       }
       if entry.fin && !emitted {
         if entry.is_bidi {
           self.push_event(ClientBidiData(session_id, sid, b""[:], true))
+          self.replenish_wt_credits(session_id, 0, false, true)
         } else {
           self.push_event(ClientUniData(session_id, sid, b""[:], true))
+          self.replenish_wt_credits(session_id, 0, true, false)
         }
       }
       if entry.fin {
@@ -837,18 +884,6 @@ pub fn H3WebTransportServer::accept_session(
     }
   }
 
-  let st : ConnectStreamState = {
-    session_id,
-    hdr_buf: b"",
-    data_remaining: 0UL,
-    skip_remaining: 0UL,
-    capsule_skip_remaining: 0UL,
-    capsule_buf: b"",
-    peer_max_data: 0UL,
-    peer_max_streams_bidi: 0UL,
-    peer_max_streams_uni: 0UL,
-  }
-  self.stream_set(session_id, WtConnectActive(st))
   if pc.rest_bytes.length() > 0 || pc.fin {
     self.feed_connect_capsule_stream(st, pc.rest_bytes[:], pc.fin)
   }

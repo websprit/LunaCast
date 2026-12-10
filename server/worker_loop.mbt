@@ -498,6 +498,7 @@ pub async fn WorkerRuntime::run(
               auth=self.auth,
               allowed_origins=self.cfg.allowed_origins,
               require_origin=self.cfg.require_origin,
+              wt_max_sessions=self.cfg.wt_max_sessions,
             )
             self.conns[sess.cid] = c
             self.peer_to_cid[pid] = sess.cid

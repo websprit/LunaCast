@@ -114,6 +114,7 @@ pub struct LunaCastConfig {
   priv admin_rate_limit_rpm : Int32
   priv server_mode : ServerMode
   priv log_format : LogFormat
+  priv wt_max_sessions : UInt64
 }
 
 ///|
@@ -124,6 +125,11 @@ pub fn LunaCastConfig::server_mode(self : LunaCastConfig) -> ServerMode {
 ///|
 pub fn LunaCastConfig::log_format(self : LunaCastConfig) -> LogFormat {
   self.log_format
+}
+
+///|
+pub fn LunaCastConfig::wt_max_sessions(self : LunaCastConfig) -> UInt64 {
+  self.wt_max_sessions
 }
 
 ///|
@@ -423,6 +429,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     admin_rate_limit_rpm: 120,
     server_mode: Sfu,
     log_format: Text,
+    wt_max_sessions: 1UL,
   }
 }
 
@@ -483,6 +490,7 @@ pub fn LunaCastConfig::with_overrides(
   admin_rate_limit_rpm? : Int32,
   server_mode? : ServerMode,
   log_format? : LogFormat,
+  wt_max_sessions? : UInt64,
 ) -> LunaCastConfig raise {
   let nid = node_id.unwrap_or(self.node_id)
   if nid == 0 {
@@ -519,6 +527,10 @@ pub fn LunaCastConfig::with_overrides(
   let arl = admin_rate_limit_rpm.unwrap_or(self.admin_rate_limit_rpm)
   if arl < 0 || arl > 100_000 {
     raise Failure::Failure("admin_rate_limit_rpm must be in 0..100000")
+  }
+  let wtms = wt_max_sessions.unwrap_or(self.wt_max_sessions)
+  if wtms < 1UL || wtms > 16UL {
+    raise Failure::Failure("wt_max_sessions must be in 1..16")
   }
   let cs = cluster_secret.unwrap_or(self.cluster_secret)
   if cs.length() < 16 {
@@ -643,6 +655,7 @@ pub fn LunaCastConfig::with_overrides(
     admin_rate_limit_rpm: arl,
     server_mode: server_mode.unwrap_or(self.server_mode),
     log_format: log_format.unwrap_or(self.log_format),
+    wt_max_sessions: wtms,
   }
 }
 

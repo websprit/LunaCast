@@ -701,3 +701,53 @@ test "SFU RoomManager auto-registers RFC 9605 SFrame tracks with MSF encryptionS
     None => fail("expected isolated SFrame altGroup=101 layers")
   }
 }
+
+///|
+test "PeerBandwidthAllocator: progressive single-track SVC shedding (TID first on pto=1, LID on pto>=2)" {
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let svc_track = mk_tr([b"room", b"demo", b"alice"], b"svc")
+  let demand : @sfu.VideoTrackDemand = {
+    alt_group: "alice#svc",
+    participant_id: "alice",
+    is_active_speaker: true,
+    is_screen_share: false,
+    ui_priority: 10,
+    layers: [
+      {
+        layer_id: "svc-base",
+        track: svc_track,
+        bitrate_bps: 300_000L,
+        max_tid: b'\x02',
+      },
+    ],
+  }
+  // Calm -> full TID + uncapped LID (0xFF).
+  let r0 = bwe.allocate(
+    @sfu.TransportCongestion::unconstrained(1_000_000L),
+    0L,
+    [demand],
+    100UL,
+  )
+  assert_eq(r0[0].max_tid, b'\x02')
+  assert_eq(r0[0].max_lid, b'\xFF')
+
+  // pto_count == 1 -> clips TID to 0 while preserving spatial LID (0xFF).
+  let r1 = bwe.allocate(
+    { ..@sfu.TransportCongestion::unconstrained(1_000_000L), pto_count: 1, },
+    0L,
+    [demand],
+    200UL,
+  )
+  assert_eq(r1[0].max_tid, b'\x00')
+  assert_eq(r1[0].max_lid, b'\xFF')
+
+  // pto_count >= 2 -> clips BOTH TID=0 and spatial LID=0!
+  let r2 = bwe.allocate(
+    { ..@sfu.TransportCongestion::unconstrained(1_000_000L), pto_count: 2, },
+    0L,
+    [demand],
+    300UL,
+  )
+  assert_eq(r2[0].max_tid, b'\x00')
+  assert_eq(r2[0].max_lid, b'\x00')
+}

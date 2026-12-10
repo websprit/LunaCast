@@ -17,10 +17,12 @@ pub fn MoqtSession::build_setup(
     )
   }
   let mut has_extra_auth_cache_sz = false
+  let mut has_extra_filter_ranges = false
   for kv in extra_options {
     if kv.key() == @wire.setup_opt_max_auth_token_cache_size {
       has_extra_auth_cache_sz = true
-      break
+    } else if kv.key() == @wire.setup_opt_max_filter_ranges {
+      has_extra_filter_ranges = true
     }
   }
   if self.max_auth_token_cache_size > 0UL && !has_extra_auth_cache_sz {
@@ -29,6 +31,11 @@ pub fn MoqtSession::build_setup(
         @wire.setup_opt_max_auth_token_cache_size,
         self.max_auth_token_cache_size,
       ),
+    )
+  }
+  if self.max_filter_ranges > 0UL && !has_extra_filter_ranges {
+    opts.push(
+      IntPair(@wire.setup_opt_max_filter_ranges, self.max_filter_ranges),
     )
   }
   for kv in extra_options {
@@ -53,6 +60,7 @@ fn MoqtSession::apply_peer_setup(
   let mut saw_authority = false
   let mut saw_max_updates = false
   let mut saw_max_auth_cache = false
+  let mut saw_max_filter_ranges = false
   let mut saw_max_ctrl = false
   for kv in opts {
     match kv {
@@ -97,6 +105,15 @@ fn MoqtSession::apply_peer_setup(
         }
         saw_max_auth_cache = true
         self.peer_max_auth_token_cache_size = v
+      }
+      IntPair(k, v) if k == @wire.setup_opt_max_filter_ranges => {
+        if saw_max_filter_ranges {
+          raise @wire.WireError(
+            @wire.err_malformed_key_value, "duplicate MAX_FILTER_RANGES setup option",
+          )
+        }
+        saw_max_filter_ranges = true
+        self.peer_max_filter_ranges = v
       }
       BytesPair(k, b) if k == @wire.setup_opt_max_control_message_size => {
         if saw_max_ctrl {

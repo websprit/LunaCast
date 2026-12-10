@@ -16,7 +16,17 @@ pub fn decode_catalog(String) -> CatalogDoc raise MsfError
 
 pub fn decode_catalog_bytes(BytesView, compression? : UInt64, max_decompressed_bytes? : Int32) -> CatalogDoc raise MsfError
 
+pub fn decode_event_timeline(String, max_records? : Int32) -> Array[EventRecord] raise MsfError
+
+pub fn decode_event_timeline_bytes(BytesView, compression? : UInt64, max_decompressed_bytes? : Int32, max_records? : Int32) -> Array[EventRecord] raise MsfError
+
+pub fn decode_media_timeline(String, max_records? : Int32) -> MediaTimeline raise MsfError
+
+pub fn decode_media_timeline_bytes(BytesView, compression? : UInt64, max_decompressed_bytes? : Int32, max_records? : Int32) -> MediaTimeline raise MsfError
+
 pub let default_max_catalog_bytes : Int32
+
+pub let default_max_timeline_records : Int32
 
 pub fn encode_catalog(MsfCatalog) -> String
 
@@ -25,6 +35,18 @@ pub fn encode_catalog_bytes(CatalogDoc, gzip? : Bool) -> Bytes
 pub fn encode_compression_property(UInt64) -> Bytes raise MsfError
 
 pub fn encode_delta(MsfDelta) -> String
+
+pub fn encode_event_timeline(Array[EventRecord]) -> String
+
+pub fn encode_event_timeline_bytes(Array[EventRecord], gzip? : Bool) -> Bytes
+
+pub fn encode_event_timeline_header_prop(BytesView) -> @wire.KeyValuePair
+
+pub fn encode_media_timeline(MediaTimeline) -> String
+
+pub fn encode_media_timeline_bytes(MediaTimeline, gzip? : Bool) -> Bytes
+
+pub fn extract_event_timeline_header(Array[@wire.KeyValuePair]) -> Bytes?
 
 pub let msf_compression_gzip : UInt64
 
@@ -46,9 +68,9 @@ pub fn namespace_from_string(String) -> @wire.TrackNamespace raise MsfError
 
 pub fn room_catalog_track(Bytes) -> @wire.FullTrackName raise MsfError
 
-pub fn validate_catalog(MsfCatalog) -> Result[Unit, Array[String]]
+pub fn validate_catalog(MsfCatalog, allow_inline_track_base_key? : Bool) -> Result[Unit, Array[String]]
 
-pub fn validate_delta(MsfDelta) -> Result[Unit, Array[String]]
+pub fn validate_delta(MsfDelta, allow_inline_track_base_key? : Bool) -> Result[Unit, Array[String]]
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -78,6 +100,49 @@ pub(all) enum DeltaOp {
   Clone(Array[Map[String, @json.Json]])
   Update(Array[Map[String, @json.Json]])
 }
+
+#derive(Eq, @debug.Debug)
+pub(all) enum EventIndex {
+  Wallclock(Int64)
+  Location(UInt64, UInt64)
+  MediaPts(Int64)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct EventRecord {
+  index : EventIndex
+  data : @json.Json
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum MediaTimeline {
+  Explicit(Array[MediaTimelineEntry])
+  Template(MediaTimelineTemplate)
+}
+pub fn MediaTimeline::merge_incremental(Self, Array[MediaTimelineEntry]) -> Self raise MsfError
+pub fn MediaTimeline::seek_by_media_time_ms(Self, Int64) -> MediaTimelineEntry?
+pub fn MediaTimeline::seek_by_wallclock_ms(Self, Int64) -> MediaTimelineEntry?
+
+#derive(Eq, @debug.Debug)
+pub(all) struct MediaTimelineEntry {
+  media_pts_ms : Int64
+  group_id : UInt64
+  object_id : UInt64
+  wallclock_ms : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct MediaTimelineTemplate {
+  start_media_time_ms : Int64
+  delta_media_time_ms : Int64
+  start_group_id : UInt64
+  start_object_id : UInt64
+  delta_group_id : UInt64
+  delta_object_id : UInt64
+  start_wallclock_ms : Int64
+  delta_wallclock_ms : Int64
+}
+pub fn MediaTimelineTemplate::entry_at(Self, UInt64) -> MediaTimelineEntry
 
 #derive(Eq, @debug.Debug)
 pub struct MsfCatalog {

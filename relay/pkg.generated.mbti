@@ -204,9 +204,12 @@ pub fn PeerPacer::poll_reset_only(Self, now_ms? : UInt64) -> PacerOp
 pub fn PeerPacer::queued_bytes(Self) -> Int32
 pub fn PeerPacer::queued_objects(Self) -> Int32
 pub fn PeerPacer::reset_track_watermarks(Self, TrackId) -> Unit
+pub fn PeerPacer::set_subscription_max_layers(Self, SubKey, Byte, Byte) -> Unit
+pub fn PeerPacer::set_subscription_max_lid(Self, SubKey, Byte) -> Unit
 pub fn PeerPacer::set_subscription_max_tid(Self, SubKey, Byte) -> Unit
 pub fn PeerPacer::stats(Self) -> PacerStats
 pub fn PeerPacer::stream_in_flight_by_id(Self, UInt64) -> Int32
+pub fn PeerPacer::subscription_active_max_lid(Self, SubKey) -> Byte
 pub fn PeerPacer::subscription_active_max_tid(Self, SubKey) -> Byte
 pub fn PeerPacer::subscription_stream_count(Self, SubKey) -> UInt64
 pub fn PeerPacer::ttl_dropped(Self) -> UInt64
@@ -231,6 +234,7 @@ pub(all) struct RelayConfig {
   max_trie_entries : Int32
   max_active_streams_per_peer : Int32
   max_objects_per_group : Int32
+  max_filter_ranges : Int32
 }
 pub fn RelayConfig::default() -> Self
 
@@ -245,7 +249,7 @@ pub fn RelayEngine::export_muted_tracks(Self) -> Array[@wire.FullTrackName]
 pub fn RelayEngine::external_peer_count(Self) -> Int32
 pub fn RelayEngine::find_track(Self, @wire.FullTrackName) -> TrackId?
 pub fn RelayEngine::for_each_cached_keyframe(Self, @wire.FullTrackName, now_ms? : UInt64, (FastObjectRef) -> Unit) -> Int32
-pub fn RelayEngine::handle_fetch(Self, PeerId, UInt64, @wire.FullTrackName, @wire.LocationFilter, descending? : Bool, now_ms? : UInt64, @buffer.Buffer) -> FetchResult
+pub fn RelayEngine::handle_fetch(Self, PeerId, UInt64, @wire.FullTrackName, @wire.LocationFilter, descending? : Bool, now_ms? : UInt64, params? : Array[@wire.MessageParam], @buffer.Buffer) -> FetchResult
 pub fn RelayEngine::has_active_subs(Self, @wire.FullTrackName) -> Bool
 pub fn RelayEngine::is_dynamic_groups(Self, TrackId) -> Bool
 pub fn RelayEngine::is_publisher_bound(Self, @wire.FullTrackName) -> Bool
@@ -273,6 +277,7 @@ pub fn RelayEngine::record_upstream_largest(Self, TrackId, UInt64, UInt64) -> Un
 pub fn RelayEngine::register_publisher(Self, PeerId, @wire.FullTrackName, UInt64, kind? : TrackKind, default_priority? : Byte, default_group_order? : GroupOrder, track_properties? : Array[@wire.KeyValuePair], cache_mode? : CacheMode, cache_cap_bytes? : Int32, now_ms? : UInt64, allow_replace? : Bool, on_downstream? : (DownstreamControl) -> Unit) -> TrackId?
 pub fn RelayEngine::remove_peer(Self, PeerId, on_upstream? : (UpstreamAction) -> Unit, on_notify? : (NamespaceNotify) -> Unit, on_downstream? : (DownstreamControl) -> Unit) -> Bool
 pub fn RelayEngine::set_subscription_congestion_paused(Self, PeerId, UInt64, TrackId, Bool) -> Bool
+pub fn RelayEngine::set_subscription_max_layers(Self, PeerId, UInt64, TrackId, Byte, Byte) -> Unit
 pub fn RelayEngine::set_subscription_max_tid(Self, PeerId, UInt64, TrackId, Byte) -> Unit
 pub fn RelayEngine::set_subscription_priority(Self, PeerId, UInt64, Byte) -> Bool
 pub fn RelayEngine::set_track_muted(Self, @wire.FullTrackName, Bool) -> Unit
@@ -280,6 +285,7 @@ pub fn RelayEngine::stats(Self) -> RelayStats
 pub fn RelayEngine::subscribe(Self, PeerId, UInt64, @wire.FullTrackName, params? : Array[@wire.MessageParam], now_ms? : UInt64, kind_hint? : TrackKind, on_upstream? : (UpstreamAction) -> Unit) -> SubscribeResult
 pub fn RelayEngine::subscribe_namespace(Self, PeerId, UInt64, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool
 pub fn RelayEngine::subscribe_tracks(Self, PeerId, UInt64, @wire.TrackNamespace, params? : Array[@wire.MessageParam], now_ms? : UInt64, on_downstream? : (DownstreamControl) -> Unit) -> SubscribeResult
+pub fn RelayEngine::subscription_active_max_lid(Self, PeerId, UInt64, TrackId) -> Byte
 pub fn RelayEngine::subscription_track(Self, PeerId, UInt64) -> @wire.FullTrackName?
 pub fn RelayEngine::track_cache_bytes(Self, TrackId) -> Int64?
 pub fn RelayEngine::track_properties(Self, TrackId) -> Array[@wire.KeyValuePair]
@@ -378,7 +384,7 @@ pub fn TrackCache::bytes_used(Self) -> Int64
 pub fn TrackCache::clear(Self) -> Unit
 pub fn TrackCache::clear_and_unregister(Self) -> Unit
 pub fn TrackCache::each_latest_keyframe_group(Self, (CachedObject) -> Unit, now_ms? : UInt64) -> Int32
-pub fn TrackCache::encode_fetch_stream(Self, UInt64, @wire.LocationFilter, Bool, @buffer.Buffer, now_ms? : UInt64) -> Int32 raise @wire.WireError
+pub fn TrackCache::encode_fetch_stream(Self, UInt64, @wire.LocationFilter, Bool, @buffer.Buffer, now_ms? : UInt64, predicate? : (CachedObject) -> Bool) -> Int32 raise @wire.WireError
 pub fn TrackCache::group_count(Self) -> Int32
 pub fn TrackCache::has_evicted_in_range(Self, ResolvedRange) -> Bool
 pub fn TrackCache::has_keyframe(Self) -> Bool

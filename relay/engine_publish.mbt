@@ -190,16 +190,18 @@ pub fn RelayEngine::subscribe_tracks(
       reason="per-peer namespace cap reached",
     )
   }
-  // Validate parameters upfront using shared strict parser.
-  match
+  // Validate parameters upfront using shared strict parser (including `TRACK_PROPERTY_FILTER 0x29`).
+  let parsed_st = match
     validate_and_parse_params(
       params,
       b'\x80',
       Descending,
       ObjLocation::none(),
+      max_filter_ranges=self.config.max_filter_ranges,
       allow_group_order=true,
+      allow_track_prop=true,
     ) {
-    Ok(_) => ()
+    Ok(v) => v
     Err(code) =>
       return if code == @wire.req_err_invalid_filter ||
         code == @wire.req_err_invalid_range {
@@ -225,16 +227,22 @@ pub fn RelayEngine::subscribe_tracks(
     req_id: request_id,
     prefix,
     params,
+    track_filter: parsed_st.range_filter,
     spawned_req_ids: [],
   }
   self.sub_tracks.push(entry)
 
-  // Immediately bind all currently live published tracks under `prefix`.
+  // Immediately bind all currently live published tracks under `prefix` matching `0x29` filter.
   let matching_tracks : Array[@wire.FullTrackName] = []
   self.tracks.each(fn(_, hub) {
+    let prop_ok = match entry.track_filter {
+      Some(rf) => rf.matches_track_properties(hub.track_properties)
+      None => true
+    }
     if hub.publisher_bound &&
       hub.publisher_peer != peer &&
-      namespace_has_prefix(hub.full_name.track_ns, prefix) {
+      namespace_has_prefix(hub.full_name.track_ns, prefix) &&
+      prop_ok {
       matching_tracks.push(hub.full_name)
     }
   })
@@ -245,7 +253,7 @@ pub fn RelayEngine::subscribe_tracks(
   for i = 0; i < matching_tracks.length(); i = i + 1 {
     let tr = matching_tracks[i]
     let sub_req_id = p.alloc_local_sub_req_id()
-    if self.subscribe(peer, sub_req_id, tr, params~, now_ms~)
+    if self.subscribe(peer, sub_req_id, tr, params=fwd_params, now_ms~)
       is Ok(track_id=tid, tx_alias~, largest~, late_join_objects~, ..) {
       entry.spawned_req_ids.push(sub_req_id)
       total_replayed += late_join_objects
@@ -397,26 +405,31 @@ pub fn RelayEngine::register_publisher(
     }
   }
 
-  // Auto-subscribe any active `SUBSCRIBE_TRACKS` watchers matching `track.track_ns`.
+  // Auto-subscribe any active `SUBSCRIBE_TRACKS` watchers matching `track.track_ns` and `0x29`.
   if !was_bound {
     for i = 0; i < self.sub_tracks.length(); i = i + 1 {
       let st = self.sub_tracks[i]
+      let prop_ok = match st.track_filter {
+        Some(rf) => rf.matches_track_properties(hub.track_properties)
+        None => true
+      }
       if st.peer_id != peer &&
         namespace_has_prefix(track.track_ns, st.prefix) &&
+        prop_ok &&
         self.peers.get(st.peer_id.key) is Some(sp) {
+        let (fwd_params, include_props) = filter_subscribe_tracks_publish_params(
+          st.params,
+        )
         let sub_req_id = sp.alloc_local_sub_req_id()
         if self.subscribe(
             st.peer_id,
             sub_req_id,
             track,
-            params=st.params,
+            params=fwd_params,
             now_ms~,
           )
           is Ok(tx_alias~, largest~, ..) {
           st.spawned_req_ids.push(sub_req_id)
-          let (fwd_params, include_props) = filter_subscribe_tracks_publish_params(
-            st.params,
-          )
           let tprops = if include_props {
             hub.track_properties.copy()
           } else {

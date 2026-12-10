@@ -25,7 +25,7 @@ pub fn MoqtSession::dropped_streams(Self) -> UInt64
 pub fn MoqtSession::finish_stream(Self, UInt64) -> Bool
 pub fn MoqtSession::has_rx_track_alias(Self, UInt64) -> Bool
 pub fn MoqtSession::has_tx_track_alias(Self, UInt64) -> Bool
-pub fn MoqtSession::new(Role, transport? : Transport, max_data_streams? : Int32, max_request_streams? : Int32, max_request_buffer_bytes? : Int32, max_object_properties? : Int32, max_request_updates? : UInt64, max_auth_token_cache_size? : UInt64, max_pending? : Int32, implementation? : Bytes, reject_after_goaway? : Bool, buffer_before_setup? : Bool) -> Self
+pub fn MoqtSession::new(Role, transport? : Transport, max_data_streams? : Int32, max_request_streams? : Int32, max_request_buffer_bytes? : Int32, max_object_properties? : Int32, max_request_updates? : UInt64, max_auth_token_cache_size? : UInt64, max_filter_ranges? : UInt64, max_pending? : Int32, implementation? : Bytes, reject_after_goaway? : Bool, buffer_before_setup? : Bool) -> Self
 pub fn MoqtSession::next_request_id(Self) -> UInt64
 pub fn MoqtSession::on_bidi_stream_data(Self, UInt64, BytesView, Bool) -> Unit
 pub fn MoqtSession::on_datagram(Self, BytesView, (@wire.ObjectChunk) -> Unit) -> Unit
@@ -36,6 +36,7 @@ pub fn MoqtSession::on_uni_stream_data(Self, UInt64, BytesView, Bool, (@wire.Obj
 pub fn MoqtSession::open_request_streams(Self) -> Int32
 pub fn MoqtSession::peer_goaway_received(Self) -> Bool
 pub fn MoqtSession::peer_max_auth_token_cache_size(Self) -> UInt64
+pub fn MoqtSession::peer_max_filter_ranges(Self) -> UInt64
 pub fn MoqtSession::request_buffered_bytes(Self) -> Int32
 pub fn MoqtSession::respond_error(Self, UInt64, UInt64, reason? : Bytes, retry_interval_ms? : UInt64, details? : Array[@wire.KeyValuePair]) -> Bool
 pub fn MoqtSession::respond_ok(Self, UInt64, params? : Array[@wire.MessageParam], track_properties? : Array[@wire.KeyValuePair], fin? : Bool) -> Bool

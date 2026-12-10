@@ -8,9 +8,19 @@ import {
 }
 
 // Values
+pub fn decode_private_loc_payload(BytesView) -> PrivateLocPayload raise LocError
+
 pub fn encode_loc_properties(@buffer.Buffer, LocFastMeta, configs? : LocConfigRefs, extra? : Array[@wire.KeyValuePair]) -> Unit raise @wire.WireError
 
+pub fn encode_private_loc_payload(BytesView, BytesView) -> Bytes
+
+pub fn encode_secure_object_immutable_props(UInt64) -> (Bytes, Bytes)
+
+pub fn extract_immutable_properties(BytesView) -> BytesView?
+
 pub fn extract_loc_configs(BytesView) -> LocConfigRefs raise LocError
+
+pub fn extract_secure_object_kid(BytesView) -> UInt64?
 
 pub fn frame_marking_byte0(start_of_frame? : Bool, end_of_frame? : Bool, independent? : Bool, discardable? : Bool, base_layer_sync? : Bool, temporal_id? : Byte) -> Byte
 
@@ -23,6 +33,10 @@ pub let prop_audio_level : UInt64
 pub let prop_codec_string : UInt64
 
 pub let prop_immutable_properties : UInt64
+
+pub let prop_private_properties : UInt64
+
+pub let prop_secure_object_kid : UInt64
 
 pub let prop_timescale : UInt64
 
@@ -68,6 +82,13 @@ pub fn LocFastMeta::temporal_id(Self) -> Byte
 pub fn LocFastMeta::timestamp_us(Self, default_timescale? : UInt64) -> UInt64?
 pub fn LocFastMeta::tl0_pic_idx(Self) -> Byte?
 pub fn LocFastMeta::voice_activity(Self) -> Bool
+
+pub(all) struct PrivateLocPayload {
+  meta : LocFastMeta
+  configs : LocConfigRefs
+  private_props_raw : BytesView
+  media_payload : BytesView
+}
 
 // Type aliases
 

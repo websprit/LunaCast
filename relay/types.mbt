@@ -285,6 +285,8 @@ pub(all) struct RelayConfig {
   max_active_streams_per_peer : Int32
   /// Maximum cached objects kept in a single group.
   max_objects_per_group : Int32
+  /// MOQT `draft-23` §3.3.2 `MAX_FILTER_RANGES` budget per subscription (0 disables Range Filters).
+  max_filter_ranges : Int32
 }
 
 ///|
@@ -308,6 +310,7 @@ pub fn RelayConfig::default() -> RelayConfig {
     max_trie_entries: 4_096,
     max_active_streams_per_peer: 128,
     max_objects_per_group: 512,
+    max_filter_ranges: 16,
   }
 }
 

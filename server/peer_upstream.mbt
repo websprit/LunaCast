@@ -404,6 +404,21 @@ fn ActivePeerConn::emit_fill_fetch_stream(
         lf
       }
   }
+  let eff_rf_params : Array[@wire.MessageParam] = []
+  let mut has_fill_rf = false
+  for p in fill_params {
+    if @wire.is_range_filter_param(p.ptype) {
+      has_fill_rf = true
+      eff_rf_params.push(p)
+    }
+  }
+  if !has_fill_rf {
+    for p in sub_params {
+      if @wire.is_range_filter_param(p.ptype) {
+        eff_rf_params.push(p)
+      }
+    }
+  }
   let fbuf = Buffer(capacity=1024)
   if relay.handle_fetch(
       self.peer_id,
@@ -412,6 +427,7 @@ fn ActivePeerConn::emit_fill_fetch_stream(
       abs_flt,
       descending=desc,
       now_ms~,
+      params=eff_rf_params,
       fbuf,
     )
     is @relay.ServedFromCache(objects_written~, ..) &&
@@ -940,10 +956,7 @@ fn parse_fetch_params(
     } else if p.ptype == @wire.param_include_properties &&
       p.value is @wire.U8(b'\x00') {
       inc_props = false
-    } else if p.ptype == @wire.param_subgroup_filter ||
-      p.ptype == @wire.param_objectid_filter ||
-      p.ptype == @wire.param_priority_filter ||
-      p.ptype == @wire.param_object_property_filter {
+    } else if p.ptype == @wire.param_track_property_filter {
       bad_filter = true
     }
   }

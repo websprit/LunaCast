@@ -215,6 +215,7 @@ pub fn parse_cli_args(
   let mut admin_rate_limit_rpm = base.admin_rate_limit_rpm
   let mut server_mode = base.server_mode
   let mut log_format = base.log_format
+  let mut wt_max_sessions = base.wt_max_sessions
 
   // 1. Ingest configuration & secrets from environment variables (never CLI argv).
   if @env.get_env_var("LUNACAST_NODE_ID") is Some(nid_env) &&
@@ -411,6 +412,12 @@ pub fn parse_cli_args(
       "text" => log_format = Text
       "json" => log_format = Json
       _ => return Err("LUNACAST_LOG_FORMAT must be 'text' or 'json'")
+    }
+  }
+  if @env.get_env_var("LUNACAST_WT_MAX_SESSIONS") is Some(v) && !v.is_empty() {
+    match parse_u32_simple(v[:]) {
+      Some(n) if n >= 1 && n <= 16 => wt_max_sessions = n.to_uint64()
+      _ => return Err("LUNACAST_WT_MAX_SESSIONS must be in 1..16")
     }
   }
 
@@ -690,6 +697,11 @@ pub fn parse_cli_args(
           "json" => log_format = Json
           _ => return Err("--log-format must be 'text' or 'json'")
         }
+      "wt-max-sessions" =>
+        match parse_u32_simple(val) {
+          Some(n) if n >= 1 && n <= 16 => wt_max_sessions = n.to_uint64()
+          _ => return Err("--wt-max-sessions must be in 1..16")
+        }
       _ => return Err("unknown flag: --\{key}")
     }
   }
@@ -779,6 +791,7 @@ pub fn parse_cli_args(
     admin_rate_limit_rpm,
     server_mode,
     log_format,
+    wt_max_sessions,
   })
 }
 

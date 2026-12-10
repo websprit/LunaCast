@@ -875,3 +875,62 @@ test "Security regression: WT ignored_streams has no 64-slot resurrection, enfor
   opt_orig.on_stream_data(4UL, no_orig_req, false)
   assert_eq(opt_orig.take_events().length(), 1)
 }
+
+///|
+test "WebTransport max_sessions > 1 automatically replenishes WT_MAX_DATA and WT_MAX_STREAMS credits" {
+  let srv = @webtransport_h3.H3WebTransportServer::new(max_sessions=4UL)
+  let cli_ctrl = @http3.control([
+    (@webtransport_h3.setting_enable_connect_protocol, 1UL),
+    (@webtransport_h3.setting_h3_datagram, 1UL),
+    (@webtransport_h3.setting_wt_enabled, 1UL),
+    (@webtransport_h3.setting_wt_initial_max_data, 1_048_576UL),
+    (@webtransport_h3.setting_wt_initial_max_streams_uni, 128UL),
+    (@webtransport_h3.setting_wt_initial_max_streams_bidi, 128UL),
+  ])
+  srv.on_stream_data(2UL, cli_ctrl, false)
+  ignore(srv.take_events())
+
+  let req = @http3.connect("https", "localhost", "/moq", "webtransport-h3", [])
+  srv.on_stream_data(0UL, req, false)
+  assert_true(srv.accept_session(0UL))
+  ignore(srv.take_events())
+  ignore(srv.take_actions())
+
+  // Consume >= 512 KiB across one uni stream -> MUST auto-emit WT_MAX_DATA capsule on session 0.
+  let hdr = @webtransport_h3.encode_uni_stream_header(0UL)
+  let chunk = Bytes::from_array(FixedArray::make(262_144, b'\x41'))
+  let first = {
+    let b = Buffer(capacity=hdr.length() + chunk.length())
+    b.write_bytesview(hdr[:])
+    b.write_bytesview(chunk[:])
+    b.to_bytes()
+  }
+  srv.on_stream_data(6UL, first, false)
+  assert_eq(srv.take_actions().length(), 0)
+  srv.on_stream_data(6UL, chunk, false)
+  let data_acts = srv.take_actions()
+  assert_true(
+    data_acts
+    .iter()
+    .any(fn(a) {
+      match a {
+        @webtransport_h3.WtAction::WriteStream(0UL, _, false) => true
+        _ => false
+      }
+    }),
+  )
+
+  // Close 64 client uni streams -> MUST auto-emit WT_MAX_STREAMS(uni) capsule on session 0.
+  let mut saw_streams_credit = false
+  for i = 0; i < 65; i = i + 1 {
+    let sid = 10UL + i.to_uint64() * 4UL
+    srv.on_stream_data(sid, hdr, true)
+    for act in srv.take_actions() {
+      if act is @webtransport_h3.WtAction::WriteStream(0UL, _, false) {
+        saw_streams_credit = true
+      }
+    }
+    ignore(srv.take_events())
+  }
+  assert_true(saw_streams_credit)
+}

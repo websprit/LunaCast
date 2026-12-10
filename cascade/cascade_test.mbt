@@ -890,3 +890,55 @@ test "PureCidRouter 4096-slot TTL affinity never overwrites active handshakes an
   assert_true(@driver.addr_eq(v6_a, v6_b))
   assert_eq(@driver.addr_hash64(v6_a), @driver.addr_hash64(v6_b))
 }
+
+///|
+test "L2 LoopStream preserves 2-byte LOC VIDEO_FRAME_MARKING spatial LID across workers for SVC shedding" {
+  let b0 = @loc.frame_marking_byte0(
+    start_of_frame=true,
+    end_of_frame=true,
+    independent=false,
+    discardable=false,
+    base_layer_sync=false,
+    temporal_id=b'\x01',
+  )
+  let marking = Bytes::from_array([b0, b'\x02'])
+  let meta = try! @loc.LocFastMeta::build(marking=marking[:])
+  let props_buf = Buffer()
+  try! @loc.encode_loc_properties(props_buf, meta)
+  let raw_props = props_buf.to_bytes()
+
+  let tid : @relay.TrackId = { key: { idx: 1, gen: 1U, }, }
+  let obj : @relay.FastObjectRef = {
+    track_id: tid,
+    delivery: @wire.Subgroup,
+    group_id: 5UL,
+    subgroup_id: 0UL,
+    object_id: 1UL,
+    priority: b'\x80',
+    default_priority: false,
+    status: @wire.obj_status_normal,
+    subgroup_first_object: false,
+    subgroup_end_of_group: false,
+    meta,
+    raw_props: raw_props[:],
+    payload_len: 4,
+    offset: 0,
+    payload: b"svc!"[:],
+    arrival_ms: 100UL,
+  }
+  let frames : Array[Bytes] = []
+  try! @cascade.encode_object_to_loop_frames(7U, obj, frames)
+  assert_eq(frames.length(), 1)
+  let raw_frame = frames[0]
+  let hdr = try! @cascade.decode_loop_header(raw_frame[0:32])
+  let plen = hdr.props_len.to_int()
+  let dlen = hdr.payload_len.to_int()
+  let props = raw_frame[32:32 + plen].to_owned()
+  let payload = raw_frame[32 + plen:32 + plen + dlen].to_owned()
+  let tracker = @cascade.LoopRxStreamTracker::new()
+  let out_obj = try! tracker.decode_to_fast_object(
+    tid, hdr, props, payload, 200UL,
+  )
+  assert_eq(out_obj.meta.layer_id(), Some(b'\x02'))
+  assert_eq(out_obj.meta.temporal_id(), b'\x01')
+}

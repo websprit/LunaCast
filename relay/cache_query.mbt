@@ -329,6 +329,7 @@ pub fn TrackCache::encode_fetch_stream(
   descending : Bool,
   buf : Buffer,
   now_ms~ : UInt64 = 0UL,
+  predicate~ : (CachedObject) -> Bool = _ => true,
 ) -> Int32 raise @wire.WireError {
   if filter.filter_type == @wire.loc_filter_relative_start ||
     filter.filter_type == @wire.loc_filter_next_object {
@@ -378,7 +379,7 @@ pub fn TrackCache::encode_fetch_stream(
     let mut pending_exp_end : UInt64? = None
     for oi = 0; oi < g.objects.length(); oi = oi + 1 {
       let o = g.objects[oi]
-      if !range.matches(o.group_id, o.object_id) {
+      if !range.matches(o.group_id, o.object_id) || !predicate(o) {
         continue
       }
       if self.is_object_expired(o.arrival_ms, now_ms) {

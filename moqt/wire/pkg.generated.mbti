@@ -29,6 +29,8 @@ pub fn decode_control_msg(BytesView, max_body? : Int32) -> (ControlMsg, Int32)? 
 
 pub fn decode_kvps(BytesView, UInt64) -> Array[KeyValuePair] raise WireError
 
+pub fn decode_range_filter(UInt64, BytesView) -> RangeFilterSpec raise WireError
+
 pub fn decode_varint(BytesView) -> (UInt64, Int32)?
 
 pub let default_max_control_message_bytes : Int32
@@ -50,6 +52,8 @@ pub fn encode_kvps(@buffer.Buffer, Array[KeyValuePair]) -> Unit raise WireError
 pub fn encode_object_datagram(@buffer.Buffer, DatagramObject) -> Unit raise WireError
 
 pub fn encode_params(@buffer.Buffer, UInt64, Array[MessageParam]) -> Unit raise WireError
+
+pub fn encode_range_filter(RangeFilterSpec) -> Bytes raise WireError
 
 pub fn encode_subgroup_header(@buffer.Buffer, SubgroupHeader) -> Unit
 
@@ -146,6 +150,8 @@ pub let group_order_ascending : Byte
 pub let group_order_descending : Byte
 
 pub fn is_grease_property(UInt64) -> Bool
+
+pub fn is_range_filter_param(UInt64) -> Bool
 
 pub fn is_reserved_dot_namespace(TrackNamespace) -> Bool
 
@@ -468,6 +474,12 @@ pub fn FetchWriter::write_end_of_range(Self, @buffer.Buffer, UInt64, UInt64, UIn
 pub fn FetchWriter::write_object(Self, @buffer.Buffer, UInt64, UInt64?, UInt64, Byte, BytesView, BytesView) -> Unit raise WireError
 
 #derive(Eq, @debug.Debug)
+pub(all) struct FilterRange {
+  start : UInt64
+  end_inclusive : UInt64
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) struct FullTrackName {
   track_ns : TrackNamespace
   name : Bytes
@@ -530,6 +542,15 @@ pub(all) enum ParamValue {
   Namespace(TrackNamespace)
   LocFilter(LocationFilter)
   Nested(Array[MessageParam])
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RangeFilterSpec {
+  param_type : UInt64
+  set_id : Byte
+  property_type : UInt64?
+  ranges : Array[FilterRange]
+  is_remove : Bool
 }
 
 #derive(Eq, @debug.Debug)

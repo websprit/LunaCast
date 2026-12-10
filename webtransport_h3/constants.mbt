@@ -333,6 +333,12 @@ priv struct ConnectStreamState {
   mut peer_max_data : UInt64
   mut peer_max_streams_bidi : UInt64
   mut peer_max_streams_uni : UInt64
+  mut local_rx_data_consumed : UInt64
+  mut local_max_data_sent : UInt64
+  mut local_closed_uni_streams : UInt64
+  mut local_max_streams_uni_sent : UInt64
+  mut local_closed_bidi_streams : UInt64
+  mut local_max_streams_bidi_sent : UInt64
 }
 
 ///|

@@ -428,7 +428,8 @@ pub fn encode_params(
   }
   for i = 1; i < sorted.length(); i = i + 1 {
     if sorted[i].ptype == sorted[i - 1].ptype &&
-      sorted[i].ptype != param_authorization_token {
+      sorted[i].ptype != param_authorization_token &&
+      !is_range_filter_param(sorted[i].ptype) {
       raise WireError(err_invalid_parameter, "duplicate parameter")
     }
   }
@@ -462,7 +463,10 @@ fn Cursor::params(
       raise WireError(err_delta_encoding_overflow, "parameter type overflow")
     }
     let t = prev + delta
-    if i > 0 && t == prev && t != param_authorization_token {
+    if i > 0 &&
+      t == prev &&
+      t != param_authorization_token &&
+      !is_range_filter_param(t) {
       raise WireError(err_invalid_parameter, "duplicate parameter")
     }
     prev = t

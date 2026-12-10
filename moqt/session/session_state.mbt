@@ -234,6 +234,7 @@ pub struct MoqtSession {
   priv max_object_properties : Int32
   priv max_request_updates : UInt64
   priv max_auth_token_cache_size : UInt64
+  priv max_filter_ranges : UInt64
   priv max_pending : Int32
   priv implementation : Bytes
   priv reject_after_goaway : Bool
@@ -248,6 +249,7 @@ pub struct MoqtSession {
   priv mut goaway_deadline_ms : UInt64?
   priv mut peer_max_request_updates : UInt64
   priv mut peer_max_auth_token_cache_size : UInt64
+  priv mut peer_max_filter_ranges : UInt64
   priv mut peer_max_control_bytes : Int32
   priv auth_token_cache : Map[UInt64, (UInt64, Bytes)]
   priv mut auth_token_cache_bytes : UInt64
@@ -291,6 +293,7 @@ pub fn MoqtSession::new(
   max_object_properties~ : Int32 = @wire.default_max_object_properties,
   max_request_updates~ : UInt64 = 8UL,
   max_auth_token_cache_size~ : UInt64 = 4_096UL,
+  max_filter_ranges~ : UInt64 = 16UL,
   max_pending~ : Int32 = 4_096,
   implementation~ : Bytes = b"LunaCast/0.1.0",
   reject_after_goaway~ : Bool = true,
@@ -306,6 +309,7 @@ pub fn MoqtSession::new(
     max_object_properties,
     max_request_updates,
     max_auth_token_cache_size,
+    max_filter_ranges,
     max_pending,
     implementation,
     reject_after_goaway,
@@ -319,6 +323,7 @@ pub fn MoqtSession::new(
     goaway_deadline_ms: None,
     peer_max_request_updates: 0UL,
     peer_max_auth_token_cache_size: 0UL,
+    peer_max_filter_ranges: 0UL,
     peer_max_control_bytes: @wire.default_max_control_message_bytes,
     auth_token_cache: Map([]),
     auth_token_cache_bytes: 0UL,
@@ -356,6 +361,11 @@ pub fn MoqtSession::state(self : MoqtSession) -> SessionState {
 ///|
 pub fn MoqtSession::peer_goaway_received(self : MoqtSession) -> Bool {
   self.peer_goaway
+}
+
+///|
+pub fn MoqtSession::peer_max_filter_ranges(self : MoqtSession) -> UInt64 {
+  self.peer_max_filter_ranges
 }
 
 ///|

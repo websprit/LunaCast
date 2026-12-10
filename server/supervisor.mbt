@@ -199,6 +199,7 @@ fn append_worker_tail_args(
       Json => "--log-format=json"
     },
   )
+  child_args.push("--wt-max-sessions=\{cfg.wt_max_sessions}")
 }
 
 ///|

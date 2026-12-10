@@ -95,6 +95,7 @@ fn H3WebTransportServer::classify_uni_stream(
       self.push_event(UniStreamOpened(session_id, sid))
       if rest.length() > 0 || fin {
         self.push_event(ClientUniData(session_id, sid, rest, fin))
+        self.replenish_wt_credits(session_id, rest.length(), fin, false)
       }
       if fin {
         self.retire_stream(sid)
@@ -173,6 +174,7 @@ fn H3WebTransportServer::classify_bidi_stream(
       self.push_event(BidiStreamOpened(session_id, sid))
       if rest.length() > 0 || fin {
         self.push_event(ClientBidiData(session_id, sid, rest, fin))
+        self.replenish_wt_credits(session_id, rest.length(), false, fin)
       }
       if fin {
         self.stream_set(sid, WtBidiReadClosed(session_id))
@@ -764,6 +766,7 @@ fn H3WebTransportServer::feed_capsule_bytes(
             self.push_event(SessionMaxStreams(st.session_id, false, val))
           } else {
             self.push_event(SessionFlowBlocked(st.session_id, ctype, val))
+            self.on_wt_peer_blocked(st, ctype)
           }
         }
         _ => {

@@ -174,6 +174,7 @@ priv struct SubBinding {
   group_order : GroupOrder
   mut raw_filter : @wire.LocationFilter
   mut range : ResolvedRange
+  mut range_filter : CompiledFilterSet?
   mut paused : Bool
   mut sfu_congestion_paused : Bool
   mut delivery_timeout_ms : UInt64
@@ -188,6 +189,7 @@ priv struct SubTracksEntry {
   req_id : UInt64
   prefix : @wire.TrackNamespace
   params : Array[@wire.MessageParam]
+  track_filter : CompiledFilterSet?
   spawned_req_ids : Array[UInt64]
 }
 

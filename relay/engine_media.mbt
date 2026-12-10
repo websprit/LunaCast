@@ -127,8 +127,17 @@ fn RelayEngine::dispatch_object_piece(
   for i = 0; i < subs.length(); i = i + 1 {
     let sub = subs[i]
     let sub_key : SubKey = { req_id: sub.req_id, track: tid, }
+    let rf_rejected = fan_obj.is_first_piece() &&
+      sub.range_filter is Some(rf) &&
+      !rf.matches_object(
+        fan_obj.subgroup_id,
+        fan_obj.object_id,
+        eff_pub_prio,
+        fan_obj.raw_props,
+      )
     if sub.paused ||
       sub.sfu_congestion_paused ||
+      rf_rejected ||
       !sub.range.matches(fan_obj.group_id, fan_obj.object_id) {
       // §11.3.2: If an open Subgroup stream omits an object due to pause or narrowed filter,
       // notify the pacer so resumption resets and opens a fresh Subgroup stream!
@@ -540,6 +549,7 @@ pub fn RelayEngine::handle_fetch(
   filter : @wire.LocationFilter,
   descending~ : Bool = false,
   now_ms~ : UInt64 = 0UL,
+  params~ : Array[@wire.MessageParam] = [],
   buf : Buffer,
 ) -> FetchResult {
   if is_forbidden_relay_namespace(track.track_ns) {
@@ -558,6 +568,18 @@ pub fn RelayEngine::handle_fetch(
       code=@wire.req_err_invalid_range,
       reason="FETCH forbids relative LOCATION_FILTER",
     )
+  }
+  let fetch_rf = match
+    compile_or_update_range_filters(
+      params,
+      None,
+      self.config.max_filter_ranges,
+      allow_track_prop=false,
+      allow_remove=false,
+    ) {
+    Ok((rf, _)) => rf
+    Err(code) =>
+      return Error(code~, reason="invalid FETCH Range Filter parameter")
   }
   guard self.find_track(track) is Some(tid) else {
     let upstream = self.find_upstream_publisher(track.track_ns, peer)
@@ -616,8 +638,27 @@ pub fn RelayEngine::handle_fetch(
       reason="FETCH Start Location exceeds Largest Object",
     )
   }
+  let predicate = fn(o : CachedObject) -> Bool {
+    match fetch_rf {
+      None => true
+      Some(rf) =>
+        rf.matches_object(
+          o.subgroup_id,
+          o.object_id,
+          o.priority,
+          o.raw_props[:],
+        )
+    }
+  }
   let res : Result[Int32, @wire.WireError] = Ok(
-    hub.cache.encode_fetch_stream(req_id, filter, descending, buf, now_ms~),
+    hub.cache.encode_fetch_stream(
+      req_id,
+      filter,
+      descending,
+      buf,
+      now_ms~,
+      predicate~,
+    ),
   ) catch {
     e => Err(e)
   }

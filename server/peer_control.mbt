@@ -258,6 +258,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                   filter,
                   descending=desc,
                   now_ms~,
+                  params~,
                   fbuf,
                 ) {
                 @relay.ServedFromCache(track_id=ftid, ..) => {

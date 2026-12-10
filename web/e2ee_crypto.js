@@ -1195,3 +1195,192 @@ export async function createRoomE2eeContextFromRawSecret(
   const slot = await createEpochSlot(subtle, suite, epoch, prkKey);
   return buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiReplay, slot);
 }
+
+// ---------------------------------------------------------------------------
+// Standard `draft-ietf-moq-secure-objects` + MSF (`draft-ietf-moq-msf-02`)
+// Bit-for-bit interoperable with MoonBit `sframe/secure_objects.mbt`.
+// ---------------------------------------------------------------------------
+
+const SO_KDF_PREFIX = te.encode("MOQ Secure Objects 1.0 ");
+const SO_AAD_PREFIX = te.encode("MOQ-SO-AAD-v1");
+const SO_MAX_OBJECT_ID = 0xffffffffn;
+
+export const MOQ_SECURE_OBJECTS_SUITES = Object.freeze({
+  "aes-128-gcm-sha256": SFRAME_SUITE_AES_128_GCM_SHA256_128,
+  "aes-256-gcm-sha512": SFRAME_SUITE_AES_256_GCM_SHA512_128,
+  "aes-128-ctr-hmac-sha256-80": SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_80,
+});
+
+function resolveSecureObjectsSuite(suiteOrName) {
+  const id =
+    typeof suiteOrName === "string"
+      ? MOQ_SECURE_OBJECTS_SUITES[suiteOrName]
+      : suiteOrName;
+  if (
+    id !== SFRAME_SUITE_AES_128_GCM_SHA256_128 &&
+    id !== SFRAME_SUITE_AES_256_GCM_SHA512_128 &&
+    id !== SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_80
+  ) {
+    throw new RangeError(`Unsupported moq-secure-objects cipher suite: ${suiteOrName}`);
+  }
+  return resolveCipherSuite(id);
+}
+
+function writeU32BE(out, off, n) {
+  out[off] = (n >>> 24) & 0xff;
+  out[off + 1] = (n >>> 16) & 0xff;
+  out[off + 2] = (n >>> 8) & 0xff;
+  out[off + 3] = n & 0xff;
+}
+
+function buildSecureObjectsKdfInfo(suiteId, trackNsWire, trackName, kidBig, roleSuffixBytes) {
+  const out = new Uint8Array(
+    SO_KDF_PREFIX.byteLength +
+      2 +
+      4 +
+      trackNsWire.byteLength +
+      4 +
+      trackName.byteLength +
+      8 +
+      roleSuffixBytes.byteLength,
+  );
+  let off = 0;
+  out.set(SO_KDF_PREFIX, off);
+  off += SO_KDF_PREFIX.byteLength;
+  out[off++] = (suiteId >> 8) & 0xff;
+  out[off++] = suiteId & 0xff;
+  writeU32BE(out, off, trackNsWire.byteLength);
+  off += 4;
+  out.set(trackNsWire, off);
+  off += trackNsWire.byteLength;
+  writeU32BE(out, off, trackName.byteLength);
+  off += 4;
+  out.set(trackName, off);
+  off += trackName.byteLength;
+  writeBeUint(out, off, kidBig, 8);
+  off += 8;
+  out.set(roleSuffixBytes, off);
+  return out;
+}
+
+export function formSecureObjectNonce(saltBytes, groupId, objectId) {
+  const salt = asUint8View(saltBytes);
+  if (salt.byteLength !== 12) {
+    throw new RangeError(`secure object salt must be 12 bytes, got ${salt.byteLength}`);
+  }
+  const gBig = toU64(groupId, "groupId");
+  const oBig = toU64(objectId, "objectId");
+  if (oBig > SO_MAX_OBJECT_ID) {
+    throw new RangeError("secure object objectId exceeds 32-bit nonce budget");
+  }
+  const nonce = new Uint8Array(12);
+  for (let i = 0; i < 8; i++) {
+    nonce[i] = salt[i] ^ Number((gBig >> BigInt((7 - i) * 8)) & 0xffn);
+  }
+  for (let j = 0; j < 4; j++) {
+    nonce[8 + j] = salt[8 + j] ^ Number((oBig >> BigInt((3 - j) * 8)) & 0xffn);
+  }
+  return nonce;
+}
+
+export function buildSecureObjectAad(
+  suiteOrName,
+  trackNsWire,
+  trackName,
+  groupId,
+  objectId,
+  kid,
+  immutableProps = new Uint8Array(0),
+) {
+  const suite = resolveSecureObjectsSuite(suiteOrName);
+  const ns = asUint8View(trackNsWire);
+  const tn = asUint8View(trackName);
+  const ip = asUint8View(immutableProps);
+  const gBig = toU64(groupId, "groupId");
+  const oBig = toU64(objectId, "objectId");
+  const kBig = toU64(kid, "kid");
+  const out = new Uint8Array(
+    SO_AAD_PREFIX.byteLength + 2 + 4 + ns.byteLength + 4 + tn.byteLength + 24 + 4 + ip.byteLength,
+  );
+  let off = 0;
+  out.set(SO_AAD_PREFIX, off);
+  off += SO_AAD_PREFIX.byteLength;
+  out[off++] = (suite.id >> 8) & 0xff;
+  out[off++] = suite.id & 0xff;
+  writeU32BE(out, off, ns.byteLength);
+  off += 4;
+  out.set(ns, off);
+  off += ns.byteLength;
+  writeU32BE(out, off, tn.byteLength);
+  off += 4;
+  out.set(tn, off);
+  off += tn.byteLength;
+  writeBeUint(out, off, gBig, 8);
+  off += 8;
+  writeBeUint(out, off, oBig, 8);
+  off += 8;
+  writeBeUint(out, off, kBig, 8);
+  off += 8;
+  writeU32BE(out, off, ip.byteLength);
+  off += 4;
+  out.set(ip, off);
+  return out;
+}
+
+export async function deriveSecureObjectKeys(
+  suiteOrName,
+  trackBaseKey,
+  trackNsWire,
+  trackName,
+  kid,
+) {
+  const subtle = requireSubtle();
+  const suite = resolveSecureObjectsSuite(suiteOrName);
+  const baseKey = asUint8View(trackBaseKey);
+  if (baseKey.byteLength < 16) {
+    throw new RangeError("trackBaseKey must be at least 16 bytes");
+  }
+  const ns = asUint8View(trackNsWire);
+  const tn = asUint8View(trackName);
+  const kBig = toU64(kid, "kid");
+  const prk = await hkdfExtractPrk(subtle, suite.hash, suite.nh, baseKey);
+  const prkKey = await importPrkHmacKey(subtle, suite.hash, prk);
+  const keyInfo = buildSecureObjectsKdfInfo(suite.id, ns, tn, kBig, te.encode(" key"));
+  const saltInfo = buildSecureObjectsKdfInfo(suite.id, ns, tn, kBig, te.encode(" salt"));
+  const key = new Uint8Array(await hkdfExpandFromPrkKey(subtle, prkKey, suite.nh, keyInfo, suite.nk));
+  const salt = new Uint8Array(await hkdfExpandFromPrkKey(subtle, prkKey, suite.nh, saltInfo, suite.nn));
+  prk.fill(0);
+  return { key, salt };
+}
+
+export async function createSecureObjectsContext(
+  suiteOrName,
+  trackBaseKey,
+  trackNsWire,
+  trackName,
+  kid,
+) {
+  const subtle = requireSubtle();
+  const suite = resolveSecureObjectsSuite(suiteOrName);
+  const ns = new Uint8Array(asUint8View(trackNsWire));
+  const tn = new Uint8Array(asUint8View(trackName));
+  const kBig = toU64(kid, "kid");
+  const { key, salt } = await deriveSecureObjectKeys(suite.id, trackBaseKey, ns, tn, kBig);
+  const encKeyMat = await prepareCryptoKeyMaterial(subtle, suite, key, ["encrypt"]);
+  const decKeyMat = await prepareCryptoKeyMaterial(subtle, suite, key, ["decrypt"]);
+  key.fill(0);
+  return {
+    kid: kBig,
+    suiteId: suite.id,
+    async sealObject(groupId, objectId, immutableProps, plaintext) {
+      const nonce = formSecureObjectNonce(salt, groupId, objectId);
+      const aad = buildSecureObjectAad(suite.id, ns, tn, groupId, objectId, kBig, immutableProps);
+      return aeadSealWithPrepared(subtle, suite, encKeyMat, nonce, aad, asUint8View(plaintext));
+    },
+    async openObject(groupId, objectId, immutableProps, ciphertext) {
+      const nonce = formSecureObjectNonce(salt, groupId, objectId);
+      const aad = buildSecureObjectAad(suite.id, ns, tn, groupId, objectId, kBig, immutableProps);
+      return aeadOpenWithPrepared(subtle, suite, decKeyMat, nonce, aad, asUint8View(ciphertext));
+    },
+  };
+}

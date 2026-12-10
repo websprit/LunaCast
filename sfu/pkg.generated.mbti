@@ -108,6 +108,7 @@ pub(all) struct LayerAllocation {
   layer_index : Int32
   target_track : @wire.FullTrackName?
   max_tid : Byte
+  max_lid : Byte
   allocated_bps : Int64
   changed : Bool
 }

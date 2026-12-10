@@ -12,15 +12,25 @@ pub fn aead_seal(CipherSuite, BytesView, BytesView, BytesView, BytesView) -> Byt
 
 pub fn build_frame_metadata(String, String, String, UInt64, UInt64, Bool) -> Bytes
 
+pub fn build_secure_object_aad(CipherSuite, BytesView, BytesView, UInt64, UInt64, UInt64, BytesView) -> Bytes
+
 pub fn decode_header(BytesView, strict_canonical? : Bool) -> (SFrameHeader, Int32) raise SFrameError
 
 pub fn derive_key_salt(CipherSuite, UInt64, BytesView) -> DerivedSecrets
+
+pub fn derive_secure_object_keys(CipherSuite, BytesView, BytesView, BytesView, UInt64) -> SecureObjectKeys raise SFrameError
 
 pub fn encode_header(kid~ : UInt64, ctr~ : UInt64) -> Bytes
 
 pub fn form_nonce(BytesView, UInt64) -> Bytes raise SFrameError
 
+pub fn form_secure_object_nonce(BytesView, UInt64, UInt64) -> Bytes raise SFrameError
+
 pub fn ratchet_base_key(CipherSuite, BytesView) -> Bytes
+
+pub fn secure_objects_suite_from_name(String) -> CipherSuite?
+
+pub fn secure_objects_suite_name(CipherSuite) -> String?
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -108,6 +118,21 @@ pub(all) struct SFrameHeader {
   raw : Bytes
   is_canonical : Bool
 }
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SecureObjectKeys {
+  key : Bytes
+  salt : Bytes
+}
+
+pub struct SecureObjectsContext {
+  // private fields
+}
+pub fn SecureObjectsContext::kid(Self) -> UInt64
+pub fn SecureObjectsContext::new(CipherSuite, BytesView, BytesView, BytesView, UInt64) -> Self raise SFrameError
+pub fn SecureObjectsContext::open_object(Self, UInt64, UInt64, BytesView, BytesView) -> Bytes raise SFrameError
+pub fn SecureObjectsContext::seal_object(Self, UInt64, UInt64, BytesView, BytesView) -> Bytes raise SFrameError
+pub fn SecureObjectsContext::suite(Self) -> CipherSuite
 
 // Type aliases
 

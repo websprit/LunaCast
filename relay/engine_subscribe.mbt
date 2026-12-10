@@ -5,6 +5,7 @@ priv struct ParsedSubParams {
   group_order : GroupOrder
   raw_filter : @wire.LocationFilter
   range : ResolvedRange
+  range_filter : CompiledFilterSet?
   paused : Bool
   delivery_timeout_ms : UInt64
   filter_updated : Bool
@@ -30,7 +31,11 @@ fn validate_and_parse_params(
     end_object: 0UL,
   },
   init_range~ : ResolvedRange = ResolvedRange::all(),
+  init_range_filter~ : CompiledFilterSet? = None,
+  max_filter_ranges~ : Int32 = 0,
   allow_group_order~ : Bool = true,
+  allow_track_prop~ : Bool = false,
+  allow_range_remove~ : Bool = false,
 ) -> Result[ParsedSubParams, UInt64] {
   let mut sub_priority = init_priority
   let mut group_order = init_order
@@ -127,14 +132,25 @@ fn validate_and_parse_params(
         @wire.VarInt(v) => new_group_request = Some(v)
         _ => return Err(@wire.err_invalid_parameter)
       }
-    } else if p.ptype == @wire.param_subgroup_filter ||
-      p.ptype == @wire.param_objectid_filter ||
-      p.ptype == @wire.param_priority_filter ||
-      p.ptype == @wire.param_object_property_filter ||
-      p.ptype == @wire.param_track_property_filter {
-      // draft-23 §3.3.2: MAX_FILTER_RANGES defaults to 0 -> MUST reject Range Filters!
-      return Err(@wire.req_err_invalid_filter)
+    } else if @wire.is_range_filter_param(p.ptype) {
+      // Validated and compiled below via `compile_or_update_range_filters`.
+      ()
     }
+  }
+
+  let (range_filter, rf_updated) = match
+    compile_or_update_range_filters(
+      params,
+      init_range_filter,
+      max_filter_ranges,
+      allow_track_prop~,
+      allow_remove=allow_range_remove,
+    ) {
+    Ok(v) => v
+    Err(code) => return Err(code)
+  }
+  if rf_updated {
+    filter_updated = true
   }
 
   let delivery_timeout_ms = if has_timeout_param {
@@ -158,6 +174,7 @@ fn validate_and_parse_params(
     group_order,
     raw_filter,
     range,
+    range_filter,
     paused,
     delivery_timeout_ms,
     filter_updated,
@@ -427,6 +444,7 @@ pub fn RelayEngine::subscribe(
       b'\x80',
       def_order,
       pre_largest,
+      max_filter_ranges=self.config.max_filter_ranges,
       allow_group_order=true,
     ) {
     Ok(v) => v
@@ -493,6 +511,7 @@ pub fn RelayEngine::subscribe(
     group_order: parsed.group_order,
     raw_filter: parsed.raw_filter,
     range: parsed.range,
+    range_filter: parsed.range_filter,
     paused: parsed.paused,
     sfu_congestion_paused: false,
     delivery_timeout_ms: parsed.delivery_timeout_ms,
@@ -543,6 +562,15 @@ pub fn RelayEngine::subscribe(
     let direct_sgs : Array[(UInt64, UInt64)] = []
     let replay_one = fn(cached : CachedObject) -> Unit {
       if !parsed.range.matches(cached.group_id, cached.object_id) {
+        return
+      }
+      if parsed.range_filter is Some(rf) &&
+        !rf.matches_object(
+          cached.subgroup_id,
+          cached.object_id,
+          cached.priority,
+          cached.raw_props[:],
+        ) {
         return
       }
       if !cached.is_datagram &&
@@ -799,7 +827,10 @@ pub fn RelayEngine::update_subscription(
           init_timeout_ms=b.delivery_timeout_ms,
           init_raw_filter=b.raw_filter,
           init_range=b.range,
+          init_range_filter=b.range_filter,
+          max_filter_ranges=self.config.max_filter_ranges,
           allow_group_order=false,
+          allow_range_remove=true,
         ) {
         Ok(v) => v
         Err(_) => return false
@@ -809,6 +840,7 @@ pub fn RelayEngine::update_subscription(
       b.paused = parsed.paused
       b.raw_filter = parsed.raw_filter
       b.range = parsed.range
+      b.range_filter = parsed.range_filter
       b.delivery_timeout_ms = parsed.delivery_timeout_ms
       let sub_key : SubKey = { req_id, track: found_tid, }
       sub_peer.pacer.update_subscription_priority(

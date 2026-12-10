@@ -890,3 +890,12 @@ test "regression: REQUEST_ERROR on one shared-alias Publish decrements refs inst
   srv.on_bidi_stream_data(12UL, bad_upd[:], false)
   assert_eq(srv.state(), Closed(@wire.err_invalid_parameter))
 }
+
+///|
+test "SETUP negotiates MAX_FILTER_RANGES option cleanly" {
+  let cli = @session.MoqtSession::new(Client, max_filter_ranges=12UL)
+  let srv = @session.MoqtSession::new(Server, max_filter_ranges=16UL)
+  handshake(cli, srv)
+  assert_eq(cli.peer_max_filter_ranges(), 16UL)
+  assert_eq(srv.peer_max_filter_ranges(), 12UL)
+}

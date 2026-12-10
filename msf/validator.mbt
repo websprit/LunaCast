@@ -18,6 +18,16 @@ fn valid_sframe_cipher_suite(name : String) -> Bool {
 }
 
 ///|
+fn valid_secure_objects_cipher_suite(name : String) -> Bool {
+  match name {
+    "aes-128-gcm-sha256"
+    | "aes-256-gcm-sha512"
+    | "aes-128-ctr-hmac-sha256-80" => true
+    _ => false
+  }
+}
+
+///|
 fn is_positive_whole_number(n : Double) -> Bool {
   !n.is_nan() && !n.is_inf() && n > 0.0 && n == n.floor()
 }
@@ -36,12 +46,21 @@ fn non_empty_string_field(m : Map[String, Json], key : String) -> Bool {
 }
 
 ///|
-fn track_validation_errors(track : MsfTrack) -> Array[String] {
+fn track_validation_errors(
+  track : MsfTrack,
+  allow_inline_track_base_key~ : Bool = false,
+) -> Array[String] {
   let errors : Array[String] = []
   let fields = track.fields
   let name = track.name()
   if name.is_empty() {
     errors.push("track has an empty name")
+  }
+  // Security guardrail: plaintext Catalogs MUST NOT leak raw `trackBaseKey` key material.
+  if fields.contains("trackBaseKey") && !allow_inline_track_base_key {
+    errors.push(
+      "track `\{name}` MUST NOT include plaintext `trackBaseKey` in an unencrypted Catalog",
+    )
   }
   match fields.get("encryptionScheme") {
     Some(String("sframe")) =>
@@ -56,6 +75,25 @@ fn track_validation_errors(track : MsfTrack) -> Array[String] {
             "track `\{name}` requires RFC 9605/10079 cipherSuite for SFrame encryption",
           )
       }
+    Some(String("moq-secure-objects")) => {
+      match fields.get("cipherSuite") {
+        Some(String(s)) if valid_secure_objects_cipher_suite(s) => ()
+        Some(String(s)) =>
+          errors.push(
+            "track `\{name}` has unsupported moq-secure-objects cipherSuite `\{s}`",
+          )
+        _ =>
+          errors.push(
+            "track `\{name}` requires a valid lowercase cipherSuite for moq-secure-objects",
+          )
+      }
+      match fields.get("keyId") {
+        Some(String(k)) if !k.trim().is_empty() => ()
+        Some(_) =>
+          errors.push("track `\{name}` has empty or non-string `keyId`")
+        None => ()
+      }
+    }
     _ => ()
   }
   if fields.get("packaging") is Some(String("loc")) {
@@ -114,6 +152,10 @@ fn check_alt_group_encryption(tracks : Array[MsfTrack]) -> Array[String] {
               let cs = track.get_string("cipherSuite").unwrap_or("")
               "sframe:\{cs}"
             }
+            Some("moq-secure-objects") => {
+              let cs = track.get_string("cipherSuite").unwrap_or("")
+              "moq-secure-objects:\{cs}"
+            }
             Some(other) => other
             None => "cleartext"
           }
@@ -135,7 +177,11 @@ fn check_alt_group_encryption(tracks : Array[MsfTrack]) -> Array[String] {
 
 ///|
 /// Validate an independent MSF Catalog and return all actionable violations.
-pub fn validate_catalog(cat : MsfCatalog) -> Result[Unit, Array[String]] {
+/// Set `allow_inline_track_base_key=true` ONLY when validating an end-to-end encrypted Catalog.
+pub fn validate_catalog(
+  cat : MsfCatalog,
+  allow_inline_track_base_key~ : Bool = false,
+) -> Result[Unit, Array[String]] {
   let errors : Array[String] = []
   match cat.root.get("version") {
     Some(String(v)) if v == msf_version => ()
@@ -145,7 +191,7 @@ pub fn validate_catalog(cat : MsfCatalog) -> Result[Unit, Array[String]] {
     errors.push(err)
   }
   for track in cat.tracks {
-    for err in track_validation_errors(track) {
+    for err in track_validation_errors(track, allow_inline_track_base_key~) {
       errors.push(err)
     }
   }
@@ -161,7 +207,10 @@ pub fn validate_catalog(cat : MsfCatalog) -> Result[Unit, Array[String]] {
 
 ///|
 /// Validate a delta update before applying it to an MSF Catalog.
-pub fn validate_delta(delta : MsfDelta) -> Result[Unit, Array[String]] {
+pub fn validate_delta(
+  delta : MsfDelta,
+  allow_inline_track_base_key~ : Bool = false,
+) -> Result[Unit, Array[String]] {
   let errors : Array[String] = []
   if delta.ops.is_empty() {
     errors.push("deltaUpdate must contain at least one operation")
@@ -170,7 +219,8 @@ pub fn validate_delta(delta : MsfDelta) -> Result[Unit, Array[String]] {
     match op {
       Add(tracks) =>
         for track in tracks {
-          for err in track_validation_errors(track) {
+          for
+            err in track_validation_errors(track, allow_inline_track_base_key~) {
             errors.push(err)
           }
         }

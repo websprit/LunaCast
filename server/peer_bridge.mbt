@@ -80,6 +80,7 @@ priv struct ActivePeerConn {
   mut last_keepalive_ms : UInt64
   allowed_origins : Array[String]
   require_origin : Bool
+  wt_max_sessions : UInt64
   mut is_wt : Bool
   mut transport_bound : Bool
   mut wt_session_id : UInt64?
@@ -116,6 +117,7 @@ fn ActivePeerConn::new(
   auth~ : AuthVerifier = AuthVerifier::new(),
   allowed_origins~ : Array[String] = [],
   require_origin~ : Bool = false,
+  wt_max_sessions~ : UInt64 = 1UL,
 ) -> ActivePeerConn {
   {
     peer_id,
@@ -129,6 +131,13 @@ fn ActivePeerConn::new(
     last_keepalive_ms: 0UL,
     allowed_origins,
     require_origin,
+    wt_max_sessions: if wt_max_sessions < 1UL {
+      1UL
+    } else if wt_max_sessions > 16UL {
+      16UL
+    } else {
+      wt_max_sessions
+    },
     is_wt: false,
     transport_bound: false,
     wt_session_id: None,
@@ -703,7 +712,7 @@ fn ActivePeerConn::on_quic_session_wake(
       }
       self.is_wt = true
       let wt_srv = @webtransport_h3.H3WebTransportServer::new(
-        max_sessions=1UL,
+        max_sessions=self.wt_max_sessions,
         allowed_origins=self.allowed_origins,
         require_origin=self.require_origin,
       )
@@ -836,19 +845,24 @@ fn ActivePeerConn::on_quic_session_wake(
               ignore(wt_srv.reject_session(req.session_id, status="406"))
               self.flush_wt(sess, now_us)
             }
-            offer => {
-              // RFC 9651 / draft-17 §3.3: only echo `wt-protocol` when client sent `wt-available-protocols`.
-              let extra : Array[@header.Header] = if offer is Matched {
-                [@header.Header::of("wt-protocol", "\"moqt-23\"")]
-              } else {
-                []
-              }
-              if wt_srv.accept_session(req.session_id, extra_headers=extra) {
-                self.wt_session_id = Some(req.session_id)
+            offer =>
+              if self.wt_session_id is Some(_) {
+                // One ActivePeerConn binds one MOQT session; fail-closed instead of overwriting active session.
+                ignore(wt_srv.reject_session(req.session_id, status="429"))
                 self.flush_wt(sess, now_us)
-                self.send_server_setup(sess, local_node)
+              } else {
+                // RFC 9651 / draft-17 §3.3: only echo `wt-protocol` when client sent `wt-available-protocols`.
+                let extra : Array[@header.Header] = if offer is Matched {
+                  [@header.Header::of("wt-protocol", "\"moqt-23\"")]
+                } else {
+                  []
+                }
+                if wt_srv.accept_session(req.session_id, extra_headers=extra) {
+                  self.wt_session_id = Some(req.session_id)
+                  self.flush_wt(sess, now_us)
+                  self.send_server_setup(sess, local_node)
+                }
               }
-            }
           }
         @webtransport_h3.WtEvent::ClientUniData(wsid, sid, view, fin) =>
           if self.wt_session_id == Some(wsid) {

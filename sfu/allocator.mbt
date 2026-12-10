@@ -94,6 +94,8 @@ pub(all) struct LayerAllocation {
   layer_index : Int32
   target_track : @wire.FullTrackName?
   max_tid : Byte
+  /// Spatial layer ceiling (`0..255`, `0xFF` = uncapped). Lowered on sustained lowest-layer loss.
+  max_lid : Byte
   allocated_bps : Int64
   changed : Bool
 }
@@ -321,17 +323,23 @@ pub fn PeerBandwidthAllocator::allocate(
     st.current_layer = next_l
     if next_l >= 0 && next_l < v.layers.length() {
       let lay = v.layers[next_l]
-      // If congested on the lowest layer, clip temporal enhancement layers (`max_tid = 0`).
+      // Progressive single-track SVC shedding on lowest layer: clip TID first (pto >= 1), then spatial LID (pto >= 2).
       let eff_tid = if next_l == 0 && congestion.pto_count > 0 {
         b'\x00'
       } else {
         lay.max_tid
+      }
+      let eff_lid = if next_l == 0 && congestion.pto_count >= 2 {
+        b'\x00'
+      } else {
+        b'\xFF'
       }
       out.push({
         alt_group: v.alt_group,
         layer_index: next_l,
         target_track: Some(lay.track),
         max_tid: eff_tid,
+        max_lid: eff_lid,
         allocated_bps: lay.bitrate_bps,
         changed: next_l != old_l,
       })
@@ -341,6 +349,7 @@ pub fn PeerBandwidthAllocator::allocate(
         layer_index: -1,
         target_track: None,
         max_tid: b'\x00',
+        max_lid: b'\x00',
         allocated_bps: 0L,
         changed: next_l != old_l,
       })

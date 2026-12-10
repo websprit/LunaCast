@@ -909,10 +909,11 @@ fn WorkerRuntime::tick_sfu_controllers(
       for item in sub_lookup {
         let (ag, req_id, tid, cur_sub_tr) = item
         if ag == alloc.alt_group {
-          self.relay.set_subscription_max_tid(
+          self.relay.set_subscription_max_layers(
             pc.peer_id,
             req_id,
             tid,
+            alloc.max_lid,
             alloc.max_tid,
           )
           let cong_paused = alloc.layer_index < 0

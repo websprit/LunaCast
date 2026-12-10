@@ -519,6 +519,7 @@ async fn dispatch_ws_moqt_events(
                     flt,
                     descending=desc,
                     now_ms=cur_ms,
+                    params~,
                     fbuf,
                   ) {
                   @relay.ServedFromCache(track_id=ftid, ..) => {

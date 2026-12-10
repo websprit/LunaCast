@@ -877,3 +877,17 @@ async test "Phase 2.3: Admin HTTP enforces 429 rate limit with Retry-After, room
     worker.stop_flag = true
   })
 }
+
+///|
+test "Stage 5: --wt-max-sessions bounds check and supervisor worker passthrough" {
+  let ok_cfg = match parse_cli_args(["lunacast", "--wt-max-sessions=4"]) {
+    Ok(c) => c
+    Err(e) => fail("unexpected parse error: \{e}")
+  }
+  assert_eq(ok_cfg.wt_max_sessions(), 4UL)
+  assert_true(parse_cli_args(["lunacast", "--wt-max-sessions=0"]) is Err(_))
+  assert_true(parse_cli_args(["lunacast", "--wt-max-sessions=17"]) is Err(_))
+  let tail : Array[String] = []
+  append_worker_tail_args(ok_cfg, 1, "127.0.0.1:4433", tail)
+  assert_true(tail.contains("--wt-max-sessions=4"))
+}

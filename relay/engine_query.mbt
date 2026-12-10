@@ -366,6 +366,36 @@ pub fn RelayEngine::rebind_subscription_track(
 }
 
 ///|
+/// Dynamically adjust spatial (`LID`) and temporal (`TID`) layer ceilings for one subscription.
+pub fn RelayEngine::set_subscription_max_layers(
+  self : RelayEngine,
+  peer : PeerId,
+  req_id : UInt64,
+  track_id : TrackId,
+  max_lid : Byte,
+  max_tid : Byte,
+) -> Unit {
+  guard self.peers.get(peer.key) is Some(sp) else { return }
+  sp.pacer.set_subscription_max_layers(
+    { req_id, track: track_id, },
+    max_lid,
+    max_tid,
+  )
+}
+
+///|
+/// Return the currently active spatial layer cap (`0..255`, `0xFF` = uncapped) for one subscription.
+pub fn RelayEngine::subscription_active_max_lid(
+  self : RelayEngine,
+  peer : PeerId,
+  req_id : UInt64,
+  track_id : TrackId,
+) -> Byte {
+  guard self.peers.get(peer.key) is Some(sp) else { return b'\xFF' }
+  sp.pacer.subscription_active_max_lid({ req_id, track: track_id, })
+}
+
+///|
 fn pacer_drop_breakdown(pacer : PeerPacer) -> (UInt64, UInt64, UInt64) {
   let st = pacer.stats()
   let ttl = pacer.ttl_dropped()

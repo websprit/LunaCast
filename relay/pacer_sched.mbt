@@ -237,9 +237,12 @@ pub fn PeerPacer::enqueue_routed(
 ) -> EnqueueOutcome {
   let is_first = obj.is_first_piece()
   let is_last = obj.is_last_piece()
-  let is_keyframe = is_first &&
+  let obj_lid = obj.meta.layer_id()
+  let is_raw_keyframe = is_first &&
     obj.status == @wire.obj_status_normal &&
     is_keyframe_object(obj.meta, obj.subgroup_id, obj.object_id)
+  let is_base_keyframe = is_raw_keyframe &&
+    (obj_lid is None || obj_lid == Some(b'\x00'))
   let wm = self.get_or_add_watermark(route.sub)
 
   if route.kind == Video {
@@ -247,9 +250,10 @@ pub fn PeerPacer::enqueue_routed(
       self.stale_dropped_cnt += 1UL
       return DroppedStaleGroup
     }
-    if is_keyframe {
-      // A new keyframe starts an independent decoding boundary: restore active TID to target.
+    if is_base_keyframe {
+      // Base-layer keyframe starts an independent decoding boundary: restore active TID & LID to target.
       wm.active_max_tid = wm.target_max_tid
+      wm.active_max_lid = wm.target_max_lid
       if !wm.has_keyframe || obj.group_id > wm.latest_keyframe_group {
         wm.has_keyframe = true
         wm.latest_keyframe_group = obj.group_id
@@ -293,10 +297,10 @@ pub fn PeerPacer::enqueue_routed(
     }
   }
 
-  // Level 1: Mild congestion LOC shedding & RFC 9626 temporal-layer up-switch gating (`B=1`).
+  // Level 1: Mild congestion LOC SVC shedding (TID first, then LID) & RFC 9626 up-switch gating (`I=1` / `B=1`).
   if is_first &&
     route.kind == Video &&
-    !is_keyframe &&
+    !is_base_keyframe &&
     obj.status == @wire.obj_status_normal &&
     obj.meta.has_video_marking() {
     let in_flight = if sidx >= 0 {
@@ -311,27 +315,42 @@ pub fn PeerPacer::enqueue_routed(
     let stream_full = in_flight >= self.stream_low_watermark
     let congested = lag_exceeded || queue_half || stream_full
     let tid = obj.meta.temporal_id()
-    // Recovery gate: once temporal layers were shed, NEVER admit higher TID frames until a
-    // keyframe or an RFC 9626 `base_layer_sync` (`B=1`) up-switch point arrives under calm load.
-    if !congested &&
-      wm.active_max_tid < wm.target_max_tid &&
-      obj.meta.base_layer_sync() {
-      wm.active_max_tid = wm.target_max_tid
+    let can_upswitch = obj.meta.is_independent() || obj.meta.base_layer_sync()
+    // Recovery gate: once temporal or spatial layers were shed, NEVER admit higher layers until
+    // an independent frame (`I=1`) or RFC 9626 `base_layer_sync` (`B=1`) arrives under calm load.
+    if !congested && can_upswitch {
+      if wm.active_max_tid < wm.target_max_tid {
+        wm.active_max_tid = wm.target_max_tid
+      }
+      if wm.active_max_lid < wm.target_max_lid {
+        wm.active_max_lid = wm.target_max_lid
+      }
     }
     let mut shed = false
     if tid > wm.active_max_tid {
       shed = true
-    } else if congested &&
-      (obj.meta.is_discardable() || tid >= self.level1_drop_min_tid) {
+    } else if obj_lid is Some(lid) && lid > wm.active_max_lid {
       shed = true
-      if tid >= self.level1_drop_min_tid {
-        let lower_cap = if self.level1_drop_min_tid.to_int() > 0 {
-          (self.level1_drop_min_tid.to_int() - 1).to_byte()
-        } else {
-          b'\x00'
+    } else if congested {
+      if obj.meta.is_discardable() || tid >= self.level1_drop_min_tid {
+        // Drop temporal enhancement layers FIRST.
+        shed = true
+        if tid >= self.level1_drop_min_tid {
+          let lower_cap = if self.level1_drop_min_tid.to_int() > 0 {
+            (self.level1_drop_min_tid.to_int() - 1).to_byte()
+          } else {
+            b'\x00'
+          }
+          if lower_cap < wm.active_max_tid {
+            wm.active_max_tid = lower_cap
+          }
         }
-        if lower_cap < wm.active_max_tid {
-          wm.active_max_tid = lower_cap
+      } else if obj_lid is Some(lid) && lid > b'\x00' {
+        // Temporal layers already at base (`TID=0`) under sustained congestion: drop upper spatial LID.
+        shed = true
+        let lower_lid = (lid.to_int() - 1).to_byte()
+        if lower_lid < wm.active_max_lid {
+          wm.active_max_lid = lower_lid
         }
       }
     }
@@ -394,7 +413,7 @@ pub fn PeerPacer::enqueue_routed(
       }
       None => ()
     }
-    if route.kind == Audio || is_keyframe || !is_first {
+    if route.kind == Audio || is_base_keyframe || !is_first {
       match
         self.find_oldest_video_group(
           false,
@@ -413,7 +432,7 @@ pub fn PeerPacer::enqueue_routed(
         None => ()
       }
     }
-    if route.kind == Video && !is_keyframe {
+    if route.kind == Video && !is_base_keyframe {
       if obj.delivery == @wire.Subgroup {
         self.notify_subgroup_gap(route.sub, obj.group_id, obj.subgroup_id)
       }
@@ -795,7 +814,8 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
       item.meta.has_video_marking() &&
       (
         item.meta.is_discardable() ||
-        item.meta.temporal_id() >= self.level1_drop_min_tid
+        item.meta.temporal_id() >= self.level1_drop_min_tid ||
+        (item.meta.layer_id() is Some(lid) && lid > b'\x00')
       ) {
       self.l1_dropped_cnt += 1UL
       if (item.fin_after || st.reset_on_drain) && st.ring.is_empty() {
