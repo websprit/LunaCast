@@ -177,6 +177,16 @@ fn append_worker_tail_args(
   if cfg.allow_insecure_transport {
     child_args.push("--allow-insecure-transport=true")
   }
+  child_args.push("--cascade-link-cost=\{cfg.cascade_link_cost}")
+  child_args.push("--max-rooms-per-node=\{cfg.max_rooms_per_node}")
+  child_args.push(
+    "--max-participants-per-room=\{cfg.max_participants_per_room}",
+  )
+  child_args.push(
+    "--max-publish-ops-per-track=\{cfg.max_publish_ops_per_track}",
+  )
+  child_args.push("--max-catalog-bytes=\{cfg.max_catalog_bytes}")
+  child_args.push("--admin-rate-limit-rpm=\{cfg.admin_rate_limit_rpm}")
 }
 
 ///|

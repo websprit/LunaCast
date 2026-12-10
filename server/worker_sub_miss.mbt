@@ -134,9 +134,14 @@ fn WorkerRuntime::handle_sub_miss(
     exclude_node=self.cfg.node_id,
     now_ms~,
   )
-  let ranked = rank_l3_route_origins(self.cfg.node_id, track, origins, nid => {
-    ctx.dir.get_node(nid, now_ms~)
-  })
+  let ranked = rank_l3_route_origins_with_penalties(
+    self.cfg.node_id,
+    track,
+    origins,
+    nid => ctx.dir.get_node(nid, now_ms~),
+    self.l3_origin_penalty_until_ms,
+    now_ms,
+  )
   if !ranked.is_empty() {
     // HRW Rendezvous Worker election: when running multi-worker (`workers > 1`), only the
     // designated rendezvous worker pulls cross-node; siblings pull from it over L2 Loopback!

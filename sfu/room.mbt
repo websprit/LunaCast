@@ -919,3 +919,40 @@ pub fn RoomManager::resolve_alt_group_layers(
   }
   Some(("room/\{room_id}/\{uid}#alt\{alt_id}", cands))
 }
+
+///|
+pub fn RoomManager::room_count(self : RoomManager) -> Int32 {
+  self.rooms.length()
+}
+
+///|
+pub fn RoomManager::participant_count(
+  self : RoomManager,
+  room_id : String,
+) -> Int32 {
+  match self.rooms.get(room_id) {
+    Some(rm) => rm.participants.length()
+    None => 0
+  }
+}
+
+///|
+pub fn RoomManager::has_participant(
+  self : RoomManager,
+  room_id : String,
+  uid : String,
+) -> Bool {
+  match self.rooms.get(room_id) {
+    Some(rm) => rm.participants.contains(uid)
+    None => false
+  }
+}
+
+///|
+pub fn RoomManager::total_participants(self : RoomManager) -> Int32 {
+  let mut total = 0
+  for _, rm in self.rooms {
+    total += rm.participants.length()
+  }
+  total
+}

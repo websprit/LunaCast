@@ -245,6 +245,12 @@ pub struct WorkerRuntime {
   priv mut stop_flag : Bool
   priv mut active_ws_conns : Int32
   priv ws_peers : Map[@relay.PeerId, ActiveWsPeer]
+  /// Monotonic process startup generation fencing stale zombie writes in `ClusterDirectory`.
+  priv node_epoch : UInt64
+  /// Short-term L3 failover penalty map (`origin_node -> penalized_until_ms`, capped at 128).
+  priv l3_origin_penalty_until_ms : Map[UInt16, UInt64]
+  priv admin_limiter : AdminRateLimiter
+  priv track_rate_limiter : TrackRateLimiter
 }
 
 ///|
@@ -283,6 +289,14 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     ed25519_pub=cfg.auth_jwt_ed25519_pub,
     required_root=cfg.auth_required_root,
   )
+  let rand2 = @driver.crypto_rand(2)
+  let rand_lo = (rand2.unsafe_get(0).to_uint64() << 8) |
+    rand2.unsafe_get(1).to_uint64()
+  let wall_ms = (@async.now() & 0xFFFF_FFFF_FFFFL).reinterpret_as_uint64()
+  let mut node_epoch = (wall_ms << 16) | rand_lo
+  if node_epoch == 0UL {
+    node_epoch = 1UL
+  }
   {
     cfg,
     auth,
@@ -341,6 +355,10 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     stop_flag: false,
     active_ws_conns: 0,
     ws_peers: Map([]),
+    node_epoch,
+    l3_origin_penalty_until_ms: Map([]),
+    admin_limiter: AdminRateLimiter::new(cfg.admin_rate_limit_rpm),
+    track_rate_limiter: TrackRateLimiter::new(cfg.max_publish_ops_per_track),
   }
 }
 

@@ -32,6 +32,7 @@ test "cluster codecs, base64, rendezvous hashing, and HopLimit loop guard" {
     status: Healthy,
     revision: 42UL,
     lease_until_ms: 99_000UL,
+    node_epoch: 0UL,
   }
   let nd_wire = try! @cluster.encode_node_record(nd)
   assert_eq(try! @cluster.decode_node_record(nd_wire[:]), nd)
@@ -42,6 +43,9 @@ test "cluster codecs, base64, rendezvous hashing, and HopLimit loop guard" {
     hop_count: b'\x02',
     revision: 11UL,
     lease_until_ms: 88_000UL,
+    hop_path: [],
+    route_cost: 100U,
+    origin_epoch: 0UL,
   }
   let rt_wire = try! @cluster.encode_route_origin(rt)
   assert_eq(try! @cluster.decode_route_origin(rt_wire[:]), rt)
@@ -79,6 +83,7 @@ async test "StandaloneDirectory lifecycle, lease expiry, and GOAWAY migration UR
       status: Healthy,
       revision: 0UL,
       lease_until_ms: 0UL,
+      node_epoch: 0UL,
     },
     ttl_ms=5000UL,
     now_ms=1000UL,
@@ -92,6 +97,7 @@ async test "StandaloneDirectory lifecycle, lease expiry, and GOAWAY migration UR
       status: Healthy,
       revision: 0UL,
       lease_until_ms: 0UL,
+      node_epoch: 0UL,
     },
     ttl_ms=5000UL,
     now_ms=1000UL,
@@ -104,6 +110,9 @@ async test "StandaloneDirectory lifecycle, lease expiry, and GOAWAY migration UR
         hop_count: b'\x00',
         revision: 0UL,
         lease_until_ms: 0UL,
+        hop_path: [],
+        route_cost: 100U,
+        origin_epoch: 0UL,
       },
       ttl_ms=5000UL,
       now_ms=1000UL,
@@ -203,6 +212,7 @@ async test "EtcdDirectory syncs nodes, routes, and drain state over live HTTP et
         status: Healthy,
         revision: 0UL,
         lease_until_ms: 0UL,
+        node_epoch: 0UL,
       },
       ttl_ms=10_000UL,
       now_ms=100UL,
@@ -216,6 +226,7 @@ async test "EtcdDirectory syncs nodes, routes, and drain state over live HTTP et
         status: Healthy,
         revision: 0UL,
         lease_until_ms: 0UL,
+        node_epoch: 0UL,
       },
       ttl_ms=10_000UL,
       now_ms=100UL,
@@ -228,6 +239,9 @@ async test "EtcdDirectory syncs nodes, routes, and drain state over live HTTP et
           hop_count: b'\x00',
           revision: 0UL,
           lease_until_ms: 0UL,
+          hop_path: [],
+          route_cost: 100U,
+          origin_epoch: 0UL,
         },
         ttl_ms=10_000UL,
         now_ms=100UL,
@@ -378,6 +392,7 @@ async test "RedisDirectory syncs over live TCP RESP2 server using AUTH + SCAN + 
         status: Healthy,
         revision: 0UL,
         lease_until_ms: 0UL,
+        node_epoch: 0UL,
       },
       ttl_ms=10_000UL,
       now_ms=100UL,
@@ -390,6 +405,9 @@ async test "RedisDirectory syncs over live TCP RESP2 server using AUTH + SCAN + 
           hop_count: b'\x00',
           revision: 0UL,
           lease_until_ms: 0UL,
+          hop_path: [],
+          route_cost: 100U,
+          origin_epoch: 0UL,
         },
         ttl_ms=10_000UL,
         now_ms=100UL,
@@ -461,6 +479,7 @@ async test "StaticGossipDirectory 3-node UDP mesh converges and rejects forged H
       status: Healthy,
       revision: 0UL,
       lease_until_ms: 0UL,
+      node_epoch: 0UL,
     },
     ttl_ms=10_000UL,
     now_ms=100UL,
@@ -473,6 +492,9 @@ async test "StaticGossipDirectory 3-node UDP mesh converges and rejects forged H
         hop_count: b'\x00',
         revision: 0UL,
         lease_until_ms: 0UL,
+        hop_path: [],
+        route_cost: 100U,
+        origin_epoch: 0UL,
       },
       ttl_ms=10_000UL,
       now_ms=100UL,
@@ -494,6 +516,7 @@ async test "StaticGossipDirectory 3-node UDP mesh converges and rejects forged H
       status: Healthy,
       revision: 0UL,
       lease_until_ms: 0UL,
+      node_epoch: 0UL,
     },
     ttl_ms=10_000UL,
     now_ms=100UL,
@@ -580,6 +603,9 @@ async test "StaticGossipDirectory blocks hop_count=255 wrap, replays, and expire
     hop_count: b'\xFF',
     revision: 99UL,
     lease_until_ms: 5000UL,
+    hop_path: [],
+    route_cost: 100U,
+    origin_epoch: 0UL,
   }
   let rt_body = @cluster.encode_route_origin(wrap_rt)
   let wall_ms = (@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64()
@@ -634,6 +660,7 @@ async test "StaticGossipDirectory blocks hop_count=255 wrap, replays, and expire
       status: Healthy,
       revision: 0UL,
       lease_until_ms: 0UL,
+      node_epoch: 0UL,
     },
     ttl_ms=500UL,
     now_ms=1000UL,
@@ -692,6 +719,7 @@ async test "EtcdDirectory re-grants lease when keepalive returns expired TTL=0" 
       status: Healthy,
       revision: 0UL,
       lease_until_ms: 0UL,
+      node_epoch: 0UL,
     }
     d.register_or_renew_node(nd, ttl_ms=10_000UL, now_ms=100UL)
     assert_eq(grant_calls, 1)
@@ -756,6 +784,7 @@ async test "RedisDirectory preserves live cache entries when SCAN hits safety ca
         status: Healthy,
         revision: 0UL,
         lease_until_ms: 0UL,
+        node_epoch: 0UL,
       },
       ttl_ms=10_000UL,
       now_ms=100UL,
@@ -788,6 +817,9 @@ async test "regression: Gossip 64-packet out-of-order anti-replay window and con
       hop_count: b'\x00',
       revision: rev,
       lease_until_ms: 10_000UL,
+      hop_path: [],
+      route_cost: 100U,
+      origin_epoch: 0UL,
     }
     let body = try! @cluster.encode_route_origin(rt)
     let wall_ms = (@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64()
@@ -887,6 +919,9 @@ async test "regression: Gossip 64-packet out-of-order anti-replay window and con
                 hop_count: b'\x00',
                 revision: 0UL,
                 lease_until_ms: 0UL,
+                hop_path: [3],
+                route_cost: 100U,
+                origin_epoch: 0UL,
               },
               ttl_ms=5000UL,
               now_ms=100UL,
@@ -913,6 +948,7 @@ async test "Security regression: reject empty route/bad public_uri, directory HM
         status: Healthy,
         revision: 1UL,
         lease_until_ms: 1000UL,
+        node_epoch: 0UL,
       }),
     ) catch {
       _ => None
@@ -927,6 +963,9 @@ async test "Security regression: reject empty route/bad public_uri, directory HM
         hop_count: b'\x00',
         revision: 1UL,
         lease_until_ms: 1000UL,
+        hop_path: [],
+        route_cost: 100U,
+        origin_epoch: 0UL,
       }),
     ) catch {
       _ => None
@@ -984,6 +1023,7 @@ async test "Security regression: reject empty route/bad public_uri, directory HM
       status: Healthy,
       revision: 1UL,
       lease_until_ms: 0UL,
+      node_epoch: 0UL,
     },
     ttl_ms=30_000UL,
     now_ms=now,
@@ -996,6 +1036,9 @@ async test "Security regression: reject empty route/bad public_uri, directory HM
         hop_count: b'\x00',
         revision: 1UL,
         lease_until_ms: 0UL,
+        hop_path: [],
+        route_cost: 100U,
+        origin_epoch: 0UL,
       },
       ttl_ms=30_000UL,
       now_ms=now,
@@ -1117,4 +1160,461 @@ async test "Gossip cluster synchronizes monotonic SubjectRevocation and LWW Trac
   g1_raw.close()
   g2_raw.close()
   g3_raw.close()
+}
+
+///|
+fn write_u16_be_test(buf : Buffer, v : Int32) -> Unit {
+  buf.write_byte(((v >> 8) & 0xFF).to_byte())
+  buf.write_byte((v & 0xFF).to_byte())
+}
+
+///|
+fn write_u64_be_test(buf : Buffer, v : UInt64) -> Unit {
+  for s = 56; s >= 0; s = s - 8 {
+    buf.write_byte(((v >> s) & 0xFFUL).to_byte())
+  }
+}
+
+///|
+test "Phase 2.1: v1 LN/LR backward decode, v2 LO/LS roundtrip, hop_path anti-loop, and Healthy>Draining+cost+penalty ranking" {
+  // 1. Hand-craft legacy v1 NodeRecord ("LN", 0x4C4E) and verify backward-compatible decode (`node_epoch == 0UL`).
+  let v1_nd = Buffer(capacity=64)
+  write_u16_be_test(v1_nd, 0x4C4E)
+  write_u16_be_test(v1_nd, 9)
+  v1_nd.write_byte(b'\x04')
+  v1_nd.write_byte(b'\x01')
+  write_u64_be_test(v1_nd, 55UL)
+  write_u64_be_test(v1_nd, 120_000UL)
+  let pub_u = b"https://n9.local:4433/moq"
+  let mesh_u = b"10.0.0.9:15433"
+  write_u16_be_test(v1_nd, pub_u.length())
+  v1_nd.write_bytesview(pub_u[:])
+  write_u16_be_test(v1_nd, mesh_u.length())
+  v1_nd.write_bytesview(mesh_u[:])
+  let dec_v1_nd = try! @cluster.decode_node_record(v1_nd.to_bytes()[:])
+  assert_eq(dec_v1_nd.node_id, 9)
+  assert_eq(dec_v1_nd.node_epoch, 0UL)
+  assert_eq(dec_v1_nd.public_uri, "https://n9.local:4433/moq")
+  assert_eq(dec_v1_nd.mesh_addr, "10.0.0.9:15433")
+
+  // 2. Hand-craft legacy v1 RouteOrigin ("LR", 0x4C52) -> auto-populates `hop_path=[origin]`, `route_cost=hop*100`, `origin_epoch=0`.
+  let v1_rt = Buffer(capacity=64)
+  write_u16_be_test(v1_rt, 0x4C52)
+  write_u16_be_test(v1_rt, 9)
+  v1_rt.write_byte(b'\x02')
+  v1_rt.write_byte(b'\x02')
+  write_u64_be_test(v1_rt, 77UL)
+  write_u64_be_test(v1_rt, 120_000UL)
+  write_u16_be_test(v1_rt, 4)
+  v1_rt.write_bytesview(b"room"[:])
+  write_u16_be_test(v1_rt, 4)
+  v1_rt.write_bytesview(b"demo"[:])
+  let dec_v1_rt = try! @cluster.decode_route_origin(v1_rt.to_bytes()[:])
+  assert_eq(dec_v1_rt.origin_node, 9)
+  assert_eq(dec_v1_rt.hop_path, [9])
+  assert_eq(dec_v1_rt.route_cost, 200U)
+  assert_eq(dec_v1_rt.origin_epoch, 0UL)
+
+  // 3. v2 LO/LS exact roundtrip with `node_epoch`, `origin_epoch`, `route_cost`, and multi-node `hop_path`.
+  let v2_nd : @cluster.NodeRecord = {
+    node_id: 9,
+    public_uri: "https://n9.local:4433/moq",
+    mesh_addr: "10.0.0.9:15433",
+    worker_count: b'\x04',
+    status: Healthy,
+    revision: 88UL,
+    lease_until_ms: 200_000UL,
+    node_epoch: 0x0001_2345_6789_ABCDUL,
+  }
+  let v2_nd_wire = try! @cluster.encode_node_record(v2_nd)
+  assert_eq(v2_nd_wire[0], b'L')
+  assert_eq(v2_nd_wire[1], b'O')
+  assert_eq(try! @cluster.decode_node_record(v2_nd_wire[:]), v2_nd)
+
+  let v2_rt : @cluster.RouteOrigin = {
+    namespace_prefix: mk_ns([b"room", b"demo"]),
+    origin_node: 3,
+    hop_count: b'\x02',
+    revision: 19UL,
+    lease_until_ms: 200_000UL,
+    hop_path: [3, 2],
+    route_cost: 600U,
+    origin_epoch: 9001UL,
+  }
+  let v2_rt_wire = try! @cluster.encode_route_origin(v2_rt)
+  assert_eq(v2_rt_wire[0], b'L')
+  assert_eq(v2_rt_wire[1], b'S')
+  assert_eq(try! @cluster.decode_route_origin(v2_rt_wire[:]), v2_rt)
+
+  // 4. Explicit 3-node `hop_path` loop guard (`1 -> 2 -> 3 -> 1` MUST be blocked at node 1).
+  let looped : @cluster.RouteOrigin = {
+    namespace_prefix: mk_ns([b"room", b"loop"]),
+    origin_node: 3,
+    hop_count: b'\x02',
+    revision: 1UL,
+    lease_until_ms: 0UL,
+    hop_path: [3, 1, 2],
+    route_cost: 200U,
+    origin_epoch: 10UL,
+  }
+  assert_false(@cluster.can_accept_cascade_route_v2(1, looped))
+  assert_true(@cluster.can_accept_cascade_route_v2(4, looped))
+
+  // 5. Multi-origin ranking: non-penalized > penalized, Healthy > Draining, lower route_cost > higher.
+  let nodes : Map[UInt16, @cluster.NodeRecord] = Map([
+    (
+      2,
+      {
+        node_id: 2,
+        public_uri: "https://n2.local/moq",
+        mesh_addr: "10.0.0.2:15433",
+        worker_count: b'\x02',
+        status: Draining,
+        revision: 1UL,
+        lease_until_ms: 50_000UL,
+        node_epoch: 100UL,
+      },
+    ),
+    (
+      3,
+      {
+        node_id: 3,
+        public_uri: "https://n3.local/moq",
+        mesh_addr: "10.0.0.3:15433",
+        worker_count: b'\x02',
+        status: Healthy,
+        revision: 1UL,
+        lease_until_ms: 50_000UL,
+        node_epoch: 100UL,
+      },
+    ),
+    (
+      4,
+      {
+        node_id: 4,
+        public_uri: "https://n4.local/moq",
+        mesh_addr: "10.0.0.4:15433",
+        worker_count: b'\x02',
+        status: Healthy,
+        revision: 1UL,
+        lease_until_ms: 50_000UL,
+        node_epoch: 100UL,
+      },
+    ),
+  ])
+  let candidates : Array[@cluster.RouteOrigin] = [
+    // Node 2 is Draining with cheapest cost (50) -> MUST rank behind Healthy nodes 3 and 4!
+    {
+      namespace_prefix: mk_ns([b"room", b"r1"]),
+      origin_node: 2,
+      hop_count: b'\x00',
+      revision: 1UL,
+      lease_until_ms: 50_000UL,
+      hop_path: [2],
+      route_cost: 50U,
+      origin_epoch: 100UL,
+    },
+    // Node 3 is Healthy cross-region (cost 500).
+    {
+      namespace_prefix: mk_ns([b"room", b"r1"]),
+      origin_node: 3,
+      hop_count: b'\x01',
+      revision: 1UL,
+      lease_until_ms: 50_000UL,
+      hop_path: [3],
+      route_cost: 500U,
+      origin_epoch: 100UL,
+    },
+    // Node 4 is Healthy same-region (cost 100) -> MUST be #1 when not penalized!
+    {
+      namespace_prefix: mk_ns([b"room", b"r1"]),
+      origin_node: 4,
+      hop_count: b'\x01',
+      revision: 1UL,
+      lease_until_ms: 50_000UL,
+      hop_path: [4],
+      route_cost: 100U,
+      origin_epoch: 100UL,
+    },
+    // Loop route containing local_node=1 -> MUST be filtered out completely.
+    looped,
+  ]
+  let thash = @cluster.hash_track_name({
+    track_ns: mk_ns([b"room", b"r1"]),
+    name: b"video",
+  })
+  let empty_pen : Map[UInt16, UInt64] = Map([])
+  let ranked = @cluster.rank_route_candidates(
+    candidates,
+    1,
+    nid => nodes.get(nid),
+    empty_pen,
+    thash,
+    10_000UL,
+  )
+  assert_eq(ranked.length(), 3)
+  assert_eq(ranked[0].origin_node, 4)
+  assert_eq(ranked[1].origin_node, 3)
+  assert_eq(ranked[2].origin_node, 2)
+
+  // Penalize Node 4 until 15,000ms -> Node 3 jumps to #1, Node 2 is #2, penalized Node 4 falls back to #3!
+  let pen : Map[UInt16, UInt64] = Map([(4, 15_000UL)])
+  let ranked_pen = @cluster.rank_route_candidates(
+    candidates,
+    1,
+    nid => nodes.get(nid),
+    pen,
+    thash,
+    10_000UL,
+  )
+  assert_eq(ranked_pen.length(), 3)
+  assert_eq(ranked_pen[0].origin_node, 3)
+  assert_eq(ranked_pen[1].origin_node, 2)
+  assert_eq(ranked_pen[2].origin_node, 4)
+}
+
+///|
+test "Phase 2.2: ClusterStateStore node_epoch fencing rejects zombie writes and purges stale routes" {
+  let store = @cluster.ClusterStateStore::new(local_node=1)
+  assert_true(
+    try! store.upsert_node({
+      node_id: 2,
+      public_uri: "https://n2.local/moq",
+      mesh_addr: "10.0.0.2:15433",
+      worker_count: b'\x02',
+      status: Healthy,
+      revision: 10UL,
+      lease_until_ms: 60_000UL,
+      node_epoch: 1000UL,
+    }),
+  )
+  assert_true(
+    try! store.upsert_route({
+      namespace_prefix: mk_ns([b"room", b"old"]),
+      origin_node: 2,
+      hop_count: b'\x00',
+      revision: 11UL,
+      lease_until_ms: 60_000UL,
+      hop_path: [2],
+      route_cost: 100U,
+      origin_epoch: 1000UL,
+    }),
+  )
+  ignore(store.take_deltas())
+
+  // Node 2 restarts with a strictly higher epoch (2000UL) and lower revision (1UL):
+  // MUST take over and immediately withdraw all epoch-1000 stale routes!
+  assert_true(
+    try! store.upsert_node({
+      node_id: 2,
+      public_uri: "https://n2.local/moq",
+      mesh_addr: "10.0.0.2:15433",
+      worker_count: b'\x02',
+      status: Healthy,
+      revision: 1UL,
+      lease_until_ms: 90_000UL,
+      node_epoch: 2000UL,
+    }),
+  )
+  let deltas = store.take_deltas()
+  assert_true(
+    deltas.any(fn(d) { d is @cluster.RouteWithdrawn(origin_node=2, ..) }),
+  )
+  assert_eq(
+    store.lookup_route_origins(mk_ns([b"room", b"old"]), 1, 2000UL).length(),
+    0,
+  )
+
+  // Delayed zombie write-backs from epoch 1000 (even with huge revision 99999UL) MUST be rejected!
+  assert_false(
+    try! store.upsert_node({
+      node_id: 2,
+      public_uri: "https://zombie.local/moq",
+      mesh_addr: "10.0.0.2:15433",
+      worker_count: b'\x02',
+      status: Dead,
+      revision: 99_999UL,
+      lease_until_ms: 90_000UL,
+      node_epoch: 1000UL,
+    }),
+  )
+  assert_false(
+    try! store.upsert_route({
+      namespace_prefix: mk_ns([b"room", b"zombie"]),
+      origin_node: 2,
+      hop_count: b'\x00',
+      revision: 99_999UL,
+      lease_until_ms: 90_000UL,
+      hop_path: [2],
+      route_cost: 100U,
+      origin_epoch: 1000UL,
+    }),
+  )
+  assert_eq(store.known_node_epoch(2), 2000UL)
+}
+
+///|
+async test "Phase 2.2: StaticGossipDirectory resets SeqWindow on HMAC-verified newer node_epoch and triggers anti-entropy" {
+  let sec = b"gossip-epoch-secret-0123456789ab"
+  let g1_raw = @cluster.StaticGossipDirectory::bind(
+    local_node=1,
+    bind_addr="127.0.0.1:0",
+    seed_peers=[],
+    secret=sec,
+  )
+  let g2_raw = @cluster.StaticGossipDirectory::bind(
+    local_node=2,
+    bind_addr="127.0.0.1:0",
+    seed_peers=[g1_raw.local_addr().to_string()],
+    secret=sec,
+  )
+  let g1 = as_dir(g1_raw)
+  let g2 = as_dir(g2_raw)
+  let now = 50_000UL
+
+  // Initial incarnation of Node 2 (epoch = 100) registers itself and publishes route `old-room`.
+  g2.register_or_renew_node(
+    {
+      node_id: 2,
+      public_uri: "https://n2.local:4433/moq",
+      mesh_addr: "127.0.0.1:15102",
+      worker_count: b'\x02',
+      status: Healthy,
+      revision: 0UL,
+      lease_until_ms: 0UL,
+      node_epoch: 100UL,
+    },
+    ttl_ms=30_000UL,
+    now_ms=now,
+  )
+  assert_true(
+    g2.publish_route(
+      {
+        namespace_prefix: mk_ns([b"room", b"stale-before-restart"]),
+        origin_node: 2,
+        hop_count: b'\x00',
+        revision: 0UL,
+        lease_until_ms: 0UL,
+        hop_path: [2],
+        route_cost: 100U,
+        origin_epoch: 100UL,
+      },
+      ttl_ms=30_000UL,
+      now_ms=now,
+    ),
+  )
+  @async.sleep(10)
+  ignore(g1.sync(now_ms=now + 10UL))
+  assert_eq(
+    g1
+    .lookup_route_origins(
+      mk_ns([b"room", b"stale-before-restart"]),
+      exclude_node=1,
+      now_ms=now + 10UL,
+    )
+    .length(),
+    1,
+  )
+  g2_raw.close()
+
+  // Node 2 restarts quickly with a brand-new `StaticGossipDirectory` and higher `node_epoch = 200`.
+  let g2_restarted_raw = @cluster.StaticGossipDirectory::bind(
+    local_node=2,
+    bind_addr="127.0.0.1:0",
+    seed_peers=[g1_raw.local_addr().to_string()],
+    secret=sec,
+  )
+  let g2_restarted = as_dir(g2_restarted_raw)
+  g2_restarted.register_or_renew_node(
+    {
+      node_id: 2,
+      public_uri: "https://n2.local:4433/moq",
+      mesh_addr: "127.0.0.1:15102",
+      worker_count: b'\x02',
+      status: Healthy,
+      revision: 0UL,
+      lease_until_ms: 0UL,
+      node_epoch: 200UL,
+    },
+    ttl_ms=30_000UL,
+    now_ms=now + 20UL,
+  )
+  @async.sleep(10)
+  ignore(g1.sync(now_ms=now + 30UL))
+  // Old route from epoch 100 MUST be purged immediately and anti-entropy resync counter bumped!
+  assert_eq(
+    g1
+    .lookup_route_origins(
+      mk_ns([b"room", b"stale-before-restart"]),
+      exclude_node=1,
+      now_ms=now + 30UL,
+    )
+    .length(),
+    0,
+  )
+  assert_true(g1.full_resync_count() >= 1UL)
+  g1_raw.close()
+  g2_restarted_raw.close()
+}
+
+///|
+async test "Phase 2.2: RedisDirectory tracks incomplete SCAN recovery and bumps full_resync_count" {
+  @async.with_task_group(group => {
+    let tcp_srv = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+    let port = tcp_srv.addr.port()
+    let scan_calls : Ref[Int32] = Ref(0)
+    group.spawn_bg(no_wait=true, () => {
+      tcp_srv.run_forever(
+        (conn, _peer) => {
+          defer conn.close()
+          let scratch = FixedArray::make(4096, b'\x00')
+          while true {
+            let n = conn.read(scratch, offset=0, max_len=4096) catch {
+              _ => break
+            }
+            if n <= 0 {
+              break
+            }
+            let raw = scratch.unsafe_reinterpret_as_bytes()[0:n]
+            // Detect SCAN vs SET/MGET simply via command token.
+            let is_scan = raw.to_owned().to_string().contains("SCAN")
+            if is_scan {
+              scan_calls.val += 1
+              if scan_calls.val == 1 {
+                // First SCAN fails with a server error -> forces `needs_full_reconcile = true`!
+                conn.write(b"-ERR transient scan failure\r\n"[:]) catch {
+                  _ => break
+                }
+              } else {
+                // Second SCAN succeeds with cursor "0" and empty keys -> full reconcile completes!
+                conn.write(b"*2\r\n$1\r\n0\r\n*0\r\n"[:]) catch {
+                  _ => break
+                }
+              }
+            } else {
+              conn.write(b"+OK\r\n"[:]) catch {
+                _ => break
+              }
+            }
+          }
+        },
+        allow_failure=true,
+      )
+    })
+
+    let r_raw = @cluster.RedisDirectory::new(
+      local_node=1,
+      endpoint="redis://127.0.0.1:\{port}",
+    )
+    let r = as_dir(r_raw)
+    assert_eq(r.full_resync_count(), 0UL)
+    // First sync fails mid-SCAN and arms `needs_full_reconcile`.
+    let first_ok = (Some(r.sync(now_ms=1000UL)) catch { _ => None }) is Some(_)
+    assert_false(first_ok)
+    // Second sync recovers and performs full reconcile -> increments `full_resync_count`.
+    ignore(r.sync(now_ms=2000UL))
+    assert_eq(r.full_resync_count(), 1UL)
+    r_raw.close()
+    tcp_srv.close()
+  })
 }

@@ -8,11 +8,15 @@ import {
 }
 
 // Values
+pub fn append_hop_path(Array[UInt16], UInt16, UInt16) -> Array[UInt16]
+
 pub fn base64_decode(StringView) -> Bytes raise ClusterError
 
 pub fn base64_encode(BytesView) -> String
 
 pub fn can_accept_cascade_route(UInt16, UInt16, Byte, max_hops? : Byte) -> Bool
+
+pub fn can_accept_cascade_route_v2(UInt16, RouteOrigin, max_hops? : Byte) -> Bool
 
 pub fn ct_bytes_eq(BytesView, BytesView) -> Bool
 
@@ -38,6 +42,8 @@ pub let default_max_routes : Int32
 
 pub let default_policy_ttl_ms : UInt64
 
+pub let default_route_link_cost : UInt32
+
 pub fn derive_subkey(BytesView, BytesView) -> Bytes
 
 pub fn encode_node_record(NodeRecord) -> Bytes raise ClusterError
@@ -52,6 +58,8 @@ pub fn hash_full_track(@wire.FullTrackName) -> UInt64
 
 pub fn hash_namespace(@wire.TrackNamespace) -> UInt64
 
+pub fn hash_track_name(@wire.FullTrackName) -> UInt64
+
 pub fn hmac_sha256(BytesView, BytesView) -> Bytes
 
 pub fn is_valid_cluster_public_uri(String) -> Bool
@@ -59,6 +67,8 @@ pub fn is_valid_cluster_public_uri(String) -> Bool
 pub fn namespace_is_prefix(@wire.TrackNamespace, @wire.TrackNamespace) -> Bool
 
 pub fn open_directory_value(BytesView, BytesView) -> Bytes?
+
+pub fn rank_route_candidates(Array[RouteOrigin], UInt16, (UInt16) -> NodeRecord?, Map[UInt16, UInt64], UInt64, UInt64, max_hops? : Byte) -> Array[RouteOrigin]
 
 pub fn route_kv_suffix(@wire.TrackNamespace, UInt16) -> String
 
@@ -106,6 +116,7 @@ pub fn ClusterStateStore::expire_stale(Self, UInt64) -> Unit
 pub fn ClusterStateStore::get_node(Self, UInt16, UInt64) -> NodeRecord?
 pub fn ClusterStateStore::healthy_nodes(Self, UInt64) -> Array[NodeRecord]
 pub fn ClusterStateStore::is_track_muted(Self, @wire.FullTrackName, UInt64) -> Bool
+pub fn ClusterStateStore::known_node_epoch(Self, UInt16) -> UInt64
 pub fn ClusterStateStore::lookup_revocation(Self, String, UInt64) -> Int64
 pub fn ClusterStateStore::lookup_route_origins(Self, @wire.TrackNamespace, UInt16, UInt64) -> Array[RouteOrigin]
 pub fn ClusterStateStore::lookup_sub_namespaces(Self, @wire.TrackNamespace, UInt16, UInt64) -> Array[@wire.TrackNamespace]
@@ -134,6 +145,7 @@ pub(all) struct NodeRecord {
   status : NodeStatus
   revision : UInt64
   lease_until_ms : UInt64
+  node_epoch : UInt64
 }
 
 #derive(Eq, @debug.Debug)
@@ -159,6 +171,9 @@ pub(all) struct RouteOrigin {
   hop_count : Byte
   revision : UInt64
   lease_until_ms : UInt64
+  hop_path : Array[UInt16]
+  route_cost : UInt32
+  origin_epoch : UInt64
 }
 
 pub struct StandaloneDirectory {
@@ -214,4 +229,5 @@ pub(open) trait ClusterDirectory {
   fn lookup_route_origins(Self, @wire.TrackNamespace, exclude_node~ : UInt16, now_ms~ : UInt64) -> Array[RouteOrigin]
   fn lookup_sub_namespaces(Self, @wire.TrackNamespace, exclude_node~ : UInt16, now_ms~ : UInt64) -> Array[@wire.TrackNamespace]
   fn pick_goaway_uri(Self, draining_node~ : UInt16, session_seed~ : UInt64, now_ms~ : UInt64) -> String?
+  fn full_resync_count(Self) -> UInt64
 }

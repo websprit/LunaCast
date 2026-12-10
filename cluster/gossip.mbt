@@ -98,9 +98,12 @@ pub struct StaticGossipDirectory {
   priv sender_seqs : Map[UInt16, SeqWindow]
   /// Per-sender cooldown timestamps throttling `op=0x05` anti-entropy replies against UDP amplification.
   priv last_pull_reply_ms : Map[UInt16, Int64]
+  /// Per-sender cooldown timestamps throttling epoch-reset anti-entropy pulls.
+  priv last_epoch_pull_ms : Map[UInt16, Int64]
   priv mut tx_seq : UInt64
   priv mut auth_failures : UInt64
   priv mut replay_drops : UInt64
+  priv mut full_resync_count : UInt64
 }
 
 ///|
@@ -139,9 +142,11 @@ pub async fn StaticGossipDirectory::bind(
     rx_scratch: FixedArray::make(8192, b'\x00'),
     sender_seqs: Map([]),
     last_pull_reply_ms: Map([]),
+    last_epoch_pull_ms: Map([]),
     tx_seq: (epoch_ms << 16) + 1UL,
     auth_failures: 0UL,
     replay_drops: 0UL,
+    full_resync_count: 0UL,
   }
 }
 
@@ -309,6 +314,25 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
     self.replay_drops += 1UL
     return
   }
+  let op = pkt.unsafe_get(2)
+  let body = pkt[gossip_hdr_bytes:gossip_hdr_bytes + body_len]
+  // Authenticated restart recovery: ONLY after HMAC-SHA256 & clock-skew verification succeed,
+  // if a `node_upsert` carries a strictly newer `node_epoch` for `sender_node`, safely reset its
+  // 64-packet `SeqWindow` (handling NTP step-back or sub-millisecond restart) and schedule pull.
+  let mut predecoded_node : NodeRecord? = None
+  let mut epoch_advanced = false
+  if op == gossip_op_node_upsert {
+    if (Some(decode_node_record(body)) catch { _ => None }) is Some(nd) {
+      predecoded_node = Some(nd)
+      let known_ep = self.store.known_node_epoch(sender_node)
+      if nd.node_id == sender_node &&
+        nd.node_epoch > 0UL &&
+        nd.node_epoch > known_ep {
+        self.sender_seqs.remove(sender_node)
+        epoch_advanced = known_ep > 0UL
+      }
+    }
+  }
   match accept_gossip_seq(self.sender_seqs.get(sender_node), seq) {
     Some(next_win) =>
       if self.sender_seqs.contains(sender_node) ||
@@ -327,11 +351,12 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
   // Authenticated non-replayed peer: learn return address for symmetric anti-entropy.
   self.add_peer(from_addr)
 
-  let op = pkt.unsafe_get(2)
-  let body = pkt[gossip_hdr_bytes:gossip_hdr_bytes + body_len]
   match op {
     b'\x01' => {
-      let nd_opt = Some(decode_node_record(body)) catch { _ => None }
+      let nd_opt = match predecoded_node {
+        Some(nd) => Some(nd)
+        None => Some(decode_node_record(body)) catch { _ => None }
+      }
       if nd_opt is Some(nd) {
         let ttl = clamp_gossip_ttl(nd.lease_until_ms, default_ttl_ms)
         let exp = if ttl > 0xFFFF_FFFF_FFFF_FFFFUL - now_ms {
@@ -344,6 +369,24 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
             _ => None
           },
         )
+        if epoch_advanced {
+          let cooled = match self.last_epoch_pull_ms.get(sender_node) {
+            Some(prev_ms) => now_wall_ms - prev_ms >= gossip_pull_cooldown_ms
+            None => true
+          }
+          if cooled {
+            if self.last_epoch_pull_ms.contains(sender_node) ||
+              self.last_epoch_pull_ms.length() < 1024 {
+              self.last_epoch_pull_ms[sender_node] = now_wall_ms
+            }
+            if self.seal_packet(gossip_op_pull, b""[:]) is Some(pull_pkt) {
+              self.sock.sendto(pull_pkt, from_addr) catch {
+                _ => ()
+              }
+              self.full_resync_count += 1UL
+            }
+          }
+        }
       }
     }
     b'\x02' =>
@@ -375,11 +418,17 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
         } else {
           now_ms + ttl
         }
+        let next_path = append_hop_path(
+          rt.hop_path,
+          rt.origin_node,
+          sender_node,
+        )
         ignore(
           Some(
             self.store.upsert_route({
               ..rt,
               hop_count: next_hop,
+              hop_path: next_path,
               lease_until_ms: exp,
             }),
           ) catch {
@@ -667,6 +716,9 @@ pub impl ClusterDirectory for StaticGossipDirectory with fn withdraw_route(
     hop_count: b'\x00',
     revision: rev,
     lease_until_ms: 0UL,
+    hop_path: [],
+    route_cost: 0U,
+    origin_epoch: 0UL,
   }
   if self.seal_packet(gossip_op_route_withdraw, encode_route_origin(dummy)[:])
     is Some(pkt) {
@@ -859,4 +911,11 @@ pub impl ClusterDirectory for StaticGossipDirectory with fn pick_goaway_uri(
     session_seed,
     now_ms,
   )
+}
+
+///|
+pub impl ClusterDirectory for StaticGossipDirectory with fn full_resync_count(
+  self,
+) {
+  self.full_resync_count
 }

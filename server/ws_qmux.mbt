@@ -799,6 +799,12 @@ async fn handle_ws_qmux_session_core(
           let cur_us = clock.now_us()
           let cur_ms = (cur_us / 1000L).reinterpret_as_uint64()
           let on_chunk = fn(ch : @wire.ObjectChunk) -> Unit {
+            if rt.cfg.max_publish_ops_per_track > 0 &&
+              ch.is_first() &&
+              moqt.rx_track_for_alias(ch.track_alias) is Some(rtr) &&
+              !rt.track_rate_limiter.allow(@relay.encode_track_key(rtr), cur_ms) {
+              return
+            }
             if rt.relay.on_object_chunk(peer_id, ch, cur_ms, on_ingested=(
                 tr,
                 fobj,

@@ -49,12 +49,13 @@ pub(open) trait ClusterDirectory {
     session_seed~ : UInt64,
     now_ms~ : UInt64,
   ) -> String?
+  fn full_resync_count(Self) -> UInt64
 }
 
 ///|
 /// Bounded local state mirror shared by all four `ClusterDirectory` adapters.
-/// Enforces `max_nodes` and `max_routes`, tracks monotonic revisions, and computes exact
-/// `ClusterDelta` diffs across snapshots or gossip updates.
+/// Enforces `max_nodes` and `max_routes`, tracks monotonic revisions & per-node startup epochs
+/// (fencing zombie processes), and computes exact `ClusterDelta` diffs across snapshots or gossip.
 pub struct ClusterStateStore {
   priv local_node : UInt16
   priv max_nodes : Int32
@@ -66,6 +67,7 @@ pub struct ClusterStateStore {
   priv routes : Array[RouteOrigin]
   priv revocations : Array[SubjectRevocation]
   priv mutes : Array[TrackMuteRecord]
+  priv known_node_epochs : Map[UInt16, UInt64]
   priv pending_deltas : Array[ClusterDelta]
   priv mut deltas_dropped : UInt64
   priv mut next_local_rev : UInt64
@@ -107,9 +109,58 @@ pub fn ClusterStateStore::new(
     routes: [],
     revocations: [],
     mutes: [],
+    known_node_epochs: Map([]),
     pending_deltas: [],
     deltas_dropped: 0UL,
     next_local_rev: 1UL,
+  }
+}
+
+///|
+/// Return the highest observed startup `node_epoch` for `node_id` (`0UL` if unknown or v1).
+pub fn ClusterStateStore::known_node_epoch(
+  self : ClusterStateStore,
+  node_id : UInt16,
+) -> UInt64 {
+  self.known_node_epochs.get(node_id).unwrap_or(0UL)
+}
+
+///|
+fn ClusterStateStore::record_node_epoch(
+  self : ClusterStateStore,
+  node_id : UInt16,
+  epoch : UInt64,
+) -> Unit {
+  if epoch == 0UL || node_id == 0 {
+    return
+  }
+  if !self.known_node_epochs.contains(node_id) &&
+    self.known_node_epochs.length() >= self.max_nodes * 2 {
+    self.known_node_epochs.clear()
+  }
+  self.known_node_epochs[node_id] = epoch
+}
+
+///|
+fn ClusterStateStore::purge_stale_epoch_routes(
+  self : ClusterStateStore,
+  origin_node : UInt16,
+  min_epoch : UInt64,
+) -> Unit {
+  let mut r = 0
+  while r < self.routes.length() {
+    let cur = self.routes[r]
+    if cur.origin_node == origin_node && cur.origin_epoch < min_epoch {
+      ignore(self.routes.remove(r))
+      self.push_delta(
+        RouteWithdrawn(
+          namespace_prefix=cur.namespace_prefix,
+          origin_node=cur.origin_node,
+        ),
+      )
+    } else {
+      r += 1
+    }
   }
 }
 
@@ -154,16 +205,30 @@ pub fn ClusterStateStore::upsert_node(
   if !is_valid_cluster_public_uri(rec.public_uri) {
     raise InvalidConfig("NodeRecord public_uri must use moqt:// or https://")
   }
+  let known_ep = self.known_node_epoch(rec.node_id)
+  if rec.node_epoch > 0UL && known_ep > 0UL && rec.node_epoch < known_ep {
+    // Fence zombie write-backs from an older process incarnation.
+    return false
+  }
+  if known_ep > 0UL && rec.node_epoch == 0UL {
+    // Reject legacy v1 record attempting to downgrade a known epoch-fenced node.
+    return false
+  }
+  if rec.node_epoch > known_ep {
+    self.record_node_epoch(rec.node_id, rec.node_epoch)
+    self.purge_stale_epoch_routes(rec.node_id, rec.node_epoch)
+  }
   for i = 0; i < self.nodes.length(); i = i + 1 {
     let cur = self.nodes[i]
     if cur.node_id == rec.node_id {
-      if rec.revision < cur.revision {
+      if rec.node_epoch == cur.node_epoch && rec.revision < cur.revision {
         return false
       }
       let changed = cur.status != rec.status ||
         cur.public_uri != rec.public_uri ||
         cur.mesh_addr != rec.mesh_addr ||
-        cur.worker_count != rec.worker_count
+        cur.worker_count != rec.worker_count ||
+        cur.node_epoch != rec.node_epoch
       self.nodes[i] = rec
       if changed {
         self.push_delta(NodeChanged(rec))
@@ -226,22 +291,29 @@ pub fn ClusterStateStore::upsert_route(
     return false
   }
   if rt.origin_node != self.local_node &&
-    !can_accept_cascade_route(
-      self.local_node,
-      rt.origin_node,
-      rt.hop_count,
-      max_hops=self.max_hops,
-    ) {
+    !can_accept_cascade_route_v2(self.local_node, rt, max_hops=self.max_hops) {
     return false
+  }
+  let known_ep = self.known_node_epoch(rt.origin_node)
+  if known_ep > 0UL && rt.origin_epoch < known_ep {
+    // Fence zombie route from an older process incarnation.
+    return false
+  }
+  if rt.origin_epoch > known_ep {
+    self.record_node_epoch(rt.origin_node, rt.origin_epoch)
+    self.purge_stale_epoch_routes(rt.origin_node, rt.origin_epoch)
   }
   for i = 0; i < self.routes.length(); i = i + 1 {
     let cur = self.routes[i]
     if cur.origin_node == rt.origin_node &&
       cur.namespace_prefix == rt.namespace_prefix {
-      if rt.revision < cur.revision {
+      if rt.origin_epoch == cur.origin_epoch && rt.revision < cur.revision {
         return false
       }
-      let changed = cur.hop_count != rt.hop_count
+      let changed = cur.hop_count != rt.hop_count ||
+        cur.route_cost != rt.route_cost ||
+        cur.origin_epoch != rt.origin_epoch ||
+        cur.hop_path != rt.hop_path
       self.routes[i] = rt
       if changed {
         self.push_delta(RoutePublished(rt))
@@ -720,4 +792,11 @@ pub impl ClusterDirectory for StandaloneDirectory with fn pick_goaway_uri(
     session_seed,
     now_ms,
   )
+}
+
+///|
+pub impl ClusterDirectory for StandaloneDirectory with fn full_resync_count(
+  _self,
+) {
+  0UL
 }

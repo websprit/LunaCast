@@ -92,6 +92,12 @@ pub struct LunaCastConfig {
   priv ebpf_sock_name : String
   priv mesh_leaf_cert_der : Bytes
   priv mesh_ca_cert_der : Bytes
+  priv cascade_link_cost : UInt32
+  priv max_rooms_per_node : Int32
+  priv max_participants_per_room : Int32
+  priv max_publish_ops_per_track : Int32
+  priv max_catalog_bytes : Int32
+  priv admin_rate_limit_rpm : Int32
 }
 
 ///|
@@ -383,6 +389,12 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     ebpf_sock_name: "",
     mesh_leaf_cert_der: b"",
     mesh_ca_cert_der: b"",
+    cascade_link_cost: @cluster.default_route_link_cost,
+    max_rooms_per_node: 256,
+    max_participants_per_room: 256,
+    max_publish_ops_per_track: 0,
+    max_catalog_bytes: 262_144,
+    admin_rate_limit_rpm: 120,
   }
 }
 
@@ -435,6 +447,12 @@ pub fn LunaCastConfig::with_overrides(
   allow_private_webhooks? : Bool,
   allow_insecure_transport? : Bool,
   auto_room_catalog? : Bool,
+  cascade_link_cost? : UInt32,
+  max_rooms_per_node? : Int32,
+  max_participants_per_room? : Int32,
+  max_publish_ops_per_track? : Int32,
+  max_catalog_bytes? : Int32,
+  admin_rate_limit_rpm? : Int32,
 ) -> LunaCastConfig raise {
   let nid = node_id.unwrap_or(self.node_id)
   if nid == 0 {
@@ -447,6 +465,30 @@ pub fn LunaCastConfig::with_overrides(
   let dg = drain_grace_ms.unwrap_or(self.drain_grace_ms)
   if dg < 0 || dg > 300_000 {
     raise Failure::Failure("drain_grace_ms must be in 0..300000")
+  }
+  let lc = cascade_link_cost.unwrap_or(self.cascade_link_cost)
+  if lc == 0U || lc > 100_000U {
+    raise Failure::Failure("cascade_link_cost must be in 1..100000")
+  }
+  let mr = max_rooms_per_node.unwrap_or(self.max_rooms_per_node)
+  if mr < 1 || mr > 65_535 {
+    raise Failure::Failure("max_rooms_per_node must be in 1..65535")
+  }
+  let mp = max_participants_per_room.unwrap_or(self.max_participants_per_room)
+  if mp < 1 || mp > 65_535 {
+    raise Failure::Failure("max_participants_per_room must be in 1..65535")
+  }
+  let mpo = max_publish_ops_per_track.unwrap_or(self.max_publish_ops_per_track)
+  if mpo < 0 || mpo > 1_000_000 {
+    raise Failure::Failure("max_publish_ops_per_track must be in 0..1000000")
+  }
+  let mcb = max_catalog_bytes.unwrap_or(self.max_catalog_bytes)
+  if mcb < 4_096 || mcb > 16_777_216 {
+    raise Failure::Failure("max_catalog_bytes must be in 4096..16777216")
+  }
+  let arl = admin_rate_limit_rpm.unwrap_or(self.admin_rate_limit_rpm)
+  if arl < 0 || arl > 100_000 {
+    raise Failure::Failure("admin_rate_limit_rpm must be in 0..100000")
   }
   let cs = cluster_secret.unwrap_or(self.cluster_secret)
   if cs.length() < 16 {
@@ -563,6 +605,12 @@ pub fn LunaCastConfig::with_overrides(
     ebpf_sock_name: self.ebpf_sock_name,
     mesh_leaf_cert_der: self.mesh_leaf_cert_der,
     mesh_ca_cert_der: self.mesh_ca_cert_der,
+    cascade_link_cost: lc,
+    max_rooms_per_node: mr,
+    max_participants_per_room: mp,
+    max_publish_ops_per_track: mpo,
+    max_catalog_bytes: mcb,
+    admin_rate_limit_rpm: arl,
   }
 }
 

@@ -232,6 +232,8 @@ pub struct RedisDirectory {
   priv store : ClusterStateStore
   priv io_mutex : @async.Semaphore
   priv mut conn : RedisStream?
+  priv mut needs_full_reconcile : Bool
+  priv mut full_resync_count : UInt64
 }
 
 ///|
@@ -264,6 +266,8 @@ pub fn RedisDirectory::new(
     store: ClusterStateStore::new(local_node~),
     io_mutex: @async.Semaphore(1),
     conn: None,
+    needs_full_reconcile: false,
+    full_resync_count: 0UL,
   }
 }
 
@@ -381,6 +385,7 @@ async fn RedisDirectory::exec(
         Ok(val) => return val
         Err(e) => {
           self.close_unlocked()
+          self.needs_full_reconcile = true
           if e is CapacityExceeded(m) {
             raise CapacityExceeded(m)
           }
@@ -388,6 +393,7 @@ async fn RedisDirectory::exec(
       }
     } else {
       self.close_unlocked()
+      self.needs_full_reconcile = true
     }
   }
   raise IoFailure("Redis command execution failed after reconnect")
@@ -599,6 +605,9 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
   let mut cursor = b"0"
   let mut rounds = 0
   let mut scan_complete = false
+  errdefer {
+    self.needs_full_reconcile = true
+  }
   while rounds < 1024 && keys.length() < max_keys {
     rounds += 1
     let scan_args : Array[Bytes] = [
@@ -735,7 +744,12 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
 
   if scan_complete {
     self.store.reconcile_snapshot(remote_nodes, remote_routes, now_ms)
+    if self.needs_full_reconcile {
+      self.full_resync_count += 1UL
+      self.needs_full_reconcile = false
+    }
   } else {
+    self.needs_full_reconcile = true
     self.store.merge_partial_snapshot(remote_nodes, remote_routes, now_ms)
   }
   self.store.merge_remote_policies(
@@ -813,4 +827,9 @@ pub impl ClusterDirectory for RedisDirectory with fn pick_goaway_uri(
     session_seed,
     now_ms,
   )
+}
+
+///|
+pub impl ClusterDirectory for RedisDirectory with fn full_resync_count(self) {
+  self.full_resync_count
 }

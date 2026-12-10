@@ -16,6 +16,10 @@ pub struct EtcdDirectory {
   priv mut policy_lease_id : String
   priv mut policy_ttl_sec : Int64
   priv mut policy_keepalive_ms : UInt64
+  priv mut last_etcd_revision : Int64
+  priv mut consecutive_sync_errors : Int32
+  priv mut force_full_resync : Bool
+  priv mut full_resync_count : UInt64
 }
 
 ///|
@@ -59,6 +63,10 @@ pub fn EtcdDirectory::new(
     policy_lease_id: "",
     policy_ttl_sec: 0L,
     policy_keepalive_ms: 0UL,
+    last_etcd_revision: 0L,
+    consecutive_sync_errors: 0,
+    force_full_resync: false,
+    full_resync_count: 0UL,
   }
 }
 
@@ -144,7 +152,10 @@ async fn EtcdDirectory::post_json(
       _ => None
     }
     if res is Some((resp, body_data)) && resp.code >= 200 && resp.code < 300 {
-      self.active_ep_idx = idx
+      if idx != self.active_ep_idx {
+        self.active_ep_idx = idx
+        self.force_full_resync = true
+      }
       let parsed = Some(body_data.json()) catch { _ => None }
       match parsed {
         Some(j) => return j
@@ -526,6 +537,10 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
   }
   let mut snap_rev = ""
   let mut complete = false
+  errdefer {
+    self.consecutive_sync_errors += 1
+    self.force_full_resync = true
+  }
   for page = 0; page < 64; page = page + 1 {
     let req : Json = if snap_rev.is_empty() {
       {
@@ -551,6 +566,14 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
         !rv.is_empty() &&
         rv != "0" {
         snap_rev = rv
+        let parsed_rev = parse_decimal_int64(rv[:]) catch { _ => 0L }
+        if parsed_rev > 0L {
+          if self.last_etcd_revision > 0L &&
+            parsed_rev < self.last_etcd_revision {
+            self.force_full_resync = true
+          }
+          self.last_etcd_revision = parsed_rev
+        }
       }
       if obj.get("more") is Some(True) {
         has_more = true
@@ -644,7 +667,13 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
   }
   if complete {
     self.store.reconcile_snapshot(remote_nodes, remote_routes, now_ms)
+    if self.force_full_resync || self.consecutive_sync_errors > 0 {
+      self.full_resync_count += 1UL
+      self.force_full_resync = false
+      self.consecutive_sync_errors = 0
+    }
   } else {
+    self.force_full_resync = true
     self.store.merge_partial_snapshot(remote_nodes, remote_routes, now_ms)
   }
   self.store.merge_remote_policies(
@@ -719,4 +748,9 @@ pub impl ClusterDirectory for EtcdDirectory with fn pick_goaway_uri(
     session_seed,
     now_ms,
   )
+}
+
+///|
+pub impl ClusterDirectory for EtcdDirectory with fn full_resync_count(self) {
+  self.full_resync_count
 }

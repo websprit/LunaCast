@@ -678,9 +678,35 @@ async fn handle_admin_request(
       conn.end_response()
       return
     }
+    let actor_fp = redacted_actor_fingerprint(req.headers)
     if !verify_admin_token(req.headers, rt.cfg.admin_token) {
+      emit_admin_audit("auth_failed", actor_fp, "", "", 401, detail="/drain")
       conn.send_response(401, "Unauthorized", extra_headers=err_close_headers())
       conn.write(json_err("missing or invalid admin bearer token"))
+      conn.end_response()
+      return
+    }
+    let rl_now_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
+    let (rate_ok, retry_after_sec) = rt.admin_limiter.allow(actor_fp, rl_now_ms)
+    if !rate_ok {
+      drain_bounded_body(body_reader)
+      let rl_hdrs : Map[@http.CaseInsensitiveString, String] = Map([
+        (@http.CaseInsensitiveString("content-type"), "application/json"),
+        (
+          @http.CaseInsensitiveString("retry-after"),
+          retry_after_sec.to_string(),
+        ),
+      ])
+      emit_admin_audit(
+        "admin_rate_limited",
+        actor_fp,
+        "",
+        "",
+        429,
+        detail="/drain",
+      )
+      conn.send_response(429, "Too Many Requests", extra_headers=rl_hdrs)
+      conn.write(json_err("admin write rate limit exceeded"))
       conn.end_response()
       return
     }
@@ -756,6 +782,7 @@ async fn handle_admin_request(
     rt.broadcast_to_siblings(@cascade.loop_op_drain_goaway, ub[:])
     rt.notify_supervisor_drain(ub[:])
     on_drain_triggered(target_uri)
+    emit_admin_audit("node_drain", actor_fp, "", "", 200, detail=target_uri)
     let resp : Json = {
       "draining": Json::boolean(true),
       "new_session_uri": Json::string(target_uri),

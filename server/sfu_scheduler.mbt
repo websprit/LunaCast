@@ -412,6 +412,11 @@ fn WorkerRuntime::on_sfu_track_published(
       obs.bind_participant_video(uid, Some(track))
     }
     if self.cfg.auto_room_catalog {
+      if check_room_participant_quota(self.rooms, self.cfg, room_id, uid)
+        is Some(q_err) {
+        emit_admin_audit("quota_exceeded", uid, room_id, uid, 429, detail=q_err)
+        return
+      }
       if (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
         is Some(tname) {
         let (caps, gen) : (@sfu.ParticipantCapabilities, Int64) = match

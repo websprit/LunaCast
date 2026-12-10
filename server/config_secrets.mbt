@@ -288,6 +288,12 @@ pub fn cli_usage_text() -> String {
   "  --auth-required-root=<prefix>     Enforce scoped JWT root confinement prefix\n" +
   "  --cluster=standalone|etcd|redis|gossip\n" +
   "  --cluster-endpoints=<ep1,ep2,...> Directory endpoints or gossip seed peers\n" +
+  "  --cascade-link-cost=<1..100000>   Route cost advertised by this node (default: 100)\n" +
+  "  --max-rooms-per-node=<1..65535>   Max active rooms per worker (default: 256)\n" +
+  "  --max-participants-per-room=<N>   Max active participants per room (default: 256)\n" +
+  "  --max-publish-ops-per-track=<N>   Per-track publish rate cap in obj/s (0 = unlimited)\n" +
+  "  --max-catalog-bytes=<bytes>       Max serialized room MSF catalog size (default: 262144)\n" +
+  "  --admin-rate-limit-rpm=<N>        Admin HTTP write rate limit req/min (default: 120)\n" +
   "  --allowed-origins=<o1,o2,...>     WebTransport/HTTP Origin allowlist\n" +
   "  --high-throughput                 Enable benchmark QUIC flow-control profile\n" +
   "  -h, --help                        Print this help message and exit\n" +

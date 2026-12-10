@@ -5,92 +5,74 @@
 /// - Runs the dedicated mTLS Mesh QUIC server (`--mesh-listen`) and per-origin outbound pullers
 
 ///|
-fn hrw_origin_score(
+let l3_origin_penalty_ms : UInt64 = 5_000UL
+
+///|
+let max_l3_origin_penalties : Int32 = 128
+
+///|
+/// Rank multi-origin L3 cascade candidates deterministically using `@cluster.rank_route_candidates`
+/// (`non-penalized > penalized`, `Healthy > Draining`, lowest `route_cost`, shortest `hop_path`,
+/// highest HRW score).
+fn rank_l3_route_origins_with_penalties(
+  local_node : UInt16,
   track : @wire.FullTrackName,
-  origin_node : UInt16,
-) -> UInt64 {
-  let mut h = 0xCBF2_9CE4_8422_2325UL
-  for part in track.track_ns.parts {
-    for i = 0; i < part.length(); i = i + 1 {
-      h = (h ^ part.unsafe_get(i).to_uint64()) * 0x100_0000_01B3UL
+  origins : Array[@cluster.RouteOrigin],
+  get_node : (UInt16) -> @cluster.NodeRecord?,
+  penalties : Map[UInt16, UInt64],
+  now_ms : UInt64,
+) -> Array[(UInt16, String, Byte)] {
+  let ranked = @cluster.rank_route_candidates(
+    origins,
+    local_node,
+    get_node,
+    penalties,
+    @cluster.hash_track_name(track),
+    now_ms,
+  )
+  let out : Array[(UInt16, String, Byte)] = Array(capacity=ranked.length())
+  for orig in ranked {
+    if get_node(orig.origin_node) is Some(nd) && !nd.mesh_addr.is_empty() {
+      let next_hop = if orig.hop_count.to_int() >= 254 {
+        b'\xFF'
+      } else {
+        (orig.hop_count.to_int() + 1).to_byte()
+      }
+      out.push((orig.origin_node, nd.mesh_addr, next_hop))
     }
-    h = (h ^ 0xFFUL) * 0x100_0000_01B3UL
   }
-  for i = 0; i < track.name.length(); i = i + 1 {
-    h = (h ^ track.name.unsafe_get(i).to_uint64()) * 0x100_0000_01B3UL
-  }
-  h = (h ^ origin_node.to_uint64()) * 0x100_0000_01B3UL
-  h ^ (h >> 33)
+  out
 }
 
 ///|
-/// Rank multi-origin L3 cascade candidates deterministically:
-/// 1. Non-Draining (Healthy) nodes strictly before Draining nodes
-/// 2. Lower `hop_count` strictly before higher `hop_count`
-/// 3. Highest HRW rendezvous score (`hrw_origin_score`) for stable track-to-origin pinning
+/// Rank multi-origin L3 cascade candidates deterministically (`Healthy > Draining`, lowest
+/// `route_cost`, shortest `hop_path`/`hop_count`, highest HRW rendezvous score).
 pub fn rank_l3_route_origins(
   local_node : UInt16,
   track : @wire.FullTrackName,
   origins : Array[@cluster.RouteOrigin],
   get_node : (UInt16) -> @cluster.NodeRecord?,
 ) -> Array[(UInt16, String, Byte)] {
-  let scored : Array[(Bool, Int32, UInt64, UInt16, String, Byte)] = []
-  for orig in origins {
-    if !@cluster.can_accept_cascade_route(
-        local_node,
-        orig.origin_node,
-        orig.hop_count,
-      ) {
-      continue
-    }
-    guard get_node(orig.origin_node) is Some(nd) && !nd.mesh_addr.is_empty() else {
-      continue
-    }
-    let is_draining = nd.status == @cluster.Draining
-    let next_hop = if orig.hop_count.to_int() >= 254 {
-      b'\xFF'
-    } else {
-      (orig.hop_count.to_int() + 1).to_byte()
-    }
-    let hrw = hrw_origin_score(track, orig.origin_node)
-    scored.push(
-      (
-        is_draining,
-        orig.hop_count.to_int(),
-        hrw,
-        orig.origin_node,
-        nd.mesh_addr,
-        next_hop,
-      ),
-    )
+  let empty_pen : Map[UInt16, UInt64] = Map([])
+  rank_l3_route_origins_with_penalties(
+    local_node, track, origins, get_node, empty_pen, 0UL,
+  )
+}
+
+///|
+fn WorkerRuntime::mark_l3_origin_penalized(
+  self : WorkerRuntime,
+  origin_node : UInt16,
+  now_ms : UInt64,
+) -> Unit {
+  if origin_node == 0 {
+    return
   }
-  // Insertion sort (origin lists per namespace are small, typically 1..16).
-  for i = 1; i < scored.length(); i = i + 1 {
-    let cur = scored[i]
-    let mut j = i - 1
-    while j >= 0 {
-      let prev = scored[j]
-      let better = if cur.0 != prev.0 {
-        !cur.0
-      } else if cur.1 != prev.1 {
-        cur.1 < prev.1
-      } else {
-        cur.2 > prev.2
-      }
-      if better {
-        scored[j + 1] = prev
-        j -= 1
-      } else {
-        break
-      }
-    }
-    scored[j + 1] = cur
+  if !self.l3_origin_penalty_until_ms.contains(origin_node) &&
+    self.l3_origin_penalty_until_ms.length() >= max_l3_origin_penalties {
+    self.l3_origin_penalty_until_ms.clear()
   }
-  let out : Array[(UInt16, String, Byte)] = Array(capacity=scored.length())
-  for item in scored {
-    out.push((item.3, item.4, item.5))
-  }
-  out
+  self.l3_origin_penalty_until_ms[origin_node] = now_ms + l3_origin_penalty_ms
 }
 
 ///|
@@ -313,6 +295,9 @@ async fn WorkerRuntime::run_directory_sync_loop(
             hop_count: b'\x00',
             revision: 0UL,
             lease_until_ms: 0UL,
+            hop_path: [self.cfg.node_id],
+            route_cost: self.cfg.cascade_link_cost,
+            origin_epoch: self.node_epoch,
           },
           ttl_ms=@cluster.default_lease_ttl_ms,
           now_ms~,
@@ -338,6 +323,9 @@ async fn WorkerRuntime::run_directory_sync_loop(
             hop_count: b'\x00',
             revision: 0UL,
             lease_until_ms: 0UL,
+            hop_path: [self.cfg.node_id],
+            route_cost: self.cfg.cascade_link_cost,
+            origin_epoch: self.node_epoch,
           },
           ttl_ms=@cluster.default_lease_ttl_ms,
           now_ms~,
@@ -402,6 +390,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
               status: st,
               revision: 0UL,
               lease_until_ms: 0UL,
+              node_epoch: self.node_epoch,
             },
             ttl_ms=@cluster.default_lease_ttl_ms,
             now_ms~,
@@ -628,7 +617,9 @@ fn WorkerRuntime::fail_or_failover_l3_pull(
   reason : Bytes,
 ) -> Unit {
   let tkey = @relay.encode_track_key(tr)
+  let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
   if self.active_l3_pulls.get(tkey) is Some(l3) {
+    self.mark_l3_origin_penalized(l3.origin_node, now_ms)
     while l3.next_cand_idx < l3.candidates.length() {
       let (next_node, next_addr, next_hop) = l3.candidates[l3.next_cand_idx]
       l3.next_cand_idx += 1

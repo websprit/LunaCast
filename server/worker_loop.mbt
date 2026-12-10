@@ -548,6 +548,11 @@ pub async fn WorkerRuntime::run(
           on_ws_pull_err=(peer, sid, code, reason, details) => {
             self.deliver_pull_err_any(peer, sid, code, reason, details)
           },
+          track_rate_limiter=if self.cfg.max_publish_ops_per_track > 0 {
+            Some(self.track_rate_limiter)
+          } else {
+            None
+          },
         )
       },
     )

@@ -680,3 +680,177 @@ async test "Security P1: kick_and_disconnect_cluster_subject surfaces directory 
   assert_true(rt.auth.is_subject_revoked("alice", 1L, room_id="room_a"))
   assert_false(rt.auth.is_subject_revoked("alice", 1L, room_id="room_b"))
 }
+
+///|
+test "Phase 2.3: multi-tenant quotas, track rate limiter, supervisor arg passthrough, and redacted audit JSON" {
+  // 1. CLI flags & defaults parse and validate cleanly; supervisor forwards all 6 flags to workers.
+  let cfg = match
+    parse_cli_args(
+      [
+        "--cascade-link-cost=500", "--max-rooms-per-node=2", "--max-participants-per-room=2",
+        "--max-publish-ops-per-track=50", "--max-catalog-bytes=8192", "--admin-rate-limit-rpm=5",
+      ][:],
+    ) {
+    Ok(c) => c
+    Err(e) => fail("unexpected parse error: \{e}")
+  }
+  assert_eq(cfg.cascade_link_cost, 500U)
+  assert_eq(cfg.max_rooms_per_node, 2)
+  assert_eq(cfg.max_participants_per_room, 2)
+  assert_eq(cfg.max_publish_ops_per_track, 50)
+  assert_eq(cfg.max_catalog_bytes, 8192)
+  assert_eq(cfg.admin_rate_limit_rpm, 5)
+
+  let child_args : Array[String] = []
+  append_worker_tail_args(cfg, 1, "127.0.0.1:4433", child_args)
+  assert_true(child_args.contains("--cascade-link-cost=500"))
+  assert_true(child_args.contains("--max-rooms-per-node=2"))
+  assert_true(child_args.contains("--max-participants-per-room=2"))
+  assert_true(child_args.contains("--max-publish-ops-per-track=50"))
+  assert_true(child_args.contains("--max-catalog-bytes=8192"))
+  assert_true(child_args.contains("--admin-rate-limit-rpm=5"))
+
+  // 2. Room & participant quota checks enforce `max_rooms_per_node=2` and `max_participants_per_room=2`.
+  let rm = @sfu.RoomManager::new()
+  assert_eq(check_room_participant_quota(rm, cfg, "r1", "u1"), None)
+  assert_true(rm.join_participant("r1", "u1", now_ms=100UL) is Ok(_))
+  assert_eq(check_room_participant_quota(rm, cfg, "r1", "u2"), None)
+  assert_true(rm.join_participant("r1", "u2", now_ms=100UL) is Ok(_))
+  // Existing participant `u1` re-updating MUST still be allowed; new `u3` MUST be rejected!
+  assert_eq(check_room_participant_quota(rm, cfg, "r1", "u1"), None)
+  assert_true(check_room_participant_quota(rm, cfg, "r1", "u3") is Some(_))
+  // Second room `r2` allowed; third room `r3` rejected!
+  assert_eq(check_room_participant_quota(rm, cfg, "r2", "u1"), None)
+  assert_true(rm.join_participant("r2", "u1", now_ms=100UL) is Ok(_))
+  assert_true(check_room_participant_quota(rm, cfg, "r3", "u1") is Some(_))
+
+  // 3. Catalog byte limit (`max_catalog_bytes=8192`) and per-track object rate limiter.
+  assert_true(catalog_within_size_limit(cfg, Bytes::make(8192, b'a')[:]))
+  assert_false(catalog_within_size_limit(cfg, Bytes::make(8193, b'a')[:]))
+  let tl = TrackRateLimiter::new(3)
+  let tkey = b"room/r1/u1/video"
+  assert_true(tl.allow(tkey, 1000UL))
+  assert_true(tl.allow(tkey, 1100UL))
+  assert_true(tl.allow(tkey, 1200UL))
+  assert_false(tl.allow(tkey, 1300UL))
+  // Next 1-second window refills cleanly.
+  assert_true(tl.allow(tkey, 2000UL))
+
+  // 4. Sliding-window Admin write rate limiter returns `(false, retry_after >= 1)` when exceeded.
+  let rl = AdminRateLimiter::new(2)
+  assert_eq(rl.allow("sha256:deadbeef", 10_000UL), (true, 0))
+  assert_eq(rl.allow("sha256:deadbeef", 15_000UL), (true, 0))
+  let (ok3, retry3) = rl.allow("sha256:deadbeef", 20_000UL)
+  assert_false(ok3)
+  assert_true(retry3 >= 45 && retry3 <= 51)
+  // Once oldest timestamp (`10_000`) slides past 60s window (`70_001`), requests succeed again!
+  assert_eq(rl.allow("sha256:deadbeef", 70_001UL), (true, 0))
+
+  // 5. Redacted actor fingerprint & strictly escaped JSON audit line NEVER leak raw tokens!
+  let secret_tok = "super-secret-admin-bearer-token-99999"
+  let hdrs : Map[@http.CaseInsensitiveString, String] = Map([
+    (@http.CaseInsensitiveString("authorization"), "Bearer \{secret_tok}"),
+  ])
+  let fp = redacted_actor_fingerprint(hdrs)
+  assert_true(fp.has_prefix("sha256:"))
+  assert_eq(fp.length(), 15)
+  assert_false(fp.contains(secret_tok))
+  let sync_st : GovernanceSyncState = {
+    local_applied: true,
+    workers_notified: true,
+    directory_persisted: false,
+  }
+  let audit_line = format_admin_audit_json(
+    "room_kick",
+    fp,
+    "room\"quote",
+    "bob",
+    503,
+    Some(sync_st),
+    "etcd unreachable",
+    123_456L,
+  )
+  assert_false(audit_line.contains(secret_tok))
+  let parsed = try! @json.parse(audit_line[:])
+  guard parsed is Object(m) else {
+    fail("audit line must be valid JSON object")
+  }
+  assert_eq(m.get("action"), Some(Json::string("room_kick")))
+  assert_eq(m.get("actor"), Some(Json::string(fp)))
+  assert_eq(m.get("http_status"), Some(Json::number(503.0)))
+  assert_true(m.get("sync_state") is Some(Object(_)))
+}
+
+///|
+async test "Phase 2.3: Admin HTTP enforces 429 rate limit with Retry-After, room quota, and structured sync_state" {
+  let admin_tok = "phase2-admin-secret-token-xyz"
+  let cfg = LunaCastConfig::default().with_overrides(
+    listen_udp="127.0.0.1:0",
+    admin_http="127.0.0.1:0",
+    admin_token=admin_tok,
+    allow_unauthenticated=true,
+    max_rooms_per_node=1,
+    max_participants_per_room=1,
+    admin_rate_limit_rpm=3,
+  )
+  let worker = WorkerRuntime::new(cfg)
+  let ready_q : @async.Queue[WorkerReadyInfo] = @async.Queue(kind=Blocking(1))
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => {
+      worker.run(on_ready=info => {
+        ignore(ready_q.try_put(info) catch { _ => false })
+      })
+    })
+    let info = ready_q.get()
+    let admin_addr = info.admin_addr.unwrap()
+    let base = "http://\{admin_addr}"
+    let auth_hdr : Map[@http.CaseInsensitiveString, String] = Map([
+      (@http.CaseInsensitiveString("Authorization"), "Bearer \{admin_tok}"),
+      (@http.CaseInsensitiveString("Content-Type"), "application/json"),
+    ])
+
+    // Req 1: join `r1/u1` -> 200 OK (consumes quota & 1/3 rate limit).
+    let (r1, _b1) = @http.post(
+      "\{base}/rooms/r1/participants",
+      b"{\"uid\":\"u1\"}",
+      headers=auth_hdr,
+    )
+    assert_eq(r1.code, 200)
+
+    // Req 2: join `r1/u2` -> 429 due to `max_participants_per_room=1` (consumes 2/3 rate limit).
+    let (r2, _b2) = @http.post(
+      "\{base}/rooms/r1/participants",
+      b"{\"uid\":\"u2\"}",
+      headers=auth_hdr,
+    )
+    assert_eq(r2.code, 429)
+
+    // Req 3: kick `r1/u1` -> 200 OK with structured `sync_state` (consumes 3/3 rate limit).
+    let (r3, b3) = @http.post(
+      "\{base}/rooms/r1/participants/u1/kick",
+      b"{}",
+      headers=auth_hdr,
+    )
+    assert_eq(r3.code, 200)
+    let j3 = try! b3.json()
+    guard j3 is Object(o3) else { fail("expected JSON object from /kick") }
+    assert_eq(o3.get("cluster_synced"), Some(Json::boolean(true)))
+    guard o3.get("sync_state") is Some(Object(ss)) else {
+      fail("expected sync_state object in /kick response")
+    }
+    assert_eq(ss.get("local_applied"), Some(Json::boolean(true)))
+    assert_eq(ss.get("workers_notified"), Some(Json::boolean(true)))
+    assert_eq(ss.get("directory_persisted"), Some(Json::boolean(true)))
+
+    // Req 4: exceeds `admin_rate_limit_rpm=3` -> 429 Too Many Requests with `retry-after` header!
+    let (r4, _b4) = @http.post(
+      "\{base}/rooms/r1/participants/u1/mute",
+      b"{\"muted\":true}",
+      headers=auth_hdr,
+    )
+    assert_eq(r4.code, 429)
+    assert_true(r4.headers.contains(@http.CaseInsensitiveString("retry-after")))
+
+    worker.stop_flag = true
+  })
+}

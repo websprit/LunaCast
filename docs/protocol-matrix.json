@@ -183,6 +183,17 @@
             "server/server_e2e_test.mbt::4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP",
             "server/server_e2e_test.mbt::3-Node cluster cascades over Raw QUIC mTLS"
           ]
+        },
+        {
+          "feature": "LO/LS v2 wire format, hop_path anti-loop, cost/penalty route ranking, and node_epoch fencing",
+          "section": "cluster-governance-v2",
+          "status": "implemented",
+          "bound_tests": [
+            "cluster/cluster_test.mbt::Phase 2.1: v1 LN/LR backward decode, v2 LO/LS roundtrip, hop_path anti-loop",
+            "cluster/cluster_test.mbt::Phase 2.2: ClusterStateStore node_epoch fencing",
+            "cluster/cluster_test.mbt::Phase 2.2: StaticGossipDirectory resets SeqWindow",
+            "server/security_regression_wbtest.mbt::Phase 2.3: Admin HTTP enforces 429 rate limit"
+          ]
         }
       ],
       "intentional_non_goals": [

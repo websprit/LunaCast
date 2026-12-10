@@ -136,21 +136,25 @@ pub struct RoomManager {
 pub fn RoomManager::auto_register_published_track(Self, String, String, String, ParticipantCapabilities, UInt64, token_generation? : Int64) -> CatalogPublishUpdate?
 pub fn RoomManager::auto_unregister_published_track(Self, String, String, String, UInt64) -> CatalogPublishUpdate?
 pub fn RoomManager::has_active_recorder(Self, String) -> Bool
+pub fn RoomManager::has_participant(Self, String, String) -> Bool
 pub fn RoomManager::has_room(Self, String) -> Bool
 pub fn RoomManager::is_track_muted(Self, String, String, String) -> Bool
 pub fn RoomManager::join_participant(Self, String, String, caps? : ParticipantCapabilities, token_generation? : Int64, now_ms? : UInt64) -> Result[Unit, String]
 pub fn RoomManager::kick_participant(Self, String, String, UInt64) -> Result[KickResult, String]
 pub fn RoomManager::list_rooms_json(Self) -> @json.Json
 pub fn RoomManager::new(initial_seq_floor? : UInt64) -> Self
+pub fn RoomManager::participant_count(Self, String) -> Int32
 pub fn RoomManager::remove_participant(Self, String, String, UInt64) -> CatalogPublishUpdate?
 pub fn RoomManager::resolve_alt_group_layers(Self, String, String, String) -> (String, Array[SimulcastLayer])?
 pub fn RoomManager::resolve_participant_tracks(Self, String, String, String) -> Array[@wire.FullTrackName]
+pub fn RoomManager::room_count(Self) -> Int32
 pub fn RoomManager::room_ids(Self) -> Array[String]
 pub fn RoomManager::room_summary_json(Self, String, include_hidden? : Bool) -> @json.Json?
 pub fn RoomManager::room_webhook_url(Self, String) -> String
 pub fn RoomManager::set_room_webhook(Self, String, String, UInt64) -> Result[Unit, String]
 pub fn RoomManager::set_track_muted(Self, String, String, String, Bool, UInt64, allow_remote_unmute? : Bool) -> Result[Unit, String]
 pub fn RoomManager::take_webhooks(Self) -> Array[WebhookEvent]
+pub fn RoomManager::total_participants(Self) -> Int32
 pub fn RoomManager::upsert_participant_tracks(Self, String, String, Array[@msf.MsfTrack], UInt64) -> Result[CatalogPublishUpdate?, String]
 
 #derive(Eq, @debug.Debug)

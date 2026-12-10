@@ -62,6 +62,17 @@ pub fn WorkerRuntime::publish_room_catalog_update(
     }
   }
   let snap = upd.snapshot_json
+  if !catalog_within_size_limit(self.cfg, snap[:]) {
+    emit_admin_audit(
+      "catalog_quota_exceeded",
+      "system",
+      upd.room_id,
+      "",
+      413,
+      detail="catalog size \{snap.length()} exceeds max_catalog_bytes=\{self.cfg.max_catalog_bytes}",
+    )
+    return
+  }
   let chunk : @wire.ObjectChunk = {
     delivery: @wire.Subgroup,
     track_alias: alias_id,
@@ -285,13 +296,15 @@ async fn WorkerRuntime::kick_and_disconnect_cluster_subject(
 
 ///|
 /// Enforce data-plane track mute across this worker, L2 siblings, and the cluster-wide `ClusterDirectory`.
+/// Returns `Some(err_msg)` if persisting any track mute to the cluster directory failed.
 async fn WorkerRuntime::apply_track_mute_cluster(
   self : WorkerRuntime,
   dir : &@cluster.ClusterDirectory,
   tracks : Array[@wire.FullTrackName],
   muted : Bool,
   now_ms : UInt64,
-) -> Unit {
+) -> String? {
+  let mut dir_err : String? = None
   for tr in tracks {
     self.apply_local_track_or_role_mute(tr, muted)
     if (Some(@cascade.encode_track_name_body(tr)) catch { _ => None })
@@ -301,16 +314,21 @@ async fn WorkerRuntime::apply_track_mute_cluster(
       buf.write_bytesview(tb[:])
       self.broadcast_to_siblings(@cascade.loop_op_track_mute, buf.to_bytes()[:])
     }
-    ignore(
+    let pub_res : Result[Bool, Error] = Ok(
       dir.publish_track_mute(
         { track: tr, muted, revision: 0UL, lease_until_ms: 0UL, },
         ttl_ms=@cluster.default_policy_ttl_ms,
         now_ms~,
-      ) catch {
-        _ => false
-      },
-    )
+      ),
+    ) catch {
+      e => Err(e)
+    }
+    match pub_res {
+      Ok(_) => ()
+      Err(e) => if dir_err is None { dir_err = Some(e.to_string()) }
+    }
   }
+  dir_err
 }
 
 ///|
@@ -379,8 +397,10 @@ async fn handle_room_admin_request(
     conn.end_response()
     return
   }
+  let actor_fp = redacted_actor_fingerprint(req.headers)
   if !verify_admin_token(req.headers, rt.cfg.admin_token) {
     drain_bounded_body(body_reader)
+    emit_admin_audit("auth_failed", actor_fp, "", "", 401, detail=clean_path)
     conn.send_response(401, "Unauthorized", extra_headers=hdrs)
     conn.write(json_err("missing or invalid admin bearer token"))
     conn.end_response()
@@ -427,11 +447,31 @@ async fn handle_room_admin_request(
     return
   }
 
-  // All mutating room governance operations require POST with bounded JSON body.
+  // All mutating room governance operations require POST with bounded JSON body + rate limiting.
   if req.meth != Post {
     drain_bounded_body(body_reader)
     conn.send_response(405, "Method Not Allowed", extra_headers=hdrs)
     conn.write(json_err("POST required"))
+    conn.end_response()
+    return
+  }
+  let (rate_ok, retry_after_sec) = rt.admin_limiter.allow(actor_fp, now_ms)
+  if !rate_ok {
+    drain_bounded_body(body_reader)
+    let rl_hdrs : Map[@http.CaseInsensitiveString, String] = Map([
+      (@http.CaseInsensitiveString("content-type"), "application/json"),
+      (@http.CaseInsensitiveString("retry-after"), retry_after_sec.to_string()),
+    ])
+    emit_admin_audit(
+      "admin_rate_limited",
+      actor_fp,
+      "",
+      "",
+      429,
+      detail=clean_path,
+    )
+    conn.send_response(429, "Too Many Requests", extra_headers=rl_hdrs)
+    conn.write(json_err("admin write rate limit exceeded"))
     conn.end_response()
     return
   }
@@ -498,6 +538,21 @@ async fn handle_room_admin_request(
   if segs.length() == 3 && segs[0] == "rooms" && segs[2] == "participants" {
     let room_id = segs[1]
     let uid = json_str_field(body_obj, "uid")
+    if check_room_participant_quota(rt.rooms, rt.cfg, room_id, uid)
+      is Some(q_err) {
+      emit_admin_audit(
+        "quota_exceeded",
+        actor_fp,
+        room_id,
+        uid,
+        429,
+        detail=q_err,
+      )
+      conn.send_response(429, "Too Many Requests", extra_headers=hdrs)
+      conn.write(json_err(q_err))
+      conn.end_response()
+      return
+    }
     let caps : @sfu.ParticipantCapabilities = {
       can_publish_sources: json_str_list_field(body_obj, "can_publish_sources"),
       hidden: json_bool_field(body_obj, "hidden"),
@@ -591,22 +646,54 @@ async fn handle_room_admin_request(
         rt.enqueue_pending_room_webhooks()
         match dir_err {
           None => {
+            let sync_st : GovernanceSyncState = {
+              local_applied: true,
+              workers_notified: true,
+              directory_persisted: true,
+            }
+            emit_admin_audit(
+              "room_kick",
+              actor_fp,
+              room_id,
+              uid,
+              200,
+              sync_state=sync_st,
+            )
             let resp : Json = {
+              "ok": Json::boolean(true),
               "kicked": Json::boolean(true),
+              "kicked_locally": Json::boolean(true),
               "room_id": Json::string(room_id),
               "uid": Json::string(uid),
               "revoke_below_gen": Json::number(eff_gen.to_double()),
               "sessions_disconnected": Json::number(kicked_sessions.to_double()),
               "cluster_synced": Json::boolean(true),
+              "sync_state": sync_st.to_json(),
             }
             conn.send_response(200, "OK", extra_headers=hdrs)
             conn.write(resp)
           }
           Some(err_msg) => {
+            let sync_st : GovernanceSyncState = {
+              local_applied: true,
+              workers_notified: true,
+              directory_persisted: false,
+            }
+            emit_admin_audit(
+              "room_kick",
+              actor_fp,
+              room_id,
+              uid,
+              503,
+              sync_state=sync_st,
+              detail=err_msg,
+            )
             let resp : Json = {
+              "ok": Json::boolean(false),
               "kicked": Json::boolean(true),
               "kicked_locally": Json::boolean(true),
               "cluster_synced": Json::boolean(false),
+              "sync_state": sync_st.to_json(),
               "room_id": Json::string(room_id),
               "uid": Json::string(uid),
               "revoke_below_gen": Json::number(eff_gen.to_double()),
@@ -645,8 +732,23 @@ async fn handle_room_admin_request(
           )
           match dir_err {
             None => {
+              let sync_st : GovernanceSyncState = {
+                local_applied: true,
+                workers_notified: true,
+                directory_persisted: true,
+              }
+              emit_admin_audit(
+                "room_kick",
+                actor_fp,
+                room_id,
+                uid,
+                200,
+                sync_state=sync_st,
+              )
               let resp : Json = {
+                "ok": Json::boolean(true),
                 "kicked": Json::boolean(true),
+                "kicked_locally": Json::boolean(true),
                 "room_id": Json::string(room_id),
                 "uid": Json::string(uid),
                 "revoke_below_gen": Json::number(revoke_gen.to_double()),
@@ -654,15 +756,32 @@ async fn handle_room_admin_request(
                   kicked_sessions.to_double(),
                 ),
                 "cluster_synced": Json::boolean(true),
+                "sync_state": sync_st.to_json(),
               }
               conn.send_response(200, "OK", extra_headers=hdrs)
               conn.write(resp)
             }
             Some(err_msg) => {
+              let sync_st : GovernanceSyncState = {
+                local_applied: true,
+                workers_notified: true,
+                directory_persisted: false,
+              }
+              emit_admin_audit(
+                "room_kick",
+                actor_fp,
+                room_id,
+                uid,
+                503,
+                sync_state=sync_st,
+                detail=err_msg,
+              )
               let resp : Json = {
+                "ok": Json::boolean(false),
                 "kicked": Json::boolean(true),
                 "kicked_locally": Json::boolean(true),
                 "cluster_synced": Json::boolean(false),
+                "sync_state": sync_st.to_json(),
                 "room_id": Json::string(room_id),
                 "uid": Json::string(uid),
                 "revoke_below_gen": Json::number(revoke_gen.to_double()),
@@ -732,15 +851,45 @@ async fn handle_room_admin_request(
             name: @cluster.string_to_utf8_bytes("@role:\{role}"),
           })
         }
-        rt.apply_track_mute_cluster(ctx.dir, cluster_tracks, muted, now_ms)
+        let mute_dir_err = rt.apply_track_mute_cluster(
+          ctx.dir,
+          cluster_tracks,
+          muted,
+          now_ms,
+        )
         rt.enqueue_pending_room_webhooks()
-        let resp : Json = {
-          "muted": Json::boolean(true),
-          "uid": Json::string(uid),
-          "track": Json::string(track_name),
+        let sync_st : GovernanceSyncState = {
+          local_applied: true,
+          workers_notified: true,
+          directory_persisted: mute_dir_err is None,
         }
-        conn.send_response(200, "OK", extra_headers=hdrs)
-        conn.write(resp)
+        let http_st = if mute_dir_err is None { 200 } else { 503 }
+        emit_admin_audit(
+          "room_mute",
+          actor_fp,
+          room_id,
+          uid,
+          http_st,
+          sync_state=sync_st,
+          detail=mute_dir_err.unwrap_or(track_name),
+        )
+        let resp_map : Map[String, Json] = Map([
+          ("ok", Json::boolean(mute_dir_err is None)),
+          ("muted", Json::boolean(true)),
+          ("uid", Json::string(uid)),
+          ("track", Json::string(track_name)),
+          ("cluster_synced", Json::boolean(mute_dir_err is None)),
+          ("sync_state", sync_st.to_json()),
+        ])
+        if mute_dir_err is Some(err_msg) {
+          resp_map["error"] = Json::string(
+            "failed to publish cluster mute: \{err_msg}",
+          )
+          conn.send_response(503, "Service Unavailable", extra_headers=hdrs)
+        } else {
+          conn.send_response(200, "OK", extra_headers=hdrs)
+        }
+        conn.write(Json::object(resp_map))
       }
       Err(msg) =>
         if !muted {
@@ -771,14 +920,44 @@ async fn handle_room_admin_request(
             rt.cfg.cluster_kind != StandaloneDir ||
             (!track_name.is_empty() && rt.relay.find_track(fb_tr) is Some(_)) {
             rt.set_participant_role_muted(room_id, uid, role, true)
-            rt.apply_track_mute_cluster(ctx.dir, [fb_tr], true, now_ms)
-            let resp : Json = {
-              "muted": Json::boolean(true),
-              "uid": Json::string(uid),
-              "track": Json::string(track_name),
+            let mute_dir_err = rt.apply_track_mute_cluster(
+              ctx.dir,
+              [fb_tr],
+              true,
+              now_ms,
+            )
+            let sync_st : GovernanceSyncState = {
+              local_applied: true,
+              workers_notified: true,
+              directory_persisted: mute_dir_err is None,
             }
-            conn.send_response(200, "OK", extra_headers=hdrs)
-            conn.write(resp)
+            let http_st = if mute_dir_err is None { 200 } else { 503 }
+            emit_admin_audit(
+              "room_mute",
+              actor_fp,
+              room_id,
+              uid,
+              http_st,
+              sync_state=sync_st,
+              detail=mute_dir_err.unwrap_or(track_name),
+            )
+            let resp_map : Map[String, Json] = Map([
+              ("ok", Json::boolean(mute_dir_err is None)),
+              ("muted", Json::boolean(true)),
+              ("uid", Json::string(uid)),
+              ("track", Json::string(track_name)),
+              ("cluster_synced", Json::boolean(mute_dir_err is None)),
+              ("sync_state", sync_st.to_json()),
+            ])
+            if mute_dir_err is Some(err_msg) {
+              resp_map["error"] = Json::string(
+                "failed to publish cluster mute: \{err_msg}",
+              )
+              conn.send_response(503, "Service Unavailable", extra_headers=hdrs)
+            } else {
+              conn.send_response(200, "OK", extra_headers=hdrs)
+            }
+            conn.write(Json::object(resp_map))
           } else {
             conn.send_response(404, "Not Found", extra_headers=hdrs)
             conn.write(json_err(msg))

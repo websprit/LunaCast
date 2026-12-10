@@ -207,6 +207,12 @@ pub fn parse_cli_args(
   let mut tls_key_file = base.tls_key_file
   let mut secrets_from_stdin = base.secrets_from_stdin
   let mut ebpf_sock_name = base.ebpf_sock_name
+  let mut cascade_link_cost = base.cascade_link_cost
+  let mut max_rooms_per_node = base.max_rooms_per_node
+  let mut max_participants_per_room = base.max_participants_per_room
+  let mut max_publish_ops_per_track = base.max_publish_ops_per_track
+  let mut max_catalog_bytes = base.max_catalog_bytes
+  let mut admin_rate_limit_rpm = base.admin_rate_limit_rpm
 
   // 1. Ingest configuration & secrets from environment variables (never CLI argv).
   if @env.get_env_var("LUNACAST_NODE_ID") is Some(nid_env) &&
@@ -349,6 +355,47 @@ pub fn parse_cli_args(
   if @env.get_env_var("LUNACAST_ALLOW_INSECURE_TRANSPORT") is Some(env_ait) &&
     !env_ait.is_empty() {
     allow_insecure_transport = env_ait == "true" || env_ait == "1"
+  }
+  if @env.get_env_var("LUNACAST_CASCADE_LINK_COST") is Some(v) && !v.is_empty() {
+    match parse_u32_simple(v[:]) {
+      Some(n) if n >= 1 && n <= 100_000 =>
+        cascade_link_cost = n.reinterpret_as_uint()
+      _ => return Err("LUNACAST_CASCADE_LINK_COST must be in 1..100000")
+    }
+  }
+  if @env.get_env_var("LUNACAST_MAX_ROOMS_PER_NODE") is Some(v) && !v.is_empty() {
+    match parse_u32_simple(v[:]) {
+      Some(n) if n >= 1 && n <= 65_535 => max_rooms_per_node = n
+      _ => return Err("LUNACAST_MAX_ROOMS_PER_NODE must be in 1..65535")
+    }
+  }
+  if @env.get_env_var("LUNACAST_MAX_PARTICIPANTS_PER_ROOM") is Some(v) &&
+    !v.is_empty() {
+    match parse_u32_simple(v[:]) {
+      Some(n) if n >= 1 && n <= 65_535 => max_participants_per_room = n
+      _ => return Err("LUNACAST_MAX_PARTICIPANTS_PER_ROOM must be in 1..65535")
+    }
+  }
+  if @env.get_env_var("LUNACAST_MAX_PUBLISH_OPS_PER_TRACK") is Some(v) &&
+    !v.is_empty() {
+    match parse_u32_simple(v[:]) {
+      Some(n) if n >= 0 && n <= 1_000_000 => max_publish_ops_per_track = n
+      _ =>
+        return Err("LUNACAST_MAX_PUBLISH_OPS_PER_TRACK must be in 0..1000000")
+    }
+  }
+  if @env.get_env_var("LUNACAST_MAX_CATALOG_BYTES") is Some(v) && !v.is_empty() {
+    match parse_u32_simple(v[:]) {
+      Some(n) if n >= 4_096 && n <= 16_777_216 => max_catalog_bytes = n
+      _ => return Err("LUNACAST_MAX_CATALOG_BYTES must be in 4096..16777216")
+    }
+  }
+  if @env.get_env_var("LUNACAST_ADMIN_RATE_LIMIT_RPM") is Some(v) &&
+    !v.is_empty() {
+    match parse_u32_simple(v[:]) {
+      Some(n) if n >= 0 && n <= 100_000 => admin_rate_limit_rpm = n
+      _ => return Err("LUNACAST_ADMIN_RATE_LIMIT_RPM must be in 0..100000")
+    }
   }
 
   // 2. Parse CLI flags (`args[0]` program name skipped when invoked from `@env.args()`).
@@ -584,6 +631,37 @@ pub fn parse_cli_args(
       "allow-insecure-transport" =>
         allow_insecure_transport = val == "true" || val == "1"
       "auth-required-root" => auth_required_root = val.to_owned()
+      "cascade-link-cost" =>
+        match parse_u32_simple(val) {
+          Some(n) if n >= 1 && n <= 100_000 =>
+            cascade_link_cost = n.reinterpret_as_uint()
+          _ => return Err("--cascade-link-cost must be in 1..100000")
+        }
+      "max-rooms-per-node" =>
+        match parse_u32_simple(val) {
+          Some(n) if n >= 1 && n <= 65_535 => max_rooms_per_node = n
+          _ => return Err("--max-rooms-per-node must be in 1..65535")
+        }
+      "max-participants-per-room" =>
+        match parse_u32_simple(val) {
+          Some(n) if n >= 1 && n <= 65_535 => max_participants_per_room = n
+          _ => return Err("--max-participants-per-room must be in 1..65535")
+        }
+      "max-publish-ops-per-track" =>
+        match parse_u32_simple(val) {
+          Some(n) if n >= 0 && n <= 1_000_000 => max_publish_ops_per_track = n
+          _ => return Err("--max-publish-ops-per-track must be in 0..1000000")
+        }
+      "max-catalog-bytes" =>
+        match parse_u32_simple(val) {
+          Some(n) if n >= 4_096 && n <= 16_777_216 => max_catalog_bytes = n
+          _ => return Err("--max-catalog-bytes must be in 4096..16777216")
+        }
+      "admin-rate-limit-rpm" =>
+        match parse_u32_simple(val) {
+          Some(n) if n >= 0 && n <= 100_000 => admin_rate_limit_rpm = n
+          _ => return Err("--admin-rate-limit-rpm must be in 0..100000")
+        }
       _ => return Err("unknown flag: --\{key}")
     }
   }
@@ -665,6 +743,12 @@ pub fn parse_cli_args(
     ebpf_sock_name,
     mesh_leaf_cert_der: base.mesh_leaf_cert_der,
     mesh_ca_cert_der: base.mesh_ca_cert_der,
+    cascade_link_cost,
+    max_rooms_per_node,
+    max_participants_per_room,
+    max_publish_ops_per_track,
+    max_catalog_bytes,
+    admin_rate_limit_rpm,
   })
 }
 

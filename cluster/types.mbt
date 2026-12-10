@@ -15,10 +15,22 @@ pub let default_max_nodes : Int32 = 1024
 pub let default_max_routes : Int32 = 16_384
 
 ///|
-let record_magic_node : UInt16 = 0x4C4E // "LN"
+pub let default_route_link_cost : UInt32 = 100U
 
 ///|
-let record_magic_route : UInt16 = 0x4C52 // "LR"
+let max_hop_path_len : Int32 = 16
+
+///|
+let record_magic_node_v1 : UInt16 = 0x4C4E // "LN"
+
+///|
+let record_magic_node_v2 : UInt16 = 0x4C4F // "LO"
+
+///|
+let record_magic_route_v1 : UInt16 = 0x4C52 // "LR"
+
+///|
+let record_magic_route_v2 : UInt16 = 0x4C53 // "LS"
 
 ///|
 let max_uri_bytes : Int32 = 1024
@@ -72,6 +84,8 @@ pub(all) struct NodeRecord {
   status : NodeStatus
   revision : UInt64
   lease_until_ms : UInt64
+  /// Monotonic process startup generation (`0UL` for legacy v1 records) fencing zombie writers.
+  node_epoch : UInt64
 }
 
 ///|
@@ -83,6 +97,12 @@ pub(all) struct RouteOrigin {
   hop_count : Byte
   revision : UInt64
   lease_until_ms : UInt64
+  /// Explicit loop-prevention hop path (`[origin_node, ...]`, max 16 hops).
+  hop_path : Array[UInt16]
+  /// Cumulative routing cost (default `+100` per intra-region hop).
+  route_cost : UInt32
+  /// Startup epoch of `origin_node` (`0UL` for legacy v1 records) fencing stale zombie routes.
+  origin_epoch : UInt64
 }
 
 ///|
@@ -567,6 +587,25 @@ pub fn open_directory_value(
 }
 
 ///|
+fn write_u32_be(buf : Buffer, v : UInt32) -> Unit {
+  buf.write_byte(((v >> 24) & 0xFFU).to_byte())
+  buf.write_byte(((v >> 16) & 0xFFU).to_byte())
+  buf.write_byte(((v >> 8) & 0xFFU).to_byte())
+  buf.write_byte((v & 0xFFU).to_byte())
+}
+
+///|
+fn read_u32_be(b : BytesView, off : Int32) -> UInt32 raise ClusterError {
+  if off + 4 > b.length() {
+    raise WireMalformed("unexpected EOF reading u32")
+  }
+  (b.unsafe_get(off).to_uint() << 24) |
+  (b.unsafe_get(off + 1).to_uint() << 16) |
+  (b.unsafe_get(off + 2).to_uint() << 8) |
+  b.unsafe_get(off + 3).to_uint()
+}
+
+///|
 pub fn encode_node_record(rec : NodeRecord) -> Bytes raise ClusterError {
   if !is_valid_cluster_public_uri(rec.public_uri) {
     raise InvalidConfig("NodeRecord public_uri must use moqt:// or https://")
@@ -576,13 +615,14 @@ pub fn encode_node_record(rec : NodeRecord) -> Bytes raise ClusterError {
   if pub_b.length() > max_uri_bytes || mesh_b.length() > max_uri_bytes {
     raise InvalidConfig("node URI or mesh address exceeds 1024 bytes")
   }
-  let buf = Buffer(capacity=26 + pub_b.length() + mesh_b.length())
-  write_u16_be(buf, record_magic_node)
+  let buf = Buffer(capacity=34 + pub_b.length() + mesh_b.length())
+  write_u16_be(buf, record_magic_node_v2)
   write_u16_be(buf, rec.node_id)
   buf.write_byte(rec.worker_count)
   buf.write_byte(rec.status.to_byte())
   write_u64_be(buf, rec.revision)
   write_u64_be(buf, rec.lease_until_ms)
+  write_u64_be(buf, rec.node_epoch)
   write_u16_be(buf, pub_b.length().to_uint16())
   buf.write_bytesview(pub_b[:])
   write_u16_be(buf, mesh_b.length().to_uint16())
@@ -595,8 +635,16 @@ pub fn decode_node_record(raw : BytesView) -> NodeRecord raise ClusterError {
   if raw.length() < 26 {
     raise WireMalformed("NodeRecord shorter than 26 bytes")
   }
-  if read_u16_be(raw, 0) != record_magic_node {
+  let magic = read_u16_be(raw, 0)
+  let is_v2 = if magic == record_magic_node_v2 {
+    true
+  } else if magic == record_magic_node_v1 {
+    false
+  } else {
     raise WireMalformed("NodeRecord magic mismatch")
+  }
+  if is_v2 && raw.length() < 34 {
+    raise WireMalformed("NodeRecord v2 shorter than 34 bytes")
   }
   let node_id = read_u16_be(raw, 2)
   let worker_count = raw.unsafe_get(4)
@@ -605,15 +653,21 @@ pub fn decode_node_record(raw : BytesView) -> NodeRecord raise ClusterError {
   }
   let revision = read_u64_be(raw, 6)
   let lease_until_ms = read_u64_be(raw, 14)
-  let pub_len = read_u16_be(raw, 22).to_int()
-  if pub_len > max_uri_bytes || 24 + pub_len + 2 > raw.length() {
+  let (node_epoch, pub_len_off) = if is_v2 {
+    (read_u64_be(raw, 22), 30)
+  } else {
+    (0UL, 22)
+  }
+  let pub_len = read_u16_be(raw, pub_len_off).to_int()
+  let pub_off = pub_len_off + 2
+  if pub_len > max_uri_bytes || pub_off + pub_len + 2 > raw.length() {
     raise WireMalformed("NodeRecord public_uri length out of bounds")
   }
-  let public_uri = decode_utf8_strict(raw[24:24 + pub_len])
+  let public_uri = decode_utf8_strict(raw[pub_off:pub_off + pub_len])
   if !is_valid_cluster_public_uri(public_uri) {
     raise WireMalformed("NodeRecord public_uri uses forbidden scheme or chars")
   }
-  let mesh_off = 24 + pub_len
+  let mesh_off = pub_off + pub_len
   let mesh_len = read_u16_be(raw, mesh_off).to_int()
   if mesh_len > max_uri_bytes || mesh_off + 2 + mesh_len != raw.length() {
     raise WireMalformed("NodeRecord mesh_addr length out of bounds")
@@ -627,6 +681,7 @@ pub fn decode_node_record(raw : BytesView) -> NodeRecord raise ClusterError {
     status,
     revision,
     lease_until_ms,
+    node_epoch,
   }
 }
 
@@ -636,13 +691,22 @@ pub fn encode_route_origin(rt : RouteOrigin) -> Bytes raise ClusterError {
     rt.namespace_prefix.parts.length() > 32 {
     raise InvalidConfig("TrackNamespace must have 1..32 parts")
   }
-  let buf = Buffer(capacity=64)
-  write_u16_be(buf, record_magic_route)
+  if rt.hop_path.length() > max_hop_path_len {
+    raise InvalidConfig("RouteOrigin hop_path exceeds 16 nodes")
+  }
+  let buf = Buffer(capacity=80 + rt.hop_path.length() * 2)
+  write_u16_be(buf, record_magic_route_v2)
   write_u16_be(buf, rt.origin_node)
   buf.write_byte(rt.hop_count)
   buf.write_byte(rt.namespace_prefix.parts.length().to_byte())
   write_u64_be(buf, rt.revision)
   write_u64_be(buf, rt.lease_until_ms)
+  write_u64_be(buf, rt.origin_epoch)
+  write_u32_be(buf, rt.route_cost)
+  buf.write_byte(rt.hop_path.length().to_byte())
+  for i = 0; i < rt.hop_path.length(); i = i + 1 {
+    write_u16_be(buf, rt.hop_path[i])
+  }
   let mut total_ns = 0
   for i = 0; i < rt.namespace_prefix.parts.length(); i = i + 1 {
     let p = rt.namespace_prefix.parts[i]
@@ -661,8 +725,16 @@ pub fn decode_route_origin(raw : BytesView) -> RouteOrigin raise ClusterError {
   if raw.length() < 22 {
     raise WireMalformed("RouteOrigin shorter than 22 bytes")
   }
-  if read_u16_be(raw, 0) != record_magic_route {
+  let magic = read_u16_be(raw, 0)
+  let is_v2 = if magic == record_magic_route_v2 {
+    true
+  } else if magic == record_magic_route_v1 {
+    false
+  } else {
     raise WireMalformed("RouteOrigin magic mismatch")
+  }
+  if is_v2 && raw.length() < 35 {
+    raise WireMalformed("RouteOrigin v2 shorter than 35 bytes")
   }
   let origin_node = read_u16_be(raw, 2)
   let hop_count = raw.unsafe_get(4)
@@ -672,8 +744,26 @@ pub fn decode_route_origin(raw : BytesView) -> RouteOrigin raise ClusterError {
   }
   let revision = read_u64_be(raw, 6)
   let lease_until_ms = read_u64_be(raw, 14)
-  let parts : Array[Bytes] = Array(capacity=part_cnt)
   let mut off = 22
+  let mut origin_epoch = 0UL
+  let mut route_cost = hop_count.to_uint() * default_route_link_cost
+  let hop_path : Array[UInt16] = []
+  if is_v2 {
+    origin_epoch = read_u64_be(raw, 22)
+    route_cost = read_u32_be(raw, 30)
+    let path_len = raw.unsafe_get(34).to_int()
+    if path_len > max_hop_path_len || 35 + path_len * 2 > raw.length() {
+      raise WireMalformed("RouteOrigin v2 hop_path out of bounds")
+    }
+    off = 35
+    for _p = 0; _p < path_len; _p = _p + 1 {
+      hop_path.push(read_u16_be(raw, off))
+      off += 2
+    }
+  } else if origin_node > 0 {
+    hop_path.push(origin_node)
+  }
+  let parts : Array[Bytes] = Array(capacity=part_cnt)
   let mut total_ns = 0
   for i = 0; i < part_cnt; i = i + 1 {
     let plen = read_u16_be(raw, off).to_int()
@@ -694,6 +784,9 @@ pub fn decode_route_origin(raw : BytesView) -> RouteOrigin raise ClusterError {
     hop_count,
     revision,
     lease_until_ms,
+    hop_path,
+    route_cost,
+    origin_epoch,
   }
 }
 

@@ -678,6 +678,7 @@ fn ActivePeerConn::on_quic_session_wake(
     Bytes,
     Array[@wire.KeyValuePair],
   ) -> Unit = (_, _, _, _, _) => (),
+  track_rate_limiter~ : TrackRateLimiter? = None,
 ) -> Unit {
   if self.closed {
     return
@@ -729,6 +730,12 @@ fn ActivePeerConn::on_quic_session_wake(
     if ch.delivery == @wire.Fetch {
       self.forward_upstream_fetch_chunk(ch, find_conn_by_peer)
     } else {
+      if track_rate_limiter is Some(limiter) &&
+        ch.is_first() &&
+        self.moqt.rx_track_for_alias(ch.track_alias) is Some(rtr) &&
+        !limiter.allow(@relay.encode_track_key(rtr), now_ms) {
+        return
+      }
       ignore(
         relay.on_object_chunk(
           self.peer_id,
