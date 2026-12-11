@@ -153,6 +153,7 @@ pub struct CascadeTreeState {
   // private fields
 }
 pub fn CascadeTreeState::active_count(Self) -> Int32
+pub fn CascadeTreeState::drain_withdraw_all(Self) -> Array[@wire.TrackNamespace]
 pub fn CascadeTreeState::new() -> Self
 pub fn CascadeTreeState::plan_tick(Self, UInt16, UInt64, UInt32, UInt64, UInt64, Array[(@wire.TrackNamespace, @cluster.RouteOrigin)], (@wire.TrackNamespace) -> Bool, UInt64) -> (Array[@cluster.RouteOrigin], Array[@wire.TrackNamespace])
 pub fn CascadeTreeState::total_announced(Self) -> UInt64

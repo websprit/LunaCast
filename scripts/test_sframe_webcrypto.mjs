@@ -357,6 +357,7 @@ console.log("[PASS] Cross-language MoonBit <-> WebCrypto moq-secure-objects & LO
 // Stage 8.2 (Decision 3A): E2eeEpochCoordinator automatic ratchet, jump cap, zero-key-leak, and KMS raw_secret injection.
 assert.throws(() => validateE2eeEpochControlRecord({ epoch: 2, rawSecret: "deadbeef" }));
 assert.throws(() => validateE2eeEpochControlRecord({ epoch: 2, trackBaseKey: "AAAA" }));
+assert.throws(() => validateE2eeEpochControlRecord({ epoch: 2, meta: { nested: [{ trackBaseKey: "leak" }] } }));
 const coordAlice = await createRoomE2eeContext("e2ee-auto", "init-pass-8");
 const coordBob = await createRoomE2eeContext("e2ee-auto", "init-pass-8");
 const aliceCoord = new E2eeEpochCoordinator(coordAlice);
@@ -377,7 +378,7 @@ assert.equal(coordAlice.epoch, 2);
 assert.equal(coordBob.epoch, 2);
 const decGrace = await coordBob.decryptFrame(ctE0, "alice", "audio", 1n, 0n, true, 5_000);
 assert.equal(Buffer.from(decGrace).toString("utf8"), "in-flight-e0");
-const rKms = await bobCoord.handleControlRecord({ epoch: 3, scheme: "sframe", key_delivery: "external-kms", grace_ms: 10_000 }, { nowMs: 2_000 });
+const rKms = await bobCoord.handleControlRecord({ epoch: 6, scheme: "sframe", key_delivery: "external-kms", grace_ms: 10_000 }, { nowMs: 2_000 });
 assert.equal(rKms.applied, true);
-assert.equal(coordBob.epoch, 3);
+assert.equal(coordBob.epoch, 6);
 console.log("[PASS] Stage 8.2: E2eeEpochCoordinator (ratchet, +64 jump guard, zero plaintext key, KMS PCS raw_secret)");

@@ -41,6 +41,25 @@ spec:
             - --s3-bucket={{ .Values.recorder.s3Bucket }}
             - --s3-region={{ .Values.recorder.s3Region }}
             {{- end }}
+          {{- if .Values.recorder.s3Endpoint }}
+          env:
+            - name: LUNACAST_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: s3-access-key
+            - name: LUNACAST_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: s3-secret-key
+          {{- end }}
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "256Mi"
+            limits:
+              memory: "1Gi"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

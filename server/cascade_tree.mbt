@@ -140,14 +140,20 @@ fn CascadeTreeState::refill_and_take_token(
     self.last_refill_ms = now_ms
   } else if now_ms > self.last_refill_ms {
     let elapsed = now_ms - self.last_refill_ms
-    let add = (elapsed / cascade_tree_refill_ms).to_int()
-    if add > 0 {
+    let raw_steps = elapsed / cascade_tree_refill_ms
+    if raw_steps > 0UL {
+      let cap_u = cascade_tree_bucket_cap.to_uint64()
+      let add = if raw_steps >= cap_u {
+        cascade_tree_bucket_cap
+      } else {
+        raw_steps.to_int()
+      }
       self.tokens = if self.tokens + add > cascade_tree_bucket_cap {
         cascade_tree_bucket_cap
       } else {
         self.tokens + add
       }
-      self.last_refill_ms += add.to_uint64() * cascade_tree_refill_ms
+      self.last_refill_ms = now_ms - elapsed % cascade_tree_refill_ms
     }
   }
   if self.tokens > 0 {
@@ -156,6 +162,36 @@ fn CascadeTreeState::refill_and_take_token(
   } else {
     false
   }
+}
+
+///|
+fn is_better_reannounce_route(
+  a : @cluster.RouteOrigin,
+  b : @cluster.RouteOrigin,
+) -> Bool {
+  if a.route_cost != b.route_cost {
+    return a.route_cost < b.route_cost
+  }
+  if a.hop_count != b.hop_count {
+    return a.hop_count < b.hop_count
+  }
+  a.origin_node < b.origin_node
+}
+
+///|
+/// Immediately drain and return all announced prefixes for withdrawal when entering `draining` mode.
+pub fn CascadeTreeState::drain_withdraw_all(
+  self : CascadeTreeState,
+) -> Array[@wire.TrackNamespace] {
+  let out : Array[@wire.TrackNamespace] = []
+  for _, ent in self.entries {
+    if ent.announced {
+      out.push(ent.prefix)
+      self.total_withdrawn += 1UL
+    }
+  }
+  self.entries.clear()
+  out
 }
 
 ///|
@@ -172,10 +208,12 @@ pub fn CascadeTreeState::plan_tick(
   is_locally_owned : (@wire.TrackNamespace) -> Bool,
   now_ms : UInt64,
 ) -> (Array[@cluster.RouteOrigin], Array[@wire.TrackNamespace]) {
-  let seen_keys : Map[Bytes, Bool] = Map([])
+  let best_by_key : Map[Bytes, (@wire.TrackNamespace, @cluster.RouteOrigin)] = Map([],
+  )
   let to_publish : Array[@cluster.RouteOrigin] = []
   let to_withdraw : Array[@wire.TrackNamespace] = []
 
+  // First aggregate & pick the single deterministic best upstream per prefix (prevents route flap!).
   for item in active_pulls {
     let prefix = aggregate_reannounce_prefix(item.0)
     if is_locally_owned(prefix) {
@@ -192,7 +230,17 @@ pub fn CascadeTreeState::plan_tick(
       continue
     }
     let pkey = encode_ns_body(prefix).unwrap_or(b"")
-    seen_keys[pkey] = true
+    match best_by_key.get(pkey) {
+      None => best_by_key[pkey] = (prefix, cand_rt)
+      Some((_, prev_rt)) =>
+        if is_better_reannounce_route(cand_rt, prev_rt) {
+          best_by_key[pkey] = (prefix, cand_rt)
+        }
+    }
+  }
+
+  for pkey, pair in best_by_key {
+    let (prefix, cand_rt) = pair
     match self.entries.get(pkey) {
       Some(ent) => {
         ent.gone_since_ms = None
@@ -235,7 +283,7 @@ pub fn CascadeTreeState::plan_tick(
 
   let expired_keys : Array[Bytes] = []
   for pkey, ent in self.entries {
-    if seen_keys.contains(pkey) {
+    if best_by_key.contains(pkey) {
       continue
     }
     if is_locally_owned(ent.prefix) {
@@ -271,7 +319,16 @@ async fn WorkerRuntime::tick_cascade_tree_reannounce(
   ctx : WorkerRunCtx,
   now_ms : UInt64,
 ) -> Unit {
-  if !self.cfg.cascade_reannounce || self.draining {
+  if !self.cfg.cascade_reannounce {
+    return
+  }
+  if self.draining {
+    // Immediately withdraw all re-announced prefixes on drain so Edge nodes fail over cleanly!
+    for pfx in self.cascade_tree.drain_withdraw_all() {
+      ctx.dir.withdraw_route(pfx, self.cfg.node_id) catch {
+        _ => ()
+      }
+    }
     return
   }
   let active_pulls : Array[(@wire.TrackNamespace, @cluster.RouteOrigin)] = []

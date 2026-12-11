@@ -34,11 +34,18 @@ spec:
             - --tls-cert-file=/var/run/lunacast/tls/tls.crt
             - --tls-key-file=/var/run/lunacast/tls/tls.key
             - --relay-addr={{ .Values.rtmpIngest.relayAddr }}
+            - --token-file=/var/run/lunacast/secrets/rtmp-jwt
             - --max-conns-per-ip={{ .Values.rtmpIngest.maxConnsPerIp }}
           ports:
             - name: rtmps
               containerPort: 1935
               protocol: TCP
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "256Mi"
+            limits:
+              memory: "1Gi"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -49,9 +56,16 @@ spec:
             - name: tls
               mountPath: /var/run/lunacast/tls
               readOnly: true
+            - name: secrets
+              mountPath: /var/run/lunacast/secrets
+              readOnly: true
       volumes:
         - name: tls
           secret:
             secretName: {{ .Values.rtmpIngest.tlsSecretName }}
+            defaultMode: 0400
+        - name: secrets
+          secret:
+            secretName: {{ .Values.existingSecret }}
             defaultMode: 0400
 {{- end }}

@@ -344,6 +344,17 @@ def check_helm_chart(
 
     check_prometheus_rules(chart_dir / "templates/prometheusrule.yaml", exported_metrics, failures)
 
+    # Also enforce non-root, readOnlyRootFilesystem, and zero limits.cpu on auxiliary sidecar/deployments!
+    for aux in ("templates/recorder-deployment.yaml", "templates/rtmp-ingest-deployment.yaml"):
+        ap = chart_dir / aux
+        if ap.is_file():
+            at = ap.read_text(encoding="utf-8")
+            for req_s in ("runAsNonRoot: true", "readOnlyRootFilesystem: true"):
+                if req_s not in at:
+                    failures.append(f"{ap.relative_to(ROOT)}: missing {req_s}")
+            if re.search(r"limits:\n\s+cpu:", at):
+                failures.append(f"{ap.relative_to(ROOT)}: FORBIDDEN limits.cpu")
+
     if shutil.which("helm"):
         for extra in (
             ["--set", "workloadKind=DaemonSet"],

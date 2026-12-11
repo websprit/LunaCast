@@ -80,6 +80,7 @@ let currentUid = "";
 let selfNs = "";
 let transportLabel = "-";
 let activeE2eeCtx = null;
+let activeE2eeCoordinator = null;
 let e2eeHideAudioLevel = true;
 const activeEncryptorRefs = []; // { uid, kind, fn, active }
 let lastE2eeWarnMs = 0;
@@ -2462,6 +2463,7 @@ async function cleanupCurrentSessionResources() {
   }
   transportLabel = "-";
   activeE2eeCtx = null;
+  activeE2eeCoordinator = null;
   for (const ref of activeEncryptorRefs) ref.active = false;
   activeEncryptorRefs.length = 0;
 
@@ -2586,6 +2588,17 @@ async function joinMeeting(overrides = {}) {
     const nextE2eeCtx = e2eeKey ? await createRoomE2eeContext(room, e2eeKey) : null;
     if (sessionEpoch !== myEpoch) return;
     activeE2eeCtx = nextE2eeCtx;
+    activeE2eeCoordinator = nextE2eeCtx
+      ? new E2eeEpochCoordinator(nextE2eeCtx, {
+          onRotated: (res) => {
+            refreshManagedEncryptors();
+            forceCameraKeyframe = true;
+            screenForceKeyframe = true;
+            syncE2eeBadgeAndControls();
+            log(`E2EE auto-rotated via e2ee-ctrl -> epoch=${res.epoch} fp=${res.fingerprintHex.slice(0, 8)}`);
+          },
+        })
+      : null;
 
     newSess = new LunaCastSession({
       wasmUrl: "./lunacast_wasm.wasm",
@@ -2646,14 +2659,8 @@ async function joinMeeting(overrides = {}) {
             const isE2eeCtrl = ev.track.name === "e2ee-ctrl";
             for (const rec of ev.records) {
               if (!rec || !rec.data || typeof rec.data !== "object") continue;
-              if (isE2eeCtrl && activeE2eeCtx && typeof rec.data.epoch === "number") {
-                const coord = new E2eeEpochCoordinator(activeE2eeCtx, {
-                  onRotated: (res) => {
-                    syncE2eeBadgeAndControls();
-                    log(`E2EE auto-rotated via e2ee-ctrl (${uid}) -> epoch=${res.epoch} fp=${res.fingerprintHex.slice(0, 8)}`);
-                  },
-                });
-                coord.handleControlRecord(rec.data).catch((err) => {
+              if (isE2eeCtrl && activeE2eeCoordinator && typeof rec.data.epoch === "number") {
+                activeE2eeCoordinator.handleControlRecord(rec.data).catch((err) => {
                   log(`Ignored invalid e2ee-ctrl record from ${uid}: ${err.message}`);
                 });
               } else if (rec.data.text) {

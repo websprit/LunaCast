@@ -1067,13 +1067,22 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
     },
 
     /**
-     * Path B (Raw Secret): Post-compromise rotation injecting a 32-byte external secret at `epoch + 1`.
+     * Path B (Raw Secret): Post-compromise rotation injecting a 32-byte external secret at
+     * `epoch + 1` (or caller-specified bounded `targetEpoch` for external KMS/MLS alignment).
      */
-    async rotateRawSecret(rawSecret, { nowMs = Date.now(), graceMs = 10_000 } = {}) {
+    async rotateRawSecret(rawSecret, { nowMs = Date.now(), graceMs = 10_000, targetEpoch = undefined } = {}) {
       if (activeSlot.epoch === 0xffff_ffff) {
         throw new RangeError("SFrame epoch overflow");
       }
-      const nextEpoch = activeSlot.epoch + 1;
+      const nextEpoch = targetEpoch !== undefined ? Number(targetEpoch) : activeSlot.epoch + 1;
+      if (
+        !Number.isInteger(nextEpoch) ||
+        nextEpoch <= activeSlot.epoch ||
+        nextEpoch > 0xffff_ffff ||
+        nextEpoch - activeSlot.epoch > MAX_RATCHET_STEPS
+      ) {
+        throw new RangeError(`Invalid targetEpoch ${nextEpoch} from active epoch ${activeSlot.epoch}`);
+      }
       const nextPrkKey = await deriveEpochPrkKeyFromRawSecret(subtle, suite, rawSecret);
       const nextSlot = await createEpochSlot(subtle, suite, nextEpoch, nextPrkKey);
       return installNextSlot(nextSlot, nowMs, graceMs);
@@ -1520,15 +1529,28 @@ const FORBIDDEN_E2EE_CTRL_KEY_FIELDS = new Set([
   "key",
 ]);
 
+function assertNoForbiddenKeyFieldsRecursive(val, depth = 0) {
+  if (depth > 8) {
+    throw new Error("e2ee-ctrl record exceeds max nesting depth (8)");
+  }
+  if (!val || typeof val !== "object") return;
+  if (Array.isArray(val)) {
+    for (const item of val) assertNoForbiddenKeyFieldsRecursive(item, depth + 1);
+    return;
+  }
+  for (const [k, v] of Object.entries(val)) {
+    if (FORBIDDEN_E2EE_CTRL_KEY_FIELDS.has(k)) {
+      throw new Error(`Forbidden plaintext key field '${k}' in e2ee-ctrl event`);
+    }
+    assertNoForbiddenKeyFieldsRecursive(v, depth + 1);
+  }
+}
+
 export function validateE2eeEpochControlRecord(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new Error("e2ee-ctrl record data must be a JSON object");
   }
-  for (const k of Object.keys(data)) {
-    if (FORBIDDEN_E2EE_CTRL_KEY_FIELDS.has(k)) {
-      throw new Error(`Forbidden plaintext key field '${k}' in e2ee-ctrl event`);
-    }
-  }
+  assertNoForbiddenKeyFieldsRecursive(data, 0);
   const epoch = data.epoch;
   if (!Number.isInteger(epoch) || epoch < 1 || epoch > 0xffff_ffff) {
     throw new Error("e2ee-ctrl record requires integer epoch in 1..4294967295");
@@ -1600,7 +1622,11 @@ export class E2eeEpochCoordinator {
         if (bytes.byteLength !== 32) {
           throw new Error("External KMS/MLS provider must return exactly 32 bytes raw_secret");
         }
-        await this.ctx.rotateRawSecret(bytes, { nowMs, graceMs: parsed.graceMs });
+        await this.ctx.rotateRawSecret(bytes, {
+          nowMs,
+          graceMs: parsed.graceMs,
+          targetEpoch: parsed.epoch,
+        });
         if (parsed.fingerprint && !this.ctx.fingerprintHex.startsWith(parsed.fingerprint)) {
           return {
             applied: true,

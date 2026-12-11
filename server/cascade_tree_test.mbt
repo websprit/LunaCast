@@ -110,6 +110,43 @@ test "Stage 8.1: CascadeTreeState prefix aggregation, anti-loop hop_path, holddo
   assert_eq(w4.length(), 1)
   assert_eq(w4[0], agg)
   assert_eq(state.active_count(), 0)
+
+  // 5. Audit hardening (S8-F2): multi-origin same-prefix selects deterministic lowest-cost route
+  //    without flapping, and `drain_withdraw_all()` immediately withdraws all announced prefixes!
+  let slow_rt : @cluster.RouteOrigin = {
+    ..origin_rt,
+    origin_node: 4,
+    hop_path: [4],
+    route_cost: 400U,
+  }
+  let (pm1, _) = state.plan_tick(
+    2,
+    20UL,
+    150U,
+    2_000UL,
+    10_000UL,
+    [(deep_ns, slow_rt), ({ parts: [b"room", b"board", b"bob"], }, origin_rt)],
+    _ => false,
+    5_000UL,
+  )
+  assert_eq(pm1.length(), 1)
+  assert_eq(pm1[0].route_cost, 250U) // Origin(1) cost 100 + 150 = 250 beats Node(4) 400 + 150 = 550!
+  // Reversed input order MUST NOT flap or re-publish!
+  let (pm2, _) = state.plan_tick(
+    2,
+    20UL,
+    150U,
+    2_000UL,
+    10_000UL,
+    [({ parts: [b"room", b"board", b"bob"], }, origin_rt), (deep_ns, slow_rt)],
+    _ => false,
+    5_200UL,
+  )
+  assert_eq(pm2.length(), 0)
+  // Drain immediately withdraws all announced prefixes without waiting for holddown.
+  let drained = state.drain_withdraw_all()
+  assert_eq(drained, [agg])
+  assert_eq(state.active_count(), 0)
 }
 
 ///|

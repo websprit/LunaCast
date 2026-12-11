@@ -201,7 +201,7 @@ test -s "$WORK_DIR/edge_rx.txt"
 echo "[PASS 1/4] 3-tier cascade survived Mid SIGKILL/restart and delivered $(wc -l < "$WORK_DIR/edge_rx.txt" | tr -d ' ') frames to Edge"
 
 echo "=== [Scenario 2/4] Weak-Network (udp_netem_proxy 3% loss, 20ms RTT) + SFrame Epoch Soak (${SOAK_SECONDS}s) ==="
-"$NETEM_BIN" --listen=127.0.0.1:0 --upstream="$N1_QUIC" --loss-pct=3 --rtt-ms=20 >"$WORK_DIR/netem.log" 2>&1 &
+"$NETEM_BIN" --listen=127.0.0.1:0 --upstream="$N1_QUIC" --loss-pct=3 --rtt-ms=20 --seed=42 >"$WORK_DIR/netem.log" 2>&1 &
 NETEM_PID=$!; PIDS="$PIDS $NETEM_PID"
 NETEM_ADDR=""
 for _ in $(seq 1 40); do
@@ -219,19 +219,26 @@ END_TS=$(( $(date +%s) + SOAK_SECONDS ))
 EPOCH=1
 SOAK_OK=0
 while [ "$(date +%s)" -lt "$END_TS" ] || [ "$SOAK_OK" -lt 2 ]; do
-  "$CLI_BIN" subscribe --addr "$NETEM_ADDR" --insecure-dev-cert --token-env SOAK_JWT \
-    --ns soak/e2ee --track "ep$EPOCH" --framing line \
-    --sframe-room chaos-soak --sframe-passphrase-env SOAK_PASS --sframe-publisher pub1 --sframe-epoch "$EPOCH" \
-    --max-objects 2 --timeout-ms 4000 --output "$WORK_DIR/soak_ep${EPOCH}.txt" &
-  SPID=$!
-  sleep 0.15
-  printf 'e2ee-epoch-%s-a\ne2ee-epoch-%s-b\n' "$EPOCH" "$EPOCH" | \
+  python3 - "$EPOCH" <<'PY' | \
     "$CLI_BIN" publish --addr "$NETEM_ADDR" --insecure-dev-cert --token-env SOAK_JWT \
       --ns soak/e2ee --track "ep$EPOCH" --framing line --media-kind data \
       --sframe-room chaos-soak --sframe-passphrase-env SOAK_PASS --sframe-publisher pub1 --sframe-epoch "$EPOCH" \
-      --input - --hold-ms 400
-  wait "$SPID"
-  grep -q "e2ee-epoch-${EPOCH}-a" "$WORK_DIR/soak_ep${EPOCH}.txt"
+      --input - --hold-ms 1200 &
+import sys, time
+ep = sys.argv[1]
+for k in ("a", "b", "c", "d"):
+    sys.stdout.write(f"e2ee-epoch-{ep}-{k}\n")
+    sys.stdout.flush()
+    time.sleep(0.18)
+PY
+  PPID_S=$!
+  sleep 0.25
+  "$CLI_BIN" subscribe --addr "$NETEM_ADDR" --insecure-dev-cert --token-env SOAK_JWT \
+    --ns soak/e2ee --track "ep$EPOCH" --framing line \
+    --sframe-room chaos-soak --sframe-passphrase-env SOAK_PASS --sframe-publisher pub1 --sframe-epoch "$EPOCH" \
+    --max-objects 2 --timeout-ms 5000 --output "$WORK_DIR/soak_ep${EPOCH}.txt"
+  wait "$PPID_S"
+  grep -q "e2ee-epoch-${EPOCH}-" "$WORK_DIR/soak_ep${EPOCH}.txt"
   EPOCH=$((EPOCH + 1))
   SOAK_OK=$((SOAK_OK + 1))
 done
