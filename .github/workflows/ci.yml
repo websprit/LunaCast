@@ -80,6 +80,7 @@ jobs:
           python3 sdk/python/tests/test_python_sdk.py -v
           node --test sdk/ts/test/*.test.mjs
           ./examples/05_ai_voice_agent_demo.sh --smoke-check
+          ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
 
       - name: Run Headless Chrome WebTransport + MOQT draft-23 E2E
         run: ./scripts/interop_phase2_chrome.sh

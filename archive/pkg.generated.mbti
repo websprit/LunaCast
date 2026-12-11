@@ -1,0 +1,105 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "websprit/lunacast/archive"
+
+import {
+  "moonbitlang/core/debug",
+  "websprit/lunacast/msf",
+}
+
+// Values
+pub fn annexb_to_avcc_sample(BytesView, strip_param_sets? : Bool) -> Bytes
+
+pub fn build_cmaf_init_segment(Int32, Int32, CmafCodec) -> Bytes
+
+pub fn build_cmaf_media_segment(UInt32, Int32, UInt64, Array[CmafSample]) -> Bytes
+
+pub fn decode_moqa_bytes(BytesView) -> Array[MoqaRecord] raise ArchiveError
+
+pub fn encode_moqa_record(MoqaRecord) -> Bytes raise ArchiveError
+
+pub fn extract_h264_sps_pps(BytesView) -> (Bytes, Bytes)?
+
+pub fn filter_moqa_records_from_group(Array[MoqaRecord], track_key_filter? : String, start_group? : UInt64, end_group? : UInt64) -> Array[MoqaRecord]
+
+pub fn is_forbidden_s3_host(String) -> Bool
+
+pub let moqa_magic : Bytes
+
+pub fn parse_bmff_top_boxes(BytesView) -> Array[(String, Int32)] raise ArchiveError
+
+pub async fn read_media_timeline_file(String) -> @msf.MediaTimeline
+
+pub async fn read_moqa_file(String) -> Array[MoqaRecord]
+
+pub async fn s3_put_object(S3Config, String, BytesView, content_type? : String) -> Unit
+
+pub async fn s3_upload_file_multipart(S3Config, String, String, part_bytes? : Int32) -> Int32
+
+pub fn sign_s3_v4_request(String, String, String, String, String, String, String, String, BytesView) -> (String, String)
+
+pub fn split_annexb_nalus(BytesView) -> Array[Bytes]
+
+pub fn validate_s3_endpoint(String, allow_insecure_s3? : Bool) -> Result[(Bool, String, Int32, String, String), String]
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror ArchiveError {
+  ArchiveError(String)
+}
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum CmafCodec {
+  H264(sps~ : Bytes, pps~ : Bytes, width~ : Int32, height~ : Int32)
+  Opus(sample_rate~ : Int32, channels~ : Int32)
+}
+
+pub struct CmafGopMuxer {
+  // private fields
+}
+pub fn CmafGopMuxer::flush_segment(Self) -> Bytes?
+pub fn CmafGopMuxer::new(track_id? : Int32) -> Self
+pub fn CmafGopMuxer::push_sample(Self, CmafSample) -> Bytes?
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CmafSample {
+  duration : UInt32
+  is_keyframe : Bool
+  data : Bytes
+}
+
+pub struct MoqaFileWriter {
+  // private fields
+}
+pub async fn MoqaFileWriter::append_record(Self, MoqaRecord) -> Unit
+pub async fn MoqaFileWriter::close_and_finalize(Self) -> String
+pub async fn MoqaFileWriter::create(String) -> Self
+pub fn MoqaFileWriter::moqa_path(Self) -> String
+pub fn MoqaFileWriter::records_written(Self) -> UInt64
+pub fn MoqaFileWriter::timeline_entries(Self) -> UInt64
+pub fn MoqaFileWriter::timeline_json_path(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct MoqaRecord {
+  track_key : String
+  group_id : UInt64
+  subgroup_id : UInt64
+  object_id : UInt64
+  arrival_ms : UInt64
+  properties : Bytes
+  payload : Bytes
+}
+
+pub(all) struct S3Config {
+  endpoint : String
+  bucket : String
+  region : String
+  access_key : String
+  secret_key : String
+  allow_insecure_s3 : Bool
+}
+pub fn S3Config::from_env(String, String, region? : String, allow_insecure_s3? : Bool) -> Result[Self, String]
+
+// Type aliases
+
+// Traits

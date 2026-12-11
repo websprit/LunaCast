@@ -154,6 +154,7 @@ pub fn RoomManager::room_summary_json(Self, String, include_hidden? : Bool) -> @
 pub fn RoomManager::room_webhook_url(Self, String) -> String
 pub fn RoomManager::set_room_webhook(Self, String, String, UInt64) -> Result[Unit, String]
 pub fn RoomManager::set_track_muted(Self, String, String, String, Bool, UInt64, allow_remote_unmute? : Bool) -> Result[Unit, String]
+pub fn RoomManager::sync_recorder_catalog_marker(Self, String, UInt64) -> CatalogPublishUpdate?
 pub fn RoomManager::take_webhooks(Self) -> Array[WebhookEvent]
 pub fn RoomManager::total_participants(Self) -> Int32
 pub fn RoomManager::upsert_participant_tracks(Self, String, String, Array[@msf.MsfTrack], UInt64) -> Result[CatalogPublishUpdate?, String]

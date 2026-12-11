@@ -67,10 +67,12 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
     "sframe": set(),
     "sfu": {"loc", "moqt/wire", "msf", "relay"},
     "wasm_sdk": {"loc", "moqt/session", "moqt/wire", "msf"},
-    # Layer 2 — Native transport, directory, cascade, client & server runtime
+    # Layer 2 — Native transport, directory, cascade, client, archive, rtmp & server runtime
     "driver": {"cid"},
     "cluster": {"moqt/wire"},
     "client": {"driver", "loc", "moqt/session", "moqt/wire", "sframe"},
+    "archive": {"loc", "moqt/wire", "msf", "sframe"},
+    "rtmp": {"moqt/wire"},
     "cascade": {
         "cid",
         "cluster",
@@ -95,6 +97,8 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
     # Layer 3 — Production CLI binaries & pure synchronous C ABI library
     "cmd/lunacast": {"cascade", "server"},
     "cmd/lunacast-cli": {"client", "loc", "moqt/wire", "msf"},
+    "cmd/lunacast-recorder": {"archive", "client", "loc", "moqt/wire", "msf", "sframe"},
+    "cmd/lunacast-rtmp-ingest": {"client", "loc", "moqt/wire", "msf", "rtmp"},
     "ffi": {"loc", "moqt/wire", "msf", "sframe"},
     # Layer 4 — Test harness & benchmark/probe tools (never in production closure)
     "testkit": {"client", "moqt/wire"},
@@ -339,10 +343,57 @@ def main() -> int:
                 if nxt not in visited:
                     stack.append(nxt)
 
-    verify_binary_closure("cmd/lunacast", {"client", "cmd/lunacast-cli", "ffi"})
+    verify_binary_closure(
+        "cmd/lunacast",
+        {
+            "archive",
+            "rtmp",
+            "client",
+            "ffi",
+            "cmd/lunacast-cli",
+            "cmd/lunacast-recorder",
+            "cmd/lunacast-rtmp-ingest",
+        },
+    )
     verify_binary_closure(
         "cmd/lunacast-cli",
-        {"server", "cascade", "cluster", "cmd/lunacast", "ffi"},
+        {
+            "server",
+            "cascade",
+            "cluster",
+            "archive",
+            "rtmp",
+            "cmd/lunacast",
+            "cmd/lunacast-recorder",
+            "cmd/lunacast-rtmp-ingest",
+            "ffi",
+        },
+    )
+    verify_binary_closure(
+        "cmd/lunacast-recorder",
+        {
+            "server",
+            "cascade",
+            "cluster",
+            "rtmp",
+            "cmd/lunacast",
+            "cmd/lunacast-cli",
+            "cmd/lunacast-rtmp-ingest",
+            "ffi",
+        },
+    )
+    verify_binary_closure(
+        "cmd/lunacast-rtmp-ingest",
+        {
+            "server",
+            "cascade",
+            "cluster",
+            "archive",
+            "cmd/lunacast",
+            "cmd/lunacast-cli",
+            "cmd/lunacast-recorder",
+            "ffi",
+        },
     )
     verify_binary_closure(
         "ffi",
@@ -352,8 +403,12 @@ def main() -> int:
             "cluster",
             "driver",
             "client",
+            "archive",
+            "rtmp",
             "cmd/lunacast",
             "cmd/lunacast-cli",
+            "cmd/lunacast-recorder",
+            "cmd/lunacast-rtmp-ingest",
         },
     )
 

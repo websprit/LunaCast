@@ -755,11 +755,22 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
   return slot;
 }
 
-function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
+function normalizeAudioCodec(codecStr) {
+  const s = String(codecStr || "").trim().toLowerCase();
+  if (s.startsWith("mp4a.40.") || s === "aac" || s === "aac-lc") {
+    return s.startsWith("mp4a.40.") ? s : "mp4a.40.2";
+  }
+  return "opus";
+}
+
+function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS, initialCodec = "opus", initialSampleRate = AUDIO_SAMPLE_RATE) {
   const slot = {
     decoder: null,
     workletNode: null,
+    codec: normalizeAudioCodec(initialCodec),
+    sampleRate: initialSampleRate > 0 ? initialSampleRate : AUDIO_SAMPLE_RATE,
     channels: initialChannels === 2 ? 2 : 1,
+    description: null,
     nextPlayTime: 0,
     lastGroupId: -1n,
     lastObjectId: -1n,
@@ -848,11 +859,15 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
       },
     });
     try {
-      dec.configure({
-        codec: "opus",
-        sampleRate: AUDIO_SAMPLE_RATE,
+      const cfg = {
+        codec: slot.codec,
+        sampleRate: slot.sampleRate,
         numberOfChannels: slot.channels,
-      });
+      };
+      if (slot.description && slot.description.byteLength > 0) {
+        cfg.description = slot.description;
+      }
+      dec.configure(cfg);
     } catch {
       try { if (dec.state !== "closed") dec.close(); } catch {}
       slot.decoder = null;
@@ -883,6 +898,33 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS) {
     const norm = ch === 2 ? 2 : 1;
     if (norm !== slot.channels) {
       slot.channels = norm;
+      slot.needsRebuild = true;
+      slot.resetContinuity();
+    }
+  };
+
+  slot.setAudioFormat = (codec, sampleRate, channels, description = null) => {
+    const normCodec = normalizeAudioCodec(codec);
+    const normSr = Number(sampleRate) > 0 ? Number(sampleRate) : AUDIO_SAMPLE_RATE;
+    const normCh = channels === 2 ? 2 : 1;
+    let changed = normCodec !== slot.codec || normSr !== slot.sampleRate || normCh !== slot.channels;
+    if (description && description.byteLength > 0) {
+      if (!slot.description || slot.description.byteLength !== description.byteLength) {
+        changed = true;
+      } else {
+        for (let i = 0; i < description.byteLength; i++) {
+          if (slot.description[i] !== description[i]) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (changed) slot.description = new Uint8Array(description);
+    }
+    if (changed) {
+      slot.codec = normCodec;
+      slot.sampleRate = normSr;
+      slot.channels = normCh;
       slot.needsRebuild = true;
       slot.resetContinuity();
     }
@@ -1141,13 +1183,20 @@ async function reconcileCatalogTracks(activeSess, tracks) {
   const nextTrackMap = new Map();
   const wantEncrypted = activeE2eeCtx !== null;
   const expectedSuite = activeE2eeCtx ? activeE2eeCtx.cipherSuiteName : "";
+  let hasActiveRecorder = false;
 
   for (const tr of tracks) {
     if (!tr || !tr.namespace || !tr.name || tr.namespace === selfNs) continue;
+    if (tr.eventType === "com.lunacast.recording.active.v1" || tr.namespace.startsWith("lunacast/")) {
+      if (tr.eventType === "com.lunacast.recording.active.v1") hasActiveRecorder = true;
+      continue;
+    }
     const uid = parseUidFromNs(tr.namespace);
     const kind = classifyTrack(tr);
     if (kind === "mediatimeline") continue;
     const vCodec = kind === "audio" || kind === "eventtimeline" ? null : normalizeDecoderCodec(tr.codec, tr.name);
+    const aCodec = kind === "audio" ? normalizeAudioCodec(tr.codec) : null;
+    const aSampleRate = kind === "audio" && Number(tr.samplerate) > 0 ? Number(tr.samplerate) : AUDIO_SAMPLE_RATE;
     const aChannels = kind === "audio" && String(tr.channelConfig) === "2" ? 2 : 1;
     const sframeEncrypted = isSFrameTrack(tr);
     const trSuite = typeof tr.cipherSuite === "string" ? tr.cipherSuite.trim().toUpperCase() : "";
@@ -1195,10 +1244,17 @@ async function reconcileCatalogTracks(activeSess, tracks) {
         uid,
         kind,
         codec: vCodec,
+        audioCodec: aCodec,
+        sampleRate: aSampleRate,
         channels: aChannels,
         trackKey: subKey,
       });
     }
+  }
+  const recBadge = document.getElementById("badgeRecording");
+  if (recBadge) {
+    recBadge.hidden = !hasActiveRecorder;
+    recBadge.title = hasActiveRecorder ? "This meeting is being recorded" : "";
   }
   trackKeyToSubKind.clear();
   for (const [k, v] of nextTrackMap.entries()) {
@@ -1271,7 +1327,12 @@ async function reconcileCatalogTracks(activeSess, tracks) {
         d.kind === "audio" ? d.channels : undefined,
       );
       if (d.kind === "video") p.videoSlot.resetContinuity();
-      else if (d.kind === "audio") p.audioSlot.resetContinuity();
+      else if (d.kind === "audio") {
+        if (typeof p.audioSlot.setAudioFormat === "function" && d.audioCodec) {
+          p.audioSlot.setAudioFormat(d.audioCodec, d.sampleRate, d.channels);
+        }
+        p.audioSlot.resetContinuity();
+      }
     }
     const entry = {
       streamId: null,
@@ -2413,6 +2474,8 @@ async function cleanupCurrentSessionResources() {
   $("btnCopyInvite").hidden = true;
   $("badgeTransport").textContent = "Disconnected";
   $("badgeTransport").className = "pill";
+  const recBadge = document.getElementById("badgeRecording");
+  if (recBadge) recBadge.hidden = true;
 }
 
 function runSerializedCleanup() {

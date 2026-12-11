@@ -214,6 +214,7 @@ pub struct WorkerRuntime {
   priv pending_room_syncs : @async.Queue[Bytes]
   priv webhook_queue : @async.Queue[(String, @sfu.WebhookEvent)]
   priv agent_dispatched_rooms : Map[String, UInt64]
+  priv active_recorder_peers : Map[@relay.PeerId, (String, String)]
   priv conns : Map[Bytes, ActivePeerConn]
   priv sess_refs : Map[Bytes, @conn.Session[@socket.Addr]]
   priv peer_to_cid : Map[@relay.PeerId, Bytes]
@@ -335,6 +336,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     pending_room_syncs: @async.Queue(kind=Blocking(internal_queue_cap)),
     webhook_queue: @async.Queue(kind=Blocking(internal_queue_cap)),
     agent_dispatched_rooms: Map([]),
+    active_recorder_peers: Map([]),
     conns: Map([]),
     sess_refs: Map([]),
     peer_to_cid: Map([]),

@@ -147,6 +147,63 @@ pub fn RoomManager::auto_unregister_published_track(
 }
 
 ///|
+
+///|
+/// Synchronize the room-wide MSF Catalog compliance recording indicator track
+/// (`lunacast/v1/room/<room_id>` / `"recording-status"`, `eventType = "com.lunacast.recording.active.v1"`)
+/// whenever `has_active_recorder(room_id)` changes, returning `Some(CatalogPublishUpdate)` if mutated.
+pub fn RoomManager::sync_recorder_catalog_marker(
+  self : RoomManager,
+  room_id : String,
+  now_ms : UInt64,
+) -> CatalogPublishUpdate? {
+  guard self.rooms.get(room_id) is Some(r) else { return None }
+  let active = self.has_active_recorder(room_id)
+  let tracks : Array[@msf.MsfTrack] = if active {
+    let fields : Map[String, Json] = Map([
+      ("name", Json::string("recording-status")),
+      ("namespace", Json::string("lunacast/v1/room/\{room_id}")),
+      ("packaging", Json::string("eventtimeline")),
+      ("isLive", Json::boolean(true)),
+      ("role", Json::string("eventtimeline")),
+      ("eventType", Json::string("com.lunacast.recording.active.v1")),
+    ])
+    match (Some(@msf.MsfTrack::from_fields(fields)) catch { _ => None }) {
+      Some(t) => [t]
+      None => []
+    }
+  } else {
+    []
+  }
+  let delta_opt = r.aggregator.upsert_publisher(
+    "__lunacast_recorder__",
+    tracks,
+    now_ms.reinterpret_as_int64(),
+  ) catch {
+    _ => return None
+  }
+  match delta_opt {
+    None => None
+    Some(delta) => {
+      let snap = r.aggregator.snapshot(now_ms.reinterpret_as_int64()) catch {
+        _ => return None
+      }
+      r.catalog_group_seq += 1UL
+      if r.catalog_group_seq > self.catalog_seq_floor {
+        self.catalog_seq_floor = r.catalog_group_seq
+      }
+      Some({
+        room_id,
+        catalog_track: r.catalog_track,
+        group_id: r.catalog_group_seq,
+        snapshot_json: @msf.encode_catalog_bytes(Independent(snap)),
+        delta_json: Some(@msf.encode_catalog_bytes(Delta(delta))),
+      })
+    }
+  }
+}
+
+///|
 /// Resolve MSF `altGroup` Simulcast renditions for `uid` in `room_id` matching `track_name`,
 /// returning `(alt_group_key, sorted_layers_low_to_high)` when declared in the room catalog.
 pub fn RoomManager::resolve_alt_group_layers(

@@ -1,0 +1,139 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "websprit/lunacast/rtmp"
+
+import {
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/debug",
+  "websprit/lunacast/moqt/wire",
+}
+
+// Values
+pub fn build_connect_result(Double, chunk_size? : Int32) -> Bytes
+
+pub fn build_create_stream_result(Double, Int32, chunk_size? : Int32) -> Bytes
+
+pub fn build_on_status_publish_start(Int32, chunk_size? : Int32) -> Bytes
+
+pub fn build_rtmp_c0_c1() -> Bytes
+
+pub fn build_rtmp_s0_s1_s2(BytesView) -> Bytes raise RtmpError
+
+pub fn build_set_chunk_size(Int32) -> Bytes
+
+pub fn build_set_peer_bandwidth(Int32, limit_type? : Byte) -> Bytes
+
+pub fn build_stream_begin(Int32) -> Bytes
+
+pub fn build_window_ack_size(Int32) -> Bytes
+
+pub fn decode_amf0_values(BytesView) -> Array[Amf0Value] raise RtmpError
+
+pub fn encode_amf0_value(@buffer.Buffer, Amf0Value) -> Unit
+
+pub fn encode_amf0_values(Array[Amf0Value]) -> Bytes
+
+pub fn encode_rtmp_chunks(Int32, Byte, UInt32, Int32, BytesView, chunk_size? : Int32) -> Bytes
+
+pub let max_rtmp_chunk_size : Int32
+
+pub let max_rtmp_incomplete_bytes : Int32
+
+pub fn parse_rtmp_publish_target(String, String) -> (@wire.TrackNamespace, String?) raise RtmpError
+
+pub let rtmp_handshake_packet_len : Int32
+
+pub let rtmp_msg_abort : Byte
+
+pub let rtmp_msg_ack : Byte
+
+pub let rtmp_msg_audio : Byte
+
+pub let rtmp_msg_command_amf0 : Byte
+
+pub let rtmp_msg_data_amf0 : Byte
+
+pub let rtmp_msg_set_chunk_size : Byte
+
+pub let rtmp_msg_set_peer_bandwidth : Byte
+
+pub let rtmp_msg_user_control : Byte
+
+pub let rtmp_msg_video : Byte
+
+pub let rtmp_msg_window_ack_size : Byte
+
+pub let rtmp_version : Byte
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror RtmpError {
+  RtmpError(String)
+}
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum Amf0Value {
+  Number(Double)
+  Bool(Bool)
+  Str(String)
+  Obj(Map[String, Amf0Value])
+  Null
+  Undefined
+  Arr(Array[Amf0Value])
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DemuxedAudioFrame {
+  codec : String
+  sample_rate : Int32
+  channels : Int32
+  pts_us : UInt64
+  audio_config : Bytes
+  payload : Bytes
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DemuxedVideoFrame {
+  codec : String
+  is_keyframe : Bool
+  pts_us : UInt64
+  config_bytes : Bytes
+  annexb_payload : Bytes
+}
+
+pub struct FlvAudioDemuxer {
+  // private fields
+}
+pub fn FlvAudioDemuxer::audio_config(Self) -> Bytes
+pub fn FlvAudioDemuxer::channels(Self) -> Int32
+pub fn FlvAudioDemuxer::codec(Self) -> String
+pub fn FlvAudioDemuxer::demux(Self, UInt32, BytesView) -> DemuxedAudioFrame? raise RtmpError
+pub fn FlvAudioDemuxer::new() -> Self
+pub fn FlvAudioDemuxer::sample_rate(Self) -> Int32
+
+pub struct FlvVideoDemuxer {
+  // private fields
+}
+pub fn FlvVideoDemuxer::codec(Self) -> String
+pub fn FlvVideoDemuxer::demux(Self, UInt32, BytesView) -> DemuxedVideoFrame? raise RtmpError
+pub fn FlvVideoDemuxer::new() -> Self
+
+pub struct RtmpChunkReader {
+  // private fields
+}
+pub fn RtmpChunkReader::chunk_size(Self) -> Int32
+pub fn RtmpChunkReader::feed(Self, BytesView, (RtmpMessage) -> Unit) -> Unit raise RtmpError
+pub fn RtmpChunkReader::new() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RtmpMessage {
+  csid : Int32
+  msg_type_id : Byte
+  timestamp : UInt32
+  msg_stream_id : Int32
+  payload : Bytes
+}
+
+// Type aliases
+
+// Traits

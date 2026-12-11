@@ -1,0 +1,6 @@
+import {
+  "moonbitlang/core/encoding/utf8",
+  "websprit/lunacast/moqt/wire",
+}
+
+supported_targets = "native"

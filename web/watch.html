@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LunaCast Live Watch — Ultra-Low-Latency MOQT Player</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0b0f17; --card:#131a26; --fg:#e6edf7; --muted:#93a4bd; --accent:#4da3ff; --ok:#38d39f; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); padding: 16px; }
+    .wrap { max-width: 1024px; margin: 0 auto; display: grid; gap: 14px; }
+    .bar { background: var(--card); border: 1px solid #243044; border-radius: 10px; padding: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    input, button { border-radius: 8px; border: 1px solid #2c3b55; background: #0e1420; color: var(--fg); padding: 8px 10px; font-size: 13px; }
+    input { min-width: 150px; flex: 1; }
+    button { background: var(--accent); color: #051020; font-weight: 600; cursor: pointer; border: none; }
+    button.stop { background: #e05d6f; color: #fff; }
+    .stage { background: #000; border-radius: 12px; overflow: hidden; border: 1px solid #243044; aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center; }
+    canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .meta { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); }
+    .pill { background: var(--card); border: 1px solid #243044; border-radius: 999px; padding: 4px 10px; }
+    .pill strong { color: var(--ok); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="bar">
+      <input id="wsUrl" placeholder="wss://host:8448/ws (or wt url)" />
+      <input id="ns" placeholder="Namespace (e.g. live/obs)" value="live/obs" />
+      <input id="jwt" placeholder="Optional JWT" />
+      <button id="btnWatch">Watch Live</button>
+      <button id="btnStop" class="stop">Stop</button>
+    </div>
+    <div class="stage"><canvas id="videoCanvas" width="1280" height="720"></canvas></div>
+    <div class="meta">
+      <span class="pill">Status: <strong id="stStatus">Idle</strong></span>
+      <span class="pill">Video: <strong id="stVideo">-</strong></span>
+      <span class="pill">Audio: <strong id="stAudio">-</strong></span>
+      <span class="pill">Frames: <strong id="stFrames">0 / 0</strong></span>
+    </div>
+  </div>
+  <script type="module">
+    import { LunaCastSession } from "./lunacast_client.js";
+
+    const q = new URLSearchParams(location.search);
+    const elWs = document.getElementById("wsUrl");
+    const elNs = document.getElementById("ns");
+    const elJwt = document.getElementById("jwt");
+    const canvas = document.getElementById("videoCanvas");
+    const ctx2d = canvas.getContext("2d");
+    const stStatus = document.getElementById("stStatus");
+    const stVideo = document.getElementById("stVideo");
+    const stAudio = document.getElementById("stAudio");
+    const stFrames = document.getElementById("stFrames");
+
+    elWs.value = q.get("ws") || `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
+    if (q.get("ns")) elNs.value = q.get("ns");
+    if (q.get("jwt")) elJwt.value = q.get("jwt");
+
+    let session = null;
+    let videoDec = null;
+    let audioDec = null;
+    let audioCtx = null;
+    let nextAudioTime = 0;
+    let vCodec = "avc1.42e01e";
+    let aCodec = "mp4a.40.2";
+    let aSampleRate = 48000;
+    let aChannels = 2;
+    let awaitingKf = true;
+    let decV = 0;
+    let decA = 0;
+
+    function configureVideo(codec) {
+      vCodec = codec || "avc1.42e01e";
+      stVideo.textContent = vCodec;
+      if (videoDec && videoDec.state !== "closed") try { videoDec.close(); } catch {}
+      videoDec = new VideoDecoder({
+        output: (frame) => {
+          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+            canvas.width = frame.displayWidth;
+            canvas.height = frame.displayHeight;
+          }
+          ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          frame.close();
+          decV += 1;
+          stFrames.textContent = `${decV} V / ${decA} A`;
+        },
+        error: () => { awaitingKf = true; },
+      });
+      videoDec.configure({ codec: vCodec, optimizeForLatency: true });
+      awaitingKf = true;
+    }
+
+    function configureAudio(codec, sampleRate, channels) {
+      aCodec = (codec && codec.toLowerCase().startsWith("mp4a")) ? codec : (codec === "opus" ? "opus" : "mp4a.40.2");
+      aSampleRate = Number(sampleRate) > 0 ? Number(sampleRate) : 48000;
+      aChannels = channels === 1 ? 1 : 2;
+      stAudio.textContent = `${aCodec} ${aSampleRate}Hz ${aChannels}ch`;
+      if (audioDec && audioDec.state !== "closed") try { audioDec.close(); } catch {}
+      audioDec = new AudioDecoder({
+        output: (data) => {
+          decA += 1;
+          stFrames.textContent = `${decV} V / ${decA} A`;
+          if (audioCtx && audioCtx.state === "running") {
+            const chs = Math.min(2, Math.max(1, data.numberOfChannels || 1));
+            const buf = audioCtx.createBuffer(chs, data.numberOfFrames, data.sampleRate || aSampleRate);
+            const tmp = new Float32Array(data.numberOfFrames);
+            for (let c = 0; c < chs; c++) {
+              data.copyTo(tmp, { planeIndex: c, format: "f32-planar" });
+              buf.getChannelData(c).set(tmp);
+            }
+            const now = audioCtx.currentTime;
+            if (nextAudioTime < now + 0.015) nextAudioTime = now + 0.04;
+            const src = audioCtx.createBufferSource();
+            src.buffer = buf;
+            src.connect(audioCtx.destination);
+            src.start(nextAudioTime);
+            nextAudioTime += data.numberOfFrames / (data.sampleRate || aSampleRate);
+          }
+          data.close();
+        },
+        error: () => {},
+      });
+      audioDec.configure({ codec: aCodec, sampleRate: aSampleRate, numberOfChannels: aChannels });
+    }
+
+    function stopAll() {
+      if (session) { try { session.close({ notify: false }); } catch {} session = null; }
+      if (videoDec && videoDec.state !== "closed") try { videoDec.close(); } catch {}
+      if (audioDec && audioDec.state !== "closed") try { audioDec.close(); } catch {}
+      stStatus.textContent = "Stopped";
+    }
+
+    document.getElementById("btnStop").addEventListener("click", stopAll);
+    document.getElementById("btnWatch").addEventListener("click", async () => {
+      stopAll();
+      decV = 0; decA = 0; nextAudioTime = 0;
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+      await audioCtx.resume().catch(() => {});
+      const nsParts = elNs.value.trim().split("/").filter(Boolean);
+      stStatus.textContent = "Connecting...";
+      const s = new LunaCastSession({
+        wasmUrl: "./lunacast_wasm.wasm",
+        authJwt: elJwt.value.trim(),
+        targetBufferMs: 40,
+        onEvent: (ev) => {
+          if (ev.type === "CatalogUpdated") {
+            for (const tr of ev.tracks || []) {
+              if (tr.role === "video" && tr.codec) configureVideo(tr.codec);
+              if (tr.role === "audio" && tr.codec) {
+                configureAudio(tr.codec, tr.samplerate, Number(tr.channelConfig) || 2);
+              }
+            }
+          } else if (ev.type === "MediaFrame" && ev.track) {
+            if (ev.track.name === "video") {
+              if (!videoDec || videoDec.state !== "configured") configureVideo(vCodec);
+              if (awaitingKf && !ev.isKeyframe) return;
+              awaitingKf = false;
+              videoDec.decode(new EncodedVideoChunk({
+                type: ev.isKeyframe ? "key" : "delta",
+                timestamp: Number(ev.timestampUs),
+                data: ev.payload,
+              }));
+            } else if (ev.track.name === "audio") {
+              if (!audioDec || audioDec.state !== "configured") configureAudio(aCodec, aSampleRate, aChannels);
+              audioDec.decode(new EncodedAudioChunk({
+                type: "key",
+                timestamp: Number(ev.timestampUs),
+                data: ev.payload,
+              }));
+            }
+          }
+        },
+        onClose: (why) => { stStatus.textContent = `Closed (${why})`; },
+      });
+      session = s;
+      const target = elWs.value.trim();
+      const mode = target.startsWith("https://") ? "wt" : "ws";
+      await s.connect({ mode, wtUrl: target, wsUrl: target });
+      stStatus.textContent = `Live (${s.transportKind})`;
+      await s.subscribeTrack(nsParts, "catalog", { rendezvousMs: 5000 });
+      await s.subscribeTrack(nsParts, "video", { rendezvousMs: 5000 });
+      await s.subscribeTrack(nsParts, "audio", { rendezvousMs: 5000 });
+    });
+  </script>
+</body>
+</html>

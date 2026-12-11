@@ -35,6 +35,8 @@ fn cli_help() -> String {
   "  --hold-ms <N>                   Hold publisher session open after EOF (default: 400)\n" +
   "  --start-group <N>               FETCH start group (default: 0)\n" +
   "  --end-group <N>                 FETCH end group inclusive (default: 0)\n" +
+  "  --from-ms <pts>                 Resolve FETCH start group via MSF mediatimeline seek\n" +
+  "  --timeline-track <name>         Timeline track name for --from-ms (default: mediatimeline)\n" +
   "  --json                          JSON output for probe\n"
 }
 
@@ -62,6 +64,8 @@ priv struct CliOpts {
   mut hold_ms : Int32
   mut start_group : UInt64
   mut end_group : UInt64
+  mut from_ms : Int64?
+  mut timeline_track : String
   mut json_out : Bool
 }
 
@@ -127,6 +131,8 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
     hold_ms: 400,
     start_group: 0UL,
     end_group: 0UL,
+    from_ms: None,
+    timeline_track: "mediatimeline",
     json_out: false,
   }
   let mut i = 0
@@ -216,6 +222,12 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
           Some(v) => opts.end_group = v
           None => return Err("invalid --end-group: \{val}")
         }
+      "from-ms" =>
+        match parse_u64_flag(val[:]) {
+          Some(v) => opts.from_ms = Some(v.reinterpret_as_int64())
+          None => return Err("invalid --from-ms: \{val}")
+        }
+      "timeline-track" => opts.timeline_track = val
       _ => return Err("unknown option --\{key}")
     }
     i += 1
@@ -538,23 +550,85 @@ async fn run_fetch(opts : CliOpts) -> Unit {
   if !cli.wait_established(max_steps=200) {
     raise Failure::Failure("MOQT handshake failed")
   }
-  let end_delta = if opts.end_group >= opts.start_group {
-    opts.end_group - opts.start_group + 1UL
+  let mut eff_start_group = opts.start_group
+  if opts.from_ms is Some(target_pts_ms) {
+    let tl_track : @wire.FullTrackName = {
+      track_ns: track.track_ns,
+      name: @utf8.encode(opts.timeline_track[:]),
+    }
+    let tl_params : Array[@wire.MessageParam] = [
+      {
+        ptype: @wire.param_location_filter,
+        value: @wire.LocFilter({
+          filter_type: @wire.loc_filter_absolute_range,
+          start_group: 0UL,
+          start_object: 0UL,
+          end_group_delta: 4UL,
+          end_object: 0UL,
+        }),
+      },
+    ]
+    let before_fin = cli.fetch_finished_count()
+    if cli.send_fetch(tl_track, tl_params) is Some(_) {
+      let mut tl_payload : Bytes? = None
+      let mut tl_comp = @msf.msf_compression_none
+      for _t = 0
+          _t < 100 && cli.fetch_finished_count() == before_fin
+          _t = _t + 1 {
+        cli.pump_once(wait_ms=10)
+        for o in cli.take_received_objects() {
+          tl_payload = Some(o.payload)
+          tl_comp = @msf.compression_from_properties(o.properties[:]) catch {
+            _ => @msf.msf_compression_none
+          }
+        }
+      }
+      for o in cli.take_received_objects() {
+        tl_payload = Some(o.payload)
+        tl_comp = @msf.compression_from_properties(o.properties[:]) catch {
+          _ => @msf.msf_compression_none
+        }
+      }
+      if tl_payload is Some(raw_tl) {
+        if (Some(
+            @msf.decode_media_timeline_bytes(raw_tl[:], compression=tl_comp),
+          ) catch {
+            _ => None
+          })
+          is Some(mt) {
+          if mt.seek_by_media_time_ms(target_pts_ms) is Some(entry) {
+            eff_start_group = entry.group_id
+          }
+        }
+      }
+    }
+  }
+  let end_delta = if opts.end_group >= eff_start_group {
+    opts.end_group - eff_start_group + 1UL
+  } else if opts.end_group == 0UL && eff_start_group > 0UL {
+    // Open-ended seek when --end-group was omitted alongside --from-ms.
+    0UL
   } else {
     1UL
+  }
+  let flt_type = if end_delta == 0UL {
+    @wire.loc_filter_absolute_start
+  } else {
+    @wire.loc_filter_absolute_range
   }
   let params : Array[@wire.MessageParam] = [
     {
       ptype: @wire.param_location_filter,
       value: @wire.LocFilter({
-        filter_type: @wire.loc_filter_absolute_range,
-        start_group: opts.start_group,
+        filter_type: flt_type,
+        start_group: eff_start_group,
         start_object: 0UL,
         end_group_delta: end_delta,
         end_object: 0UL,
       }),
     },
   ]
+  let fetch_fin_base = cli.fetch_finished_count()
   guard cli.send_fetch(track, params) is Some(_) else {
     raise Failure::Failure("failed sending FETCH request")
   }
@@ -567,7 +641,9 @@ async fn run_fetch(opts : CliOpts) -> Unit {
   }
   defer (if out_file is Some(f) { f.close() })
   let max_steps = opts.timeout_ms / 10 + 20
-  for _i = 0; _i < max_steps && cli.fetch_finished_count() == 0; _i = _i + 1 {
+  for _i = 0
+      _i < max_steps && cli.fetch_finished_count() == fetch_fin_base
+      _i = _i + 1 {
     cli.pump_once(wait_ms=10)
     if cli.last_req_error() is Some(code) {
       raise Failure::Failure("FETCH rejected with MOQT error code \{code}")

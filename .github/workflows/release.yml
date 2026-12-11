@@ -68,7 +68,7 @@ jobs:
       - name: Build release binaries and Wasm-GC browser SDK
         run: |
           ./scripts/build_web_wasm.sh
-          moon build --target native --release cmd/lunacast cmd/lunacast-cli
+          moon build --target native --release cmd/lunacast cmd/lunacast-cli cmd/lunacast-recorder cmd/lunacast-rtmp-ingest
 
       - name: Package release archive
         env:
@@ -79,10 +79,14 @@ jobs:
           mkdir -p "${STAGE}/bin" "${STAGE}/web" "${STAGE}/examples"
           cp _build/native/release/build/cmd/lunacast/lunacast.exe "${STAGE}/bin/lunacast"
           cp _build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe "${STAGE}/bin/lunacast-cli"
-          chmod 0755 "${STAGE}/bin/lunacast" "${STAGE}/bin/lunacast-cli"
+          cp _build/native/release/build/cmd/lunacast-recorder/lunacast-recorder.exe "${STAGE}/bin/lunacast-recorder"
+          cp _build/native/release/build/cmd/lunacast-rtmp-ingest/lunacast-rtmp-ingest.exe "${STAGE}/bin/lunacast-rtmp-ingest"
+          chmod 0755 "${STAGE}/bin/lunacast" "${STAGE}/bin/lunacast-cli" "${STAGE}/bin/lunacast-recorder" "${STAGE}/bin/lunacast-rtmp-ingest"
           # Smoke check built executables
           "${STAGE}/bin/lunacast" --help >/dev/null
           "${STAGE}/bin/lunacast-cli" --help >/dev/null
+          "${STAGE}/bin/lunacast-recorder" --help >/dev/null
+          "${STAGE}/bin/lunacast-rtmp-ingest" --help >/dev/null
           cp web/*.html web/*.js web/lunacast_wasm.wasm "${STAGE}/web/"
           cp examples/meeting_dev_server.py "${STAGE}/examples/"
           cp README.md README.zh-CN.md LICENSE "${STAGE}/"

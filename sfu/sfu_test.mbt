@@ -774,3 +774,49 @@ test "PeerBandwidthAllocator: progressive single-track SVC shedding (TID first o
     is Err(_),
   )
 }
+
+///|
+test "Stage 7 compliance: sync_recorder_catalog_marker publishes and clears recording-status eventtimeline track" {
+  let rm = @sfu.RoomManager::new()
+  assert_true(rm.join_participant("rec-room", "alice", now_ms=90UL) is Ok(_))
+  let rec_caps : @sfu.ParticipantCapabilities = {
+    can_publish_sources: [],
+    hidden: true,
+    recorder: true,
+    is_admin: false,
+  }
+  assert_true(
+    rm.join_participant("rec-room", "bot-1", caps=rec_caps, now_ms=100UL)
+    is Ok(_),
+  )
+  assert_true(rm.has_active_recorder("rec-room"))
+  guard rm.sync_recorder_catalog_marker("rec-room", 110UL) is Some(on_upd) else {
+    fail("expected catalog update when recorder becomes active")
+  }
+  // Idempotent second call produces None.
+  assert_true(rm.sync_recorder_catalog_marker("rec-room", 120UL) is None)
+  let on_doc = try! @msf.decode_catalog_bytes(on_upd.snapshot_json[:])
+  guard on_doc is @msf.Independent(on_cat) else {
+    fail("expected independent snapshot")
+  }
+  let mut found_marker = false
+  for tr in on_cat.tracks() {
+    if tr.name() == "recording-status" &&
+      tr.get_string("eventType") == Some("com.lunacast.recording.active.v1") {
+      found_marker = true
+    }
+  }
+  assert_true(found_marker)
+
+  // Removing the last recorder clears the marker track cleanly.
+  ignore(rm.remove_participant("rec-room", "bot-1", 200UL))
+  assert_false(rm.has_active_recorder("rec-room"))
+  guard rm.sync_recorder_catalog_marker("rec-room", 210UL) is Some(off_upd) else {
+    fail("expected catalog update when last recorder leaves")
+  }
+  let off_doc = try! @msf.decode_catalog_bytes(off_upd.snapshot_json[:])
+  guard off_doc is @msf.Independent(off_cat) else {
+    fail("expected independent snapshot")
+  }
+  assert_eq(off_cat.tracks().length(), 0)
+}

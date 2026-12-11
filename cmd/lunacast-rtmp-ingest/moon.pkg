@@ -1,0 +1,21 @@
+import {
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/io",
+  "moonbitlang/async/signal",
+  "moonbitlang/async/socket",
+  "moonbitlang/async/stdio",
+  "moonbitlang/async/tls",
+  "moonbitstack/mooncrypt/hash/sha2",
+  "websprit/lunacast/client",
+  "websprit/lunacast/loc",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/msf",
+  "websprit/lunacast/rtmp",
+}
+
+pkgtype(kind: "executable")
+
+supported_targets = "native"

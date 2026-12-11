@@ -971,4 +971,5 @@ fn WorkerRuntime::tick_sfu_controllers(
     }
   }
   self.tick_ws_sfu_subscribers(ctx, now_us, now_ms)
+  self.tick_sfu_recorders(now_ms)
 }

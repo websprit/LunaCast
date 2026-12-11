@@ -339,6 +339,22 @@ pub fn MoqtClient::close(self : MoqtClient) -> Unit {
 }
 
 ///|
+/// Gracefully transmit QUIC `CONNECTION_CLOSE` before closing the UDP socket so the server
+/// releases session state (e.g., recorder presence / active tracks) immediately instead of
+/// awaiting QUIC idle timeout.
+pub async fn MoqtClient::close_graceful(self : MoqtClient) -> Unit {
+  if !self.closed {
+    self.quic.close(0UL, b"bye", self.clock.now_us(), application=true)
+    for pkt in self.quic.poll_out(self.clock.now_us()) {
+      self.udp.send(pkt) catch {
+        _ => ()
+      }
+    }
+    self.close()
+  }
+}
+
+///|
 pub fn MoqtClient::is_established(self : MoqtClient) -> Bool {
   self.established && !self.closed
 }

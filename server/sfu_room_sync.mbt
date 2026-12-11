@@ -178,10 +178,13 @@ fn WorkerRuntime::apply_incoming_room_sync(
   let room_id = json_str_field(obj, "room")
   let uid = json_str_field(obj, "uid")
   let tname = json_str_field(obj, "track")
-  if room_id.is_empty() || uid.is_empty() || tname.is_empty() {
+  if room_id.is_empty() || uid.is_empty() {
     return
   }
   if op == "pub" {
+    if tname.is_empty() {
+      return
+    }
     let pub_ns : @wire.TrackNamespace = {
       parts: [
         b"room",
@@ -235,6 +238,9 @@ fn WorkerRuntime::apply_incoming_room_sync(
       }
     }
   } else if op == "unpub" {
+    if tname.is_empty() {
+      return
+    }
     self.remove_sibling_room_track(peer_slot, room_id, uid, tname)
     let room_b = @cluster.string_to_utf8_bytes(room_id)
     let uid_b = @cluster.string_to_utf8_bytes(uid)
@@ -248,6 +254,136 @@ fn WorkerRuntime::apply_incoming_room_sync(
         self.maybe_reset_room_agent_dispatch(room_id)
         self.enqueue_pending_room_webhooks()
       }
+    }
+  } else if op == "rec_join" && self.cfg.worker_slot == b'\x00' {
+    let gen = json_i64_field(obj, "gen").unwrap_or(1L)
+    let rec_caps : @sfu.ParticipantCapabilities = {
+      can_publish_sources: [],
+      hidden: true,
+      recorder: true,
+      is_admin: false,
+    }
+    ignore(
+      self.rooms.join_participant(
+        room_id,
+        uid,
+        caps=rec_caps,
+        token_generation=gen,
+        now_ms~,
+      ),
+    )
+    if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
+      self.publish_room_catalog_update(upd, now_ms)
+    }
+    self.enqueue_pending_room_webhooks()
+  } else if op == "rec_leave" && self.cfg.worker_slot == b'\x00' {
+    ignore(self.rooms.remove_participant(room_id, uid, now_ms))
+    if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
+      self.publish_room_catalog_update(upd, now_ms)
+    }
+    self.maybe_reset_room_agent_dispatch(room_id)
+    self.enqueue_pending_room_webhooks()
+  }
+}
+
+///|
+fn extract_recorder_room_id(root : String) -> String? {
+  if !root.has_prefix("room/") {
+    return None
+  }
+  let rest = root[5:]
+  let mut slash = rest.length()
+  for i = 0; i < rest.length(); i = i + 1 {
+    if rest.code_unit_at(i).to_int() == 47 {
+      slash = i
+      break
+    }
+  }
+  if slash <= 0 {
+    None
+  } else {
+    Some(rest[:slash].to_owned())
+  }
+}
+
+///|
+/// Synchronize compliance `recorder: true` JWT sessions into `RoomManager::has_active_recorder`
+/// across both standalone and multi-worker eBPF topologies.
+fn WorkerRuntime::tick_sfu_recorders(
+  self : WorkerRuntime,
+  now_ms : UInt64,
+) -> Unit {
+  let live_peers : Map[@relay.PeerId, Bool] = Map([])
+  let observe = fn(peer_id : @relay.PeerId, claims_opt : AuthClaims?) -> Unit {
+    guard claims_opt is Some(cl) && cl.recorder else { return }
+    guard extract_recorder_room_id(cl.root) is Some(room_id) else { return }
+    live_peers[peer_id] = true
+    if self.active_recorder_peers.contains(peer_id) {
+      return
+    }
+    let uid = if cl.subject.is_empty() { "recorder" } else { cl.subject }
+    self.active_recorder_peers[peer_id] = (room_id, uid)
+    if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
+      let rec_caps : @sfu.ParticipantCapabilities = {
+        can_publish_sources: [],
+        hidden: true,
+        recorder: true,
+        is_admin: false,
+      }
+      ignore(
+        self.rooms.join_participant(
+          room_id,
+          uid,
+          caps=rec_caps,
+          token_generation=cl.generation,
+          now_ms~,
+        ),
+      )
+      if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
+        self.publish_room_catalog_update(upd, now_ms)
+      }
+      self.enqueue_pending_room_webhooks()
+    } else {
+      self.enqueue_room_sync_json({
+        "op": Json::string("rec_join"),
+        "room": Json::string(room_id),
+        "uid": Json::string(uid),
+        "track": Json::string(""),
+        "gen": Json::number(cl.generation.to_double()),
+      })
+    }
+  }
+  for _, pc in self.conns {
+    if !pc.closed {
+      observe(pc.peer_id, pc.last_claims)
+    }
+  }
+  for pid, wp in self.ws_peers {
+    observe(pid, wp.last_claims)
+  }
+  let gone : Array[(@relay.PeerId, String, String)] = []
+  for entry in self.active_recorder_peers {
+    if !live_peers.contains(entry.0) {
+      gone.push((entry.0, entry.1.0, entry.1.1))
+    }
+  }
+  for item in gone {
+    let (pid, room_id, uid) = item
+    self.active_recorder_peers.remove(pid)
+    if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
+      ignore(self.rooms.remove_participant(room_id, uid, now_ms))
+      if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
+        self.publish_room_catalog_update(upd, now_ms)
+      }
+      self.maybe_reset_room_agent_dispatch(room_id)
+      self.enqueue_pending_room_webhooks()
+    } else {
+      self.enqueue_room_sync_json({
+        "op": Json::string("rec_leave"),
+        "room": Json::string(room_id),
+        "uid": Json::string(uid),
+        "track": Json::string(""),
+      })
     }
   }
 }

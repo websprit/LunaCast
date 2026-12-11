@@ -50,6 +50,7 @@ pub struct MoqtClient {
 pub async fn MoqtClient::abort_subgroup_stream(Self, UInt64, code? : UInt64) -> Bool
 pub fn MoqtClient::cancel_request_stream(Self, UInt64) -> Bool
 pub fn MoqtClient::close(Self) -> Unit
+pub async fn MoqtClient::close_graceful(Self) -> Unit
 pub fn MoqtClient::close_request_stream(Self, UInt64) -> Bool
 pub async fn MoqtClient::connect(MoqtClientConfig) -> Self
 pub fn MoqtClient::fetch_finished_count(Self) -> Int32

@@ -11,6 +11,7 @@
 | [`03_browser_simulcast_demo.sh`](./03_browser_simulcast_demo.sh) | 编译 Wasm-GC SDK 并一键拉起浏览器实时 Simulcast 会议室（`WebTransport` + `WS QMUX-v1` 降级 + Annex-B `WebCodecs` + 合成源兜底），自动打印 Alice（`180p+360p`）、Bob（`300 kbps` 限速切 `180p`）、Carol（不限速 `360p`）预填票据链接；加 `--smoke-check` 可执行非交互自检。 | `./examples/03_browser_simulcast_demo.sh` |
 | [`04_browser_meeting_demo.sh`](./04_browser_meeting_demo.sh) | 支持局域网多机 HTTPS 的最小闭环浏览器多方视频会议示例（`web/meeting.html` + `meeting_dev_server.py`），可接入外部 Let's Encrypt 域名/短期公网 IP 证书并自动热重载，或自动使用 `mkcert` / `openssl` 局域网 IP SAN 证书；支持 720p/1080p Simulcast、H.265/H.264、Opus 48kHz AudioWorklet、1080p 屏幕共享、移动端竖屏自适应以及 `--smoke-check` / `--e2e`。 | `./examples/04_browser_meeting_demo.sh` |
 | [`05_ai_voice_agent_demo.sh`](./05_ai_voice_agent_demo.sh) | 实时多模态 AI 语音 Agent（`ai_agent_echo.py` + `sdk/python`）：自动校验 HMAC 签名 `agent.dispatch` Webhook、MSF Catalog 自动发现、流式 48kHz TTS Subgroup 音频与 `eventtimeline` 字幕流、以及 `<20ms` `RESET_STREAM(CANCELLED=0x0)` 语音打断。 | `./examples/05_ai_voice_agent_demo.sh --smoke-check` |
+| [`06_obs_rtmp_to_moq_demo.sh`](./06_obs_rtmp_to_moq_demo.sh) | 直播推流与合规录制闭环：端到端校验 `lunacast-recorder`（`has_active_recorder=true`、`.moqa`、CMAF fMP4、`0600` 权限、VOD 回放与 `--from-ms` DVR 精准定位）及零转码 `lunacast-rtmp-ingest`（OBS RTMP/RTMPS H.264/H.265/AAC-LC/Opus -> MOQT 与 `web/watch.html` 播放）。 | `./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check` |
 
 ## Native CLI 管道示例（`cmd/lunacast-cli`）
 

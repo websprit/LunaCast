@@ -254,6 +254,37 @@
       "intentional_non_goals": [
         "Wire compatibility with unadopted draft-lcurley-moq-cluster-01"
       ]
+    },
+    {
+      "id": "live-archive-and-rtmp",
+      "spec": "LunaCast Archive (.moqa + ISO BMFF CMAF + S3 SigV4) & RTMP 1.0 / Enhanced RTMP Ingest",
+      "ietf_status": "project-defined",
+      "capabilities": [
+        {
+          "feature": "Lossless .moqa archiving, incremental MSF mediatimeline DVR seek, per-GOP CMAF fMP4 muxing, and S3 SigV4 Multipart Upload with RFC 6890 SSRF guard",
+          "section": "Stage-7.1/7.2",
+          "status": "implemented",
+          "bound_tests": [
+            "archive/archive_test.mbt::archive: .moqa lossless round-trip, incremental mediatimeline DVR seek, and 0600 files",
+            "archive/archive_test.mbt::archive: CMAF fMP4 init (ftyp+moov) & per-GOP media segments (moof+mdat) with Annex-B -> AVCC",
+            "archive/archive_test.mbt::archive: S3 SSRF guard, SigV4 determinism, and streaming Multipart Upload E2E",
+            "sfu/sfu_test.mbt::Stage 7 compliance: sync_recorder_catalog_marker publishes and clears recording-status eventtimeline track"
+          ]
+        },
+        {
+          "feature": "Pure-MoonBit RTMP 1.0 / Enhanced RTMP (H.264/H.265/AAC-LC/Opus) chunk/AMF0/FLV zero-transcode ingest gateway",
+          "section": "Stage-7.3",
+          "status": "implemented",
+          "bound_tests": [
+            "rtmp/rtmp_test.mbt::rtmp AMF0: round-trip and recursion depth > 8 DoS rejection",
+            "rtmp/rtmp_test.mbt::rtmp chunk stream: handshake, multi-chunk reassembly, and SetChunkSize > 64KiB DoS rejection",
+            "rtmp/rtmp_test.mbt::rtmp FLV demux: H.264 avcC -> Annex-B SPS+PPS injection, H.265 hvcC, AAC-LC, Opus, and path escape guard"
+          ]
+        }
+      ],
+      "intentional_non_goals": [
+        "Server-side video/audio transcoding inside RTMP ingest (browser plays native H.264/H.265 + AAC-LC/Opus)"
+      ]
     }
   ]
 }
