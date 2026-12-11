@@ -267,3 +267,41 @@ async test "archive: S3 SSRF guard, SigV4 determinism, and streaming Multipart U
   })
   @fs.remove(tmp_path, allow_missing=true)
 }
+
+///|
+test "archive audit hardening: binary IPv6 RFC 6890 SSRF, CmafGopMuxer max_samples cap" {
+  // Uncompressed loopback, hex IPv4-mapped loopback, IPv4-mapped AWS metadata, documentation & discard IPv6 MUST be blocked!
+  assert_true(@archive.is_forbidden_s3_host("0:0:0:0:0:0:0:1"))
+  assert_true(@archive.is_forbidden_s3_host("::ffff:7f00:1"))
+  assert_true(@archive.is_forbidden_s3_host("0:0:0:0:0:ffff:169.254.169.254"))
+  assert_true(@archive.is_forbidden_s3_host("2001:db8::1"))
+  assert_true(@archive.is_forbidden_s3_host("100::1"))
+  assert_true(@archive.is_forbidden_s3_host("fc00::1"))
+  assert_true(@archive.is_forbidden_s3_host("fe80::1%eth0"))
+  // Public IPv6 literal (e.g. Cloudflare / AWS S3 global) MUST be allowed.
+  assert_false(@archive.is_forbidden_s3_host("2606:4700:4700::1111"))
+  // Control characters in bucket name MUST be rejected.
+  assert_true(
+    @archive.S3Config::from_env("https://s3.amazonaws.com", "bad\r\nbucket")
+    is Err(_),
+  )
+  // CmafGopMuxer max_samples cap prevents unbounded RAM accumulation on keyframe-less streams.
+  let mux = @archive.CmafGopMuxer::new(track_id=1, max_samples=3)
+  assert_true(
+    mux.push_sample({ duration: 960U, is_keyframe: false, data: b"\x01", })
+    is None,
+  )
+  assert_true(
+    mux.push_sample({ duration: 960U, is_keyframe: false, data: b"\x02", })
+    is None,
+  )
+  assert_true(
+    mux.push_sample({ duration: 960U, is_keyframe: false, data: b"\x03", })
+    is None,
+  )
+  // 4th non-keyframe sample forces flush of the prior 3 samples!
+  assert_true(
+    mux.push_sample({ duration: 960U, is_keyframe: false, data: b"\x04", })
+    is Some(_),
+  )
+}

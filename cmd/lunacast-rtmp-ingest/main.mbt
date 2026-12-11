@@ -382,21 +382,24 @@ async fn[S : @io.Reader + @io.Writer] handle_rtmp_stream(
   let mut vid_group = 0UL
   let mut vid_obj = 0UL
   let mut aud_group = 0UL
+  let mut cat_group = 0UL
   let mut catalog_sent = false
   let mut last_vid_codec = ""
   let mut last_aud_codec = ""
 
-  defer (if moqt_cli is Some(c) {
-    if vid_pub_sid is Some(s) {
-      ignore(c.send_publish_done(s))
+  defer @async.protect_from_cancel(() => {
+    if moqt_cli is Some(c) {
+      if vid_pub_sid is Some(s) {
+        ignore(c.send_publish_done(s))
+      }
+      if aud_pub_sid is Some(s) {
+        ignore(c.send_publish_done(s))
+      }
+      if cat_pub_sid is Some(s) {
+        ignore(c.send_publish_done(s))
+      }
+      ignore(Some(c.close_graceful()) catch { _ => None })
     }
-    if aud_pub_sid is Some(s) {
-      ignore(c.send_publish_done(s))
-    }
-    if cat_pub_sid is Some(s) {
-      ignore(c.send_publish_done(s))
-    }
-    c.close()
   })
 
   let emit_catalog = fn(c : @client.MoqtClient) -> Unit {
@@ -439,8 +442,9 @@ async fn[S : @io.Reader + @io.Writer] handle_rtmp_stream(
     }
     if !tracks.is_empty() {
       if (Some(@msf.MsfCatalog::new(tracks)) catch { _ => None }) is Some(cat) {
+        cat_group += 1UL
         let cb = @msf.encode_catalog_bytes(Independent(cat))
-        c.send_subgroup_object(3UL, 1UL, 0UL, b""[:], cb[:])
+        c.send_subgroup_object(3UL, cat_group, 0UL, b""[:], cb[:])
         catalog_sent = true
       }
     }
@@ -450,7 +454,15 @@ async fn[S : @io.Reader + @io.Writer] handle_rtmp_stream(
   let msg_batch : Array[@rtmp.RtmpMessage] = []
   let mut running = true
   while running && !@async.is_being_cancelled() {
-    let n = read_chunk_stream(stream, scratch, 16_384)
+    let n_opt = @async.with_timeout_opt(60_000, () => {
+      read_chunk_stream(stream, scratch, 16_384)
+    }) catch {
+      _ => None
+    }
+    let n = match n_opt {
+      Some(v) => v
+      None => 0
+    }
     if n <= 0 {
       break
     }
@@ -504,7 +516,19 @@ async fn[S : @io.Reader + @io.Writer] handle_rtmp_stream(
           if !write_all_stream(stream, @rtmp.build_create_stream_result(txn, 1)) {
             running = false
           }
+        } else if cmd == "releaseStream" ||
+          cmd == "FCPublish" ||
+          cmd == "_checkbw" {
+          if txn != 0.0 &&
+            !write_all_stream(stream, @rtmp.build_simple_result(txn)) {
+            running = false
+          }
         } else if cmd == "publish" {
+          if moqt_cli is Some(_) {
+            // Reject duplicate `publish` commands on the same RTMP connection to avoid client leaks.
+            running = false
+            break
+          }
           let raw_key = if vals.length() >= 4 {
             match vals[3] {
               @rtmp.Str(s) => s

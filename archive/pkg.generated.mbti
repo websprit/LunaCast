@@ -58,7 +58,7 @@ pub struct CmafGopMuxer {
   // private fields
 }
 pub fn CmafGopMuxer::flush_segment(Self) -> Bytes?
-pub fn CmafGopMuxer::new(track_id? : Int32) -> Self
+pub fn CmafGopMuxer::new(track_id? : Int32, max_samples? : Int32) -> Self
 pub fn CmafGopMuxer::push_sample(Self, CmafSample) -> Bytes?
 
 #derive(Eq, @debug.Debug)

@@ -56,6 +56,7 @@
     if (q.get("ns")) elNs.value = q.get("ns");
     if (q.get("jwt")) elJwt.value = q.get("jwt");
 
+    const elCertHash = q.get("certSha256") || "";
     let session = null;
     let videoDec = null;
     let audioDec = null;
@@ -65,6 +66,7 @@
     let aCodec = "mp4a.40.2";
     let aSampleRate = 48000;
     let aChannels = 2;
+    let aDesc = null;
     let awaitingKf = true;
     let decV = 0;
     let decA = 0;
@@ -90,10 +92,11 @@
       awaitingKf = true;
     }
 
-    function configureAudio(codec, sampleRate, channels) {
+    function configureAudio(codec, sampleRate, channels, description = null) {
       aCodec = (codec && codec.toLowerCase().startsWith("mp4a")) ? codec : (codec === "opus" ? "opus" : "mp4a.40.2");
       aSampleRate = Number(sampleRate) > 0 ? Number(sampleRate) : 48000;
       aChannels = channels === 1 ? 1 : 2;
+      if (description && description.byteLength > 0) aDesc = new Uint8Array(description);
       stAudio.textContent = `${aCodec} ${aSampleRate}Hz ${aChannels}ch`;
       if (audioDec && audioDec.state !== "closed") try { audioDec.close(); } catch {}
       audioDec = new AudioDecoder({
@@ -110,23 +113,31 @@
             }
             const now = audioCtx.currentTime;
             if (nextAudioTime < now + 0.015) nextAudioTime = now + 0.04;
-            const src = audioCtx.createBufferSource();
-            src.buffer = buf;
-            src.connect(audioCtx.destination);
-            src.start(nextAudioTime);
-            nextAudioTime += data.numberOfFrames / (data.sampleRate || aSampleRate);
+            if (nextAudioTime <= now + 0.25) {
+              const src = audioCtx.createBufferSource();
+              src.buffer = buf;
+              src.connect(audioCtx.destination);
+              src.start(nextAudioTime);
+              nextAudioTime += data.numberOfFrames / (data.sampleRate || aSampleRate);
+            }
           }
           data.close();
         },
         error: () => {},
       });
-      audioDec.configure({ codec: aCodec, sampleRate: aSampleRate, numberOfChannels: aChannels });
+      const acfg = { codec: aCodec, sampleRate: aSampleRate, numberOfChannels: aChannels };
+      if (aDesc && aDesc.byteLength > 0) acfg.description = aDesc;
+      audioDec.configure(acfg);
     }
 
     function stopAll() {
       if (session) { try { session.close({ notify: false }); } catch {} session = null; }
       if (videoDec && videoDec.state !== "closed") try { videoDec.close(); } catch {}
+      videoDec = null;
       if (audioDec && audioDec.state !== "closed") try { audioDec.close(); } catch {}
+      audioDec = null;
+      if (audioCtx) { try { audioCtx.close(); } catch {} audioCtx = null; }
+      aDesc = null;
       stStatus.textContent = "Stopped";
     }
 
@@ -154,19 +165,30 @@
             if (ev.track.name === "video") {
               if (!videoDec || videoDec.state !== "configured") configureVideo(vCodec);
               if (awaitingKf && !ev.isKeyframe) return;
+              if (videoDec.decodeQueueSize > 8) return;
               awaitingKf = false;
-              videoDec.decode(new EncodedVideoChunk({
-                type: ev.isKeyframe ? "key" : "delta",
-                timestamp: Number(ev.timestampUs),
-                data: ev.payload,
-              }));
+              try {
+                videoDec.decode(new EncodedVideoChunk({
+                  type: ev.isKeyframe ? "key" : "delta",
+                  timestamp: Number(ev.timestampUs),
+                  data: ev.payload,
+                }));
+              } catch {
+                awaitingKf = true;
+              }
             } else if (ev.track.name === "audio") {
+              if (ev.audioConfig && ev.audioConfig.byteLength > 0 && !aDesc) {
+                configureAudio(aCodec, aSampleRate, aChannels, ev.audioConfig);
+              }
               if (!audioDec || audioDec.state !== "configured") configureAudio(aCodec, aSampleRate, aChannels);
-              audioDec.decode(new EncodedAudioChunk({
-                type: "key",
-                timestamp: Number(ev.timestampUs),
-                data: ev.payload,
-              }));
+              if (audioDec.decodeQueueSize > 8) return;
+              try {
+                audioDec.decode(new EncodedAudioChunk({
+                  type: "key",
+                  timestamp: Number(ev.timestampUs),
+                  data: ev.payload,
+                }));
+              } catch {}
             }
           }
         },
@@ -175,7 +197,7 @@
       session = s;
       const target = elWs.value.trim();
       const mode = target.startsWith("https://") ? "wt" : "ws";
-      await s.connect({ mode, wtUrl: target, wsUrl: target });
+      await s.connect({ mode, wtUrl: target, wsUrl: target, certSha256: elCertHash || undefined });
       stStatus.textContent = `Live (${s.transportKind})`;
       await s.subscribeTrack(nsParts, "catalog", { rendezvousMs: 5000 });
       await s.subscribeTrack(nsParts, "video", { rendezvousMs: 5000 });

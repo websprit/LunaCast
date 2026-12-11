@@ -82,6 +82,10 @@ pub fn encode_moqa_record(rec : MoqaRecord) -> Bytes raise ArchiveError {
   if tk_bytes.length() > 65_535 {
     raise ArchiveError("track_key exceeds 65535 bytes")
   }
+  if rec.properties.length() > max_moqa_record_bytes ||
+    rec.payload.length() > max_moqa_record_bytes {
+    raise ArchiveError("MOQA record component exceeds 32 MiB cap")
+  }
   let body_len = 2 +
     tk_bytes.length() +
     32 +
@@ -89,7 +93,7 @@ pub fn encode_moqa_record(rec : MoqaRecord) -> Bytes raise ArchiveError {
     rec.properties.length() +
     4 +
     rec.payload.length()
-  if body_len > max_moqa_record_bytes {
+  if body_len < 42 || body_len > max_moqa_record_bytes {
     raise ArchiveError("MOQA record exceeds 32 MiB cap")
   }
   let buf = Buffer(capacity=4 + body_len)
@@ -202,12 +206,14 @@ pub async fn MoqaFileWriter::create(moqa_path : String) -> MoqaFileWriter {
     create_mode=CreateOrTruncate,
     permission=0o600,
   )
+  errdefer moqa_file.close()
   let ndjson_file = @fs.open(
     ndjson_path,
     mode=WriteOnly,
     create_mode=CreateOrTruncate,
     permission=0o600,
   )
+  errdefer ndjson_file.close()
   moqa_file.write(moqa_magic)
   {
     moqa_path,
@@ -306,7 +312,8 @@ pub async fn MoqaFileWriter::close_and_finalize(
     self.closed = true
     self.moqa_file.close()
     self.ndjson_file.close()
-    let raw_ndjson = @fs.read_file(self.ndjson_path).text()
+    let in_file = @fs.open(self.ndjson_path, mode=ReadOnly)
+    defer in_file.close()
     let out_file = @fs.open(
       self.timeline_json_path,
       mode=WriteOnly,
@@ -315,18 +322,48 @@ pub async fn MoqaFileWriter::close_and_finalize(
     )
     defer out_file.close()
     out_file.write(b"[")
+    let scratch = FixedArray::make(16_384, b'\x00')
+    let line_buf = Buffer(capacity=128)
     let mut first = true
-    for line_view in raw_ndjson.split("\n") {
-      let trimmed = line_view.trim()
-      if trimmed.length() == 0 {
-        continue
+    let flush_line = async fn() -> Unit {
+      if line_buf.length() == 0 {
+        return
+      }
+      let lb = line_buf.to_bytes()
+      line_buf.reset()
+      let mut s = 0
+      let mut e = lb.length()
+      while s < e && (lb[s] == b' ' || lb[s] == b'\r' || lb[s] == b'\t') {
+        s += 1
+      }
+      while e > s &&
+            (lb[e - 1] == b' ' || lb[e - 1] == b'\r' || lb[e - 1] == b'\t') {
+        e -= 1
+      }
+      if e <= s {
+        return
       }
       if !first {
         out_file.write(b",")
       }
       first = false
-      out_file.write(@utf8.encode(trimmed))
+      out_file.write(lb[s:e].to_owned())
     }
+    while true {
+      let n = in_file.read(scratch, offset=0, max_len=16_384)
+      if n <= 0 {
+        break
+      }
+      for i = 0; i < n; i = i + 1 {
+        let ch = scratch[i]
+        if ch == b'\n' {
+          flush_line()
+        } else {
+          line_buf.write_byte(ch)
+        }
+      }
+    }
+    flush_line()
     out_file.write(b"]")
   }
   self.timeline_json_path

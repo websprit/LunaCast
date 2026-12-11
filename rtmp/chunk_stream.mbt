@@ -251,6 +251,9 @@ pub fn RtmpChunkReader::feed(
       off += 4
     }
 
+    if fmt != 3 && st.buf.length() > 0 {
+      raise RtmpError("RTMP non-continuation chunk received mid-message")
+    }
     if hdr_len < 0 || hdr_len > max_rtmp_incomplete_bytes {
       raise RtmpError("RTMP message length exceeds 2 MiB cap")
     }
@@ -313,8 +316,8 @@ pub fn RtmpChunkReader::feed(
       self.total_buffered -= payload.length()
       st.buf.reset()
       if st.msg_type_id == rtmp_msg_set_chunk_size {
-        if payload.length() != 4 {
-          raise RtmpError("invalid SetChunkSize length")
+        if csid != 2 || st.msg_stream_id != 0 || payload.length() != 4 {
+          raise RtmpError("invalid SetChunkSize control message")
         }
         let next_cs = get_u32_be(payload[:], 0) & 0x7FFF_FFFF
         if next_cs <= 0 || next_cs > max_rtmp_chunk_size {
@@ -452,6 +455,15 @@ pub fn build_connect_result(
     Obj(props),
     Obj(info),
   ])
+  encode_rtmp_chunks(3, rtmp_msg_command_amf0, 0U, 0, pay[:], chunk_size~)
+}
+
+///|
+pub fn build_simple_result(
+  txn_id : Double,
+  chunk_size~ : Int32 = 4_096,
+) -> Bytes {
+  let pay = encode_amf0_values([Str("_result"), Number(txn_id), Null, Undefined])
   encode_rtmp_chunks(3, rtmp_msg_command_amf0, 0U, 0, pay[:], chunk_size~)
 }
 

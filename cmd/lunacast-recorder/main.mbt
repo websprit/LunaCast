@@ -468,14 +468,60 @@ async fn run_record(o : RecOpts) -> Unit {
     None
   }
   let cmaf_tracks : Map[String, TrackCmafState] = Map([])
-  let mut next_cmaf_tid = 1
   let mut total_recorded = 0
+  let mut finalized = false
   let started_ms = @async.now()
   let deadline_ms = if o.max_seconds > 0 {
     started_ms + o.max_seconds.to_int64() * 1000L
   } else {
     0L
   }
+
+  let finalize_outputs = async fn() -> Array[(String, String)] {
+    if finalized {
+      return []
+    }
+    finalized = true
+    let upload_files : Array[(String, String)] = []
+    if moqa_writer is Some(mw) {
+      let tl_path = mw.close_and_finalize()
+      upload_files.push((moqa_path, "\{base_prefix}.moqa"))
+      upload_files.push((tl_path, "\{base_prefix}.moqa.mediatimeline.json"))
+    }
+    for _, st in cmaf_tracks {
+      if st.init_written && st.mux.flush_segment() is Some(seg_bytes) {
+        let spath = "\{o.output_dir}/\{base_prefix}_\{st.safe_name}_seg\{st.seg_idx}.m4s"
+        write_file_0600(spath, seg_bytes)
+        st.seg_idx += 1
+        st.files.push(spath)
+      }
+      for fp in st.files {
+        let fname = {
+          let mut slash = -1
+          for k = fp.length() - 1; k >= 0; k = k - 1 {
+            if fp.code_unit_at(k).to_int() == 47 {
+              slash = k
+              break
+            }
+          }
+          if slash >= 0 {
+            fp[slash + 1:].to_owned()
+          } else {
+            fp
+          }
+        }
+        upload_files.push((fp, fname))
+      }
+    }
+    upload_files
+  }
+
+  // Ensure SIGINT / SIGTERM / errors cleanly close files, flush final CMAF GOP, finalize
+  // `.mediatimeline.json`, and transmit QUIC `CONNECTION_CLOSE` before exiting!
+  defer @async.protect_from_cancel(() => {
+    ignore(Some(finalize_outputs()) catch { _ => None })
+    ignore(Some(cli.close_graceful()) catch { _ => None })
+  })
 
   while !cli.is_closed() && !@async.is_being_cancelled() {
     if o.max_objects > 0 && total_recorded >= o.max_objects {
@@ -485,6 +531,11 @@ async fn run_record(o : RecOpts) -> Unit {
       break
     }
     cli.pump_once(wait_ms=8)
+    if cli.last_req_error() is Some(code) && total_recorded == 0 {
+      raise Failure::Failure(
+        "recorder SUBSCRIBE rejected with MOQT error code \{code}",
+      )
+    }
     for obj in cli.take_received_objects() {
       let tk = match obj.track {
         Some(t) => format_track_key_str(t)
@@ -588,7 +639,7 @@ async fn run_record(o : RecOpts) -> Unit {
         let low_tk = tk.to_lower()
         let is_audio = low_tk.contains("audio") || low_tk.contains("mic")
         let is_kf = obj.object_id == 0UL
-        let plain_media : Bytes = match sframe_opt {
+        let plain_opt : Bytes? = match sframe_opt {
           Some(sf) => {
             let kind_s = if is_audio { "audio" } else { "video" }
             let mut pub_uid = "recorder"
@@ -603,86 +654,89 @@ async fn run_record(o : RecOpts) -> Unit {
                 pub_uid = parts[2]
               }
             }
-            sf.decrypt_frame_for(
-              obj.payload[:],
-              pub_uid,
-              kind_s,
-              obj.group_id,
-              obj.object_id,
-              is_kf,
-              now_ms~,
-            ) catch {
-              _ => obj.payload
-            }
-          }
-          None => obj.payload
-        }
-        let st = match cmaf_tracks.get(tk) {
-          Some(existing) => existing
-          None => {
-            let tid = next_cmaf_tid
-            next_cmaf_tid += 1
-            let created : TrackCmafState = {
-              safe_name: safe_filename_part(tk),
-              is_audio,
-              init_written: false,
-              mux: @archive.CmafGopMuxer::new(track_id=tid),
-              seg_idx: 1,
-              files: [],
-            }
-            cmaf_tracks[tk] = created
-            created
-          }
-        }
-        if !st.init_written {
-          let init_opt : Bytes? = if st.is_audio {
             Some(
-              @archive.build_cmaf_init_segment(
-                1,
-                48_000,
-                Opus(sample_rate=48_000, channels=1),
+              sf.decrypt_frame_for(
+                obj.payload[:],
+                pub_uid,
+                kind_s,
+                obj.group_id,
+                obj.object_id,
+                is_kf,
+                now_ms~,
               ),
-            )
-          } else {
-            match @archive.extract_h264_sps_pps(plain_media[:]) {
-              Some((sps, pps)) =>
-                Some(
-                  @archive.build_cmaf_init_segment(
-                    1,
-                    90_000,
-                    H264(sps~, pps~, width=1280, height=720),
-                  ),
-                )
-              None => None
+            ) catch {
+              // Never mux undecryptable SFrame ciphertext as cleartext H.264/Opus in CMAF!
+              _ => None
             }
           }
-          if init_opt is Some(init_bytes) {
-            let ipath = "\{o.output_dir}/\{base_prefix}_\{st.safe_name}_init.mp4"
-            write_file_0600(ipath, init_bytes)
-            st.init_written = true
-            st.files.push(ipath)
-          }
+          None => Some(obj.payload)
         }
-        if st.init_written {
-          let sample_data = if st.is_audio {
-            plain_media
-          } else {
-            @archive.annexb_to_avcc_sample(
-              plain_media[:],
-              strip_param_sets=true,
-            )
+        if plain_opt is Some(plain_media) {
+          let st = match cmaf_tracks.get(tk) {
+            Some(existing) => existing
+            None => {
+              let created : TrackCmafState = {
+                safe_name: safe_filename_part(tk),
+                is_audio,
+                init_written: false,
+                mux: @archive.CmafGopMuxer::new(track_id=1),
+                seg_idx: 1,
+                files: [],
+              }
+              cmaf_tracks[tk] = created
+              created
+            }
           }
-          let dur : UInt32 = if st.is_audio { 960U } else { 3000U }
-          if st.mux.push_sample({
-              duration: dur,
-              is_keyframe: is_kf,
-              data: sample_data,
-            })
-            is Some(seg_bytes) {
-            let spath = "\{o.output_dir}/\{base_prefix}_\{st.safe_name}_seg\{st.seg_idx}.m4s"
-            write_file_0600(spath, seg_bytes)
-            st.seg_idx += 1
-            st.files.push(spath)
+          if !st.init_written {
+            let init_opt : Bytes? = if st.is_audio {
+              Some(
+                @archive.build_cmaf_init_segment(
+                  1,
+                  48_000,
+                  Opus(sample_rate=48_000, channels=1),
+                ),
+              )
+            } else {
+              match @archive.extract_h264_sps_pps(plain_media[:]) {
+                Some((sps, pps)) =>
+                  Some(
+                    @archive.build_cmaf_init_segment(
+                      1,
+                      90_000,
+                      H264(sps~, pps~, width=1280, height=720),
+                    ),
+                  )
+                None => None
+              }
+            }
+            if init_opt is Some(init_bytes) {
+              let ipath = "\{o.output_dir}/\{base_prefix}_\{st.safe_name}_init.mp4"
+              write_file_0600(ipath, init_bytes)
+              st.init_written = true
+              st.files.push(ipath)
+            }
+          }
+          if st.init_written {
+            let sample_data = if st.is_audio {
+              plain_media
+            } else {
+              @archive.annexb_to_avcc_sample(
+                plain_media[:],
+                strip_param_sets=true,
+              )
+            }
+            let dur : UInt32 = if st.is_audio { 960U } else { 3000U }
+            if st.mux.push_sample({
+                duration: dur,
+                is_keyframe: is_kf,
+                data: sample_data,
+              })
+              is Some(seg_bytes) {
+              let spath = "\{o.output_dir}/\{base_prefix}_\{st.safe_name}_seg\{st.seg_idx}.m4s"
+              write_file_0600(spath, seg_bytes)
+              st.seg_idx += 1
+              st.files.push(spath)
+            }
           }
         }
       }
@@ -693,37 +747,7 @@ async fn run_record(o : RecOpts) -> Unit {
     }
   }
 
-  let upload_files : Array[(String, String)] = []
-  if moqa_writer is Some(mw) {
-    let tl_path = mw.close_and_finalize()
-    upload_files.push((moqa_path, "\{base_prefix}.moqa"))
-    upload_files.push((tl_path, "\{base_prefix}.moqa.mediatimeline.json"))
-  }
-  for _, st in cmaf_tracks {
-    if st.init_written && st.mux.flush_segment() is Some(seg_bytes) {
-      let spath = "\{o.output_dir}/\{base_prefix}_\{st.safe_name}_seg\{st.seg_idx}.m4s"
-      write_file_0600(spath, seg_bytes)
-      st.seg_idx += 1
-      st.files.push(spath)
-    }
-    for fp in st.files {
-      let fname = {
-        let mut slash = -1
-        for k = fp.length() - 1; k >= 0; k = k - 1 {
-          if fp.code_unit_at(k).to_int() == 47 {
-            slash = k
-            break
-          }
-        }
-        if slash >= 0 {
-          fp[slash + 1:].to_owned()
-        } else {
-          fp
-        }
-      }
-      upload_files.push((fp, fname))
-    }
-  }
+  let upload_files = finalize_outputs()
   if s3_opt is Some(s3_cfg) {
     for item in upload_files {
       ignore(@archive.s3_upload_file_multipart(s3_cfg, item.0, item.1))

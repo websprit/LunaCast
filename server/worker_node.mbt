@@ -228,6 +228,7 @@ pub struct WorkerRuntime {
   priv sibling_loops : Array[(Byte, String)]
   priv sibling_ns_owners : Array[(@wire.TrackNamespace, Byte)]
   priv sibling_room_tracks : Array[(Byte, String, String, String)]
+  priv sibling_recorders : Array[(Byte, String, String)]
   priv sibling_sinks : Map[Bytes, Array[SiblingSubSink]]
   priv mut sibling_sink_count : Int32
   priv l2_ctrl_conns : Map[String, @socket.Tcp]
@@ -350,6 +351,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     sibling_loops,
     sibling_ns_owners: [],
     sibling_room_tracks: [],
+    sibling_recorders: [],
     sibling_sinks: Map([]),
     sibling_sink_count: 0,
     l2_ctrl_conns: Map([]),

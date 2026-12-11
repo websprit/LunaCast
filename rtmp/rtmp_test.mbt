@@ -59,6 +59,55 @@ test "rtmp chunk stream: handshake, multi-chunk reassembly, and SetChunkSize > 6
     e => Err(e)
   }
   assert_true(cs_res is Err(_))
+
+  // SetChunkSize on non-control CSID (!= 2) MUST fail!
+  let bad_cs_csid = @rtmp.encode_rtmp_chunks(
+    3,
+    @rtmp.rtmp_msg_set_chunk_size,
+    0U,
+    0,
+    b"\x00\x00\x04\x00"[:],
+  )
+  let csid_res : Result[Unit, @rtmp.RtmpError] = Ok(
+    reader.feed(bad_cs_csid[:], _ => ()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(csid_res is Err(_))
+
+  // Non-continuation Type 0 chunk mid-incomplete-message MUST fail!
+  let r2 = @rtmp.RtmpChunkReader::new()
+  // Start a 200-byte message on CSID 4 (first 128 bytes arrive), then send another fmt=0 on CSID 4.
+  let partial = @rtmp.encode_rtmp_chunks(
+    4,
+    @rtmp.rtmp_msg_video,
+    0U,
+    1,
+    Bytes::make(200, b'\x11')[:],
+    chunk_size=128,
+  )
+  r2.feed(partial[0:12 + 128], _ => ())
+  let collide = @rtmp.encode_rtmp_chunks(
+    4,
+    @rtmp.rtmp_msg_video,
+    10U,
+    1,
+    b"\x01\x02"[:],
+  )
+  let mid_res : Result[Unit, @rtmp.RtmpError] = Ok(r2.feed(collide[:], _ => ())) catch {
+    e => Err(e)
+  }
+  assert_true(mid_res is Err(_))
+
+  // OBS `releaseStream`/`FCPublish` `_result` helper decodes cleanly.
+  let r3 = @rtmp.RtmpChunkReader::new()
+  let res_msgs : Array[@rtmp.RtmpMessage] = []
+  r3.feed(@rtmp.build_simple_result(4.0)[:], m => res_msgs.push(m))
+  assert_eq(res_msgs.length(), 1)
+  assert_eq(
+    @rtmp.decode_amf0_values(res_msgs[0].payload[:])[0],
+    @rtmp.Str("_result"),
+  )
 }
 
 ///|

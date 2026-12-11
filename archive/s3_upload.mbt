@@ -34,8 +34,8 @@ pub fn S3Config::from_env(
       "LUNACAST_S3_ACCESS_KEY and LUNACAST_S3_SECRET_KEY environment variables are required for S3 upload",
     )
   }
-  if bucket.is_empty() {
-    return Err("S3 bucket name cannot be empty")
+  if bucket.is_empty() || has_header_ctl(bucket) || has_header_ctl(region) {
+    return Err("S3 bucket/region is empty or contains illegal control chars")
   }
   match validate_s3_endpoint(endpoint, allow_insecure_s3~) {
     Err(e) => Err(e)
@@ -164,81 +164,6 @@ fn parse_port_1_65535(s : StringView) -> Int32? {
 }
 
 ///|
-fn is_loopback_host(host : String) -> Bool {
-  let low = host.to_lower()
-  low == "127.0.0.1" || low == "::1" || low == "localhost"
-}
-
-///|
-fn parse_ipv4_4bytes(host : String) -> (Int32, Int32, Int32, Int32)? {
-  let octs : Array[Int32] = []
-  for seg in host.split(".") {
-    if seg.length() == 0 || seg.length() > 3 {
-      return None
-    }
-    if seg.length() > 1 && seg.code_unit_at(0).to_int() == 48 {
-      return None
-    }
-    let mut v = 0
-    for ch in seg {
-      let c = ch.to_int()
-      if c < 48 || c > 57 {
-        return None
-      }
-      v = v * 10 + (c - 48)
-    }
-    if v > 255 {
-      return None
-    }
-    octs.push(v)
-  }
-  if octs.length() == 4 {
-    Some((octs[0], octs[1], octs[2], octs[3]))
-  } else {
-    None
-  }
-}
-
-///|
-/// Binary RFC 6890 non-public IP / internal hostname SSRF check for S3 endpoints.
-pub fn is_forbidden_s3_host(host : String) -> Bool {
-  let low = host.to_lower()
-  if low.is_empty() ||
-    low == "localhost" ||
-    low.has_suffix(".localhost") ||
-    low.has_suffix(".local") ||
-    low.has_suffix(".internal") {
-    return true
-  }
-  if parse_ipv4_4bytes(low) is Some((a, b, _, _)) {
-    return a == 0 ||
-      a == 10 ||
-      a == 127 ||
-      (a == 100 && b >= 64 && b <= 127) ||
-      (a == 169 && b == 254) ||
-      (a == 172 && b >= 16 && b <= 31) ||
-      (a == 192 && b == 168) ||
-      (a == 198 && (b == 18 || b == 19)) ||
-      a >= 224
-  }
-  if low.contains(":") {
-    // Reject loopback, link-local, unique-local, multicast, IPv4-mapped IPv6 literals.
-    return low == "::" ||
-      low == "::1" ||
-      low.has_prefix("fe8") ||
-      low.has_prefix("fe9") ||
-      low.has_prefix("fea") ||
-      low.has_prefix("feb") ||
-      low.has_prefix("fc") ||
-      low.has_prefix("fd") ||
-      low.has_prefix("ff") ||
-      low.has_prefix("::ffff:") ||
-      low.has_prefix("64:ff9b:")
-  }
-  false
-}
-
-///|
 /// Validate S3 endpoint URL: HTTPS + public RFC 6890 host by default;
 /// `allow_insecure_s3=true` exempts ONLY loopback HTTP MinIO endpoints.
 pub fn validate_s3_endpoint(
@@ -348,6 +273,19 @@ async fn s3_http_exchange(
     Err(e) => raise ArchiveError(e)
   }
   let resolved = @socket.Addr::resolve(host, port~, protocol=FavorV4)
+  // Post-DNS binary RFC 6890 SSRF re-verification (prevents DNS rebinding to metadata/private IPs!).
+  let resolved_ip = extract_addr_ip_only(resolved.to_string())
+  if is_forbidden_s3_host(resolved_ip) &&
+    !(cfg.allow_insecure_s3 && is_loopback_ip_literal(resolved_ip)) {
+    raise ArchiveError(
+      "resolved S3 IP '\{resolved_ip}' blocked by post-DNS RFC 6890 SSRF policy",
+    )
+  }
+  if has_header_ctl(cfg.bucket) ||
+    has_header_ctl(cfg.region) ||
+    has_header_ctl(object_key) {
+    raise ArchiveError("illegal control character in S3 request parameters")
+  }
   let clean_key = if object_key.has_prefix("/") {
     object_key[1:].to_owned()
   } else {
@@ -358,7 +296,14 @@ async fn s3_http_exchange(
   } else {
     base_path
   }
-  let uri = "\{clean_base}/\{cfg.bucket}/\{clean_key}"
+  let enc_base = if clean_base.is_empty() {
+    ""
+  } else {
+    sigv4_percent_encode(clean_base, keep_slash=true)
+  }
+  let enc_bucket = sigv4_percent_encode(cfg.bucket)
+  let enc_key = sigv4_percent_encode(clean_key, keep_slash=true)
+  let uri = "\{enc_base}/\{enc_bucket}/\{enc_key}"
   let req_target = if canonical_query.is_empty() {
     uri
   } else {
@@ -379,22 +324,27 @@ async fn s3_http_exchange(
   )
   let req_head = "\{meth} \{req_target} HTTP/1.1\r\nHost: \{host_hdr}\r\nAuthorization: \{auth_hdr}\r\nx-amz-date: \{amz_date}\r\nx-amz-content-sha256: \{payload_hash}\r\nContent-Type: \{content_type}\r\nContent-Length: \{payload.length()}\r\nConnection: close\r\n\r\n"
 
-  let tcp = @socket.Tcp::connect(resolved)
-  defer tcp.close()
-  let resp_bytes = if is_tls {
-    let tls_conn = @tls.Tls::client(tcp, host~)
-    defer tls_conn.close()
-    tls_conn.write(@utf8.encode(req_head[:]))
-    if payload.length() > 0 {
-      tls_conn.write(payload.to_owned())
+  let resp_opt = @async.with_timeout_opt(30_000, () => {
+    let tcp = @socket.Tcp::connect(resolved)
+    defer tcp.close()
+    if is_tls {
+      let tls_conn = @tls.Tls::client(tcp, host~)
+      defer tls_conn.close()
+      tls_conn.write(@utf8.encode(req_head[:]))
+      if payload.length() > 0 {
+        tls_conn.write(payload.to_owned())
+      }
+      read_bounded_http_response(tls_conn)
+    } else {
+      tcp.write(@utf8.encode(req_head[:]))
+      if payload.length() > 0 {
+        tcp.write(payload.to_owned())
+      }
+      read_bounded_http_response(tcp)
     }
-    read_bounded_http_response(tls_conn)
-  } else {
-    tcp.write(@utf8.encode(req_head[:]))
-    if payload.length() > 0 {
-      tcp.write(payload.to_owned())
-    }
-    read_bounded_http_response(tcp)
+  })
+  guard resp_opt is Some(resp_bytes) else {
+    raise ArchiveError("S3 HTTP request timed out after 30s")
   }
   parse_http_status_etag_body(resp_bytes[:])
 }
@@ -421,11 +371,14 @@ fn parse_content_length_and_chunked(head : String) -> (Int32, Bool) {
     if low.has_prefix("content-length:") {
       let trimmed = low[15:].trim()
       let mut acc = 0
-      let mut ok = trimmed.length() > 0
+      let mut ok = trimmed.length() > 0 && trimmed.length() <= 9
       for ch in trimmed {
         let c = ch.to_int()
         if c >= 48 && c <= 57 {
           acc = acc * 10 + (c - 48)
+          if acc > 65_536 {
+            acc = 65_536
+          }
         } else {
           ok = false
           break
@@ -659,6 +612,7 @@ pub async fn s3_upload_file_multipart(
     raise ArchiveError("S3 CreateMultipartUpload response missing <UploadId>")
   }
 
+  let enc_upload_id = sigv4_percent_encode(upload_id)
   errdefer @async.protect_from_cancel(() => {
     ignore(
       Some(
@@ -666,7 +620,7 @@ pub async fn s3_upload_file_multipart(
           cfg,
           "DELETE",
           object_key,
-          "uploadId=\{upload_id}",
+          "uploadId=\{enc_upload_id}",
           b""[:],
         ),
       ) catch {
@@ -681,7 +635,7 @@ pub async fn s3_upload_file_multipart(
   let mut next_opt : Bytes? = Some(second)
 
   while !cur.is_empty() {
-    let q = "partNumber=\{part_num}&uploadId=\{upload_id}"
+    let q = "partNumber=\{part_num}&uploadId=\{enc_upload_id}"
     let (st_p, etag, body_p) = s3_http_exchange(
       cfg,
       "PUT",
@@ -715,7 +669,7 @@ pub async fn s3_upload_file_multipart(
   xml_sb.write_string("<CompleteMultipartUpload>")
   for item in parts_etags {
     xml_sb.write_string(
-      "<Part><PartNumber>\{item.0}</PartNumber><ETag>\{item.1}</ETag></Part>",
+      "<Part><PartNumber>\{item.0}</PartNumber><ETag>\{xml_escape_text(item.1)}</ETag></Part>",
     )
   }
   xml_sb.write_string("</CompleteMultipartUpload>")
@@ -724,7 +678,7 @@ pub async fn s3_upload_file_multipart(
     cfg,
     "POST",
     object_key,
-    "uploadId=\{upload_id}",
+    "uploadId=\{enc_upload_id}",
     comp_bytes[:],
     content_type="application/xml",
   )

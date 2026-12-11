@@ -22,6 +22,8 @@ pub fn build_set_chunk_size(Int32) -> Bytes
 
 pub fn build_set_peer_bandwidth(Int32, limit_type? : Byte) -> Bytes
 
+pub fn build_simple_result(Double, chunk_size? : Int32) -> Bytes
+
 pub fn build_stream_begin(Int32) -> Bytes
 
 pub fn build_window_ack_size(Int32) -> Bytes

@@ -134,6 +134,22 @@ fn WorkerRuntime::purge_restarted_sibling_rooms(
       i += 1
     }
   }
+  let mut r = 0
+  while r < self.sibling_recorders.length() {
+    if self.sibling_recorders[r].0 == slot {
+      let (_, room_id, rec_uid) = self.sibling_recorders.remove(r)
+      if self.cfg.worker_slot == b'\x00' {
+        ignore(self.rooms.remove_participant(room_id, rec_uid, now_ms))
+        if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
+          self.publish_room_catalog_update(upd, now_ms)
+        }
+        self.maybe_reset_room_agent_dispatch(room_id)
+        self.enqueue_pending_room_webhooks()
+      }
+    } else {
+      r += 1
+    }
+  }
 }
 
 ///|
@@ -256,6 +272,16 @@ fn WorkerRuntime::apply_incoming_room_sync(
       }
     }
   } else if op == "rec_join" && self.cfg.worker_slot == b'\x00' {
+    let mut exists = false
+    for sr in self.sibling_recorders {
+      if sr.0 == peer_slot && sr.1 == room_id && sr.2 == uid {
+        exists = true
+        break
+      }
+    }
+    if !exists && self.sibling_recorders.length() < 1024 {
+      self.sibling_recorders.push((peer_slot, room_id, uid))
+    }
     let gen = json_i64_field(obj, "gen").unwrap_or(1L)
     let rec_caps : @sfu.ParticipantCapabilities = {
       can_publish_sources: [],
@@ -277,6 +303,15 @@ fn WorkerRuntime::apply_incoming_room_sync(
     }
     self.enqueue_pending_room_webhooks()
   } else if op == "rec_leave" && self.cfg.worker_slot == b'\x00' {
+    let mut k = 0
+    while k < self.sibling_recorders.length() {
+      let sr = self.sibling_recorders[k]
+      if sr.0 == peer_slot && sr.1 == room_id && sr.2 == uid {
+        ignore(self.sibling_recorders.remove(k))
+      } else {
+        k += 1
+      }
+    }
     ignore(self.rooms.remove_participant(room_id, uid, now_ms))
     if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
       self.publish_room_catalog_update(upd, now_ms)
@@ -321,7 +356,10 @@ fn WorkerRuntime::tick_sfu_recorders(
     if self.active_recorder_peers.contains(peer_id) {
       return
     }
-    let uid = if cl.subject.is_empty() { "recorder" } else { cl.subject }
+    let base_uid = if cl.subject.is_empty() { "recorder" } else { cl.subject }
+    // Namespace recorder identity per `(worker_slot, peer_idx, peer_gen)` so concurrent recorders
+    // sharing the same JWT subject never prematurely clear each other's `has_active_recorder`!
+    let uid = "__rec_\{self.cfg.worker_slot.to_int()}_\{peer_id.key.idx}_\{peer_id.key.gen}_\{base_uid}"
     self.active_recorder_peers[peer_id] = (room_id, uid)
     if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
       let rec_caps : @sfu.ParticipantCapabilities = {

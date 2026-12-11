@@ -64,6 +64,7 @@ priv struct CliOpts {
   mut hold_ms : Int32
   mut start_group : UInt64
   mut end_group : UInt64
+  mut has_end_group : Bool
   mut from_ms : Int64?
   mut timeline_track : String
   mut json_out : Bool
@@ -131,6 +132,7 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
     hold_ms: 400,
     start_group: 0UL,
     end_group: 0UL,
+    has_end_group: false,
     from_ms: None,
     timeline_track: "mediatimeline",
     json_out: false,
@@ -219,7 +221,10 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
         }
       "end-group" =>
         match parse_u64_flag(val[:]) {
-          Some(v) => opts.end_group = v
+          Some(v) => {
+            opts.end_group = v
+            opts.has_end_group = true
+          }
           None => return Err("invalid --end-group: \{val}")
         }
       "from-ms" =>
@@ -603,11 +608,13 @@ async fn run_fetch(opts : CliOpts) -> Unit {
       }
     }
   }
-  let end_delta = if opts.end_group >= eff_start_group {
+  let end_delta = if opts.has_end_group && opts.end_group >= eff_start_group {
     opts.end_group - eff_start_group + 1UL
-  } else if opts.end_group == 0UL && eff_start_group > 0UL {
+  } else if !opts.has_end_group && opts.from_ms is Some(_) {
     // Open-ended seek when --end-group was omitted alongside --from-ms.
     0UL
+  } else if opts.end_group >= eff_start_group {
+    opts.end_group - eff_start_group + 1UL
   } else {
     1UL
   }

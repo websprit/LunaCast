@@ -94,6 +94,7 @@ async fn run_replay(o : RecOpts) -> Unit {
     None
   }
 
+  let used_wire_names : Map[String, Int32] = Map([])
   for r in all_records {
     if !track_aliases.contains(r.track_key) {
       track_order.push(r.track_key)
@@ -108,9 +109,18 @@ async fn run_replay(o : RecOpts) -> Unit {
             parts: [b"vod"],
           })
       }
+      // Disambiguate colliding track names when `--ns` collapses multiple publisher namespaces.
+      let base_key = "\{format_track_key_str({ track_ns: wns, name: @utf8.encode(orig_name[:]) })}"
+      let dup_cnt = used_wire_names.get(base_key).unwrap_or(0)
+      used_wire_names[base_key] = dup_cnt + 1
+      let final_name = if dup_cnt == 0 {
+        orig_name
+      } else {
+        "\{orig_name}_\{dup_cnt + 1}"
+      }
       let wtr : @wire.FullTrackName = {
         track_ns: wns,
-        name: @utf8.encode(orig_name[:]),
+        name: @utf8.encode(final_name[:]),
       }
       wire_tracks[r.track_key] = wtr
     }
@@ -161,7 +171,7 @@ async fn run_replay(o : RecOpts) -> Unit {
     if cli.publish_track_with_props(wtr, al, dvr_props) is Some(sid) {
       pub_sids.push(sid)
     }
-    let (_, tr_name) = split_track_key(tk)
+    let tr_name = @utf8.decode(wtr.name[:]) catch { _ => "track" }
     dep_names.push(Json::string(tr_name))
     let low = tr_name.to_lower()
     let is_aud = low.contains("audio") || low.contains("mic")
@@ -261,6 +271,7 @@ async fn run_replay(o : RecOpts) -> Unit {
   for _f = 0; _f < 8; _f = _f + 1 {
     cli.pump_once(wait_ms=5)
   }
+  cli.close_graceful()
   let summary : Json = {
     "ok": Json::boolean(true),
     "replayed_objects": Json::number(replay_records.length().to_double()),

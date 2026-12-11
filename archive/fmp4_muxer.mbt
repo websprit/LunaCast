@@ -130,21 +130,23 @@ pub fn annexb_to_avcc_sample(
 
 ///|
 fn build_avcc_box(sps : BytesView, pps : BytesView) -> Bytes {
-  let profile = if sps.length() > 1 { sps[1] } else { b'\x42' }
-  let compat = if sps.length() > 2 { sps[2] } else { b'\xE0' }
-  let level = if sps.length() > 3 { sps[3] } else { b'\x1E' }
-  let body = Buffer(capacity=16 + sps.length() + pps.length())
+  let sps_len = if sps.length() > 65_535 { 65_535 } else { sps.length() }
+  let pps_len = if pps.length() > 65_535 { 65_535 } else { pps.length() }
+  let profile = if sps_len > 1 { sps[1] } else { b'\x42' }
+  let compat = if sps_len > 2 { sps[2] } else { b'\xE0' }
+  let level = if sps_len > 3 { sps[3] } else { b'\x1E' }
+  let body = Buffer(capacity=16 + sps_len + pps_len)
   body.write_byte(b'\x01') // configurationVersion
   body.write_byte(profile)
   body.write_byte(compat)
   body.write_byte(level)
   body.write_byte(b'\xFF') // lengthSizeMinusOne = 3 (4-byte NAL length)
   body.write_byte(b'\xE1') // numOfSequenceParameterSets = 1
-  put_u16_be(body, sps.length())
-  body.write_bytesview(sps)
+  put_u16_be(body, sps_len)
+  body.write_bytesview(sps[0:sps_len])
   body.write_byte(b'\x01') // numOfPictureParameterSets = 1
-  put_u16_be(body, pps.length())
-  body.write_bytesview(pps)
+  put_u16_be(body, pps_len)
+  body.write_bytesview(pps[0:pps_len])
   let out = Buffer(capacity=8 + body.length())
   write_bmff_box(out, b"avcC", body.to_bytes()[:])
   out.to_bytes()
@@ -443,9 +445,11 @@ pub fn build_cmaf_media_segment(
 }
 
 ///|
-/// Per-GOP streaming CMAF muxer that flushes on each new keyframe / GOP boundary and frees memory.
+/// Per-GOP streaming CMAF muxer that flushes on each new keyframe / GOP boundary (or when the
+/// hard per-segment sample cap is reached) and frees memory immediately.
 pub struct CmafGopMuxer {
   priv track_id : Int32
+  priv max_samples : Int32
   priv mut seq_num : UInt32
   priv mut decode_time : UInt64
   priv samples : Array[CmafSample]
@@ -453,9 +457,17 @@ pub struct CmafGopMuxer {
 }
 
 ///|
-pub fn CmafGopMuxer::new(track_id~ : Int32 = 1) -> CmafGopMuxer {
+pub fn CmafGopMuxer::new(
+  track_id~ : Int32 = 1,
+  max_samples~ : Int32 = 600,
+) -> CmafGopMuxer {
   {
     track_id,
+    max_samples: if max_samples < 1 {
+      1
+    } else {
+      max_samples
+    },
     seq_num: 1U,
     decode_time: 0UL,
     samples: [],
@@ -464,13 +476,14 @@ pub fn CmafGopMuxer::new(track_id~ : Int32 = 1) -> CmafGopMuxer {
 }
 
 ///|
-/// Push one sample; if `is_keyframe == true` and a prior GOP is buffered, flushes and returns the
-/// completed prior GOP's `moof+mdat` bytes while immediately releasing its memory.
+/// Push one sample; if `is_keyframe == true` (or buffered samples reach `max_samples`) and a
+/// prior GOP is buffered, flushes and returns the completed segment while freeing memory.
 pub fn CmafGopMuxer::push_sample(
   self : CmafGopMuxer,
   sample : CmafSample,
 ) -> Bytes? {
-  let flushed : Bytes? = if sample.is_keyframe && !self.samples.is_empty() {
+  let flushed : Bytes? = if !self.samples.is_empty() &&
+    (sample.is_keyframe || self.samples.length() >= self.max_samples) {
     self.flush_segment()
   } else {
     None
