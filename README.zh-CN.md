@@ -97,6 +97,8 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 完整 `v0.2.0` 工程架构蓝图见 [docs/architecture.zh-CN.md](./docs/architecture.zh-CN.md)。
 
+![LunaCast v0.2 全景架构图](./docs/architecture-overview.svg)
+
 ```text
 +-----------------------------------------------------------------------+
 | L5: SFU 会议业务层（活跃发言人 / Dynacast / 水注带宽分配 / 跨轨切层）   |

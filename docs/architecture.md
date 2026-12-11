@@ -1,6 +1,8 @@
-# LunaCast High-Performance Distributed Architecture Blueprint (v0.1.0)
+# LunaCast High-Performance Distributed Architecture Blueprint (v0.2.0)
 
 English | [简体中文](./architecture.zh-CN.md)
+
+![LunaCast v0.2 Panoramic Architecture](./architecture-overview.svg)
 
 > [!IMPORTANT]
 > This blueprint establishes three non-negotiable engineering principles: **Performance First, Minimal Memory Footprint, and Shortest Possible Call Path**.

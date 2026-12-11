@@ -1,6 +1,8 @@
-# LunaCast 极致性能分布式工程架构蓝图（v0.1.0）
+# LunaCast 极致性能分布式工程架构蓝图（v0.2.0）
 
 [English](./architecture.md) | 简体中文
+
+![LunaCast v0.2 全景架构图](./architecture-overview.svg)
 
 > [!IMPORTANT]
 > 本蓝图确立三条不可妥协的最高工程铁律：**性能第一、内存尽可能少用、调用链路尽可能短**。

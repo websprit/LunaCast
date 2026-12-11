@@ -97,6 +97,8 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.0` engineering blueprint.
 
+![LunaCast v0.2 Panoramic Architecture](./docs/architecture-overview.svg)
+
 ```text
 +-----------------------------------------------------------------------+
 | L5: SFU Conference Layer (ActiveSpeaker / Dynacast / BWE / Simulcast) |

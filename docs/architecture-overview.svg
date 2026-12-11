@@ -1,0 +1,521 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1040" width="1600" height="1040" role="img" aria-labelledby="title desc">
+  <title id="title">LunaCast v0.2 Panoramic Architecture</title>
+  <desc id="desc">Panoramic engineering architecture of LunaCast v0.2 showing clients and polyglot SDKs, the 6-layer Sans-I/O and multi-worker server core, 3-tier cross-region cascade, compliance recording and S3/CMAF archive, Kubernetes Helm/Grafana observability, and the 30-package 4-layer dependency DAG.</desc>
+
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .h1 { font-size: 23px; font-weight: 700; fill: #0f172a; }
+      .sub { font-size: 12.5px; fill: #475569; }
+      .sec-title { font-size: 13.5px; font-weight: 700; letter-spacing: 0.2px; }
+      .box-title { font-size: 12px; font-weight: 700; fill: #0f172a; }
+      .box-body { font-size: 10.6px; fill: #334155; }
+      .tag { font-size: 10px; font-weight: 600; }
+      .kpi-val { font-size: 11px; font-weight: 700; fill: #0f172a; }
+      .kpi-lbl { font-size: 9.5px; fill: #475569; }
+      .arrow { fill: none; stroke: #475569; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+      .arrow-blue { fill: none; stroke: #2563eb; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+      .arrow-teal { fill: none; stroke: #0d9488; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+      .arrow-amber { fill: none; stroke: #d97706; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+      .arrow-purple { fill: none; stroke: #7c3aed; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+      .arrow-dash { stroke-dasharray: 5 4; }
+    </style>
+
+    <linearGradient id="hdrGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="60%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f3460"/>
+    </linearGradient>
+
+    <filter id="shadow" x="-2%" y="-2%" width="104%" height="106%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+
+    <marker id="mk-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="mk-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="mk-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="mk-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="mk-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect class="bg" x="0" y="0" width="1600" height="1040" rx="14"/>
+
+  <!-- ==================== HEADER BANNER ==================== -->
+  <rect x="20" y="16" width="1560" height="72" rx="12" fill="url(#hdrGrad)" filter="url(#shadow)"/>
+  <text x="42" y="48" class="font" font-size="22" font-weight="700" fill="#ffffff">LunaCast v0.2 — Panoramic Architecture</text>
+  <text x="42" y="71" class="font" font-size="12.5" fill="#cbd5e1">Pure MoonBit Sans-I/O MoQ Relay &amp; SFU  ·  MOQT draft-23 · LOC-05 · MSF-02 · SFrame RFC 9605 · moq-secure-objects  ·  30 Packages (Native + Wasm-GC)</text>
+
+  <!-- Header KPI Chips -->
+  <g transform="translate(970, 29)">
+    <rect x="0" y="0" width="114" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
+    <text x="57" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#38bdf8">52.3 µs P50</text>
+    <text x="57" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">1→100 Fan-Out</text>
+
+    <rect x="122" y="0" width="114" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
+    <text x="179" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#34d399">0 Heap Allocs</text>
+    <text x="179" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">Steady-State Fwd</text>
+
+    <rect x="244" y="0" width="114" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
+    <text x="301" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#fbbf24">&lt; 60 KiB</text>
+    <text x="301" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">Live QUIC Conn</text>
+
+    <rect x="366" y="0" width="114" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
+    <text x="423" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#a78bfa">~276 KiB</text>
+    <text x="423" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">Zero-Import Wasm</text>
+
+    <rect x="488" y="0" width="106" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
+    <text x="541" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#fb7185">&lt; 20 ms</text>
+    <text x="541" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">AI Barge-In Reset</text>
+  </g>
+
+  <!-- ==================== LEFT COLUMN: CLIENTS, AI SDKs & INGEST ==================== -->
+  <rect x="20" y="104" width="326" height="712" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" filter="url(#shadow)"/>
+  <rect x="20" y="104" width="326" height="32" rx="12" fill="#ecfeff"/>
+  <rect x="20" y="124" width="326" height="12" fill="#ecfeff"/>
+  <line x1="20" y1="136" x2="346" y2="136" stroke="#a5f3fc"/>
+  <text x="36" y="125" class="font sec-title" fill="#0e7490">Clients, Polyglot SDKs &amp; Live Ingest</text>
+
+  <!-- Browser Clients -->
+  <g transform="translate(34, 150)">
+    <rect x="0" y="0" width="298" height="210" rx="9" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.2"/>
+    <text x="12" y="20" class="font box-title" fill="#0f766e">Browser Clients (web/ · wasm_sdk)</text>
+    <rect x="226" y="7" width="64" height="18" rx="9" fill="#0d9488"/>
+    <text x="258" y="19" text-anchor="middle" class="font tag" fill="#ffffff">Wasm-GC</text>
+
+    <rect x="10" y="30" width="278" height="44" rx="6" fill="#ffffff" stroke="#99f6e4"/>
+    <text x="18" y="45" class="font box-title">meeting.html + meeting.js + AudioWorklet</text>
+    <text x="18" y="59" class="font box-body">720p/1080p Simulcast · 1080p Screen · ● REC Badge</text>
+    <text x="18" y="71" class="font box-body" font-size="9.5">Barge-In Clear · e2ee-ctrl Auto Epoch Rotation</text>
+
+    <rect x="10" y="80" width="278" height="36" rx="6" fill="#ffffff" stroke="#99f6e4"/>
+    <text x="18" y="95" class="font box-title">watch.html (Zero-Transcode Live Player)</text>
+    <text x="18" y="109" class="font box-body" font-size="10">H.264/H.265 + AAC-LC (mp4a.40.2) / Opus</text>
+
+    <rect x="10" y="122" width="278" height="40" rx="6" fill="#ffffff" stroke="#99f6e4"/>
+    <text x="18" y="138" class="font box-title">lunacast_wasm.wasm (~276 KiB Zero-Import)</text>
+    <text x="18" y="153" class="font box-body">Shared MOQT/LOC/MSF · EventTimeline · SlewClock</text>
+
+    <rect x="10" y="168" width="278" height="34" rx="6" fill="#ffffff" stroke="#99f6e4"/>
+    <text x="18" y="183" class="font box-title">e2ee_crypto.js (WebCrypto Zero-Dep)</text>
+    <text x="18" y="196" class="font box-body">RFC 9605 SFrame · moq-secure-objects · LOC 0x0A</text>
+  </g>
+
+  <!-- AI Agents & Polyglot SDKs -->
+  <g transform="translate(34, 376)">
+    <rect x="0" y="0" width="298" height="206" rx="9" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
+    <text x="12" y="20" class="font box-title" fill="#6d28d9">AI Agents &amp; Polyglot SDKs</text>
+    <rect x="226" y="7" width="64" height="18" rx="9" fill="#7c3aed"/>
+    <text x="258" y="19" text-anchor="middle" class="font tag" fill="#ffffff">Stage 6</text>
+
+    <rect x="10" y="30" width="278" height="52" rx="6" fill="#ffffff" stroke="#ddd6fe"/>
+    <text x="18" y="46" class="font box-title">Python SDK (sdk/python/ · Zero-Dep asyncio)</text>
+    <text x="18" y="61" class="font box-body">Process-isolated Sidecar (lunacast-cli agent-stdio)</text>
+    <text x="18" y="74" class="font box-body">Multi-peer SFrame · VAD 0x0C · TTS Barge-In Reset</text>
+
+    <rect x="10" y="88" width="278" height="48" rx="6" fill="#ffffff" stroke="#ddd6fe"/>
+    <text x="18" y="104" class="font box-title">TypeScript SDK (sdk/ts/ · @lunacast/client)</text>
+    <text x="18" y="119" class="font box-body">Browser/Node ESM · EventTimelineClient · Full .d.ts</text>
+    <text x="18" y="131" class="font box-body">E2eeEpochCoordinator (Ratchet + External KMS/MLS)</text>
+
+    <rect x="10" y="142" width="278" height="54" rx="6" fill="#ffffff" stroke="#ddd6fe"/>
+    <text x="18" y="158" class="font box-title">Pure Sync C ABI Core (ffi/ · liblunacast_core)</text>
+    <text x="18" y="173" class="font box-body">Static (.a) + Shared (.so/.dylib) · Zero Async Runtime</text>
+    <text x="18" y="187" class="font box-body">SFrame · moq-secure-objects · LOC · MSF · Wire C API</text>
+  </g>
+
+  <!-- OBS RTMP & Native CLI -->
+  <g transform="translate(34, 598)">
+    <rect x="0" y="0" width="298" height="204" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.2"/>
+    <text x="12" y="20" class="font box-title" fill="#b45309">OBS / FFmpeg &amp; Native CLI</text>
+    <rect x="220" y="7" width="70" height="18" rx="9" fill="#d97706"/>
+    <text x="255" y="19" text-anchor="middle" class="font tag" fill="#ffffff">Stage 4/7</text>
+
+    <rect x="10" y="30" width="278" height="66" rx="6" fill="#ffffff" stroke="#fde68a"/>
+    <text x="18" y="46" class="font box-title">cmd/lunacast-rtmp-ingest + rtmp/</text>
+    <text x="18" y="61" class="font box-body">OBS Studio / FFmpeg RTMPS TLS (Fail-Closed Default)</text>
+    <text x="18" y="75" class="font box-body">Zero-Transcode H.264/H.265 + AAC-LC / Opus</text>
+    <text x="18" y="89" class="font box-body">AMF0 Depth ≤8 · Chunk ≤64KiB · Path Escape Guard</text>
+
+    <rect x="10" y="102" width="278" height="52" rx="6" fill="#ffffff" stroke="#fde68a"/>
+    <text x="18" y="118" class="font box-title">cmd/lunacast-cli (FFmpeg &amp; AI Pipe CLI)</text>
+    <text x="18" y="133" class="font box-body">publish · subscribe · fetch (--from-ms DVR) · probe</text>
+    <text x="18" y="147" class="font box-body">Len32 / Annex-B / Line Framing · SFrame E2EE Pipe</text>
+
+    <rect x="10" y="160" width="278" height="34" rx="6" fill="#ffffff" stroke="#fde68a"/>
+    <text x="18" y="175" class="font box-title">client/ (Layer-2 Native QUIC Client)</text>
+    <text x="18" y="188" class="font box-body">Decoupled from cluster/server · close_graceful()</text>
+  </g>
+
+  <!-- ==================== CENTER COLUMN: LUNACAST SERVER CORE ==================== -->
+  <rect x="386" y="104" width="808" height="712" rx="12" fill="#ffffff" stroke="#2563eb" stroke-width="1.8" filter="url(#shadow)"/>
+  <rect x="386" y="104" width="808" height="34" rx="12" fill="#eff6ff"/>
+  <rect x="386" y="126" width="808" height="12" fill="#eff6ff"/>
+  <line x1="386" y1="138" x2="1194" y2="138" stroke="#bfdbfe"/>
+  <text x="402" y="126" class="font sec-title" fill="#1d4ed8">cmd/lunacast — Unified Multi-Worker Relay &amp; SFU Core</text>
+  <rect x="814" y="111" width="368" height="20" rx="10" fill="#dbeafe" stroke="#93c5fd"/>
+  <text x="998" y="125" text-anchor="middle" class="mono" font-size="9.8" font-weight="600" fill="#1e40af">Closure Locked: {"cascade","server"} · --server-mode=sfu|relay</text>
+
+  <!-- L5: SFU Layer -->
+  <g transform="translate(402, 148)">
+    <rect x="0" y="0" width="776" height="92" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+    <text x="12" y="19" class="font box-title" fill="#1e40af">L5 · SFU Conferencing &amp; Room Governance (sfu/ — Sans-I/O · Native + Wasm-GC)</text>
+    <rect x="652" y="6" width="114" height="18" rx="9" fill="#2563eb"/>
+    <text x="709" y="18" text-anchor="middle" class="font tag" fill="#ffffff">Zero-Decrypt L5</text>
+
+    <rect x="10" y="28" width="144" height="54" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+    <text x="18" y="44" class="font box-title">ActiveSpeaker</text>
+    <text x="18" y="58" class="font box-body">RFC 6464 LLR LUT</text>
+    <text x="18" y="72" class="font box-body">Dominant Boost</text>
+
+    <rect x="162" y="28" width="144" height="54" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+    <text x="170" y="44" class="font box-title">Dynacast</text>
+    <text x="170" y="58" class="font box-body">0ms Wake · 4s Pause</text>
+    <text x="170" y="72" class="font box-body">REQUEST_UPDATE</text>
+
+    <rect x="314" y="28" width="144" height="54" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+    <text x="322" y="44" class="font box-title">BWE Allocator</text>
+    <text x="322" y="58" class="font box-body">Audio Reserve +</text>
+    <text x="322" y="72" class="font box-body">Water-Fill + SVC</text>
+
+    <rect x="466" y="28" width="144" height="54" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+    <text x="474" y="44" class="font box-title">SimulcastSwitcher</text>
+    <text x="474" y="58" class="font box-body">altGroup Overlap</text>
+    <text x="474" y="72" class="font box-body">Clean IDR Cutover</text>
+
+    <rect x="618" y="28" width="148" height="54" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+    <text x="626" y="44" class="font box-title">RoomManager</text>
+    <text x="626" y="58" class="font box-body">Auto MSF Catalog</text>
+    <text x="626" y="72" class="font box-body">REC · Kick · Mute</text>
+  </g>
+
+  <!-- L4: MoQ Relay Core -->
+  <g transform="translate(402, 250)">
+    <rect x="0" y="0" width="776" height="106" rx="8" fill="#eef2ff" stroke="#a5b4fc" stroke-width="1.2"/>
+    <text x="12" y="19" class="font box-title" fill="#3730a3">L4 · MoQ Relay Engine (relay/ — Sans-I/O · 0 Steady-State Heap Allocs)</text>
+    <rect x="644" y="6" width="122" height="18" rx="9" fill="#4f46e5"/>
+    <text x="705" y="18" text-anchor="middle" class="font tag" fill="#ffffff">Zero-Copy Fan-Out</text>
+
+    <rect x="10" y="28" width="182" height="68" rx="6" fill="#ffffff" stroke="#c7d2fe"/>
+    <text x="18" y="45" class="font box-title">RelayEngine &amp; SlotMap</text>
+    <text x="18" y="60" class="font box-body">O(1) Dense Slot Indexing</text>
+    <text x="18" y="74" class="font box-body">Upstream Deduplication</text>
+    <text x="18" y="88" class="font box-body">Atomic Track Rebinding</text>
+
+    <rect x="200" y="28" width="184" height="68" rx="6" fill="#ffffff" stroke="#c7d2fe"/>
+    <text x="208" y="45" class="font box-title">NamespaceTrie &amp; Filters</text>
+    <text x="208" y="60" class="font box-body">Prefix Discovery &amp; Auth</text>
+    <text x="208" y="74" class="font box-body">Range Filters (0x25–0x29)</text>
+    <text x="208" y="88" class="font box-body">SetID AND/OR Projection</text>
+
+    <rect x="392" y="28" width="184" height="68" rx="6" fill="#ffffff" stroke="#c7d2fe"/>
+    <text x="400" y="45" class="font box-title">TrackCache (64 MiB LRU)</text>
+    <text x="400" y="60" class="font box-body">KeyframeOnly &amp; Windowed</text>
+    <text x="400" y="74" class="font box-body">Instant Late-Join Replay</text>
+    <text x="400" y="88" class="font box-body">FETCH &amp; FILL_PARAMETERS</text>
+
+    <rect x="584" y="28" width="182" height="68" rx="6" fill="#ffffff" stroke="#c7d2fe"/>
+    <text x="592" y="45" class="font box-title">Two-Level PeerPacer</text>
+    <text x="592" y="60" class="font box-body">L1: Discardable + SVC LID/TID</text>
+    <text x="592" y="74" class="font box-body">L2: RESET_STREAM + Barge-In</text>
+    <text x="592" y="88" class="font box-body">128 KiB Cap · Audio First</text>
+  </g>
+
+  <!-- L3: Protocol & Media Semantics -->
+  <g transform="translate(402, 366)">
+    <rect x="0" y="0" width="776" height="96" rx="8" fill="#ecfeff" stroke="#67e8f9" stroke-width="1.2"/>
+    <text x="12" y="19" class="font box-title" fill="#0e7490">L3 · IETF Protocol &amp; Media Semantics (Sans-I/O Core — Shared by Native &amp; Wasm-GC)</text>
+
+    <rect x="10" y="28" width="198" height="58" rx="6" fill="#ffffff" stroke="#a5f3fc"/>
+    <text x="18" y="45" class="font box-title">moqt/wire &amp; moqt/session</text>
+    <text x="18" y="60" class="font box-body">draft-23 · vi64 · Subgroup/Fetch</text>
+    <text x="18" y="74" class="font box-body">§8.8 Token Alias · MAX_FILTER</text>
+
+    <rect x="216" y="28" width="174" height="58" rx="6" fill="#ffffff" stroke="#a5f3fc"/>
+    <text x="224" y="45" class="font box-title">loc/ (LOC draft-05)</text>
+    <text x="224" y="60" class="font box-body">#valtype LocFastMeta</text>
+    <text x="224" y="74" class="font box-body">0x0B Public · 0x0A Private</text>
+
+    <rect x="398" y="28" width="182" height="58" rx="6" fill="#ffffff" stroke="#a5f3fc"/>
+    <text x="406" y="45" class="font box-title">msf/ (MSF draft-02)</text>
+    <text x="406" y="60" class="font box-body">Catalog + Strict Validator</text>
+    <text x="406" y="74" class="font box-body">event/mediatimeline + Seek</text>
+
+    <rect x="588" y="28" width="178" height="58" rx="6" fill="#ffffff" stroke="#a5f3fc"/>
+    <text x="596" y="45" class="font box-title">sframe/ (E2EE Core)</text>
+    <text x="596" y="60" class="font box-body">RFC 9605 + 10079 (8 Suites)</text>
+    <text x="596" y="74" class="font box-body">moq-secure-objects · Epoch</text>
+  </g>
+
+  <!-- L2: Multi-Transport Ingress & Security Control Plane -->
+  <g transform="translate(402, 472)">
+    <rect x="0" y="0" width="776" height="148" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"/>
+    <text x="12" y="19" class="font box-title" fill="#1e293b">L2 · Multi-Transport Ingress, Fail-Closed Auth &amp; Server Control Plane (server/ + webtransport_h3/)</text>
+
+    <!-- Transport Row -->
+    <rect x="10" y="28" width="246" height="46" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="18" y="44" class="font box-title" fill="#0f766e">L2a · Raw QUIC (UDP :4433 / :4434)</text>
+    <text x="18" y="60" class="font box-body">ALPN moqt-23 · L3 Cluster mTLS 1.3</text>
+
+    <rect x="265" y="28" width="246" height="46" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="273" y="44" class="font box-title" fill="#1d4ed8">L2b · WebTransport / H3 (UDP :4433)</text>
+    <text x="273" y="60" class="font box-body">draft-17 Credits · Origin · --wt-max-sessions</text>
+
+    <rect x="520" y="28" width="246" height="46" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="528" y="44" class="font box-title" fill="#6d28d9">L2c · WebSocket QMUX-v1 (TCP :8443)</text>
+    <text x="528" y="60" class="font box-body">Native TLS Hot-Reload · Firewall Fallback</text>
+
+    <!-- Control & Security Row -->
+    <rect x="10" y="82" width="246" height="56" rx="6" fill="#fef2f2" stroke="#fca5a5"/>
+    <text x="18" y="98" class="font box-title" fill="#991b1b">Fail-Closed JWT Auth (auth.mbt)</text>
+    <text x="18" y="113" class="font box-body">HS256 / EdDSA · Segment-Wise Prefix</text>
+    <text x="18" y="127" class="font box-body">e2ee-ctrl Admin Guard · Room Revoke</text>
+
+    <rect x="265" y="82" width="246" height="56" rx="6" fill="#fff7ed" stroke="#fdba74"/>
+    <text x="273" y="98" class="font box-title" fill="#9a3412">Admin HTTP (127.0.0.1:8080)</text>
+    <text x="273" y="113" class="font box-body">/metrics (Plan B L2) · /livez · /readyz</text>
+    <text x="273" y="127" class="font box-body">/drain · /rooms/* · 429 Quota &amp; [AUDIT]</text>
+
+    <rect x="520" y="82" width="246" height="56" rx="6" fill="#f5f3ff" stroke="#c4b5fd"/>
+    <text x="528" y="98" class="font box-title" fill="#5b21b6">Webhooks &amp; agent.dispatch</text>
+    <text x="528" y="113" class="font box-body">HMAC-SHA256 · RFC 6890 Binary SSRF</text>
+    <text x="528" y="127" class="font box-body">Auto-Dispatch · Kick PCS Rotation Hint</text>
+  </g>
+
+  <!-- L1/L0: Multi-Worker Runtime, CID/eBPF & L2 Cascade -->
+  <g transform="translate(402, 630)">
+    <rect x="0" y="0" width="776" height="172" rx="8" fill="#f1f5f9" stroke="#64748b" stroke-width="1.3"/>
+    <text x="12" y="19" class="font box-title" fill="#0f172a">L1 / L0 · Multi-Worker Zero-TOCTOU Runtime, Kernel eBPF Steering &amp; L2 Cascade (driver/ · cid/ · cascade/ · bpf/)</text>
+
+    <!-- Supervisor + Dispatch row -->
+    <rect x="10" y="28" width="240" height="54" rx="6" fill="#ffffff" stroke="#94a3b8"/>
+    <text x="18" y="44" class="font box-title">Supervisor &amp; Secret Isolation</text>
+    <text x="18" y="59" class="font box-body">inherit_env=false · One-Shot stdin Pipe</text>
+    <text x="18" y="73" class="font box-body">KDF Subkeys · SIGTERM GOAWAY Drain</text>
+
+    <rect x="260" y="28" width="506" height="54" rx="6" fill="#ecfdf5" stroke="#6ee7b7"/>
+    <text x="270" y="44" class="font box-title" fill="#065f46">Single-Port L1 CID Steering (bpf/cid_reuseport.c  OR  --dispatch=pure)</text>
+    <text x="270" y="59" class="font box-body">8-Byte Encrypted Two-Level Routing CID (SplitMix64 · node_id + worker_slot + 32b Nonce)</text>
+    <text x="270" y="73" class="font box-body">Zero-Conntrack UDP · NAT / 4G→Wi-Fi Port Migration Survival · SIGKILL Worker Self-Healing</text>
+
+    <!-- Workers + L2 Loopback Bus -->
+    <rect x="10" y="92" width="240" height="68" rx="6" fill="#ffffff" stroke="#3b82f6" stroke-width="1.4"/>
+    <text x="18" y="108" class="font box-title" fill="#1d4ed8">Worker 0 (Authoritative Slot 0)</text>
+    <text x="18" y="123" class="font box-body">moonquic + moontls (ChaCha20 Prio)</text>
+    <text x="18" y="137" class="font box-body">Room Catalogs · ClusterDir Sync</text>
+    <text x="18" y="151" class="font box-body">Plan B Whole-Node /metrics Host</text>
+
+    <rect x="298" y="102" width="180" height="48" rx="6" fill="#dbeafe" stroke="#60a5fa"/>
+    <text x="388" y="120" text-anchor="middle" class="font box-title" fill="#1e40af">L2 Loopback TCP Bus</text>
+    <text x="388" y="135" text-anchor="middle" class="font box-body">32B HMAC Frame · Media Fanout</text>
+    <text x="388" y="146" text-anchor="middle" class="font box-body" font-size="9.5">Room Sync · 312B Metrics Snap</text>
+
+    <rect x="526" y="92" width="240" height="68" rx="6" fill="#ffffff" stroke="#64748b" stroke-width="1.2"/>
+    <text x="534" y="108" class="font box-title">Workers 1 .. N-1 (Media Pool)</text>
+    <text x="534" y="123" class="font box-body">Independent QUIC / WT / WS Stacks</text>
+    <text x="534" y="137" class="font box-body">HRW Rendezvous L3 Pull Election</text>
+    <text x="534" y="151" class="font box-body">Push Metrics &amp; rec_join to Slot 0</text>
+
+    <!-- Bidirectional arrows on L2 Bus -->
+    <line x1="250" y1="126" x2="296" y2="126" class="arrow-blue" marker-start="url(#mk-blue)" marker-end="url(#mk-blue)"/>
+    <line x1="478" y1="126" x2="524" y2="126" class="arrow-blue" marker-start="url(#mk-blue)" marker-end="url(#mk-blue)"/>
+  </g>
+
+  <!-- ==================== RIGHT COLUMN: CLUSTER, RECORDING & K8S OPS ==================== -->
+  <rect x="1234" y="104" width="346" height="712" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" filter="url(#shadow)"/>
+  <rect x="1234" y="104" width="346" height="32" rx="12" fill="#fef3c7"/>
+  <rect x="1234" y="124" width="346" height="12" fill="#fef3c7"/>
+  <line x1="1234" y1="136" x2="1580" y2="136" stroke="#fde68a"/>
+  <text x="1250" y="125" class="font sec-title" fill="#92400e">Scale-Out Cluster, Archive &amp; K8s Ops</text>
+
+  <!-- 3-Tier Cross-Region Cascade -->
+  <g transform="translate(1248, 150)">
+    <rect x="0" y="0" width="318" height="214" rx="9" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+    <text x="12" y="20" class="font box-title" fill="#1d4ed8">3-Tier Tree Cascade &amp; Directory</text>
+    <rect x="234" y="7" width="74" height="18" rx="9" fill="#2563eb"/>
+    <text x="271" y="19" text-anchor="middle" class="font tag" fill="#ffffff">Stage 2/8</text>
+
+    <!-- Origin -> Mid -> Edge Mini Diagram -->
+    <rect x="10" y="32" width="84" height="36" rx="6" fill="#ffffff" stroke="#60a5fa"/>
+    <text x="52" y="48" text-anchor="middle" class="font box-title">Origin</text>
+    <text x="52" y="61" text-anchor="middle" class="font box-body" font-size="9.5">hop=0 · [1]</text>
+
+    <rect x="116" y="32" width="86" height="36" rx="6" fill="#dbeafe" stroke="#2563eb"/>
+    <text x="159" y="48" text-anchor="middle" class="font box-title" fill="#1e40af">Mid-Tier</text>
+    <text x="159" y="61" text-anchor="middle" class="font box-body" font-size="9.5">hop=1 · [1,2]</text>
+
+    <rect x="224" y="32" width="84" height="36" rx="6" fill="#ffffff" stroke="#60a5fa"/>
+    <text x="266" y="48" text-anchor="middle" class="font box-title">Edge</text>
+    <text x="266" y="61" text-anchor="middle" class="font box-body" font-size="9.5">L3 mTLS Pull</text>
+
+    <line x1="94" y1="50" x2="114" y2="50" class="arrow-blue" marker-end="url(#mk-blue)"/>
+    <line x1="202" y1="50" x2="222" y2="50" class="arrow-blue" marker-end="url(#mk-blue)"/>
+
+    <rect x="10" y="78" width="298" height="60" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+    <text x="18" y="94" class="font box-title">server/cascade_tree.mbt + l3_mesh.mbt</text>
+    <text x="18" y="109" class="font box-body">Prefix Aggregation · hop_path Anti-Loop · Cost Rank</text>
+    <text x="18" y="124" class="font box-body">Token Bucket + Holddown · Instant Drain Withdraw</text>
+
+    <rect x="10" y="144" width="298" height="60" rx="6" fill="#ffffff" stroke="#bfdbfe"/>
+    <text x="18" y="160" class="font box-title">cluster/ ClusterDirectory (4 Adapters)</text>
+    <text x="18" y="175" class="font box-body">etcd · Redis · StaticGossip (HMAC) · Standalone</text>
+    <text x="18" y="190" class="font box-body">LO/LS v2 · node_epoch Fencing · Room Kick/Mute</text>
+  </g>
+
+  <!-- Compliance Recorder, CMAF & S3 -->
+  <g transform="translate(1248, 380)">
+    <rect x="0" y="0" width="318" height="200" rx="9" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.2"/>
+    <text x="12" y="20" class="font box-title" fill="#b91c1c">Compliance Archive, CMAF &amp; DVR</text>
+    <rect x="234" y="7" width="74" height="18" rx="9" fill="#dc2626"/>
+    <text x="271" y="19" text-anchor="middle" class="font tag" fill="#ffffff">Stage 7</text>
+
+    <rect x="10" y="30" width="298" height="52" rx="6" fill="#ffffff" stroke="#fecaca"/>
+    <text x="18" y="46" class="font box-title">cmd/lunacast-recorder (record / replay)</text>
+    <text x="18" y="61" class="font box-body">recorder:true JWT → SFU has_active_recorder</text>
+    <text x="18" y="75" class="font box-body">Triggers Room MSF ● REC · VOD FETCH &amp; --from-ms</text>
+
+    <rect x="10" y="88" width="298" height="48" rx="6" fill="#ffffff" stroke="#fecaca"/>
+    <text x="18" y="104" class="font box-title">archive/ (.moqa + CMAF ISO BMFF)</text>
+    <text x="18" y="119" class="font box-body">Lossless .moqa (0600) + Incremental mediatimeline</text>
+    <text x="18" y="131" class="font box-body">Per-GOP ftyp+moov / moof+mdat (H.264 &amp; Opus)</text>
+
+    <rect x="10" y="142" width="298" height="48" rx="6" fill="#ffffff" stroke="#fecaca"/>
+    <text x="18" y="158" class="font box-title">S3 SigV4 Streaming Multipart (s3_upload.mbt)</text>
+    <text x="18" y="173" class="font box-body">Post-DNS + 16B IPv6 RFC 6890 SSRF Guard</text>
+    <text x="18" y="185" class="font box-body">5 MiB Parts · errdefer AbortMultipartUpload</text>
+  </g>
+
+  <!-- Enterprise K8s Ops & Observability -->
+  <g transform="translate(1248, 596)">
+    <rect x="0" y="0" width="318" height="206" rx="9" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2"/>
+    <text x="12" y="20" class="font box-title" fill="#047857">Enterprise K8s Ops &amp; Observability</text>
+    <rect x="234" y="7" width="74" height="18" rx="9" fill="#059669"/>
+    <text x="271" y="19" text-anchor="middle" class="font tag" fill="#ffffff">Stage 8</text>
+
+    <rect x="10" y="30" width="298" height="56" rx="6" fill="#ffffff" stroke="#a7f3d0"/>
+    <text x="18" y="46" class="font box-title">Helm Chart (deploy/helm/lunacast/)</text>
+    <text x="18" y="61" class="font box-body">DaemonSet / StatefulSet · hostNetwork: true</text>
+    <text x="18" y="76" class="font box-body">No limits.cpu · readOnlyRootFS · Recorder/RTMP</text>
+
+    <rect x="10" y="92" width="298" height="52" rx="6" fill="#ffffff" stroke="#a7f3d0"/>
+    <text x="18" y="108" class="font box-title">Grafana + Prometheus Operator (deploy/)</text>
+    <text x="18" y="123" class="font box-body">lunacast-overview.json (22 Metrics · P50/P95/P99)</text>
+    <text x="18" y="137" class="font box-body">ServiceMonitor (Bearer) + 5 PrometheusRule Alerts</text>
+
+    <rect x="10" y="150" width="298" height="46" rx="6" fill="#ffffff" stroke="#a7f3d0"/>
+    <text x="18" y="166" class="font box-title">Chaos &amp; CI Gates (bench_chaos_k8s.sh)</text>
+    <text x="18" y="181" class="font box-body">Mid SIGKILL · udp_netem_proxy E2EE · Tenant Iso</text>
+    <text x="18" y="193" class="font box-body">check_deploy_manifests + check_protocol_matrix</text>
+  </g>
+
+  <!-- ==================== INTER-COLUMN FLOW ARROWS ==================== -->
+  <!-- Browser <-> Server L2b/L2c -->
+  <path d="M 346 250 L 366 250 L 366 510 L 384 510" class="arrow-teal" marker-start="url(#mk-teal)" marker-end="url(#mk-teal)"/>
+  <rect x="348" y="346" width="36" height="36" rx="5" fill="#f0fdfa" stroke="#5eead4"/>
+  <text x="366" y="361" text-anchor="middle" class="font" font-size="8.5" font-weight="700" fill="#0f766e">WT /</text>
+  <text x="366" y="373" text-anchor="middle" class="font" font-size="8.5" font-weight="700" fill="#0f766e">WSS</text>
+
+  <!-- AI Agents <-> Server L2a -->
+  <path d="M 346 474 L 384 474" class="arrow-purple" marker-start="url(#mk-purple)" marker-end="url(#mk-purple)"/>
+
+  <!-- OBS RTMP / CLI -> Server L2a -->
+  <path d="M 346 690 L 366 690 L 366 544 L 384 544" class="arrow-amber" marker-end="url(#mk-amber)"/>
+  <rect x="348" y="606" width="36" height="34" rx="5" fill="#fffbeb" stroke="#fcd34d"/>
+  <text x="366" y="620" text-anchor="middle" class="font" font-size="8.5" font-weight="700" fill="#b45309">MOQT</text>
+  <text x="366" y="632" text-anchor="middle" class="font" font-size="8.5" font-weight="700" fill="#b45309">QUIC</text>
+
+  <!-- Server <-> 3-Tier Cluster Cascade -->
+  <path d="M 1194 260 L 1232 260" class="arrow-blue" marker-start="url(#mk-blue)" marker-end="url(#mk-blue)"/>
+  <rect x="1196" y="232" width="36" height="22" rx="4" fill="#eff6ff" stroke="#93c5fd"/>
+  <text x="1214" y="246" text-anchor="middle" class="font" font-size="8.5" font-weight="700" fill="#1d4ed8">mTLS</text>
+
+  <!-- Server <-> Compliance Recorder -->
+  <path d="M 1194 480 L 1232 480" class="arrow" marker-start="url(#mk-slate)" marker-end="url(#mk-slate)"/>
+  <rect x="1196" y="452" width="36" height="22" rx="4" fill="#fef2f2" stroke="#fca5a5"/>
+  <text x="1214" y="466" text-anchor="middle" class="font" font-size="8.5" font-weight="700" fill="#b91c1c">REC</text>
+
+  <!-- Server Admin /metrics -> K8s Ops / Prometheus -->
+  <path d="M 1194 696 L 1232 696" class="arrow arrow-dash" marker-end="url(#mk-slate)"/>
+  <rect x="1194" y="668" width="40" height="22" rx="4" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="1214" y="682" text-anchor="middle" class="font" font-size="8.2" font-weight="700" fill="#047857">Metrics</text>
+
+  <!-- ==================== BOTTOM STRIP: 30-PACKAGE 4-LAYER STRICT DAG ==================== -->
+  <rect x="20" y="832" width="1560" height="190" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" filter="url(#shadow)"/>
+  <rect x="20" y="832" width="1560" height="30" rx="12" fill="#f1f5f9"/>
+  <rect x="20" y="850" width="1560" height="12" fill="#f1f5f9"/>
+  <line x1="20" y1="862" x2="1580" y2="862" stroke="#cbd5e1"/>
+  <text x="36" y="852" class="font sec-title" fill="#0f172a">Machine-Checked 30-Package 4-Layer DAG &amp; 5-Way Binary Closure Isolation (scripts/check_package_boundaries.py)</text>
+
+  <!-- Verification Badges Right -->
+  <g transform="translate(1070, 837)">
+    <rect x="0" y="0" width="120" height="20" rx="10" fill="#dcfce7" stroke="#86efac"/>
+    <text x="60" y="13.5" text-anchor="middle" class="font tag" fill="#166534">157/157 Wasm-GC</text>
+    <rect x="126" y="0" width="116" height="20" rx="10" fill="#dcfce7" stroke="#86efac"/>
+    <text x="184" y="13.5" text-anchor="middle" class="font tag" fill="#166534">259/259 Native</text>
+    <rect x="248" y="0" width="124" height="20" rx="10" fill="#dbeafe" stroke="#93c5fd"/>
+    <text x="310" y="13.5" text-anchor="middle" class="font tag" fill="#1e40af">63 Matrix Tests</text>
+    <rect x="378" y="0" width="118" height="20" rx="10" fill="#f3e8ff" stroke="#d8b4fe"/>
+    <text x="437" y="13.5" text-anchor="middle" class="font tag" fill="#6b21a8">All .mbt ≤ 1000L</text>
+  </g>
+
+  <!-- 4 DAG Layer Cards -->
+  <g transform="translate(36, 874)">
+    <!-- Layer 1 -->
+    <rect x="0" y="0" width="406" height="134" rx="8" fill="#ecfeff" stroke="#67e8f9" stroke-width="1.2"/>
+    <text x="12" y="20" class="font box-title" fill="#0e7490">Layer 1 · Sans-I/O Cross-Target Core (11 Packages)</text>
+    <text x="12" y="36" class="font box-body">Targets: Native + Wasm-GC · Zero socket / fs / async deps</text>
+    <text x="12" y="56" class="mono" font-size="10.4" fill="#0f172a">.  ·  cid/  ·  webtransport_h3/  ·  moqt/wire/</text>
+    <text x="12" y="74" class="mono" font-size="10.4" fill="#0f172a">moqt/session/  ·  loc/  ·  msf/  ·  sframe/</text>
+    <text x="12" y="92" class="mono" font-size="10.4" fill="#0f172a">relay/  ·  sfu/  ·  wasm_sdk/</text>
+    <text x="12" y="118" class="font" font-size="10" fill="#0f766e">Invariant: sframe/ has 0 local deps; 100% shared protocol kernel</text>
+
+    <!-- Arrow L1 -> L2 -->
+    <line x1="406" y1="67" x2="430" y2="67" class="arrow" marker-end="url(#mk-slate)"/>
+
+    <!-- Layer 2 -->
+    <rect x="432" y="0" width="366" height="134" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+    <text x="444" y="20" class="font box-title" fill="#1d4ed8">Layer 2 · Native Runtime &amp; Protocol Libs (7)</text>
+    <text x="444" y="36" class="font box-body">Targets: Native only · Clean vertical separation</text>
+    <text x="444" y="58" class="mono" font-size="10.2" fill="#0f172a">Server: driver/ · cluster/ · cascade/ · server/</text>
+    <text x="444" y="80" class="mono" font-size="10.2" fill="#0f172a">Edge/Client: client/ · archive/ · rtmp/</text>
+    <text x="444" y="102" class="font" font-size="10" fill="#1e40af">Invariant: server/ never imports client/archive/rtmp/ffi;</text>
+    <text x="444" y="118" class="font" font-size="10" fill="#1e40af">client/ never imports cluster/ or server/</text>
+
+    <!-- Arrow L2 -> L3 -->
+    <line x1="798" y1="67" x2="822" y2="67" class="arrow" marker-end="url(#mk-slate)"/>
+
+    <!-- Layer 3 -->
+    <rect x="824" y="0" width="388" height="134" rx="8" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
+    <text x="836" y="20" class="font box-title" fill="#6d28d9">Layer 3 · 5 Isolated Production Artifacts</text>
+    <text x="836" y="36" class="font box-body">Zero cross-binary dependency leakage</text>
+    <text x="836" y="56" class="mono" font-size="9.9" fill="#0f172a">cmd/lunacast/              → {"cascade","server"}</text>
+    <text x="836" y="73" class="mono" font-size="9.9" fill="#0f172a">cmd/lunacast-cli/          → client + loc/msf/sframe</text>
+    <text x="836" y="90" class="mono" font-size="9.9" fill="#0f172a">cmd/lunacast-recorder/     → archive + client</text>
+    <text x="836" y="107" class="mono" font-size="9.9" fill="#0f172a">cmd/lunacast-rtmp-ingest/  → rtmp + client</text>
+    <text x="836" y="124" class="mono" font-size="9.9" fill="#0f172a">ffi/ (sync C ABI core)     → Layer 1 only (0 async)</text>
+
+    <!-- Arrow L3 -> L4 (dashed test boundary) -->
+    <line x1="1212" y1="67" x2="1236" y2="67" class="arrow arrow-dash" marker-end="url(#mk-slate)"/>
+
+    <!-- Layer 4 -->
+    <rect x="1238" y="0" width="290" height="134" rx="8" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.2"/>
+    <text x="1250" y="20" class="font box-title" fill="#b45309">Layer 4 · Test, Bench &amp; eBPF (7)</text>
+    <text x="1250" y="36" class="font box-body">Forbidden from all production closures</text>
+    <text x="1250" y="58" class="mono" font-size="10.3" fill="#0f172a">testkit/ (test-only harness)</text>
+    <text x="1250" y="76" class="mono" font-size="10.3" fill="#0f172a">bench/{phase1,phase2,phase4,</text>
+    <text x="1250" y="92" class="mono" font-size="10.3" fill="#0f172a">  wt_echo,lunacast,udp_netem}</text>
+    <text x="1250" y="114" class="mono" font-size="10.3" fill="#0f172a">bpf/{cid_reuseport,attach_check}</text>
+  </g>
+</svg>
