@@ -269,30 +269,38 @@ LunaCast/
 │   ├── ebpf_attach_check.c           # Linux libbpf ELF/BTF schema & live SO_ATTACH_REUSEPORT_EBPF verifier
 │   └── Makefile
 ├── deploy/                           # Done: Production deployment manifests (verified by scripts/check_deploy_manifests.py)
-│   ├── k8s/                          # hostNetwork + PDB + Graceful Drain manifests
+│   ├── helm/lunacast/                # Standard Helm Chart (DaemonSet/StatefulSet, SFU/Relay, Recorder, RTMP Ingest, Monitoring)
+│   ├── grafana/                      # Ready-to-import Grafana Dashboard (lunacast-overview.json, 22 Prometheus metrics)
+│   ├── k8s/                          # hostNetwork + PDB + Graceful Drain manifests + monitoring/{servicemonitor,prometheusrule}.yaml
 │   ├── systemd/                      # Linux bare-metal / VM units and sysctl UDP tuning
 │   └── windows/                      # Post-MVP extension slot: Windows Server service templates
 ├── cid/                              # Done: Private two-level 8B routing CID codec (32-bit Nonce, v1/v2 0-RTT, Native + Wasm)
-├── webtransport_h3/                  # Done: L2b WebTransport over HTTP/3 (draft-17 + Chrome compat, Native + Wasm)
-├── moqt/                             # Done: L3 draft-23 Sans-I/O core (vi64, pre-SETUP buffer, Native + Wasm)
-│   ├── wire/                         # Control messages / Message Parameters / Subgroup + Fetch readers / datagrams
+├── webtransport_h3/                  # Done: L2b WebTransport over HTTP/3 (draft-17 + dynamic flow-control credits, Native + Wasm)
+├── moqt/                             # Done: L3 draft-23 Sans-I/O core (vi64, Range Filters 0x25-0x29, pre-SETUP buffer, Native + Wasm)
+│   ├── wire/                         # Control messages / Range Filters / Subgroup + Fetch readers / datagrams
 │   └── session/                      # Control, request and data stream state machine, TrackAlias, bounded buffers
-├── loc/                              # Done: L4.5 draft-ietf-moq-loc-05 #valtype LocFastMeta (Native + Wasm)
-├── msf/                              # Done: L4.5 draft-ietf-moq-msf-02 catalog + room aggregation (Native + Wasm)
-├── sframe/                           # Done: L4.5 RFC 9605 + RFC 10079 SFrame E2EE codec, HKDF & anti-replay (Native + Wasm)
-├── relay/                            # Done: L4 SlotMap / NamespaceTrie / TrackCache / PeerPacer / RelayEngine (Native + Wasm)
+├── loc/                              # Done: L4.5 draft-ietf-moq-loc-05 #valtype LocFastMeta + Private Properties 0x0A (Native + Wasm)
+├── msf/                              # Done: L4.5 draft-ietf-moq-msf-02 catalog, validator, event/mediatimeline & aggregation (Native + Wasm)
+├── sframe/                           # Done: L4.5 RFC 9605 + RFC 10079 SFrame & moq-secure-objects E2EE codec (Native + Wasm)
+├── relay/                            # Done: L4 SlotMap / NamespaceTrie / TrackCache / PeerPacer (SVC LID+TID) / Range Filters / RelayEngine (Native + Wasm)
 ├── driver/                           # Done: L0 Decoupled RX/TX UDP driver, mTLS 1.3, 16B HMAC proxy envelope, strict CSPRNG, P-256 certs
 ├── cluster/                          # Done: Seam 5 ClusterDirectory (etcd / redis / gossip / standalone + LO/LS + HopPath + Epoch Fencing)
-├── client/                           # Done: Layer 2 production Native QUIC/MOQT client + Len32/AnnexB/Line framing + SFrame adapter
+├── client/                           # Done: Layer 2 production Native QUIC/MOQT client + Len32/AnnexB/Line framing + SFrame + Barge-In Reset
+├── archive/                          # Done: Layer 2 lossless .moqa archiver, ISO BMFF CMAF fMP4 muxer & post-DNS/IPv6 SSRF-hardened S3 SigV4
+├── rtmp/                             # Done: Layer 2 pure MoonBit RTMP 1.0 / Enhanced RTMP chunk stream, AMF0 & FLV H.264/H.265/AAC-LC/Opus demuxer
+├── ffi/                              # Done: Pure synchronous C ABI core (`liblunacast_core.{a,so,dylib}`, zero async runtime deps)
+├── sdk/                              # Done: Polyglot SDKs (`sdk/python/` asyncio sidecar + ctypes; `sdk/ts/` `@lunacast/client`)
 ├── cascade/                          # Done: L2 32B Loopback TCP + pure CID router + L3 Raw QUIC mTLS cascade
-├── server/                           # Done: Dual-stack ActivePeerConn, JWT AuthVerifier, WebSocket QMUX-v1, DX/Room HTTP + Webhooks, L2/L3 failover, Supervisor
+├── server/                           # Done: Dual-stack ActivePeerConn, JWT AuthVerifier (`e2ee-ctrl` admin guard), WS QMUX-v1, Room/Agent Dispatch, 3-tier `cascade_tree`, Supervisor
 ├── testkit/                          # Done: Thin test harness over `client/` (isolated from production closure)
 ├── sfu/                              # Done: L5 Sans-I/O ActiveSpeaker / Dynacast / Allocator / SimulcastSwitcher / RoomManager (Native + Wasm)
-├── wasm_sdk/                         # Done: Cross-target Wasm-GC foreign_library SDK (LunaClient + SlewClock -> web/lunacast_wasm.wasm)
+├── wasm_sdk/                         # Done: Cross-target Wasm-GC foreign_library SDK (LunaClient + EventTimeline + Barge-In -> web/lunacast_wasm.wasm)
 ├── cmd/
-│   ├── lunacast/                     # Done: Unified single binary (--role=worker|router|standalone, --server-mode=sfu|relay, 'lunacast token')
-│   └── lunacast-cli/                 # Done: Production MOQT pipeline CLI (publish / subscribe / fetch / probe for FFmpeg & AI pipes)
-├── examples/                         # Done: Runnable E2E scripts (single-node JWT, 4-worker cluster, Simulcast, LAN HTTPS meeting)
+│   ├── lunacast/                     # Done: Core server binary (--role=worker|router|standalone, --server-mode=sfu|relay, 'lunacast token')
+│   ├── lunacast-cli/                 # Done: Production MOQT pipeline CLI (publish / subscribe / fetch --from-ms / probe / agent-stdio)
+│   ├── lunacast-recorder/            # Done: Compliance recorder (.moqa/CMAF/S3/0600) & VOD/DVR replay binary
+│   └── lunacast-rtmp-ingest/         # Done: Zero-transcode OBS RTMP/RTMPS -> MOQT ingest gateway
+├── examples/                         # Done: Runnable E2E scripts (01 JWT room .. 05 AI Voice Agent .. 06 OBS RTMP + Recorder DVR)
 ├── bench/
 │   ├── phase1_probe/                 # Done: Phase 1 transport & crypto throughput probe
 │   ├── phase2_udp_bench/             # Done: Phase 2 single-core / 2-proc UDP throughput benchmark
@@ -301,10 +309,11 @@ LunaCast/
 │   ├── lunacast_bench/               # Done: Automated multi-connection port-migration, live QUIC RSS & netem load bot
 │   └── udp_netem_proxy/              # Done: Rootless deterministic UDP packet loss/RTT/jitter/reorder proxy
 ├── scripts/
-│   ├── check_package_boundaries.py   # Machine-checked package DAG & Sans-I/O / testkit boundary guard
-│   ├── check_deploy_manifests.py     # Machine-checked K8s / systemd / Windows CLI & env contract verifier
+│   ├── check_package_boundaries.py   # Machine-checked 30-package DAG & 5-way binary closure / Sans-I/O boundary guard
+│   ├── check_deploy_manifests.py     # Machine-checked K8s / Helm / Grafana / Alerts / systemd / Windows contract verifier
 │   ├── check_protocol_matrix.py      # Machine-checked protocol matrix & regex-bound test verifier
 │   ├── build_web_wasm.sh             # Builds zero-import Wasm-GC SDK -> web/lunacast_wasm.wasm
+│   ├── build_ffi.sh                  # Builds static & shared `liblunacast_core` + runs C ABI smoke tests
 │   ├── e2e_chrome_webtransport.py    # Zero-dep CDP pipe driver for headless Chrome WebTransport + MOQT-23 E2E
 │   ├── e2e_chrome_meeting.py         # Multi-party LAN HTTPS Chrome meeting E2E (WT <-> WSS, screen share, TLS hot-reload)
 │   ├── interop_phase2_chrome.sh      # Reproducible headless Chrome WebTransport + MOQT-23 + DRAIN/GOAWAY suite
@@ -312,8 +321,9 @@ LunaCast/
 │   ├── bench_phase4_relay.sh         # Reproducible Phase 4 1-to-100 latency, OS RSS, and zero-leak soak harness
 │   ├── bench_phase5_cluster.sh       # Reproducible Phase 5 4-Worker SIGKILL + port migration + 100-conn live QUIC RSS harness
 │   ├── bench_netem_matrix.sh         # Reproducible weak-network impairment matrix (loss/RTT/reorder x SFrame OFF/ON)
+│   ├── bench_chaos_k8s.sh            # Stage 8 4-scenario chaos & soak suite (3-tier SIGKILL, netem E2EE soak, isolation, Helm/K8s)
 │   └── interop_phase5_imquic.sh      # Reproducible cross-stack MOQT draft-23 interop suite against meetecho/imquic
-└── web/                              # Done: Zero-bundler meeting.html + AudioWorklet + index.html (web/lunacast_wasm.wasm)
+└── web/                              # Done: Zero-bundler meeting.html (REC + E2EE) + watch.html (AAC-LC/Opus) + AudioWorklet + lunacast_wasm.wasm
 ```
 
 ---

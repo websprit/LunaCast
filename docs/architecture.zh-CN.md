@@ -269,30 +269,38 @@ LunaCast/
 │   ├── ebpf_attach_check.c           # Linux libbpf ELF/BTF 结构与真实 SO_ATTACH_REUSEPORT_EBPF 挂载验证器
 │   └── Makefile
 ├── deploy/                           # 已完成：生产部署编排清单（由 scripts/check_deploy_manifests.py 机器校验）
-│   ├── k8s/                          # hostNetwork + PDB + Graceful Drain 清单
+│   ├── helm/lunacast/                # 标准 Helm Chart（DaemonSet/StatefulSet、SFU/Relay、Recorder、RTMP Ingest、监控）
+│   ├── grafana/                      # 开箱即用 Grafana Dashboard（lunacast-overview.json，覆盖 22 组 Prometheus 指标）
+│   ├── k8s/                          # hostNetwork + PDB + Graceful Drain 清单与 monitoring/{servicemonitor,prometheusrule}.yaml
 │   ├── systemd/                      # Linux 实体机 / VM 模板与内核 UDP 调优脚本
 │   └── windows/                      # MVP 后扩展槽位：Windows Server 服务模板
 ├── cid/                              # 已完成：私有两级 8B 路由 CID 编解码（32-bit Nonce、v1/v2 0-RTT、Native + Wasm）
-├── webtransport_h3/                  # 已完成：L2b WebTransport over HTTP/3（draft-17 + Chrome 兼容、Native + Wasm）
-├── moqt/                             # 已完成：L3 draft-23 Sans-I/O 核（vi64、预 SETUP 缓冲、Native + Wasm）
-│   ├── wire/                         # 控制消息 / Message Parameters / Subgroup + Fetch 读取器 / Datagram
+├── webtransport_h3/                  # 已完成：L2b WebTransport over HTTP/3（draft-17 + 动态流控信用、Native + Wasm）
+├── moqt/                             # 已完成：L3 draft-23 Sans-I/O 核（vi64、Range Filters 0x25-0x29、预 SETUP 缓冲、Native + Wasm）
+│   ├── wire/                         # 控制消息 / Range Filters / Subgroup + Fetch 读取器 / Datagram
 │   └── session/                      # 控制流、请求流与数据流状态机、TrackAlias、有界缓冲
-├── loc/                              # 已完成：L4.5 draft-ietf-moq-loc-05 #valtype LocFastMeta (Native + Wasm)
-├── msf/                              # 已完成：L4.5 draft-ietf-moq-msf-02 目录与房间聚合 (Native + Wasm)
-├── sframe/                           # 已完成：L4.5 RFC 9605 + RFC 10079 SFrame E2EE 编解码、HKDF 与防重放 (Native + Wasm)
-├── relay/                            # 已完成：L4 SlotMap / NamespaceTrie / TrackCache / PeerPacer / RelayEngine (Native + Wasm)
+├── loc/                              # 已完成：L4.5 draft-ietf-moq-loc-05 #valtype LocFastMeta 与 Private Properties 0x0A (Native + Wasm)
+├── msf/                              # 已完成：L4.5 draft-ietf-moq-msf-02 目录、校验器、event/mediatimeline 与房间聚合 (Native + Wasm)
+├── sframe/                           # 已完成：L4.5 RFC 9605 + RFC 10079 SFrame 与 moq-secure-objects E2EE 编解码 (Native + Wasm)
+├── relay/                            # 已完成：L4 SlotMap / NamespaceTrie / TrackCache / PeerPacer (SVC LID+TID) / Range Filters / RelayEngine (Native + Wasm)
 ├── driver/                           # 已完成：L0 读写分离 UDP 驱动、双向 mTLS 1.3、16B HMAC 代理信封、严格 CSPRNG、P-256 短期证书
 ├── cluster/                          # 已完成：Seam 5 ClusterDirectory (etcd / redis / gossip / standalone + LO/LS + HopPath + Epoch Fencing)
-├── client/                           # 已完成：Layer 2 生产级 Native QUIC/MOQT 客户端 + Len32/AnnexB/Line 切帧 + SFrame 适配器
+├── client/                           # 已完成：Layer 2 生产级 Native QUIC/MOQT 客户端 + Len32/AnnexB/Line 切帧 + SFrame + Barge-In Reset
+├── archive/                          # 已完成：Layer 2 无损 .moqa 归档、ISO BMFF CMAF fMP4 封装与防 DNS 重绑定/IPv6 SSRF 的 S3 SigV4
+├── rtmp/                             # 已完成：Layer 2 纯 MoonBit RTMP 1.0 / Enhanced RTMP 分块流、AMF0 与 FLV H.264/H.265/AAC-LC/Opus 解复用
+├── ffi/                              # 已完成：纯同步 C ABI 核心库（`liblunacast_core.{a,so,dylib}`，零异步运行时依赖）
+├── sdk/                              # 已完成：多语言 SDK（`sdk/python/` asyncio sidecar + ctypes；`sdk/ts/` `@lunacast/client`）
 ├── cascade/                          # 已完成：L2 32B Loopback TCP 直通 + 纯 MoonBit CID 路由器 + L3 Raw QUIC mTLS 级联
-├── server/                           # 已完成：双栈 ActivePeerConn、JWT AuthVerifier、WebSocket QMUX-v1、DX/房间 HTTP + Webhook、L2/L3 容灾、监管器
+├── server/                           # 已完成：双栈 ActivePeerConn、JWT AuthVerifier（`e2ee-ctrl` 管理员守卫）、WS QMUX-v1、房间/Agent 调度、三级 `cascade_tree`、监管器
 ├── testkit/                          # 已完成：基于 `client/` 的薄封装测试工具（与生产依赖闭包严格隔离）
 ├── sfu/                              # 已完成：L5 Sans-I/O ActiveSpeaker / Dynacast / Allocator / SimulcastSwitcher / RoomManager (Native + Wasm)
-├── wasm_sdk/                         # 已完成：跨目标 Wasm-GC foreign_library SDK (LunaClient + SlewClock -> web/lunacast_wasm.wasm)
+├── wasm_sdk/                         # 已完成：跨目标 Wasm-GC foreign_library SDK (LunaClient + EventTimeline + Barge-In -> web/lunacast_wasm.wasm)
 ├── cmd/
-│   ├── lunacast/                     # 已完成：统一单二进制入口 (--role=worker|router|standalone, --server-mode=sfu|relay, 'lunacast token')
-│   └── lunacast-cli/                 # 已完成：生产级 MOQT 管道 CLI (publish / subscribe / fetch / probe，支持 FFmpeg 与 AI 流)
-├── examples/                         # 已完成：可运行端到端示例套件 (单节点鉴权房间、4-Worker 集群、双流 Simulcast、局域网 HTTPS 会议室)
+│   ├── lunacast/                     # 已完成：核心服务端入口 (--role=worker|router|standalone, --server-mode=sfu|relay, 'lunacast token')
+│   ├── lunacast-cli/                 # 已完成：生产级 MOQT 管道 CLI (publish / subscribe / fetch --from-ms / probe / agent-stdio)
+│   ├── lunacast-recorder/            # 已完成：合规录制器（.moqa/CMAF/S3/0600）与 VOD/DVR 回放二进制
+│   └── lunacast-rtmp-ingest/         # 已完成：零转码 OBS RTMP/RTMPS -> MOQT 推流网关
+├── examples/                         # 已完成：可运行端到端示例套件 (01 单节点鉴权 .. 05 AI 语音 Agent .. 06 OBS RTMP 与 DVR 录制)
 ├── bench/
 │   ├── phase1_probe/                 # 已完成：Phase 1 传输与加密基准探针
 │   ├── phase2_udp_bench/             # 已完成：Phase 2 单核/双进程 UDP 吞吐压测基准
@@ -301,10 +309,11 @@ LunaCast/
 │   ├── lunacast_bench/               # 已完成：自动化多连接端口迁移、真实 QUIC RSS 与弱网压测 Bot
 │   └── udp_netem_proxy/              # 已完成：跨平台无 root 确定性 UDP 丢包/延迟/抖动/乱序代理
 ├── scripts/
-│   ├── check_package_boundaries.py   # 基于 moon tree 的机器包边界与 Sans-I/O / testkit 隔离守卫
-│   ├── check_deploy_manifests.py     # K8s / systemd / Windows CLI 与环境变量契约校验器
+│   ├── check_package_boundaries.py   # 基于 moon tree 的 30 包 DAG 与 5 路二进制闭包 / Sans-I/O 隔离守卫
+│   ├── check_deploy_manifests.py     # K8s / Helm / Grafana / Alerts / systemd / Windows 契约校验器
 │   ├── check_protocol_matrix.py      # 协议兼容矩阵 JSON 与正则绑定测试守卫
 │   ├── build_web_wasm.sh             # 构建零宿主导入 Wasm-GC SDK -> web/lunacast_wasm.wasm
+│   ├── build_ffi.sh                  # 构建静态与动态 `liblunacast_core` 并执行 C ABI 冒烟测试
 │   ├── e2e_chrome_webtransport.py    # 零第三方依赖 CDP 管道无头 Chrome WebTransport + MOQT-23 E2E 驱动
 │   ├── e2e_chrome_meeting.py         # 局域网 HTTPS 多方 Chrome 会议 E2E（WT <-> WSS、屏幕共享、TLS 热重载）
 │   ├── interop_phase2_chrome.sh      # 可复现无头 Chrome WebTransport + MOQT-23 + DRAIN/GOAWAY 验收脚本
@@ -312,8 +321,9 @@ LunaCast/
 │   ├── bench_phase4_relay.sh         # 可复现 Phase 4 1 推 100 延迟、OS RSS 与零泄漏长稳压测脚本
 │   ├── bench_phase5_cluster.sh       # 可复现 Phase 5 4-Worker 强杀 + 端口迁移 + 百连接真实 QUIC RSS 压测脚本
 │   ├── bench_netem_matrix.sh         # 可复现弱网损伤矩阵基准（丢包/RTT/乱序 x SFrame 开关）
+│   ├── bench_chaos_k8s.sh            # 阶段 8 四场景混沌长稳套件（三级强杀、弱网 E2EE、租户隔离、Helm/K8s）
 │   └── interop_phase5_imquic.sh      # 可复现 meetecho/imquic 跨栈 MOQT draft-23 互操作验证脚本
-└── web/                              # 已完成：零打包 meeting.html + AudioWorklet + index.html（web/lunacast_wasm.wasm）
+└── web/                              # 已完成：零打包 meeting.html（REC + E2EE）+ watch.html（AAC-LC/Opus）+ AudioWorklet + lunacast_wasm.wasm
 ```
 
 ---

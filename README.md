@@ -4,9 +4,9 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a pure [MoonBit](https://www.moonbitlang.com/) **MoQ (Media over QUIC) Relay & SFU** engineered around a strict **Sans-I/O** core, targeting sub-second real-time media & data distribution — from multi-party conferencing and ultra-low-latency live streaming to cloud gaming, robotics teleoperation, and multimodal AI agents — across Native multi-process clusters and WebAssembly (`wasm-gc`) browser clients.
 
-> **Project Status: `v0.1.0` — Phases 0–7 Complete**
+> **Project Status: `v0.2.0` — Phases 0–7 & Evolution Stages 1–8 Complete**
 >
-> All 22 packages (11 cross-target Sans-I/O packages + 11 Native runtime/cluster/benchmark packages), cross-stack interop against `meetecho/imquic` and headless Google Chrome, live SFU controllers (zero-decryption LOC active speaker, MOQT-native Dynacast, water-filling BWE, IDR-gated `altGroup` Simulcast switching, Room Admin & HMAC Webhooks), **RFC 9605 (`SFrame`) + RFC 10079** end-to-end media encryption (`sframe/` + `web/e2ee_crypto.js`), the zero-import `wasm-gc` browser SDK (`web/lunacast_wasm.wasm`), and structurally verified Kubernetes / systemd manifests are implemented.
+> All **30 packages** (11 cross-target Sans-I/O packages + 19 Native runtime, SDK, archive, RTMP, cluster & benchmark packages), cross-stack interop against `meetecho/imquic` and headless Google Chrome, MOQT `draft-23` Range Filters (`0x25–0x29`), live SFU controllers + single-track SVC (`LID+TID`), **RFC 9605 (`SFrame`) + RFC 10079 + `moq-secure-objects` + LOC `0x0A`** E2EE with `e2ee-ctrl` automatic PCS epoch coordination, pure sync C ABI (`ffi/`), Python `asyncio` & `@lunacast/client` TS SDKs (`<20ms` Barge-In `RESET_STREAM`), compliance recorder & CMAF/S3/DVR (`cmd/lunacast-recorder`), zero-transcode OBS RTMP/RTMPS ingest (`cmd/lunacast-rtmp-ingest` + `web/watch.html`), 3-tier `Edge->Mid->Origin` tree cascading, zero-import `wasm-gc` browser SDK (`web/lunacast_wasm.wasm`), and statically verified Helm / Grafana / Prometheus / Kubernetes / systemd manifests are implemented and verified.
 
 ---
 
@@ -49,6 +49,12 @@ English | [简体中文](./README.zh-CN.md)
 
 # 4) Multi-Party LAN/HTTPS Conference Room (H.264/H.265 + Opus, Screen Share, Active Speaker, Admin Kick/Mute)
 ./examples/04_browser_meeting_demo.sh
+
+# 5) Real-Time AI Voice Agent (HMAC agent.dispatch, MSF eventtimeline, <20ms RESET_STREAM Barge-In)
+./examples/05_ai_voice_agent_demo.sh --smoke-check
+
+# 6) OBS RTMP/RTMPS -> MOQT Live Ingest + Compliance Recorder (.moqa/CMAF/DVR --from-ms seek)
+./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
 ```
 
 > See [docs/meeting-guide.md](./docs/meeting-guide.md) for the complete video meeting usage, mobile + PC LAN testing, native WSS TLS, Docker, Kubernetes, and `systemd` deployment guide.
@@ -89,7 +95,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 ## Architecture Overview
 
-See [docs/architecture.md](./docs/architecture.md) for the complete `v0.1.0` engineering blueprint.
+See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.0` engineering blueprint.
 
 ```text
 +-----------------------------------------------------------------------+
@@ -115,7 +121,7 @@ See [docs/architecture.md](./docs/architecture.md) for the complete `v0.1.0` eng
 | Steady-State Subgroup Forwarding Heap Allocs<br><sub>Subgroup is a MOQT unidirectional stream unit; zero heap allocations on forwarding avoids GC pauses and tail jitter</sub> | **`0` `moonbit_malloc` calls** (`#valtype` + scratch ring) | `0` |
 | Resident Memory per Live Connection<br><sub>Three scopes: Relay routing only (L4) / with MOQT+H3 state machines (Sans-I/O) / full live QUIC+TLS stack</sub> | **`5.87 KiB`** (L4) / **`16.32 KiB`** (Sans-I/O) / **`59.84 KiB`** (Live UDP QUIC) | `< 64 KiB` |
 | Single-Core Encrypted UDP Loopback<br><sub>358.2 Mbps is end-to-end single-core UDP+QUIC+WebTransport loopback; 1.12 Gbps is raw ChaCha20 cipher microbenchmark</sub> | **Median `358.2 Mbps` / Max `392.0 Mbps`** (`ChaCha20-Poly1305` `1.12 Gbps`) | `>= 350 Mbps` |
-| Zero-Import `wasm-gc` Browser SDK Binary<br><sub>Requires no external JS runtime or bundler; browsers instantiate it directly via the native WebAssembly API</sub> | **`242,298 B` (~237 KiB)** (`web/lunacast_wasm.wasm`) | Zero host imports |
+| Zero-Import `wasm-gc` Browser SDK Binary<br><sub>Requires no external JS runtime or bundler; browsers instantiate it directly via the native WebAssembly API</sub> | **`~276 KiB`** (`web/lunacast_wasm.wasm`, includes Timelines & Barge-In) | Zero host imports |
 
 > See [docs/performance.md](./docs/performance.md) for the full benchmark breakdown, 4-worker Kubernetes + 6-Chrome meeting stress results, optimization architecture, and production tuning guide.
 
@@ -131,10 +137,11 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 | `moqt/{wire,session}/`, `loc/`, `msf/`, `sframe/` | MOQT `draft-23` wire codecs, session & §8.8 Token Alias FSM, LOC `0x0B` fast metadata, MSF `draft-02` catalog + GZIP, IETF `RFC 9605` / `RFC 10079` SFrame E2EE | Native, Wasm-GC |
 | `relay/` | Zero-copy `RelayEngine`, TTL + $O(1)$ LRU `TrackCache`, two-level `PeerPacer`, atomic `altGroup` track rebinding | Native, Wasm-GC |
 | `sfu/` | `ActiveSpeakerObserver`, `DynacastController`, water-filling `PeerBandwidthAllocator`, `SimulcastSwitcher`, `RoomManager` | Native, Wasm-GC |
-| `wasm_sdk/` & `web/` | Scalar-ABI `foreign_library` SDK (`LunaClient` + 500 ppm `SlewClock`) & zero-bundler Annex-B WebCodecs Simulcast demo | Wasm-GC / Browser |
-| `driver/`, `cluster/`, `cascade/`, `server/` | UDP QUIC/mTLS driver, `etcd`/`redis`/`gossip`/`standalone` directory, L1/L2/L3 cascade, JWT auth, WS `QMUX-v1`, Room HTTP/Webhooks | Native |
-| `cmd/lunacast/` | Unified production binary (`--role=standalone\|router\|worker` + `lunacast token` subcommand) | Native |
-| `deploy/`, `examples/`, `bpf/`, `bench/`, `testkit/` | K8s/systemd/Windows manifests (`check_deploy_manifests.py`), runnable examples, Linux eBPF `SO_REUSEPORT` router, benchmarks & test client | Native / Ops |
+| `wasm_sdk/` & `web/` | Scalar-ABI `foreign_library` SDK (`LunaClient`, `EventTimeline`, `SubgroupAborted`, 500 ppm `SlewClock`) & zero-bundler `meeting.html` / `watch.html` (H.264/H.265 + AAC-LC/Opus) | Wasm-GC / Browser |
+| `driver/`, `cluster/`, `cascade/`, `server/` | UDP QUIC/mTLS driver, `etcd`/`redis`/`gossip`/`standalone` directory, L1/L2/L3 + 3-tier tree cascade, JWT auth (`e2ee-ctrl` admin guard), WS `QMUX-v1`, Room HTTP/Webhooks & `agent.dispatch` | Native |
+| `client/`, `archive/`, `rtmp/`, `ffi/`, `sdk/` | Layer-2 Native QUIC client, `.moqa`/CMAF/S3 SigV4 archive, pure MoonBit RTMP/FLV demuxer, pure sync C ABI (`liblunacast_core`), Python `asyncio` & `@lunacast/client` TS SDKs | Native / Polyglot |
+| `cmd/{lunacast,lunacast-cli,lunacast-recorder,lunacast-rtmp-ingest}/` | Isolated production binaries: core server (`lunacast`), FFmpeg/AI pipe & sidecar CLI (`lunacast-cli`), compliance recorder/VOD replay (`lunacast-recorder`), zero-transcode RTMP/RTMPS ingest (`lunacast-rtmp-ingest`) | Native |
+| `deploy/`, `examples/`, `bpf/`, `bench/`, `testkit/` | Helm Chart, Grafana (22 metrics), PrometheusRule/ServiceMonitor, K8s/systemd/Windows (`check_deploy_manifests.py`), runnable examples, Linux eBPF router, chaos/netem benchmarks & test harness | Native / Ops |
 
 ---
 
@@ -149,6 +156,7 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 - [x] **Phase 6 — SFU Layer, Browser Wasm-GC SDK & Deploy Manifests**: Implemented `sfu/`, `wasm_sdk/` (`web/lunacast_wasm.wasm`), `web/` WebTransport + WS `QMUX-v1` + WebCodecs stage, HS256/EdDSA/JWK JWT auth, Room Admin APIs + SSRF-safe HMAC Webhooks, and K8s/systemd manifests.
 - [x] **Phase 7 — True Multi-Track Simulcast, Token CLI & Delivery Polish**: Wired atomic MSF `altGroup` cross-track IDR cutover (`rebind_subscription_track`), built-in `lunacast token` CLI, dual-rendition browser Simulcast with synthetic fallback, and runnable `examples/`.
 - [x] **Evolution Stages 1–4 — Protocol Conformance, Cluster Governance, Pure Relay & Native CLI Ecosystem**: Added machine-checked `docs/protocol-matrix.json`, 4-package Fuzz/conformance suites, MoonBit <-> WebCrypto flat dual-slot SFrame epoch rotation & E2EE hidden audio-level privacy mode, backward-compatible `LO`/`LS` `hop_path`/cost/`node_epoch` fencing, multi-tenant quotas + `429` rate limits + redacted `[AUDIT]` JSON, `--server-mode=relay` pure MoQ mode, whole-node L2 Prometheus histogram aggregation, rootless `scripts/bench_netem_matrix.sh`, Layer 2 `client/`, and `cmd/lunacast-cli` (`publish` / `subscribe` / `fetch` / `probe` for FFmpeg & AI pipes).
+- [x] **v0.2 Stages 5–8 — Standards, AI Agents, Live Streaming/Recording & Enterprise K8s Operations**: Added MOQT `draft-23` Range Filters (`0x25–0x29`), standard `moq-secure-objects` + LOC `0x0A`, MSF `eventtimeline`/`mediatimeline`, dynamic WT flow-control credits & SVC `LID+TID` shedding (Stage 5); pure sync C ABI (`ffi/`), Python `asyncio` & `@lunacast/client` TS SDKs, `<20ms` Barge-In `RESET_STREAM`, and HMAC `agent.dispatch` (Stage 6); `archive/` + `cmd/lunacast-recorder` (`.moqa`/CMAF/S3 SigV4/DVR + `● REC` compliance marker) and `rtmp/` + `cmd/lunacast-rtmp-ingest` + browser AAC-LC `web/watch.html` (Stage 7); 3-tier `Edge->Mid->Origin` `--cascade-reannounce` tree routing, admin-only `e2ee-ctrl` PCS coordinator, Grafana/PrometheusRule/Helm Chart, and `scripts/bench_chaos_k8s.sh` (Stage 8).
 
 ---
 
@@ -196,6 +204,12 @@ moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf 
 node scripts/test_sframe_webcrypto.mjs
 ./scripts/interop_phase2_chrome.sh
 ./scripts/test_cli_e2e.sh
+./scripts/build_ffi.sh
+python3 sdk/python/tests/test_python_sdk.py -v
+node --test sdk/ts/test/*.test.mjs
+./examples/05_ai_voice_agent_demo.sh --smoke-check
+./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
+./scripts/bench_chaos_k8s.sh --skip-k8s
 QUICK=1 ./scripts/bench_netem_matrix.sh
 ```
 

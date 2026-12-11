@@ -21,14 +21,18 @@ Production deployment templates enforcing the non-negotiable runtime rules from 
 
 ## Directory Layout
 
-- [`k8s/`](./k8s/) — `Namespace` (`namespace.yaml`, PSS `enforce: privileged` for `hostNetwork`), headless `Service` (`service-headless.yaml`), `DaemonSet` (recommended for bare-metal/dedicated nodes), anti-affinity `StatefulSet`, `PodDisruptionBudget`, `ServiceAccount`, `ConfigMap`, `Secret` template, and `kustomization.yaml` (9 YAML manifests total).
+- [`helm/lunacast/`](./helm/lunacast/) — Production Helm Chart (`Chart.yaml`, `values.yaml`, 11 templates) supporting `DaemonSet` / `StatefulSet`, `--server-mode=sfu|relay`, 3-tier `--cascade-reannounce` tree routing, `ServiceMonitor` / `PrometheusRule`, and optional `lunacast-recorder` & `lunacast-rtmp-ingest` Deployments.
+- [`grafana/`](./grafana/) — Ready-to-import Grafana Dashboard (`lunacast-overview.json`) covering all 22 Prometheus metrics from `server/metrics.mbt` (node health, throughput & P50/P95/P99 latency histograms, PeerPacer drops & cache hit ratio, L2/L3 cascade traffic).
+- [`k8s/`](./k8s/) — Raw Kustomize manifests (`Namespace`, headless `Service`, `DaemonSet`, anti-affinity `StatefulSet`, `PodDisruptionBudget`, `ServiceAccount`, `ConfigMap`, `Secret` template, `kustomization.yaml`) plus [`k8s/monitoring/`](./k8s/monitoring/) (`ServiceMonitor` with Bearer Secret auth + `PrometheusRule` alerts).
 - [`systemd/`](./systemd/) — Bare-metal / VM systemd unit (`lunacast.service`), environment file template (`lunacast.env.example`), and Linux kernel UDP tuning (`99-lunacast-udp.conf`).
 - [`windows/`](./windows/) — Post-MVP extension slot for Windows Server (`--dispatch=pure`).
 
-## Validation
+## Validation & Helm Usage
 
-Run the machine-checked manifest & CLI contract verifier before deploying:
+Run the machine-checked manifest, Helm template, Grafana metric & PrometheusRule verifier before deploying:
 
 ```bash
 python3 scripts/check_deploy_manifests.py
+helm lint deploy/helm/lunacast
+helm template lunacast deploy/helm/lunacast --set workloadKind=DaemonSet
 ```

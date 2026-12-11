@@ -4,30 +4,37 @@ LunaCast (`websprit/lunacast`) is a pure MoonBit Media over QUIC (`draft-ietf-mo
 
 ## Package Architecture & Boundaries
 
-Top-level packages follow a strict four-layer dependency DAG enforced by [`scripts/check_package_boundaries.py`](scripts/check_package_boundaries.py):
+Top-level packages follow a strict four-layer dependency DAG across **30 packages** (11 cross-target Sans-I/O + 19 Native/bin/bench/testkit) enforced by [`scripts/check_package_boundaries.py`](scripts/check_package_boundaries.py):
 
-1. **Sans-I/O Cross-Target Core (Native + Wasm-GC, zero I/O / async / socket deps)**:
+1. **Sans-I/O Cross-Target Core (11 packages, Native + Wasm-GC, zero I/O / async / socket deps)**:
    - `.` — Root module metadata & version helpers (`lunacast.mbt`)
    - `cid/` — 8-byte two-level routing CID (`SplitMix64`, bit-for-bit isomorphic with `bpf/cid_reuseport.c`)
-   - `webtransport_h3/` — HTTP/3 & WebTransport server state machine (`constants.mbt`, `h3_wire.mbt`, `wt_capsule.mbt`, `wt_server.mbt`)
-   - `moqt/wire/` — MOQT `draft-23` wire codecs, varints, control messages, Auth Token codecs, subgroup & datagram framing (`wire_{types,codec,auth}.mbt`, `data_{subgroup,fetch_dg}.mbt`)
+   - `webtransport_h3/` — HTTP/3 & WebTransport server state machine (`constants.mbt`, `h3_wire.mbt`, `wt_capsule.mbt`, `wt_flow_control.mbt`, `wt_server.mbt`)
+   - `moqt/wire/` — MOQT `draft-23` wire codecs, varints, control messages, Range Filters (`0x25–0x29`), Auth Token codecs, subgroup & datagram framing (`wire_{types,codec,auth}.mbt`, `range_filter.mbt`, `data_{subgroup,fetch_dg}.mbt`)
    - `moqt/session/` — MOQT `draft-23` session state machine & Token Alias cache (`session_{state,streams,requests,auth}.mbt`)
-   - `loc/` — Low Overhead Media Container (`draft-ietf-moq-loc-05`) fast metadata parser/encoder (`IMMUTABLE_PROPERTIES 0x0B`, `timestamp_us`, RFC 9626/6464)
-   - `msf/` — MOQ Streaming Format (`draft-ietf-moq-msf-02`) catalog codec, GZIP (`0x78`), and `CatalogAggregator` (`msf.mbt`, `msf_wire.mbt`)
-   - `sframe/` — RFC 9605 (SFrame) & RFC 10079 media frame encryption codec, HKDF key schedule, 128-frame anti-replay, and room passphrase keyring (`header.mbt`, `crypto.mbt`, `room_keyring.mbt`)
-   - `relay/` — Zero-copy `RelayEngine`, `TrackCache` (TTL + LRU), `PeerPacer`, subscription & namespace routing (`types.mbt`, `trie.mbt`, `cache_{store,query}.mbt`, `pacer_{rings,state,sched}.mbt`, `engine_{state,publish,subscribe,media,query}.mbt`)
-   - `sfu/` — Sans-I/O conferencing intelligence: `ActiveSpeakerObserver`, `DynacastController`, `PeerBandwidthAllocator`, `SimulcastSwitcher`, `RoomManager` (`active_speaker.mbt`, `dynacast.mbt`, `allocator.mbt`, `switcher.mbt`, `room.mbt`)
-   - `wasm_sdk/` — Cross-target Wasm-GC `foreign_library` SDK reusing `moqt` + `loc` + `msf` with 500 ppm `SlewClock`, `SharedSyncPlayhead`, and scalar browser ABI (`sync_clock.mbt`, `client{,_streams}.mbt`, `wasm_bridge.mbt` -> `web/lunacast_wasm.wasm`)
-2. **Native Transport, Directory & Runtime Layer (`supported_targets = "native"`)**:
+   - `loc/` — Low Overhead Media Container (`draft-ietf-moq-loc-05`) fast metadata parser/encoder (`IMMUTABLE_PROPERTIES 0x0B`, Private Properties `0x0A`, `timestamp_us`, RFC 9626/6464)
+   - `msf/` — MOQ Streaming Format (`draft-ietf-moq-msf-02`) catalog codec, strict validator, `eventtimeline`/`mediatimeline` (`timeline.mbt`), GZIP (`0x78`), and `CatalogAggregator` (`msf.mbt`, `msf_wire.mbt`, `validator.mbt`)
+   - `sframe/` — RFC 9605 (SFrame), RFC 10079 & `moq-secure-objects` media encryption, HKDF key schedule, 128-frame anti-replay, and room epoch keyring (`header.mbt`, `crypto.mbt`, `room_keyring.mbt`, `secure_objects.mbt`)
+   - `relay/` — Zero-copy `RelayEngine`, `TrackCache` (TTL + LRU), `PeerPacer` (with single-track SVC `LID+TID` shedding), Range Filter evaluator, subscription & namespace routing (`types.mbt`, `trie.mbt`, `cache_{store,query}.mbt`, `pacer_{rings,state,sched}.mbt`, `range_filter_eval.mbt`, `engine_{state,publish,subscribe,media,query}.mbt`)
+   - `sfu/` — Sans-I/O conferencing intelligence: `ActiveSpeakerObserver`, `DynacastController`, `PeerBandwidthAllocator`, `SimulcastSwitcher`, `RoomManager` (`active_speaker.mbt`, `dynacast.mbt`, `allocator.mbt`, `switcher.mbt`, `room.mbt`, `room_auto_catalog.mbt`)
+   - `wasm_sdk/` — Cross-target Wasm-GC `foreign_library` SDK reusing `moqt` + `loc` + `msf` with 500 ppm `SlewClock`, `EventTimeline`, `SubgroupAborted`, and scalar browser ABI (`sync_clock.mbt`, `event_timeline.mbt`, `client{,_streams}.mbt`, `wasm_bridge.mbt` -> `web/lunacast_wasm.wasm`)
+2. **Native Transport, Directory, Runtime & Ecosystem Libraries (7 packages, `supported_targets = "native"`)**:
    - `driver/` — `moonquic` + `moontls` UDP server, deterministic P-256 / mTLS certs, 16B HMAC proxy return path
-   - `cluster/` — `ClusterDirectory` trait (`directory.mbt`, `types.mbt`, `etcd.mbt`, `redis.mbt`, `gossip.mbt`)
+   - `cluster/` — `ClusterDirectory` trait (`directory.mbt`, `types.mbt`, `route_select.mbt`, `etcd.mbt`, `redis.mbt`, `gossip.mbt`)
    - `cascade/` — Level-1 CID UDP router (`cid_router.mbt`), Level-2 32B HMAC Loopback TCP cascade (`loop_{frame,stream}.mbt`), Level-3 Raw QUIC mTLS mesh client (`mesh_quic.mbt`)
-   - `server/` — Unified node runtime (`async_util.mbt`, `config{,_parse}.mbt`, `auth.mbt`, `token_cli.mbt`, `worker_{node,loop}.mbt`, `peer_{bridge,control,subscribe,upstream}.mbt`, `ws_{qmux,qmux_wire,qmux_ctrl,tls}.mbt`, `sfu_{runtime,scheduler,room_sync}.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `admin_http.mbt`, `supervisor.mbt`)
-3. **Production Executable**:
-   - `cmd/lunacast/` — Unified single binary (`--role=standalone|router|worker`). Never pull `testkit` or `bench/*` into its transitive production dependency closure.
-4. **Test Harness, Benchmarks & eBPF**:
-   - `testkit/` — Native QUIC/MOQT network test client (`MoqtNetClient`). Allowed only in `for "test"` imports and `bench/*`.
-   - `bench/` — Reproducible benchmarks & probes (`phase1_probe`, `phase2_udp_bench`, `phase4_relay_bench`, `wt_echo`, `lunacast_bench`).
+   - `server/` — Unified node runtime (`async_util.mbt`, `config{,_parse,_secrets}.mbt`, `auth.mbt`, `token_cli.mbt`, `worker_{node,loop,sub_miss}.mbt`, `peer_{bridge,control,subscribe,upstream,auth_lifecycle}.mbt`, `ws_{qmux,qmux_wire,qmux_ctrl,tls}.mbt`, `sfu_{runtime,scheduler,room_sync}.mbt`, `agent_dispatch.mbt`, `cascade_tree.mbt`, `l2_cascade.mbt`, `l3_mesh.mbt`, `metrics.mbt`, `quota_audit.mbt`, `webhook_ssrf.mbt`, `admin_http.mbt`, `supervisor{,_ebpf}.mbt`)
+   - `client/` — Standalone Native QUIC/MOQT client (`moqt_client.mbt`, `subgroup_stream.mbt`, `framing.mbt`, decoupled from `cluster/`/`server/`)
+   - `archive/` — Pure MoonBit `.moqa` lossless archiver, ISO BMFF CMAF fMP4 muxer, and post-DNS/IPv6 SSRF-hardened S3 SigV4 Multipart uploader (`moqa_format.mbt`, `fmp4_muxer.mbt`, `s3_ssrf.mbt`, `s3_upload.mbt`)
+   - `rtmp/` — Pure MoonBit RTMP 1.0 / Enhanced RTMP chunk stream, AMF0 & FLV H.264/H.265/AAC-LC/Opus demuxer (`amf0.mbt`, `chunk_stream.mbt`, `flv_demux.mbt`)
+3. **Production Binaries & C ABI Core (5 isolated Layer-3 packages)**:
+   - `cmd/lunacast/` — Core server binary (`--role=standalone|router|worker`, `--server-mode=sfu|relay`, `lunacast token`). Closure is locked strictly to `{"cascade", "server"}` (zero `client/`, `ffi/`, `archive/`, `rtmp/`, `testkit/`, or `bench/*` leakage).
+   - `cmd/lunacast-cli/` — Native media/AI pipe CLI & Python SDK binary stdio sidecar (`publish`/`subscribe`/`fetch --from-ms`/`probe`/`agent-stdio`).
+   - `cmd/lunacast-recorder/` — Decoupled compliance recorder & VOD/DVR replay binary (`record`/`replay`).
+   - `cmd/lunacast-rtmp-ingest/` — Zero-transcode OBS RTMP/RTMPS -> MOQT ingest gateway.
+   - `ffi/` — Pure synchronous C ABI library (`liblunacast_core.{a,so,dylib}`, zero async runtime deps), paired with `sdk/python/` & `sdk/ts/`.
+4. **Test Harness, Benchmarks & eBPF (7 packages)**:
+   - `testkit/` — Thin QUIC/MOQT test harness over `client/`. Allowed only in `for "test"` imports and `bench/*`.
+   - `bench/` — Reproducible benchmarks & proxies (`phase1_probe`, `phase2_udp_bench`, `phase4_relay_bench`, `wt_echo`, `lunacast_bench`, `udp_netem_proxy`).
    - `bpf/` — Linux `SO_ATTACH_REUSEPORT_EBPF` C program & host selftest (`make -C bpf selftest`).
 
 ## Coding & Review Standards
@@ -44,10 +51,9 @@ Top-level packages follow a strict four-layer dependency DAG enforced by [`scrip
 
 ```sh
 python3 scripts/check_package_boundaries.py
+python3 scripts/check_protocol_matrix.py
 python3 scripts/check_deploy_manifests.py
 make -C bpf selftest
-moon fix --target native
-moon fix --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 moon fmt
 moon info --target native
 moon check --target native --deny-warn
@@ -55,6 +61,14 @@ moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/ses
 ./scripts/build_web_wasm.sh
 moon test --target native
 moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+node scripts/test_sframe_webcrypto.mjs
+./scripts/test_cli_e2e.sh
+./scripts/build_ffi.sh
+python3 sdk/python/tests/test_python_sdk.py -v
+node --test sdk/ts/test/*.test.mjs
+./examples/05_ai_voice_agent_demo.sh --smoke-check
+./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
+./scripts/bench_chaos_k8s.sh --skip-k8s
 ./scripts/interop_phase2_chrome.sh
 ```
 

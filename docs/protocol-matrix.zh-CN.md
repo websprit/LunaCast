@@ -9,6 +9,7 @@
 | LOC | `draft-ietf-moq-loc-05` | `wg-draft` | 7 项标准属性、`IMMUTABLE_PROPERTIES (0x0B)`、Private Properties（`0x0A`）、E2EE 隐藏音量头与单轨 SVC `LID+TID` 联合裁剪 |
 | MSF | `draft-ietf-moq-msf-02` | `wg-draft` | 独立与增量 Catalog、`validate_catalog`（防明文 `trackBaseKey` 泄露）、`eventtimeline`（`0x7B`）与 `mediatimeline`（显式/模板 + Seek）及 `altGroup` 切层 |
 | SFrame & Secure Objects | `RFC 9605` + `RFC 10079` + `moq-secure-objects` | `standard` / `wg-draft` | 全部 8 套 SFrame 套件、128 帧反重放、MoonBit <-> WebCrypto Epoch 棘轮/PCS 与 3 套 `moq-secure-objects` 套件 |
-| LunaCast 集群控制面 | 项目自研控制面 | `project-defined` | L1 CID/eBPF 分流、L2 回环与 L3 mTLS 级联、房间级吊销、`GOAWAY` 热迁移（不绑定未采纳的 `draft-lcurley-moq-cluster-01`） |
+| LunaCast 集群控制面 | 项目自研控制面 | `project-defined` | L1 CID/eBPF 分流、L2 回环与 L3 mTLS + 三级 `--cascade-reannounce` 树状级联、房间级吊销、`agent.dispatch`、`e2ee-ctrl` 管理员守卫、`GOAWAY` 热迁移 |
+| 归档录制与 RTMP 推流 | `.moqa` / CMAF fMP4 / S3 SigV4 / RTMP 1.0 + Enhanced RTMP | `project-defined` | 无损 `.moqa` 与增量 `mediatimeline` DVR 定位（`--from-ms`）、每 GOP CMAF fMP4（`0600`）、防 DNS 重绑定/IPv6 SSRF 的 S3 Multipart、零转码 H.264/H.265/AAC-LC/Opus 推流 |
 
 运行 `python3 scripts/check_protocol_matrix.py` 可校验 JSON 结构并基于严格正则核验所有绑定测试声明。
