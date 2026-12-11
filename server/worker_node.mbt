@@ -224,6 +224,7 @@ pub struct WorkerRuntime {
   priv loop_pulls : @cascade.LoopPullTable
   priv active_l2_pulls : Map[Bytes, ActiveL2Pull]
   priv active_l3_pulls : Map[Bytes, ActiveL3Pull]
+  priv cascade_tree : CascadeTreeState
   priv pending_loop_reqs : @async.Queue[(Byte, UInt32, @wire.FullTrackName)]
   priv sibling_loops : Array[(Byte, String)]
   priv sibling_ns_owners : Array[(@wire.TrackNamespace, Byte)]
@@ -347,6 +348,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     loop_pulls: @cascade.LoopPullTable::new(),
     active_l2_pulls: Map([]),
     active_l3_pulls: Map([]),
+    cascade_tree: CascadeTreeState::new(),
     pending_loop_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
     sibling_loops,
     sibling_ns_owners: [],

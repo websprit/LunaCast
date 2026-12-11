@@ -20,6 +20,8 @@ import {
   encodePrivateLocPayload,
   decodePrivateLocPayload,
   isSFrameTrack,
+  E2eeEpochCoordinator,
+  validateE2eeEpochControlRecord,
 } from "../web/e2ee_crypto.js";
 
 const unhex = (h) => Uint8Array.from(Buffer.from(h.replace(/\s+/g, ""), "hex"));
@@ -351,3 +353,31 @@ const unpacked0a = decodePrivateLocPayload(packed0a);
 assert.equal(hex(unpacked0a.privatePropsRaw), hex(privKvp));
 assert.equal(Buffer.from(unpacked0a.mediaPayload).toString("utf8"), "opus-frame");
 console.log("[PASS] Cross-language MoonBit <-> WebCrypto moq-secure-objects & LOC 0x0A golden vectors");
+
+// Stage 8.2 (Decision 3A): E2eeEpochCoordinator automatic ratchet, jump cap, zero-key-leak, and KMS raw_secret injection.
+assert.throws(() => validateE2eeEpochControlRecord({ epoch: 2, rawSecret: "deadbeef" }));
+assert.throws(() => validateE2eeEpochControlRecord({ epoch: 2, trackBaseKey: "AAAA" }));
+const coordAlice = await createRoomE2eeContext("e2ee-auto", "init-pass-8");
+const coordBob = await createRoomE2eeContext("e2ee-auto", "init-pass-8");
+const aliceCoord = new E2eeEpochCoordinator(coordAlice);
+const bobCoord = new E2eeEpochCoordinator(coordBob, {
+  onExternalKeyRequest: async () => new Uint8Array(32).fill(0x7c),
+});
+const badJump = await aliceCoord.handleControlRecord({ epoch: 100, scheme: "sframe", key_delivery: "ratchet" });
+assert.equal(badJump.applied, false);
+assert.equal(badJump.reason, "epoch_jump_exceeds_guard");
+const encBefore = coordAlice.createStreamEncryptor("alice", "audio", 9001n);
+const ctE0 = await encBefore(Buffer.from("in-flight-e0"), 1n, 0n, true);
+const rA = await aliceCoord.handleControlRecord({ epoch: 2, scheme: "sframe", key_delivery: "ratchet", grace_ms: 10_000 }, { nowMs: 1_000 });
+const rB = await bobCoord.handleControlRecord({ epoch: 2, scheme: "sframe", key_delivery: "ratchet", grace_ms: 10_000, fingerprint: rA.fingerprintHex.slice(0, 8) }, { nowMs: 1_000 });
+assert.equal(rA.applied, true);
+assert.equal(rB.applied, true);
+assert.equal(rB.warning, undefined);
+assert.equal(coordAlice.epoch, 2);
+assert.equal(coordBob.epoch, 2);
+const decGrace = await coordBob.decryptFrame(ctE0, "alice", "audio", 1n, 0n, true, 5_000);
+assert.equal(Buffer.from(decGrace).toString("utf8"), "in-flight-e0");
+const rKms = await bobCoord.handleControlRecord({ epoch: 3, scheme: "sframe", key_delivery: "external-kms", grace_ms: 10_000 }, { nowMs: 2_000 });
+assert.equal(rKms.applied, true);
+assert.equal(coordBob.epoch, 3);
+console.log("[PASS] Stage 8.2: E2eeEpochCoordinator (ratchet, +64 jump guard, zero plaintext key, KMS PCS raw_secret)");

@@ -456,7 +456,7 @@ fn WorkerRuntime::on_sfu_track_published(
                 can_publish_sources: cl.can_publish_sources,
                 hidden: cl.hidden,
                 recorder: cl.recorder,
-                is_admin: false,
+                is_admin: cl.is_admin,
               },
               cl.generation,
             )

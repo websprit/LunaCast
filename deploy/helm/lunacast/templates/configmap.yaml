@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "lunacast.fullname" . }}-config
+  labels:
+    {{- include "lunacast.labels" . | nindent 4 }}
+data:
+  LUNACAST_WORKERS: {{ .Values.server.workers | quote }}
+  LUNACAST_DISPATCH: {{ .Values.server.dispatch | quote }}
+  LUNACAST_CLUSTER_KIND: {{ .Values.server.cluster.kind | quote }}
+  LUNACAST_CLUSTER_ENDPOINTS: {{ .Values.server.cluster.endpoints | quote }}
+  LUNACAST_ALLOWED_ORIGINS: {{ .Values.server.allowedOrigins | quote }}
+  LUNACAST_PUBLIC_URI: {{ .Values.server.publicUri | quote }}
+  LUNACAST_DRAIN_GRACE_MS: {{ .Values.server.drainGraceMs | quote }}
+  LUNACAST_AUTH_REQUIRED_ROOT: {{ .Values.server.authRequiredRoot | quote }}
+  LUNACAST_AUTO_ROOM_CATALOG: {{ .Values.server.autoRoomCatalog | quote }}

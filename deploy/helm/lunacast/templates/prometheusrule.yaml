@@ -1,0 +1,50 @@
+{{- if .Values.monitoring.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "lunacast.fullname" . }}-alerts
+  labels:
+    {{- include "lunacast.labels" . | nindent 4 }}
+spec:
+  groups:
+    - name: lunacast.rules
+      rules:
+        - alert: LunaCastPacerDropSpike
+          expr: |
+            sum by (node_id, reason) (rate(lunacast_pacer_dropped_objects_total[5m]))
+              / clamp_min(sum by (node_id) (rate(lunacast_objects_fanned_out_total[5m])), 1) > 0.05
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "LunaCast PeerPacer drop ratio > 5% on node {{`{{ $labels.node_id }}`}}"
+        - alert: LunaCastDirectoryResyncStorm
+          expr: sum by (node_id) (increase(lunacast_directory_full_resyncs_total[10m])) > 5
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "LunaCast ClusterDirectory resync storm on node {{`{{ $labels.node_id }}`}}"
+        - alert: LunaCastHighFirstFrameLatency
+          expr: |
+            histogram_quantile(0.99, sum by (node_id, le) (rate(lunacast_first_frame_latency_ms_bucket[5m]))) > 500
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "LunaCast P99 first-frame latency > 500ms on node {{`{{ $labels.node_id }}`}}"
+        - alert: LunaCastWorkerMetricsMissing
+          expr: count by (node_id) (lunacast_active_peers) < 2
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "LunaCast worker slot metrics missing on node {{`{{ $labels.node_id }}`}}"
+        - alert: LunaCastDrainingStuck
+          expr: max by (node_id) (lunacast_node_draining) == 1
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "LunaCast node {{`{{ $labels.node_id }}`}} stuck in Draining state > 10m"
+{{- end }}

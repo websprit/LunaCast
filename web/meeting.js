@@ -6,7 +6,7 @@
 // LAN multi-machine HTTPS (`certSha256` + same-origin `/ws` QMUX fallback), and clean leave/rejoin.
 
 import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
-import { createRoomE2eeContext, isSFrameTrack } from "./e2ee_crypto.js";
+import { createRoomE2eeContext, E2eeEpochCoordinator, isSFrameTrack } from "./e2ee_crypto.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -2643,8 +2643,20 @@ async function joinMeeting(overrides = {}) {
           if (ev.track && Array.isArray(ev.records)) {
             const nsStr = (ev.track.namespace || []).join("/");
             const uid = parseUidFromNs(nsStr);
+            const isE2eeCtrl = ev.track.name === "e2ee-ctrl";
             for (const rec of ev.records) {
-              if (rec && rec.data && typeof rec.data === "object" && rec.data.text) {
+              if (!rec || !rec.data || typeof rec.data !== "object") continue;
+              if (isE2eeCtrl && activeE2eeCtx && typeof rec.data.epoch === "number") {
+                const coord = new E2eeEpochCoordinator(activeE2eeCtx, {
+                  onRotated: (res) => {
+                    syncE2eeBadgeAndControls();
+                    log(`E2EE auto-rotated via e2ee-ctrl (${uid}) -> epoch=${res.epoch} fp=${res.fingerprintHex.slice(0, 8)}`);
+                  },
+                });
+                coord.handleControlRecord(rec.data).catch((err) => {
+                  log(`Ignored invalid e2ee-ctrl record from ${uid}: ${err.message}`);
+                });
+              } else if (rec.data.text) {
                 log(`[${uid}] ${rec.data.text}`);
               }
             }

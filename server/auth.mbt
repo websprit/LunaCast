@@ -31,6 +31,7 @@ pub(all) struct AuthClaims {
   max_bitrate_bps : Int64
   hidden : Bool
   recorder : Bool
+  is_admin : Bool
   can_publish_sources : Array[String]
   exp_sec : Int64?
 }
@@ -130,6 +131,7 @@ pub fn build_jwt_claims(
   max_bitrate_bps~ : Int64 = 0L,
   hidden~ : Bool = false,
   recorder~ : Bool = false,
+  is_admin~ : Bool = false,
   can_publish_sources~ : Array[String] = [],
   exp_sec? : Int64,
   nbf_sec? : Int64,
@@ -161,6 +163,9 @@ pub fn build_jwt_claims(
   }
   if recorder {
     m["recorder"] = Json::boolean(true)
+  }
+  if is_admin {
+    m["admin"] = Json::boolean(true)
   }
   if !can_publish_sources.is_empty() {
     m["can_pub_sources"] = Json::array(
@@ -568,6 +573,8 @@ fn AuthVerifier::verify_single_jwt(
     max_bitrate_bps: json_i64_field(claims_map, "rate").unwrap_or(0L),
     hidden: json_bool_field(claims_map, "hidden"),
     recorder: json_bool_field(claims_map, "recorder"),
+    is_admin: json_bool_field(claims_map, "admin") ||
+    json_bool_field(claims_map, "is_admin"),
     can_publish_sources: json_str_list_field(claims_map, "can_pub_sources"),
     exp_sec: exp_opt,
   })
@@ -603,6 +610,14 @@ fn claims_grant_namespace(
     }
     // In standard `room/<room_id>/<uid>` namespaces, prevent cross-participant impersonation
     // when the JWT carries a concrete participant subject (and is not a recorder/system agent).
+    if action is PublishTrack && !track_name.is_empty() {
+      let tn_low = (@cluster.decode_utf8_strict(track_name[:]) catch {
+        _ => ""
+      }).to_lower()
+      if tn_low == "e2ee-ctrl" && !claims.is_admin {
+        return Err("publishing e2ee-ctrl track requires admin JWT claim")
+      }
+    }
     if target_ns.parts.length() >= 3 &&
       target_ns.parts[0] == b"room" &&
       !claims.subject.is_empty() &&

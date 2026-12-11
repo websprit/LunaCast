@@ -208,6 +208,8 @@ pub fn parse_cli_args(
   let mut secrets_from_stdin = base.secrets_from_stdin
   let mut ebpf_sock_name = base.ebpf_sock_name
   let mut cascade_link_cost = base.cascade_link_cost
+  let mut cascade_reannounce = base.cascade_reannounce
+  let mut cascade_reannounce_holddown_ms = base.cascade_reannounce_holddown_ms
   let mut max_rooms_per_node = base.max_rooms_per_node
   let mut max_participants_per_room = base.max_participants_per_room
   let mut max_publish_ops_per_track = base.max_publish_ops_per_track
@@ -365,6 +367,19 @@ pub fn parse_cli_args(
       Some(n) if n >= 1 && n <= 100_000 =>
         cascade_link_cost = n.reinterpret_as_uint()
       _ => return Err("LUNACAST_CASCADE_LINK_COST must be in 1..100000")
+    }
+  }
+  if @env.get_env_var("LUNACAST_CASCADE_REANNOUNCE") is Some(v) && !v.is_empty() {
+    cascade_reannounce = v == "true" || v == "1"
+  }
+  if @env.get_env_var("LUNACAST_CASCADE_REANNOUNCE_HOLDDOWN_MS") is Some(v) &&
+    !v.is_empty() {
+    match parse_u32_simple(v[:]) {
+      Some(n) if n >= 100 && n <= 60_000 => cascade_reannounce_holddown_ms = n
+      _ =>
+        return Err(
+          "LUNACAST_CASCADE_REANNOUNCE_HOLDDOWN_MS must be in 100..60000",
+        )
     }
   }
   if @env.get_env_var("LUNACAST_MAX_ROOMS_PER_NODE") is Some(v) && !v.is_empty() {
@@ -669,6 +684,14 @@ pub fn parse_cli_args(
             cascade_link_cost = n.reinterpret_as_uint()
           _ => return Err("--cascade-link-cost must be in 1..100000")
         }
+      "cascade-reannounce" => cascade_reannounce = val == "true" || val == "1"
+      "cascade-reannounce-holddown-ms" =>
+        match parse_u32_simple(val) {
+          Some(n) if n >= 100 && n <= 60_000 =>
+            cascade_reannounce_holddown_ms = n
+          _ =>
+            return Err("--cascade-reannounce-holddown-ms must be in 100..60000")
+        }
       "max-rooms-per-node" =>
         match parse_u32_simple(val) {
           Some(n) if n >= 1 && n <= 65_535 => max_rooms_per_node = n
@@ -794,6 +817,8 @@ pub fn parse_cli_args(
     mesh_leaf_cert_der: base.mesh_leaf_cert_der,
     mesh_ca_cert_der: base.mesh_ca_cert_der,
     cascade_link_cost,
+    cascade_reannounce,
+    cascade_reannounce_holddown_ms,
     max_rooms_per_node,
     max_participants_per_room,
     max_publish_ops_per_track,

@@ -1,0 +1,23 @@
+{{- if .Values.monitoring.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "lunacast.fullname" . }}
+  labels:
+    {{- include "lunacast.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "lunacast.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: admin-http
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+      scheme: http
+      authorization:
+        type: Bearer
+        credentials:
+          name: {{ .Values.existingSecret }}
+          key: admin-token
+{{- end }}

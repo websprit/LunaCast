@@ -40,6 +40,10 @@ export {
   encodePrivateLocPayload,
   decodePrivateLocPayload,
   isSFrameTrack,
+  E2EE_EPOCH_EVENT_TYPE,
+  E2EE_MAX_EPOCH_JUMP,
+  validateE2eeEpochControlRecord,
+  E2eeEpochCoordinator,
 } from "../../../web/e2ee_crypto.js";
 
 export {

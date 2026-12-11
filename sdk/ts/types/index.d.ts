@@ -218,3 +218,35 @@ export interface WasmLunaModule {
 export declare function loadLunaCastWasm(
   wasmUrl?: string | ArrayBuffer | Uint8Array,
 ): Promise<WasmLunaModule>;
+
+export declare const E2EE_EPOCH_EVENT_TYPE: "lunacast.e2ee.epoch.v1";
+export declare const E2EE_MAX_EPOCH_JUMP: 64;
+
+export interface E2eeEpochControlRecord {
+  epoch: number;
+  scheme: "sframe" | "moq-secure-objects";
+  keyDelivery: "ratchet" | "external-kms" | "mls";
+  graceMs: number;
+  fingerprint: string;
+}
+
+export declare function validateE2eeEpochControlRecord(
+  data: Record<string, unknown>,
+): E2eeEpochControlRecord;
+
+export declare class E2eeEpochCoordinator {
+  constructor(
+    roomE2eeCtx: unknown,
+    opts?: {
+      onExternalKeyRequest?: (
+        rec: E2eeEpochControlRecord & { curEpoch: number },
+      ) => Promise<Uint8Array>;
+      onRotated?: (res: Record<string, unknown>) => void;
+      maxJump?: number;
+    },
+  );
+  handleControlRecord(
+    rawData: Record<string, unknown>,
+    opts?: { nowMs?: number },
+  ): Promise<Record<string, unknown>>;
+}

@@ -178,6 +178,12 @@ fn append_worker_tail_args(
     child_args.push("--allow-insecure-transport=true")
   }
   child_args.push("--cascade-link-cost=\{cfg.cascade_link_cost}")
+  if cfg.cascade_reannounce {
+    child_args.push("--cascade-reannounce=true")
+  }
+  child_args.push(
+    "--cascade-reannounce-holddown-ms=\{cfg.cascade_reannounce_holddown_ms}",
+  )
   child_args.push("--max-rooms-per-node=\{cfg.max_rooms_per_node}")
   child_args.push(
     "--max-participants-per-room=\{cfg.max_participants_per_room}",

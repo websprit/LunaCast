@@ -23,8 +23,11 @@ Verifies without third-party dependencies:
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -32,6 +35,7 @@ CONFIG_SOURCES = [
     ROOT / "server/config.mbt",
     ROOT / "server/config_parse.mbt",
 ]
+METRICS_SOURCE = ROOT / "server/metrics.mbt"
 DEPLOY_DIR = ROOT / "deploy"
 
 FORBIDDEN_CLI_FLAGS = {
@@ -205,15 +209,171 @@ def check_yaml_syntax(yaml_files: list[pathlib.Path], failures: list[str]) -> st
     return "pyyaml"
 
 
+def extract_exported_metrics() -> set[str]:
+    src = METRICS_SOURCE.read_text(encoding="utf-8")
+    names = set(re.findall(r'"(lunacast_[a-z0-9_]+)"', src))
+    names.update(re.findall(r"(lunacast_[a-z0-9_]+)\{", src))
+    # Histograms also export `_bucket`, `_sum`, and `_count` series in Prometheus format.
+    for h in ("lunacast_subscribe_setup_duration_ms", "lunacast_first_frame_latency_ms"):
+        if h in names:
+            names.add(f"{h}_bucket")
+            names.add(f"{h}_sum")
+            names.add(f"{h}_count")
+    return names
+
+
+def check_grafana_dashboard(
+    path: pathlib.Path, exported_metrics: set[str], failures: list[str]
+) -> int:
+    if not path.is_file():
+        failures.append(f"Missing Grafana dashboard: {path.relative_to(ROOT)}")
+        return 0
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        failures.append(f"{path.relative_to(ROOT)}: invalid JSON: {exc}")
+        return 0
+    panels = data.get("panels", [])
+    if not isinstance(panels, list) or len(panels) < 8:
+        failures.append(f"{path.relative_to(ROOT)}: expected >= 8 Grafana panels")
+        return 0
+    referenced: set[str] = set()
+    for p in panels:
+        for tgt in p.get("targets", []):
+            expr = tgt.get("expr", "")
+            for m in re.findall(r"\b(lunacast_[a-z0-9_]+)\b", expr):
+                referenced.add(m)
+                if m not in exported_metrics:
+                    failures.append(
+                        f"{path.relative_to(ROOT)}: unknown metric '{m}' in panel '{p.get('title')}' (not in server/metrics.mbt)"
+                    )
+    for tmpl in data.get("templating", {}).get("list", []):
+        for m in re.findall(r"\b(lunacast_[a-z0-9_]+)\b", str(tmpl.get("query", ""))):
+            referenced.add(m)
+            if m not in exported_metrics:
+                failures.append(
+                    f"{path.relative_to(ROOT)}: unknown metric '{m}' in template variable (not in server/metrics.mbt)"
+                )
+    if len(referenced) < 10:
+        failures.append(f"{path.relative_to(ROOT)}: expected >= 10 distinct metrics in dashboard")
+    return len(referenced)
+
+
+def check_prometheus_rules(
+    path: pathlib.Path, exported_metrics: set[str], failures: list[str]
+) -> int:
+    if not path.is_file():
+        failures.append(f"Missing PrometheusRule: {path.relative_to(ROOT)}")
+        return 0
+    text = path.read_text(encoding="utf-8")
+    refs = set(re.findall(r"\b(lunacast_[a-z0-9_]+)\b", text))
+    if not refs:
+        failures.append(f"{path.relative_to(ROOT)}: no lunacast_* metrics referenced in alert rules")
+    for m in sorted(refs):
+        if m not in exported_metrics:
+            failures.append(
+                f"{path.relative_to(ROOT)}: unknown alert metric '{m}' (not in server/metrics.mbt)"
+            )
+    return len(refs)
+
+
+def check_helm_chart(
+    chart_dir: pathlib.Path,
+    valid_flags: set[str],
+    valid_envs: set[str],
+    exported_metrics: set[str],
+    failures: list[str],
+) -> str:
+    required_files = [
+        "Chart.yaml",
+        "values.yaml",
+        "templates/_helpers.tpl",
+        "templates/daemonset.yaml",
+        "templates/statefulset.yaml",
+        "templates/service.yaml",
+        "templates/pdb.yaml",
+        "templates/serviceaccount.yaml",
+        "templates/configmap.yaml",
+        "templates/servicemonitor.yaml",
+        "templates/prometheusrule.yaml",
+    ]
+    for rf in required_files:
+        if not (chart_dir / rf).is_file():
+            failures.append(f"Missing Helm chart file: {(chart_dir / rf).relative_to(ROOT)}")
+    if failures:
+        return "missing"
+
+    helpers = chart_dir / "templates/_helpers.tpl"
+    check_cli_flags(helpers, valid_flags, failures)
+    # Check Helm podSpec production redlines (ignoring Go template expression in terminationGracePeriodSeconds).
+    htext = helpers.read_text(encoding="utf-8")
+    for snippet, err in [
+        ("hostNetwork: true", "missing hostNetwork: true"),
+        ("dnsPolicy: ClusterFirstWithHostNet", "missing dnsPolicy: ClusterFirstWithHostNet"),
+        ("readOnlyRootFilesystem: true", "missing readOnlyRootFilesystem: true"),
+        ("runAsNonRoot: true", "missing runAsNonRoot: true"),
+        ("path: /livez", "missing /livez probe"),
+        ("path: /readyz", "missing /readyz probe"),
+        ("--node-id-from-hostname", "missing --node-id-from-hostname"),
+        ("--admin-http=127.0.0.1:", "admin HTTP must bind to 127.0.0.1"),
+    ]:
+        if snippet not in htext:
+            failures.append(f"{helpers.relative_to(ROOT)}: {err}")
+    for m in re.finditer(r"^\s*-\s*name:\s*(LUNACAST_[A-Z0-9_]+)\s*$", htext, flags=re.MULTILINE):
+        if m.group(1) not in valid_envs:
+            failures.append(f"{helpers.relative_to(ROOT)}: unknown env var {m.group(1)}")
+
+    # Ensure values.yaml never sets limits.cpu (zero CFS throttling).
+    vtext = (chart_dir / "values.yaml").read_text(encoding="utf-8")
+    in_lim = False
+    lim_ind = -1
+    for lineno, line in enumerate(vtext.splitlines(), start=1):
+        raw = line.rstrip()
+        if not raw or raw.lstrip().startswith("#"):
+            continue
+        ind = len(raw) - len(raw.lstrip())
+        if raw.lstrip() == "limits:":
+            in_lim = True
+            lim_ind = ind
+            continue
+        if in_lim:
+            if ind <= lim_ind:
+                in_lim = False
+            elif re.match(r"^\s*cpu\s*:", raw):
+                failures.append(f"{(chart_dir / 'values.yaml').relative_to(ROOT)}:{lineno}: FORBIDDEN limits.cpu")
+
+    check_prometheus_rules(chart_dir / "templates/prometheusrule.yaml", exported_metrics, failures)
+
+    if shutil.which("helm"):
+        for extra in (
+            ["--set", "workloadKind=DaemonSet"],
+            ["--set", "workloadKind=StatefulSet", "--set", "recorder.enabled=true", "--set", "rtmpIngest.enabled=true"],
+        ):
+            proc = subprocess.run(
+                ["helm", "template", "lunacast", str(chart_dir), *extra],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                failures.append(f"helm template {' '.join(extra)} failed: {proc.stderr.strip()}")
+            elif re.search(r"limits:\n\s+cpu:", proc.stdout):
+                failures.append(f"helm template {' '.join(extra)} rendered FORBIDDEN limits.cpu")
+        return "helm-template"
+    return "structural"
+
+
 def main() -> int:
     valid_flags, valid_envs = extract_supported_contract()
+    exported_metrics = extract_exported_metrics()
     failures: list[str] = []
 
     yaml_files = sorted((DEPLOY_DIR / "k8s").glob("*.yaml"))
+    mon_yaml_files = sorted((DEPLOY_DIR / "k8s/monitoring").glob("*.yaml"))
     if len(yaml_files) < 7:
         failures.append(f"Expected >= 7 K8s YAML manifests under deploy/k8s/, found {len(yaml_files)}")
 
-    yaml_mode = check_yaml_syntax(yaml_files, failures)
+    yaml_mode = check_yaml_syntax(yaml_files + mon_yaml_files, failures)
     check_kustomization(DEPLOY_DIR / "k8s/kustomization.yaml", failures)
 
     for target in [
@@ -231,6 +391,18 @@ def main() -> int:
     check_k8s_workload(DEPLOY_DIR / "k8s/daemonset.yaml", valid_envs, failures)
     check_k8s_workload(DEPLOY_DIR / "k8s/statefulset.yaml", valid_envs, failures)
 
+    graf_metrics = check_grafana_dashboard(
+        DEPLOY_DIR / "grafana/lunacast-overview.json", exported_metrics, failures
+    )
+    alert_metrics = check_prometheus_rules(
+        DEPLOY_DIR / "k8s/monitoring/prometheusrule.yaml", exported_metrics, failures
+    )
+    if not (DEPLOY_DIR / "k8s/monitoring/servicemonitor.yaml").is_file():
+        failures.append("Missing deploy/k8s/monitoring/servicemonitor.yaml")
+    helm_mode = check_helm_chart(
+        DEPLOY_DIR / "helm/lunacast", valid_flags, valid_envs, exported_metrics, failures
+    )
+
     if failures:
         print("Deploy manifest verification FAILED:", file=sys.stderr)
         for item in failures:
@@ -238,7 +410,8 @@ def main() -> int:
         return 1
 
     print(
-        f"Deploy manifests verified ({len(yaml_files)} K8s YAML [{yaml_mode}] + systemd + windows; "
+        f"Deploy manifests verified ({len(yaml_files)} K8s + {len(mon_yaml_files)} monitoring YAML [{yaml_mode}] + "
+        f"Helm [{helm_mode}] + Grafana [{graf_metrics} metrics] + Alerts [{alert_metrics} metrics] + systemd + windows; "
         f"{len(valid_flags)} CLI flags & {len(valid_envs)} env vars matched against server/config*.mbt)."
     )
     return 0

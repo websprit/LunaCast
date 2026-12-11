@@ -293,6 +293,8 @@ pub fn cli_usage_text() -> String {
   "  --cluster=standalone|etcd|redis|gossip\n" +
   "  --cluster-endpoints=<ep1,ep2,...> Directory endpoints or gossip seed peers\n" +
   "  --cascade-link-cost=<1..100000>   Route cost advertised by this node (default: 100)\n" +
+  "  --cascade-reannounce=true|false   Enable Mid-Tier Edge->Mid->Origin tree re-announcement\n" +
+  "  --cascade-reannounce-holddown-ms=<100..60000> Withdrawal holddown hysteresis ms (default: 2000)\n" +
   "  --max-rooms-per-node=<1..65535>   Max active rooms per worker (default: 256)\n" +
   "  --max-participants-per-room=<N>   Max active participants per room (default: 256)\n" +
   "  --max-publish-ops-per-track=<N>   Per-track publish rate cap in obj/s (0 = unlimited)\n" +

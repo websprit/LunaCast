@@ -1,0 +1,57 @@
+{{- if .Values.rtmpIngest.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "lunacast.fullname" . }}-rtmp-ingest
+  labels:
+    {{- include "lunacast.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rtmp-ingest
+spec:
+  replicas: {{ .Values.rtmpIngest.replicas }}
+  selector:
+    matchLabels:
+      {{- include "lunacast.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: rtmp-ingest
+  template:
+    metadata:
+      labels:
+        {{- include "lunacast.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: rtmp-ingest
+    spec:
+      serviceAccountName: {{ include "lunacast.serviceAccountName" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rtmp-ingest
+          image: "{{ .Values.rtmpIngest.image.repository }}:{{ .Values.rtmpIngest.image.tag }}"
+          imagePullPolicy: {{ .Values.rtmpIngest.image.pullPolicy }}
+          args:
+            - --rtmp-listen={{ .Values.rtmpIngest.listenAddr }}
+            - --tls-cert-file=/var/run/lunacast/tls/tls.crt
+            - --tls-key-file=/var/run/lunacast/tls/tls.key
+            - --relay-addr={{ .Values.rtmpIngest.relayAddr }}
+            - --max-conns-per-ip={{ .Values.rtmpIngest.maxConnsPerIp }}
+          ports:
+            - name: rtmps
+              containerPort: 1935
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tls
+              mountPath: /var/run/lunacast/tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ .Values.rtmpIngest.tlsSecretName }}
+            defaultMode: 0400
+{{- end }}

@@ -26,6 +26,9 @@ pub fn RoomManager::auto_register_published_track(
   }
   let ns_str = "room/\{room_id}/\{uid}"
   let low = track_name.to_lower()
+  if low == "e2ee-ctrl" && !caps.is_admin {
+    return None
+  }
   let is_sframe = is_sframe_track_name(low)
   let enc_scheme : String? = if is_sframe {
     Some(@msf.msf_encryption_sframe)
@@ -48,13 +51,18 @@ pub fn RoomManager::auto_register_published_track(
     low.has_prefix("events-")
   let is_audio = !is_event_tl && classify_track_source_role(low) == "microphone"
   let new_mt = if is_event_tl {
+    let ev_type = if low == "e2ee-ctrl" {
+      "lunacast.e2ee.epoch.v1"
+    } else {
+      "com.lunacast.events.v1"
+    }
     let ev_fields : Map[String, Json] = Map([
       ("name", Json::string(track_name)),
       ("namespace", Json::string(ns_str)),
       ("packaging", Json::string("eventtimeline")),
       ("isLive", Json::boolean(true)),
       ("role", Json::string("eventtimeline")),
-      ("eventType", Json::string("com.lunacast.events.v1")),
+      ("eventType", Json::string(ev_type)),
     ])
     if enc_scheme is Some(es) {
       ev_fields["encryptionScheme"] = Json::string(es)

@@ -1,0 +1,63 @@
+{{- if .Values.recorder.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "lunacast.fullname" . }}-recorder
+  labels:
+    {{- include "lunacast.labels" . | nindent 4 }}
+    app.kubernetes.io/component: recorder
+spec:
+  replicas: {{ .Values.recorder.replicas }}
+  selector:
+    matchLabels:
+      {{- include "lunacast.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: recorder
+  template:
+    metadata:
+      labels:
+        {{- include "lunacast.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: recorder
+    spec:
+      serviceAccountName: {{ include "lunacast.serviceAccountName" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: recorder
+          image: "{{ .Values.recorder.image.repository }}:{{ .Values.recorder.image.tag }}"
+          imagePullPolicy: {{ .Values.recorder.image.pullPolicy }}
+          args:
+            - record
+            - --addr={{ .Values.recorder.relayAddr }}
+            - --room={{ .Values.recorder.room }}
+            - --format={{ .Values.recorder.format }}
+            - --output-dir=/var/run/lunacast/recordings
+            - --token-file=/var/run/lunacast/secrets/recorder-jwt
+            {{- if .Values.recorder.s3Endpoint }}
+            - --s3-endpoint={{ .Values.recorder.s3Endpoint }}
+            - --s3-bucket={{ .Values.recorder.s3Bucket }}
+            - --s3-region={{ .Values.recorder.s3Region }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: recordings
+              mountPath: /var/run/lunacast/recordings
+            - name: secrets
+              mountPath: /var/run/lunacast/secrets
+              readOnly: true
+      volumes:
+        - name: recordings
+          emptyDir: {}
+        - name: secrets
+          secret:
+            secretName: {{ .Values.existingSecret }}
+            defaultMode: 0400
+{{- end }}

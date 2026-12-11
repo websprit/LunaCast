@@ -205,6 +205,7 @@ test "Security P0: per-stream StreamAuthGrant prevents single-slot last_claims o
     max_bitrate_bps: 0L,
     hidden: false,
     recorder: false,
+    is_admin: false,
     can_publish_sources: [],
     exp_sec: Some(1000L),
   }
@@ -218,6 +219,7 @@ test "Security P0: per-stream StreamAuthGrant prevents single-slot last_claims o
     max_bitrate_bps: 0L,
     hidden: false,
     recorder: false,
+    is_admin: false,
     can_publish_sources: [],
     exp_sec: Some(9999L),
   }
@@ -557,6 +559,7 @@ test "Security P1: room-scoped kick revocation isolates same-named uid across ro
     max_bitrate_bps: 0L,
     hidden: false,
     recorder: false,
+    is_admin: false,
     can_publish_sources: [],
     exp_sec: Some(now_sec + 3600L),
   }

@@ -428,6 +428,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
           )
         }
       }
+      self.tick_cascade_tree_reannounce(ctx, now_ms)
       let sync_now_us = ctx.clock.now_us()
       for d in deltas {
         match d {

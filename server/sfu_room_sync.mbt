@@ -33,7 +33,7 @@ fn WorkerRuntime::snapshot_local_room_syncs(
             can_publish_sources: cl.can_publish_sources,
             hidden: cl.hidden,
             recorder: cl.recorder,
-            is_admin: false,
+            is_admin: cl.is_admin,
           },
           cl.generation,
         )
@@ -52,6 +52,7 @@ fn WorkerRuntime::snapshot_local_room_syncs(
       "sources": Json::array(src_json),
       "hidden": Json::boolean(caps.hidden),
       "recorder": Json::boolean(caps.recorder),
+      "is_admin": Json::boolean(caps.is_admin),
     }
     out.push(@cluster.string_to_utf8_bytes(obj.stringify()))
   }
@@ -227,7 +228,7 @@ fn WorkerRuntime::apply_incoming_room_sync(
       can_publish_sources: json_str_list_field(obj, "sources"),
       hidden: json_bool_field(obj, "hidden"),
       recorder: json_bool_field(obj, "recorder"),
-      is_admin: false,
+      is_admin: json_bool_field(obj, "is_admin"),
     }
     let gen = json_i64_field(obj, "gen").unwrap_or(1L)
     if self.rooms.auto_register_published_track(

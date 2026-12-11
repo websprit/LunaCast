@@ -247,7 +247,10 @@
             "cluster/cluster_test.mbt::Phase 2.2: StaticGossipDirectory resets SeqWindow",
             "server/security_regression_wbtest.mbt::Phase 2.3: Admin HTTP enforces 429 rate limit",
             "server/relay_mode_test.mbt::Phase 3.2: Plan B multi-worker L2 metrics aggregation",
-            "server/security_regression_wbtest.mbt::Stage 6: agent.dispatch webhook SSRF guard, supervisor passthrough, auto-dispatch, and HMAC-signed POST /rooms/<id>/agents/dispatch"
+            "server/security_regression_wbtest.mbt::Stage 6: agent.dispatch webhook SSRF guard, supervisor passthrough, auto-dispatch, and HMAC-signed POST /rooms/<id>/agents/dispatch",
+            "server/cascade_tree_test.mbt::Stage 8.1: CascadeTreeState prefix aggregation, anti-loop hop_path, holddown withdrawal, and supervisor flags",
+            "server/cascade_tree_test.mbt::Stage 8.1 E2E: Origin(1) -> Mid(2, cascade_reannounce=true) -> Edge(3) 3-tier Raw QUIC mTLS tree cascade",
+            "server/cascade_tree_test.mbt::Stage 8.2: e2ee-ctrl admin-only JWT publish enforcement, catalog eventType, and kick PCS rotation hint"
           ]
         }
       ],

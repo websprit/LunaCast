@@ -107,6 +107,8 @@ pub struct LunaCastConfig {
   priv mesh_leaf_cert_der : Bytes
   priv mesh_ca_cert_der : Bytes
   priv cascade_link_cost : UInt32
+  priv cascade_reannounce : Bool
+  priv cascade_reannounce_holddown_ms : Int32
   priv max_rooms_per_node : Int32
   priv max_participants_per_room : Int32
   priv max_publish_ops_per_track : Int32
@@ -435,6 +437,8 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     mesh_leaf_cert_der: b"",
     mesh_ca_cert_der: b"",
     cascade_link_cost: @cluster.default_route_link_cost,
+    cascade_reannounce: false,
+    cascade_reannounce_holddown_ms: 2_000,
     max_rooms_per_node: 256,
     max_participants_per_room: 256,
     max_publish_ops_per_track: 0,
@@ -497,6 +501,8 @@ pub fn LunaCastConfig::with_overrides(
   allow_insecure_transport? : Bool,
   auto_room_catalog? : Bool,
   cascade_link_cost? : UInt32,
+  cascade_reannounce? : Bool,
+  cascade_reannounce_holddown_ms? : Int32,
   max_rooms_per_node? : Int32,
   max_participants_per_room? : Int32,
   max_publish_ops_per_track? : Int32,
@@ -522,6 +528,15 @@ pub fn LunaCastConfig::with_overrides(
   let lc = cascade_link_cost.unwrap_or(self.cascade_link_cost)
   if lc == 0U || lc > 100_000U {
     raise Failure::Failure("cascade_link_cost must be in 1..100000")
+  }
+  let cr = cascade_reannounce.unwrap_or(self.cascade_reannounce)
+  let ch = cascade_reannounce_holddown_ms.unwrap_or(
+    self.cascade_reannounce_holddown_ms,
+  )
+  if ch < 100 || ch > 60_000 {
+    raise Failure::Failure(
+      "cascade_reannounce_holddown_ms must be in 100..60000",
+    )
   }
   let mr = max_rooms_per_node.unwrap_or(self.max_rooms_per_node)
   if mr < 1 || mr > 65_535 {
@@ -663,6 +678,8 @@ pub fn LunaCastConfig::with_overrides(
     mesh_leaf_cert_der: self.mesh_leaf_cert_der,
     mesh_ca_cert_der: self.mesh_ca_cert_der,
     cascade_link_cost: lc,
+    cascade_reannounce: cr,
+    cascade_reannounce_holddown_ms: ch,
     max_rooms_per_node: mr,
     max_participants_per_room: mp,
     max_publish_ops_per_track: mpo,

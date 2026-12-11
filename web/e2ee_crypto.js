@@ -1495,3 +1495,135 @@ export function decodePrivateLocPayload(plaintext) {
     mediaPayload: raw.subarray(off + propLen),
   };
 }
+
+// ----------------------------------------------------------------------------
+// Stage 8.2 (Decision 3A): Enterprise E2EE Automatic Epoch Coordinator
+// - Handles admin-authenticated `e2ee-ctrl` MSF `eventtimeline` records
+//   (`eventType = "lunacast.e2ee.epoch.v1"`).
+// - Strictly rejects plaintext key material inside event JSON (zero-knowledge SFU!).
+// - Enforces bounded monotonic jump `curEpoch < nextEpoch <= curEpoch + 64`.
+// - Preserves flat dual-slot `prev_epoch` grace window (default 10,000 ms).
+// - Delegates `"external-kms"` / `"mls"` to pluggable authenticated key provider.
+// ----------------------------------------------------------------------------
+
+export const E2EE_EPOCH_EVENT_TYPE = "lunacast.e2ee.epoch.v1";
+export const E2EE_MAX_EPOCH_JUMP = 64;
+const FORBIDDEN_E2EE_CTRL_KEY_FIELDS = new Set([
+  "rawSecret",
+  "raw_secret",
+  "trackBaseKey",
+  "track_base_key",
+  "baseKey",
+  "base_key",
+  "secret",
+  "passphrase",
+  "key",
+]);
+
+export function validateE2eeEpochControlRecord(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("e2ee-ctrl record data must be a JSON object");
+  }
+  for (const k of Object.keys(data)) {
+    if (FORBIDDEN_E2EE_CTRL_KEY_FIELDS.has(k)) {
+      throw new Error(`Forbidden plaintext key field '${k}' in e2ee-ctrl event`);
+    }
+  }
+  const epoch = data.epoch;
+  if (!Number.isInteger(epoch) || epoch < 1 || epoch > 0xffff_ffff) {
+    throw new Error("e2ee-ctrl record requires integer epoch in 1..4294967295");
+  }
+  const scheme = String(data.scheme || "sframe").trim().toLowerCase();
+  if (scheme !== "sframe" && scheme !== "moq-secure-objects") {
+    throw new Error(`Unsupported e2ee-ctrl scheme '${scheme}'`);
+  }
+  const keyDelivery = String(data.key_delivery || "ratchet").trim().toLowerCase();
+  if (keyDelivery !== "ratchet" && keyDelivery !== "external-kms" && keyDelivery !== "mls") {
+    throw new Error(`Unsupported e2ee-ctrl key_delivery '${keyDelivery}'`);
+  }
+  const graceRaw = data.grace_ms === undefined ? 10_000 : Number(data.grace_ms);
+  if (!Number.isFinite(graceRaw) || graceRaw < 0 || graceRaw > 300_000) {
+    throw new Error("e2ee-ctrl grace_ms must be in 0..300000");
+  }
+  const fingerprint = typeof data.fingerprint === "string" ? data.fingerprint.trim().toLowerCase() : "";
+  if (fingerprint && !/^[0-9a-f]{8,64}$/.test(fingerprint)) {
+    throw new Error("e2ee-ctrl fingerprint must be lowercase hex (8..64 chars)");
+  }
+  return {
+    epoch,
+    scheme,
+    keyDelivery,
+    graceMs: Math.trunc(graceRaw),
+    fingerprint,
+  };
+}
+
+export class E2eeEpochCoordinator {
+  constructor(roomE2eeCtx, { onExternalKeyRequest = null, onRotated = null, maxJump = E2EE_MAX_EPOCH_JUMP } = {}) {
+    if (!roomE2eeCtx) {
+      throw new Error("E2eeEpochCoordinator requires an active roomE2eeCtx");
+    }
+    this.ctx = roomE2eeCtx;
+    this.onExternalKeyRequest = onExternalKeyRequest;
+    this.onRotated = onRotated;
+    this.maxJump = Math.max(1, Math.min(E2EE_MAX_EPOCH_JUMP, Number(maxJump) || E2EE_MAX_EPOCH_JUMP));
+    this._chain = Promise.resolve();
+  }
+
+  handleControlRecord(rawData, { nowMs = Date.now() } = {}) {
+    const parsed = validateE2eeEpochControlRecord(rawData);
+    const run = async () => {
+      const curEpoch = Number(this.ctx.epoch);
+      if (parsed.epoch <= curEpoch) {
+        return { applied: false, reason: "stale_epoch", curEpoch, targetEpoch: parsed.epoch };
+      }
+      const delta = parsed.epoch - curEpoch;
+      if (delta > this.maxJump) {
+        return { applied: false, reason: "epoch_jump_exceeds_guard", curEpoch, targetEpoch: parsed.epoch };
+      }
+      if (parsed.keyDelivery === "ratchet") {
+        await this.ctx.rotateRatchet({ steps: delta, nowMs, graceMs: parsed.graceMs });
+        if (parsed.fingerprint && !this.ctx.fingerprintHex.startsWith(parsed.fingerprint)) {
+          return {
+            applied: true,
+            warning: "fingerprint_mismatch",
+            epoch: Number(this.ctx.epoch),
+            fingerprintHex: this.ctx.fingerprintHex,
+          };
+        }
+      } else {
+        if (typeof this.onExternalKeyRequest !== "function") {
+          return { applied: false, reason: "missing_external_kms_provider", curEpoch, targetEpoch: parsed.epoch };
+        }
+        const rawSecret = await this.onExternalKeyRequest({ ...parsed, curEpoch });
+        const bytes = asUint8View(rawSecret);
+        if (bytes.byteLength !== 32) {
+          throw new Error("External KMS/MLS provider must return exactly 32 bytes raw_secret");
+        }
+        await this.ctx.rotateRawSecret(bytes, { nowMs, graceMs: parsed.graceMs });
+        if (parsed.fingerprint && !this.ctx.fingerprintHex.startsWith(parsed.fingerprint)) {
+          return {
+            applied: true,
+            warning: "fingerprint_mismatch",
+            epoch: Number(this.ctx.epoch),
+            fingerprintHex: this.ctx.fingerprintHex,
+          };
+        }
+      }
+      const out = {
+        applied: true,
+        epoch: Number(this.ctx.epoch),
+        keyDelivery: parsed.keyDelivery,
+        graceMs: parsed.graceMs,
+        fingerprintHex: this.ctx.fingerprintHex,
+      };
+      if (typeof this.onRotated === "function") {
+        try { this.onRotated(out); } catch {}
+      }
+      return out;
+    };
+    const next = this._chain.then(run, run);
+    this._chain = next.catch(() => {});
+    return next;
+  }
+}

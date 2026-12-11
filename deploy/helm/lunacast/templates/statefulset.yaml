@@ -1,0 +1,25 @@
+{{- if eq .Values.workloadKind "StatefulSet" }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "lunacast.fullname" . }}
+  labels:
+    {{- include "lunacast.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "lunacast.fullname" . }}-headless
+  replicas: {{ .Values.replicaCount }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "lunacast.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "lunacast.selectorLabels" . | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.server.adminPort | quote }}
+        prometheus.io/path: "/metrics"
+    spec:
+      {{- include "lunacast.podSpec" . | nindent 6 }}
+{{- end }}

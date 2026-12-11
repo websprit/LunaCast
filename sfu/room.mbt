@@ -63,13 +63,17 @@ pub(all) struct WebhookEvent {
 
 ///|
 pub fn WebhookEvent::to_json(self : WebhookEvent) -> Json {
-  {
-    "event": Json::string(self.event_type),
-    "room_id": Json::string(self.room_id),
-    "participant_id": Json::string(self.participant_id),
-    "detail": Json::string(self.detail),
-    "timestamp_ms": Json::number(self.timestamp_ms.to_double()),
+  let m : Map[String, Json] = Map([
+    ("event", Json::string(self.event_type)),
+    ("room_id", Json::string(self.room_id)),
+    ("participant_id", Json::string(self.participant_id)),
+    ("detail", Json::string(self.detail)),
+    ("timestamp_ms", Json::number(self.timestamp_ms.to_double())),
+  ])
+  if self.event_type == "participant_kicked" {
+    m["recommended_e2ee_rotation"] = Json::boolean(true)
   }
+  Json::object(m)
 }
 
 ///|
@@ -375,6 +379,13 @@ pub fn RoomManager::upsert_participant_tracks(
     return Err("hidden participant cannot publish media tracks")
   }
   for tr in tracks {
+    if (
+        tr.name().to_lower() == "e2ee-ctrl" ||
+        tr.get_string("eventType") == Some("lunacast.e2ee.epoch.v1")
+      ) &&
+      !part.caps.is_admin {
+      return Err("e2ee-ctrl epoch coordination track requires admin privilege")
+    }
     if !source_allowed(part.caps, tr) {
       return Err("track source denied by can_publish_sources capability")
     }

@@ -15,9 +15,13 @@ import {
 }
 
 // Values
+pub fn aggregate_reannounce_prefix(@wire.TrackNamespace) -> @wire.TrackNamespace
+
 pub fn auth_decision_error(AuthDecision) -> (UInt64, Bytes)?
 
-pub fn build_jwt_claims(subject? : String, jti? : String, root? : String, pub_prefixes? : Array[String], sub_prefixes? : Array[String], generation? : Int64, max_bitrate_bps? : Int64, hidden? : Bool, recorder? : Bool, can_publish_sources? : Array[String], exp_sec? : Int64, nbf_sec? : Int64) -> Map[String, @json.Json]
+pub fn build_jwt_claims(subject? : String, jti? : String, root? : String, pub_prefixes? : Array[String], sub_prefixes? : Array[String], generation? : Int64, max_bitrate_bps? : Int64, hidden? : Bool, recorder? : Bool, is_admin? : Bool, can_publish_sources? : Array[String], exp_sec? : Int64, nbf_sec? : Int64) -> Map[String, @json.Json]
+
+pub fn build_reannounced_route(UInt16, UInt64, UInt32, @wire.TrackNamespace, @cluster.RouteOrigin, max_hops? : Byte) -> @cluster.RouteOrigin?
 
 pub fn cid_secret_from_cluster_secret(BytesView, config_rotation? : Byte) -> @cid.CidSecret
 
@@ -119,6 +123,7 @@ pub(all) struct AuthClaims {
   max_bitrate_bps : Int64
   hidden : Bool
   recorder : Bool
+  is_admin : Bool
   can_publish_sources : Array[String]
   exp_sec : Int64?
 }
@@ -143,6 +148,15 @@ pub fn AuthVerifier::new(hs256_secret? : Bytes, ed25519_pub? : Bytes, required_r
 pub fn AuthVerifier::next_revocation_gen(Self, String) -> Int64
 pub fn AuthVerifier::revoke_jti(Self, String) -> Unit
 pub fn AuthVerifier::revoke_subject_below(Self, String, Int64) -> Unit
+
+pub struct CascadeTreeState {
+  // private fields
+}
+pub fn CascadeTreeState::active_count(Self) -> Int32
+pub fn CascadeTreeState::new() -> Self
+pub fn CascadeTreeState::plan_tick(Self, UInt16, UInt64, UInt32, UInt64, UInt64, Array[(@wire.TrackNamespace, @cluster.RouteOrigin)], (@wire.TrackNamespace) -> Bool, UInt64) -> (Array[@cluster.RouteOrigin], Array[@wire.TrackNamespace])
+pub fn CascadeTreeState::total_announced(Self) -> UInt64
+pub fn CascadeTreeState::total_withdrawn(Self) -> UInt64
 
 #derive(Eq, @debug.Debug)
 pub(all) enum DirectoryKind {
@@ -184,7 +198,7 @@ pub async fn LunaCastConfig::resolve_secret_files(Self) -> Result[Self, String]
 pub fn LunaCastConfig::role(Self) -> ServerRole
 pub fn LunaCastConfig::server_mode(Self) -> ServerMode
 pub fn LunaCastConfig::validate_runtime_security(Self) -> Result[Unit, String]
-pub fn LunaCastConfig::with_overrides(Self, role? : ServerRole, dispatch? : DispatchMode, ebpf_fallback_pure? : Bool, node_id? : UInt16, workers? : Int32, worker_slot? : Byte, listen_udp? : String, worker_addrs? : Array[String], public_uri? : String, mesh_listen_udp? : String, mesh_advertise? : String, mesh_sni? : String, loop_listen_tcp? : String, sibling_loops? : Array[(Byte, String)], supervisor_ctrl_tcp? : String, proxy_return_udp? : String, admin_http? : String, ws_listen_tcp? : String, tls_cert_file? : String, tls_key_file? : String, enable_debug_http? : Bool, admin_token? : String, drain_grace_ms? : Int32, cluster_kind? : DirectoryKind, cluster_endpoints? : Array[String], gossip_listen_udp? : String, redis_username? : String, redis_password? : String, cluster_secret? : Bytes, cert_seed? : Bytes, trusted_cert_files? : Array[String], trusted_cert_ders? : Array[Bytes], allowed_origins? : Array[String], require_origin? : Bool, high_throughput? : Bool, auth_jwt_secret? : Bytes, auth_jwt_ed25519_pub? : Bytes, auth_required_root? : String, allow_unauthenticated? : Bool, webhook_secret? : Bytes, allow_private_webhooks? : Bool, allow_insecure_transport? : Bool, auto_room_catalog? : Bool, cascade_link_cost? : UInt32, max_rooms_per_node? : Int32, max_participants_per_room? : Int32, max_publish_ops_per_track? : Int32, max_catalog_bytes? : Int32, admin_rate_limit_rpm? : Int32, server_mode? : ServerMode, log_format? : LogFormat, wt_max_sessions? : UInt64, agent_dispatch_webhook? : String) -> Self raise
+pub fn LunaCastConfig::with_overrides(Self, role? : ServerRole, dispatch? : DispatchMode, ebpf_fallback_pure? : Bool, node_id? : UInt16, workers? : Int32, worker_slot? : Byte, listen_udp? : String, worker_addrs? : Array[String], public_uri? : String, mesh_listen_udp? : String, mesh_advertise? : String, mesh_sni? : String, loop_listen_tcp? : String, sibling_loops? : Array[(Byte, String)], supervisor_ctrl_tcp? : String, proxy_return_udp? : String, admin_http? : String, ws_listen_tcp? : String, tls_cert_file? : String, tls_key_file? : String, enable_debug_http? : Bool, admin_token? : String, drain_grace_ms? : Int32, cluster_kind? : DirectoryKind, cluster_endpoints? : Array[String], gossip_listen_udp? : String, redis_username? : String, redis_password? : String, cluster_secret? : Bytes, cert_seed? : Bytes, trusted_cert_files? : Array[String], trusted_cert_ders? : Array[Bytes], allowed_origins? : Array[String], require_origin? : Bool, high_throughput? : Bool, auth_jwt_secret? : Bytes, auth_jwt_ed25519_pub? : Bytes, auth_required_root? : String, allow_unauthenticated? : Bool, webhook_secret? : Bytes, allow_private_webhooks? : Bool, allow_insecure_transport? : Bool, auto_room_catalog? : Bool, cascade_link_cost? : UInt32, cascade_reannounce? : Bool, cascade_reannounce_holddown_ms? : Int32, max_rooms_per_node? : Int32, max_participants_per_room? : Int32, max_publish_ops_per_track? : Int32, max_catalog_bytes? : Int32, admin_rate_limit_rpm? : Int32, server_mode? : ServerMode, log_format? : LogFormat, wt_max_sessions? : UInt64, agent_dispatch_webhook? : String) -> Self raise
 pub fn LunaCastConfig::worker_addrs(Self) -> Array[String]
 pub fn LunaCastConfig::worker_slot(Self) -> Byte
 pub fn LunaCastConfig::workers(Self) -> Int32

@@ -81,6 +81,7 @@ jobs:
           node --test sdk/ts/test/*.test.mjs
           ./examples/05_ai_voice_agent_demo.sh --smoke-check
           ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
+          SOAK_SECONDS=2 ./scripts/bench_chaos_k8s.sh --skip-k8s
 
       - name: Run Headless Chrome WebTransport + MOQT draft-23 E2E
         run: ./scripts/interop_phase2_chrome.sh

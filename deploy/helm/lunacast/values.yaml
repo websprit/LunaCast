@@ -1,0 +1,99 @@
+# LunaCast Enterprise Helm Chart Values (v0.2.0)
+# Production Redlines enforced by default:
+# - Zero-conntrack UDP via `hostNetwork: true` + `dnsPolicy: ClusterFirstWithHostNet`
+# - Zero Linux CFS throttling: ONLY `resources.requests.cpu` (NEVER `limits.cpu`)
+# - Non-root UID 10001 + `readOnlyRootFilesystem: true`
+# - Dynamic `--node-id-from-hostname`, loopback `--admin-http=127.0.0.1:8080`
+
+workloadKind: DaemonSet # DaemonSet | StatefulSet
+replicaCount: 3 # Used only when workloadKind == StatefulSet
+
+image:
+  repository: ghcr.io/websprit/lunacast
+  tag: "v0.2.0"
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  name: ""
+
+existingSecret: lunacast-secrets
+
+server:
+  serverMode: sfu # sfu | relay
+  workers: 4
+  dispatch: ebpf # ebpf | pure
+  ebpfFallback: true
+  quicPort: 4433
+  meshPort: 4434
+  wsPort: 8443
+  adminPort: 8080
+  publicUri: "https://edge.example.com:4433/moq"
+  allowedOrigins: "https://meet.example.com"
+  requireOrigin: true
+  autoRoomCatalog: true
+  authRequiredRoot: "room"
+  drainGraceMs: 30000
+  logFormat: json # json | text
+  wtMaxSessions: 1
+  cluster:
+    kind: standalone # standalone | etcd | redis | gossip
+    endpoints: ""
+    cascadeLinkCost: 100
+    cascadeReannounce: false
+    cascadeReannounceHolddownMs: 2000
+  quotas:
+    maxRoomsPerNode: 256
+    maxParticipantsPerRoom: 256
+    maxPublishOpsPerTrack: 0
+    maxCatalogBytes: 262144
+    adminRateLimitRpm: 120
+  agentDispatchWebhook: ""
+
+terminationGracePeriodSeconds: 90
+
+# Rule 1 (Zero CFS Throttling): set requests.cpu ONLY — NEVER add limits.cpu!
+resources:
+  requests:
+    cpu: "4"
+    memory: "512Mi"
+  limits:
+    memory: "2Gi"
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+    interval: 15s
+    scrapeTimeout: 10s
+  prometheusRule:
+    enabled: true
+
+recorder:
+  enabled: false
+  replicas: 1
+  image:
+    repository: ghcr.io/websprit/lunacast-recorder
+    tag: "v0.2.0"
+    pullPolicy: IfNotPresent
+  relayAddr: "127.0.0.1:4433"
+  room: "default"
+  format: "both"
+  s3Endpoint: ""
+  s3Bucket: ""
+  s3Region: "us-east-1"
+
+rtmpIngest:
+  enabled: false
+  replicas: 1
+  image:
+    repository: ghcr.io/websprit/lunacast-rtmp-ingest
+    tag: "v0.2.0"
+    pullPolicy: IfNotPresent
+  listenAddr: "0.0.0.0:1935"
+  relayAddr: "127.0.0.1:4433"
+  tlsSecretName: "lunacast-rtmps-tls"
+  maxConnsPerIp: 8

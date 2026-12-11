@@ -1,0 +1,175 @@
+{
+  "uid": "lunacast-overview",
+  "title": "LunaCast MOQT Relay & SFU Overview",
+  "tags": ["lunacast", "moqt", "sfu", "quic", "webtransport"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 2,
+  "refresh": "10s",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "Prometheus", "value": "Prometheus" }
+      },
+      {
+        "name": "node_id",
+        "type": "query",
+        "datasource": "${datasource}",
+        "query": "label_values(lunacast_active_peers, node_id)",
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "1. Node & Cluster Health",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Peers",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 1 },
+      "targets": [
+        { "expr": "sum(lunacast_active_peers{node_id=~\"$node_id\"})", "legendFormat": "Peers" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Active Tracks",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 1 },
+      "targets": [
+        { "expr": "sum(lunacast_active_tracks{node_id=~\"$node_id\"})", "legendFormat": "Tracks" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Active Rooms & Participants",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 1 },
+      "targets": [
+        { "expr": "sum(lunacast_active_rooms{node_id=~\"$node_id\"})", "legendFormat": "Rooms" },
+        { "expr": "sum(lunacast_active_room_participants{node_id=~\"$node_id\"})", "legendFormat": "Participants" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Worker Health, Draining & Directory Full Resyncs",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 1 },
+      "targets": [
+        { "expr": "lunacast_node_draining{node_id=~\"$node_id\"}", "legendFormat": "draining node={{node_id}} slot={{worker_slot}}" },
+        { "expr": "sum by (node_id) (rate(lunacast_directory_full_resyncs_total{node_id=~\"$node_id\"}[5m]))", "legendFormat": "resyncs/s node={{node_id}}" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "row",
+      "title": "2. Media Throughput & Forwarding Latency",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 6 }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Inbound & Fan-Out Object Rate (obj/s)",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 7 },
+      "targets": [
+        { "expr": "sum by (node_id) (rate(lunacast_objects_in_total{node_id=~\"$node_id\"}[1m]))", "legendFormat": "in obj/s node={{node_id}}" },
+        { "expr": "sum by (node_id) (rate(lunacast_objects_fanned_out_total{node_id=~\"$node_id\"}[1m]))", "legendFormat": "fanout obj/s node={{node_id}}" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Inbound Media Throughput (bytes/s)",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 7 },
+      "targets": [
+        { "expr": "sum by (node_id, worker_slot) (rate(lunacast_bytes_in_total{node_id=~\"$node_id\"}[1m]))", "legendFormat": "node={{node_id}} slot={{worker_slot}}" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Subscribe Setup & First-Frame Latency (P50 / P95 / P99 ms)",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 7 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le) (rate(lunacast_subscribe_setup_duration_ms_bucket{node_id=~\"$node_id\"}[5m])))", "legendFormat": "sub_setup P50" },
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(lunacast_subscribe_setup_duration_ms_bucket{node_id=~\"$node_id\"}[5m])))", "legendFormat": "sub_setup P95" },
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(lunacast_subscribe_setup_duration_ms_bucket{node_id=~\"$node_id\"}[5m])))", "legendFormat": "sub_setup P99" },
+        { "expr": "histogram_quantile(0.50, sum by (le) (rate(lunacast_first_frame_latency_ms_bucket{node_id=~\"$node_id\"}[5m])))", "legendFormat": "first_frame P50" },
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(lunacast_first_frame_latency_ms_bucket{node_id=~\"$node_id\"}[5m])))", "legendFormat": "first_frame P95" },
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(lunacast_first_frame_latency_ms_bucket{node_id=~\"$node_id\"}[5m])))", "legendFormat": "first_frame P99" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "row",
+      "title": "3. Congestion Control & Group Cache",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "PeerPacer Dropped Objects by Reason (obj/s)",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 15 },
+      "targets": [
+        { "expr": "sum by (reason) (rate(lunacast_pacer_dropped_objects_total{node_id=~\"$node_id\"}[1m]))", "legendFormat": "{{reason}}" }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Cache Hit Ratio & Late-Join Replays",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 15 },
+      "targets": [
+        { "expr": "sum(rate(lunacast_cache_hits_total{node_id=~\"$node_id\"}[5m])) / clamp_min(sum(rate(lunacast_cache_hits_total{node_id=~\"$node_id\"}[5m])) + sum(rate(lunacast_cache_misses_total{node_id=~\"$node_id\"}[5m])), 1)", "legendFormat": "hit_ratio" },
+        { "expr": "sum(rate(lunacast_late_join_replays_total{node_id=~\"$node_id\"}[1m]))", "legendFormat": "late_join_replays/s" },
+        { "expr": "sum(rate(lunacast_cache_evicted_groups_total{node_id=~\"$node_id\"}[1m]))", "legendFormat": "evicted_groups/s" }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Group Cache Memory Utilization (bytes)",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 15 },
+      "targets": [
+        { "expr": "sum by (node_id) (lunacast_cache_bytes_used{node_id=~\"$node_id\"})", "legendFormat": "used node={{node_id}}" },
+        { "expr": "sum by (node_id) (lunacast_cache_cap_bytes{node_id=~\"$node_id\"})", "legendFormat": "cap node={{node_id}}" }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "row",
+      "title": "4. L2/L3 Cascade & Deduplication Network",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 }
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Active Cascade Pulls & Upstream Deduplication Hits",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 23 },
+      "targets": [
+        { "expr": "sum by (node_id) (lunacast_cascade_active_pulls{node_id=~\"$node_id\"})", "legendFormat": "active_pulls node={{node_id}}" },
+        { "expr": "sum by (node_id) (rate(lunacast_cascade_upstream_pulls_total{node_id=~\"$node_id\"}[1m]))", "legendFormat": "pulls_started/s node={{node_id}}" },
+        { "expr": "sum by (node_id) (rate(lunacast_upstream_dedup_hits_total{node_id=~\"$node_id\"}[1m]))", "legendFormat": "dedup_hits/s node={{node_id}}" }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Cascade Inbound Traffic (bytes/s)",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 23 },
+      "targets": [
+        { "expr": "sum by (node_id, worker_slot) (rate(lunacast_cascade_bytes_total{node_id=~\"$node_id\"}[1m]))", "legendFormat": "node={{node_id}} slot={{worker_slot}}" }
+      ]
+    }
+  ]
+}

@@ -24,6 +24,7 @@ pub fn token_cli_usage_text() -> String {
   "  --jti=<id>                    Optional unique token ID\n" +
   "  --hidden=true|false           Hidden observer flag (cannot publish; omitted from roster)\n" +
   "  --recorder=true|false         Active compliance recorder flag\n" +
+  "  --admin=true|false            Room administrator flag (permits e2ee-ctrl epoch publish)\n" +
   "  --alg=HS256|EdDSA             Signing algorithm (default: HS256)\n" +
   "  --secret-file=<path>          Read HS256 secret (>=16B) or EdDSA 32B hex seed from file\n" +
   "  --print-ed25519-pub           Print 64-char hex Ed25519 public key derived from seed and exit\n" +
@@ -103,6 +104,7 @@ pub fn mint_room_jwt_from_args(
   let mut jti = ""
   let mut hidden = false
   let mut recorder = false
+  let mut is_admin = false
   let mut alg = "HS256"
   let mut json_out = false
 
@@ -175,6 +177,7 @@ pub fn mint_room_jwt_from_args(
       "jti" => jti = val.to_owned()
       "hidden" => hidden = val == "true" || val == "1"
       "recorder" => recorder = val == "true" || val == "1"
+      "admin" | "is-admin" => is_admin = val == "true" || val == "1"
       "alg" =>
         if val == "HS256" || val == "hs256" {
           alg = "HS256"
@@ -257,6 +260,7 @@ pub fn mint_room_jwt_from_args(
     max_bitrate_bps~,
     hidden~,
     recorder~,
+    is_admin~,
     can_publish_sources=sources,
     exp_sec~,
     nbf_sec=now_sec,

@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  E2eeEpochCoordinator,
   EventTimelineClient,
   createRoomE2eeContext,
   createSecureObjectsContext,
@@ -13,6 +14,7 @@ import {
   encodeEventTimelineJson,
   encodePrivateLocPayload,
   loadLunaCastWasm,
+  validateE2eeEpochControlRecord,
   validateEventTimelineRecords,
 } from "../src/index.js";
 
@@ -136,4 +138,10 @@ test("@lunacast/client: WebCrypto SFrame, moq-secure-objects, and LOC 0x0A expor
   const soPt = await so.openObject(1n, 0n, new Uint8Array([0x02, 0x07]), soCt);
   const unpacked = decodePrivateLocPayload(soPt);
   assert.equal(Buffer.from(unpacked.mediaPayload).toString("utf8"), "opus-payload");
+
+  assert.throws(() => validateE2eeEpochControlRecord({ epoch: 1, trackBaseKey: "leak" }));
+  const coord = new E2eeEpochCoordinator(roomCtx);
+  const res = await coord.handleControlRecord({ epoch: 1, scheme: "sframe", key_delivery: "ratchet", grace_ms: 10_000 });
+  assert.equal(res.applied, true);
+  assert.equal(roomCtx.epoch, 1);
 });
