@@ -6,6 +6,9 @@
 // LAN multi-machine HTTPS (`certSha256` + same-origin `/ws` QMUX fallback), and clean leave/rejoin.
 
 import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
+import { createMeetingCleanup } from "./meeting_lifecycle.js";
+import { AudioFrameOrder } from "./audio_reorder.js";
+import { VideoFrameOrder, takeKeyframeSlot } from "./video_reorder.js";
 import { createRoomE2eeContext, E2eeEpochCoordinator, isSFrameTrack } from "./e2ee_crypto.js";
 
 const $ = (id) => document.getElementById(id);
@@ -62,7 +65,6 @@ const VIDEO_PROFILES = {
 
 // Monotonic lifecycle epoch fencing async `joinMeeting` / `leaveMeeting` / `startScreenShare`.
 let sessionEpoch = 0;
-let lifecycleChain = Promise.resolve();
 let session = null;
 let pendingSession = null;
 let sessionClockOriginMs = 0;
@@ -492,12 +494,9 @@ function ensureAudioContext(tryResume = false) {
 
 function requestKeyframeForTrackKey(trackKey) {
   if (!session || !trackKey) return;
-  const now = performance.now();
-  const prev = lastIdrReqMs.get(trackKey) || 0;
-  if (now - prev < 400) return;
-  lastIdrReqMs.set(trackKey, now);
   for (const sub of activeSubs.values()) {
     if (sub.trackKey === trackKey && sub.streamId !== null && sub.streamId !== undefined) {
+      if (!takeKeyframeSlot(lastIdrReqMs, trackKey)) return;
       session.updatePause(sub.streamId, false, true).catch(() => {});
       break;
     }
@@ -543,15 +542,9 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
   const slot = {
     decoder: null,
     codec: initialCodec || H264_CODEC,
-    awaitingKeyframe: true,
     needsRebuild: true,
     unsupported: false,
     failStreak: 0,
-    curTrackName: "",
-    curGroupId: -1n,
-    nextObjectId: 0n,
-    lastKeyframeTsUs: -1n,
-    lastKeyframeLen: -1,
     closed: false,
   };
 
@@ -582,9 +575,11 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
       try { slot.decoder.close(); } catch {}
     }
     if (typeof VideoDecoder === "undefined") return false;
+    const referenceOnly = new Set();
     const dec = new VideoDecoder({
       output: (frame) => {
         try {
+          if (slot.closed || slot.decoder !== dec || referenceOnly.delete(frame.timestamp)) return;
           slot.failStreak = 0;
           if (isScreen) stats.decodedScreenFrames += 1;
           else stats.decodedVideoFrames += 1;
@@ -607,7 +602,7 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
         if (slot.decoder === dec) {
           slot.failStreak += 1;
           slot.needsRebuild = true;
-          slot.awaitingKeyframe = true;
+          order.interrupt();
           if (slot.failStreak >= 3) {
             slot.unsupported = true;
             if (metaEl) metaEl.textContent = `Unsupported: ${slot.codec}`;
@@ -634,22 +629,9 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
       return false;
     }
     slot.decoder = dec;
+    slot.referenceOnly = referenceOnly;
     slot.needsRebuild = false;
-    slot.awaitingKeyframe = true;
     return true;
-  };
-
-  checkSupport(slot.codec);
-  configure();
-
-  slot.resetContinuity = () => {
-    slot.awaitingKeyframe = true;
-    slot.curTrackName = "";
-    slot.curSframeKid = null;
-    slot.curGroupId = -1n;
-    slot.nextObjectId = 0n;
-    slot.lastKeyframeTsUs = -1n;
-    slot.lastKeyframeLen = -1;
   };
 
   slot.setCodec = (nextCodec) => {
@@ -664,76 +646,31 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
     }
   };
 
-  slot.onDroppedFrame = (ev) => {
-    const trName = (ev.track && ev.track.name) || "";
-    if (!ev.isKeyframe && trName === slot.curTrackName && ev.groupId === slot.curGroupId) {
-      slot.awaitingKeyframe = true;
-      const nsStr = ev.track && ev.track.namespace ? ev.track.namespace.join("/") : "";
-      if (nsStr && trName) requestKeyframeForTrackKey(`${nsStr}/${trName}`);
-    }
-  };
-
-  slot.decode = (ev) => {
-    if (slot.closed || slot.unsupported || typeof VideoDecoder === "undefined" || ev.payload.length === 0) {
-      return;
-    }
-    const trName = (ev.track && ev.track.name) || "";
-    const frameKid = ev.sframeKid !== undefined ? ev.sframeKid : null;
-    if (ev.isKeyframe) {
-      // Reject regressed `groupId` replays under the exact same authenticated SFrame `KID`!
-      if (
-        frameKid !== null &&
-        slot.curSframeKid !== null &&
-        frameKid === slot.curSframeKid &&
-        ev.groupId < slot.curGroupId
-      ) {
+  const order = new VideoFrameOrder((ev, referenceOnly) => {
+    if (ev.isKeyframe && (slot.needsRebuild || !slot.decoder || slot.decoder.state !== "configured")) {
+      if (!configure()) {
+        order.interrupt();
         return;
       }
-      // Only ignore exact duplicate keyframes on the same rendition KID; accept Simulcast cutover IDRs immediately!
-      const isExactDupKeyframe =
-        trName === slot.curTrackName &&
-        frameKid === slot.curSframeKid &&
-        ev.groupId === slot.curGroupId &&
-        ev.timestampUs === slot.lastKeyframeTsUs &&
-        ev.payload.length === slot.lastKeyframeLen;
-      if (isExactDupKeyframe) {
-        return;
-      }
-      if (slot.needsRebuild || !slot.decoder || slot.decoder.state !== "configured") {
-        if (!configure()) return;
-      }
-      slot.curTrackName = trName;
-      slot.curSframeKid = frameKid;
-      slot.curGroupId = ev.groupId;
-      slot.nextObjectId = ev.objectId + 1n;
-      slot.lastKeyframeTsUs = ev.timestampUs;
-      slot.lastKeyframeLen = ev.payload.length;
-      slot.awaitingKeyframe = false;
-    } else {
-      // Enforce strict single-GOP + same-KID reference chain continuity so late in-flight P-frames
-      // from a previous Simulcast layer (`KID_old`) never corrupt the newly switched decoder (`KID_new`)!
-      if (
-        slot.awaitingKeyframe ||
-        trName !== slot.curTrackName ||
-        frameKid !== slot.curSframeKid ||
-        ev.groupId !== slot.curGroupId
-      ) {
-        return;
-      }
-      if (ev.objectId !== slot.nextObjectId) {
-        slot.awaitingKeyframe = true;
-        const nsStr = ev.track && ev.track.namespace ? ev.track.namespace.join("/") : "";
-        if (nsStr && trName) requestKeyframeForTrackKey(`${nsStr}/${trName}`);
-        return;
-      }
-      slot.nextObjectId = ev.objectId + 1n;
     }
     if (slot.decoder && slot.decoder.state === "configured") {
+      const timestamp = Number(ev.timestampUs);
+      if (referenceOnly) {
+        // A late delta can repair the reference chain after authentication.
+        // Don't let recovery work build a decoder backlog or reach the canvas.
+        if (slot.decoder.decodeQueueSize >= 8 || slot.referenceOnly.size >= 8) {
+          slot.needsRebuild = true;
+          order.interrupt();
+          order.requestKeyframe(ev);
+          return;
+        }
+        slot.referenceOnly.add(timestamp);
+      }
       try {
         slot.decoder.decode(
           new EncodedVideoChunk({
             type: ev.isKeyframe ? "key" : "delta",
-            timestamp: Number(ev.timestampUs),
+            timestamp,
             data: ev.payload,
           }),
         );
@@ -741,13 +678,26 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
         log(`VideoDecoder (${label}) threw: ${e.message}; resetting`);
         try { if (slot.decoder.state !== "closed") slot.decoder.close(); } catch {}
         slot.needsRebuild = true;
-        slot.awaitingKeyframe = true;
+        order.interrupt();
       }
     }
+  }, (ev) => {
+    const ns = ev.track.namespace?.join("/");
+    if (ns && ev.track.name) requestKeyframeForTrackKey(`${ns}/${ev.track.name}`);
+  });
+
+  checkSupport(slot.codec);
+  configure();
+  slot.resetContinuity = () => order.reset();
+  slot.onDroppedFrame = (ev) => order.dropped(ev);
+  slot.decode = (ev) => {
+    if (slot.closed || slot.unsupported || typeof VideoDecoder === "undefined" || !ev.payload.length) return;
+    order.push(ev);
   };
 
   slot.close = () => {
     slot.closed = true;
+    order.reset();
     if (slot.decoder && slot.decoder.state !== "closed") {
       try { slot.decoder.close(); } catch {}
     }
@@ -773,9 +723,6 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS, initial
     channels: initialChannels === 2 ? 2 : 1,
     description: null,
     nextPlayTime: 0,
-    lastGroupId: -1n,
-    lastObjectId: -1n,
-    lastTimestampUs: -1n,
     needsRebuild: true,
     closed: false,
     useLocalVad: false,
@@ -881,14 +828,12 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS, initial
   configure();
 
   slot.resetContinuity = () => {
-    slot.lastGroupId = -1n;
-    slot.lastObjectId = -1n;
-    slot.lastTimestampUs = -1n;
-    slot.curSframeKid = null;
+    order.reset();
     slot.nextPlayTime = 0;
   };
 
   slot.flushBuffer = () => {
+    order.clearPending();
     if (slot.workletNode) {
       try { slot.workletNode.port.postMessage({ type: "clear" }); } catch {}
     }
@@ -931,30 +876,8 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS, initial
     }
   };
 
-  slot.decode = (ev) => {
-    if (slot.closed || typeof AudioDecoder === "undefined" || ev.payload.length === 0) return;
-    const frameKid = ev.sframeKid !== undefined ? ev.sframeKid : null;
-    const objId = typeof ev.objectId === "bigint" ? ev.objectId : BigInt(ev.objectId || 0);
-    // Monotonic check on full MOQT Location tuple `(groupId, objectId)` so both per-frame groups
-    // (`(g,0), (g+1,0)`) AND multi-object streaming TTS Subgroups (`(g,0), (g,1), (g,2)...`) decode!
-    const isStaleLoc =
-      ev.groupId < slot.lastGroupId ||
-      (ev.groupId === slot.lastGroupId && objId <= slot.lastObjectId);
-    if (isStaleLoc) {
-      // A genuine F5 reload rotates a fresh 64-bit SFrame KID; never accept regressed location under the SAME `KID`!
-      const sameSframeStream =
-        frameKid !== null && slot.curSframeKid !== null && frameKid === slot.curSframeKid;
-      const restarted =
-        !sameSframeStream &&
-        ((ev.groupId <= 8n && slot.lastGroupId > 16n) ||
-          (slot.lastTimestampUs >= 0n && ev.timestampUs + 2_000_000n < slot.lastTimestampUs));
-      if (!restarted) return;
-      slot.resetContinuity();
-    }
-    slot.curSframeKid = frameKid;
-    slot.lastGroupId = ev.groupId;
-    slot.lastObjectId = objId;
-    slot.lastTimestampUs = ev.timestampUs;
+  const order = new AudioFrameOrder((ev, restarted) => {
+    if (restarted) slot.nextPlayTime = 0;
     if (slot.needsRebuild || !slot.decoder || slot.decoder.state !== "configured") {
       if (!configure()) return;
     }
@@ -972,9 +895,14 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS, initial
         slot.needsRebuild = true;
       }
     }
+  });
+  slot.decode = (ev) => {
+    if (slot.closed || typeof AudioDecoder === "undefined" || ev.payload.length === 0) return;
+    order.push(ev);
   };
 
   slot.close = () => {
+    order.reset();
     if (slot.workletNode) {
       try { slot.workletNode.disconnect(); } catch {}
       slot.workletNode = null;
@@ -992,7 +920,9 @@ function createAudioDecoderSlot(label, initialChannels = AUDIO_CHANNELS, initial
 // Remote Participant & Screen Share DOM Lifecycle
 // =============================================================================
 
-function getOrCreateRemoteParticipant(uid, videoCodec = H264_CODEC, audioChannels = AUDIO_CHANNELS) {
+// Defaults apply on creation only. Audio arrivals must not reconfigure
+// an active HEVC decoder, and video must not switch stereo back to mono.
+function getOrCreateRemoteParticipant(uid, videoCodec, audioChannels) {
   let p = remoteParticipants.get(uid);
   if (p) {
     if (videoCodec) p.videoSlot.setCodec(videoCodec);
@@ -1302,7 +1232,7 @@ async function reconcileCatalogTracks(activeSess, tracks) {
     } else if (nextD && nextD.codec && nextD.codec !== sub.codec) {
       sub.codec = nextD.codec;
       if (sub.kind === "screen") getOrCreateRemoteScreen(sub.uid, nextD.codec);
-      else if (sub.kind === "video") getOrCreateRemoteParticipant(sub.uid, nextD.codec, 1);
+      else if (sub.kind === "video") getOrCreateRemoteParticipant(sub.uid, nextD.codec);
     }
   }
 
@@ -1349,7 +1279,10 @@ async function reconcileCatalogTracks(activeSess, tracks) {
     try {
       const sid = d.kind === "eventtimeline"
         ? await activeSess.subscribeEventTimeline(d.nsParts, d.name, { rendezvousMs: 5000 })
-        : await activeSess.subscribeTrack(d.nsParts, d.name, { rendezvousMs: 5000 });
+        : await activeSess.subscribeTrack(d.nsParts, d.name, {
+            rendezvousMs: 5000,
+            deliveryTimeoutMs: d.kind === "audio" ? 200 : 500,
+          });
       if (activeSess !== session) return;
       if (activeSubs.get(subKey) === entry) {
         entry.streamId = sid;
@@ -1805,9 +1738,12 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
             item.enc.state === "configured" &&
             item.enc.encodeQueueSize <= MAX_ENCODER_QUEUE
           ) {
-            const kf = item.needsKeyframe || item.encodedCount % 36 === 0;
+            // At 24 fps a lost reference costs at most half a second of
+            // encoded camera frames before another independent picture.
+            // Count from the last forced refresh to avoid adjacent IDRs.
+            const kf = item.needsKeyframe || item.encodedCount >= 12;
             item.needsKeyframe = false;
-            item.encodedCount += 1;
+            item.encodedCount = kf ? 1 : item.encodedCount + 1;
             item.enc.encode(frame, { keyFrame: kf });
           }
         }
@@ -2458,9 +2394,6 @@ async function cleanupCurrentSessionResources() {
     }
     old.close({ notify: false });
   }
-  if (audioCtx && audioCtx.state === "running") {
-    audioCtx.suspend().catch(() => {});
-  }
   transportLabel = "-";
   activeE2eeCtx = null;
   activeE2eeCoordinator = null;
@@ -2480,10 +2413,11 @@ async function cleanupCurrentSessionResources() {
   if (recBadge) recBadge.hidden = true;
 }
 
-function runSerializedCleanup() {
-  lifecycleChain = lifecycleChain.then(() => cleanupCurrentSessionResources()).catch(() => {});
-  return lifecycleChain;
-}
+const runSerializedCleanup = createMeetingCleanup({
+  release: cleanupCurrentSessionResources,
+  activateAudio: () => ensureAudioContext(true),
+  audioContext: () => audioCtx,
+});
 
 async function leaveMeeting({ preserveError = false } = {}) {
   sessionEpoch += 1;
@@ -2516,11 +2450,10 @@ async function joinMeeting(overrides = {}) {
   }
 
   $("btnJoin").disabled = true;
-  ensureAudioContext(true);
 
   let newSess = null;
   try {
-    await runSerializedCleanup();
+    await runSerializedCleanup({joining: true});
     if (sessionEpoch !== myEpoch) return;
 
     const customWtTarget = Boolean(overrides.wtUrl) || wtInputDirty;
@@ -2635,16 +2568,15 @@ async function joinMeeting(overrides = {}) {
                 if (ev.paused !== null) {
                   item.dynacastPaused = ev.paused;
                 }
-                if (ev.requestKeyframe || ev.paused === false) {
-                  item.needsKeyframe = true;
-                }
+                if (ev.requestKeyframe || ev.paused === false) item.needsKeyframe = true;
               }
             }
           }
         } else if (ev.type === "Goaway") {
           log(`Server GOAWAY received (newUri=${ev.newSessionUri || "-"}, timeoutMs=${ev.timeoutMs})`);
         } else if (ev.type === "SubgroupAborted") {
-          if (ev.track) {
+          // Resetting a video stream must not interrupt the same user's audio.
+          if (ev.track && classifyTrack(ev.track) === "audio") {
             const nsStr = (ev.track.namespace || []).join("/");
             const uid = parseUidFromNs(nsStr);
             const p = remoteParticipants.get(uid);
@@ -2857,20 +2789,12 @@ async function joinMeeting(overrides = {}) {
             });
           } else if (mapped.kind === "screen") {
             const s = getOrCreateRemoteScreen(mapped.uid, mapped.codec || H264_CODEC);
-            if (ev.schedule.kind === "DropLate") {
-              s.videoSlot.onDroppedFrame(ev);
-              return;
-            }
             stats.rxScreenFrames += 1;
             deliverFrameWithE2ee(s, "screenRxChain", s.videoSlot, "screen", (decEv) => {
               s.videoSlot.decode(decEv);
             });
           } else {
             const p = getOrCreateRemoteParticipant(mapped.uid, mapped.codec || H264_CODEC, undefined);
-            if (ev.schedule.kind === "DropLate") {
-              p.videoSlot.onDroppedFrame(ev);
-              return;
-            }
             stats.rxVideoFrames += 1;
             deliverFrameWithE2ee(p, "videoRxChain", p.videoSlot, "video", (decEv) => {
               p.videoSlot.decode(decEv);

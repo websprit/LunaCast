@@ -183,7 +183,7 @@ flowchart TD
 - 三级级联最多跟踪 256 个聚合前缀。首次公告及路径变更按先进先出顺序共享令牌桶，续租和撤销各自独立调度。本地发布者优先。实际容量还受后端写入延迟限制。
 - 通过 `lunacast_route_leases` 查看普通和级联路由的待处理、有效及已过期数量，结合 `lunacast_route_write_failures_total` 识别写入失败。指标反映 Worker 最后一次确认的状态，目录丢失数据后，指标与实际状态之间可能存在短暂差异。
 - `server/directory_sync.mbt` 负责心跳和增量同步，`route_leases.mbt` 管理普通路由，`route_owners.mbt` 处理同机所有权，`route_mirror.mbt` 刷新远端镜像。L2 控制写入超时为 250 毫秒，连接与握手共用 1 秒。一次性的撤权、静音、房间和排空广播可绕过连接失败后的 500 毫秒退避。Worker 重启后若回放失败，下次按最新策略和房间状态重试。
-- 每条 L3 连接单独分配内部 Relay 对端，允许多个源站同时使用轨道别名零。原生与 Mesh 客户端在 FIN 后通告补充的流额度。针对 moonquic 0.4.1，单路径客户端额外记录通过验证的应用数据包，用于判断连接是否空闲。连接时钟从建连时起算，Relay 缓存过期时间仍使用 Worker 时钟。
+- 每条 L3 连接单独分配内部 Relay 对端，允许多个源站同时使用轨道别名零。原生与 Mesh 客户端在 FIN 后通告补充的流额度。使用固定版本的 MoonQUIC 分支时，单路径客户端额外记录通过验证的应用数据包，用于判断连接是否空闲。连接时钟从建连时起算，Relay 缓存过期时间仍使用 Worker 时钟。
 - QUIC 和 WebSocket 共用 `media_rate_limiter.mbt` 和 `sfu_demand.mbt`。每个连接分别累计不足 1 字节的限速额度，每次 SFU 调度只为每条视频轨解析一次分层信息。Worker 0 可以读取原有 312 字节及新增 392 字节的指标快照。
 
 ---
@@ -241,10 +241,29 @@ flowchart TD
   - `0x0C` `Audio Level`（VAD + dBov）在 **不解密端到端加密（E2EE）载荷** 的前提下实现 Top-N 活跃发言人检测；
   - `0x08` Timescale、`0x0B` Immutable Properties、`0x0D`/`0x0F` Video/Audio Config、`0x10` Timestamp（`timestamp_us`）、`0x11` Codec String 原字节透传。
 - **两级拥塞裁剪（`PeerPacer`）**：
-  - **Level 0（正常）**：按 `(EffectivePriority, GroupId DESC, ObjectId ASC)` 以 `16~24 KiB` 低水位喂给 `moonquic`，音频绝对优先；
+  - **Level 0（正常）** 按订阅和发布优先级调度。在优先级相同时，带时限的跨轨调度先选音频，再选最新视频组的基础层关键帧。同一订阅保留请求的组顺序。
   - **Level 1（轻度拥塞）**：跳过 `Discardable=1` / 高 `TID` 非参考帧，不阻塞当前 GOP、不花屏（若 Subgroup 流已打开则遵循 `draft-23` §11.3.2 重置旧流并续开 `FIRST_OBJECT=0` 新流）；
   - **Level 2（重度拥塞）** 在新关键帧到达后，根据实际停滞时间和队列压力决定是否重置旧视频组。队列达到 75% 时优先回收有待发数据的旧组，默认硬上限仍为每个接收端 128 KiB。重置用 `RESET_STREAM(DELIVERY_TIMEOUT)`，已淘汰的组不能重新开流。
   - **分片与流控** 单流达到默认 20 KiB 写入水位时暂停发送，等待 ACK。旧组仍有发送额度、正在等待或发送续片且没有显式投递超时时，连续未收到 ACK 的时限为停滞间隔的四倍（默认 1,800 毫秒）。部分 ACK 只更新这项计时。分片写满额度或发完尾片时恢复正常计时。队首等待时间和显式超时仍单独检查。续片必须匹配存活的流、对象和下一字节偏移。
+  - **实时投递** 按对象在中继的排队时间执行订阅时限。排队和轮询时都检查过期对象。音频或数据对象缺片时丢弃剩余分片，必要时先重置旧流再发送下一对象。上游 FIN 不取消时限。超时为零时仍沿用原有背压策略。
+- **原生发布** 的 CLI、录制回放和 RTMP 转推在新开单对象流前调用 `wait_publish_slot`，等待期间持续驱动 QUIC。每个对象仅占一个单向流。NewReno 按拥塞窗口和一个最小 RTT 内的节奏预算取小值，限制流序号跨度。BBR 按总字节预算限制活跃流，乱序确认可释放额度。两者均向上折算成对象数再加一个备用位，最早未确认流起算的序号跨度上限为 24。PTO 退避期间仅空队列允许写入。
+- **MoonQUIC 在丢包下的 BBR 行为** 启动阶段按实际确认的字节数限制窗口增长。单次丢包不会结束启动，排空在途数据的小额控制交换不计入连续三轮带宽增长不足 25% 的判断。高增益探测在未填满管道且未遇丢包时最多延长一个最小 RTT。持续拥塞仍会将窗口降到下限。长时间无在途数据后恢复发送，过期的最小 RTT 由新样本刷新，空闲时间不计入带宽采样。
+- **BBR 丢包恢复** 在处理 ACK 和定时检查时使用相同的乱序容限。更高包号得到确认后，发送端可在时间阈值到达时安排缺包重传，无需等到 PTO。只有连续丢包区间才会触发持续拥塞。窗口降到下限后，BBR 以四包窗口探测至少 200 毫秒并等待 RTT 样本，随后重新进入启动阶段，重新采样时排除探测和空闲时间。
+- **恢复期间的发送节奏** 仅在 ProbeBW 的单位增益阶段补偿重传开销。采样间隔至多为两倍最小 RTT，交付速率至少为估计带宽的 75%，损失字节不超过交付字节的一半，且在途数据大于零、至多为带宽时延积的 1.5 倍。下一间隔增加的速率取损失速率与交付速率八分之一的较小值。RTT 样本超过最小值的 1.5 倍时取消补偿，拥塞窗口不因此增加。
+- **QUIC 发送调度** 每个连接每轮发送一个数据报，后续轮询会检查新近可发送的连接。ACK 帧携带 48 字节内可容纳的最新完整区间，接收端保留完整去重记录。原生 BBR 客户端将接收等待时间限制在下一次发送时刻以内，向上取整到毫秒。
+- **原生接收调度** 每轮最多处理 16 个数据报。首包之后的报文共享 1 毫秒预算，并受 BBR 下次发送时刻约束。定时任务在内部处理已读到的报文。高吞吐客户端让 MOQT 与已声明的 128 条 QUIC 单向流额度对齐，普通客户端保留 64 条 MOQT 流上限。未完成的载荷共享 256 MiB 预算，超过 64 KiB 的对象按需扩容，完成后将缓冲区直接移交给接收端。
+- **SFrame 认证** 按流复用 AES 轮密钥、GCM 或 HMAC 状态以及静态元数据前缀。每帧独立绑定帧头、组号、对象号和关键帧标志。接收端仅在认证成功后才接纳新缓存项并推进重放窗口。
+- **大帧 AES-GCM** 每批按四块并行处理 AES 计数器，在批内复用临时空间。密钥展开、计数器构造和标签校验由 MoonCrypt 完成。MoonQUIC 按 1-RTT 方向为内置 AES 套件预建数据包和包头保护密码器，每次密钥更新后绑定实际密钥。
+- **建连后的 BBR** 从首次媒体采样中排除空闲间隔。如果 ProbeRTT 打断了 Startup，探测结束后继续寻找可用带宽。已测出带宽的连接返回 ProbeBW。 参考 MsQuic 的轮次判断，MoonQUIC 用最大新确认包的原始 RTT 还原发送时间。只有确认新一轮的数据已送达，才再计一次带宽增长停滞。如果最大包号对应纯确认包，无法获得新 RTT 样本，也可由新增确认字节超过上一轮在途量判定。丢失的字节不计入。
+- **BBR 丢包恢复** 仅在 ProbeBW 增益为 1 且交付活跃时按实测丢失速率补偿发送节奏。首轮上限为交付速率的八分之一，连续满足条件时为五分之一。RTT 明显升高时取消补偿。从 ProbeBW 定期进入 ProbeRTT 时，取估计 BDP 与 ACK 前在途量中较小值的一半固定探测窗口，下限为四个数据报。启动和持续拥塞后的探测仍使用下限。
+- **迟到确认** 可靠帧按首次到达的有效 ACK 结算。每个发送器最多保留 64 份丢包回执，有效期为两倍基础 PTO 且不超过 2 秒，迁移时清空。BBR 在迟到 ACK 证实误判后，按实测乱序间距调整包序阈值，保留 16 个平滑 RTT。小流量的上限为 16 个包，在途量较大时上限按在途数据报数的三分之一计算，最高 32 个包。独立的丢包定时器仍按 RTT 波动留出余量。迟到 ACK 不会重复释放在途字节或更新 RTT。
+- **服务端单向流额度** 由对端的 `initial_max_streams_uni` 和后续递增的 `MAX_STREAMS` 决定。超出额度的流在发送器内等待，暂不消耗连接字节额度。已有流重传、双向流和控制帧可以继续发送。
+- **BBR 发布字节预算** 通过 `publish_credit` 区分待首次发送字节和全部未确认字节。前者的写前水位为拥塞窗口的四分之一，有发送速率估计时再取 5 ms 节奏预算的较小值。后者的水位为拥塞窗口加待发水位。一次完整写入可跨过水位，实际发包仍受 QUIC 拥塞控制、节奏和对端流控约束。客户端 `MoqtClientConfig::new(..., quic_cc=Bbr)` 和公网服务端 `--quic-cc=bbr` 独立生效，均默认 NewReno。
+- **部分确认** 后，若仅剩少量重传字节，BBR 可有限增加可用流数。所有未确认字节仍计入预算，首尾流跨度含空洞最多为 24。扇出基准为每次阻塞的 I/O 等待只记录一个限制原因，各项等待时间可以相加。
+- **空闲 BBR 连接的 SFU 基础层探测** 仅适用于没有音频预留、只有一条视频轨且所有层都来自同一条轨的连接。稀疏流量可能让发送速率估计低到无法产生新样本。当没有在途数据和 PTO 时，若按拥塞窗口与 RTT 推算的预算在 JWT 限速内能容纳基础层，分配器可恢复基础层。升级余量和退避冷却仍生效。
+- **发布收尾** 用单调时钟计量 `--hold-ms`。CLI 发布与录制回放在保持期间持续驱动 QUIC，之后可再等至多 15 秒，确认媒体字节获 ACK 后才发出 `PUBLISH_DONE`。传输层 ACK 仅证明对端已接收。
+- **浏览器实时订阅** 通过 `subscribeTrack(..., {deliveryTimeoutMs})` 调用新增的 `lunacast_client_subscribe_live`，默认值 0 保留原 ABI 路径。会议为音频请求 200 毫秒，为视频和屏幕共享请求 500 毫秒。同组独立对象流使用可区分的子组 ID。每个远端视频轨按 SFrame KID 和组整理乱序帧。默认新组等关键帧最多 200 毫秒，当前组等缺失帧最多 120 毫秒，缓存上限为 8 帧或 512 KiB。当前组的丢帧不会清空同轨同密钥的后续组。
+- **会议连续性** 在双方完成 SETUP 后开始订阅。音频重排最多等待 60 毫秒，缓存上限为 5 包或 24 KiB。参考帧迟到或缺口超时后，视频轨在四秒内允许缓存最多 12 帧，每个缺口最多等待 320 毫秒，仍受 512 KiB 上限约束。通过认证的迟到差分帧可以先于关键帧到达，迟到 480 毫秒以内只用于修复解码参考链，不绘制。摄像头保留配置的码率，每个 GOP 最多 12 个编码帧。输出测试分别统计 PCM 入队、画布绘制和解码回调。
 - **MSF Catalog（`draft-ietf-moq-msf-02`）**：支持独立目录（`version: "draft-02"`）、`MSF_COMPRESSION (0x78)` GZIP 压缩、`deltaUpdate` 操作（`add` / `remove` / `clone` / `update`）以及标准 `encryptionScheme: "sframe"` + 非空 `cipherSuite` 元数据；房间聚合 `["lunacast", "v1", "room", room_id]` / `"catalog"` 轨道（JSON，`packaging: "loc"`，`renderGroup` 音画同步，`altGroup` 在明文轨与 `*-sframe` 加密轨间严格隔离并在 `Independent=1` 关键帧边界零黑屏切层）。跨 Worker 发现 `altGroup` 清晰度阶梯会依次读取本地 `RoomManager` 或本 Worker 缓存的房间目录（按 `group_id` 缓存解析结果）；无房间目录的原生客户端自动退化为单轨时域 SVC 分层。
 - **跨目标 Wasm-GC SDK（`wasm_sdk`，已完成）、`sframe` 核心包与零打包 `web/` Demo**：直接复用 `moqt` + `loc` + `msf` 与 500 ppm `SlewClock` / `SharedSyncPlayhead` / `LunaClient`（含 §8.8 确认态 Token Alias 状态机与 `on_stream_reset` 配额回收）编译为零宿主导入 `foreign_library` 工件（`web/lunacast_wasm.wasm`，约 276 KiB，由 `scripts/build_web_wasm.sh` 生成），直驱 `web/` 经 WebTransport（自动 `/certificate.sha256` + WebSocket `QMUX-v1` 降级）、Annex-B WebCodecs 及比特级同构的 **IETF `RFC 9605 (SFrame)` + `RFC 10079`** 媒体端到端加密（`sframe/` Sans-I/O 包与零依赖 `web/e2ee_crypto.js` WebCrypto 栈，支持紧凑可变长帧头、HKDF 密钥派生/棘轮、64-bit `KID` 及按发布者隔离的 128 帧滑动防重放窗口）运行。
 
@@ -266,9 +285,13 @@ flowchart TD
 
 ## 8. 精简仓库目录结构
 
+Git 子模块固定 [websprit/moonquic](https://github.com/websprit/moonquic) 的提交。修复版和上游共用模块名 `moonbitstack/moonquic` 及版本号 0.4.2。包边界检查会确认 MoonBit 实际解析到本地源码。版本更新后执行 `git submodule update --init --recursive`，通过 `git submodule status vendor/moonquic` 核对提交。该分支包含 [PTO 确认处理修复](https://github.com/moonbitstack/moonquic/pull/1) 和 [BBR 计时修复](https://github.com/moonbitstack/moonquic/pull/2)。
+
 ```text
 LunaCast/
 ├── moon.mod                          # websprit/lunacast (Apache-2.0)
+├── moon.work                         # 选择本地 MoonQUIC 模块
+├── vendor/moonquic/                  # 固定提交的 Git 子模块
 ├── Dockerfile                        # 多阶段非 root（UID 10001）生产容器构建文件
 ├── AGENTS.md                         # 仓库级工程规范与包边界铁律
 ├── .github/workflows/ci.yml          # Linux + macOS 双端 CI（包边界、fmt、mbti、eBPF、Chrome E2E、压测）

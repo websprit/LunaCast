@@ -249,6 +249,11 @@ async fn run_replay(o : RecOpts) -> Unit {
   // Stream all archived objects from `start_group` onward.
   for r in replay_records {
     if track_aliases.get(r.track_key) is Some(al) {
+      guard cli.wait_publish_slot(r.payload.length()) else {
+        raise Failure::Failure(
+          "replay closed or stalled awaiting stream credit",
+        )
+      }
       cli.send_subgroup_object(
         al,
         r.group_id,
@@ -261,9 +266,8 @@ async fn run_replay(o : RecOpts) -> Unit {
   }
 
   // Hold session open so subscribers & FETCH clients finish draining.
-  let hold_steps = o.hold_ms / 10 + 1
-  for _h = 0; _h < hold_steps && !cli.is_closed(); _h = _h + 1 {
-    cli.pump_once(wait_ms=10)
+  guard cli.wait_publish_drained(hold_ms=o.hold_ms) else {
+    raise Failure::Failure("replay closed or timed out draining media")
   }
   for sid in pub_sids {
     ignore(cli.send_publish_done(sid))

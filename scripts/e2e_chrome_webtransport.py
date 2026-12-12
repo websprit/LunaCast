@@ -904,7 +904,7 @@ def run_suite_web_wasm_sdk(chrome_bin: str, server: TestServer) -> None:
 
 
 def start_local_server() -> tuple[subprocess.Popen, TestServer]:
-    lc_bin = ROOT_DIR / "_build/native/release/build/cmd/lunacast/lunacast.exe"
+    lc_bin = ROOT_DIR / "_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
     qport, aport, hport = pick_free_ports(3)
     admin_tok = secrets.token_hex(24)
     env = os.environ.copy()
@@ -942,7 +942,7 @@ def main() -> int:
         return 1
 
     print(f"Using browser: {chrome_bin}")
-    wt_bin = ROOT_DIR / "_build/native/release/build/bench/wt_echo/wt_echo.exe"
+    wt_bin = ROOT_DIR / "_build/native/release/build/websprit/lunacast/bench/wt_echo/wt_echo.exe"
     udp_port, http_port = pick_free_ports(2)
     srv = subprocess.Popen(
         [str(wt_bin), str(udp_port), str(http_port)],

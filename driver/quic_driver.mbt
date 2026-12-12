@@ -52,6 +52,39 @@ pub fn DriverStats::new() -> DriverStats {
 }
 
 ///|
+/// Congestion control for a QUIC sender. Each endpoint chooses independently.
+#derive(Eq, Debug)
+pub(all) enum QuicCongestion {
+  NewReno
+  Bbr
+}
+
+///|
+pub fn QuicCongestion::parse(value : String) -> QuicCongestion raise {
+  match value.to_lower() {
+    "newreno" => NewReno
+    "bbr" => Bbr
+    _ => raise Failure::Failure("--quic-cc must be 'newreno' or 'bbr'")
+  }
+}
+
+///|
+pub fn QuicCongestion::name(self : QuicCongestion) -> String {
+  match self {
+    NewReno => "newreno"
+    Bbr => "bbr"
+  }
+}
+
+///|
+pub fn QuicCongestion::to_moonquic(self : QuicCongestion) -> @conn.Congestion {
+  match self {
+    NewReno => NewReno
+    Bbr => Bbr
+  }
+}
+
+///|
 pub(all) struct QuicServerConfig {
   bind_addr : String
   node_id : UInt16
@@ -428,6 +461,7 @@ fn socket_addr_token_bytes(addr : @socket.Addr) -> Bytes {
 pub fn[A] build_quic_endpoint(
   cfg : QuicServerConfig,
   cert : ServerCert,
+  congestion~ : QuicCongestion = NewReno,
   rand~ : (Int32) -> Bytes = system_rand,
   address? : (A) -> Bytes,
 ) -> @conn.Endpoint[A] raise {
@@ -461,6 +495,7 @@ pub fn[A] build_quic_endpoint(
   @conn.Endpoint::server(
     quic_cfg,
     tls_srv,
+    congestion=congestion.to_moonquic(),
     rand~,
     cid=() => cid_gen.generate(rand),
     address?,
@@ -599,6 +634,7 @@ async fn drain_endpoint_out(
 pub async fn run_quic_udp_server(
   cfg : QuicServerConfig,
   cert : ServerCert,
+  congestion~ : QuicCongestion = NewReno,
   on_ready~ : (@socket.Addr) -> Unit,
   on_socket_bound~ : (Int32, @socket.Addr) -> Unit raise = (_, _) => (),
   on_kick_ready~ : (() -> Unit) -> Unit = _ => (),
@@ -611,6 +647,7 @@ pub async fn run_quic_udp_server(
   let endpoint : @conn.Endpoint[@socket.Addr] = build_quic_endpoint(
     cfg,
     cert,
+    congestion~,
     address=socket_addr_token_bytes,
   )
   let udp_srv = @socket.UdpServer(

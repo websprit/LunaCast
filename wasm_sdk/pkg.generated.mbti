@@ -45,6 +45,8 @@ pub fn lunacast_client_start_handshake(Int32) -> Int32
 
 pub fn lunacast_client_subscribe_event_timeline(Int32, Int32, Int32) -> Int64
 
+pub fn lunacast_client_subscribe_live(Int32, Int32, Int32, Int32) -> Int64
+
 pub fn lunacast_client_subscribe_room_catalog(Int32) -> Int64
 
 pub fn lunacast_client_subscribe_track(Int32, Int32, Int32) -> Int64
@@ -133,7 +135,7 @@ pub fn LunaClient::schedule_loc_meta(Self, UInt64, UInt64, UInt64, UInt64, Bytes
 pub fn LunaClient::start_handshake(Self) -> Bytes raise @wire.WireError
 pub fn LunaClient::subscribe_event_timeline_track(Self, @wire.FullTrackName, paused? : Bool, rendezvous_timeout_ms? : UInt64) -> UInt64?
 pub fn LunaClient::subscribe_room_catalog(Self, Bytes) -> UInt64?
-pub fn LunaClient::subscribe_track(Self, @wire.FullTrackName, paused? : Bool, rendezvous_timeout_ms? : UInt64) -> UInt64?
+pub fn LunaClient::subscribe_track(Self, @wire.FullTrackName, paused? : Bool, rendezvous_timeout_ms? : UInt64, delivery_timeout_ms? : UInt64) -> UInt64?
 pub fn LunaClient::take_actions(Self) -> Array[ClientAction]
 pub fn LunaClient::take_events(Self) -> Array[ClientEvent]
 pub fn LunaClient::unpublish_track(Self, UInt64, status_code? : UInt64, stream_count? : UInt64, reason? : Bytes) -> Bool

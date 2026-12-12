@@ -409,6 +409,7 @@ pub fn LunaClient::subscribe_track(
   track : @wire.FullTrackName,
   paused~ : Bool = false,
   rendezvous_timeout_ms~ : UInt64 = 0UL,
+  delivery_timeout_ms~ : UInt64 = 0UL,
 ) -> UInt64? {
   let sid = self.alloc_bidi()
   let rid = self.moqt.next_request_id()
@@ -420,6 +421,12 @@ pub fn LunaClient::subscribe_track(
     params.push({
       ptype: @wire.param_rendezvous_timeout,
       value: @wire.VarInt(rendezvous_timeout_ms),
+    })
+  }
+  if delivery_timeout_ms > 0UL {
+    params.push({
+      ptype: @wire.param_object_delivery_timeout,
+      value: @wire.VarInt(delivery_timeout_ms),
     })
   }
   let ok = self.moqt.send_request(
@@ -535,6 +542,36 @@ pub fn LunaClient::update_subscription_pause(
 }
 
 ///|
+/// The browser opens one independent stream per frame. Reusing subgroup
+/// zero for later objects tells the relay to replace the still-in-flight
+/// keyframe stream. Give each new stream its own subgroup within the GOP
+/// and mark its first object, including nonzero IDs (draft-23 §2.2).
+fn frame_subgroup_header(
+  track_alias : UInt64,
+  group_id : UInt64,
+  object_id : UInt64,
+  has_properties : Bool,
+  priority : Byte,
+  end_of_group : Bool,
+) -> @wire.SubgroupHeader {
+  {
+    has_properties,
+    subgroup_id_mode: if object_id == 0UL {
+      Zero
+    } else {
+      Explicit
+    },
+    end_of_group,
+    default_priority: false,
+    first_object: true,
+    track_alias,
+    group_id,
+    subgroup_id: object_id,
+    priority,
+  }
+}
+
+///|
 /// Encode one video/audio media frame with LOC Object Properties into a single Subgroup stream
 /// (`OpenUniDataStream` action ready for `WebTransport.createUnidirectionalStream()` or QMUX).
 pub fn LunaClient::publish_loc_frame(
@@ -579,17 +616,14 @@ pub fn LunaClient::publish_loc_frame(
   }
   @loc.encode_loc_properties(pbuf, meta)
   let props_bytes = pbuf.to_bytes()
-  let hdr : @wire.SubgroupHeader = {
-    has_properties: props_bytes.length() > 0,
-    subgroup_id_mode: @wire.Zero,
-    end_of_group,
-    default_priority: false,
-    first_object: object_id == 0UL,
+  let hdr = frame_subgroup_header(
     track_alias,
     group_id,
-    subgroup_id: 0UL,
+    object_id,
+    props_bytes.length() > 0,
     priority,
-  }
+    end_of_group,
+  )
   let out = Buffer(capacity=48 + props_bytes.length() + payload.length())
   @wire.encode_subgroup_header(out, hdr)
   let sw = @wire.SubgroupWriter::new(hdr)
@@ -665,17 +699,14 @@ pub fn LunaClient::encode_loc_frame_header(
   let props_bytes = pbuf.to_bytes()
   let out = Buffer(capacity=48 + props_bytes.length())
   if include_subgroup_header {
-    let hdr : @wire.SubgroupHeader = {
-      has_properties: props_bytes.length() > 0,
-      subgroup_id_mode: @wire.Zero,
-      end_of_group,
-      default_priority: false,
-      first_object: object_id == 0UL,
+    let hdr = frame_subgroup_header(
       track_alias,
       group_id,
-      subgroup_id: 0UL,
+      object_id,
+      props_bytes.length() > 0,
       priority,
-    }
+      end_of_group,
+    )
     @wire.encode_subgroup_header(out, hdr)
     let mut best_sid : UInt64? = None
     for sid, entry in self.pub_lanes {
@@ -692,8 +723,13 @@ pub fn LunaClient::encode_loc_frame_header(
     }
   }
   let delta = match prev_object_id_opt {
-    Some(prev) => if object_id > prev { object_id - prev - 1UL } else { 0UL }
-    None => object_id
+    Some(prev) if !include_subgroup_header =>
+      if object_id > prev {
+        object_id - prev - 1UL
+      } else {
+        0UL
+      }
+    _ => object_id
   }
   @wire.write_varint(out, delta)
   @wire.write_varint(out, props_bytes.length().to_uint64())

@@ -30,6 +30,7 @@ import subprocess
 import sys
 
 MODULE_NAME = "websprit/lunacast"
+MOONQUIC_DIR = pathlib.Path("vendor/moonquic")
 
 SANS_IO_PACKAGES = {
     "",
@@ -178,6 +179,8 @@ def check_async_concurrency_hygiene(
 ) -> None:
     """Enforce `moonbitlang/async` timeout & cancellation hygiene in production `.mbt` files."""
     for path in sorted(root.rglob("*.mbt")):
+        if path.is_relative_to(root / MOONQUIC_DIR):
+            continue
         rel_parts = path.relative_to(root).parts
         if any(part in EXCLUDED_SCAN_DIRS for part in rel_parts):
             continue
@@ -226,6 +229,10 @@ def label(rel: str) -> str:
 
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
+    quic_dir = root / MOONQUIC_DIR
+    if not (quic_dir / "moon.mod").is_file():
+        print("Missing MoonQUIC. Run git submodule update --init --recursive", file=sys.stderr)
+        return 1
     raw = subprocess.check_output(
         ["moon", "tree", "--package", "--json"],
         cwd=root,
@@ -247,6 +254,16 @@ def main() -> int:
         nid for nid in graph["root"] if nodes[nid]["module"] == MODULE_NAME
     }
     failures: list[str] = []
+
+    # The registry release has the same module name and version as our fork.
+    # Validate the resolved compiler input even in containers without .git.
+    quic = [node for node in nodes if node["module"] == "moonbitstack/moonquic"]
+    if not quic or any(
+        node["source"]["kind"] != "local"
+        or pathlib.Path(node["source"]["path"]).resolve() != quic_dir.resolve()
+        for node in quic
+    ):
+        failures.append("MoonQUIC must resolve to vendor/moonquic through moon.work")
 
     # 1. Every local package must be classified.
     for nid in sorted(local_ids, key=lambda i: nodes[i]["rel"]):

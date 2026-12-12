@@ -225,6 +225,18 @@ test "Wasm-GC scalar foreign_library ABI drives full MOQT handshake, LOC frame, 
   assert_eq(sub_act.unsafe_get(4), b'\x02')
   let sub_wire = sub_act[18:]
   srv.on_bidi_stream_data(sub_sid.reinterpret_as_uint64(), sub_wire, false)
+  // Legacy subscribers do not opt into expiration.
+  let mut timeout = None
+  for ev in srv.take_events() {
+    if ev is @session.RequestReceived(msg=@wire.Subscribe(params~, ..), ..) {
+      for p in params {
+        if p.ptype == @wire.param_object_delivery_timeout {
+          timeout = Some(p.value)
+        }
+      }
+    }
+  }
+  assert_true(timeout is None)
   assert_true(srv.respond_subscribe_ok(sub_sid.reinterpret_as_uint64(), 7UL))
   for a in srv.take_actions() {
     if a is @session.WriteStream(sid, b, fin) {
@@ -245,6 +257,34 @@ test "Wasm-GC scalar foreign_library ABI drives full MOQT handshake, LOC frame, 
   }
   assert_eq(@wasm_sdk.lunacast_client_poll_events(h), 1)
   assert_eq(read_out().unsafe_get(4), b'\x03') // SubscribeAccepted
+
+  // The receiver's media deadline travels independently of rendezvous.
+  let live = tbuf.to_bytes().to_array()
+  live[live.length() - 1] = b'x'
+  stage_in(Bytes::from_array(live)[:])
+  let live_sid = @wasm_sdk.lunacast_client_subscribe_live(h, 0, 2000, 200)
+  assert_true(live_sid > sub_sid)
+  assert_eq(@wasm_sdk.lunacast_client_poll_actions(h), 1)
+  srv.on_bidi_stream_data(
+    live_sid.reinterpret_as_uint64(),
+    read_out()[18:],
+    false,
+  )
+  let mut rendezvous = None
+  for ev in srv.take_events() {
+    if ev is @session.RequestReceived(msg=@wire.Subscribe(params~, ..), ..) {
+      for p in params {
+        if p.ptype == @wire.param_object_delivery_timeout {
+          timeout = Some(p.value)
+        }
+        if p.ptype == @wire.param_rendezvous_timeout {
+          rendezvous = Some(p.value)
+        }
+      }
+    }
+  }
+  assert_true(timeout is Some(@wire.VarInt(200UL)))
+  assert_true(rendezvous is Some(@wire.VarInt(2000UL)))
 
   // Publish & receive one LOC keyframe through the Wasm ABI
   stage_in(b"wasm-loc-frame"[:])

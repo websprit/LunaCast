@@ -94,11 +94,21 @@ Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --disp
 
 ### 6.1 Delivery and latency
 
-`scripts/bench_netem_matrix.sh` starts a fresh single-worker relay for each cell and a separate UDP proxy for impaired cells. Up to eight subscriptions connect concurrently. Media starts only after the publisher and every subscriber receive confirmation. The publisher sends one independent keyframe every 20 ms, with 5,000 or 25,000 payload bytes at 2 or 10 Mbps, excluding protocol and SFrame overhead. The default is 20 frames with up to 8 seconds for trailing deliveries. Earlier runs used smaller fixed payloads and are not directly comparable.
+By default, `scripts/bench_netem_matrix.sh` starts a fresh single-worker relay for each cell and a separate UDP proxy for impaired cells. Up to eight subscriptions connect concurrently. Media starts only after the publisher and every subscriber receive confirmation. The publisher sends one independent keyframe every 20 ms, with 5,000 or 25,000 payload bytes at 2 or 10 Mbps, excluding protocol and SFrame overhead. The default is 20 frames with up to 8 seconds for trailing deliveries. Earlier runs used smaller fixed payloads and are not directly comparable.
 
 In SFrame benchmarks, the publisher derives its key from the passphrase. Subscribers reuse the precomputed initial key of the public test room. Each receiver authenticates each frame and maintains its own replay window. This reduces setup time before publishing and leaves production SDK key derivation unchanged.
 
-Set `NETEM_FRAMES` (1 to 1,000) for a longer run. The benchmark publisher pumps QUIC when the unacknowledged unidirectional stream sequence span reaches 24 and opens the next stream after progress on the oldest write. The default 20-frame run fits within this bound. `publish_ms` includes pacing and waiting, `blocked_ms` counts only time waiting to open streams, and `offered_mbps` divides application payload bits written by publication time. Distinguish target bitrate, actual offered rate and receiver throughput. End-to-end timing starts when each frame enters the publishing client.
+Set `NETEM_FRAMES` (1 to 5,000) for longer runs. `NETEM_CC=newreno|bbr` selects the relay and native client controllers, defaulting to NewReno. The benchmark checks every connected client and records the publisher's actual selection as `quic_cc`. The Chrome test's `--quic-cc` applies to the servers only.
+
+With `NETEM_SHARDS=5`, one publisher process and five receiver processes share the same host clock at millisecond resolution. Each receiver process handles 20 of 100 subscriptions. With `NETEM_SPLIT_RELAY=1`, one ingress worker feeds five subscriber workers over L2. Each worker uses a separate impairment proxy seeded with `SEED + slot`. Nearby base seeds reuse some proxy seeds. Each cold run starts measurement once all subscriptions are confirmed. It includes the first frame and recovery, and excludes handshakes from `elapsed_ms`.
+
+Sharded runs require complete delivery and disallow expiry drops. Receivers timestamp each frame after authentication and payload validation. JSON includes the slowest subscriber P99, 100-frame windows and a count of samples taking at least 1,000 ms from scheduled publication to receipt. Set `REQUIRE_SUBSECOND=1` to fail on any such sample, or `FANOUT_REQUIRE_SUBSECOND=1` in the local K8s verification script. Choose a fresh `NETEM_REPORT_DIR` to retain per-frame CSV files and relay metrics.
+
+The default `NETEM_WINDOW=auto` selects `span` for NewReno and `bytes` for BBR. Force `span` to limit the stream sequence span adaptively, `bytes` to check active streams, unacknowledged bytes and bytes waiting for first transmission, or 1 to 24 for a fixed span. `NETEM_DELIVERY_MS=0` requests no additional deadline. Values from 1 to 60,000 let the relay discard expired objects. This bounds time queued at the relay and provides no end-to-end latency guarantee.
+
+`publish_ms` includes pacing and waiting, `blocked_ms` counts only time waiting for stream admission and `offered_mbps` measures payload writes at the publisher. Both latency measures end at receipt. `e2e_p99_ms` starts at actual submission to the client. `scheduled_p99_ms` starts at the planned frame time at 50 fps and includes publisher backlog. Both cover only delivered objects, so check delivery alongside latency. `transport` samples the window, bytes in flight, pacing and RTT once per admission. `pto_events` counts probe timeouts. It cannot determine retransmission counts.
+
+The publisher tracks queued and unacknowledged data separately, informed by [MsQuic's send buffer design](https://github.com/microsoft/msquic/blob/52cd4a7521c767edb4f94407e45c4f8db59e017d/src/core/send_buffer.c). `pending_before_write_max` includes acknowledged holes in the stream sequence. `active_before_write_max` counts streams with unacknowledged data only. `pending_bytes_before_write_max` includes sent and unsent stream data, while `queued_bytes_before_write_max` counts only bytes awaiting first transmission. Both include MOQT headers. `byte_limit_mean` and `queue_limit_mean` are mean pre-write thresholds, so avoid comparing them directly with peaks. MoonQUIC enforces congestion control and pacing on transmission.
 
 Each cell samples `/metrics` once at the end. `objects_in` and `objects_fanned_out` count ingress and first-piece admissions to subscriber pacers. Only complete objects at the receiver count toward delivery. `pacer_drops_by_reason` separates `budget`, `ttl` and `stale_group` and may count several chunks of a single frame. `metrics_status` is `ok`, `partial` or `unavailable`, with `null` for missing values. Set `REQUIRE_FULL_DELIVERY=1` for a nonzero exit if any cell falls short of full delivery. The requested JSON report is still written.
 
@@ -126,11 +136,121 @@ Run `./scripts/verify_local_k8s.sh` with OrbStack Kubernetes, Docker, kubectl, H
 - Tests inside a Linux Pod cover both compilation targets, the SDKs, CLI, recorder, RTMP, simulated failures and benchmarks. Separate Pods exercise Redis, etcd, gossip, mTLS forwarding and worker restarts. A fresh subscription after a restart checks recovery. The eBPF test uses UID 0 with `BPF` and `NET_ADMIN` capabilities and disables fallback.
 - Both Helm workload kinds receive server-side dry runs. For live tests, the fixture removes host networking and host ports and probes loopback inside each container. Promtool checks both rule sets and evaluates synthetic series.
 - Chrome runs headless on the Mac against a Pod. The six participants are six pages using synthetic media. The test checks decoded audio and video, Simulcast publication, screen sharing, SFrame, key rotation, native WSS, WebTransport, TLS reload and draining.
+- The two-way Chrome SFrame test covers the default profile (1% loss, 30 ms RTT, ±5 ms jitter) and server-side BBR (5% loss, 60 ms RTT, ±8 ms jitter, 2% reordering). Repeat the latter with `scripts/bench_chrome_k8s.py --namespace "$ns" --image "$image" --quic-cc bbr --profile loss5_rtt60_reord2`. After warm-up it samples approximately 5 seconds, requiring each peer to decode at least 50 video and 125 audio frames, with callbacks spanning at least 3 seconds per kind. Latency from `publishLocFrame` to receipt or decoder output covers decoded frames only. A/V skew compares source timestamps for the closest video and audio decode callbacks. It excludes display and sound device buffering.
 - Each subscriber can retry one handshake before SUBSCRIBE. JSON distinguishes `setup_retries`, `closed_early`, `auth_errors` and `delivery_pct`. Incomplete cells, zero delivery and authentication errors fail the run. A successful benchmark can still have partial delivery. The AI demo reports measured interruption time. The 20 ms target depends on scheduling and network latency.
 
 Before the pacing changes, on a single OrbStack arm64 node, 20 of 36 matrix cells and 12 of 16 sweep cells delivered all objects. All cells completed setup and authentication errors were zero. Two subscribers closed early in the matrix. At 100 subscribers and 10 Mbps, the SFrame run without injected impairment delivered 86.55% on a separate repeat. With 5% loss, 60 ms RTT and 2% reordering, the unencrypted run delivered 8.2%. The AI interruption round trip measured 21.64 ms in the Pod and 19.60 ms on macOS. These short samples share a development machine with other work and cannot establish a capacity limit.
 
-After the fragment scheduling changes, all 36 matrix cells and all 16 sweep cells delivered every object in a local Kubernetes rerun on the same machine. With 100 subscribers, a 10 Mbps target, 5% loss, 60 ms RTT and 2% reordering, the plaintext cell delivered 2,000/2,000 objects with 6.70 s end-to-end P99. With one subscriber and the same network profile, the longer plaintext and SFrame runs delivered 500/500 and 474/500 frames within the receive window, at actual offered rates of 0.70 and 0.71 Mbps respectively. Five of six longer runs achieved full delivery. A separate SFrame repeat with the same settings delivered 500/500 frames at 0.70 Mbps with 10.10 s end-to-end P99.
+After fragment scheduling changed in `94e51d1`, all 36 matrix cells and all 16 sweep cells delivered every object in a local Kubernetes rerun on the same machine. With 100 subscribers, a 10 Mbps target, 5% loss, 60 ms RTT and 2% reordering, the plaintext cell delivered 2,000/2,000 objects with 6.70 s end-to-end P99. With one subscriber and the same network profile, the longer plaintext and SFrame runs delivered 500/500 and 474/500 frames within the receive window, at actual offered rates of 0.70 and 0.71 Mbps respectively. Five of six longer runs achieved full delivery. A separate SFrame repeat with the same settings delivered 500/500 frames at 0.70 Mbps with 10.10 s end-to-end P99.
+
+#### Adaptive publishing window rerun
+
+Same OrbStack arm64 node, MoonQUIC 0.4.1 with default NewReno, seed `20261209`. Default settings delivered every object across 36 matrix cells, 16 sweep cells and six long runs. Both window settings below used the same image, one subscriber, plaintext, a 10 Mbps target and 50 fps. Each delivered 500/500 frames.
+
+| Loss / RTT / jitter / reordering | Window | Offered Mbps | Write to receipt P99 (ms) | Scheduled to receipt P99 (ms) |
+| --- | --- | ---: | ---: | ---: |
+| 1% / 30 ms / ±5 ms / 0% | 24 | 1.88 | 3,542 | 45,405 |
+| 1% / 30 ms / ±5 ms / 0% | auto | 1.87 | 1,595 | 43,911 |
+| 5% / 60 ms / ±8 ms / 2% | 24 | 0.68 | 12,226 | 140,313 |
+| 5% / 60 ms / ±8 ms / 2% | auto | 0.68 | 5,982 | 137,677 |
+
+Both impaired plaintext runs used two slots in auto mode. P99 after submission roughly halved. Publication still stalled and could not sustain the requested bitrate. Without impairment the plaintext run offered 10.00 Mbps with 28 ms P99 after submission. In a separate 100-frame run with a 500 ms delivery timeout and 5% loss, only 69 frames arrived within the receive window. Evaluate live expiration and full delivery separately.
+
+#### MoonQUIC controller and publisher window comparison
+
+One OrbStack arm64 Kubernetes node, MoonQUIC 0.4.2 fork `f14050a`. Independent pods ran concurrently with one subscriber, plaintext, 500 frames, a 10 Mbps target, 50 fps and an 8 s receive tail. Jitter was ±5 ms at 1% loss and ±8 ms at 5% loss, with 2% reordering in the latter case. Each metric is the median of three runs with seeds `20261209`, `20261210` and `20261211`. Full delivery requires all 500 frames. Latency comparisons omit configurations with incomplete runs.
+
+| Loss / RTT | Controller | Window | Full runs | Offered Mbps | Write to receipt P99 (ms) | Scheduled to receipt P99 (ms) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 1% / 30 ms | NewReno | span | 3/3 | 1.84 | 1,057 | 44,512 |
+| 1% / 30 ms | NewReno | bytes | 3/3 | 1.86 | 1,680 | 44,109 |
+| 1% / 30 ms | BBR | span | 3/3 | 3.88 | 293 | 15,723 |
+| 1% / 30 ms | BBR | bytes | 3/3 | 4.76 | 161 | 10,973 |
+| 5% / 60 ms | NewReno | span | 3/3 | 0.69 | 8,982 | 134,728 |
+| 5% / 60 ms | NewReno | bytes | 2/3 | 0.71 | — | — |
+| 5% / 60 ms | BBR | span | 3/3 | 2.00 | 449 | 39,891 |
+| 5% / 60 ms | BBR | bytes | 3/3 | 2.89 | 821 | 24,633 |
+
+With BBR, byte admission increased the offered rate and reduced scheduled P99 in both profiles. At 5% loss the median write-to-receipt P99 rose from 449 ms to 821 ms, reaching 3,755 ms in the slowest run. With NewReno and byte admission at 5% loss, seed `20261210` had an early subscriber disconnect at 249 frames. An isolated repeat received all 500 frames and is excluded from the medians. NewReno keeps span admission. Both controllers fell short of the 10 Mbps source.
+
+#### BBR with loss and reordering
+
+[MoonQUIC `b3b5390`](https://github.com/websprit/moonquic/commit/b3b5390d7035b3fbb842139071cfd45d82cfecdc) draws on MsQuic's [BBR startup and probing](https://github.com/microsoft/msquic/blob/52cd4a7521c767edb4f94407e45c4f8db59e017d/src/core/bbr.c#L838-L884) and [handling of spurious loss](https://github.com/microsoft/msquic/blob/52cd4a7521c767edb4f94407e45c4f8db59e017d/src/core/loss_detection.c#L1335-L1378). The local implementation temporarily relaxes BBR loss detection only after a late ACK confirms delivery of an original packet declared lost. The packet threshold is capped at 16. The time threshold is the greater of the policy threshold and `SRTT + min(4 × RTTVAR, SRTT / 4)`. The adjustment lasts 16 smoothed RTTs. NewReno keeps its original loss thresholds.
+
+One OrbStack arm64 Kubernetes node used the same single subscriber, plaintext, 500 frames per run, 10 Mbps target, 50 fps, BBR byte admission and jitter settings as above. Both revisions ran seeds `20261209` through `20261214` in batches of three concurrent pods. Each metric is the median of six runs. Received goodput divides received payload bits by the duration in `elapsed_ms`, including subscriber setup and the receive tail. The two P99 measures start at write submission and scheduled send time respectively and end at subscriber receipt.
+
+| Loss / RTT | Revision | Received / expected | Offered Mbps | Goodput Mbps | Write P99 (ms) | Scheduled P99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1% / 30 ms | `f14050a` | 3000 / 3000 | 5.05 | 4.83 | 187 | 9857 |
+| 1% / 30 ms | `b3b5390` | 3000 / 3000 | 10.00 | 9.21 | 129 | 139 |
+| 5% / 60 ms | `f14050a` | 3000 / 3000 | 2.73 | 2.65 | 523 | 26441 |
+| 5% / 60 ms | `b3b5390` | 3000 / 3000 | 10.00 | 9.03 | 311 | 429 |
+
+At 5% loss the final revision offered only 6.85 Mbps on seed `20261211`, with a scheduled P99 of 4827 ms. The other five runs offered approximately 10 Mbps. The seed fixes the random sequence while scheduling and retransmissions still change which packets are lost. These figures describe short local runs.
+
+Three additional 5% loss runs extended seeds `20261209` through `20261211` to 1,000 frames each. All frames arrived. Write P99 measured 408, 295 and 1580 ms, respectively, and scheduled P99 measured 686, 403 and 5339 ms. Random loss can still cause seconds of queueing.
+
+Google Chrome 159.0.8154.58 on macOS connected through the bidirectional proxy to the SFU on the same Kubernetes node. Only the server selected BBR. Both two-way SFrame calls passed at 5% loss. Each of the four receiver samples decoded 85 to 107 video frames and 199 to 214 audio frames in about five seconds. Per-sample publish-to-decode P99 ranged from 243 to 377 ms for video and 92 to 102 ms for audio. Long runs, Chrome calls and the 100-subscriber matrix ran in separate batches.
+
+#### Recovery and fan-out at 5% loss
+
+[MoonQUIC `e345521`](https://github.com/websprit/moonquic/commit/e345521f26f9e629d97d75afd85889a5c5c99207) was compared with `b3b5390` on the same OrbStack node at 10 Mbps and 50 fps. Each version ran six 1,000-frame plaintext flows using seeds `20261209` through `20261214`. Each flow had one subscriber. Both versions delivered 6,000/6,000 frames. Rows show medians of per-run metrics except for the last column, which shows the highest per-run P99. The two P99 columns measure time from the QUIC write and from the scheduled source time to receipt, respectively.
+
+| Version | Payload Mbps | Time blocked per run (ms) | Write P99 (ms) | Scheduled P99 (ms) | Highest scheduled P99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `b3b5390` | 9.46 | 6361 | 368 | 500 | 3241 |
+| `e345521` | 9.46 | 2516 | 326 | 423 | 500 |
+
+`transport.publish_lag_p99_ms` measures lag before each write directly. It ranged from 124 to 248 ms on the new build. Seed `20261211` reproduced a slow start after persistent loss. Its scheduled P99 fell from 3,241 to 434 ms and measured 397 ms in an independent repeat. Any traffic sent during the four-packet recovery probe and the idle interval that follows are excluded from the restarted bandwidth measurement.
+
+The 100-subscriber tests used seed `20261209` and 20 frames. Both builds delivered 2,000/2,000 objects per cell. Plaintext write P99 fell from 2,151 to 663 ms and SFrame from 2,523 to 774 ms. The highest individual receiver P99 (`transport.worst_subscriber_p99_ms`) was 689 and 859 ms, respectively. With publisher backlog included, P99 was 860 ms for plaintext and 1,248 ms for SFrame.
+
+The 20-frame benchmark ran the publisher and all subscribers in one process. Decrypting 2,000 frames alone took 520–532 ms for 400 ms of input. A separate diagnostic used one publisher process and four receiver processes with 25 subscribers each. Both encrypted runs delivered all objects with scheduled P99 of 982 and 918 ms. These short tests use a shared node and simulated impairment. They do not establish a latency bound under sustained load.
+
+Two further Chrome 159 calls through the same K8s impairment profile with server-side BBR passed. Across four receiver samples, video publish-to-decode P99 ranged from 246 to 294 ms and audio from 89 to 104 ms. Only decoded frames count.
+
+### 6.4 Sustained SFrame delivery to 100 subscribers
+
+[MoonQUIC `c4e934b`](https://github.com/websprit/moonquic/commit/c4e934bcfb544ec9bb8a836149626044ed469175) follows [MsQuic](https://github.com/microsoft/msquic/blob/52cd4a7521c767edb4f94407e45c4f8db59e017d/src/core/bbr.c#L809-L869) in requiring evidence of a new flight before counting another stalled bandwidth round. On a single OrbStack K8s node, one ingress worker and five subscriber workers used BBR. Five receiver processes handled 20 clients each. Each client independently decrypted and verified 10 Mbps video at 50 fps. The bidirectional proxies simulated 5% loss, 60 ms RTT, ±8 ms jitter and 2% reordering. Latencies are in milliseconds. The slowest peer column shows the highest per-peer scheduled P99.
+
+| Seed | Seconds | Delivered | Offered Mbps | Write P99 | Scheduled P99 | Slowest peer P99 | Max | ≥1 s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 20261210 | 60 | 300,000/300,000 | 10.00 | 387 | 440 | 507 | 802 | 0 |
+| 20261211 | 60 | 300,000/300,000 | 10.00 | 385 | 452 | 542 | 880 | 0 |
+| 20261213 | 60 | 300,000/300,000 | 10.00 | 392 | 450 | 557 | 824 | 0 |
+| 20261230 | 100 | 500,000/500,000 | 9.99 | 396 | 444 | 522 | 930 | 0 |
+
+The 1,400,000 deliveries had zero authentication errors and zero relay drops. No sample reached one second. The maximum was 930 ms at frame 4,967 of the 100-second run, with 187 ms before submission and 743 ms from submission through validation. The result applies only to these configurations, durations and seeds. The last run used a disjoint range of proxy seeds.
+
+In K8s, `moon bench --release --target native sframe` includes one receiver keyring initialization and 100 authenticated decryptions with replay checks per iteration. Reusing the key schedule and metadata prefix reduced time for 80 B frames from 375.59 to 204.71 µs and for 1,200 B frames from 1.53 to 1.36 ms. The change for 25,000 B frames was small at 26.29 to 26.04 ms.
+
+Two bidirectional Google Chrome 159 calls passed under the same impairment profile. Across four receiver samples, publish-to-decode P99 for decoded frames was 256.3–351 ms for video and 93.5–103.1 ms for audio. Each direction produced 63–102 decoded video frames in about five seconds. Opus output timestamps differed from the corresponding input timestamps by up to 1,180 ms. The script matched input packets in order and measured elapsed time between publication and decoder callbacks. Chrome used its own QUIC controller and the server used BBR.
+
+### 6.5 Higher loss with SFrame and browser output
+
+The same 100 × 25,000 B authenticated receive benchmark on OrbStack K8s took 26.65 and 26.96 ms with the previous AES path, and 22.24 and 20.86 ms with the four-block adapter. The mean fell 19.6%. Both paths use MoonCrypt 0.5.3 for GCM authentication.
+
+[MoonQUIC `46d343e`](https://github.com/websprit/moonquic/commit/46d343e83c1b5f9659f82d9754e6f4e23ad88f40) prepares the built-in AES ciphers per 1-RTT direction and adjusts recovery pacing and reordering after feedback. In a 20-second comparison at 10% loss with seed 20261230, ten receiver processes and six relay workers, publisher lag P99 fell from 2,715 to 140 ms and scheduled P99 from 3,005 to 463 ms. Both versions delivered all 100,000 objects. Offered load rose from 8.81 to 10.00 Mbps. UDP receive-buffer errors also varied between runs. The comparison includes all changes and host scheduling effects. A separate check with the original five receiver processes and the same seed reduced scheduled P99 from 1,911 to 452 ms. Both runs delivered 100,000 objects. The number reaching one second fell from 47,441 to zero.
+
+The 60-second runs below use 100 subscribers, 10 Mbps, 60 ms RTT, ±8 ms jitter and 2% reordering. Five receiver processes serve the 5% case. Ten serve the higher-loss cases, sharing the same five downstream relay workers in pairs. The sixth worker owns the publication. Times in milliseconds start at the intended publication time and include authentication. The lag column measures only the wait before submission.
+
+| Loss | Seed | Delivered | Offered Mbps | Lag P99 | Scheduled P99 | Slowest peer P99 | Max | ≥1 s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 5% | 20261230 | 300,000/300,000 | 10.00 | 85 | 349 | 381 | 674 | 0 |
+| 8% | 20261210 | 300,000/300,000 | 10.00 | 84 | 420 | 819 | 980 | 0 |
+| 8% | 20261230 | 300,000/300,000 | 10.00 | 60 | 386 | 411 | 772 | 0 |
+| 10% | 20261210 | 300,000/300,000 | 10.00 | 75 | 416 | 455 | 773 | 0 |
+| 10% | 20261230 | 300,000/300,000 | 10.00 | 83 | 427 | 481 | 956 | 0 |
+
+Google Chrome 159 used WebTransport, 720p camera video, Opus and bidirectional SFrame with server-side BBR. Each 15-second sample has a one-second matching tail. Percentages show the range across two directions for frames published in the live window. Maximum output gaps include the start and end of that window.
+
+| Loss | Video decoded % | Drawn % | Max draw gap (ms) | Audio decoded % | PCM queued % | Max queue gap (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| 5% | 98.6–99.7 | 91.3–98.0 | 294.6 | 94.4–94.7 | 94.4–94.7 | 124.8 |
+| 8% | 81.2–98.6 | 64.7–88.0 | 586.3 | 87.9–92.7 | 87.9–92.7 | 147.8 |
+| 10% | 78.7–86.3 | 61.9–72.0 | 679.8 | 86.7–88.1 | 86.7–88.1 | 142.0 |
+
+A separate 30-second call at 10% loss had maximum draw and PCM enqueue gaps of 572.3 and 142.0 ms. A hidden reference can restore decoding without a draw. Audio callbacks can fire with a suspended context. The original 8% run had no PCM enqueues in either direction. The output gate checks actual queue admissions and canvas draws. It cannot verify speaker output. These samples do not guarantee a bound on other networks or longer calls.
 
 ---
 
@@ -158,12 +278,34 @@ OUT_JSON=netem.json ./scripts/bench_netem_matrix.sh
 SWEEP=1 OUT_JSON=sweep.json ./scripts/bench_netem_matrix.sh
 PROFILE=loss5_rtt60_reord2 SUBS=100 MBPS=10 SFRAME=0 REQUIRE_FULL_DELIVERY=1 OUT_JSON=cell.json ./scripts/bench_netem_matrix.sh
 NETEM_FRAMES=500 PROFILE=loss1_rtt30 SUBS=1 MBPS=10 SFRAME=0 OUT_JSON=long.json ./scripts/bench_netem_matrix.sh
+NETEM_CC=bbr NETEM_FRAMES=500 PROFILE=loss1_rtt30 SUBS=1 MBPS=10 SFRAME=0 REQUIRE_FULL_DELIVERY=1 OUT_JSON=bbr.json ./scripts/bench_netem_matrix.sh
+for seed in 20261209 20261210 20261211 20261212 20261213 20261214; do
+  SEED="$seed" NETEM_CC=bbr NETEM_FRAMES=500 PROFILE=loss5_rtt60_reord2 SUBS=1 MBPS=10 SFRAME=0 REQUIRE_FULL_DELIVERY=1 OUT_JSON="bbr-$seed.json" ./scripts/bench_netem_matrix.sh
+done
+NETEM_CC=bbr NETEM_FRAMES=1000 SEED=20261211 PROFILE=loss5_rtt60_reord2 SUBS=1 MBPS=10 SFRAME=0 REQUIRE_FULL_DELIVERY=1 OUT_JSON=bbr-long.json ./scripts/bench_netem_matrix.sh
+NETEM_CC=bbr NETEM_FRAMES=20 SEED=20261209 PROFILE=loss5_rtt60_reord2 SUBS=100 MBPS=10 REQUIRE_FULL_DELIVERY=1 OUT_JSON=bbr-fanout.json ./scripts/bench_netem_matrix.sh
+for seed in 20261210 20261211 20261213; do
+  SEED="$seed" NETEM_CC=bbr NETEM_FRAMES=3000 PROFILE=loss5_rtt60_reord2 SUBS=100 MBPS=10 SFRAME=1 \
+    NETEM_SHARDS=5 NETEM_SPLIT_RELAY=1 REQUIRE_SUBSECOND=1 NETEM_REPORT_DIR="long-$seed" \
+    OUT_JSON="long-$seed.json" ./scripts/bench_netem_matrix.sh
+done
+NETEM_CC=bbr NETEM_FRAMES=5000 SEED=20261230 PROFILE=loss5_rtt60_reord2 SUBS=100 MBPS=10 SFRAME=1 NETEM_SHARDS=5 NETEM_SPLIT_RELAY=1 REQUIRE_SUBSECOND=1 NETEM_REPORT_DIR=long-20261230 OUT_JSON=long-20261230.json ./scripts/bench_netem_matrix.sh
+for loss in 8 10; do
+  for seed in 20261210 20261230; do
+    label="bbr-sframe-loss$loss-$seed"
+    SEED="$seed" NETEM_CC=bbr PROFILE="loss${loss}_rtt60_reord2" NETEM_FRAMES=3000 SUBS=100 MBPS=10 SFRAME=1 \
+      NETEM_SHARDS=10 NETEM_SPLIT_RELAY=1 NETEM_RECEIVERS_PER_RELAY=2 REQUIRE_SUBSECOND=1 \
+      NETEM_REPORT_DIR="$label" OUT_JSON="$label.json" ./scripts/bench_netem_matrix.sh
+  done
+done
+NETEM_WINDOW=24 NETEM_FRAMES=500 PROFILE=loss1_rtt30 SUBS=1 MBPS=10 SFRAME=0 OUT_JSON=fixed.json ./scripts/bench_netem_matrix.sh
+NETEM_DELIVERY_MS=500 NETEM_FRAMES=100 PROFILE=loss5_rtt60_reord2 SUBS=1 MBPS=10 SFRAME=0 OUT_JSON=live.json ./scripts/bench_netem_matrix.sh
 
 # 7. In-process fan-out, SFU scheduling and multi-process delivery
 moon build --release --target native bench/phase4_relay_bench
 for trial in 1 2 3; do
   for n in 100 500 1000; do
-    _build/native/release/build/bench/phase4_relay_bench/phase4_relay_bench.exe latency "$n"
+    _build/native/release/build/websprit/lunacast/bench/phase4_relay_bench/phase4_relay_bench.exe latency "$n"
   done
 done
 moon bench --target native server/sfu_schedule_wbtest.mbt

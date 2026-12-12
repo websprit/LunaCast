@@ -1,0 +1,3 @@
+[submodule "vendor/moonquic"]
+	path = vendor/moonquic
+	url = https://github.com/websprit/moonquic.git

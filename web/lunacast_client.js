@@ -378,12 +378,22 @@ export class LunaCastSession {
     this.uniInFlight = 0;
     this.uniQueue = [];
     this.uniIdleResolvers = [];
+    this.pendingTransport = null;
+    this.resolvePeerSetup = null;
+    this.rejectConnect = null;
     this.closed = false;
   }
 
   async connect({ mode = "auto", wtUrl = "", adminUrl = "", wsUrl = "", serverCertHashBytes = null } = {}) {
+    if (this.closed || this.client || this.rejectConnect) throw new Error("Session is closed or already in use");
+    // Register before starting either transport's read pump. The peer's
+    // control stream can arrive before the local SETUP write completes.
+    const peerSetup = new Promise(resolve => { this.resolvePeerSetup = resolve; });
+    const cancelled = new Promise((_, reject) => { this.rejectConnect = reject; });
+    const wait = promise => Promise.race([promise, cancelled]);
     try {
-      this.wasmMod = await loadLunaCastWasm(this.wasmUrl);
+      this.wasmMod = await wait(loadLunaCastWasm(this.wasmUrl));
+      if (this.closed) throw new Error("Session closed during Wasm load");
       this.client = this.wasmMod.createClient({
         transport: "webtransport",
         authJwt: this.authJwt,
@@ -392,22 +402,26 @@ export class LunaCastSession {
 
       const wsTarget = wsUrl || adminUrl;
       if (mode === "ws") {
-        await this._connectWs(wsTarget);
+        await wait(this._connectWs(wsTarget));
       } else if (mode === "wt") {
-        await this._connectWt(wtUrl, adminUrl, serverCertHashBytes, 8000);
+        await wait(this._connectWt(wtUrl, adminUrl, serverCertHashBytes, 8000));
       } else {
         try {
-          await this._connectWt(wtUrl, adminUrl, serverCertHashBytes, 3500);
+          await wait(this._connectWt(wtUrl, adminUrl, serverCertHashBytes, 3500));
         } catch (err) {
-          if (!wsTarget) throw err;
-          await this._connectWs(wsTarget);
+          if (!wsTarget || this.closed) throw err;
+          await wait(this._connectWs(wsTarget));
         }
       }
 
-      // Trigger Wasm-GC MOQT `SETUP (0x2F00)` and flush `OpenControlStream`.
+      // Waiting only for our own write allows a SUBSCRIBE_OK or catalog
+      // subgroup to outrun the peer SETUP on independently ordered streams.
+      if (this.closed) throw new Error("Session closed during transport setup");
       this.client.startHandshake();
-      await this.flushActions();
+      const sent = this.flushActions();
       this.drainEvents();
+      await withTimeout(wait(Promise.all([sent, peerSetup])), 8000, "MOQT SETUP timed out");
+      if (this.closed) throw new Error("Session closed during MOQT SETUP");
       return {
         transport: this.transportKind,
         protocol: this.negotiatedProtocol,
@@ -415,6 +429,9 @@ export class LunaCastSession {
     } catch (err) {
       this.close({ notify: false });
       throw err;
+    } finally {
+      this.rejectConnect = null;
+      this.resolvePeerSetup = null;
     }
   }
 
@@ -433,14 +450,16 @@ export class LunaCastSession {
         // Allow system CA certificates if `/certificate.sha256` is not exposed.
       }
     }
+    if (this.closed) throw new Error("Session closed during certificate lookup");
     let wt = new WebTransport(wtUrl, opts);
+    this.pendingTransport = wt;
     try {
       await withTimeout(wt.ready, readyTimeoutMs, "WebTransport handshake timed out", () => {
         try { wt.close(); } catch {}
       });
     } catch (err) {
       try { wt.close(); } catch {}
-      if (serverCertHashBytes && adminUrl) {
+      if (!this.closed && serverCertHashBytes && adminUrl) {
         try {
           const fresh = await fetchServerCertHash(adminUrl, 3000);
           let same = fresh.bytes.length === serverCertHashBytes.length;
@@ -457,7 +476,9 @@ export class LunaCastSession {
               protocols: [MOQT_PROTO],
               serverCertificateHashes: [{ algorithm: "sha-256", value: fresh.bytes }],
             };
+            if (this.closed) throw err;
             wt = new WebTransport(wtUrl, retryOpts);
+            this.pendingTransport = wt;
             await withTimeout(wt.ready, readyTimeoutMs, "WebTransport handshake retry timed out", () => {
               try { wt.close(); } catch {}
             });
@@ -465,12 +486,15 @@ export class LunaCastSession {
             throw err;
           }
         } catch {
+          try { wt.close(); } catch {}
           throw err;
         }
       } else {
         throw err;
       }
     }
+    if (this.closed) throw new Error("Session closed during WebTransport handshake");
+    this.pendingTransport = null;
     this.wt = wt;
     this.transportKind = "webtransport";
     this.negotiatedProtocol = wt.protocol || MOQT_PROTO;
@@ -749,7 +773,10 @@ export class LunaCastSession {
       : trimmed.replace(/^http/i, "ws");
     const wsUrl = protoFixed.endsWith("/ws") ? protoFixed : `${protoFixed}/ws`;
     const qmux = new WsQmuxTransport(wsUrl);
+    this.pendingTransport = qmux;
     await qmux.connect(8000);
+    if (this.closed) throw new Error("Session closed during WebSocket handshake");
+    this.pendingTransport = null;
     this.qmux = qmux;
     this.transportKind = "ws";
     this.negotiatedProtocol = "qmux-v1";
@@ -987,7 +1014,9 @@ export class LunaCastSession {
     if (this.closed || !this.client) return;
     const events = this.client.pollEvents();
     for (const ev of events) {
-      if (ev.type === "CatalogUpdated" && Array.isArray(ev.tracks)) {
+      if (ev.type === "Connected") {
+        this.resolvePeerSetup?.();
+      } else if (ev.type === "CatalogUpdated" && Array.isArray(ev.tracks)) {
         this.eventTimelineTrackKeys.clear();
         for (const t of ev.tracks) {
           if (t && t.packaging === "eventtimeline" && t.namespace && t.name) {
@@ -1159,6 +1188,11 @@ export class LunaCastSession {
   close({ notify = false, reason = "" } = {}) {
     if (this.closed) return;
     this.closed = true;
+    this.rejectConnect?.(new Error(reason || "Session closed during connect"));
+    if (this.pendingTransport) {
+      try { this.pendingTransport.close(); } catch {}
+      this.pendingTransport = null;
+    }
     this.uniQueue.length = 0;
     this.streamIdToTrack.clear();
     this.streamIdToAlias.clear();

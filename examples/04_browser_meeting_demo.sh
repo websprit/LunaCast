@@ -61,7 +61,7 @@ fi
 
 ./scripts/build_web_wasm.sh
 moon build --target native --release cmd/lunacast
-LUNACAST="$ROOT_DIR/_build/native/release/build/cmd/lunacast/lunacast.exe"
+LUNACAST="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
 
 SRV_PID=""
 WEB_PID=""

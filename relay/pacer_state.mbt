@@ -98,6 +98,7 @@ priv struct QueuedDatagram {
   sub : SubKey
   tx_alias : UInt64
   kind : TrackKind
+  is_base_keyframe : Bool
   group_id : UInt64
   object_id : UInt64
   sub_priority : Byte
@@ -109,6 +110,7 @@ priv struct QueuedDatagram {
   raw_props : BytesView
   payload : BytesView
   arrival_ms : UInt64
+  delivery_timeout_ms : UInt64
   accounted_bytes : Int32
 }
 
@@ -118,6 +120,7 @@ fn QueuedDatagram::empty() -> QueuedDatagram {
     sub: { req_id: 0UL, track: TrackId::invalid(), },
     tx_alias: 0UL,
     kind: Data,
+    is_base_keyframe: false,
     group_id: 0UL,
     object_id: 0UL,
     sub_priority: b'\x00',
@@ -129,6 +132,7 @@ fn QueuedDatagram::empty() -> QueuedDatagram {
     raw_props: b""[:],
     payload: b""[:],
     arrival_ms: 0UL,
+    delivery_timeout_ms: 0UL,
     accounted_bytes: 0,
   }
 }
@@ -275,6 +279,7 @@ pub struct PeerPacer {
   priv mut scratch : FixedArray[Byte]
   priv mut has_swept_ms : Bool
   priv mut last_sweep_ms : UInt64
+  priv mut next_queue_deadline_ms : UInt64
   priv mut enqueued_cnt : UInt64
   priv mut sent_objects_cnt : UInt64
   priv mut sent_bytes_cnt : UInt64
@@ -334,6 +339,7 @@ pub fn PeerPacer::new(
     scratch: FixedArray::make(512, b'\x00'),
     has_swept_ms: false,
     last_sweep_ms: 0UL,
+    next_queue_deadline_ms: 0UL,
     enqueued_cnt: 0UL,
     sent_objects_cnt: 0UL,
     sent_bytes_cnt: 0UL,
@@ -439,7 +445,7 @@ fn PeerPacer::shed_aged_video_while_rate_limited(
         }
         continue
       }
-      if st.header_sent && !st.finished {
+      if st.header_sent {
         if !st.ring.is_empty() {
           let nxt = st.ring.slots[st.ring.head]
           st.ring.slots[st.ring.head] = {
@@ -467,6 +473,9 @@ pub fn PeerPacer::poll_reset_only(
   self : PeerPacer,
   now_ms? : UInt64,
 ) -> PacerOp {
+  if now_ms is Some(ts) {
+    self.expire_live_queues(ts)
+  }
   if now_ms is Some(ts) && self.pending_resets.length() == 0 {
     self.shed_aged_video_while_rate_limited(ts)
   }
@@ -797,10 +806,33 @@ pub fn PeerPacer::update_subscription_priority(
   sub_priority : Byte,
   delivery_timeout_ms : UInt64,
 ) -> Unit {
+  let mut reorder = false
+  for i = 0; i < self.dg_ring.length(); i = i + 1 {
+    let pos = self.dg_ring.phys(i)
+    let dg = self.dg_ring.slots[pos]
+    if dg.sub == sub {
+      reorder = true
+      self.dg_ring.slots[pos] = { ..dg, sub_priority, delivery_timeout_ms, }
+      self.note_queue_deadline(dg.arrival_ms, delivery_timeout_ms)
+    }
+  }
+  if reorder {
+    for i = 1; i < self.dg_ring.length(); i = i + 1 {
+      self.dg_ring.prioritize(i)
+    }
+  }
   for i = 0; i < self.streams.length(); i = i + 1 {
     if self.streams[i].sub == sub {
       self.streams[i].sub_priority = sub_priority
       self.streams[i].delivery_timeout_ms = delivery_timeout_ms
+      if !self.streams[i].ring.is_empty() {
+        self.note_queue_deadline(
+          self.streams[i].ring.peek_front().arrival_ms,
+          delivery_timeout_ms,
+        )
+      }
+      // A tightened timeout may expire a frame in this very poll tick.
+      self.has_swept_ms = false
     }
   }
 }

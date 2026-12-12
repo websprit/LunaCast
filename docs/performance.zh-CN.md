@@ -94,11 +94,21 @@
 
 ### 6.1 送达率与延迟
 
-`scripts/bench_netem_matrix.sh` 为每组测试启动独立的单 Worker Relay，弱网组额外启动 UDP 代理。客户端最多并行建立 8 个订阅，收到全部发布与订阅确认后开始计时。每 20 毫秒发送一个独立关键帧，2 Mbps 和 10 Mbps 分别对应 5,000 和 25,000 字节净载荷，不含协议与 SFrame 开销。默认发送 20 帧，最后一帧后最多再收 8 秒。此前采用更小固定载荷的结果无法直接比较。
+默认情况下，`scripts/bench_netem_matrix.sh` 为每组测试启动独立的单 Worker Relay，弱网组额外启动 UDP 代理。客户端最多并行建立 8 个订阅，收到全部发布与订阅确认后开始计时。每 20 毫秒发送一个独立关键帧，2 Mbps 和 10 Mbps 分别对应 5,000 和 25,000 字节净载荷，不含协议与 SFrame 开销。默认发送 20 帧，最后一帧后最多再收 8 秒。此前采用更小固定载荷的结果无法直接比较。
 
 SFrame 压测中，发布端从口令派生密钥，订阅端复用公开测试房间预先计算的初始密钥。每个订阅端独立验证每帧并维护防重放窗口。此优化减少发流前的准备时间，不改变生产 SDK 的密钥派生。
 
-设置 `NETEM_FRAMES`（1 至 1,000）可延长测试。压测发布端限制未确认单向流的序号跨度，达到 24 时继续处理 QUIC 收发，等最早的流得到确认后再开流。默认 20 帧不会触发该限制。`publish_ms` 包含发流节奏控制及等待时间，`blocked_ms` 只记录等待开流的时间，`offered_mbps` 为向客户端写入的净荷比特数除以发流耗时。目标码率、实际写入速率与接收端吞吐量应分开解读。端到端计时从单帧交给发布客户端时开始。
+设置 `NETEM_FRAMES`（1 至 5,000）可延长测试。`NETEM_CC=newreno|bbr` 同时指定中继和原生收发端的控制器，默认 NewReno。压测核对所有已连接客户端的实际控制器，并将发布端的值写入 `quic_cc`。真实 Chrome 测试的 `--quic-cc` 仅配置服务端。
+
+设置 `NETEM_SHARDS=5` 后，独立发布进程和五个接收进程在同一主机上共享毫秒级时钟。100 个订阅端按每进程 20 个分配。启用 `NETEM_SPLIT_RELAY=1` 后，一个入口 Worker 和五个订阅 Worker 通过 L2 转发，各自使用独立的弱网代理，种子为 `SEED + slot`。相近的基础种子会复用部分代理种子。每次冷启动均在所有订阅确认后开始计时，计入第一帧和后续恢复过程，`elapsed_ms` 不含握手。
+
+分片模式要求全量送达且禁用超时丢帧。接收端在完成认证和载荷校验后记录时间。JSON 包含最慢订阅端 P99、每 100 帧的统计和计划发送至接收耗时达到 1,000 ms 的样本数。设置 `REQUIRE_SUBSECOND=1` 可让任一超限样本导致失败，`FANOUT_REQUIRE_SUBSECOND=1` 在本地 K8s 验证脚本中启用同一检查。用 `NETEM_REPORT_DIR` 留存逐帧 CSV 和中继指标，复测时请选择新的目录。
+
+默认 `NETEM_WINDOW=auto` 为 NewReno 选择 `span`，为 BBR 选择 `bytes`。可显式指定 `span` 按未确认流序号跨度自适应限流，或用 `bytes` 在写入前检查活跃流、未确认字节和待首次发送字节。1 至 24 指定固定跨度。`NETEM_DELIVERY_MS=0` 不请求额外投递时限，1 至 60,000 让中继丢弃超时对象。该时限仅约束中继排队，不保证端到端时延。
+
+`publish_ms` 含节奏控制和等待，`blocked_ms` 仅计开流等待，`offered_mbps` 是发布端净荷写入速率。以接收端收到对象为终点，`e2e_p99_ms` 从实际交给客户端写入时起算，`scheduled_p99_ms` 从 50 fps 的计划发帧时刻起算，后者包含发布端积压。两者都只统计送达的对象，需同时检查送达率。每次允许写入时，`transport` 采样一次窗口、在途字节、发送节奏和 RTT。`pto_events` 统计探测超时次数，无法由此推断重传包数。
+
+发布端对照 [MsQuic 的发送缓冲设计](https://github.com/microsoft/msquic/blob/52cd4a7521c767edb4f94407e45c4f8db59e017d/src/core/send_buffer.c) 分开统计写前积压。`pending_before_write_max` 是包含已确认空洞的最大流序号跨度，`active_before_write_max` 只统计有未确认数据的流。`pending_bytes_before_write_max` 包含已发送和待发送的未确认流字节，`queued_bytes_before_write_max` 只统计其中等待首次发送的字节，二者都包含 MOQT 头。`byte_limit_mean` 和 `queue_limit_mean` 为写前水位的平均值，不能直接与峰值比较。实际发送仍受 MoonQUIC 的拥塞控制和节奏约束。
 
 每组结束时采集一次 `/metrics`。`objects_in` 和 `objects_fanned_out` 记录入站和首片进入调度器的次数，接收端确认的完整对象才计入送达率。`pacer_drops_by_reason` 分列 `budget`、`ttl` 和 `stale_group`，同一帧可能贡献多个分片计数。`metrics_status` 区分 `ok`、`partial` 和 `unavailable`，缺失值用 `null` 表示。设置 `REQUIRE_FULL_DELIVERY=1` 后，任一组未完整送达都会返回非零退出码，并保留指定的 JSON 报告。
 
@@ -126,11 +136,121 @@ SFrame 压测中，发布端从口令派生密钥，订阅端复用公开测试�
 - Linux Pod 内覆盖双目标编译与测试、SDK、CLI、录制、RTMP、故障模拟和基准。多个独立 Pod 验证 Redis、etcd、Gossip、mTLS 转发及 Worker 重启。重启后通过重新订阅验证恢复。eBPF 测试用 UID 0 并授予 `BPF` 和 `NET_ADMIN` 能力，关闭自动回退。
 - 两种 Helm 工作负载均通过 Kubernetes API 做服务端试运行。实际启动测试时移除宿主网络和宿主端口，改由容器内探针访问回环地址。Promtool 检查两套告警规则，并用合成时序验证触发行为。
 - Mac 上的无头 Chrome 连接 Pod，六个页面分别使用合成音视频源。验证范围包括音视频解码、Simulcast 发布、屏幕共享、SFrame、密钥轮换、原生 WSS、WebTransport、TLS 热加载和排空。
+- Chrome 双向 SFrame 测试覆盖默认配置（1% 丢包、30 毫秒 RTT、±5 毫秒抖动）和服务端 BBR（5% 丢包、60 毫秒 RTT、±8 毫秒抖动、2% 乱序）。用 `scripts/bench_chrome_k8s.py --namespace "$ns" --image "$image" --quic-cc bbr --profile loss5_rtt60_reord2` 单独复测后者。预热后采样约 5 秒，每端至少解码 50 帧视频和 125 帧音频，两类回调各覆盖至少 3 秒。从调用 `publishLocFrame` 到接收或解码输出的时延仅统计成功解码的帧。音画偏差取时间最接近的视频和音频解码回调所对应的源时间戳之差，未计入显示器和声卡缓冲。
 - 每个订阅端在发出 SUBSCRIBE 前最多重试一次握手。JSON 分别记录 `setup_retries`、`closed_early`、`auth_errors` 和 `delivery_pct`。测试组执行失败、零送达或鉴权错误会导致脚本失败。压测正常结束时仍可能有部分对象未送达。AI 示例报告实测打断耗时，20 毫秒目标受调度与网络延迟影响。
 
 优化前，单台 OrbStack arm64 节点上，36 组矩阵中 20 组完整送达，16 组扫描中 12 组完整送达。各组均完成建连，鉴权错误为零，矩阵中有两个订阅提前断开。100 个订阅、10 Mbps 时，单独复测未注入弱网的 SFrame 组，送达率为 86.55%。丢包 5%、RTT 60 毫秒、乱序 2% 时，未加密组的送达率为 8.2%。AI 打断往返耗时在 Pod 内为 21.64 毫秒，在 macOS 上为 19.60 毫秒。短时采样期间开发机还有其他负载，无法据此确定容量上限。
 
-调整分片调度后，同一开发机的本地 K8s 复测中，36 组矩阵和 16 组扫描均完整送达。100 个订阅、目标 10 Mbps、丢包 5%、RTT 60 毫秒、乱序 2% 的明文组收到 2,000/2,000 个对象，端到端 P99 为 6.70 秒。在相同弱网条件下，单订阅连续发送 500 帧时，明文组收到 500 帧，SFrame 组在接收窗口内收到 474 帧，实际写入速率分别为 0.70 和 0.71 Mbps。六组长测中五组完整送达。SFrame 组按同一参数复测收到 500/500 帧，实际写入速率为 0.70 Mbps，端到端 P99 为 10.10 秒。
+在调整了分片调度的 `94e51d1` 上，同一开发机的本地 K8s 复测中，36 组矩阵和 16 组扫描均完整送达。100 个订阅、目标 10 Mbps、丢包 5%、RTT 60 毫秒、乱序 2% 的明文组收到 2,000/2,000 个对象，端到端 P99 为 6.70 秒。在相同弱网条件下，单订阅连续发送 500 帧时，明文组收到 500 帧，SFrame 组在接收窗口内收到 474 帧，实际写入速率分别为 0.70 和 0.71 Mbps。六组长测中五组完整送达。SFrame 组按同一参数复测收到 500/500 帧，实际写入速率为 0.70 Mbps，端到端 P99 为 10.10 秒。
+
+#### 自适应发布窗口复测
+
+同一台 OrbStack arm64 节点、MoonQUIC 0.4.1 默认 NewReno、种子 `20261209`。默认模式下 36 组矩阵、16 组扫描和 6 组长测均完整送达。下表对比同一镜像的两种窗口，单订阅、明文、目标 10 Mbps、50 fps，每组均收到 500/500 帧。
+
+| 丢包 / RTT / 抖动 / 乱序 | 窗口 | 实际写入（Mbps） | 写入至接收 P99（毫秒） | 计划发帧至接收 P99（毫秒） |
+| --- | --- | ---: | ---: | ---: |
+| 1% / 30 ms / ±5 ms / 0% | 24 | 1.88 | 3,542 | 45,405 |
+| 1% / 30 ms / ±5 ms / 0% | auto | 1.87 | 1,595 | 43,911 |
+| 5% / 60 ms / ±8 ms / 2% | 24 | 0.68 | 12,226 | 140,313 |
+| 5% / 60 ms / ±8 ms / 2% | auto | 0.68 | 5,982 | 137,677 |
+
+自适应模式下，两组弱网明文长测的窗口均为 2。按写入时刻计算的 P99 约减半，发布端仍需等待，无法维持目标码率。无弱网时明文组实际写入 10.00 Mbps，写入至接收 P99 为 28 毫秒。另一次 100 帧测试显式请求 500 毫秒投递时限，5% 丢包时仅 69 帧按接收窗口送达。实时模式和完整交付应分开评估。
+
+#### MoonQUIC 控制器与发布窗口对照
+
+同一台 OrbStack arm64 Kubernetes 节点，MoonQUIC 0.4.2 fork `f14050a`。独立 Pod 并行运行，每轮一个订阅端、明文、500 帧、10 Mbps 目标、50 fps，最后留 8 秒接收。1% 丢包组抖动为 ±5 ms，5% 丢包组抖动为 ±8 ms 并有 2% 乱序。表中每项取三个种子 `20261209`、`20261210`、`20261211` 的中位数。完整交付要求收到 500 帧，存在不完整轮次时不比较时延。
+
+| 丢包 / RTT | 控制器 | 窗口 | 完整交付轮次 | 发布 Mbps | 写入至接收 P99 (ms) | 计划发帧至接收 P99 (ms) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 1% / 30 ms | NewReno | span | 3/3 | 1.84 | 1,057 | 44,512 |
+| 1% / 30 ms | NewReno | bytes | 3/3 | 1.86 | 1,680 | 44,109 |
+| 1% / 30 ms | BBR | span | 3/3 | 3.88 | 293 | 15,723 |
+| 1% / 30 ms | BBR | bytes | 3/3 | 4.76 | 161 | 10,973 |
+| 5% / 60 ms | NewReno | span | 3/3 | 0.69 | 8,982 | 134,728 |
+| 5% / 60 ms | NewReno | bytes | 2/3 | 0.71 | — | — |
+| 5% / 60 ms | BBR | span | 3/3 | 2.00 | 449 | 39,891 |
+| 5% / 60 ms | BBR | bytes | 3/3 | 2.89 | 821 | 24,633 |
+
+BBR 使用字节窗口后，两组的发布速率提高，计划发帧至接收 P99 缩短。5% 丢包下写入至接收 P99 的中位数从 449 ms 升至 821 ms，最慢一轮为 3,755 ms。NewReno 字节窗口在 5% 丢包、种子 `20261210` 下有一轮订阅端提前断开，只收到 249 帧，原种子单独复跑收到 500 帧，复跑未计入中位数。NewReno 保留跨度窗口。两种控制器都未跟上 10 Mbps 输入。
+
+#### BBR 在丢包和乱序下的复测
+
+[MoonQUIC `b3b5390`](https://github.com/websprit/moonquic/commit/b3b5390d7035b3fbb842139071cfd45d82cfecdc) 参考了 MsQuic 的 [BBR 启动与探测](https://github.com/microsoft/msquic/blob/52cd4a7521c767edb4f94407e45c4f8db59e017d/src/core/bbr.c#L838-L884) 以及[误判丢包后的确认处理](https://github.com/microsoft/msquic/blob/52cd4a7521c767edb4f94407e45c4f8db59e017d/src/core/loss_detection.c#L1335-L1378)。本地实现仅在原包的迟到 ACK 证实误判后临时放宽 BBR 的判丢阈值。包序阈值上限为 16。时间阈值取原阈值和 `SRTT + min(4 × RTTVAR, SRTT / 4)` 中的较大者。有效期为 16 个平滑 RTT。NewReno 继续使用原判丢阈值。
+
+同一台 OrbStack arm64 K8s 节点，沿用上表的单订阅端、明文、每次 500 帧、10 Mbps、50 fps、BBR 字节准入和抖动配置。修改前后分别运行种子 `20261209` 至 `20261214`，每批三个 Pod 并发。每项取六次测量的中位数。接收有效吞吐按收到的有效载荷位数除以 `elapsed_ms` 换算，计入订阅端建连和尾部等待。两个 P99 分别从提交写入和计划发送时刻算到订阅端收到对象。
+
+| 丢包 / RTT | 版本 | 收到 / 预期 | 发布 Mbps | 接收有效 Mbps | 提交后 P99 (ms) | 计划发送后 P99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1% / 30 ms | `f14050a` | 3000 / 3000 | 5.05 | 4.83 | 187 | 9857 |
+| 1% / 30 ms | `b3b5390` | 3000 / 3000 | 10.00 | 9.21 | 129 | 139 |
+| 5% / 60 ms | `f14050a` | 3000 / 3000 | 2.73 | 2.65 | 523 | 26441 |
+| 5% / 60 ms | `b3b5390` | 3000 / 3000 | 10.00 | 9.03 | 311 | 429 |
+
+5% 丢包时，最终版本在种子 `20261211` 下仅发布了 6.85 Mbps，计划发送后 P99 为 4827 ms。其余五次发布速率约为 10 Mbps。随机序列固定，调度和重传仍会改变实际丢包位置。这些数字仅代表本地短时测试。
+
+另用种子 `20261209` 至 `20261211` 将 5% 丢包组延长到每次 1,000 帧。三次全部收齐，提交后 P99 依次为 408、295、1580 毫秒，计划发送后 P99 为 686、403、5339 毫秒。随机丢包下仍可能出现秒级排队。
+
+Mac 上的真实 Google Chrome 159.0.8154.58 通过双向代理连接同一 K8s 节点的 SFU。仅服务端选择 BBR。5% 丢包档两次独立的双向 SFrame 通话均通过，四个接收样本在约 5 秒内各解码 85 至 107 帧视频和 199 至 214 帧音频。各样本从发布到解码输出的 P99 范围为视频 243 至 377 毫秒、音频 92 至 102 毫秒。长流压测、Chrome 通话和 100 订阅端矩阵分批运行。
+
+#### 5% 丢包下的恢复与扇出
+
+在同一台 OrbStack 节点上对比 [MoonQUIC `e345521`](https://github.com/websprit/moonquic/commit/e345521f26f9e629d97d75afd85889a5c5c99207) 和 `b3b5390`，目标为 10 Mbps、50 fps。每个版本使用种子 `20261209` 至 `20261214` 各跑一次 1,000 帧单订阅端明文长流。两版均收齐 6,000/6,000 帧。除最后一列为各轮 P99 的最大值外，其余均为六轮对应指标的中位数。两项 P99 分别从提交 QUIC 写入、计划发送时刻算到接收。
+
+| 版本 | 有效吞吐 Mbps | 每轮累计阻塞 (ms) | 写入后 P99 (ms) | 计划发送后 P99 (ms) | 最慢一轮计划发送后 P99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `b3b5390` | 9.46 | 6361 | 368 | 500 | 3241 |
+| `e345521` | 9.46 | 2516 | 326 | 423 | 500 |
+
+`transport.publish_lag_p99_ms` 直接测量每次写入前偏离计划的时间，新版本各轮为 124 至 248 毫秒。种子 `20261211` 复现了持续丢包后启动过慢的问题。该组计划发送后 P99 从 3,241 降到 434 毫秒，独立复测为 397 毫秒。重启带宽测量时会排除四包窗口恢复探测期间的流量及随后的空闲时间。
+
+100 订阅端测试使用种子 `20261209`，每次 20 帧。两个版本各组均收齐 2,000/2,000 个对象。明文写入后 P99 从 2,151 降到 663 毫秒，SFrame 从 2,523 降到 774 毫秒。新版本最慢订阅端的 P99（`transport.worst_subscriber_p99_ms`）分别为 689 和 859 毫秒。计入发布排队后，明文 P99 为 860 毫秒，SFrame 为 1,248 毫秒。
+
+这组 20 帧基准测试的发布端和所有接收端共用一个进程。对 400 毫秒的输入，仅解密 2,000 帧就耗时 520 至 532 毫秒。另用一个发布进程和四个接收进程做独立诊断，每个接收进程承载 25 个订阅端。两轮加密测试均全收，计划发送后 P99 分别为 982 和 918 毫秒。这些短时测试在共享节点上模拟网络损伤，无法据此保证持续负载下的延迟上限。
+
+同一 K8s 弱网配置下，服务端启用 BBR，Chrome 159 的两轮通话均通过。四个接收样本从发布到解码输出的 P99 为视频 246 至 294 毫秒、音频 89 至 104 毫秒，仅统计成功解码的帧。
+
+### 6.4 百订阅端 SFrame 持续长流
+
+[MoonQUIC `c4e934b`](https://github.com/websprit/moonquic/commit/c4e934bcfb544ec9bb8a836149626044ed469175) 参考 [MsQuic](https://github.com/microsoft/msquic/blob/52cd4a7521c767edb4f94407e45c4f8db59e017d/src/core/bbr.c#L809-L869) 的轮次判断，避免将同一批延迟 ACK 计为多个带宽停滞轮次。单节点 OrbStack K8s 上，入口和五个订阅 Worker 使用 BBR，五个接收进程各自处理 20 个客户端。每个客户端独立解密并校验 10 Mbps、50 fps 视频。双向代理模拟 5% 丢包、60 ms RTT、±8 ms 抖动和 2% 乱序。表内延迟单位为毫秒，最慢端取各端计划延迟 P99 的最大值。
+
+| 种子 | 时长（秒） | 送达 | 源速率 Mbps | 写入后 P99 | 计划 P99 | 最慢端 P99 | 最大值 | ≥1 秒 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 20261210 | 60 | 300,000/300,000 | 10.00 | 387 | 440 | 507 | 802 | 0 |
+| 20261211 | 60 | 300,000/300,000 | 10.00 | 385 | 452 | 542 | 880 | 0 |
+| 20261213 | 60 | 300,000/300,000 | 10.00 | 392 | 450 | 557 | 824 | 0 |
+| 20261230 | 100 | 500,000/500,000 | 9.99 | 396 | 444 | 522 | 930 | 0 |
+
+共 1,400,000 帧，认证失败和中继丢弃均为零。没有样本达到 1 秒。最大延迟出现在 100 秒测试的第 4,967 帧，写入前耗时 187 毫秒，写入后到校验完成耗时 743 毫秒，合计 930 毫秒。该结果仅覆盖以上配置、时长和种子。最后一轮使用独立的代理种子范围。
+
+K8s 中运行 `moon bench --release --target native sframe`，每 100 帧包含一次接收密钥环初始化、逐帧认证、解密和防重放检查。复用密钥调度和元数据前缀后，80 B 帧从 375.59 降到 204.71 µs，1,200 B 帧从 1.53 降到 1.36 ms。25,000 B 帧从 26.29 到 26.04 ms，差异很小。
+
+同一弱网配置下，两轮 Google Chrome 159 双向通话通过。四个方向样本中，已解码视频发布至解码 P99 为 256.3–351 ms，音频为 93.5–103.1 ms。每方向约 5 秒内输出 63–102 个视频帧。Opus 输出时间戳与输入媒体时间戳的偏差最高达 1,180 ms，脚本按顺序关联输入包后用发布和解码回调的时刻测量耗时。浏览器使用自己的 QUIC 控制器，服务端启用 BBR。
+
+### 6.5 高丢包下的 SFrame 交付与浏览器输出
+
+在 OrbStack K8s 运行相同的 100 × 25,000 B 认证接收基准，原 AES 路径两次耗时为 26.65 和 26.96 毫秒，四块并行适配器为 22.24 和 20.86 毫秒，均值降低 19.6%。两版都使用 MoonCrypt 0.5.3 完成 GCM 认证。
+
+[MoonQUIC `46d343e`](https://github.com/websprit/moonquic/commit/46d343e83c1b5f9659f82d9754e6f4e23ad88f40) 按 1-RTT 方向预建内置 AES 密码器，依据反馈调整丢包恢复节奏和乱序容忍度。在 10% 丢包、种子 20261230、10 个接收进程、6 个中继进程的 20 秒对照中，发布等待 P99 从 2,715 降至 140 毫秒，计划发送到接收 P99 从 3,005 降至 463 毫秒。两版均完整交付 100,000 个对象，实际发布速率从 8.81 升至 10.00 Mbps。两轮的 UDP 接收缓冲区溢出次数也有差异，对照包含所有改动和宿主机调度影响。另用原来的 5 个接收进程和同一随机种子复核，计划发送到接收 P99 从 1,911 降至 452 毫秒。两版均交付 100,000 个对象，达到一秒的样本从 47,441 次降至零。
+
+下表每轮持续 60 秒，100 个订阅端、10 Mbps，RTT 为 60 毫秒，抖动 ±8 毫秒，乱序 2%。5% 丢包使用 5 个接收进程，较高丢包使用 10 个，每两个共用一个下游中继进程，发布端单独使用第六个中继进程。时间单位为毫秒，从计划发布时间算到完成认证。等待列只统计提交前的等待。
+
+| 丢包 | 种子 | 交付 | 发布 Mbps | 等待 P99 | 计划发送到接收 P99 | 最慢端 P99 | 最大值 | ≥1 秒 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 5% | 20261230 | 300,000/300,000 | 10.00 | 85 | 349 | 381 | 674 | 0 |
+| 8% | 20261210 | 300,000/300,000 | 10.00 | 84 | 420 | 819 | 980 | 0 |
+| 8% | 20261230 | 300,000/300,000 | 10.00 | 60 | 386 | 411 | 772 | 0 |
+| 10% | 20261210 | 300,000/300,000 | 10.00 | 75 | 416 | 455 | 773 | 0 |
+| 10% | 20261230 | 300,000/300,000 | 10.00 | 83 | 427 | 481 | 956 | 0 |
+
+Google Chrome 159 使用 WebTransport、720p 摄像头视频、Opus 和双向 SFrame，服务端使用 BBR。每轮测量 15 秒，另留 1 秒匹配尾部。百分比表示两个方向在采样窗口内所发布帧的匹配比例范围。最大输出间隔包含窗口首尾。
+
+| 丢包 | 视频解码 % | 绘制 % | 最大绘制间隔（毫秒） | 音频解码 % | PCM 入队 % | 最大入队间隔（毫秒） |
+|---|---:|---:|---:|---:|---:|---:|
+| 5% | 98.6–99.7 | 91.3–98.0 | 294.6 | 94.4–94.7 | 94.4–94.7 | 124.8 |
+| 8% | 81.2–98.6 | 64.7–88.0 | 586.3 | 87.9–92.7 | 87.9–92.7 | 147.8 |
+| 10% | 78.7–86.3 | 61.9–72.0 | 679.8 | 86.7–88.1 | 86.7–88.1 | 142.0 |
+
+另在 10% 丢包下通话 30 秒，最大绘制间隔为 572.3 毫秒，最大 PCM 入队间隔为 142.0 毫秒。隐藏参考帧可以修复解码而不绘制。音频上下文挂起时，解码回调也能触发，原版在 8% 丢包的对照中两个方向均无 PCM 入队。输出门槛检查真实入队和画布绘制，无法验证扬声器是否发声。这些样本不能保证其他网络或更长通话的延迟上限。
 
 ---
 
@@ -158,12 +278,34 @@ OUT_JSON=netem.json ./scripts/bench_netem_matrix.sh
 SWEEP=1 OUT_JSON=sweep.json ./scripts/bench_netem_matrix.sh
 PROFILE=loss5_rtt60_reord2 SUBS=100 MBPS=10 SFRAME=0 REQUIRE_FULL_DELIVERY=1 OUT_JSON=cell.json ./scripts/bench_netem_matrix.sh
 NETEM_FRAMES=500 PROFILE=loss1_rtt30 SUBS=1 MBPS=10 SFRAME=0 OUT_JSON=long.json ./scripts/bench_netem_matrix.sh
+NETEM_CC=bbr NETEM_FRAMES=500 PROFILE=loss1_rtt30 SUBS=1 MBPS=10 SFRAME=0 REQUIRE_FULL_DELIVERY=1 OUT_JSON=bbr.json ./scripts/bench_netem_matrix.sh
+for seed in 20261209 20261210 20261211 20261212 20261213 20261214; do
+  SEED="$seed" NETEM_CC=bbr NETEM_FRAMES=500 PROFILE=loss5_rtt60_reord2 SUBS=1 MBPS=10 SFRAME=0 REQUIRE_FULL_DELIVERY=1 OUT_JSON="bbr-$seed.json" ./scripts/bench_netem_matrix.sh
+done
+NETEM_CC=bbr NETEM_FRAMES=1000 SEED=20261211 PROFILE=loss5_rtt60_reord2 SUBS=1 MBPS=10 SFRAME=0 REQUIRE_FULL_DELIVERY=1 OUT_JSON=bbr-long.json ./scripts/bench_netem_matrix.sh
+NETEM_CC=bbr NETEM_FRAMES=20 SEED=20261209 PROFILE=loss5_rtt60_reord2 SUBS=100 MBPS=10 REQUIRE_FULL_DELIVERY=1 OUT_JSON=bbr-fanout.json ./scripts/bench_netem_matrix.sh
+for seed in 20261210 20261211 20261213; do
+  SEED="$seed" NETEM_CC=bbr NETEM_FRAMES=3000 PROFILE=loss5_rtt60_reord2 SUBS=100 MBPS=10 SFRAME=1 \
+    NETEM_SHARDS=5 NETEM_SPLIT_RELAY=1 REQUIRE_SUBSECOND=1 NETEM_REPORT_DIR="long-$seed" \
+    OUT_JSON="long-$seed.json" ./scripts/bench_netem_matrix.sh
+done
+NETEM_CC=bbr NETEM_FRAMES=5000 SEED=20261230 PROFILE=loss5_rtt60_reord2 SUBS=100 MBPS=10 SFRAME=1 NETEM_SHARDS=5 NETEM_SPLIT_RELAY=1 REQUIRE_SUBSECOND=1 NETEM_REPORT_DIR=long-20261230 OUT_JSON=long-20261230.json ./scripts/bench_netem_matrix.sh
+for loss in 8 10; do
+  for seed in 20261210 20261230; do
+    label="bbr-sframe-loss$loss-$seed"
+    SEED="$seed" NETEM_CC=bbr PROFILE="loss${loss}_rtt60_reord2" NETEM_FRAMES=3000 SUBS=100 MBPS=10 SFRAME=1 \
+      NETEM_SHARDS=10 NETEM_SPLIT_RELAY=1 NETEM_RECEIVERS_PER_RELAY=2 REQUIRE_SUBSECOND=1 \
+      NETEM_REPORT_DIR="$label" OUT_JSON="$label.json" ./scripts/bench_netem_matrix.sh
+  done
+done
+NETEM_WINDOW=24 NETEM_FRAMES=500 PROFILE=loss1_rtt30 SUBS=1 MBPS=10 SFRAME=0 OUT_JSON=fixed.json ./scripts/bench_netem_matrix.sh
+NETEM_DELIVERY_MS=500 NETEM_FRAMES=100 PROFILE=loss5_rtt60_reord2 SUBS=1 MBPS=10 SFRAME=0 OUT_JSON=live.json ./scripts/bench_netem_matrix.sh
 
 # 7. 进程内扇出、SFU 调度和多进程连通性
 moon build --release --target native bench/phase4_relay_bench
 for trial in 1 2 3; do
   for n in 100 500 1000; do
-    _build/native/release/build/bench/phase4_relay_bench/phase4_relay_bench.exe latency "$n"
+    _build/native/release/build/websprit/lunacast/bench/phase4_relay_bench/phase4_relay_bench.exe latency "$n"
   done
 done
 moon bench --target native server/sfu_schedule_wbtest.mbt

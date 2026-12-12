@@ -7,7 +7,7 @@ cd "$ROOT_DIR"
 echo "Building LunaCast Wasm-GC SDK (wasm_sdk -> web/lunacast_wasm.wasm)..."
 moon build --target wasm-gc --release wasm_sdk
 
-SRC_WASM="$ROOT_DIR/_build/wasm-gc/release/build/wasm_sdk/wasm_sdk.wasm"
+SRC_WASM="$ROOT_DIR/_build/wasm-gc/release/build/websprit/lunacast/wasm_sdk/wasm_sdk.wasm"
 DST_WASM="$ROOT_DIR/web/lunacast_wasm.wasm"
 
 if [[ ! -f "$SRC_WASM" ]]; then

@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import time
 
-build = "_build/native/release/build/"
+build = "_build/native/release/build/websprit/lunacast/"
 server = build + "cmd/lunacast/lunacast.exe"
 bench = build + "bench/lunacast_bench/lunacast_bench.exe"
 subs = int(os.environ.get("SUBS", "16"))

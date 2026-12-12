@@ -29,6 +29,7 @@ import re
 import struct
 import sys
 import time
+from contextlib import suppress
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -125,7 +126,7 @@ async def run_live_agent(args: argparse.Namespace) -> None:
 
 
 async def run_smoke_check() -> None:
-    srv_bin = REPO_ROOT / "_build" / "native" / "release" / "build" / "cmd" / "lunacast" / "lunacast.exe"
+    srv_bin = REPO_ROOT / "_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
     if not srv_bin.is_file():
         raise FileNotFoundError(f"Missing release server binary: {srv_bin}")
 
@@ -175,6 +176,7 @@ async def run_smoke_check() -> None:
     srv = await asyncio.create_subprocess_exec(
         str(srv_bin),
         "--listen=127.0.0.1:0",
+        "--drain-grace-ms=250",  # Allow a graceful drain within the 2 s teardown timeout.
         "--allow-unauthenticated=true",
         "--allow-insecure-transport=true",
         "--allow-private-webhooks=true",
@@ -263,16 +265,18 @@ async def run_smoke_check() -> None:
                     f"[3/3] Verified Barge-In QUIC RESET_STREAM(CANCELLED=0x0) round-trip in {barge_ms:.2f} ms"
                 )
                 await sess.stop()
-
-        print("AI_VOICE_AGENT_DEMO_OK")
     finally:
         wh_srv.close()
         await wh_srv.wait_closed()
-        srv.terminate()
+        with suppress(ProcessLookupError):
+            srv.terminate()
         try:
-            await asyncio.wait_for(srv.wait(), timeout=2.0)
-        except Exception:
-            srv.kill()
+            await asyncio.wait_for(srv.communicate(), timeout=2.0)
+        except asyncio.TimeoutError:
+            with suppress(ProcessLookupError):
+                srv.kill()
+            await srv.communicate()
+    print("AI_VOICE_AGENT_DEMO_OK")
 
 
 def main() -> None:

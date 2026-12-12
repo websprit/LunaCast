@@ -105,16 +105,11 @@ pub fn form_nonce(
       "sframe_salt must be 12 bytes, got \{sframe_salt.length()}",
     )
   }
-  let out : FixedArray[Byte] = FixedArray::make(12, b'\x00')
-  for i = 0; i < 4; i = i + 1 {
-    out[i] = sframe_salt[i]
-  }
-  for i = 0; i < 8; i = i + 1 {
-    let shift = (7 - i) * 8
-    let cb = ((ctr >> shift) & 0xFFUL).to_byte()
-    out[4 + i] = sframe_salt[4 + i] ^ cb
-  }
-  Bytes::from_array(out)
+  // Both ranges are exactly 12 bytes. XOR only the low 64 bits, retaining
+  // the four high salt bytes. No mutable reference escapes this function.
+  let out = sframe_salt.to_fixedarray()
+  out.unsafe_write_uint64_be(4, sframe_salt.unsafe_read_uint64_be(4) ^ ctr)
+  out.unsafe_reinterpret_as_bytes()
 }
 
 ///|
@@ -130,32 +125,125 @@ fn constant_time_eq(a : BytesView, b : BytesView) -> Bool {
 }
 
 ///|
-fn compute_ctr_hmac_tag(
+/// Only the expanded key and authentication setup live for a stream's
+/// lifetime. Nonces, CTR counters and authentication inputs are per frame.
+priv enum FrameCipher {
+  Gcm(@gcm.Gcm)
+  CtrHmac(@aes.Cipher, @hmac.Hmac, Int32)
+}
+
+///|
+fn FrameCipher::new(
   suite : CipherSuite,
-  auth_key : BytesView,
+  key : BytesView,
+) -> FrameCipher raise SFrameError {
+  guard key.length() == suite.nk() else {
+    raise InvalidKeyUsage("invalid AEAD key or nonce length")
+  }
+  let nka = suite.nka()
+  let aes = @aes.Cipher::new(if nka == 0 { key } else { key[:nka] }) catch {
+    _ => raise InvalidKeyUsage("invalid AES key")
+  }
+  if nka == 0 {
+    let batch : GcmAes = { aes, }
+    let gcm = @gcm.Gcm::new(batch, tag=suite.nt()) catch {
+      _ => raise InvalidKeyUsage("invalid AES-GCM tag length")
+    }
+    Gcm(gcm)
+  } else {
+    CtrHmac(aes, @hmac.Hmac::new(key[nka:], suite_hasher(suite)), suite.nt())
+  }
+}
+
+///|
+fn compute_ctr_hmac_tag(
+  mac : @hmac.Hmac,
+  nt : Int32,
   nonce : BytesView,
   aad : BytesView,
   ct : BytesView,
 ) -> Bytes {
-  let nt = suite.nt()
-  let buf = Buffer(capacity=24 + nonce.length() + aad.length() + ct.length())
-  append_u64_be(buf, aad.length().to_uint64())
-  append_u64_be(buf, ct.length().to_uint64())
-  append_u64_be(buf, nt.to_uint64())
-  buf.write_bytesview(nonce)
-  buf.write_bytesview(aad)
-  buf.write_bytesview(ct)
-  let full_mac = @hmac.mac(auth_key, buf.to_bytes()[:], suite_hasher(suite))
-  full_mac[0:nt].to_owned()
+  // RFC 9605 §4.5.1. Feed large frame bodies directly to the keyed hash.
+  let lengths = Buffer(capacity=24)
+  lengths.write_uint64_be(aad.length().to_uint64())
+  lengths.write_uint64_be(ct.length().to_uint64())
+  lengths.write_uint64_be(nt.to_uint64())
+  mac.reset()
+  mac.write(lengths.to_bytes()[:])
+  mac.write(nonce)
+  mac.write(aad)
+  mac.write(ct)
+  mac.finish()[:nt].to_owned()
 }
 
 ///|
-fn make_ctr_initial_counter(nonce : BytesView) -> Bytes {
+fn frame_ctr(
+  aes : @aes.Cipher,
+  nonce : BytesView,
+) -> @mode.Ctr raise SFrameError {
   let ic : FixedArray[Byte] = FixedArray::make(16, b'\x00')
-  for i = 0; i < 12; i = i + 1 {
+  for i in 0..<12 {
     ic[i] = nonce[i]
   }
-  Bytes::from_array(ic)
+  @mode.Ctr::new(aes, ic.unsafe_reinterpret_as_bytes()[:]) catch {
+    _ => raise InvalidKeyUsage("invalid AES-CTR initial counter")
+  }
+}
+
+///|
+fn FrameCipher::seal(
+  self : FrameCipher,
+  nonce : BytesView,
+  aad : BytesView,
+  plaintext : BytesView,
+) -> Bytes raise SFrameError {
+  guard nonce.length() == 12 else {
+    raise InvalidKeyUsage("invalid AEAD key or nonce length")
+  }
+  if plaintext.length() > max_sframe_plaintext_bytes {
+    raise InvalidKeyUsage("plaintext exceeds maximum SFrame frame size")
+  }
+  match self {
+    Gcm(gcm) => gcm.seal(nonce~, plain=plaintext, aad~)
+    CtrHmac(aes, mac, nt) => {
+      let ct = frame_ctr(aes, nonce).apply(plaintext)
+      ct + compute_ctr_hmac_tag(mac, nt, nonce, aad, ct[:])
+    }
+  }
+}
+
+///|
+fn FrameCipher::open(
+  self : FrameCipher,
+  nonce : BytesView,
+  aad : BytesView,
+  ciphertext : BytesView,
+) -> Bytes raise SFrameError {
+  guard nonce.length() == 12 else {
+    raise InvalidKeyUsage("invalid AEAD key or nonce length")
+  }
+  let nt = match self {
+    Gcm(gcm) => gcm.size()
+    CtrHmac(_, _, len) => len
+  }
+  let split = ciphertext.length() - nt
+  guard split >= 0 && split <= max_sframe_plaintext_bytes else {
+    raise AuthenticationFailed
+  }
+  match self {
+    Gcm(gcm) =>
+      gcm.open(nonce~, cipher=ciphertext, aad~) catch {
+        _ => raise AuthenticationFailed
+      }
+    CtrHmac(aes, mac, nt) => {
+      let ct = ciphertext[:split]
+      let tag = compute_ctr_hmac_tag(mac, nt, nonce, aad, ct)
+      guard constant_time_eq(ciphertext[split:], tag[:]) else {
+        raise AuthenticationFailed
+      }
+      frame_ctr(aes, nonce).apply(ct)
+    }
+  }
 }
 
 ///|
@@ -167,38 +255,7 @@ pub fn aead_seal(
   aad : BytesView,
   plaintext : BytesView,
 ) -> Bytes raise SFrameError {
-  if key.length() != suite.nk() || nonce.length() != suite.nn() {
-    raise InvalidKeyUsage("invalid AEAD key or nonce length")
-  }
-  if plaintext.length() > max_sframe_plaintext_bytes {
-    raise InvalidKeyUsage("plaintext exceeds maximum SFrame frame size")
-  }
-  let nka = suite.nka()
-  if nka > 0 {
-    let enc_key = key[0:nka]
-    let auth_key = key[nka:]
-    let ic = make_ctr_initial_counter(nonce)
-    let aes_blk = @aes.Cipher::new(enc_key) catch {
-      _ => raise InvalidKeyUsage("invalid AES-CTR subkey")
-    }
-    let ctr_mode = @mode.Ctr::new(aes_blk, ic[:]) catch {
-      _ => raise InvalidKeyUsage("invalid AES-CTR initial counter")
-    }
-    let ct = ctr_mode.apply(plaintext)
-    let tag = compute_ctr_hmac_tag(suite, auth_key, nonce, aad, ct[:])
-    let out = Buffer(capacity=ct.length() + tag.length())
-    out.write_bytesview(ct[:])
-    out.write_bytesview(tag[:])
-    out.to_bytes()
-  } else {
-    let aes_blk = @aes.Cipher::new(key) catch {
-      _ => raise InvalidKeyUsage("invalid AES-GCM key")
-    }
-    let gcm = @gcm.Gcm::new(aes_blk, tag=suite.nt()) catch {
-      _ => raise InvalidKeyUsage("invalid AES-GCM tag length")
-    }
-    gcm.seal(nonce~, plain=plaintext, aad~)
-  }
+  FrameCipher::new(suite, key).seal(nonce, aad, plaintext)
 }
 
 ///|
@@ -211,51 +268,12 @@ pub fn aead_open(
   aad : BytesView,
   ciphertext : BytesView,
 ) -> Bytes raise SFrameError {
-  let nt = suite.nt()
-  if key.length() != suite.nk() || nonce.length() != suite.nn() {
-    raise InvalidKeyUsage("invalid AEAD key or nonce length")
-  }
-  if ciphertext.length() < nt {
-    raise AuthenticationFailed
-  }
-  if ciphertext.length() - nt > max_sframe_plaintext_bytes {
-    raise AuthenticationFailed
-  }
-  let nka = suite.nka()
-  if nka > 0 {
-    let split = ciphertext.length() - nt
-    let inner_ct = ciphertext[0:split]
-    let got_tag = ciphertext[split:]
-    let enc_key = key[0:nka]
-    let auth_key = key[nka:]
-    let want_tag = compute_ctr_hmac_tag(suite, auth_key, nonce, aad, inner_ct)
-    if !constant_time_eq(got_tag, want_tag[:]) {
-      raise AuthenticationFailed
-    }
-    let ic = make_ctr_initial_counter(nonce)
-    let aes_blk = @aes.Cipher::new(enc_key) catch {
-      _ => raise AuthenticationFailed
-    }
-    let ctr_mode = @mode.Ctr::new(aes_blk, ic[:]) catch {
-      _ => raise AuthenticationFailed
-    }
-    ctr_mode.apply(inner_ct)
-  } else {
-    let aes_blk = @aes.Cipher::new(key) catch {
-      _ => raise AuthenticationFailed
-    }
-    let gcm = @gcm.Gcm::new(aes_blk, tag=nt) catch {
-      _ => raise AuthenticationFailed
-    }
-    gcm.open(nonce~, cipher=ciphertext, aad~) catch {
-      _ => raise AuthenticationFailed
-    }
-  }
+  FrameCipher::new(suite, key).open(nonce, aad, ciphertext)
 }
 
 ///|
 priv struct SendKeyEntry {
-  key : Bytes
+  cipher : FrameCipher
   salt : Bytes
   mut next_ctr : UInt64
   mut exhausted : Bool
@@ -342,7 +360,7 @@ fn ReplayWindow128::commit_authenticated(
 
 ///|
 priv struct RecvKeyEntry {
-  key : Bytes
+  cipher : FrameCipher
   salt : Bytes
   replay : ReplayWindow128
 }
@@ -390,7 +408,7 @@ pub fn SFrameContext::add_send_key(
   }
   let d = derive_key_salt(self.suite, kid, base_key)
   self.send_keys[kid] = {
-    key: d.sframe_key,
+    cipher: FrameCipher::new(self.suite, d.sframe_key[:]),
     salt: d.sframe_salt,
     next_ctr: 0UL,
     exhausted: false,
@@ -411,7 +429,7 @@ pub fn SFrameContext::add_recv_key(
   }
   let d = derive_key_salt(self.suite, kid, base_key)
   self.recv_keys[kid] = {
-    key: d.sframe_key,
+    cipher: FrameCipher::new(self.suite, d.sframe_key[:]),
     salt: d.sframe_salt,
     replay: ReplayWindow128::new(),
   }
@@ -436,7 +454,6 @@ fn concat_header_and_metadata(hdr : BytesView, metadata : BytesView) -> Bytes {
 
 ///|
 fn seal_frame_with_entry(
-  suite : CipherSuite,
   entry : SendKeyEntry,
   kid : UInt64,
   ctr : UInt64,
@@ -446,11 +463,7 @@ fn seal_frame_with_entry(
   let hdr = encode_header(kid~, ctr~)
   let nonce = form_nonce(entry.salt[:], ctr)
   let aad = concat_header_and_metadata(hdr[:], metadata)
-  let ct = aead_seal(suite, entry.key[:], nonce[:], aad[:], plaintext)
-  let out = Buffer(capacity=hdr.length() + ct.length())
-  out.write_bytesview(hdr[:])
-  out.write_bytesview(ct[:])
-  out.to_bytes()
+  hdr + entry.cipher.seal(nonce[:], aad[:], plaintext)
 }
 
 ///|
@@ -471,7 +484,7 @@ pub fn SFrameContext::protect(
   } else {
     entry.next_ctr = ctr + 1UL
   }
-  seal_frame_with_entry(self.suite, entry, kid, ctr, plaintext, metadata)
+  seal_frame_with_entry(entry, kid, ctr, plaintext, metadata)
 }
 
 ///|
@@ -493,7 +506,7 @@ pub fn SFrameContext::protect_with_ctr(
   } else {
     entry.next_ctr = ctr + 1UL
   }
-  seal_frame_with_entry(self.suite, entry, kid, ctr, plaintext, metadata)
+  seal_frame_with_entry(entry, kid, ctr, plaintext, metadata)
 }
 
 ///|
@@ -514,7 +527,7 @@ pub fn SFrameContext::unprotect(
   let nonce = form_nonce(entry.salt[:], hdr.ctr)
   let aad = concat_header_and_metadata(hdr.raw[:], metadata)
   let body = sframe_ciphertext[hdr_len:]
-  let pt = aead_open(self.suite, entry.key[:], nonce[:], aad[:], body)
+  let pt = entry.cipher.open(nonce[:], aad[:], body)
   if self.anti_replay {
     entry.replay.commit_authenticated(hdr.ctr)
   }

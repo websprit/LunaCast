@@ -13,8 +13,8 @@ cd "$ROOT_DIR"
 echo "=== [Example 02] Building cmd/lunacast & bench/lunacast_bench ==="
 moon build --target native --release cmd/lunacast
 moon build --target native --release bench/lunacast_bench
-LUNACAST="$ROOT_DIR/_build/native/release/build/cmd/lunacast/lunacast.exe"
-BOT="$ROOT_DIR/_build/native/release/build/bench/lunacast_bench/lunacast_bench.exe"
+LUNACAST="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
+BOT="$ROOT_DIR/_build/native/release/build/websprit/lunacast/bench/lunacast_bench/lunacast_bench.exe"
 
 SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"

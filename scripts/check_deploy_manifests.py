@@ -74,7 +74,7 @@ def check_release_versions(failures: list[str]) -> None:
     # Include every SETUP implementation literal, including both server transport paths.
     for name in (
         "moqt/session/session_state.mbt", "server/peer_bridge.mbt", "server/ws_qmux.mbt",
-        "cascade/mesh_quic.mbt", "client/moqt_client.mbt", "wasm_sdk/client.mbt",
+        "cascade/mesh_quic.mbt", "client/config.mbt", "wasm_sdk/client.mbt",
         "cmd/lunacast-cli/main.mbt", "cmd/lunacast-recorder/main.mbt",
         "cmd/lunacast-rtmp-ingest/main.mbt", "testkit/client_harness.mbt",
     ):

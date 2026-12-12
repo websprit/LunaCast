@@ -125,7 +125,7 @@ pub fn ParticipantCapabilities::standard() -> Self
 pub struct PeerBandwidthAllocator {
   // private fields
 }
-pub fn PeerBandwidthAllocator::allocate(Self, TransportCongestion, Int64, Array[VideoTrackDemand], UInt64) -> Array[LayerAllocation]
+pub fn PeerBandwidthAllocator::allocate(Self, TransportCongestion, Int64, Array[VideoTrackDemand], UInt64, probe_idle_base? : Bool) -> Array[LayerAllocation]
 pub fn PeerBandwidthAllocator::clear(Self) -> Unit
 pub fn PeerBandwidthAllocator::last_budget_bps(Self) -> Int64
 pub fn PeerBandwidthAllocator::new(cfg? : AllocatorConfig) -> Self

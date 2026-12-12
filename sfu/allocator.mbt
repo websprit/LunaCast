@@ -189,12 +189,15 @@ fn video_demand_comes_before(
 
 ///|
 /// Run one 100ms water-filling allocation cycle for a single downstream peer.
+/// `probe_idle_base` permits the base layer of one idle video track to
+/// restart a delivery-rate estimator starved of application data.
 pub fn PeerBandwidthAllocator::allocate(
   self : PeerBandwidthAllocator,
   congestion : TransportCongestion,
   audio_reserved_bps : Int64,
   videos : Array[VideoTrackDemand],
   now_ms : UInt64,
+  probe_idle_base~ : Bool = false,
 ) -> Array[LayerAllocation] {
   let budget = self.effective_budget_bps(congestion)
   self.last_budget_bps = budget
@@ -266,6 +269,27 @@ pub fn PeerBandwidthAllocator::allocate(
     if !blocked && remaining >= need {
       chosen[idx] = 0
       remaining -= base_bps
+    } else if probe_idle_base &&
+      !blocked &&
+      audio_reserved_bps == 0L &&
+      videos.length() == 1 &&
+      congestion.in_flight_bytes == 0L &&
+      congestion.pto_count == 0 &&
+      congestion.cwnd_bytes > 0L &&
+      congestion.rtt_ms > 0L &&
+      v.layers.all(layer => layer.track == v.layers[0].track) {
+      // A sparse sender can get stuck below the minimum needed to
+      // generate a fresh delivery sample. Try only this track's base
+      // layer if the window/RTT estimate also fits the JWT ceiling.
+      let window_budget = self.effective_budget_bps({
+        ..congestion,
+        pacing_rate_bps: 0L,
+      })
+      if window_budget >= need {
+        chosen[idx] = 0
+        self.last_budget_bps = base_bps
+        remaining = 0L
+      }
     }
   }
 

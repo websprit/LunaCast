@@ -239,14 +239,23 @@ async fn connect_subscriber(
   ep : String,
   cert : Bytes,
   retries : Ref[Int32],
+  quic_cc~ : String,
 ) -> @testkit.MoqtNetClient {
   for attempt in 0..<2 {
     if attempt > 0 {
       retries.val += 1
     }
-    let peer = @testkit.MoqtNetClient::connect(ep, cert, high_throughput=true)
+    let peer = @testkit.MoqtNetClient::connect(
+      ep,
+      cert,
+      high_throughput=true,
+      quic_cc~,
+    )
     let mut connected = false
     defer (if !connected { peer.close() })
+    guard peer.quic_cc() == quic_cc else {
+      fail("subscriber QUIC congestion does not match NETEM_CC=\{quic_cc}")
+    }
     connected = peer.wait_established(max_steps=600)
     if connected {
       return peer
@@ -267,15 +276,28 @@ fn netem_keyrings(
   if !enabled {
     return (None, Array::make(num_subs, None))
   }
+  let tx = @sframe.RoomSFrameKeyring::from_passphrase(
+    "bench-netem", "bench-pass-2026",
+  )
+  (Some(tx), netem_receivers(num_subs, enabled))
+}
+
+///|
+fn netem_receivers(
+  num_subs : Int32,
+  enabled : Bool,
+) -> Array[@sframe.RoomSFrameKeyring?] raise @sframe.SFrameError {
+  if !enabled {
+    return Array::make(num_subs, None)
+  }
   let room = "bench-netem"
-  let tx = @sframe.RoomSFrameKeyring::from_passphrase(room, "bench-pass-2026")
   let root = b"\x0e\x55\x02\x12\xf0\xf2\xf8\x5b\x1a\xed\x35\xc3\xb7\xa2\xe9\x15" +
     b"\xc6\x60\x69\x9d\xb7\x9b\x45\x6a\x88\xdf\xe9\x49\x3c\x66\x89\x06"
   let rx = Array(capacity=num_subs)
   for _ in 0..<num_subs {
     rx.push(Some(@sframe.RoomSFrameKeyring::from_raw_secret(room, root[:])))
   }
-  (Some(tx), rx)
+  rx
 }
 
 ///|
@@ -313,8 +335,14 @@ async fn run_netem_cell(
     num_frames <= 100000 else {
     fail("netem expects 1..255 subscribers, 1..100 Mbps, 1..100000 frames")
   }
+  let quic_cc = @env.get_env_var("NETEM_CC").unwrap_or("newreno")
+  guard quic_cc == "newreno" || quic_cc == "bbr" else {
+    fail("NETEM_CC must be newreno or bbr")
+  }
+  let window = @env.get_env_var("NETEM_WINDOW").unwrap_or("auto")
   // Nominal 50 fps, excluding protocol and SFrame overhead.
   let payload_size = bitrate_mbps * 2500
+  let mode = NetemWindow::parse(window)
   let raw_payload = Bytes::make(payload_size, b'\x7A')
   let (tx_kr, rx_krs) = netem_keyrings(num_subs, sframe_on)
   let tx_enc = match tx_kr {
@@ -326,10 +354,17 @@ async fn run_netem_cell(
     server_ep,
     cert_der,
     high_throughput=true,
+    quic_cc~,
   )
   defer pub_cli.close()
   if !pub_cli.wait_established(max_steps=400) {
     abort("netem publisher failed handshake")
+  }
+  let actual_cc = pub_cli.quic_cc()
+  guard actual_cc == quic_cc else {
+    fail(
+      "publisher QUIC congestion \{actual_cc} does not match NETEM_CC=\{quic_cc}",
+    )
   }
   ignore(pub_cli.publish_track(track, 0UL))
   for _i = 0; _i < 120 && pub_cli.pub_ok_count() == 0; _i = _i + 1 {
@@ -340,6 +375,15 @@ async fn run_netem_cell(
   let first_frame_ms : Array[Double] = []
   let send_ts : Map[UInt64, @bench.Timestamp] = Map([])
   let e2e_samples : Array[Double] = []
+  let scheduled_samples : Array[Double] = []
+  let feedback = NetemFeedback::new()
+  let deadline = @env.get_env_var("NETEM_DELIVERY_MS").unwrap_or("0")
+  let deadline_ms = parse_int_arg(deadline[:], -1)
+  guard deadline_ms >= 0 &&
+    deadline_ms <= 60_000 &&
+    deadline_ms.to_string() == deadline else {
+    fail("NETEM_DELIVERY_MS must be 0..60000")
+  }
   let mut total_rx = 0
   let mut auth_errs = 0
   let mut closed_early = 0
@@ -359,10 +403,22 @@ async fn run_netem_cell(
         let sc = {
           connecting.acquire()
           defer connecting.release()
-          let peer = connect_subscriber(server_ep, cert_der, setup_retries)
+          let peer = connect_subscriber(
+            server_ep,
+            cert_der,
+            setup_retries,
+            quic_cc~,
+          )
           let mut accepted = false
           defer (if !accepted { peer.close() })
-          guard peer.subscribe_track(track) else {
+          let params : Array[@wire.MessageParam] = []
+          if deadline_ms > 0 {
+            params.push({
+              ptype: @wire.param_object_delivery_timeout,
+              value: @wire.VarInt(deadline_ms.to_uint64()),
+            })
+          }
+          guard peer.subscribe_track_with_params(track, params) is Some(_) else {
             fail("subscriber \{i} setup failed")
           }
           for _ in 0..<600 {
@@ -380,6 +436,13 @@ async fn run_netem_cell(
         defer sc.close()
         ready += 1
         let mut received = 0
+        let peer_samples : Array[Double] = []
+        defer {
+          let p99 = percentile_ms(peer_samples, 99)
+          if p99 > feedback.worst_peer_p99_ms {
+            feedback.worst_peer_p99_ms = p99
+          }
+        }
         let seen = Array::make(num_frames, false)
         while received < num_frames && !@async.is_being_cancelled() {
           // A closed QUIC endpoint returns immediately from pump_once.
@@ -411,7 +474,15 @@ async fn run_netem_cell(
             seen[index] = true
             received += 1
             total_rx += 1
-            e2e_samples.push(@bench.monotonic_clock_end(ts) / 1000.0)
+            let latency = @bench.monotonic_clock_end(ts) / 1000.0
+            e2e_samples.push(latency)
+            peer_samples.push(latency)
+            // Include time spent waiting to open the stream and any
+            // accumulated delay relative to the nominal 50 fps source.
+            scheduled_samples.push(
+              @bench.monotonic_clock_end(t_send_start) / 1000.0 -
+              index.to_double() * 20.0,
+            )
           }
         }
       })
@@ -427,13 +498,12 @@ async fn run_netem_cell(
     }
     t_send_start = @bench.monotonic_clock_start()
     for f in 1..<=num_frames {
-      // Each independent keyframe opens a stream. Keep the oldest
-      // unacknowledged one within a bounded window even under reordering.
-      // The default 20-frame run always fits without waiting.
-      if pub_cli.pending_uni_span() >= 24UL {
+      let mut credit = mode.credit(pub_cli, payload_size)
+      if !mode.ready(credit) {
         let blocked = @bench.monotonic_clock_start()
-        while pub_cli.is_established() && pub_cli.pending_uni_span() >= 24UL {
+        while pub_cli.is_established() && !mode.ready(credit) {
           pub_cli.pump_once(wait_ms=2)
+          credit = mode.credit(pub_cli, payload_size)
           if @bench.monotonic_clock_end(blocked) > 15_000_000.0 {
             fail("publisher stalled before frame \{f}")
           }
@@ -443,12 +513,19 @@ async fn run_netem_cell(
       guard pub_cli.is_established() else {
         fail("publisher disconnected before frame \{f}")
       }
+      feedback.record(pub_cli, mode, credit)
       let g = f.to_uint64()
       let props = mk_kf_props(g * 1_800UL)
       let wire_payload = match tx_enc {
         Some(enc) => enc.encrypt_frame(raw_payload[:], g, 0UL, true)
         None => raw_payload
       }
+      // Measure source backlog independently. The two receive percentiles
+      // can come from different objects, so subtracting them is misleading.
+      feedback.publish_lag_ms.push(
+        @bench.monotonic_clock_end(t_send_start) / 1000.0 -
+        (f - 1).to_double() * 20.0,
+      )
       send_ts[g] = @bench.monotonic_clock_start()
       pub_cli.send_subgroup_object(0UL, g, 0UL, props[:], wire_payload[:])
       let target_us = f.to_double() * 20_000.0
@@ -489,10 +566,12 @@ async fn run_netem_cell(
   let e2e_p50 = percentile_ms(e2e_samples, 50)
   let e2e_p95 = percentile_ms(e2e_samples, 95)
   let e2e_p99 = percentile_ms(e2e_samples, 99)
+  let scheduled_p99 = percentile_ms(scheduled_samples, 99)
+  let transport = feedback.summary(pub_cli)
 
   let sf_str = if sframe_on { "true" } else { "false" }
   @stdio.stdout.write(
-    "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"setup_retries\":\{setup_retries.val},\"closed_early\":\{closed_early},\"publish_ms\":\{publish_ms},\"blocked_ms\":\{blocked_ms},\"offered_mbps\":\{offered_mbps},\"elapsed_ms\":\{total_elapsed_ms}}\n",
+    "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"setup_retries\":\{setup_retries.val},\"closed_early\":\{closed_early},\"publish_ms\":\{publish_ms},\"blocked_ms\":\{blocked_ms},\"offered_mbps\":\{offered_mbps},\"delivery_timeout_ms\":\{deadline_ms},\"quic_cc\":\"\{actual_cc}\",\"window_mode\":\"\{window}\",\"scheduled_p99_ms\":\{scheduled_p99},\"transport\":\{transport.stringify()},\"elapsed_ms\":\{total_elapsed_ms}}\n",
   )
 }
 
@@ -501,7 +580,7 @@ async fn main {
   let args = @env.args()
   if args.length() < 4 {
     println(
-      "Usage: lunacast_bench <e2e-4w|rss-clients|netem-cell> <server_addr> <cert_seed_hex> [args...]",
+      "Usage: lunacast_bench <e2e-4w|rss-clients|netem-cell|netem-fanout|netem-shard> <server_addr> <cert_seed_hex> [args...]",
     )
     return
   }
@@ -527,6 +606,11 @@ async fn main {
       600
     }
     run_rss_clients(server_ep, cert.cert_der(), cnt, hold)
+  } else if mode == "netem-fanout" {
+    run_fanout(args)
+  } else if mode == "netem-shard" {
+    let shard = NetemShard::parse(args[4:])
+    shard.run(server_ep, cert.cert_der())
   } else if mode == "netem-cell" {
     let subs = if args.length() >= 5 { parse_int_arg(args[4][:], 1) } else { 1 }
     let mbps = if args.length() >= 6 { parse_int_arg(args[5][:], 2) } else { 2 }

@@ -9,4 +9,8 @@ import {
   "moonbitstack/mooncrypt/spec",
 }
 
+import {
+  "moonbitlang/core/bench",
+} for "test"
+
 supported_targets = "all"

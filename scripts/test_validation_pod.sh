@@ -18,6 +18,8 @@ moon test --target native -j 2
 LUNACAST_TEST_REDIS=1 moon test --target native server/route_redis_test.mbt
 moon test --target wasm-gc "${targets[@]}"
 node scripts/test_sframe_webcrypto.mjs
+node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs
+python3 scripts/test_chrome_netem.py
 ./scripts/test_cli_e2e.sh
 ./scripts/build_ffi.sh
 python3 sdk/python/tests/test_python_sdk.py -v

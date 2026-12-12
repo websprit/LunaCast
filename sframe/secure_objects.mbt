@@ -182,7 +182,7 @@ pub struct SecureObjectsContext {
   priv track_ns_wire : Bytes
   priv track_name : Bytes
   priv kid : UInt64
-  priv key : Bytes
+  priv cipher : FrameCipher
   priv salt : Bytes
   priv mut has_sealed : Bool
   priv mut last_group_id : UInt64
@@ -205,7 +205,7 @@ pub fn SecureObjectsContext::new(
     track_ns_wire: track_ns_wire.to_owned(),
     track_name: track_name.to_owned(),
     kid,
-    key: derived.key,
+    cipher: FrameCipher::new(suite, derived.key[:]),
     salt: derived.salt,
     has_sealed: false,
     last_group_id: 0UL,
@@ -253,7 +253,7 @@ pub fn SecureObjectsContext::seal_object(
     self.kid,
     immutable_props,
   )
-  let ct = aead_seal(self.suite, self.key[:], nonce[:], aad[:], plaintext)
+  let ct = self.cipher.seal(nonce[:], aad[:], plaintext)
   self.has_sealed = true
   self.last_group_id = group_id
   self.last_object_id = object_id
@@ -279,5 +279,5 @@ pub fn SecureObjectsContext::open_object(
     self.kid,
     immutable_props,
   )
-  aead_open(self.suite, self.key[:], nonce[:], aad[:], ciphertext)
+  self.cipher.open(nonce[:], aad[:], ciphertext)
 }

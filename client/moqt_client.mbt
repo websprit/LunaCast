@@ -8,45 +8,6 @@
 ///   `PUBLISH_DONE`, `GOAWAY`, multi-chunk large object reassembly, and live UDP port migration.
 
 ///|
-let max_client_received_objects : Int32 = 65_536
-
-///|
-let max_client_reassembly_bytes : Int32 = 4_194_304
-
-///|
-#derive(Eq, Debug)
-pub(all) struct MoqtClientConfig {
-  endpoint : String
-  server_name : String
-  trusted_cert_ders : Array[Bytes]
-  insecure_dev_cert : Bool
-  auth_jwt : Bytes
-  high_throughput : Bool
-  implementation : Bytes
-}
-
-///|
-pub fn MoqtClientConfig::new(
-  endpoint : String,
-  server_name~ : String = "",
-  trusted_cert_ders~ : Array[Bytes] = [],
-  insecure_dev_cert~ : Bool = false,
-  auth_jwt~ : Bytes = b"",
-  high_throughput~ : Bool = false,
-  implementation~ : Bytes = b"lunacast-client/0.2.0",
-) -> MoqtClientConfig {
-  {
-    endpoint,
-    server_name,
-    trusted_cert_ders,
-    insecure_dev_cert,
-    auth_jwt,
-    high_throughput,
-    implementation,
-  }
-}
-
-///|
 /// Complete reassembled MOQT media/data object received over a Subgroup, Fetch, or Datagram.
 #derive(Eq, Debug)
 pub(all) struct ReceivedObject {
@@ -57,16 +18,6 @@ pub(all) struct ReceivedObject {
   object_id : UInt64
   properties : Bytes
   payload : Bytes
-}
-
-///|
-priv struct PartialRxObject {
-  track_alias : UInt64
-  group_id : UInt64
-  subgroup_id : UInt64
-  object_id : UInt64
-  properties : Bytes
-  buf : Buffer
 }
 
 ///|
@@ -141,12 +92,14 @@ pub struct MoqtClient {
   priv server_addr : @socket.Addr
   priv quic : @conn.Client
   priv activity : @driver.ClientActivity
+  priv mut pto_events_total : Int64
   priv moqt : @session.MoqtSession
   priv mut udp : @socket.UdpClient
   priv clock : @driver.MonotonicClock
   priv rx_buf : FixedArray[Byte]
   priv auth_jwt : Bytes
   priv partial_rx : Map[UInt64, PartialRxObject]
+  priv mut partial_rx_bytes : Int32
   priv received_objects : Array[ReceivedObject]
   priv tx_subgroups : Map[UInt64, OpenTxSubgroup]
   priv subgroup_resets : Array[ReceivedSubgroupReset]
@@ -251,16 +204,24 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
     scid,
     @async.now() / 1000L,
     cfg=quic_cfg,
+    congestion=cfg.quic_cc.to_moonquic(),
   )
   let udp = @socket.UdpClient(server_addr)
   {
     server_addr,
     quic,
     activity: @driver.ClientActivity::new(quic),
+    pto_events_total: 0L,
     moqt: @session.MoqtSession::new(
       Client,
       transport=NativeQuic,
-      max_data_streams=64,
+      // A backlogged relay may start every stream it has credit for before
+      // the first FIN arrives. Rejecting stream 65 would lose a whole object.
+      max_data_streams=if cfg.high_throughput {
+        quic_cfg.streams_uni.to_int()
+      } else {
+        default_client_data_streams
+      },
       max_request_streams=32,
       implementation=cfg.implementation,
     ),
@@ -269,6 +230,7 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
     rx_buf: FixedArray::make(65536, b'\x00'),
     auth_jwt: cfg.auth_jwt,
     partial_rx: Map([]),
+    partial_rx_bytes: 0,
     received_objects: [],
     tx_subgroups: Map([]),
     subgroup_resets: [],
@@ -335,11 +297,12 @@ pub async fn MoqtClient::migrate_udp_socket(self : MoqtClient) -> Int32 {
 pub fn MoqtClient::close(self : MoqtClient) -> Unit {
   if !self.closed {
     self.closed = true
-    self.tx_subgroups.clear()
-    self.partial_rx.clear()
     self.quic.close(0UL, b"", self.clock.now_us(), application=true)
-    self.udp.close()
   }
+  // Peer shutdown closes the protocol before we release the socket.
+  self.tx_subgroups.clear()
+  self.clear_partial_rx()
+  self.udp.close()
 }
 
 ///|
@@ -347,14 +310,15 @@ pub fn MoqtClient::close(self : MoqtClient) -> Unit {
 /// releases session state (e.g., recorder presence / active tracks) immediately instead of
 /// awaiting QUIC idle timeout.
 pub async fn MoqtClient::close_graceful(self : MoqtClient) -> Unit {
+  defer self.close()
   if !self.closed {
+    self.closed = true
     self.quic.close(0UL, b"bye", self.clock.now_us(), application=true)
     for pkt in self.quic.poll_out(self.clock.now_us()) {
       self.udp.send(pkt) catch {
         _ => ()
       }
     }
-    self.close()
   }
 }
 
@@ -448,68 +412,6 @@ pub fn MoqtClient::take_received_objects(
 }
 
 ///|
-fn MoqtClient::ingest_chunk(
-  self : MoqtClient,
-  stream_id : UInt64,
-  ch : @wire.ObjectChunk,
-) -> Unit {
-  if ch.status != @wire.obj_status_normal {
-    return
-  }
-  if self.received_objects.length() >= max_client_received_objects {
-    return
-  }
-  if ch.is_first() && ch.is_last() {
-    self.received_objects.push({
-      track: self.moqt.rx_track_for_alias(ch.track_alias),
-      track_alias: ch.track_alias,
-      group_id: ch.group_id,
-      subgroup_id: ch.subgroup_id,
-      object_id: ch.object_id,
-      properties: ch.properties.to_owned(),
-      payload: ch.data.to_owned(),
-    })
-    return
-  }
-  if ch.is_first() {
-    if ch.payload_len > max_client_reassembly_bytes {
-      return
-    }
-    let cap = if ch.payload_len > 0 { ch.payload_len } else { ch.data.length() }
-    let buf = Buffer(capacity=cap)
-    buf.write_bytesview(ch.data)
-    self.partial_rx[stream_id] = {
-      track_alias: ch.track_alias,
-      group_id: ch.group_id,
-      subgroup_id: ch.subgroup_id,
-      object_id: ch.object_id,
-      properties: ch.properties.to_owned(),
-      buf,
-    }
-    return
-  }
-  if self.partial_rx.get(stream_id) is Some(part) {
-    if part.buf.length() + ch.data.length() > max_client_reassembly_bytes {
-      self.partial_rx.remove(stream_id)
-      return
-    }
-    part.buf.write_bytesview(ch.data)
-    if ch.is_last() {
-      self.partial_rx.remove(stream_id)
-      self.received_objects.push({
-        track: self.moqt.rx_track_for_alias(part.track_alias),
-        track_alias: part.track_alias,
-        group_id: part.group_id,
-        subgroup_id: part.subgroup_id,
-        object_id: part.object_id,
-        properties: part.properties,
-        payload: part.buf.to_bytes(),
-      })
-    }
-  }
-}
-
-///|
 fn MoqtClient::flush_moqt(self : MoqtClient) -> Unit {
   for act in self.moqt.take_actions() {
     match act {
@@ -536,6 +438,7 @@ fn MoqtClient::flush_moqt(self : MoqtClient) -> Unit {
       @session.ReleaseStream(sid) =>
         @driver.release_client_stream(self.quic, sid)
       @session.CloseSession(code, _) => {
+        self.clear_partial_rx()
         self.quic.close(code, b"", self.clock.now_us(), application=true)
         self.closed = true
       }
@@ -744,6 +647,9 @@ pub fn MoqtClient::cancel_request_stream(
 }
 
 ///|
+/// Send one complete subgroup per object. Give each stream a distinct
+/// subgroup ID in the header so a later frame can arrive before an earlier
+/// frame finishes without being mistaken for its continuation.
 pub fn MoqtClient::send_subgroup_object(
   self : MoqtClient,
   track_alias : UInt64,
@@ -755,13 +661,17 @@ pub fn MoqtClient::send_subgroup_object(
   let sid = self.quic.open_uni()
   let hdr : @wire.SubgroupHeader = {
     has_properties: props.length() > 0,
-    subgroup_id_mode: @wire.Zero,
+    subgroup_id_mode: if object_id == 0UL {
+      @wire.Zero
+    } else {
+      @wire.Explicit
+    },
     end_of_group: true,
     default_priority: false,
     first_object: true,
     track_alias,
     group_id,
-    subgroup_id: 0UL,
+    subgroup_id: object_id,
     priority: b'\x80',
   }
   let buf = Buffer(capacity=32 + props.length() + payload.length())
@@ -785,7 +695,7 @@ pub async fn MoqtClient::pump_once(
     return
   }
   let us0 = self.clock.now_us()
-  self.activity.tick(us0)
+  self.tick_transport(us0)
 
   if self.quic.is_connected() && !self.setup_sent {
     self.setup_sent = true
@@ -818,19 +728,24 @@ pub async fn MoqtClient::pump_once(
     }
   }
 
-  let mut rx_loops = 0
-  while rx_loops < 16 {
-    let t_ms = if rx_loops == 0 { wait_ms } else { 1 }
-    let rx_opt = @async.with_timeout_opt(t_ms, () => self.udp.recv(self.rx_buf)) catch {
-      _ => None
-    }
-    guard rx_opt is Some(n) && n > 0 else { break }
-    rx_loops += 1
-    let pkt = Bytes::from_array(self.rx_buf[:n])
-    self.activity.recv(pkt, self.clock.now_us()) catch {
-      _ => ()
-    }
+  let sender = self.quic.sender
+  let next_tx = if sender.congestion is Bbr && sender.recovery.can_send(1L) {
+    sender.paced_at(self.clock.now_us())
+  } else {
+    None
   }
+  recv_batch(
+    wait_ms,
+    next_tx,
+    () => self.clock.now_us(),
+    () => self.udp.recv(self.rx_buf),
+    (n, at) => {
+      let pkt = Bytes::from_array(self.rx_buf[:n])
+      self.activity.recv(pkt, at) catch {
+        _ => ()
+      }
+    },
+  )
 
   for qev in self.quic.take_events() {
     match qev {
@@ -839,12 +754,7 @@ pub async fn MoqtClient::pump_once(
         let fin = self.quic.finished(sid)
         if d.length() > 0 || fin {
           if (sid & 0x2UL) != 0UL {
-            self.moqt.on_uni_stream_data(sid, d[:], fin, ch => {
-              self.ingest_chunk(sid, ch)
-            })
-            if fin {
-              self.partial_rx.remove(sid)
-            }
+            self.receive_uni(sid, d[:], fin)
           } else {
             self.moqt.on_bidi_stream_data(sid, d[:], fin)
           }
@@ -852,17 +762,20 @@ pub async fn MoqtClient::pump_once(
       }
       @conn.Event::Datagram =>
         for dg in self.quic.take_datagrams() {
-          self.moqt.on_datagram(dg[:], ch => self.ingest_chunk(0UL, ch))
+          self.moqt.on_datagram(dg[:], ch => ignore(self.ingest_chunk(0UL, ch)))
         }
       @conn.Event::Reset(sid, code) => {
-        self.partial_rx.remove(sid)
+        self.release_partial_rx(sid)
         self.moqt.on_stream_reset(sid, code~)
       }
       @conn.Event::Stopped(sid, _) => {
         self.tx_subgroups.remove(sid)
         self.moqt.on_stop_sending(sid)
       }
-      @conn.Event::Closed(_) => self.closed = true
+      @conn.Event::Closed(_) => {
+        self.clear_partial_rx()
+        self.closed = true
+      }
       _ => ()
     }
   }

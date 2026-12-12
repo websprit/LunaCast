@@ -82,8 +82,22 @@ pub fn PeerPacer::enqueue_routed(
   route : SubRoute,
   now_ms : UInt64,
 ) -> EnqueueOutcome {
+  self.expire_live_queues(now_ms)
   let is_first = obj.is_first_piece()
   let is_last = obj.is_last_piece()
+  // An already late object must not advance keyframe watermarks or
+  // displace live media when the peer's queue is full.
+  if route.delivery_timeout_ms > 0UL &&
+    obj.status == @wire.obj_status_normal &&
+    now_ms >= obj.arrival_ms &&
+    now_ms - obj.arrival_ms >= route.delivery_timeout_ms {
+    if obj.delivery == @wire.Subgroup {
+      self.notify_subgroup_gap(route.sub, obj.group_id, obj.subgroup_id)
+    }
+    self.l2_dropped_cnt += 1UL
+    self.ttl_dropped_cnt += 1UL
+    return DroppedLevel2
+  }
   let obj_lid = obj.meta.layer_id()
   let is_raw_keyframe = is_first &&
     obj.status == @wire.obj_status_normal &&
@@ -264,8 +278,8 @@ pub fn PeerPacer::enqueue_routed(
         now_ms,
         false,
       ) {
-      Some((vsub, gid)) => {
-        ignore(self.reset_video_group(vsub, gid, @wire.reset_delivery_timeout))
+      Some((vsub, gid, timed_out)) => {
+        ignore(self.reset_video_group(vsub, gid, timed_out))
         continue
       }
       None => ()
@@ -280,10 +294,8 @@ pub fn PeerPacer::enqueue_routed(
           now_ms,
           false,
         ) {
-        Some((vsub, gid)) => {
-          ignore(
-            self.reset_video_group(vsub, gid, @wire.reset_delivery_timeout),
-          )
+        Some((vsub, gid, timed_out)) => {
+          ignore(self.reset_video_group(vsub, gid, timed_out))
           continue
         }
         None => ()
@@ -317,10 +329,11 @@ pub fn PeerPacer::enqueue_routed(
       self.overcap_dropped_cnt += 1UL
       return DroppedOverCap
     }
-    self.dg_ring.push_back({
+    self.dg_ring.push_scheduled({
       sub: route.sub,
       tx_alias: route.tx_alias,
       kind: route.kind,
+      is_base_keyframe,
       group_id: obj.group_id,
       object_id: obj.object_id,
       sub_priority: route.sub_priority,
@@ -332,8 +345,10 @@ pub fn PeerPacer::enqueue_routed(
       raw_props: obj.raw_props,
       payload: obj.payload,
       arrival_ms: obj.arrival_ms,
+      delivery_timeout_ms: route.delivery_timeout_ms,
       accounted_bytes: item_bytes,
     })
+    self.note_queue_deadline(obj.arrival_ms, route.delivery_timeout_ms)
     self.queued_bytes += item_bytes
     self.queued_chunks += 1
     self.enqueued_cnt += 1UL
@@ -393,6 +408,9 @@ pub fn PeerPacer::enqueue_routed(
     accounted_bytes: item_bytes,
     fin_after,
   })
+  if st.delivery_timeout_ms != 0UL {
+    self.note_queue_deadline(obj.arrival_ms, st.delivery_timeout_ms)
+  }
   self.queued_bytes += item_bytes
   self.queued_chunks += 1
   if is_first {
@@ -439,6 +457,14 @@ fn stream_beats_stream(a : OutStreamState, b : OutStreamState) -> Bool {
       Descending => a.group_id > b.group_id
     }
   }
+  if a.sub != b.sub &&
+    (a.delivery_timeout_ms > 0UL || b.delivery_timeout_ms > 0UL) {
+    let ar = a.live_rank()
+    let br = b.live_rank()
+    if ar != br {
+      return ar < br
+    }
+  }
   let a_ts = a.ring.peek_front().arrival_ms
   let b_ts = b.ring.peek_front().arrival_ms
   if a.sub != b.sub && a_ts != b_ts {
@@ -462,6 +488,14 @@ fn dg_beats_stream(dg : QueuedDatagram, s : OutStreamState) -> Bool {
     return match dg.group_order {
       Ascending => dg.group_id < s.group_id
       Descending => dg.group_id > s.group_id
+    }
+  }
+  if dg.sub != s.sub &&
+    (dg.delivery_timeout_ms > 0UL || s.delivery_timeout_ms > 0UL) {
+    let dr = dg.live_rank()
+    let sr = s.live_rank()
+    if dr != sr {
+      return dr < sr
     }
   }
   if dg.sub != s.sub && dg.arrival_ms != s.ring.peek_front().arrival_ms {
@@ -583,6 +617,7 @@ fn PeerPacer::encode_datagram_in_place(
 /// internal reusable `scratch` buffer and remain valid only until the next `poll_next` / `drain`
 /// call on the same `PeerPacer`. Callers MUST transmit or copy the view before polling again.
 pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
+  self.expire_live_queues(now_ms)
   if !self.streams.is_empty() &&
     (!self.has_swept_ms || now_ms != self.last_sweep_ms) {
     self.has_swept_ms = true
@@ -609,7 +644,8 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
         continue
       }
       if s.in_flight_bytes >= self.stream_low_watermark &&
-        !s.ring.peek_front().fin_only {
+        !s.ring.peek_front().fin_only &&
+        !(s.header_sent && s.ring.peek_front().break_stream_before) {
         continue
       }
       if best_sidx < 0 || stream_beats_stream(s, self.streams[best_sidx]) {
@@ -644,7 +680,9 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
 
     // §11.3.2: If an object was skipped before `head` on an already-opened stream, reset the old
     // Subgroup stream first and rotate to a fresh stream ID for the continuation!
-    if head.break_stream_before && st.header_sent && !st.finished {
+    // An upstream FIN may already be queued on the live suffix. The
+    // downstream stream still needs RESET before the new header.
+    if head.break_stream_before && st.header_sent {
       let old_sid = st.stream_id
       st.stream_id = self.alloc_uni_stream_id()
       st.header_sent = false
@@ -715,7 +753,7 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
         }
         continue
       }
-      if st.header_sent && !st.finished {
+      if st.header_sent {
         if !st.ring.is_empty() {
           // Mark the new front with break_stream_before so §11.3.2 reset+reopen fires next!
           let nxt = st.ring.slots[st.ring.head]

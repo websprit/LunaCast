@@ -20,9 +20,9 @@ done
 moon build --target native --release \
   cmd/lunacast cmd/lunacast-cli bench/udp_netem_proxy
 
-SRV_BIN="$ROOT_DIR/_build/native/release/build/cmd/lunacast/lunacast.exe"
-CLI_BIN="$ROOT_DIR/_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe"
-NETEM_BIN="$ROOT_DIR/_build/native/release/build/bench/udp_netem_proxy/udp_netem_proxy.exe"
+SRV_BIN="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
+CLI_BIN="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe"
+NETEM_BIN="$ROOT_DIR/_build/native/release/build/websprit/lunacast/bench/udp_netem_proxy/udp_netem_proxy.exe"
 
 WORK_DIR="$(mktemp -d)"
 PIDS=""

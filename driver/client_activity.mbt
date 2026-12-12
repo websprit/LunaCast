@@ -29,7 +29,7 @@ pub fn ClientActivity::recv(
 pub fn ClientActivity::tick(self : ClientActivity, now_us : Int64) -> Unit {
   let client = self.client
   let timeout = client.idle_timeout
-  // moonquic 0.4.1 updates the read-only client.last_rx only on long
+  // The pinned MoonQUIC client updates its read-only last_rx only on long
   // headers. After HANDSHAKE_DONE our single-path clients have no handshake
   // or extra path timers. Drive the remaining PTO when tick would close a
   // live connection. Let moonquic handle genuine idle and closing deadlines.

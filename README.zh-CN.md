@@ -35,6 +35,17 @@
 
 ## 快速上手（Quick Start）
 
+源码构建默认使用 Git 子模块 `vendor/moonquic` 固定的 [websprit MoonQUIC 分支](https://github.com/websprit/moonquic)。首次克隆使用 `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`。已有仓库拉取更新后，请在构建前运行以下命令，Docker 构建也需要这一步。
+
+```sh
+git submodule update --init --recursive
+python3 scripts/check_package_boundaries.py
+```
+
+在仓库根目录执行 MoonBit 命令，由 `moon.work` 选择修复版。该版本包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。其他工作区仅依赖已发布的模块时，不会继承此覆盖配置。
+
+原生发送端默认使用 NewReno。可为 `lunacast`、`lunacast-cli`、`lunacast-recorder` 或 `lunacast-rtmp-ingest` 分别指定 `--quic-cc=bbr`。服务端选项作用于公网 QUIC 监听器及其 Worker。浏览器上行和内部 mTLS Mesh 各自选择拥塞控制。使用 `lunacast-cli probe --addr localhost:4433 --insecure-dev-cert --quic-cc=bbr --json` 可在本地开发环境核对客户端实际使用的 `quic_cc`。
+
 ### 1. 一键运行端到端示例套件
 
 ```sh
@@ -65,7 +76,7 @@
 
 ```sh
 moon build --target native --release cmd/lunacast
-LUNACAST=./_build/native/release/build/cmd/lunacast/lunacast.exe
+LUNACAST=./_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe
 
 # 使用内置子命令签发 Ed25519 (EdDSA) 房间参会者 JWT（媒体节点仅持 32 字节公钥，零签发私钥暴露）
 export LUNACAST_AUTH_ED25519_SEED_HEX="$(openssl rand -hex 32)"
@@ -166,7 +177,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 ```sh
 moon build --target native --release cmd/lunacast-cli
-CLI=./_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe
+CLI=./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe
 
 # 1. 探测 QUIC 握手与 MOQT SETUP 延迟及服务端标识
 "$CLI" probe --addr 127.0.0.1:4433 --ca-cert cert.pem --json

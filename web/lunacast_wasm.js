@@ -349,14 +349,18 @@ export class WasmLunaClient {
     return sid;
   }
 
-  subscribeTrack(nsParts, trackName, { paused = false, rendezvousMs = 3000 } = {}) {
+  subscribeTrack(nsParts, trackName, { paused = false, rendezvousMs = 3000, deliveryTimeoutMs = 0 } = {}) {
     this._ensureOpen();
+    if (!Number.isInteger(deliveryTimeoutMs) || deliveryTimeoutMs < 0 || deliveryTimeoutMs > 0x7fffffff) {
+      throw new RangeError("deliveryTimeoutMs must be an integer in 0..2147483647");
+    }
+    if (deliveryTimeoutMs && typeof this.mod.e.lunacast_client_subscribe_live !== "function") {
+      throw new Error("Object delivery timeouts require an updated LunaCast Wasm SDK");
+    }
     this.mod.stageIn(encodeTrackNameLE(nsParts, trackName));
-    const sid = this.mod.e.lunacast_client_subscribe_track(
-      this.handle,
-      paused ? 1 : 0,
-      rendezvousMs | 0,
-    );
+    const sid = deliveryTimeoutMs
+      ? this.mod.e.lunacast_client_subscribe_live(this.handle, paused ? 1 : 0, rendezvousMs | 0, deliveryTimeoutMs)
+      : this.mod.e.lunacast_client_subscribe_track(this.handle, paused ? 1 : 0, rendezvousMs | 0);
     if (sid < 0n) throw new Error("lunacast_client_subscribe_track rejected");
     return sid;
   }

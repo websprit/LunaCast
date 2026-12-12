@@ -18,6 +18,7 @@ fn recorder_help() -> String {
   "  --addr <host:port>              Relay/SFU QUIC UDP endpoint (required)\n" +
   "  --sni <hostname>                TLS SNI hostname (default: localhost)\n" +
   "  --ca-cert <path>                Trusted CA/leaf PEM or DER certificate\n" +
+  "  --quic-cc=newreno|bbr           QUIC congestion control (default: newreno)\n" +
   "  --insecure-dev-cert             Skip cert verify ONLY on loopback endpoints\n" +
   "  --token-env <VAR>               Read MOQT JWT (with recorder:true for compliance) from env\n" +
   "  --token-file <path>             Read MOQT JWT from file\n" +
@@ -45,6 +46,7 @@ priv struct RecOpts {
   mut addr : String
   mut sni : String
   mut ca_cert : String
+  mut quic_cc : @client.QuicCongestion
   mut insecure_dev_cert : Bool
   mut token_env : String
   mut token_file : String
@@ -89,6 +91,7 @@ fn parse_rec_opts(args : ArrayView[String]) -> Result[RecOpts, String] {
     addr: "",
     sni: "",
     ca_cert: "",
+    quic_cc: NewReno,
     insecure_dev_cert: false,
     token_env: "",
     token_file: "",
@@ -156,6 +159,14 @@ fn parse_rec_opts(args : ArrayView[String]) -> Result[RecOpts, String] {
       "--ca-cert" =>
         match get_v() {
           Ok(v) => o.ca_cert = v
+          Err(e) => return Err(e)
+        }
+      "--quic-cc" =>
+        match get_v() {
+          Ok(v) =>
+            o.quic_cc = @client.QuicCongestion::parse(v) catch {
+              _ => return Err("--quic-cc must be newreno or bbr")
+            }
           Err(e) => return Err(e)
         }
       "--insecure-dev-cert" =>
@@ -310,6 +321,7 @@ async fn build_rec_client_config(o : RecOpts) -> @client.MoqtClientConfig {
     o.addr,
     server_name=o.sni,
     trusted_cert_ders=trusted,
+    quic_cc=o.quic_cc,
     insecure_dev_cert=o.insecure_dev_cert,
     auth_jwt=jwt_bytes,
     high_throughput=true,

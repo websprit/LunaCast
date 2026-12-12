@@ -260,6 +260,15 @@ async test "a live subscription replenishes QUIC credit across multiple stream w
     ])
     let publisher = @client.MoqtClient::connect(config)
     defer publisher.close()
+    let initial = publisher.transport_stats()
+    assert_false(initial.rtt_sampled)
+    assert_eq(initial.smoothed_rtt_us, 0L)
+    assert_eq(initial.min_rtt_us, 0L)
+    assert_eq(initial.cwnd_bytes, 12_800L)
+    assert_eq(initial.bytes_in_flight, 0L)
+    assert_eq(initial.packets_in_flight, 0)
+    assert_eq(initial.pto_us, 666_000L)
+    assert_eq(initial.pto_count, 0)
     let viewer = @client.MoqtClient::connect(config)
     defer viewer.close()
     assert_true(publisher.wait_established())
@@ -288,6 +297,14 @@ async test "a live subscription replenishes QUIC credit across multiple stream w
       }
       // No pump ran between writes. All eight stream IDs are pending.
       assert_true(publisher.pending_uni_span() >= 8UL)
+      if batch == 0 {
+        // The first large frame cannot open behind eight unpumped writes.
+        assert_false(publisher.wait_publish_drained(timeout_ms=0))
+        assert_false(publisher.wait_publish_slot(4_194_304, timeout_ms=0))
+        assert_true(publisher.wait_publish_slot(4_194_304))
+        assert_true(publisher.wait_publish_slot(4_194_304, timeout_ms=0))
+        assert_true(publisher.pending_uni_span() < 2UL)
+      }
       let expected = (batch + 1) * 8
       for i = 0; i < 100 && seen.length() < expected; i = i + 1 {
         publisher.pump_once(wait_ms=1)
@@ -298,10 +315,24 @@ async test "a live subscription replenishes QUIC credit across multiple stream w
       }
       assert_eq(seen.length(), expected)
     }
-    for i = 0; i < 100 && publisher.pending_uni_span() > 0UL; i = i + 1 {
-      publisher.pump_once(wait_ms=3)
-    }
+    // The hold interval measures elapsed time, independently of ACK bursts.
+    publisher.send_subgroup_object(0UL, 321UL, 0UL, b""[:], b"last"[:])
+    let start = @async.now()
+    assert_true(publisher.wait_publish_drained(hold_ms=30, timeout_ms=1000))
+    assert_true(@async.now() - start >= 29L)
     assert_eq(publisher.pending_uni_span(), 0UL)
+    assert_true(publisher.wait_publish_drained(timeout_ms=0))
+    let after = publisher.transport_stats()
+    assert_true(after.rtt_sampled)
+    assert_true(after.latest_rtt_us >= after.min_rtt_us)
+    assert_true(after.smoothed_rtt_us >= after.min_rtt_us)
+    assert_true(after.rtt_var_us >= 0L)
+    assert_true(after.pto_us > after.smoothed_rtt_us)
+    assert_true(after.pacing_bytes_per_us > 0.0)
+    assert_true(after.cwnd_bytes > 0L)
+    assert_eq(after.pto_count, 0)
+    // Previously sampled results stay independent of subsequent ACKs.
+    assert_false(initial.rtt_sampled)
     group.return_immediately(())
   })
 }

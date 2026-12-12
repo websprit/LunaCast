@@ -16,6 +16,7 @@ fn cli_help() -> String {
   "  --addr <ip:port>                Relay UDP endpoint (required)\n" +
   "  --sni <hostname>                TLS SNI hostname (default: localhost)\n" +
   "  --ca-cert <path>                Trusted CA/leaf PEM or DER certificate file\n" +
+  "  --quic-cc=newreno|bbr           QUIC congestion control (default: newreno)\n" +
   "  --insecure-dev-cert             Skip cert verify ONLY on loopback endpoints\n" +
   "  --ns <seg1/seg2/...>            MOQT Track Namespace\n" +
   "  --track <name>                  MOQT Track Name\n" +
@@ -45,6 +46,7 @@ priv struct CliOpts {
   mut addr : String
   mut sni : String
   mut ca_cert : String
+  mut quic_cc : @client.QuicCongestion
   mut insecure_dev_cert : Bool
   mut ns : String
   mut track : String
@@ -113,6 +115,7 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
     addr: "",
     sni: "",
     ca_cert: "",
+    quic_cc: NewReno,
     insecure_dev_cert: false,
     ns: "",
     track: "",
@@ -173,6 +176,10 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
     match key {
       "addr" => opts.addr = val
       "sni" => opts.sni = val
+      "quic-cc" =>
+        opts.quic_cc = @client.QuicCongestion::parse(val) catch {
+          _ => return Err("--quic-cc must be newreno or bbr")
+        }
       "ca-cert" => opts.ca_cert = val
       "ns" => opts.ns = val
       "track" => opts.track = val
@@ -267,6 +274,7 @@ async fn build_client_config(opts : CliOpts) -> @client.MoqtClientConfig {
     opts.addr,
     server_name=opts.sni,
     trusted_cert_ders=trusted,
+    quic_cc=opts.quic_cc,
     insecure_dev_cert=opts.insecure_dev_cert,
     auth_jwt=jwt_bytes,
     high_throughput=true,
@@ -337,6 +345,7 @@ async fn run_probe(opts : CliOpts) -> Unit {
     let j : Json = {
       "ok": Json::boolean(true),
       "addr": Json::string(opts.addr),
+      "quic_cc": Json::string(cli.quic_cc().name()),
       "quic_handshake_ms": Json::number(cli.quic_handshake_ms()),
       "moqt_setup_ms": Json::number(cli.moqt_setup_ms()),
       "implementation": Json::string(cli.peer_implementation()),
@@ -394,6 +403,11 @@ async fn run_publish(opts : CliOpts) -> Unit {
     }
     let props = @client.build_loc_properties(opts.media_kind, ts_us, eff_kf)
     ts_us += 20_000UL
+    guard cli.wait_publish_slot(wire_payload.length()) else {
+      raise Failure::Failure(
+        "publisher closed or stalled awaiting stream credit",
+      )
+    }
     cli.send_subgroup_object(
       0UL,
       group_id,
@@ -404,6 +418,9 @@ async fn run_publish(opts : CliOpts) -> Unit {
     let flush_steps = 2 + wire_payload.length() / 1000
     for _s = 0; _s < flush_steps; _s = _s + 1 {
       cli.pump_once(wait_ms=3)
+      if cli.pending_uni_span() == 0UL {
+        break
+      }
     }
   }
 
@@ -437,9 +454,9 @@ async fn run_publish(opts : CliOpts) -> Unit {
     send_one(frame.0, frame.1)
   }
 
-  let hold_steps = if opts.hold_ms <= 0 { 10 } else { opts.hold_ms / 10 }
-  for _h = 0; _h < hold_steps; _h = _h + 1 {
-    cli.pump_once(wait_ms=10)
+  let hold_ms = if opts.hold_ms > 0 { opts.hold_ms } else { 100 }
+  guard cli.wait_publish_drained(hold_ms~) else {
+    raise Failure::Failure("publisher closed or timed out draining media")
   }
   ignore(cli.send_publish_done(pub_sid))
   cli.pump_once(wait_ms=10)

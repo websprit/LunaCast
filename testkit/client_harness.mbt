@@ -13,12 +13,14 @@ pub async fn MoqtNetClient::connect(
   server_endpoint : String,
   trusted_cert_der : Bytes,
   high_throughput~ : Bool = false,
+  quic_cc~ : String = "newreno",
 ) -> MoqtNetClient {
   let cfg = @client.MoqtClientConfig::new(
     server_endpoint,
     server_name="localhost",
     trusted_cert_ders=[trusted_cert_der],
     high_throughput~,
+    quic_cc=@client.QuicCongestion::parse(quic_cc),
     implementation=b"lunacast-net-client/0.2.0",
   )
   { inner: @client.MoqtClient::connect(cfg), }
@@ -268,4 +270,29 @@ pub async fn MoqtNetClient::wait_established(
 ///|
 pub fn MoqtNetClient::pending_uni_span(self : MoqtNetClient) -> UInt64 {
   self.inner.pending_uni_span()
+}
+
+///|
+/// Read the primary path's QUIC application-data sender feedback.
+pub fn MoqtNetClient::transport_stats(
+  self : MoqtNetClient,
+) -> @client.TransportStats {
+  self.inner.transport_stats()
+}
+
+///|
+pub fn MoqtNetClient::quic_cc(self : MoqtNetClient) -> String {
+  self.inner.quic_cc().name()
+}
+
+///|
+pub using @client {type PublishCredit}
+
+///|
+pub fn MoqtNetClient::publish_credit(
+  self : MoqtNetClient,
+  payload_bytes : Int32,
+  use_bytes? : Bool,
+) -> PublishCredit {
+  self.inner.publish_credit(payload_bytes, use_bytes?)
 }

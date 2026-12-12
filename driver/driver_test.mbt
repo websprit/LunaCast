@@ -38,6 +38,7 @@ test "ServerBidiAlloc and ServerStreamAlloc enforce peer stream limits" {
 ///|
 fn new_driver_pair(
   idle_us~ : Int64 = 30_000_000L,
+  congestion? : @driver.QuicCongestion,
 ) -> (@conn.Client, @conn.Endpoint[String], @cid.CidSecret, Int64, Int64) raise {
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=10)
   let secret = @driver.random_cid_secret(config_rotation=b'\x01')
@@ -50,7 +51,11 @@ fn new_driver_pair(
     alpn: ["moqt-23"],
     streams_uni: 16UL,
   }
-  let server : @conn.Endpoint[String] = @driver.build_quic_endpoint(cfg, cert)
+  let server : @conn.Endpoint[String] = @driver.build_quic_endpoint(
+    cfg,
+    cert,
+    congestion?,
+  )
 
   let scid = b"\xaa\xbb\xcc\xdd\x11\x22\x33\x44"
   let dcid = b"\x83\x94\xc8\xf0\x3e\x51\x57\x08"
@@ -103,6 +108,19 @@ fn new_driver_pair(
   assert_true(client.is_connected())
   assert_eq(client.suite_code(), 4867)
   (client, server, secret, us, wall_now)
+}
+
+///|
+test "QUIC congestion applies to accepted server sessions only" {
+  let (_, default_server, _, _, _) = new_driver_pair()
+  let default_sess = default_server.conn(default_server.conn_ids()[0]).unwrap()
+  assert_eq(default_sess.sender.congestion, NewReno)
+  let (client, server, _, _, _) = new_driver_pair(
+    congestion=@driver.QuicCongestion::parse("bbr"),
+  )
+  let sess = server.conn(server.conn_ids()[0]).unwrap()
+  assert_eq(sess.sender.congestion, Bbr)
+  assert_eq(client.sender.congestion, NewReno)
 }
 
 ///|

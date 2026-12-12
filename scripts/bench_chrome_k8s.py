@@ -3,7 +3,8 @@
 
 Requires a validation image, release cmd/lunacast and bench/udp_netem_proxy,
 built web Wasm SDK, Google Chrome, kubectl and openssl. Chrome reaches LunaCast
-directly over QUIC and WSS. Local portals and forwards listen only on loopback.
+directly over QUIC and WSS. A separate two-way SFrame call uses an impaired
+WebTransport path. Local portals and forwards listen only on loopback.
 """
 
 from __future__ import annotations
@@ -22,12 +23,40 @@ import tempfile
 import e2e_chrome_meeting as meeting
 import e2e_chrome_webtransport as wt
 
+# Keep these bidirectional UDP profiles aligned with bench_netem_matrix.sh.
+NETEM_PROFILES = {
+    "loss1_rtt30": {"loss-pct": 1, "rtt-ms": 30, "jitter-ms": 5, "reorder-pct": 0},
+    "loss5_rtt60_reord2": {"loss-pct": 5, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
+    "loss8_rtt60_reord2": {"loss-pct": 8, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
+    "loss10_rtt60_reord2": {"loss-pct": 10, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
+}
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--image", required=True)
+    parser.add_argument(
+        "--quic-cc", choices=("newreno", "bbr"), default="newreno",
+        help="QUIC congestion control for the LunaCast servers (default: newreno)",
+    )
+    parser.add_argument(
+        "--profile", choices=NETEM_PROFILES, default="loss1_rtt30",
+        help="UDP impairment for the two-way SFrame call (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--sample-seconds", type=int, default=5,
+        help="Seconds to measure after both peers decode, excluding the 1 s tail (minimum 5)",
+    )
+    parser.add_argument(
+        "--require-output", action="store_true",
+        help="Require 25 audio queue admissions/s and 10 canvas draws/s, with no gap of 1 s or longer",
+    )
     args = parser.parse_args()
+    if args.sample_seconds < 5:
+        parser.error("--sample-seconds must be at least 5")
+    netem_port = 4443
+    netem = {**NETEM_PROFILES[args.profile], "seed": 20261209}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     name = "chrome-sfu-" + secrets.token_hex(4)
     kubectl = ["kubectl", "--context", "orbstack", "-n", args.namespace]
@@ -36,7 +65,7 @@ def main() -> int:
         raise RuntimeError("Set CHROME_BIN to the installed Google Chrome binary")
     port, echo_udp, echo_http, moqt_admin, moqt_page, wasm_admin, wasm_page = wt.pick_free_ports(7)
     seed = secrets.token_hex(32)
-    binary = meeting.ROOT_DIR / "_build/native/release/build/cmd/lunacast/lunacast.exe"
+    binary = meeting.ROOT_DIR / "_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
     pub = subprocess.check_output(
         [str(binary), "token", "--print-ed25519-pub"],
         env={"PATH": os.environ["PATH"], "LUNACAST_AUTH_ED25519_SEED_HEX": seed},
@@ -80,6 +109,7 @@ def main() -> int:
                 **base, "name": label, "command": ["/usr/local/bin/lunacast"],
                 "args": [
                     "--role=standalone", "--workers=1", "--allow-unauthenticated=true",
+                    f"--quic-cc={args.quic_cc}",
                     f"--listen=0.0.0.0:{quic}", f"--admin-http=127.0.0.1:{admin}",
                     f"--allowed-origins=http://127.0.0.1:{page}",
                 ],
@@ -99,6 +129,7 @@ def main() -> int:
                 "command": ["/usr/local/bin/lunacast"],
                 "args": [
                     "--role=standalone", "--workers=1", "--server-mode=sfu",
+                    f"--quic-cc={args.quic_cc}",
                     "--listen=0.0.0.0:4433", "--admin-http=0.0.0.0:8080",
                     "--ws-listen=0.0.0.0:8443", "--tls-cert-file=/tls/tls.crt",
                     "--tls-key-file=/tls/tls.key", "--auto-room-catalog=true",
@@ -115,6 +146,12 @@ def main() -> int:
                 **base, "name": "chrome-echo-proxy", "command": ["/usr/local/bin/udp_netem_proxy"],
                 "env": [{"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}}],
                 "args": [f"--listen=$(POD_IP):{echo_udp}", f"--upstream=127.0.0.1:{echo_udp}"],
+            }, {
+                **base, "name": "chrome-sfu-proxy", "command": ["/usr/local/bin/udp_netem_proxy"],
+                "args": [
+                    f"--listen=0.0.0.0:{netem_port}", "--upstream=127.0.0.1:4433",
+                    *(f"--{key}={value}" for key, value in netem.items()),
+                ],
             }, test_server("chrome-moqt", 4434, moqt_admin, moqt_page),
                test_server("chrome-wasm", 4435, wasm_admin, wasm_page)],
             "volumes": [{"name": "tls", "secret": {
@@ -136,7 +173,7 @@ def main() -> int:
                 str(echo_http), str(moqt_admin), str(wasm_admin),
             ], stdout=subprocess.DEVNULL)
             forwards.callback(wt.terminate_proc, tcp)
-            proxy = meeting.ROOT_DIR / "_build/native/release/build/bench/udp_netem_proxy/udp_netem_proxy.exe"
+            proxy = meeting.ROOT_DIR / "_build/native/release/build/websprit/lunacast/bench/udp_netem_proxy/udp_netem_proxy.exe"
             udp = subprocess.Popen([
                 str(proxy), f"--listen=127.0.0.1:{echo_udp}", f"--upstream={ip}:{echo_udp}",
             ])
@@ -152,7 +189,18 @@ def main() -> int:
             LUNACAST_E2E_WSS_PORT="8443",
             CHROME_BIN=chrome,
         )
-        return meeting.main(signing_seed=seed)
+        proxy_log = subprocess.check_output(
+            [*kubectl, "logs", f"pod/{name}", "-c", "chrome-sfu-proxy"], text=True, timeout=10,
+        )
+        expected = {f"{key.replace('-', '_')}={value}" for key, value in netem.items()}
+        expected.update({"NETEM_PROXY_READY", f"listen=0.0.0.0:{netem_port}", "upstream=127.0.0.1:4433"})
+        if not any(expected.issubset(line.split()) for line in proxy_log.splitlines()):
+            raise RuntimeError(f"SFU proxy failed to confirm impairment profile {args.profile}")
+        print("CHROME_NETEM_PROFILE", json.dumps({
+            "profile": args.profile, "server_quic_cc": args.quic_cc, **netem,
+        }))
+        return meeting.main(signing_seed=seed, netem_port=netem_port,
+                            sample_seconds=args.sample_seconds, require_output=args.require_output)
 
 
 if __name__ == "__main__":

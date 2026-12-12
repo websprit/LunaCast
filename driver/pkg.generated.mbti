@@ -20,7 +20,7 @@ pub fn build_mtls_client(ServerCert, ArrayView[Bytes], alpn? : Array[String]) ->
 
 pub fn build_mtls_server(ServerCert, ArrayView[Bytes], alpn? : Array[String]) -> @tls.Server raise
 
-pub fn[A] build_quic_endpoint(QuicServerConfig, ServerCert, rand? : (Int32) -> Bytes, address? : (A) -> Bytes) -> @conn.Endpoint[A] raise
+pub fn[A] build_quic_endpoint(QuicServerConfig, ServerCert, congestion? : QuicCongestion, rand? : (Int32) -> Bytes, address? : (A) -> Bytes) -> @conn.Endpoint[A] raise
 
 pub fn build_tls_client(ArrayView[Bytes], alpn? : Array[String], insecure_skip_verify? : Bool) -> @tls.Client raise
 
@@ -60,7 +60,7 @@ pub fn random_cid_secret(config_rotation? : Byte) -> @cid.CidSecret raise
 
 pub fn release_client_stream(@conn.Client, UInt64) -> Unit
 
-pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, on_ready~ : (@socket.Addr) -> Unit, on_socket_bound? : (Int32, @socket.Addr) -> Unit raise, on_kick_ready? : (() -> Unit) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, on_shutdown? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
+pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, congestion? : QuicCongestion, on_ready~ : (@socket.Addr) -> Unit, on_socket_bound? : (Int32, @socket.Addr) -> Unit raise, on_kick_ready? : (() -> Unit) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, on_shutdown? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
 
 pub fn system_rand(Int32) -> Bytes
 
@@ -101,6 +101,15 @@ pub struct MonotonicClock {
 }
 pub fn MonotonicClock::now_us(Self) -> Int64
 pub fn MonotonicClock::start() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum QuicCongestion {
+  NewReno
+  Bbr
+}
+pub fn QuicCongestion::name(Self) -> String
+pub fn QuicCongestion::parse(String) -> Self raise
+pub fn QuicCongestion::to_moonquic(Self) -> @conn.Congestion
 
 pub(all) struct QuicServerConfig {
   bind_addr : String

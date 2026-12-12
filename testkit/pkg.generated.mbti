@@ -2,6 +2,7 @@
 package "websprit/lunacast/testkit"
 
 import {
+  "websprit/lunacast/client",
   "websprit/lunacast/moqt/wire",
 }
 
@@ -16,7 +17,7 @@ pub struct MoqtNetClient {
 pub fn MoqtNetClient::cancel_request_stream(Self, UInt64) -> Bool
 pub fn MoqtNetClient::close(Self) -> Unit
 pub fn MoqtNetClient::close_request_stream(Self, UInt64) -> Bool
-pub async fn MoqtNetClient::connect(String, Bytes, high_throughput? : Bool) -> Self
+pub async fn MoqtNetClient::connect(String, Bytes, high_throughput? : Bool, quic_cc? : String) -> Self
 pub fn MoqtNetClient::fetch_finished_count(Self) -> Int32
 pub fn MoqtNetClient::goaway_uri(Self) -> String?
 pub fn MoqtNetClient::is_established(Self) -> Bool
@@ -29,11 +30,13 @@ pub fn MoqtNetClient::ns_announced(Self) -> Array[@wire.TrackNamespace]
 pub fn MoqtNetClient::ns_done(Self) -> Array[@wire.TrackNamespace]
 pub fn MoqtNetClient::pending_uni_span(Self) -> UInt64
 pub fn MoqtNetClient::pub_ok_count(Self) -> Int32
+pub fn MoqtNetClient::publish_credit(Self, Int32, use_bytes? : Bool) -> @client.PublishCredit
 pub fn MoqtNetClient::publish_done_count(Self) -> Int32
 pub fn MoqtNetClient::publish_namespace(Self, @wire.TrackNamespace) -> UInt64?
 pub fn MoqtNetClient::publish_track(Self, @wire.FullTrackName, UInt64) -> Bool
 pub fn MoqtNetClient::publish_track_with_props(Self, @wire.FullTrackName, UInt64, Array[@wire.KeyValuePair], params? : Array[@wire.MessageParam]) -> UInt64?
 pub async fn MoqtNetClient::pump_once(Self, wait_ms? : Int32) -> Unit
+pub fn MoqtNetClient::quic_cc(Self) -> String
 pub fn MoqtNetClient::req_ok_count(Self) -> Int32
 pub fn MoqtNetClient::send_fetch(Self, @wire.FullTrackName, Array[@wire.MessageParam]) -> UInt64?
 pub fn MoqtNetClient::send_publish_done(Self, UInt64, status_code? : UInt64) -> Bool
@@ -46,8 +49,10 @@ pub fn MoqtNetClient::subscribe_namespace(Self, @wire.TrackNamespace) -> UInt64?
 pub fn MoqtNetClient::subscribe_track(Self, @wire.FullTrackName, rendezvous_timeout_ms? : UInt64) -> Bool
 pub fn MoqtNetClient::subscribe_track_with_params(Self, @wire.FullTrackName, Array[@wire.MessageParam]) -> UInt64?
 pub fn MoqtNetClient::take_received_objects(Self) -> Array[(UInt64, UInt64, Bytes)]
+pub fn MoqtNetClient::transport_stats(Self) -> @client.TransportStats
 pub async fn MoqtNetClient::wait_established(Self, max_steps? : Int32) -> Bool
 
 // Type aliases
+pub using @client {type PublishCredit}
 
 // Traits

@@ -19,6 +19,7 @@ fn ingest_help() -> String {
   "  --relay-addr <host:port>        Upstream LunaCast MOQT QUIC UDP endpoint (required)\n" +
   "  --relay-sni <hostname>          Upstream TLS SNI hostname (default: localhost)\n" +
   "  --ca-cert <path>                Trusted CA/leaf PEM or DER cert for upstream MOQT\n" +
+  "  --quic-cc=newreno|bbr           QUIC congestion control (default: newreno)\n" +
   "  --insecure-dev-cert             Skip upstream cert verify ONLY on loopback relay\n" +
   "  --token-env <VAR>               Fallback MOQT JWT env var if stream key omits ?token=\n" +
   "  --token-file <path>             Fallback MOQT JWT file path\n" +
@@ -35,6 +36,7 @@ priv struct IngestOpts {
   mut relay_addr : String
   mut relay_sni : String
   mut ca_cert : String
+  mut quic_cc : @client.QuicCongestion
   mut insecure_dev_cert : Bool
   mut token_env : String
   mut token_file : String
@@ -78,6 +80,7 @@ fn parse_ingest_opts(args : ArrayView[String]) -> Result[IngestOpts, String] {
     relay_addr: "",
     relay_sni: "",
     ca_cert: "",
+    quic_cc: NewReno,
     insecure_dev_cert: false,
     token_env: "",
     token_file: "",
@@ -152,6 +155,14 @@ fn parse_ingest_opts(args : ArrayView[String]) -> Result[IngestOpts, String] {
           Ok(v) => o.ca_cert = v
           Err(e) => return Err(e)
         }
+      "--quic-cc" =>
+        match get_v() {
+          Ok(v) =>
+            o.quic_cc = @client.QuicCongestion::parse(v) catch {
+              _ => return Err("--quic-cc must be newreno or bbr")
+            }
+          Err(e) => return Err(e)
+        }
       "--insecure-dev-cert" =>
         o.insecure_dev_cert = match inline_v {
           Some(v) => v == "true" || v == "1"
@@ -202,6 +213,24 @@ fn parse_ingest_opts(args : ArrayView[String]) -> Result[IngestOpts, String] {
     )
   }
   Ok(o)
+}
+
+///|
+fn build_ingest_client_config(
+  o : IngestOpts,
+  trusted_certs : Array[Bytes],
+  eff_jwt : String,
+) -> @client.MoqtClientConfig {
+  @client.MoqtClientConfig::new(
+    o.relay_addr,
+    server_name=o.relay_sni,
+    trusted_cert_ders=trusted_certs,
+    quic_cc=o.quic_cc,
+    insecure_dev_cert=o.insecure_dev_cert,
+    auth_jwt=if eff_jwt.is_empty() { b"" } else { @utf8.encode(eff_jwt[:]) },
+    high_throughput=true,
+    implementation=b"lunacast-rtmp-ingest/0.2.0",
+  )
 }
 
 ///|
@@ -556,19 +585,7 @@ async fn[S : @io.Reader + @io.Writer] handle_rtmp_stream(
               @stdio.stdout.write(
                 "[rtmp-ingest] publisher ip=\{peer_ip} ns=\{pub_ns_str} token=\{token_fingerprint(eff_jwt)}\n",
               )
-              let ccfg = @client.MoqtClientConfig::new(
-                o.relay_addr,
-                server_name=o.relay_sni,
-                trusted_cert_ders=trusted_certs,
-                insecure_dev_cert=o.insecure_dev_cert,
-                auth_jwt=if eff_jwt.is_empty() {
-                  b""
-                } else {
-                  @utf8.encode(eff_jwt[:])
-                },
-                high_throughput=true,
-                implementation=b"lunacast-rtmp-ingest/0.2.0",
-              )
+              let ccfg = build_ingest_client_config(o, trusted_certs, eff_jwt)
               let cli_res : Result[@client.MoqtClient, Error] = Ok(
                 @client.MoqtClient::connect(ccfg),
               ) catch {
@@ -635,6 +652,11 @@ async fn[S : @io.Reader + @io.Writer] handle_rtmp_stream(
               vid_obj += 1UL
             }
             let props = build_video_loc_props(vf)
+            guard c.wait_publish_slot(vf.annexb_payload.length()) else {
+              raise Failure::Failure(
+                "video publisher closed or stalled awaiting stream credit",
+              )
+            }
             c.send_subgroup_object(
               1UL,
               vid_group,
@@ -655,6 +677,11 @@ async fn[S : @io.Reader + @io.Writer] handle_rtmp_stream(
             is Some(af) {
             aud_group += 1UL
             let props = build_audio_loc_props(af)
+            guard c.wait_publish_slot(af.payload.length()) else {
+              raise Failure::Failure(
+                "audio publisher closed or stalled awaiting stream credit",
+              )
+            }
             c.send_subgroup_object(2UL, aud_group, 0UL, props[:], af.payload[:])
             if af.codec != last_aud_codec || !catalog_sent {
               last_aud_codec = af.codec

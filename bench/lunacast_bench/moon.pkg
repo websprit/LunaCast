@@ -1,7 +1,10 @@
 import {
   "moonbitlang/core/bench",
+  "moonbitlang/core/json",
   "moonbitlang/core/env",
   "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/process",
   "moonbitlang/async/stdio",
   "websprit/lunacast/loc",
   "websprit/lunacast/moqt/wire",

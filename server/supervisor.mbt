@@ -193,6 +193,7 @@ fn append_worker_tail_args(
   )
   child_args.push("--max-catalog-bytes=\{cfg.max_catalog_bytes}")
   child_args.push("--admin-rate-limit-rpm=\{cfg.admin_rate_limit_rpm}")
+  child_args.push("--quic-cc=\{cfg.quic_cc.name()}")
   child_args.push(
     match cfg.server_mode {
       Sfu => "--server-mode=sfu"

@@ -2,6 +2,8 @@
 
 [English](./README.md) | 简体中文
 
+编译示例前，在仓库根目录执行 `git submodule update --init --recursive`。
+
 所有脚本均从源码构建并在内存中生成临时密钥（零命令行明文密钥）。完整的视频会议使用、多端局域网联调及 Docker / Kubernetes / `systemd` 生产部署手册请见 [`docs/meeting-guide.zh-CN.md`](../docs/meeting-guide.zh-CN.md)。
 
 | 脚本 | 场景说明 | 启动命令 |
@@ -20,12 +22,12 @@
 ```sh
 # 推送按行分隔的 JSON 事件流（AI Agent / 实时遥测）
 printf '{"role":"agent","text":"hello"}\n' | \
-  ./_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe publish \
+  ./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe publish \
     --addr 127.0.0.1:4433 --ca-cert cert.pem \
     --ns ai/agent1 --track events --framing line --media-kind data
 
 # 拉取房间缓存的 MSF Catalog 快照
-./_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe fetch \
+./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe fetch \
   --addr 127.0.0.1:4433 --ca-cert cert.pem \
   --ns lunacast/v1/room/demo --track catalog --start-group 1 --end-group 1 --framing raw
 ```

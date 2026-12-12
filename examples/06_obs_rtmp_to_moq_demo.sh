@@ -18,10 +18,10 @@ cd "$ROOT_DIR"
 moon build --target native --release \
   cmd/lunacast cmd/lunacast-cli cmd/lunacast-recorder cmd/lunacast-rtmp-ingest
 
-SRV_BIN="$ROOT_DIR/_build/native/release/build/cmd/lunacast/lunacast.exe"
-CLI_BIN="$ROOT_DIR/_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe"
-REC_BIN="$ROOT_DIR/_build/native/release/build/cmd/lunacast-recorder/lunacast-recorder.exe"
-RTMP_BIN="$ROOT_DIR/_build/native/release/build/cmd/lunacast-rtmp-ingest/lunacast-rtmp-ingest.exe"
+SRV_BIN="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
+CLI_BIN="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe"
+REC_BIN="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast-recorder/lunacast-recorder.exe"
+RTMP_BIN="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast-rtmp-ingest/lunacast-rtmp-ingest.exe"
 
 if [ "${1:-}" != "--smoke-check" ]; then
   echo "Built binaries:"

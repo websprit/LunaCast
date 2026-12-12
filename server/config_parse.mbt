@@ -191,6 +191,7 @@ pub fn parse_cli_args(
   let mut require_origin = base.require_origin
   let mut require_origin_explicit = false
   let mut high_throughput = base.high_throughput
+  let mut quic_cc = base.quic_cc
   let mut auth_jwt_secret = base.auth_jwt_secret
   let mut auth_jwt_secret_file = base.auth_jwt_secret_file
   let mut auth_jwt_ed25519_pub = base.auth_jwt_ed25519_pub
@@ -717,6 +718,11 @@ pub fn parse_cli_args(
           Some(n) if n >= 0 && n <= 100_000 => admin_rate_limit_rpm = n
           _ => return Err("--admin-rate-limit-rpm must be in 0..100000")
         }
+      "quic-cc" =>
+        quic_cc = @driver.QuicCongestion::parse(val.to_owned()) catch {
+          Failure::Failure(msg) => return Err(msg)
+          err => return Err(err.to_string())
+        }
       "server-mode" =>
         match val.to_owned().to_lower() {
           "sfu" => server_mode = Sfu
@@ -798,6 +804,7 @@ pub fn parse_cli_args(
     allowed_origins,
     require_origin,
     high_throughput,
+    quic_cc,
     auth_jwt_secret,
     auth_jwt_secret_file,
     auth_jwt_ed25519_pub,

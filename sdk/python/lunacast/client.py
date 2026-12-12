@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import struct
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -63,7 +64,7 @@ def _default_cli_binary() -> str:
         return env_bin
     repo_root = pathlib.Path(__file__).resolve().parents[3]
     for profile in ("release", "debug"):
-        cand = repo_root / "_build" / "native" / profile / "build" / "cmd" / "lunacast-cli" / "lunacast-cli.exe"
+        cand = repo_root / f"_build/native/{profile}/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe"
         if cand.is_file():
             return str(cand)
     return "lunacast-cli"
@@ -481,22 +482,23 @@ class AsyncMoqtClient:
     async def close(self) -> None:
         proc = self._proc
         self._proc = None
+        timed_out = False
         if proc:
             if proc.stdin and not proc.stdin.is_closing():
                 try:
                     jbytes = b'{"op":"close","seq":999999999}'
                     proc.stdin.write(struct.pack(">II", 4 + len(jbytes), len(jbytes)) + jbytes)
                     await asyncio.wait_for(proc.stdin.drain(), timeout=0.3)
-                    proc.stdin.close()
                 except Exception:
                     pass
+                finally:
+                    proc.stdin.close()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=1.0)
-            except Exception:
-                try:
+            except asyncio.TimeoutError:
+                timed_out = True
+                with suppress(ProcessLookupError):
                     proc.kill()
-                except Exception:
-                    pass
         if self._reader_task:
             self._reader_task.cancel()
             try:
@@ -504,3 +506,7 @@ class AsyncMoqtClient:
             except BaseException:
                 pass
             self._reader_task = None
+        if proc and timed_out:
+            # Once the stdout reader has stopped, drain both pipes and reap
+            # the killed sidecar before the caller can close its event loop.
+            await proc.communicate()

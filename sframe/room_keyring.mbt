@@ -120,7 +120,22 @@ pub fn build_frame_metadata(
   object_id : UInt64,
   is_keyframe : Bool,
 ) -> Bytes {
-  let r = str_to_utf8(room_id)
+  let prefix = frame_metadata_prefix(
+    str_to_utf8(room_id),
+    publisher_uid,
+    media_kind,
+  )
+  frame_aad(b"", prefix, group_id, object_id, is_keyframe)
+}
+
+///|
+/// The wire header and final 17 bytes change each frame. Encode the static
+/// room/publisher/kind section just once per verified stream.
+fn frame_metadata_prefix(
+  r : Bytes,
+  publisher_uid : String,
+  media_kind : String,
+) -> Bytes {
   let u = str_to_utf8(publisher_uid)
   let k = str_to_utf8(media_kind)
   let buf = Buffer(
@@ -128,25 +143,78 @@ pub fn build_frame_metadata(
       12 +
       r.length() +
       u.length() +
-      k.length() +
-      17,
+      k.length(),
   )
   buf.write_bytesview(frame_meta_magic[:])
   append_lp32_bytes(buf, r[:])
   append_lp32_bytes(buf, u[:])
   append_lp32_bytes(buf, k[:])
-  append_u64_be(buf, group_id)
-  append_u64_be(buf, object_id)
-  buf.write_byte(if is_keyframe { b'\x01' } else { b'\x00' })
   buf.to_bytes()
 }
 
 ///|
+fn frame_aad(
+  header : Bytes,
+  prefix : Bytes,
+  group_id : UInt64,
+  object_id : UInt64,
+  is_keyframe : Bool,
+) -> Bytes {
+  // Reserve exactly two u64 words and the keyframe flag after the prefix.
+  // The fresh buffer is never mutated after conversion to Bytes.
+  let pos = header.length() + prefix.length()
+  let aad = FixedArray::make(pos + 17, b'\x00')
+  aad.blit_from_bytesview(0, header[:])
+  aad.blit_from_bytesview(header.length(), prefix[:])
+  aad.unsafe_write_uint64_be(pos, group_id)
+  aad.unsafe_write_uint64_be(pos + 8, object_id)
+  aad[pos + 16] = if is_keyframe { b'\x01' } else { b'\x00' }
+  aad.unsafe_reinterpret_as_bytes()
+}
+
+///|
 priv struct VerifiedRecvStream {
-  stream_key : String
-  key : Bytes
+  media_kind : String
+  kid : UInt64
+  prefix : Bytes
+  cipher : FrameCipher
   salt : Bytes
   replay : ReplayWindow128
+}
+
+///|
+#valtype
+priv struct RoomFrame {
+  header : SFrameHeader
+  group_id : UInt64
+  object_id : UInt64
+  is_keyframe : Bool
+}
+
+///|
+fn VerifiedRecvStream::decrypt(
+  self : VerifiedRecvStream,
+  frame : RoomFrame,
+  anti_replay : Bool,
+  body : BytesView,
+) -> Bytes raise SFrameError {
+  let ctr = frame.header.ctr
+  if anti_replay && self.replay.is_duplicate_or_too_old(ctr) {
+    raise ReplayDetected(ctr)
+  }
+  let nonce = form_nonce(self.salt[:], ctr)
+  let aad = frame_aad(
+    frame.header.raw,
+    self.prefix,
+    frame.group_id,
+    frame.object_id,
+    frame.is_keyframe,
+  )
+  let pt = self.cipher.open(nonce[:], aad[:], body)
+  if anti_replay {
+    self.replay.commit_authenticated(ctr)
+  }
+  pt
 }
 
 ///|
@@ -161,14 +229,13 @@ priv struct EpochSlot {
 ///|
 fn derive_epoch_prk_from_passphrase(
   suite : CipherSuite,
-  room_id : String,
+  room_utf8 : Bytes,
   passphrase : String,
   epoch : UInt32,
 ) -> Bytes raise SFrameError {
-  if room_id.is_empty() || passphrase.is_empty() {
+  if room_utf8.is_empty() || passphrase.is_empty() {
     raise InvalidKeyUsage("room_id and passphrase must be non-empty")
   }
-  let room_utf8 = str_to_utf8(room_id)
   let pass_utf8 = str_to_utf8(passphrase)
   let salt_str = if epoch == 0U { "" } else { ":e\{epoch}" }
   let salt_tail = str_to_utf8(salt_str)
@@ -264,41 +331,27 @@ fn EpochSlot::derive_stream_base_key(
 ///|
 fn EpochSlot::try_cached_decrypt(
   self : EpochSlot,
-  suite : CipherSuite,
   anti_replay : Bool,
   publisher_uid : String,
-  stream_key : String,
-  ctr : UInt64,
-  aad : BytesView,
+  media_kind : String,
+  frame : RoomFrame,
   body : BytesView,
 ) -> Bytes? raise SFrameError {
   guard self.recv_buckets.get(publisher_uid) is Some(bucket) else {
     return None
   }
-  let mut found_idx : Int32 = -1
-  for i = 0; i < bucket.length(); i = i + 1 {
-    if bucket[i].stream_key == stream_key {
-      found_idx = i
-      break
+  // MRU first. A failed authentication never changes the eviction order.
+  for i = bucket.length() - 1; i >= 0; i = i - 1 {
+    let stream = bucket[i]
+    if stream.kid == frame.header.kid && stream.media_kind == media_kind {
+      let pt = stream.decrypt(frame, anti_replay, body)
+      if i + 1 < bucket.length() {
+        bucket.push(bucket.remove(i))
+      }
+      return Some(pt)
     }
   }
-  if found_idx < 0 {
-    return None
-  }
-  let stream = bucket[found_idx]
-  if anti_replay && stream.replay.is_duplicate_or_too_old(ctr) {
-    raise ReplayDetected(ctr)
-  }
-  let nonce = form_nonce(stream.salt[:], ctr)
-  let pt = aead_open(suite, stream.key[:], nonce[:], aad, body)
-  if anti_replay {
-    stream.replay.commit_authenticated(ctr)
-  }
-  if found_idx + 1 < bucket.length() {
-    let promoted = bucket.remove(found_idx)
-    bucket.push(promoted)
-  }
-  Some(pt)
+  None
 }
 
 ///|
@@ -309,22 +362,23 @@ fn EpochSlot::cold_decrypt_and_admit(
   anti_replay : Bool,
   publisher_uid : String,
   media_kind : String,
-  stream_key : String,
-  kid : UInt64,
-  ctr : UInt64,
-  aad : BytesView,
+  frame : RoomFrame,
   body : BytesView,
 ) -> Bytes raise SFrameError {
+  let kid = frame.header.kid
   let base_key = self.derive_stream_base_key(
     suite, room_id_utf8, publisher_uid, media_kind, kid,
   )
   let d = derive_key_salt(suite, kid, base_key[:])
-  let nonce = form_nonce(d.sframe_salt[:], ctr)
-  let pt = aead_open(suite, d.sframe_key[:], nonce[:], aad, body)
-  let replay = ReplayWindow128::new()
-  if anti_replay {
-    replay.commit_authenticated(ctr)
+  let stream : VerifiedRecvStream = {
+    media_kind,
+    kid,
+    prefix: frame_metadata_prefix(room_id_utf8, publisher_uid, media_kind),
+    cipher: FrameCipher::new(suite, d.sframe_key[:]),
+    salt: d.sframe_salt,
+    replay: ReplayWindow128::new(),
   }
+  let pt = stream.decrypt(frame, anti_replay, body)
   let bucket = match self.recv_buckets.get(publisher_uid) {
     Some(b) => b
     None => {
@@ -341,17 +395,14 @@ fn EpochSlot::cold_decrypt_and_admit(
   if bucket.length() >= max_verified_kids_per_publisher {
     ignore(bucket.remove(0))
   }
-  bucket.push({ stream_key, key: d.sframe_key, salt: d.sframe_salt, replay, })
+  bucket.push(stream)
   pt
 }
 
 ///|
 /// Per-outbound-stream RFC 9605 encryptor bound to `(room_id, publisher_uid, media_kind, kid)`.
 pub struct RoomStreamEncryptor {
-  priv suite : CipherSuite
-  priv room_id : String
-  priv publisher_uid : String
-  priv media_kind : String
+  priv prefix : Bytes
   priv kid : UInt64
   priv epoch : UInt32
   priv entry : SendKeyEntry
@@ -384,28 +435,15 @@ pub fn RoomStreamEncryptor::encrypt_frame(
   } else {
     self.entry.next_ctr = ctr + 1UL
   }
-  let meta = build_frame_metadata(
-    self.room_id,
-    self.publisher_uid,
-    self.media_kind,
-    group_id,
-    object_id,
-    is_keyframe,
-  )
-  seal_frame_with_entry(
-    self.suite,
-    self.entry,
-    self.kid,
-    ctr,
-    plaintext,
-    meta[:],
-  )
+  let hdr = encode_header(kid=self.kid, ctr~)
+  let nonce = form_nonce(self.entry.salt[:], ctr)
+  let aad = frame_aad(hdr, self.prefix, group_id, object_id, is_keyframe)
+  hdr + self.entry.cipher.seal(nonce[:], aad[:], plaintext)
 }
 
 ///|
 pub struct RoomSFrameKeyring {
   priv suite : CipherSuite
-  priv room_id : String
   priv room_id_utf8 : Bytes
   priv anti_replay : Bool
   priv mut active : EpochSlot
@@ -423,13 +461,13 @@ pub fn RoomSFrameKeyring::from_passphrase(
   anti_replay~ : Bool = true,
   epoch~ : UInt32 = 0U,
 ) -> RoomSFrameKeyring raise SFrameError {
+  let room_id_utf8 = str_to_utf8(room_id)
   let prk_bytes = derive_epoch_prk_from_passphrase(
-    suite, room_id, passphrase, epoch,
+    suite, room_id_utf8, passphrase, epoch,
   )
   {
     suite,
-    room_id,
-    room_id_utf8: str_to_utf8(room_id),
+    room_id_utf8,
     anti_replay,
     active: EpochSlot::new(suite, epoch, prk_bytes),
     prev: None,
@@ -457,7 +495,6 @@ pub fn RoomSFrameKeyring::from_raw_secret(
   let prk_bytes = @hkdf.extract(raw_secret, suite_hasher(suite)).bytes()
   {
     suite,
-    room_id,
     room_id_utf8: str_to_utf8(room_id),
     anti_replay,
     active: EpochSlot::new(suite, epoch, prk_bytes),
@@ -564,7 +601,7 @@ pub fn RoomSFrameKeyring::rotate_passphrase(
   let next_epoch = self.active.epoch + 1U
   let next_prk = derive_epoch_prk_from_passphrase(
     self.suite,
-    self.room_id,
+    self.room_id_utf8,
     new_passphrase,
     next_epoch,
   )
@@ -632,14 +669,11 @@ pub fn RoomSFrameKeyring::create_stream_encryptor(
   let base_key = self.derive_stream_base_key(publisher_uid, media_kind, kid)
   let d = derive_key_salt(self.suite, kid, base_key[:])
   {
-    suite: self.suite,
-    room_id: self.room_id,
-    publisher_uid,
-    media_kind,
+    prefix: frame_metadata_prefix(self.room_id_utf8, publisher_uid, media_kind),
     kid,
     epoch: self.active.epoch,
     entry: {
-      key: d.sframe_key,
+      cipher: FrameCipher::new(self.suite, d.sframe_key[:]),
       salt: d.sframe_salt,
       next_ctr: 0UL,
       exhausted: false,
@@ -667,27 +701,16 @@ pub fn RoomSFrameKeyring::decrypt_frame(
   }
 
   let (hdr, hdr_len) = decode_header(wire_bytes, strict_canonical=true)
-  let stream_key = "\{media_kind}#\{hdr.kid}"
-  let meta = build_frame_metadata(
-    self.room_id,
-    publisher_uid,
-    media_kind,
-    group_id,
-    object_id,
-    is_keyframe,
-  )
-  let aad = concat_header_and_metadata(hdr.raw[:], meta[:])
+  let frame : RoomFrame = { header: hdr, group_id, object_id, is_keyframe, }
   let body = wire_bytes[hdr_len:]
 
   // 1. Hot path: active epoch verified bucket.
   match
     self.active.try_cached_decrypt(
-      self.suite,
       self.anti_replay,
       publisher_uid,
-      stream_key,
-      hdr.ctr,
-      aad[:],
+      media_kind,
+      frame,
       body,
     ) {
     Some(pt) => return pt
@@ -698,12 +721,10 @@ pub fn RoomSFrameKeyring::decrypt_frame(
   if self.prev is Some((prev_slot, _)) {
     match
       prev_slot.try_cached_decrypt(
-        self.suite,
         self.anti_replay,
         publisher_uid,
-        stream_key,
-        hdr.ctr,
-        aad[:],
+        media_kind,
+        frame,
         body,
       ) {
       Some(pt) => return pt
@@ -719,10 +740,7 @@ pub fn RoomSFrameKeyring::decrypt_frame(
       self.anti_replay,
       publisher_uid,
       media_kind,
-      stream_key,
-      hdr.kid,
-      hdr.ctr,
-      aad[:],
+      frame,
       body,
     ),
   ) catch {
@@ -739,10 +757,7 @@ pub fn RoomSFrameKeyring::decrypt_frame(
             self.anti_replay,
             publisher_uid,
             media_kind,
-            stream_key,
-            hdr.kid,
-            hdr.ctr,
-            aad[:],
+            frame,
             body,
           )
         None => raise err

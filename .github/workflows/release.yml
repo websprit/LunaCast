@@ -38,6 +38,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          submodules: true
 
       - name: Validate and resolve release tag
         id: meta
@@ -77,10 +79,10 @@ jobs:
         run: |
           STAGE="dist/lunacast-${TAG}-${TARGET}"
           mkdir -p "${STAGE}/bin" "${STAGE}/web" "${STAGE}/examples"
-          cp _build/native/release/build/cmd/lunacast/lunacast.exe "${STAGE}/bin/lunacast"
-          cp _build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe "${STAGE}/bin/lunacast-cli"
-          cp _build/native/release/build/cmd/lunacast-recorder/lunacast-recorder.exe "${STAGE}/bin/lunacast-recorder"
-          cp _build/native/release/build/cmd/lunacast-rtmp-ingest/lunacast-rtmp-ingest.exe "${STAGE}/bin/lunacast-rtmp-ingest"
+          BIN_ROOT=_build/native/release/build/websprit/lunacast/cmd
+          for bin in lunacast lunacast-cli lunacast-recorder lunacast-rtmp-ingest; do
+            cp "${BIN_ROOT}/${bin}/${bin}.exe" "${STAGE}/bin/${bin}"
+          done
           chmod 0755 "${STAGE}/bin/lunacast" "${STAGE}/bin/lunacast-cli" "${STAGE}/bin/lunacast-recorder" "${STAGE}/bin/lunacast-rtmp-ingest"
           # Smoke check built executables
           "${STAGE}/bin/lunacast" --help >/dev/null

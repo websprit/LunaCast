@@ -51,7 +51,7 @@ elif [[ -z "${IMQUIC_SINGLE_HOST:-}" || -z "${IMQUIC_MULTI_HOST:-}" ]]; then
   echo "Set both IMQUIC_SINGLE_HOST and IMQUIC_MULTI_HOST for existing relays on UDP 4433" >&2
   exit 1
 fi
-LUNACAST_BIN="$ROOT_DIR/_build/native/release/build/cmd/lunacast/lunacast.exe"
+LUNACAST_BIN="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
 
 pick_free_ports() {
   python3 - <<'PY'

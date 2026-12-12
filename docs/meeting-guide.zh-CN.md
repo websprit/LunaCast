@@ -42,6 +42,7 @@ LunaCast 会议系统由纯 MoonBit 多进程 SFU 服务端（`cmd/lunacast`）�
 ## 2. 环境要求与浏览器兼容性
 
 ### 本地构建与运行依赖
+- 源码和 Docker 构建前，在仓库中执行 `git submodule update --init --recursive`。工作区从 `vendor/moonquic` 加载依赖。
 - **MoonBit 工具链**（`moon`）：用于编译 `cmd/lunacast`（Native）和 `wasm_sdk`（`wasm-gc`）。
 - **Python 3.10+**（仅标准库）：运行开发门户 `examples/meeting_dev_server.py`。
 - **OpenSSL**（macOS / Linux 自带）：自动生成局域网 IP SAN 自签名 HTTPS 证书；可选安装 **`mkcert`** 获得本机受信任证书。
@@ -69,7 +70,7 @@ LunaCast 会议系统由纯 MoonBit 多进程 SFU 服务端（`cmd/lunacast`）�
 ```
 
 脚本会自动完成：
-1. 构建 `web/lunacast_wasm.wasm` 与 Native Release 二进制 `_build/native/release/build/cmd/lunacast/lunacast.exe`。
+1. 构建 `web/lunacast_wasm.wasm` 与 Native Release 二进制 `_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe`。
 2. 在内存中生成临时密钥（绝不通过 CLI 明文传参），启动 `lunacast` 监听 `0.0.0.0:4433/udp`（QUIC/WebTransport），并将 `admin-http` 严格绑定在 `127.0.0.1:8080`。
 3. 启动 `examples/meeting_dev_server.py` 监听 `0.0.0.0:8090`（HTTPS），自动选用 `mkcert` 或自动生成覆盖 `127.0.0.1`、`localhost` 与所有本机局域网 IP 的 SAN 自签名证书。
 
@@ -129,6 +130,12 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 # 完整双端无头 Chrome E2E（WT <-> WSS 音视频、1080p 屏幕共享、退房重进、TLS 零停机热重载）
 ./examples/04_browser_meeting_demo.sh --e2e
 ```
+
+### 3.6 弱网下的音视频
+
+摄像头每编码 12 帧至少发送一幅独立画面。按 24 fps 计算，不含网络延迟的恢复间隔约为半秒。接收端按轨道限制乱序缓存。通过认证的迟到视频帧可以修复参考链，不绘制到画布。音频输出会等待上一次会议完成资源释放。
+
+`./scripts/verify_local_k8s.sh` 使用 Google Chrome 进行双向加密通话。在 8% 和 10% 丢包下分别检查两个方向各 15 秒，每个方向平均每秒至少有 25 块 PCM 入队、10 帧视频绘制到画布，任何一次间隔均须短于一秒。音频指标测到浏览器将 PCM 交给工作线程或调度音频缓冲区为止，无法确认扬声器是否实际发声。
 
 ---
 
@@ -281,7 +288,7 @@ sudo sysctl --system
 
 # 2. 创建系统用户并安装二进制、环境变量文件与 systemd 服务单元
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin lunacast
-sudo install -m 0755 _build/native/release/build/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
+sudo install -m 0755 _build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
 sudo install -d -m 0750 -o root -g lunacast /etc/lunacast /etc/lunacast/secrets
 sudo cp deploy/systemd/lunacast.env.example /etc/lunacast/lunacast.env
 sudo chmod 0600 /etc/lunacast/lunacast.env   # 填入 LUNACAST_* 密钥路径/变量

@@ -42,6 +42,7 @@ Key capabilities:
 ## 2. Prerequisites & Browser Matrix
 
 ### Build & Local Run Requirements
+- Run `git submodule update --init --recursive` in the checkout before building from source or with Docker. The workspace loads `vendor/moonquic`.
 - **MoonBit toolchain** (`moon`) for building `cmd/lunacast` (Native) and `wasm_sdk` (`wasm-gc`).
 - **Python 3.10+** (standard library only) for `examples/meeting_dev_server.py`.
 - **OpenSSL** (bundled on macOS/Linux) for automatic LAN self-signed TLS certificates; optional **`mkcert`** for locally trusted certificates.
@@ -69,7 +70,7 @@ From the repository root:
 ```
 
 What this script does automatically:
-1. Builds `web/lunacast_wasm.wasm` and the release native binary `_build/native/release/build/cmd/lunacast/lunacast.exe`.
+1. Builds `web/lunacast_wasm.wasm` and the release native binary `_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe`.
 2. Generates ephemeral secrets in memory (no plaintext secrets on CLI) and starts `lunacast` listening on `0.0.0.0:4433/udp` (QUIC/WebTransport) with `admin-http` strictly bound to `127.0.0.1:8080`.
 3. Starts `examples/meeting_dev_server.py` over HTTPS on `0.0.0.0:8090` using `mkcert` (if installed) or an auto-generated OpenSSL SAN certificate covering `127.0.0.1`, `localhost`, and all detected LAN IPs.
 
@@ -129,6 +130,12 @@ The two password fields on the lobby form serve completely different roles and m
 # Full 2-party Headless Chrome E2E (WT <-> WSS AV, 1080p screen share, leave/rejoin, TLS hot-reload)
 ./examples/04_browser_meeting_demo.sh --e2e
 ```
+
+### 3.6 Weak-network audio and video
+
+Camera encoders send an independent picture at least every 12 encoded frames. This limits the recovery interval to about half a second at 24 fps before network delays. Reordering is bounded per track. A late authenticated video frame can repair dependencies without reaching the canvas. Audio output starts after the previous meeting finishes releasing its resources.
+
+`./scripts/verify_local_k8s.sh` runs bidirectional encrypted calls in Google Chrome. For 8% and 10% loss it checks both directions over 15 seconds. Each direction must enqueue at least 25 PCM blocks per second and draw at least 10 video frames per second on average, with no gap reaching one second. Queuing measures the browser audio path up to the worklet or scheduled buffer. It cannot confirm sound from a speaker.
 
 ---
 
@@ -281,7 +288,7 @@ sudo sysctl --system
 
 # 2. Create service user and install binary, env file, and systemd unit
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin lunacast
-sudo install -m 0755 _build/native/release/build/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
+sudo install -m 0755 _build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
 sudo install -d -m 0750 -o root -g lunacast /etc/lunacast /etc/lunacast/secrets
 sudo cp deploy/systemd/lunacast.env.example /etc/lunacast/lunacast.env
 sudo chmod 0600 /etc/lunacast/lunacast.env   # Fill in LUNACAST_* secret files/vars

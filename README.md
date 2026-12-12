@@ -35,6 +35,17 @@ English | [简体中文](./README.zh-CN.md)
 
 ## Quick Start
 
+Source builds use the [websprit MoonQUIC fork](https://github.com/websprit/moonquic) pinned by the `vendor/moonquic` Git submodule. Clone with `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`. In an existing checkout, run the following after pulling changes, including before a Docker build.
+
+```sh
+git submodule update --init --recursive
+python3 scripts/check_package_boundaries.py
+```
+
+Run MoonBit commands from the repository root so `moon.work` selects the fork. The fork includes the PTO and BBR fixes and keeps NewReno as the default. A dependency on the published module in a different workspace does not inherit this override.
+
+Native senders default to NewReno. Select `--quic-cc=bbr` independently for `lunacast`, `lunacast-cli`, `lunacast-recorder` or `lunacast-rtmp-ingest`. The server setting applies to its public QUIC listener and workers. Browser uplinks and the internal mTLS mesh choose their controllers separately. For a local development server, run `lunacast-cli probe --addr localhost:4433 --insecure-dev-cert --quic-cc=bbr --json` to check the client's actual `quic_cc` value.
+
 ### 1. Run Runnable End-to-End Examples
 
 ```sh
@@ -65,7 +76,7 @@ Secrets are passed strictly via environment variables or `--*-file` mounts (plai
 
 ```sh
 moon build --target native --release cmd/lunacast
-LUNACAST=./_build/native/release/build/cmd/lunacast/lunacast.exe
+LUNACAST=./_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe
 
 # Mint an Ed25519 (EdDSA) room JWT so media workers hold ONLY the 32-byte public key (zero signing secret on workers)
 export LUNACAST_AUTH_ED25519_SEED_HEX="$(openssl rand -hex 32)"
@@ -166,7 +177,7 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 
 ```sh
 moon build --target native --release cmd/lunacast-cli
-CLI=./_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe
+CLI=./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe
 
 # 1. Probe QUIC handshake & MOQT SETUP latency
 "$CLI" probe --addr 127.0.0.1:4433 --ca-cert cert.pem --json

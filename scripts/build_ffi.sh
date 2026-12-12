@@ -14,8 +14,8 @@ OUT_DIR="$ROOT_DIR/_build/ffi"
 mkdir -p "$OUT_DIR/include"
 cp "$ROOT_DIR/ffi/include/lunacast.h" "$OUT_DIR/include/lunacast.h"
 
-RAW_ARCHIVE="$ROOT_DIR/_build/native/release/build/ffi/ffi.a"
-FFI_GEN_C="$ROOT_DIR/_build/native/release/build/ffi/ffi.c"
+RAW_ARCHIVE="$ROOT_DIR/_build/native/release/build/websprit/lunacast/ffi/ffi.a"
+FFI_GEN_C="$ROOT_DIR/_build/native/release/build/websprit/lunacast/ffi/ffi.c"
 MOON_HOME_DIR="${MOON_HOME:-$HOME/.moon}"
 
 cp "$RAW_ARCHIVE" "$OUT_DIR/liblunacast_core.a"

@@ -13,7 +13,7 @@ cd "$ROOT_DIR"
 
 echo "=== [Example 01] Building cmd/lunacast (release) ==="
 moon build --target native --release cmd/lunacast
-LUNACAST="$ROOT_DIR/_build/native/release/build/cmd/lunacast/lunacast.exe"
+LUNACAST="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
 
 # Generate ephemeral cryptographic secrets in memory (never passed on CLI argv).
 CLUSTER_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"

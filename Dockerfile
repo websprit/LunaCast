@@ -9,7 +9,8 @@ RUN curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
 ENV PATH="/root/.moon/bin:${PATH}"
 
 WORKDIR /src
-COPY moon.mod ./
+COPY moon.mod moon.work ./
+COPY vendor/moonquic/moon.mod ./vendor/moonquic/
 RUN moon update
 
 FROM toolchain AS builder
@@ -27,7 +28,7 @@ COPY . .
 RUN moon build --release --target native -j 6 \
     cmd/lunacast cmd/lunacast-cli cmd/lunacast-recorder cmd/lunacast-rtmp-ingest \
     bench/wt_echo bench/lunacast_bench bench/udp_netem_proxy bench/phase4_relay_bench \
-    && for bin in _build/native/release/build/*/*/*.exe; do \
+    && for bin in _build/native/release/build/websprit/lunacast/*/*/*.exe; do \
          ln -s "/src/$bin" "/usr/local/bin/$(basename "$bin" .exe)"; \
        done \
     && test -x /usr/local/bin/lunacast && test -x /usr/local/bin/lunacast_bench
@@ -40,7 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && groupadd -g 10001 lunacast \
     && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin lunacast
 
-COPY --from=builder /src/_build/native/release/build/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
+COPY --from=builder /src/_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
 RUN chmod 0755 /usr/local/bin/lunacast
 
 USER 10001:10001

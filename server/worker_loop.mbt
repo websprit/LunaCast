@@ -329,6 +329,7 @@ pub async fn WorkerRuntime::run(
     @driver.run_quic_udp_server(
       quic_cfg,
       self.cert,
+      congestion=self.cfg.quic_cc,
       on_socket_bound=(udp_fd, _baddr) => {
         if !self.cfg.ebpf_sock_name.is_empty() {
           match

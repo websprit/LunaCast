@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          submodules: true
 
       - name: Install Linux eBPF build dependencies
         if: runner.os == 'Linux'
@@ -50,7 +52,7 @@ jobs:
           python3 -c '
           import glob
           bad = [(sum(1 for _ in open(p, "rb")), p) for p in glob.glob("**/*.mbt", recursive=True)
-                 if not p.startswith((".mooncakes/", "_build/", "target/")) and not p.endswith(("_test.mbt", "_wbtest.mbt"))
+                 if not p.startswith((".mooncakes/", "_build/", "target/", "vendor/moonquic/")) and not p.endswith(("_test.mbt", "_wbtest.mbt"))
                  and sum(1 for _ in open(p, "rb")) > 1000]
           assert not bad, f"Production .mbt files > 1000 lines: {bad}"
           '
@@ -75,6 +77,8 @@ jobs:
           moon test --target native -j 2
           moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
           node scripts/test_sframe_webcrypto.mjs
+          node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs
+          python3 scripts/test_chrome_netem.py
           ./scripts/test_cli_e2e.sh
           ./scripts/build_ffi.sh
           python3 sdk/python/tests/test_python_sdk.py -v
@@ -108,6 +112,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          submodules: true
 
       - name: Install MoonBit toolchain
         shell: pwsh

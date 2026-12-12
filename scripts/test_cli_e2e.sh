@@ -8,8 +8,8 @@ cd "$(dirname "$0")/.."
 
 echo "=== LunaCast CLI End-to-End Smoke Verification ==="
 moon build --release --target native cmd/lunacast cmd/lunacast-cli
-LUNACAST="_build/native/release/build/cmd/lunacast/lunacast.exe"
-CLI="_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe"
+LUNACAST="_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
+CLI="_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe"
 
 TMPD="$(mktemp -d)"
 SRV_PID=""
@@ -53,15 +53,19 @@ QUIC_ADDR="$(echo "$READY_LINE" | sed -E 's/.*listen=([^ ]+).*/\1/')"
 QUIC_PORT="${QUIC_ADDR##*:}"
 echo "[1/4] Relay ready on ${QUIC_ADDR}"
 
-# 1. `probe --json` using DNS hostname `localhost:${QUIC_PORT}`
+# 1. Check each connected sender's controller after a real QUIC + MOQT handshake.
 PROBE_OUT="$("$CLI" probe --addr "localhost:${QUIC_PORT}" --insecure-dev-cert --json)"
+BBR_OUT="$("$CLI" probe --addr "localhost:${QUIC_PORT}" --insecure-dev-cert --quic-cc=bbr --json)"
 echo "      probe: ${PROBE_OUT}"
-python3 - "$PROBE_OUT" <<'PY'
+echo "      probe: ${BBR_OUT}"
+python3 - "$PROBE_OUT" "$BBR_OUT" <<'PY'
 import json, sys
-j = json.loads(sys.argv[1])
-assert j["ok"] is True, j
-assert j["quic_handshake_ms"] >= 0 and j["moqt_setup_ms"] >= 0, j
-assert len(j["implementation"]) > 0, j
+for expected, raw in [("newreno", sys.argv[1]), ("bbr", sys.argv[2])]:
+    j = json.loads(raw)
+    assert j["ok"] is True, j
+    assert j["quic_cc"] == expected, j
+    assert j["quic_handshake_ms"] >= 0 and j["moqt_setup_ms"] >= 0, j
+    assert len(j["implementation"]) > 0, j
 PY
 
 # 2. Plaintext `publish` -> `subscribe` (Len32 binary frames) SHA-256 bit-exact match

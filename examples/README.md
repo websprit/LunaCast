@@ -2,6 +2,8 @@
 
 English | [简体中文](./README.zh-CN.md)
 
+Run `git submodule update --init --recursive` at the repository root before building the examples.
+
 All scripts build from source and allocate ephemeral secrets in memory (zero plaintext CLI secrets). For the full video meeting usage and production deployment guide, see [`docs/meeting-guide.md`](../docs/meeting-guide.md).
 
 | Script | Scenario | Command |
@@ -20,12 +22,12 @@ Run `./scripts/test_cli_e2e.sh` for automated SHA-256 verification of plaintext,
 ```sh
 # Publish newline-delimited JSON events (AI Agent / telemetry stream)
 printf '{"role":"agent","text":"hello"}\n' | \
-  ./_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe publish \
+  ./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe publish \
     --addr 127.0.0.1:4433 --ca-cert cert.pem \
     --ns ai/agent1 --track events --framing line --media-kind data
 
 # Fetch cached room MSF catalog snapshot
-./_build/native/release/build/cmd/lunacast-cli/lunacast-cli.exe fetch \
+./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe fetch \
   --addr 127.0.0.1:4433 --ca-cert cert.pem \
   --ns lunacast/v1/room/demo --track catalog --start-group 1 --end-group 1 --framing raw
 ```

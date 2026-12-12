@@ -854,6 +854,7 @@ fn WorkerRuntime::tick_sfu_controllers(
         tick_cache,
         now_us,
         act => self.apply_peer_switch_action(pc, act, now_us, ctx=Some(ctx)),
+        probe_idle_base=sess.sender.congestion is Bbr,
       ) {
       self.sync_peer_switcher_watches(pc)
     }

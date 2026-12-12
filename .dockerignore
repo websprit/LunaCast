@@ -1,4 +1,7 @@
 .git
+vendor/moonquic/.git
+vendor/moonquic/.mooncakes
+vendor/moonquic/_build
 .github
 _build
 .mooncakes

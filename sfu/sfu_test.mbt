@@ -849,3 +849,66 @@ test "Stage 7 compliance: sync_recorder_catalog_marker publishes and clears reco
   }
   assert_eq(off_cat.tracks().length(), 0)
 }
+
+///|
+test "idle single-track probe cannot exceed flow, recovery or authorization limits" {
+  let track = mk_tr([b"room", b"stage7", b"alice"], b"video-720p")
+  let base : @sfu.SimulcastLayer = {
+    layer_id: "base",
+    track,
+    bitrate_bps: 150_000L,
+    max_tid: b'\x00',
+  }
+  let demand : @sfu.VideoTrackDemand = {
+    alt_group: "alice",
+    participant_id: "alice",
+    is_active_speaker: false,
+    is_screen_share: false,
+    ui_priority: 0,
+    layers: [
+      base,
+      { ..base, layer_id: "full", bitrate_bps: 1_200_000L, max_tid: b'\x07', },
+    ],
+  }
+  // Measured after a sparse catalog and one small video frame.
+  let idle = @sfu.TransportCongestion::unconstrained(111_995L)
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  assert_eq(bwe.allocate(idle, 0L, [demand], 100UL)[0].layer_index, -1)
+  assert_eq(bwe.last_budget_bps(), 95_195L)
+  assert_eq(
+    bwe.allocate(idle, 0L, [demand], 200UL, probe_idle_base=true)[0].layer_index,
+    0,
+  )
+  assert_eq(bwe.last_budget_bps(), 150_000L)
+  let probe = fn(
+    c : @sfu.TransportCongestion,
+    audio : Int64,
+    videos : Array[@sfu.VideoTrackDemand],
+  ) {
+    @sfu.PeerBandwidthAllocator::new().allocate(
+      c,
+      audio,
+      videos,
+      100UL,
+      probe_idle_base=true,
+    )[0].layer_index
+  }
+  assert_eq(probe({ ..idle, jwt_rate_cap_bps: 150_000L, }, 0L, [demand]), 0)
+  for
+    c in [
+      { ..idle, jwt_rate_cap_bps: 149_999L, },
+      { ..idle, in_flight_bytes: 1L, },
+      { ..idle, pto_count: 1, },
+      { ..idle, cwnd_bytes: 1200L, rtt_ms: 100L, },
+    ] {
+    assert_eq(probe(c, 0L, [demand]), -1)
+  }
+  assert_eq(probe(idle, 64_000L, [demand]), -1)
+  assert_eq(probe(idle, 0L, [demand, { ..demand, alt_group: "other", }]), -1)
+  let other = mk_tr([b"room", b"stage7", b"alice"], b"video-1080p")
+  let alternatives = {
+    ..demand,
+    layers: [base, { ..base, track: other, bitrate_bps: 500_000L, }],
+  }
+  assert_eq(probe(idle, 0L, [alternatives]), -1)
+}

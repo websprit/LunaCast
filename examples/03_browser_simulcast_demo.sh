@@ -32,7 +32,7 @@ fi
 
 ./scripts/build_web_wasm.sh
 moon build --target native --release cmd/lunacast
-LUNACAST="$ROOT_DIR/_build/native/release/build/cmd/lunacast/lunacast.exe"
+LUNACAST="$ROOT_DIR/_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
 
 CLUSTER_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 CERT_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"

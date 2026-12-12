@@ -28,6 +28,7 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import secrets
 import shutil
@@ -348,7 +349,368 @@ def verify_group_call(cdp: HttpsAwareCdpSession, web_port: int, access_code: str
         eval_await(cdp, sid, "window.__lunacastMeeting.leave()")
 
 
-def main(*, signing_seed: str | None = None) -> int:
+NETEM_TAIL_MS = 1000
+
+
+class NetemProgressError(RuntimeError):
+    """Carry valid measurements from a call that fell below the output thresholds."""
+
+    def __init__(self, errors, measurements):
+        super().__init__(", ".join(errors))
+        self.measurements = measurements
+
+
+def netem_measurements(tx: dict, rx: dict, start_ms: float, end_ms: float,
+                       *, sample_seconds: int = 5, require_output: bool = False) -> dict:
+    """Match a single sender's LOC timestamps to the other tab's WebCodecs outputs.
+
+    Both pages use the same Chrome clock via performance.timeOrigin + now().
+    Decode skew compares source timestamps at nearby audio and video decoder
+    callbacks. Neither measurement includes audio-device or display buffering.
+    Legacy counts and delays cover events inside the live sample. Matched
+    counts follow just the sample's publications through a fixed drain period.
+    """
+    def percentile(values, pct):
+        if not values:
+            return None
+        return round(sorted(values)[math.ceil(len(values) * pct / 100) - 1], 2)
+
+    result = {"opus_output_pts_drift_max_ms": round(rx["opusDriftUs"] / 1000, 2)}
+    if rx["invalidOpusOutput"]:
+        raise RuntimeError("Expected a 20 ms decoded Opus frame per submitted packet")
+    errors, outputs = [], {}
+    # Keep the original five-second thresholds and scale them for longer calls.
+    for kind, minimum_fps in (("audio", 25), ("video", 10)):
+        sent = dict(tx["sent"][kind])
+        received = dict(rx["received"][kind])
+        if len(sent) != len(tx["sent"][kind]) or len(received) != len(rx["received"][kind]):
+            raise RuntimeError(f"Ambiguous {kind} timestamps in the netem call")
+        frames = [(pts, at) for pts, at in rx["decoded"][kind] if start_ms <= at <= end_ms]
+        span = frames[-1][1] - frames[0][1] if frames else 0
+        if len(frames) < minimum_fps * sample_seconds or span < 600 * sample_seconds:
+            errors.append(f"Insufficient {kind} decoding progress under impairment: {len(frames)}")
+        publications = sorted(pts for pts, at in sent.items() if start_ms <= at <= end_ms)
+        if not publications:
+            errors.append(f"No {kind} publications in sample")
+        arrived = sum(start_ms <= at <= end_ms for at in received.values())
+
+        def continuity(events, upstream, name):
+            if len(dict(events)) != len(events):
+                raise RuntimeError(f"Duplicate {kind} {name} output")
+            matched, callbacks = {}, []
+            for pts, at in events:
+                if not start_ms <= at <= end_ms + NETEM_TAIL_MS:
+                    continue
+                # CDP takes separate tab snapshots. Ignore new publications
+                # made while waiting for the last frames of the sample.
+                if at > end_ms and not start_ms <= sent.get(pts, -1) <= end_ms:
+                    continue
+                if pts not in sent or not sent[pts] <= upstream.get(pts, -1) <= at:
+                    raise RuntimeError(f"Unmatched or noncausal {kind} timestamp in {name}: {pts}")
+                if at <= end_ms:
+                    callbacks.append(at)
+                if sent[pts] >= start_ms:
+                    matched[pts] = at - sent[pts]
+            # Count missing frames in source order. Measure stalls in callback
+            # order, including silence at either end of the live sample.
+            consecutive = longest = 0
+            for pts in publications:
+                consecutive = 0 if pts in matched else consecutive + 1
+                longest = max(longest, consecutive)
+            times = [start_ms, *callbacks, end_ms]
+            gaps = [b - a for a, b in zip(times, times[1:])]
+            if require_output and name != "decode":
+                # Neither callbacks for earlier publications nor draining
+                # the last publications can mask inadequate live progress.
+                minimum = minimum_fps * sample_seconds
+                if min(len(callbacks), len(matched)) < minimum or max(gaps) >= 1000:
+                    errors.append(
+                        f"Insufficient {kind} output: {len(callbacks)} live, {len(matched)} matched, "
+                        f"minimum {minimum}, longest gap {max(gaps):.2f} ms"
+                    )
+            count_key = {"draw": "matched_drawn", "queue": "matched_queued", "decode": "matched_decoded"}[name]
+            return {
+                f"{name}_callbacks": len(callbacks),
+                count_key: len(matched),
+                f"matched_{name}_pct": round(100 * len(matched) / len(publications), 2) if publications else None,
+                f"matched_publish_to_{name}_p99_ms": percentile(matched.values(), 99),
+                f"matched_publish_to_{name}_max_ms": round(max(matched.values()), 2) if matched else None,
+                "max_consecutive_missed": longest,
+                f"{name}_gap_p99_ms": percentile(gaps, 99),
+                f"{name}_gap_max_ms": round(max(gaps), 2),
+                f"{name}_stalls_200ms": sum(gap >= 200 for gap in gaps),
+                f"{name}_stalls_1s": sum(gap >= 1000 for gap in gaps),
+            }
+
+        decoded = rx["decoded"][kind]
+        measured = continuity(decoded, received, "decode")
+        delays = [at - sent[pts] for pts, at in frames]
+        delivery = [received[pts] - sent[pts] for pts, _ in frames]
+        result[kind] = {
+            "published": len(publications), "received": arrived, "decoded": len(frames),
+            "drop_late": sum(start_ms <= at <= end_ms for at in rx["dropLate"][kind]),
+            "publish_to_receive_p50_ms": percentile(delivery, 50),
+            "publish_to_receive_p99_ms": percentile(delivery, 99),
+            "publish_to_decode_p50_ms": percentile(delays, 50),
+            "publish_to_decode_p99_ms": percentile(delays, 99),
+            **measured,
+            "output": continuity(rx["output"][kind], dict(decoded), "draw" if kind == "video" else "queue"),
+        }
+        if "sizes" in tx:
+            payload_bytes = sum(n for n, at in tx["sizes"][kind] if start_ms <= at <= end_ms)
+            result[kind]["published_payload_kbps"] = round(payload_bytes * 8 / (end_ms - start_ms), 1)
+        outputs[kind] = frames
+    skew = []
+    if outputs["audio"]:
+        for pts, at in outputs["video"]:
+            nearest_audio = min(outputs["audio"], key=lambda sample: abs(sample[1] - at))
+            skew.append(abs(nearest_audio[0] - pts) / 1000)
+    result["decode_av_skew_p95_ms"] = percentile(skew, 95)
+    result["keyframes"] = {
+        key: sum(start_ms <= at <= end_ms for at in rx["keyframes"][key])
+        for key in ("received", "late", "decoded")
+    }
+    if "playback" in rx:
+        # Include join-time lifecycle calls to diagnose a suspended context.
+        # Only decoder callbacks and queue admissions use the live window.
+        playback = rx["playback"]
+        states = {}
+        for at, state in playback["callbacks"]:
+            if start_ms <= at <= end_ms:
+                states[state] = states.get(state, 0) + 1
+        result["audio_context"] = {
+            "resume_calls_total": playback["resumes"],
+            "suspend_calls_total": playback["suspends"],
+            "callbacks_by_state": states,
+            "worklet_posts": sum(start_ms <= at <= end_ms for at in playback["worklet"]),
+            "buffer_starts": sum(start_ms <= at <= end_ms for at in playback["fallback"]),
+        }
+    if errors:
+        raise NetemProgressError(errors, result)
+    return result
+
+
+def netem_diagnostics(probe: dict, start_ms: float, end_ms: float) -> dict:
+    """Summarize a single tab's local submissions and remote playback without logging raw events."""
+    def count(times):
+        return sum(start_ms <= at <= end_ms for at in times)
+
+    stats = {}
+    for kind in ("audio", "video"):
+        outputs = [at for _, at in probe["decoded"][kind] if start_ms <= at <= end_ms]
+        stats[kind] = {
+            "submitted": count(at for _, at in probe["sent"][kind]),
+            "received": count(at for _, at in probe["received"][kind]),
+            "drop_late": count(probe["dropLate"][kind]),
+            "decoder_inputs": count(probe["decoderInputs"][kind]),
+            "decoded": len(outputs),
+            "decode_span_ms": round(outputs[-1] - outputs[0], 2) if outputs else 0,
+        }
+    stats["keyframes"] = {key: count(probe["keyframes"][key])
+                          for key in ("submitted", "received", "late", "decoded")}
+    return stats
+
+
+def report_netem_call(users, probes, start_ms, end_ms, sample_seconds, failures=(), *, require_output=False):
+    """Always process both receive directions. Invalid probes cannot supply matched latencies."""
+    report, errors = {}, list(failures)
+    for i, uid in enumerate(users):
+        try:
+            report[uid] = netem_measurements(probes[1-i], probes[i], start_ms, end_ms,
+                                             sample_seconds=sample_seconds, require_output=require_output)
+        except NetemProgressError as exc:
+            report[uid] = exc.measurements
+            errors.append(f"{uid}: {exc}")
+        except RuntimeError as exc:
+            errors.append(f"{uid}: {exc}")
+    timing = {"sample_ms": round(end_ms - start_ms), "tail_ms": NETEM_TAIL_MS, "require_output": require_output}
+    if errors:
+        diagnostics = {uid: netem_diagnostics(probe, start_ms, end_ms)
+                       for uid, probe in zip(users, probes)}
+        print("CHROME_NETEM_SFRAME_FAILED", json.dumps({
+            **timing, **diagnostics, "measurements": report, "errors": errors,
+        }), file=sys.stderr)
+        raise RuntimeError(" / ".join(errors))
+    print("CHROME_NETEM_SFRAME_OK", json.dumps({**timing, **report}))
+
+
+def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, require_output=False):
+    """Exercise two real WebTransport connections over an impaired UDP proxy."""
+    users = ["sender1", "sender2"]
+    sessions = []
+    passphrase = secrets.token_hex(12)
+    for uid in users:
+        sid = create_page_session(cdp, f"https://127.0.0.1:{web_port}/meeting.html?room=netem&uid={uid}")
+        sessions.append(sid)
+        wait_meeting_ready(cdp, sid)
+        # One camera layer prevents two renditions sharing a capture timestamp.
+        options = dict(room="netem", uid=uid, mode="wt", videoMode="single720",
+                       accessCode=access_code, e2eeKey=passphrase)
+        eval_await(cdp, sid, """
+            (async (opts) => {
+              const {LunaCastSession} = await import('./lunacast_client.js');
+              const clock = () => performance.timeOrigin + performance.now();
+              const probe = window.netemProbe = {
+                endpoints: [], sizes: {audio: [], video: []}, sent: {audio: [], video: []}, received: {audio: [], video: []},
+                decoded: {audio: [], video: []}, output: {audio: [], video: []},
+                playback: {resumes: 0, suspends: 0, callbacks: [], worklet: [], fallback: []},
+                opusDriftUs: 0, invalidOpusOutput: false,
+                dropLate: {audio: [], video: []}, decoderInputs: {audio: [], video: []},
+                keyframes: {submitted: [], received: [], late: [], decoded: []},
+              };
+              const keyframePts = new Set();
+              window.WebTransport = class extends WebTransport {
+                constructor(url, options) {
+                  super(url, options);
+                  probe.endpoints.push(url);
+                }
+              };
+              const publish = LunaCastSession.prototype.publishLocFrame;
+              LunaCastSession.prototype.publishLocFrame = function(frame) {
+                const at = clock();
+                if (!frame.isAudio && frame.isKeyframe) probe.keyframes.submitted.push(at);
+                const kind = frame.isAudio ? 'audio' : 'video';
+                probe.sent[kind].push([Number(frame.timestampUs), at]);
+                probe.sizes[kind].push([frame.payload.byteLength, at]);
+                return publish.call(this, frame);
+              };
+              const connect = LunaCastSession.prototype.connect;
+              LunaCastSession.prototype.connect = function(opts) {
+                const handle = this.onEvent;
+                this.onEvent = ev => {
+                  if (ev.type === 'MediaFrame' && /^(audio|video)-/.test(ev.track.name)) {
+                    const kind = ev.track.name.startsWith('audio') ? 'audio' : 'video';
+                    const at = clock(), pts = Number(ev.timestampUs);
+                    probe.received[kind].push([pts, at]);
+                    if (ev.schedule.kind === 'DropLate') probe.dropLate[kind].push(at);
+                    if (kind === 'video' && ev.isKeyframe) {
+                      keyframePts.add(pts);
+                      probe.keyframes.received.push(at);
+                      if (ev.schedule.kind === 'DropLate') probe.keyframes.late.push(at);
+                    }
+                  }
+                  return handle.call(this, ev);
+                };
+                return connect.call(this, opts);
+              };
+              // Only count successfully drawn remote decoder outputs. A late
+              // reference can restore the decoder without reaching the canvas.
+              const decoded = new WeakSet();
+              const draw = CanvasRenderingContext2D.prototype.drawImage;
+              CanvasRenderingContext2D.prototype.drawImage = function(frame, ...args) {
+                const result = draw.call(this, frame, ...args);
+                if (decoded.delete(frame)) probe.output.video.push([frame.timestamp, clock()]);
+                return result;
+              };
+              window.VideoDecoder = class extends VideoDecoder {
+                constructor(init) {
+                  super({...init, output: frame => {
+                    const at = clock();
+                    decoded.add(frame);
+                    probe.decoded.video.push([frame.timestamp, at]);
+                    if (keyframePts.delete(frame.timestamp)) probe.keyframes.decoded.push(at);
+                    init.output(frame);
+                  }});
+                }
+                decode(chunk) {
+                  super.decode(chunk);
+                  probe.decoderInputs.video.push(clock());
+                }
+              };
+              // Chrome timestamps Opus output by cumulative sample count, even
+              // across lost inputs. Pair each 20 ms output with its packet in
+              // decoder order to preserve the original LOC timestamp.
+              // Track PCM submissions inside the synchronous decoder callback.
+              // This measures queue admission, not physical speaker playback.
+              let audioPts, playbackContext;
+              const playback = probe.playback;
+              window.AudioContext = class extends AudioContext {
+                constructor(...args) { super(...args); playbackContext = this; }
+                suspend() { playback.suspends++; return super.suspend(); }
+                resume() { playback.resumes++; return super.resume(); }
+              };
+              const queued = path => {
+                if (audioPts === undefined) return;
+                const at = clock();
+                probe.output.audio.push([audioPts, at]);
+                path.push(at);
+              };
+              const post = MessagePort.prototype.postMessage;
+              MessagePort.prototype.postMessage = function(...args) {
+                const pcm = audioPts !== undefined && args[0] instanceof Float32Array;
+                const result = post.apply(this, args);
+                if (pcm) queued(playback.worklet);
+                return result;
+              };
+              const start = AudioBufferSourceNode.prototype.start;
+              AudioBufferSourceNode.prototype.start = function(...args) {
+                const result = start.apply(this, args);
+                queued(playback.fallback);
+                return result;
+              };
+              window.AudioDecoder = class extends AudioDecoder {
+                constructor(init) {
+                  const pending = [];
+                  super({...init, output: frame => {
+                    const pts = pending.shift();
+                    if (pts === undefined || frame.numberOfFrames !== 960 || frame.sampleRate !== 48000) {
+                      probe.invalidOpusOutput = true;
+                    } else {
+                      const at = clock();
+                      probe.decoded.audio.push([pts, at]);
+                      playback.callbacks.push([at, playbackContext?.state ?? "absent"]);
+                      probe.opusDriftUs = Math.max(probe.opusDriftUs, Math.abs(pts - frame.timestamp));
+                    }
+                    audioPts = pts;
+                    try { init.output(frame); } finally { audioPts = undefined; }
+                  }});
+                  this.pending = pending;
+                }
+                decode(chunk) {
+                  super.decode(chunk);
+                  this.pending.push(chunk.timestamp);
+                  probe.decoderInputs.audio.push(clock());
+                }
+              };
+              await window.__lunacastMeeting.join(opts);
+            })(""" + json.dumps(options) + ")")
+        if not eval_await(cdp, sid, "window.__lunacastMeeting.snapshot().joined"):
+            reason = eval_await(cdp, sid, "document.getElementById('lobbyError').textContent")
+            raise RuntimeError(f"{uid} could not join netem meeting: {reason}")
+    try:
+        for i, sid in enumerate(sessions):
+            poll_snapshot(
+                cdp, sid, lambda s: s["joined"] and s["transport"] == "WebTransport"
+                and s["remoteParticipants"] == [users[1 - i]] and s["e2eeEnabled"]
+                and s["stats"]["decodedVideoFrames"] >= 2 and s["stats"]["decodedAudioFrames"] >= 2,
+                f"{users[i]} decoding encrypted media over impaired WebTransport", timeout=20,
+            )
+    except RuntimeError:
+        for uid, sid in zip(users, sessions):
+            probe = eval_await(cdp, sid, "window.netemProbe")
+            print("CHROME_NETEM_KEYFRAMES", uid, netem_diagnostics(probe, 0, math.inf)["keyframes"])
+        raise
+    now = "performance.timeOrigin + performance.now()"
+    start_ms = eval_await(cdp, sessions[0], now)
+    time.sleep(sample_seconds)
+    end_ms = eval_await(cdp, sessions[0], now)
+    time.sleep(NETEM_TAIL_MS / 1000)
+    probes, failures = [], []
+    for uid, sid in zip(users, sessions):
+        snap = eval_await(cdp, sid, "window.__lunacastMeeting.snapshot()")
+        probe = eval_await(cdp, sid, "window.netemProbe")
+        if (not snap["joined"] or not snap["e2eeEnabled"] or snap["transport"] != "WebTransport"
+                or probe["endpoints"] != [wt_url] or snap["stats"]["e2eeAuthFailures"]
+                or not snap["stats"]["e2eeDecryptedFrames"] or not snap["stats"]["e2eeEncryptedFrames"]):
+            failures.append(f"Expected an uninterrupted encrypted netem call for {uid}")
+        probes.append(probe)
+    report_netem_call(users, probes, start_ms, end_ms, sample_seconds, failures, require_output=require_output)
+    for sid in sessions:
+        eval_await(cdp, sid, "window.__lunacastMeeting.leave()")
+
+
+def main(*, signing_seed: str | None = None, netem_port: int | None = None,
+         sample_seconds: int = 5, require_output: bool = False) -> int:
     signal.signal(signal.SIGTERM, lambda _sig, _frm: sys.exit(143))
 
     chrome_bin = find_chrome_binary()
@@ -356,7 +718,7 @@ def main(*, signing_seed: str | None = None) -> int:
         print("ERROR: Chrome/Chromium binary not found (set CHROME_BIN)", file=sys.stderr)
         return 1
 
-    lunacast_bin = ROOT_DIR / "_build/native/release/build/cmd/lunacast/lunacast.exe"
+    lunacast_bin = ROOT_DIR / "_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
     wasm_path = ROOT_DIR / "web/lunacast_wasm.wasm"
     if not lunacast_bin.exists() or not wasm_path.exists():
         print("ERROR: Build cmd/lunacast and web/lunacast_wasm.wasm first", file=sys.stderr)
@@ -453,29 +815,33 @@ def main(*, signing_seed: str | None = None) -> int:
     web_env["LUNACAST_AUTH_ED25519_SEED_HEX"] = ed_seed_hex
     web_env["LUNACAST_MEETING_ACCESS_CODE"] = access_code
     state_file = tls_dir / "identity_ledger.json"
-    web_proc = subprocess.Popen(
-        [
-            sys.executable,
-            str(ROOT_DIR / "examples/meeting_dev_server.py"),
-            "--host=127.0.0.1" if remote else "--host=0.0.0.0",
-            f"--port={web_port}",
-            f"--web-dir={ROOT_DIR / 'web'}",
-            f"--lunacast-bin={lunacast_bin}",
-            *web_endpoints,
-            f"--admin-url={admin_url}",
-            "--default-room=standup",
-            "--tls-mode=https",
-            f"--tls-cert={cert_file}",
-            f"--tls-key={key_file}",
-            f"--identity-state-file={state_file}",
-        ],
-        env=web_env,
-        stdout=web_log,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
 
+    def start_portal(endpoints: list[str]):
+        return subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT_DIR / "examples/meeting_dev_server.py"),
+                "--host=127.0.0.1" if remote else "--host=0.0.0.0",
+                f"--port={web_port}",
+                f"--web-dir={ROOT_DIR / 'web'}",
+                f"--lunacast-bin={lunacast_bin}",
+                *endpoints,
+                f"--admin-url={admin_url}",
+                "--default-room=standup",
+                "--tls-mode=https",
+                f"--tls-cert={cert_file}",
+                f"--tls-key={key_file}",
+                f"--identity-state-file={state_file}",
+            ],
+            env=web_env,
+            stdout=web_log,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+    web_proc = start_portal(web_endpoints)
     cdp: HttpsAwareCdpSession | None = None
+    running_netem = False
     opener = build_direct_opener()
     try:
         wait_http_ok(opener, f"{admin_url}/readyz")
@@ -484,6 +850,8 @@ def main(*, signing_seed: str | None = None) -> int:
         wait_http_ok(opener, f"https://127.0.0.1:{web_port}/lunacast_wasm.wasm")
 
         quic_origins = [f"{sfu_host}:{quic_port}"]
+        if remote and netem_port:
+            quic_origins.append(f"{sfu_host}:{netem_port}")
         if lan_ip:
             quic_origins.append(f"{lan_ip}:{quic_port}")
         cdp = HttpsAwareCdpSession(chrome_bin, quic_origins)
@@ -758,9 +1126,22 @@ def main(*, signing_seed: str | None = None) -> int:
             raise RuntimeError(f"TLS hot-reload did not pick up renewed certificate ({fp_before})")
         print(f"[PASS] Zero-Downtime TLS Cert Hot-Reload: {fp_before[:12]}... -> {fp_after[:12]}...")
 
+        if remote and netem_port:
+            # Serve a new portal configured and pinned to the proxy. Its CSP
+            # permits just that WebTransport endpoint, like a normal meeting.
+            terminate_proc(web_proc)
+            netem_url = f"https://{sfu_host}:{netem_port}/moq"
+            web_proc = start_portal([f"--wt-url={netem_url}"])
+            wait_http_ok(opener, f"https://127.0.0.1:{web_port}/api/config")
+            running_netem = True
+            verify_netem_call(cdp, web_port, access_code, netem_url, sample_seconds, require_output)
         print("CHROME_MEETING_E2E_OK")
         return 0
     except Exception:
+        # The netem tabs have dedicated aggregate diagnostics. Avoid dumping
+        # unrelated earlier sessions and raw server logs for this call.
+        if running_netem:
+            raise
         if cdp is not None:
             for name, sid in [("alice", locals().get("alice_sid")), ("bob", locals().get("bob_sid"))]:
                 if sid:

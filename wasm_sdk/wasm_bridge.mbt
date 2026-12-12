@@ -301,11 +301,31 @@ pub fn lunacast_client_subscribe_track(
   paused : Int32,
   rendezvous_ms : Int32,
 ) -> Int64 {
+  lunacast_client_subscribe_live(handle, paused, rendezvous_ms, 0)
+}
+
+///|
+/// Subscribe with an optional object delivery timeout in milliseconds.
+/// The separate export keeps the original three-argument ABI intact.
+#export_name("lunacast_client_subscribe_live")
+pub fn lunacast_client_subscribe_live(
+  handle : Int32,
+  paused : Int32,
+  rendezvous_ms : Int32,
+  delivery_ms : Int32,
+) -> Int64 {
   let raw = take_in_bytes()
+  guard delivery_ms >= 0 else { return -1L }
   guard get_client(handle) is Some(cli) else { return -1L }
   guard decode_track_name_le(raw[:]) is Some(tr) else { return -1L }
   let rto = if rendezvous_ms > 0 { rendezvous_ms.to_uint64() } else { 0UL }
-  match cli.subscribe_track(tr, paused=paused != 0, rendezvous_timeout_ms=rto) {
+  match
+    cli.subscribe_track(
+      tr,
+      paused=paused != 0,
+      rendezvous_timeout_ms=rto,
+      delivery_timeout_ms=delivery_ms.to_uint64(),
+    ) {
     Some(sid) => sid.reinterpret_as_int64()
     None => -1L
   }

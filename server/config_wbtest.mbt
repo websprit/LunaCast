@@ -99,6 +99,38 @@ test "parse_cli_args enforces bounds and couples allowed-origins to require-orig
 }
 
 ///|
+test "QUIC congestion defaults to NewReno and reaches each worker via CLI" {
+  let base = LunaCastConfig::default()
+  assert_eq(base.quic_cc(), NewReno)
+  let custom = base.with_overrides(quic_cc=Bbr)
+  assert_eq(custom.with_overrides(workers=2).quic_cc(), Bbr)
+  for name in ["newreno", "bbr"] {
+    let option = "--quic-cc=\{name}"
+    let cfg = match parse_cli_args([option, "--high-throughput"][:]) {
+      Ok(cfg) => cfg
+      Err(msg) => fail(msg)
+    }
+    assert_eq(cfg.quic_cc().name(), name)
+    assert_true(cfg.high_throughput())
+    for slot in [0, 1] {
+      let args = ["--role=worker"]
+      append_worker_tail_args(cfg, slot, "127.0.0.1:4433", args)
+      assert_true(args.contains(option))
+      match parse_cli_args(args[:]) {
+        Ok(worker) => assert_eq(worker.quic_cc(), cfg.quic_cc())
+        Err(msg) => fail(msg)
+      }
+    }
+  }
+  for bad in ["", "cubic", "bbr2"] {
+    match parse_cli_args(["--quic-cc=\{bad}"][:]) {
+      Err(msg) => assert_eq(msg, "--quic-cc must be 'newreno' or 'bbr'")
+      Ok(_) => fail("unexpected QUIC congestion choice: \{bad}")
+    }
+  }
+}
+
+///|
 test "domain-separated KDF derives distinct CID, proxy, public-cert, and mesh-cert keys" {
   let secret = Bytes::make(32, b'\x42')
   let cid_sec = cid_secret_from_cluster_secret(secret[:])

@@ -3,6 +3,7 @@ package "websprit/lunacast/client"
 
 import {
   "moonbitlang/core/debug",
+  "websprit/lunacast/driver",
   "websprit/lunacast/moqt/wire",
   "websprit/lunacast/sframe",
 }
@@ -70,11 +71,13 @@ pub fn MoqtClient::open_subgroup_stream(Self, UInt64, UInt64, subgroup_id? : UIn
 pub fn MoqtClient::peer_implementation(Self) -> String
 pub fn MoqtClient::pending_uni_span(Self) -> UInt64
 pub fn MoqtClient::pub_ok_count(Self) -> Int32
+pub fn MoqtClient::publish_credit(Self, Int32, use_bytes? : Bool) -> PublishCredit
 pub fn MoqtClient::publish_done_count(Self) -> Int32
 pub fn MoqtClient::publish_namespace(Self, @wire.TrackNamespace) -> UInt64?
 pub fn MoqtClient::publish_track(Self, @wire.FullTrackName, UInt64) -> Bool
 pub fn MoqtClient::publish_track_with_props(Self, @wire.FullTrackName, UInt64, Array[@wire.KeyValuePair], params? : Array[@wire.MessageParam]) -> UInt64?
 pub async fn MoqtClient::pump_once(Self, wait_ms? : Int32) -> Unit
+pub fn MoqtClient::quic_cc(Self) -> @driver.QuicCongestion
 pub fn MoqtClient::quic_handshake_ms(Self) -> Double
 pub fn MoqtClient::req_ok_count(Self) -> Int32
 pub fn MoqtClient::send_fetch(Self, @wire.FullTrackName, Array[@wire.MessageParam]) -> UInt64?
@@ -89,7 +92,10 @@ pub fn MoqtClient::subscribe_track(Self, @wire.FullTrackName, rendezvous_timeout
 pub fn MoqtClient::subscribe_track_with_params(Self, @wire.FullTrackName, Array[@wire.MessageParam]) -> UInt64?
 pub fn MoqtClient::take_received_objects(Self) -> Array[ReceivedObject]
 pub fn MoqtClient::take_subgroup_resets(Self) -> Array[ReceivedSubgroupReset]
+pub fn MoqtClient::transport_stats(Self) -> TransportStats
 pub async fn MoqtClient::wait_established(Self, max_steps? : Int32) -> Bool
+pub async fn MoqtClient::wait_publish_drained(Self, hold_ms? : Int32, timeout_ms? : Int32) -> Bool
+pub async fn MoqtClient::wait_publish_slot(Self, Int32, timeout_ms? : Int32) -> Bool
 pub fn MoqtClient::write_subgroup_object(Self, UInt64, UInt64, BytesView, BytesView, fin? : Bool) -> Bool
 
 #derive(Eq, @debug.Debug)
@@ -100,9 +106,21 @@ pub(all) struct MoqtClientConfig {
   insecure_dev_cert : Bool
   auth_jwt : Bytes
   high_throughput : Bool
+  quic_cc : @driver.QuicCongestion
   implementation : Bytes
 }
-pub fn MoqtClientConfig::new(String, server_name? : String, trusted_cert_ders? : Array[Bytes], insecure_dev_cert? : Bool, auth_jwt? : Bytes, high_throughput? : Bool, implementation? : Bytes) -> Self
+pub fn MoqtClientConfig::new(String, server_name? : String, trusted_cert_ders? : Array[Bytes], insecure_dev_cert? : Bool, auth_jwt? : Bytes, high_throughput? : Bool, quic_cc? : @driver.QuicCongestion, implementation? : Bytes) -> Self
+
+pub struct PublishCredit {
+  span : UInt64
+  active : UInt64
+  pending_bytes : UInt64
+  queued_bytes : UInt64
+  queue_limit : UInt64
+  byte_limit : UInt64
+  stream_limit : UInt64
+  ready : Bool
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) struct ReceivedObject {
@@ -136,6 +154,23 @@ pub fn SFrameMediaAdapter::from_passphrase(String, String, String, String, epoch
 pub fn SFrameMediaAdapter::rotate_passphrase(Self, String, now_ms? : UInt64, grace_ms? : UInt64) -> UInt32 raise @sframe.SFrameError
 pub fn SFrameMediaAdapter::rotate_ratchet(Self, steps? : UInt32, now_ms? : UInt64, grace_ms? : UInt64) -> UInt32 raise @sframe.SFrameError
 
+pub struct TransportStats {
+  rtt_sampled : Bool
+  smoothed_rtt_us : Int64
+  min_rtt_us : Int64
+  latest_rtt_us : Int64
+  rtt_var_us : Int64
+  cwnd_bytes : Int64
+  bytes_in_flight : Int64
+  packets_in_flight : Int32
+  pto_us : Int64
+  pto_count : Int32
+  pto_events_total : Int64
+  pacing_bytes_per_us : Double
+}
+pub fn TransportStats::publish_window(Self, Int32) -> UInt64
+
 // Type aliases
+pub using @driver {type QuicCongestion}
 
 // Traits

@@ -88,6 +88,7 @@ pub struct LunaCastConfig {
   priv allowed_origins : Array[String]
   priv require_origin : Bool
   priv high_throughput : Bool
+  priv quic_cc : @driver.QuicCongestion
   priv auth_jwt_secret : Bytes
   priv auth_jwt_secret_file : String
   priv auth_jwt_ed25519_pub : Bytes
@@ -200,6 +201,11 @@ pub fn LunaCastConfig::cluster_endpoints(
 ///|
 pub fn LunaCastConfig::high_throughput(self : LunaCastConfig) -> Bool {
   self.high_throughput
+}
+
+///|
+pub fn LunaCastConfig::quic_cc(self : LunaCastConfig) -> @driver.QuicCongestion {
+  self.quic_cc
 }
 
 ///|
@@ -418,6 +424,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     allowed_origins: [],
     require_origin: false,
     high_throughput: false,
+    quic_cc: NewReno,
     auth_jwt_secret: b"",
     auth_jwt_secret_file: "",
     auth_jwt_ed25519_pub: b"",
@@ -492,6 +499,7 @@ pub fn LunaCastConfig::with_overrides(
   allowed_origins? : Array[String],
   require_origin? : Bool,
   high_throughput? : Bool,
+  quic_cc? : @driver.QuicCongestion,
   auth_jwt_secret? : Bytes,
   auth_jwt_ed25519_pub? : Bytes,
   auth_required_root? : String,
@@ -653,6 +661,7 @@ pub fn LunaCastConfig::with_overrides(
     allowed_origins: next_origins,
     require_origin: next_req_origin,
     high_throughput: high_throughput.unwrap_or(self.high_throughput),
+    quic_cc: quic_cc.unwrap_or(self.quic_cc),
     auth_jwt_secret: jwt_sec,
     auth_jwt_secret_file: self.auth_jwt_secret_file,
     auth_jwt_ed25519_pub: jwt_ed,

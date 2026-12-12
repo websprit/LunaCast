@@ -69,6 +69,7 @@ fn WorkerRuntime::schedule_sfu_peer(
   tick_cache : Map[@relay.TrackId, @sfu.VideoTrackDemand],
   now_us : Int64,
   apply_action : (@sfu.SwitchAction) -> Unit,
+  probe_idle_base~ : Bool = false,
 ) -> Bool {
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   let (audio_reserved, demands, by_group) = self.collect_sfu_demands(
@@ -88,7 +89,14 @@ fn WorkerRuntime::schedule_sfu_peer(
   if switcher.group_count() != before {
     dirty = true
   }
-  for alloc in bwe.allocate(congestion, audio_reserved, demands, now_ms) {
+  for
+    alloc in bwe.allocate(
+      congestion,
+      audio_reserved,
+      demands,
+      now_ms,
+      probe_idle_base~,
+    ) {
     let ag = alloc.alt_group
     guard by_group.get(ag) is Some((req_id, tid, tr)) else { continue }
     self.relay.set_subscription_max_layers(
