@@ -492,12 +492,19 @@ pub fn[A] build_quic_endpoint(
     worker_slot=cfg.worker_slot,
     secret=cfg.cid_secret,
   )
+  // Resolve the process-wide EVP provider before accepting the first handshake.
+  // Per-direction contexts still belong to the negotiated 1-RTT keys.
+  let app_cipher = if packet_cipher_available() {
+    Some(prepare_packet_cipher)
+  } else {
+    None
+  }
   @conn.Endpoint::server(
     quic_cfg,
     tls_srv,
     congestion=congestion.to_moonquic(),
     rand~,
-    app_cipher=prepare_packet_cipher,
+    app_cipher?,
     cid=() => cid_gen.generate(rand),
     address?,
   )

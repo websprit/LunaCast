@@ -15,7 +15,7 @@ LunaCast 公网服务端在启动时选择 QUIC 实现。四种引擎均支持�
 
 [MoonQUIC 分支改动](https://github.com/websprit/moonquic/pull/1)按流维护未确认字节数和待发送状态，避免轮询空闲流。LunaCast 在 Linux 上将已到发送时间的 UDP 包按最多 16 个一批提交，立即发送未满批次，短写只补发未提交的后缀。代理回程和不支持批量发送的平台保留逐包路径。
 
-使用 OpenSSL 3 开发头文件编译且运行时可加载 `libcrypto.so.3` 时，Linux 服务端默认用 EVP 执行协商好的 1-RTT ChaCha20-Poly1305 和包头保护。每个方向和密钥阶段独立持有上下文。TLS 协商、密钥派生、拥塞控制及 SFrame 保持不变。缺少支持或启动前设置 `LUNACAST_DISABLE_NATIVE_CRYPTO=1` 时使用 MoonBit 实现。认证失败会丢弃该包。
+使用 OpenSSL 3 开发头文件编译且运行时可加载 `libcrypto.so.3` 时，Linux 服务端默认用 EVP 执行协商好的 1-RTT ChaCha20-Poly1305 和包头保护。服务端在创建 QUIC 端点时探测 EVP，因此空闲 RSS 已包含进程加载加密库的一次性开销。每个方向和密钥阶段独立持有上下文。TLS 协商、密钥派生、拥塞控制及 SFrame 保持不变。缺少支持或启动前设置 `LUNACAST_DISABLE_NATIVE_CRYPTO=1` 时使用 MoonBit 实现。认证失败会丢弃该包。
 
 双向传输时，Chrome 在上行丢包后可能只发出对下行的确认。若最近 32 个包号内出现缺口，MoonQUIC 可将新的接收范围随已有的单个 STREAM 或 DATAGRAM 帧反馈给对端。每个符合条件的新最大包号最多反馈一次，遵守报文空间与最大确认延迟限制。不会单独发送确认包，也不会改变正常确认的调度。
 
