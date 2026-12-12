@@ -27,6 +27,7 @@ pub fn MoqtNetClient::local_port(Self) -> Int32
 pub async fn MoqtNetClient::migrate_udp_socket(Self) -> Int32
 pub fn MoqtNetClient::ns_announced(Self) -> Array[@wire.TrackNamespace]
 pub fn MoqtNetClient::ns_done(Self) -> Array[@wire.TrackNamespace]
+pub fn MoqtNetClient::pending_uni_span(Self) -> UInt64
 pub fn MoqtNetClient::pub_ok_count(Self) -> Int32
 pub fn MoqtNetClient::publish_done_count(Self) -> Int32
 pub fn MoqtNetClient::publish_namespace(Self, @wire.TrackNamespace) -> UInt64?

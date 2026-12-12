@@ -264,3 +264,8 @@ pub async fn MoqtNetClient::wait_established(
 ) -> Bool {
   self.inner.wait_established(max_steps~)
 }
+
+///|
+pub fn MoqtNetClient::pending_uni_span(self : MoqtNetClient) -> UInt64 {
+  self.inner.pending_uni_span()
+}

@@ -256,6 +256,29 @@ async fn connect_subscriber(
 }
 
 ///|
+/// Epoch 0 for this public test room, computed once as
+/// hashlib.pbkdf2_hmac("sha256", b"bench-pass-2026", b"lunacast-sframe-v1:bench-netem", 100000, 32).
+/// The publisher still derives it from the passphrase. Only the root is shared:
+/// every subscriber authenticates every frame and maintains its own replay window.
+fn netem_keyrings(
+  num_subs : Int32,
+  enabled : Bool,
+) -> (@sframe.RoomSFrameKeyring?, Array[@sframe.RoomSFrameKeyring?]) raise @sframe.SFrameError {
+  if !enabled {
+    return (None, Array::make(num_subs, None))
+  }
+  let room = "bench-netem"
+  let tx = @sframe.RoomSFrameKeyring::from_passphrase(room, "bench-pass-2026")
+  let root = b"\x0e\x55\x02\x12\xf0\xf2\xf8\x5b\x1a\xed\x35\xc3\xb7\xa2\xe9\x15" +
+    b"\xc6\x60\x69\x9d\xb7\x9b\x45\x6a\x88\xdf\xe9\x49\x3c\x66\x89\x06"
+  let rx = Array(capacity=num_subs)
+  for _ in 0..<num_subs {
+    rx.push(Some(@sframe.RoomSFrameKeyring::from_raw_secret(room, root[:])))
+  }
+  (Some(tx), rx)
+}
+
+///|
 /// Run one reproducible weak-network benchmark cell against `server_ep` (optionally fronted by
 /// `udp_netem_proxy`), measuring first-frame latency, E2E object P50/P95/P99 latency, and delivery
 /// ratio with `sframe_on = 0|1` (RFC 9605 AES-128-GCM).
@@ -293,32 +316,10 @@ async fn run_netem_cell(
   // Nominal 50 fps, excluding protocol and SFrame overhead.
   let payload_size = bitrate_mbps * 2500
   let raw_payload = Bytes::make(payload_size, b'\x7A')
-  let tx_kr = if sframe_on {
-    Some(
-      @sframe.RoomSFrameKeyring::from_passphrase(
-        "bench-netem", "bench-pass-2026",
-      ),
-    )
-  } else {
-    None
-  }
+  let (tx_kr, rx_krs) = netem_keyrings(num_subs, sframe_on)
   let tx_enc = match tx_kr {
     Some(kr) => Some(kr.create_stream_encryptor("pub", "video", 101UL))
     None => None
-  }
-  let rx_krs : Array[@sframe.RoomSFrameKeyring?] = Array(capacity=num_subs)
-  for _i = 0; _i < num_subs; _i = _i + 1 {
-    if sframe_on {
-      rx_krs.push(
-        Some(
-          @sframe.RoomSFrameKeyring::from_passphrase(
-            "bench-netem", "bench-pass-2026",
-          ),
-        ),
-      )
-    } else {
-      rx_krs.push(None)
-    }
   }
 
   let pub_cli = @testkit.MoqtNetClient::connect(
@@ -346,6 +347,8 @@ async fn run_netem_cell(
   let expected_rx = num_subs * num_frames
   let sub_t0 = @bench.monotonic_clock_start()
   let mut t_send_start = sub_t0
+  let mut publish_ms = 0.0
+  let mut blocked_ms = 0.0
   // Each client has one reader. Serial waits multiply the RTT by N and
   // can starve the publisher of ACKs while the last clients connect.
   @async.with_task_group(group => {
@@ -424,8 +427,21 @@ async fn run_netem_cell(
     }
     t_send_start = @bench.monotonic_clock_start()
     for f in 1..<=num_frames {
+      // Each independent keyframe opens a stream. Keep the oldest
+      // unacknowledged one within a bounded window even under reordering.
+      // The default 20-frame run always fits without waiting.
+      if pub_cli.pending_uni_span() >= 24UL {
+        let blocked = @bench.monotonic_clock_start()
+        while pub_cli.is_established() && pub_cli.pending_uni_span() >= 24UL {
+          pub_cli.pump_once(wait_ms=2)
+          if @bench.monotonic_clock_end(blocked) > 15_000_000.0 {
+            fail("publisher stalled before frame \{f}")
+          }
+        }
+        blocked_ms += @bench.monotonic_clock_end(blocked) / 1000.0
+      }
       guard pub_cli.is_established() else {
-        fail("publisher disconnected during media")
+        fail("publisher disconnected before frame \{f}")
       }
       let g = f.to_uint64()
       let props = mk_kf_props(g * 1_800UL)
@@ -442,6 +458,7 @@ async fn run_netem_cell(
         pub_cli.pump_once(wait_ms=2)
       }
     }
+    publish_ms = @bench.monotonic_clock_end(t_send_start) / 1000.0
     // A wall-clock receive window is independent of the subscriber count.
     let tail = @bench.monotonic_clock_start()
     while total_rx < expected_rx &&
@@ -459,6 +476,14 @@ async fn run_netem_cell(
   } else {
     0.0
   }
+  let offered_mbps = if publish_ms > 0.0 {
+    payload_size.to_double() *
+    num_frames.to_double() *
+    8.0 /
+    (publish_ms * 1000.0)
+  } else {
+    0.0
+  }
   let ff_p50 = percentile_ms(first_frame_ms, 50)
   let ff_p95 = percentile_ms(first_frame_ms, 95)
   let e2e_p50 = percentile_ms(e2e_samples, 50)
@@ -467,7 +492,7 @@ async fn run_netem_cell(
 
   let sf_str = if sframe_on { "true" } else { "false" }
   @stdio.stdout.write(
-    "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"setup_retries\":\{setup_retries.val},\"closed_early\":\{closed_early},\"elapsed_ms\":\{total_elapsed_ms}}\n",
+    "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"setup_retries\":\{setup_retries.val},\"closed_early\":\{closed_early},\"publish_ms\":\{publish_ms},\"blocked_ms\":\{blocked_ms},\"offered_mbps\":\{offered_mbps},\"elapsed_ms\":\{total_elapsed_ms}}\n",
   )
 }
 

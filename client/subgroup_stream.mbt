@@ -144,3 +144,20 @@ pub fn MoqtClient::take_subgroup_resets(
   self.subgroup_resets.clear()
   out
 }
+
+///|
+/// Sequence span from the oldest unacknowledged one-shot unidirectional
+/// write through the newest opened stream, including holes. Intended for
+/// publishers sending a complete subgroup per write. The cursor advances
+/// past drained streams permanently, so it ignores later writes to them.
+/// This measures local backlog independently of the peer's MAX_STREAMS.
+pub fn MoqtClient::pending_uni_span(self : MoqtClient) -> UInt64 {
+  while self.first_pending_uni < self.quic.next_uni {
+    let sid = self.first_pending_uni * 4UL + 2UL
+    if self.ctrl_sid != Some(sid) && self.quic.buffered(sid) > 0UL {
+      break
+    }
+    self.first_pending_uni += 1UL
+  }
+  self.quic.next_uni - self.first_pending_uni
+}

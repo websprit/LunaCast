@@ -286,6 +286,8 @@ async test "a live subscription replenishes QUIC credit across multiple stream w
         let gid = (batch * 8 + i + 1).to_uint64()
         publisher.send_subgroup_object(0UL, gid, 0UL, b""[:], b"frame"[:])
       }
+      // No pump ran between writes. All eight stream IDs are pending.
+      assert_true(publisher.pending_uni_span() >= 8UL)
       let expected = (batch + 1) * 8
       for i = 0; i < 100 && seen.length() < expected; i = i + 1 {
         publisher.pump_once(wait_ms=1)
@@ -296,6 +298,10 @@ async test "a live subscription replenishes QUIC credit across multiple stream w
       }
       assert_eq(seen.length(), expected)
     }
+    for i = 0; i < 100 && publisher.pending_uni_span() > 0UL; i = i + 1 {
+      publisher.pump_once(wait_ms=3)
+    }
+    assert_eq(publisher.pending_uni_span(), 0UL)
     group.return_immediately(())
   })
 }

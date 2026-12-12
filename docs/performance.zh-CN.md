@@ -96,6 +96,12 @@
 
 `scripts/bench_netem_matrix.sh` 为每组测试启动独立的单 Worker Relay，弱网组额外启动 UDP 代理。客户端最多并行建立 8 个订阅，收到全部发布与订阅确认后开始计时。每 20 毫秒发送一个独立关键帧，2 Mbps 和 10 Mbps 分别对应 5,000 和 25,000 字节净载荷，不含协议与 SFrame 开销。默认发送 20 帧，最后一帧后最多再收 8 秒。此前采用更小固定载荷的结果无法直接比较。
 
+SFrame 压测中，发布端从口令派生密钥，订阅端复用公开测试房间预先计算的初始密钥。每个订阅端独立验证每帧并维护防重放窗口。此优化减少发流前的准备时间，不改变生产 SDK 的密钥派生。
+
+设置 `NETEM_FRAMES`（1 至 1,000）可延长测试。压测发布端限制未确认单向流的序号跨度，达到 24 时继续处理 QUIC 收发，等最早的流得到确认后再开流。默认 20 帧不会触发该限制。`publish_ms` 包含发流节奏控制及等待时间，`blocked_ms` 只记录等待开流的时间，`offered_mbps` 为向客户端写入的净荷比特数除以发流耗时。目标码率、实际写入速率与接收端吞吐量应分开解读。端到端计时从单帧交给发布客户端时开始。
+
+每组结束时采集一次 `/metrics`。`objects_in` 和 `objects_fanned_out` 记录入站和首片进入调度器的次数，接收端确认的完整对象才计入送达率。`pacer_drops_by_reason` 分列 `budget`、`ttl` 和 `stale_group`，同一帧可能贡献多个分片计数。`metrics_status` 区分 `ok`、`partial` 和 `unavailable`，缺失值用 `null` 表示。设置 `REQUIRE_FULL_DELIVERY=1` 后，任一组未完整送达都会返回非零退出码，并保留指定的 JSON 报告。
+
 下表为 macOS arm64 上 `SWEEP=1` 的一次回环采样（种子 `20261209`）。每组一推十订，2 Mbps，关闭 SFrame，不增加抖动或乱序。表格中每格为 **送达率 / 已送达对象的端到端 P99**，每组预期 200 次交付。RTT 是代理对每条客户端连接施加的往返延迟。
 
 | 双向独立丢包率 | RTT 10 ms | RTT 50 ms | RTT 100 ms | RTT 200 ms |
@@ -122,7 +128,9 @@
 - Mac 上的无头 Chrome 连接 Pod，六个页面分别使用合成音视频源。验证范围包括音视频解码、Simulcast 发布、屏幕共享、SFrame、密钥轮换、原生 WSS、WebTransport、TLS 热加载和排空。
 - 每个订阅端在发出 SUBSCRIBE 前最多重试一次握手。JSON 分别记录 `setup_retries`、`closed_early`、`auth_errors` 和 `delivery_pct`。测试组执行失败、零送达或鉴权错误会导致脚本失败。压测正常结束时仍可能有部分对象未送达。AI 示例报告实测打断耗时，20 毫秒目标受调度与网络延迟影响。
 
-单台 OrbStack arm64 节点上，36 组矩阵中 20 组完整送达，16 组扫描中 12 组完整送达。各组均完成建连，鉴权错误为零，矩阵中有两个订阅提前断开。100 个订阅、10 Mbps 时，单独复测未注入弱网的 SFrame 组，送达率为 86.55%。丢包 5%、RTT 60 毫秒、乱序 2% 时，未加密组的送达率为 8.2%。AI 打断往返耗时在 Pod 内为 21.64 毫秒，在 macOS 上为 19.60 毫秒。短时采样期间开发机还有其他负载，无法据此确定容量上限。
+优化前，单台 OrbStack arm64 节点上，36 组矩阵中 20 组完整送达，16 组扫描中 12 组完整送达。各组均完成建连，鉴权错误为零，矩阵中有两个订阅提前断开。100 个订阅、10 Mbps 时，单独复测未注入弱网的 SFrame 组，送达率为 86.55%。丢包 5%、RTT 60 毫秒、乱序 2% 时，未加密组的送达率为 8.2%。AI 打断往返耗时在 Pod 内为 21.64 毫秒，在 macOS 上为 19.60 毫秒。短时采样期间开发机还有其他负载，无法据此确定容量上限。
+
+调整分片调度后，同一开发机的本地 K8s 复测中，36 组矩阵和 16 组扫描均完整送达。100 个订阅、目标 10 Mbps、丢包 5%、RTT 60 毫秒、乱序 2% 的明文组收到 2,000/2,000 个对象，端到端 P99 为 6.70 秒。在相同弱网条件下，单订阅连续发送 500 帧时，明文组收到 500 帧，SFrame 组在接收窗口内收到 474 帧，实际写入速率分别为 0.70 和 0.71 Mbps。六组长测中五组完整送达。SFrame 组按同一参数复测收到 500/500 帧，实际写入速率为 0.70 Mbps，端到端 P99 为 10.10 秒。
 
 ---
 
@@ -148,6 +156,8 @@
 QUICK=1 ./scripts/bench_netem_matrix.sh
 OUT_JSON=netem.json ./scripts/bench_netem_matrix.sh
 SWEEP=1 OUT_JSON=sweep.json ./scripts/bench_netem_matrix.sh
+PROFILE=loss5_rtt60_reord2 SUBS=100 MBPS=10 SFRAME=0 REQUIRE_FULL_DELIVERY=1 OUT_JSON=cell.json ./scripts/bench_netem_matrix.sh
+NETEM_FRAMES=500 PROFILE=loss1_rtt30 SUBS=1 MBPS=10 SFRAME=0 OUT_JSON=long.json ./scripts/bench_netem_matrix.sh
 
 # 7. 进程内扇出、SFU 调度和多进程连通性
 moon build --release --target native bench/phase4_relay_bench

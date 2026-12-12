@@ -152,6 +152,7 @@ pub struct MoqtClient {
   priv subgroup_resets : Array[ReceivedSubgroupReset]
   priv mut next_bidi_sid : UInt64
   priv mut ctrl_sid : UInt64?
+  priv mut first_pending_uni : UInt64
   priv mut setup_sent : Bool
   priv mut established : Bool
   priv mut quic_handshake_us : Int64
@@ -273,6 +274,7 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
     subgroup_resets: [],
     next_bidi_sid: 0UL,
     ctrl_sid: None,
+    first_pending_uni: 0UL,
     setup_sent: false,
     established: false,
     quic_handshake_us: 0L,

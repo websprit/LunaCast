@@ -1,158 +1,4 @@
 ///|
-fn PeerPacer::reset_video_group(
-  self : PeerPacer,
-  sub : SubKey,
-  group_id : UInt64,
-  code : UInt64,
-) -> Int32 {
-  let mut freed = 0
-  let mut j = 0
-  while j < self.streams.length() {
-    let s = self.streams[j]
-    if s.sub == sub && s.group_id == group_id {
-      let (b, c) = s.ring.clear_and_sum_bytes()
-      self.queued_bytes -= b
-      self.queued_chunks -= c
-      freed += b
-      self.l2_dropped_cnt += c.to_uint64()
-      if s.delivery_timeout_ms > 0UL {
-        self.ttl_dropped_cnt += c.to_uint64()
-      }
-      if s.header_sent && !s.finished {
-        self.pending_resets.push({ stream_id: s.stream_id, code, })
-        self.l2_resets_cnt += 1UL
-      }
-      ignore(self.streams.remove(j))
-    } else {
-      j += 1
-    }
-  }
-  let wm = self.get_or_add_watermark(sub)
-  let next_min = if group_id == 0xFFFF_FFFF_FFFF_FFFFUL {
-    group_id
-  } else {
-    group_id + 1UL
-  }
-  if next_min > wm.min_allowed_group {
-    wm.min_allowed_group = next_min
-  }
-  freed
-}
-
-///|
-fn PeerPacer::effective_l2_lag(self : PeerPacer, s : OutStreamState) -> UInt64 {
-  if s.delivery_timeout_ms > 0UL && s.delivery_timeout_ms < self.level2_lag_ms {
-    s.delivery_timeout_ms
-  } else {
-    self.level2_lag_ms
-  }
-}
-
-///|
-fn PeerPacer::find_oldest_video_group(
-  self : PeerPacer,
-  require_newer_kf : Bool,
-  has_exclude : Bool,
-  exclude_sub : SubKey,
-  exclude_group : UInt64,
-  now_ms : UInt64,
-  require_lag_or_pressure : Bool,
-) -> (SubKey, UInt64)? {
-  let mut best_sub : SubKey = { req_id: 0UL, track: TrackId::invalid(), }
-  let mut best_group = 0xFFFF_FFFF_FFFF_FFFFUL
-  let mut best_sub_priority : Byte = b'\x00'
-  let mut best_opened_ms = 0xFFFF_FFFF_FFFF_FFFFUL
-  let mut found = false
-  // Overflow-safe 64-bit comparison for 75% pressure watermark.
-  let high_pressure = self.queued_bytes.to_int64() * 4L >=
-    self.max_pending_bytes.to_int64() * 3L
-
-  for i = 0; i < self.streams.length(); i = i + 1 {
-    let s = self.streams[i]
-    if s.kind != Video || s.finished {
-      continue
-    }
-    if has_exclude && s.sub == exclude_sub && s.group_id == exclude_group {
-      continue
-    }
-    let wm = s.wm
-    let has_explicit_timeout = s.delivery_timeout_ms > 0UL
-    if require_newer_kf && !has_explicit_timeout {
-      if !wm.has_keyframe || s.group_id >= wm.latest_keyframe_group {
-        continue
-      }
-    }
-    if require_lag_or_pressure {
-      if s.in_flight_bytes == 0 && s.ring.is_empty() {
-        continue
-      }
-      let lag_lim = self.effective_l2_lag(s)
-      let stalled = s.in_flight_bytes > 0 &&
-        s.stalled_since_ms > 0UL &&
-        now_ms >= s.stalled_since_ms &&
-        now_ms - s.stalled_since_ms >= lag_lim
-      let ring_lagged = !s.ring.is_empty() &&
-        now_ms >= s.ring.peek_front().arrival_ms &&
-        now_ms - s.ring.peek_front().arrival_ms >= lag_lim
-      // Explicit delivery_timeout_ms triggers even on current group if stalled beyond timeout (§5.2).
-      if s.group_id >= wm.latest_keyframe_group &&
-        !(has_explicit_timeout && (stalled || ring_lagged)) {
-        if require_newer_kf {
-          continue
-        }
-      }
-      let clogged = s.in_flight_bytes >= self.stream_low_watermark
-      if !stalled && !ring_lagged && !clogged && !high_pressure {
-        continue
-      }
-    }
-    // Cross-track victim selection: NEVER compare raw `group_id` across independent publishers!
-    // 1. Shed lowest-priority tracks first (higher numeric `sub_priority` = lower MOQT priority).
-    // 2. Within the same subscription, evict the oldest `group_id`.
-    // 3. Across equal-priority tracks, evict the stream with the earliest `opened_ms` (most lagged).
-    let better = if !found {
-      true
-    } else if s.sub_priority != best_sub_priority {
-      s.sub_priority > best_sub_priority
-    } else if s.sub == best_sub {
-      s.group_id < best_group
-    } else if s.opened_ms != best_opened_ms {
-      s.opened_ms < best_opened_ms
-    } else {
-      s.group_id < best_group
-    }
-    if better {
-      best_sub = s.sub
-      best_group = s.group_id
-      best_sub_priority = s.sub_priority
-      best_opened_ms = s.opened_ms
-      found = true
-    }
-  }
-  if found {
-    Some((best_sub, best_group))
-  } else {
-    None
-  }
-}
-
-///|
-fn PeerPacer::sweep_stale_video_groups(
-  self : PeerPacer,
-  now_ms : UInt64,
-  has_exclude : Bool,
-  exclude_sub : SubKey,
-  exclude_group : UInt64,
-) -> Unit {
-  while self.find_oldest_video_group(
-          true, has_exclude, exclude_sub, exclude_group, now_ms, true,
-        )
-        is Some((sub, gid)) {
-    ignore(self.reset_video_group(sub, gid, @wire.reset_delivery_timeout))
-  }
-}
-
-///|
 fn PeerPacer::get_or_create_stream(
   self : PeerPacer,
   route : SubRoute,
@@ -220,6 +66,7 @@ fn PeerPacer::get_or_create_stream(
     in_flight_bytes: 0,
     opened_ms: now_ms,
     stalled_since_ms: 0UL,
+    partial_ack_ms: 0UL,
     finished: false,
   }
   self.streams.push(st)
@@ -246,7 +93,9 @@ pub fn PeerPacer::enqueue_routed(
   let wm = self.get_or_add_watermark(route.sub)
 
   if route.kind == Video {
-    if obj.group_id < wm.min_allowed_group {
+    // A pressure eviction can advance the admission floor past a live,
+    // older stream. Continuations still require its exact object and offset.
+    if is_first && obj.group_id < wm.min_allowed_group {
       self.stale_dropped_cnt += 1UL
       return DroppedStaleGroup
     }
@@ -924,8 +773,21 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
     }
 
     let wire_bytes = prefix_view.length() + item.payload.length()
-    if st.in_flight_bytes == 0 && wire_bytes > 0 {
+    // Start the normal stall interval when a fragmented write blocks or
+    // finishes. Time spent awaiting upstream bytes does not count against
+    // this interval. A requested deadline always keeps its original clock.
+    let fragment_boundary = st.delivery_timeout_ms == 0UL &&
+      (!item.is_first_piece || !item.is_last_piece) &&
+      (
+        item.is_last_piece ||
+        (
+          st.in_flight_bytes < self.stream_low_watermark &&
+          wire_bytes >= self.stream_low_watermark - st.in_flight_bytes
+        )
+      )
+    if (st.in_flight_bytes == 0 || fragment_boundary) && wire_bytes > 0 {
       st.stalled_since_ms = if now_ms == 0UL { 1UL } else { now_ms }
+      st.partial_ack_ms = 0UL
     }
     st.in_flight_bytes += wire_bytes
     if item.fin_after {

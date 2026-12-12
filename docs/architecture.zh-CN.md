@@ -243,7 +243,8 @@ flowchart TD
 - **两级拥塞裁剪（`PeerPacer`）**：
   - **Level 0（正常）**：按 `(EffectivePriority, GroupId DESC, ObjectId ASC)` 以 `16~24 KiB` 低水位喂给 `moonquic`，音频绝对优先；
   - **Level 1（轻度拥塞）**：跳过 `Discardable=1` / 高 `TID` 非参考帧，不阻塞当前 GOP、不花屏（若 Subgroup 流已打开则遵循 `draft-23` §11.3.2 重置旧流并续开 `FIRST_OBJECT=0` 新流）；
-  - **Level 2（重度拥塞：新关键帧 Group 已至且旧 Group 滞后超限或队列达 `128 KiB`）**：立即对旧视频流发 `RESET_STREAM(DELIVERY_TIMEOUT)`，直接切至最新关键帧 Group `Object 0`。
+  - **Level 2（重度拥塞）** 在新关键帧到达后，根据实际停滞时间和队列压力决定是否重置旧视频组。队列达到 75% 时优先回收有待发数据的旧组，默认硬上限仍为每个接收端 128 KiB。重置用 `RESET_STREAM(DELIVERY_TIMEOUT)`，已淘汰的组不能重新开流。
+  - **分片与流控** 单流达到默认 20 KiB 写入水位时暂停发送，等待 ACK。旧组仍有发送额度、正在等待或发送续片且没有显式投递超时时，连续未收到 ACK 的时限为停滞间隔的四倍（默认 1,800 毫秒）。部分 ACK 只更新这项计时。分片写满额度或发完尾片时恢复正常计时。队首等待时间和显式超时仍单独检查。续片必须匹配存活的流、对象和下一字节偏移。
 - **MSF Catalog（`draft-ietf-moq-msf-02`）**：支持独立目录（`version: "draft-02"`）、`MSF_COMPRESSION (0x78)` GZIP 压缩、`deltaUpdate` 操作（`add` / `remove` / `clone` / `update`）以及标准 `encryptionScheme: "sframe"` + 非空 `cipherSuite` 元数据；房间聚合 `["lunacast", "v1", "room", room_id]` / `"catalog"` 轨道（JSON，`packaging: "loc"`，`renderGroup` 音画同步，`altGroup` 在明文轨与 `*-sframe` 加密轨间严格隔离并在 `Independent=1` 关键帧边界零黑屏切层）。跨 Worker 发现 `altGroup` 清晰度阶梯会依次读取本地 `RoomManager` 或本 Worker 缓存的房间目录（按 `group_id` 缓存解析结果）；无房间目录的原生客户端自动退化为单轨时域 SVC 分层。
 - **跨目标 Wasm-GC SDK（`wasm_sdk`，已完成）、`sframe` 核心包与零打包 `web/` Demo**：直接复用 `moqt` + `loc` + `msf` 与 500 ppm `SlewClock` / `SharedSyncPlayhead` / `LunaClient`（含 §8.8 确认态 Token Alias 状态机与 `on_stream_reset` 配额回收）编译为零宿主导入 `foreign_library` 工件（`web/lunacast_wasm.wasm`，约 276 KiB，由 `scripts/build_web_wasm.sh` 生成），直驱 `web/` 经 WebTransport（自动 `/certificate.sha256` + WebSocket `QMUX-v1` 降级）、Annex-B WebCodecs 及比特级同构的 **IETF `RFC 9605 (SFrame)` + `RFC 10079`** 媒体端到端加密（`sframe/` Sans-I/O 包与零依赖 `web/e2ee_crypto.js` WebCrypto 栈，支持紧凑可变长帧头、HKDF 密钥派生/棘轮、64-bit `KID` 及按发布者隔离的 128 帧滑动防重放窗口）运行。
 

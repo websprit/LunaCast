@@ -230,6 +230,7 @@ priv struct OutStreamState {
   mut in_flight_bytes : Int32
   opened_ms : UInt64
   mut stalled_since_ms : UInt64
+  mut partial_ack_ms : UInt64
   mut finished : Bool
 }
 
@@ -822,6 +823,10 @@ pub fn PeerPacer::on_stream_acked(
         s.stalled_since_ms = 0UL
       } else {
         s.in_flight_bytes -= acked_bytes
+        // ACK callbacks have no timestamp. The preceding poll gives a
+        // conservative lower bound on progress without reading a clock.
+        // Keep the original send time for explicit delivery deadlines.
+        s.partial_ack_ms = self.last_sweep_ms
       }
       if s.finished && s.in_flight_bytes == 0 && s.ring.is_empty() {
         ignore(self.streams.remove(i))

@@ -68,6 +68,7 @@ pub fn MoqtClient::ns_announced(Self) -> Array[@wire.TrackNamespace]
 pub fn MoqtClient::ns_done(Self) -> Array[@wire.TrackNamespace]
 pub fn MoqtClient::open_subgroup_stream(Self, UInt64, UInt64, subgroup_id? : UInt64, priority? : Byte, has_properties? : Bool, end_of_group? : Bool) -> UInt64
 pub fn MoqtClient::peer_implementation(Self) -> String
+pub fn MoqtClient::pending_uni_span(Self) -> UInt64
 pub fn MoqtClient::pub_ok_count(Self) -> Int32
 pub fn MoqtClient::publish_done_count(Self) -> Int32
 pub fn MoqtClient::publish_namespace(Self, @wire.TrackNamespace) -> UInt64?

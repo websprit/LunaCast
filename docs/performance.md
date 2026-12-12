@@ -96,6 +96,12 @@ Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --disp
 
 `scripts/bench_netem_matrix.sh` starts a fresh single-worker relay for each cell and a separate UDP proxy for impaired cells. Up to eight subscriptions connect concurrently. Media starts only after the publisher and every subscriber receive confirmation. The publisher sends one independent keyframe every 20 ms, with 5,000 or 25,000 payload bytes at 2 or 10 Mbps, excluding protocol and SFrame overhead. The default is 20 frames with up to 8 seconds for trailing deliveries. Earlier runs used smaller fixed payloads and are not directly comparable.
 
+In SFrame benchmarks, the publisher derives its key from the passphrase. Subscribers reuse the precomputed initial key of the public test room. Each receiver authenticates each frame and maintains its own replay window. This reduces setup time before publishing and leaves production SDK key derivation unchanged.
+
+Set `NETEM_FRAMES` (1 to 1,000) for a longer run. The benchmark publisher pumps QUIC when the unacknowledged unidirectional stream sequence span reaches 24 and opens the next stream after progress on the oldest write. The default 20-frame run fits within this bound. `publish_ms` includes pacing and waiting, `blocked_ms` counts only time waiting to open streams, and `offered_mbps` divides application payload bits written by publication time. Distinguish target bitrate, actual offered rate and receiver throughput. End-to-end timing starts when each frame enters the publishing client.
+
+Each cell samples `/metrics` once at the end. `objects_in` and `objects_fanned_out` count ingress and first-piece admissions to subscriber pacers. Only complete objects at the receiver count toward delivery. `pacer_drops_by_reason` separates `budget`, `ttl` and `stale_group` and may count several chunks of a single frame. `metrics_status` is `ok`, `partial` or `unavailable`, with `null` for missing values. Set `REQUIRE_FULL_DELIVERY=1` for a nonzero exit if any cell falls short of full delivery. The requested JSON report is still written.
+
 The table shows one macOS arm64 loopback run of `SWEEP=1` with seed `20261209`. Each cell uses one publisher, ten subscribers, 2 Mbps, SFrame off and no additional jitter or reordering. Values are **delivery rate / end-to-end P99 of delivered objects** out of 200 expected deliveries per cell. RTT is the round-trip delay applied to each client connection.
 
 | Independent loss per direction | 10 ms RTT | 50 ms RTT | 100 ms RTT | 200 ms RTT |
@@ -122,7 +128,9 @@ Run `./scripts/verify_local_k8s.sh` with OrbStack Kubernetes, Docker, kubectl, H
 - Chrome runs headless on the Mac against a Pod. The six participants are six pages using synthetic media. The test checks decoded audio and video, Simulcast publication, screen sharing, SFrame, key rotation, native WSS, WebTransport, TLS reload and draining.
 - Each subscriber can retry one handshake before SUBSCRIBE. JSON distinguishes `setup_retries`, `closed_early`, `auth_errors` and `delivery_pct`. Incomplete cells, zero delivery and authentication errors fail the run. A successful benchmark can still have partial delivery. The AI demo reports measured interruption time. The 20 ms target depends on scheduling and network latency.
 
-On a single OrbStack arm64 node, 20 of 36 matrix cells and 12 of 16 sweep cells delivered all objects. All cells completed setup and authentication errors were zero. Two subscribers closed early in the matrix. At 100 subscribers and 10 Mbps, the SFrame run without injected impairment delivered 86.55% on a separate repeat. With 5% loss, 60 ms RTT and 2% reordering, the unencrypted run delivered 8.2%. The AI interruption round trip measured 21.64 ms in the Pod and 19.60 ms on macOS. These short samples share a development machine with other work and cannot establish a capacity limit.
+Before the pacing changes, on a single OrbStack arm64 node, 20 of 36 matrix cells and 12 of 16 sweep cells delivered all objects. All cells completed setup and authentication errors were zero. Two subscribers closed early in the matrix. At 100 subscribers and 10 Mbps, the SFrame run without injected impairment delivered 86.55% on a separate repeat. With 5% loss, 60 ms RTT and 2% reordering, the unencrypted run delivered 8.2%. The AI interruption round trip measured 21.64 ms in the Pod and 19.60 ms on macOS. These short samples share a development machine with other work and cannot establish a capacity limit.
+
+After the fragment scheduling changes, all 36 matrix cells and all 16 sweep cells delivered every object in a local Kubernetes rerun on the same machine. With 100 subscribers, a 10 Mbps target, 5% loss, 60 ms RTT and 2% reordering, the plaintext cell delivered 2,000/2,000 objects with 6.70 s end-to-end P99. With one subscriber and the same network profile, the longer plaintext and SFrame runs delivered 500/500 and 474/500 frames within the receive window, at actual offered rates of 0.70 and 0.71 Mbps respectively. Five of six longer runs achieved full delivery. A separate SFrame repeat with the same settings delivered 500/500 frames at 0.70 Mbps with 10.10 s end-to-end P99.
 
 ---
 
@@ -148,6 +156,8 @@ On a single OrbStack arm64 node, 20 of 36 matrix cells and 12 of 16 sweep cells 
 QUICK=1 ./scripts/bench_netem_matrix.sh
 OUT_JSON=netem.json ./scripts/bench_netem_matrix.sh
 SWEEP=1 OUT_JSON=sweep.json ./scripts/bench_netem_matrix.sh
+PROFILE=loss5_rtt60_reord2 SUBS=100 MBPS=10 SFRAME=0 REQUIRE_FULL_DELIVERY=1 OUT_JSON=cell.json ./scripts/bench_netem_matrix.sh
+NETEM_FRAMES=500 PROFILE=loss1_rtt30 SUBS=1 MBPS=10 SFRAME=0 OUT_JSON=long.json ./scripts/bench_netem_matrix.sh
 
 # 7. In-process fan-out, SFU scheduling and multi-process delivery
 moon build --release --target native bench/phase4_relay_bench
