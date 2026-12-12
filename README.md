@@ -13,8 +13,8 @@ English | [简体中文](./README.zh-CN.md)
 ## Why LunaCast?
 
 - **Built for MoQ, Free of Legacy WebRTC Baggage**: Traditional WebRTC SFUs carry five layers of historical complexity (`SDP + ICE + DTLS + SRTP + SCTP`). LunaCast unifies real-time media pub/sub directly over **QUIC**, **WebTransport over HTTP/3** (`draft-ietf-webtrans-http3-17`), and **WebSocket `QMUX-v1`** fallback using IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**.
-- **One Core, Dual Targets (Native + Wasm-GC)**: Wire codecs, session state machines, LOC fast metadata scanners, MSF catalog aggregators, and SFU schedulers are 100% Sans-I/O MoonBit. The exact same protocol core powers both the **native multi-worker server** and a **~276 KiB zero-host-import `wasm-gc` browser SDK** (`web/lunacast_wasm.wasm`).
-- **Zero-Allocation Hot Path & Bounded Memory**: Media forwarding uses `#valtype` descriptors, `SlotMap` $O(1)$ array indexing, and read-only `BytesView` slice pass-through (**0 steady-state `moonbit_malloc` calls** on Subgroup forwarding, **P50 `52.3 us` / P99 `116.6 us`** 1-to-100 fan-out latency, **`~59.8 KiB / live QUIC conn`**).
+- **One Core, Dual Targets (Native + Wasm-GC)**: Wire codecs, session state machines, LOC fast metadata scanners, MSF catalog aggregators, and SFU schedulers are 100% Sans-I/O MoonBit. The exact same protocol core powers both the **native multi-worker server** and a **zero-host-import `wasm-gc` browser SDK** (`web/lunacast_wasm.wasm`).
+- **Media forwarding** uses `#valtype` descriptors, indexed `SlotMap` lookups and read-only `BytesView` slices to share payloads across subscribers. The benchmark suite measures relay latency and live QUIC memory separately.
 - **E2EE-Ready Conferencing Intelligence + Standard RFC 9605 (`SFrame`) E2EE**: Extracts RFC 6464 audio levels and RFC 9626 video frame markings from `LOC` public/immutable properties (`0x0B`) without decrypting media payloads — driving dominant-speaker boosts, MOQT `REQUEST_UPDATE` Dynacast, and isolated `altGroup` Simulcast cutovers (`encryptionScheme: "sframe"`) while media frames are protected end-to-end via **IETF RFC 9605 (`SFrame`) + RFC 10079** (`sframe/` Sans-I/O core & `web/e2ee_crypto.js` zero-dependency WebCrypto stack).
 
 ---
@@ -24,11 +24,11 @@ English | [简体中文](./README.zh-CN.md)
 | Use Case | Why LunaCast Fits |
 | --- | --- |
 | **Interactive Video Conferencing & Collaboration** | Built-in multi-party meeting MVP with `altGroup` Simulcast switching, LOC active-speaker boost, Dynacast, `1080p` screen share, and E2EE-compatible zero-decryption routing. |
-| **Sub-Second Live Streaming & Co-Hosting** | Sports, live commerce, online classrooms, and interactive broadcasts: 1-to-N zero-copy fan-out, `TrackCache` instant keyframe late-join, and L3 cross-region mTLS cascade under one MoQ protocol. |
-| **Cloud Gaming & Remote Desktop (VDI / Workstations)** | Ultra-low relay latency (`P50 52.3 us`), Level-2 congestion `RESET_STREAM` jumps straight to the latest keyframe (no stale frame queuing), and zero-install browser playback via WebTransport + WebCodecs. |
+| **Live Streaming & Co-Hosting** | Sports, live commerce, online classrooms, and interactive broadcasts: 1-to-N zero-copy fan-out, `TrackCache` instant keyframe late-join, and L3 cross-region mTLS cascade under one MoQ protocol. |
+| **Cloud Gaming & Remote Desktop** | Under congestion the relay can use `RESET_STREAM` to skip to a recent keyframe. Browsers play media via WebTransport and WebCodecs. |
 | **Robotics Teleoperation, Drones & V2X** | 8-byte routing CID keeps QUIC sessions alive across 4G/5G/Wi-Fi handovers; multiplexes multiple camera feeds alongside high-priority control commands and telemetry over a single connection. |
 | **Real-Time Multimodal AI Agents** | Low-latency duplex Opus audio, video frames, and structured event tracks between clients and cloud AI models; instant barge-in cancellation via `RESET_STREAM` with strict audio priority. |
-| **Edge Surveillance & IoT Video Backhaul** | Single binary with tiny memory footprint (`< 60 KiB / live conn`, `~33 MiB` idle 4-worker pod) ideal for edge gateways/ARM hosts; Dynacast pauses idle uplinks and `FETCH` supports short-window replay. |
+| **Edge Surveillance & IoT Video Backhaul** | Dynacast pauses idle uplinks and `FETCH` supports short-window replay on edge gateways. |
 | **High-Frequency Real-Time Data & Telemetry Pub/Sub** | Native MOQT `NamespaceTrie` and generic binary data tracks power sub-second market/sports telemetry, collaborative whiteboards, and large-scale real-time state sync beyond audio/video. |
 
 ---
@@ -128,17 +128,17 @@ See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.0` eng
 +-----------------------------------------------------------------------+
 ```
 
-### Measured Benchmarks (Apple M4 Pro, `--release`)
+### Benchmark results
 
-| Metric | Measured Result | Gate |
+| Test | Measurement | Source |
 | --- | --- | --- |
-| 1-to-100 LOC 4 KiB Fan-Out Latency<br><sub>LOC is the MOQT media framing format; 55.8 Gbps is logical zero-copy slice fan-out across 100 receivers, not NIC wire rate</sub> | **P50 `52.3 us` / P99 `116.6 us`** (`55.8 Gbps` slice fan-out) | `< 1 ms` |
-| Steady-State Subgroup Forwarding Heap Allocs<br><sub>Subgroup is a MOQT unidirectional stream unit; zero heap allocations on forwarding avoids GC pauses and tail jitter</sub> | **`0` `moonbit_malloc` calls** (`#valtype` + scratch ring) | `0` |
-| Resident Memory per Live Connection<br><sub>Three scopes: Relay routing only (L4) / with MOQT+H3 state machines (Sans-I/O) / full live QUIC+TLS stack</sub> | **`5.87 KiB`** (L4) / **`16.32 KiB`** (Sans-I/O) / **`59.84 KiB`** (Live UDP QUIC) | `< 64 KiB` |
-| Single-Core Encrypted UDP Loopback<br><sub>358.2 Mbps is end-to-end single-core UDP+QUIC+WebTransport loopback; 1.12 Gbps is raw ChaCha20 cipher microbenchmark</sub> | **Median `358.2 Mbps` / Max `392.0 Mbps`** (`ChaCha20-Poly1305` `1.12 Gbps`) | `>= 350 Mbps` |
-| Zero-Import `wasm-gc` Browser SDK Binary<br><sub>Requires no external JS runtime or bundler; browsers instantiate it directly via the native WebAssembly API</sub> | **`~276 KiB`** (`web/lunacast_wasm.wasm`, includes Timelines & Barge-In) | Zero host imports |
+| 100 live QUIC subscribers | RSS increase per connection of 59.80 KiB on Ubuntu and 58.56 KiB on macOS | [CI, 2026-12-13](https://github.com/websprit/LunaCast/actions/runs/49037961413) |
+| Four engines, BBR and SFrame, 10 subscribers | At 5%, 10% and 20% loss, MoonQUIC delivered all 15,000 frames per profile. Median write-to-receipt P99 was 307, 388 and 545 ms. | [Kubernetes comparison, 2026-12-12](./docs/benchmarks/quic-fanout-20261212.md) |
+| MoonQUIC `56f97a5`, clean path, 100 subscribers | Both endpoints rebuilt, 37,500/37,500 frames delivered across three runs, median receive throughput 994.43 Mbps at a 1 Gbps target. | [Native runs, 2026-12-12](./docs/benchmarks/quic-tail-20261212.md) |
+| Chrome, MoonQUIC, 20% loss, 30 seconds per call | 28/30 calls passed. Median draw P99 was 468.1 ms. Two calls had gaps above 3 seconds. | [Chrome trials, 2026-12-12](./docs/benchmarks/quic-tail-20261212.md) |
 
-> See [docs/performance.md](./docs/performance.md) for the full benchmark breakdown, 4-worker Kubernetes + 6-Chrome meeting stress results, optimization architecture, and production tuning guide.
+See the [performance guide](./docs/performance.md) for test conditions, per-run data, limits and reproduction commands.
+
 
 ---
 
@@ -163,8 +163,8 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 ## Roadmap
 
 - [x] **Phase 0 — Bootstrap**: Repository setup, architectural boundaries, and bilingual blueprints.
-- [x] **Phase 1 — Transport & Throughput Spike**: Benchmarked `moonquic` + `moontls` (`ChaCha20-Poly1305` 1.12 Gbps duplex / 671 Mbps full stack, `bench/phase1_probe`).
-- [x] **Phase 2 — WebTransport over HTTP/3**: Implemented `webtransport_h3`, `driver`, `cid`, and `bench/wt_echo` (358 Mbps median UDP downlink + headless Chrome E2E).
+- [x] **Phase 1 — Transport benchmarks** cover packet protection and the `moonquic` + `moontls` stack in `bench/phase1_probe`.
+- [x] **Phase 2 — WebTransport over HTTP/3** includes `webtransport_h3`, `driver`, `cid`, `bench/wt_echo`, UDP benchmarks and headless Chrome tests.
 - [x] **Phase 3 — Sans-I/O MOQT Core**: Implemented `moqt/{wire,session}` (`draft-23`), `loc` (`draft-05`), and `msf` (`draft-02`), passing 100k fuzz cases and `meetecho/imquic` interop (Raw QUIC 7/7 + WebTransport 7/7).
 - [x] **Phase 4 — MoQ Relay Engine**: Implemented zero-copy `RelayEngine`, 64 MiB LRU `TrackCache` / `FETCH`, and two-level `PeerPacer` shedding (`bench/phase4_relay_bench`).
 - [x] **Phase 5 — Multi-Process Cluster & Cascading**: Implemented `cluster` (`etcd`/`redis`/`gossip`/`standalone`), L2 32B Loopback TCP + L3 Raw QUIC mTLS cascade, `SIGKILL` survival, and `GOAWAY` drain (`bench/lunacast_bench`, `bpf/`).
@@ -228,7 +228,7 @@ node --test sdk/ts/test/*.test.mjs
 QUICK=1 ./scripts/bench_netem_matrix.sh
 ```
 
-For [local Kubernetes verification](./docs/performance.md#63-local-kubernetes-verification), run `./scripts/verify_local_k8s.sh` on OrbStack with Google Chrome installed. Set `IMQUIC_EXAMPLES_DIR` to include independent interoperability tests. The script prints the results directory and deletes its temporary namespace on exit.
+For [local Kubernetes verification](./docs/performance.md#local-k8s), run `./scripts/verify_local_k8s.sh` on OrbStack with Google Chrome installed. Set `IMQUIC_EXAMPLES_DIR` to include independent interoperability tests. The script prints the results directory and deletes its temporary namespace on exit.
 
 ---
 

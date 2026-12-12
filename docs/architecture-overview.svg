@@ -58,27 +58,27 @@
   <text x="42" y="48" class="font" font-size="22" font-weight="700" fill="#ffffff">LunaCast v0.2 — Panoramic Architecture</text>
   <text x="42" y="71" class="font" font-size="12.5" fill="#cbd5e1">Pure MoonBit Sans-I/O MoQ Relay &amp; SFU  ·  MOQT draft-23 · LOC-05 · MSF-02 · SFrame RFC 9605 · moq-secure-objects  ·  30 Packages (Native + Wasm-GC)</text>
 
-  <!-- Header KPI Chips -->
+  <!-- Architecture highlights -->
   <g transform="translate(970, 29)">
     <rect x="0" y="0" width="114" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
-    <text x="57" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#38bdf8">52.3 µs P50</text>
-    <text x="57" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">1→100 Fan-Out</text>
+    <text x="57" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#38bdf8">Relay</text>
+    <text x="57" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">Media Fan-Out</text>
 
     <rect x="122" y="0" width="114" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
-    <text x="179" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#34d399">0 Heap Allocs</text>
-    <text x="179" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">Steady-State Fwd</text>
+    <text x="179" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#34d399">BytesView</text>
+    <text x="179" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">Zero-Copy Slices</text>
 
     <rect x="244" y="0" width="114" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
-    <text x="301" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#fbbf24">&lt; 60 KiB</text>
-    <text x="301" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">Live QUIC Conn</text>
+    <text x="301" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#fbbf24">QUIC</text>
+    <text x="301" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">Congestion Control</text>
 
     <rect x="366" y="0" width="114" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
-    <text x="423" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#a78bfa">~276 KiB</text>
-    <text x="423" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">Zero-Import Wasm</text>
+    <text x="423" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#a78bfa">Wasm-GC</text>
+    <text x="423" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">Browser SDK</text>
 
     <rect x="488" y="0" width="106" height="46" rx="8" fill="#1e293b" stroke="#334155"/>
-    <text x="541" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#fb7185">&lt; 20 ms</text>
-    <text x="541" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">AI Barge-In Reset</text>
+    <text x="541" y="20" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#fb7185">Barge-In</text>
+    <text x="541" y="36" text-anchor="middle" class="font" font-size="9.5" fill="#94a3b8">RESET_STREAM</text>
   </g>
 
   <!-- ==================== LEFT COLUMN: CLIENTS, AI SDKs & INGEST ==================== -->
@@ -105,7 +105,7 @@
     <text x="18" y="109" class="font box-body" font-size="10">H.264/H.265 + AAC-LC (mp4a.40.2) / Opus</text>
 
     <rect x="10" y="122" width="278" height="40" rx="6" fill="#ffffff" stroke="#99f6e4"/>
-    <text x="18" y="138" class="font box-title">lunacast_wasm.wasm (~276 KiB Zero-Import)</text>
+    <text x="18" y="138" class="font box-title">lunacast_wasm.wasm (Zero-Import)</text>
     <text x="18" y="153" class="font box-body">Shared MOQT/LOC/MSF · EventTimeline · SlewClock</text>
 
     <rect x="10" y="168" width="278" height="34" rx="6" fill="#ffffff" stroke="#99f6e4"/>
@@ -204,7 +204,7 @@
   <!-- L4: MoQ Relay Core -->
   <g transform="translate(402, 250)">
     <rect x="0" y="0" width="776" height="106" rx="8" fill="#eef2ff" stroke="#a5b4fc" stroke-width="1.2"/>
-    <text x="12" y="19" class="font box-title" fill="#3730a3">L4 · MoQ Relay Engine (relay/ — Sans-I/O · 0 Steady-State Heap Allocs)</text>
+    <text x="12" y="19" class="font box-title" fill="#3730a3">L4 · MoQ Relay Engine (relay/ — Sans-I/O · Zero-Copy Fan-Out)</text>
     <rect x="644" y="6" width="122" height="18" rx="9" fill="#4f46e5"/>
     <text x="705" y="18" text-anchor="middle" class="font tag" fill="#ffffff">Zero-Copy Fan-Out</text>
 
@@ -411,7 +411,7 @@
 
     <rect x="10" y="92" width="298" height="52" rx="6" fill="#ffffff" stroke="#a7f3d0"/>
     <text x="18" y="108" class="font box-title">Grafana + Prometheus Operator (deploy/)</text>
-    <text x="18" y="123" class="font box-body">lunacast-overview.json (22 Metrics · P50/P95/P99)</text>
+    <text x="18" y="123" class="font box-body">lunacast-overview.json (P50/P95/P99)</text>
     <text x="18" y="137" class="font box-body">ServiceMonitor (Bearer) + 5 PrometheusRule Alerts</text>
 
     <rect x="10" y="150" width="298" height="46" rx="6" fill="#ffffff" stroke="#a7f3d0"/>
@@ -461,13 +461,13 @@
   <!-- Verification Badges Right -->
   <g transform="translate(1070, 837)">
     <rect x="0" y="0" width="120" height="20" rx="10" fill="#dcfce7" stroke="#86efac"/>
-    <text x="60" y="13.5" text-anchor="middle" class="font tag" fill="#166534">157/157 Wasm-GC</text>
+    <text x="60" y="13.5" text-anchor="middle" class="font tag" fill="#166534">Wasm-GC Tests</text>
     <rect x="126" y="0" width="116" height="20" rx="10" fill="#dcfce7" stroke="#86efac"/>
-    <text x="184" y="13.5" text-anchor="middle" class="font tag" fill="#166534">259/259 Native</text>
+    <text x="184" y="13.5" text-anchor="middle" class="font tag" fill="#166534">Native Tests</text>
     <rect x="248" y="0" width="124" height="20" rx="10" fill="#dbeafe" stroke="#93c5fd"/>
-    <text x="310" y="13.5" text-anchor="middle" class="font tag" fill="#1e40af">63 Matrix Tests</text>
+    <text x="310" y="13.5" text-anchor="middle" class="font tag" fill="#1e40af">Protocol Matrix</text>
     <rect x="378" y="0" width="118" height="20" rx="10" fill="#f3e8ff" stroke="#d8b4fe"/>
-    <text x="437" y="13.5" text-anchor="middle" class="font tag" fill="#6b21a8">All .mbt ≤ 1000L</text>
+    <text x="437" y="13.5" text-anchor="middle" class="font tag" fill="#6b21a8">Prod. .mbt ≤ 1000L</text>
   </g>
 
   <!-- 4 DAG Layer Cards -->

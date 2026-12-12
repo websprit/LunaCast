@@ -1,6 +1,5 @@
 // Constant-footprint AudioWorkletProcessor ring jitter buffer for LunaCast WebCodecs Opus playback.
-// Replaces per-20ms AudioBufferSourceNode allocations (250 nodes/sec in a 6-party meeting) with a
-// single persistent audio-thread ring buffer with smooth underrun fade and overflow trim.
+// The persistent ring buffer fades underruns and trims overflow on the audio thread.
 class LunaAudioRingProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -16,8 +15,7 @@ class LunaAudioRingProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (ev) => {
       const msg = ev.data;
       if (msg && typeof msg === "object" && msg.type === "clear") {
-        // Barge-In `< 1 ms` flush: discard queued TTS/audio tail immediately while
-        // preserving `this.lastSample` for click-free exponential decay in `process()`.
+        // On barge-in, discard queued audio and keep the last sample for the fade in process().
         this.readPos = this.writePos;
         this.buffered = 0;
         this.primed = false;

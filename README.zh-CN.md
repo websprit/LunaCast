@@ -13,8 +13,8 @@
 ## 为什么做 LunaCast？
 
 - **原生面向 MoQ，摆脱传统 WebRTC 历史包袱**：传统 WebRTC SFU 背负 `SDP + ICE + DTLS + SRTP + SCTP` 五层历史复杂度；LunaCast 基于 IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**，直接将实时媒体发布/订阅统一在 **QUIC**、**WebTransport over HTTP/3**（`draft-ietf-webtrans-http3-17`）与 **WebSocket `QMUX-v1`** 多路复用降级通道之上。
-- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 276 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
-- **零堆分配热路径与确定性低内存**：媒体转发采用 `#valtype` 栈值描述符、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传——稳态 Subgroup 转发 **`0` 次 `moonbit_malloc`**，1 推 100 扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**，在线真实 UDP QUIC 全栈常驻内存仅 **`~59.8 KiB / conn`**。
+- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
+- **媒体转发**使用 `#valtype` 描述符、`SlotMap` 索引和只读 `BytesView` 切片，让多个订阅端共享同一份载荷。基准测试分别测量中继延迟与在线 QUIC 连接内存。
 - **标准 `RFC 9605 (SFrame)` 端到端加密与零解密会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人提权、MOQT `REQUEST_UPDATE` Dynacast 启停及隔离 `altGroup`（`encryptionScheme: "sframe"`）关键帧边界跨轨切层；双目标 `sframe/` 核心包与零依赖浏览器 WebCrypto 栈（`web/e2ee_crypto.js`）实现比特级同构的 **IETF `RFC 9605` + `RFC 10079` SFrame** 媒体端到端加密。
 
 ---
@@ -24,11 +24,11 @@
 | 适用场景 | 核心匹配点与工程优势 |
 | --- | --- |
 | **多人互动视频会议与协作** | 内置闭环多人会议室 MVP，支持 `altGroup` Simulcast 跨轨切层、LOC 主讲人提权、Dynacast、`1080p` 屏幕共享与 E2EE 零解密兼容路由。 |
-| **亚秒级低延迟直播与连麦** | 赛事、电商、在线课堂与互动直播：1 推 N 零拷贝扇出、`TrackCache` 关键帧秒开与 L3 跨区域 mTLS 级联，用统一 MoQ 协议替代 RTMP/HLS + WebRTC 割裂链路。 |
-| **云游戏与远程云桌面（VDI / 图形工作站）** | 极低转发延迟（P50 `52.3 us`）、弱网 Level 2 拥塞直接 `RESET_STREAM` 跳最新关键帧（绝不积压陈旧操作画面），浏览器通过 WebTransport + WebCodecs 零客户端即开即玩。 |
+| **直播与连麦** | 赛事、电商、在线课堂与互动直播：1 推 N 零拷贝扇出、`TrackCache` 关键帧秒开与 L3 跨区域 mTLS 级联，用统一 MoQ 协议替代 RTMP/HLS + WebRTC 割裂链路。 |
+| **云游戏与远程桌面** | 拥塞时中继可用 `RESET_STREAM` 跳至较新的关键帧，浏览器通过 WebTransport 和 WebCodecs 播放。 |
 | **机器人遥操作、无人机图传与车路协同** | 8 字节路由 CID 支持 4G/5G/Wi-Fi 频繁切换下的 QUIC 连接迁移不断流；单连接内复用多路摄像头视频轨与高优先级控制指令/遥测数据轨。 |
 | **实时多模态 AI 语音/视频代理（AI Agents）** | 端侧与云端多模态大模型间的低延迟双工 Opus 音频、视频帧与结构化事件流；支持随时打断时通过 `RESET_STREAM` 秒级截断旧 TTS 播报流，音频绝对优先。 |
-| **边缘安防监控与物联网视频回传** | 单二进制与极低内存占用（单活跃连接 `< 60 KiB`，4-Worker 空载 ~33 MiB），适合边缘网关与 ARM 设备；结合 Dynacast 实现无人观看自动停推省带宽，并支持 `FETCH` 短时回溯。 |
+| **边缘安防监控与物联网视频回传** | 边缘网关通过 Dynacast 暂停无人订阅的上行流，通过 `FETCH` 支持短时回溯。 |
 | **高频实时数据分发与状态同步** | MOQT 原生支持命名空间树（`NamespaceTrie`）与通用二进制数据轨，除音视频外同样适用于实时行情/赛事遥测、多人白板协作与大规模低延迟发布/订阅。 |
 
 ---
@@ -128,17 +128,17 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 +-----------------------------------------------------------------------+
 ```
 
-### 实测性能与内存指标（Apple M4 Pro，`--release`）
+### 性能实测
 
-| 指标项 | 实测结果 | 架构门禁 |
+| 测试场景 | 实测结果 | 数据来源 |
 | --- | --- | --- |
-| 1 推 100 LOC 4 KiB 零拷贝扇出延迟<br><sub>LOC 为 MOQT 媒体封装格式；55.8 Gbps 指 100 路只读内存切片的等效逻辑扇出吞吐，非物理网卡带宽</sub> | **P50 `52.3 us` / P99 `116.6 us`**（扇出吞吐 `55.8 Gbps`） | `< 1 ms` |
-| 稳态 Subgroup 转发热路径堆分配<br><sub>Subgroup 为 MOQT 单向媒体流单元；转发过程不触发堆内存分配，避免 GC 停顿与延迟毛刺</sub> | **`0` 次 `moonbit_malloc`**（`#valtype` + 环形槽位复用） | `0` |
-| 单活跃连接常驻内存增量（OS RSS）<br><sub>三档分别为：纯 Relay 路由层（L4）/ 含 MOQT+H3 协议状态机（Sans-I/O）/ 含完整 QUIC+TLS 真实网络栈</sub> | **`5.87 KiB`**（L4）/ **`16.32 KiB`**（Sans-I/O）/ **`59.84 KiB`**（真实 UDP QUIC） | `< 64 KiB` |
-| 单核加密 UDP 回环吞吐<br><sub>358.2 Mbps 为单核完整 UDP+QUIC+WebTransport 加密回环实测；1.12 Gbps 为纯 ChaCha20 加密算法微基准</sub> | **中位 `358.2 Mbps` / 峰值 `392.0 Mbps`**（`ChaCha20-Poly1305` `1.12 Gbps`） | `>= 350 Mbps` |
-| 零宿主导入 `wasm-gc` 浏览器 SDK 体积<br><sub>不依赖任何外部 JS 运行时或打包器，浏览器通过原生 WebAssembly API 即可直接实例化</sub> | **`~276 KiB`**（`web/lunacast_wasm.wasm`，含时间线与语音打断） | 零宿主导入 |
+| 100 个在线 QUIC 订阅端 | 每连接 RSS 增量为 Ubuntu 59.80 KiB、macOS 58.56 KiB | [CI，2026-12-13](https://github.com/websprit/LunaCast/actions/runs/49037961413) |
+| 四引擎对照，BBR、SFrame、10 个订阅端 | 5%、10%、20% 丢包下 MoonQUIC 每档均收齐 15,000 帧，写入至接收 P99 中位数分别为 307、388、545 ms。 | [Kubernetes 对照，2026-12-12](./docs/benchmarks/quic-fanout-20261212.zh-CN.md) |
+| MoonQUIC `56f97a5`，无损路径，100 个订阅端 | 收发两端重新构建，三轮收齐 37,500/37,500 帧，聚合目标 1 Gbps，接收吞吐中位数为 994.43 Mbps。 | [原生专项，2026-12-12](./docs/benchmarks/quic-tail-20261212.zh-CN.md) |
+| Chrome 与 MoonQUIC，20% 丢包，每轮 30 秒 | 28/30 轮通话通过，绘制 P99 中位数为 468.1 ms。两轮画面间隔超过 3 秒。 | [Chrome 专项，2026-12-12](./docs/benchmarks/quic-tail-20261212.zh-CN.md) |
 
-> 完整微基准测试、4-Worker K8s + 6 实例 Chrome 视频会议压测数据、性能优化架构与生产调优建议见 [docs/performance.zh-CN.md](./docs/performance.zh-CN.md)。
+测试条件、逐轮数据、适用范围和复测命令见[性能指南](./docs/performance.zh-CN.md)。
+
 
 ---
 
@@ -163,8 +163,8 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 ## 开发路线图（Roadmap）
 
 - [x] **Phase 0 — 项目初始化**：仓库搭建、四层包边界定义与中英文架构蓝图。
-- [x] **Phase 1 — 传输层地基验证与压测**：完成 `moonquic` + `moontls` 审计与基准实测（`ChaCha20-Poly1305` 1.12 Gbps 双工 / 671 Mbps 全栈，`bench/phase1_probe`）。
-- [x] **Phase 2 — WebTransport over HTTP/3**：实现 `webtransport_h3`、`driver`、`cid` 与 `bench/wt_echo`（中位 358 Mbps UDP 下行 + 无头 Chrome 自动化 E2E）。
+- [x] **Phase 1 — 传输层基准**通过 `bench/phase1_probe` 测量包保护和 `moonquic` + `moontls` 协议栈。
+- [x] **Phase 2 — WebTransport over HTTP/3** 包含 `webtransport_h3`、`driver`、`cid`、`bench/wt_echo`、UDP 基准与无头 Chrome 测试。
 - [x] **Phase 3 — Sans-I/O MOQT 协议核**：实现 `moqt/{wire,session}`（`draft-23`）、`loc`（`draft-05`）与 `msf`（`draft-02`），通过 10 万组变异测试及 `meetecho/imquic` 互操作（Raw QUIC 7/7 + WebTransport 7/7）。
 - [x] **Phase 4 — MoQ Relay 转发引擎**：实现零拷贝 `RelayEngine`、64 MiB LRU `TrackCache` / `FETCH` 与两级 `PeerPacer` 拥塞裁剪（`bench/phase4_relay_bench`）。
 - [x] **Phase 5 — 多进程集群与跨机级联**：实现 `cluster`（`etcd`/`redis`/`gossip`/`standalone`）、L2 32B 回环 + L3 Raw QUIC mTLS 级联、中途 `SIGKILL` 自愈与 `GOAWAY` 排空（`bench/lunacast_bench`、`bpf/`）。
@@ -228,7 +228,7 @@ node --test sdk/ts/test/*.test.mjs
 QUICK=1 ./scripts/bench_netem_matrix.sh
 ```
 
-在安装了 Google Chrome 的 OrbStack 主机上运行 `./scripts/verify_local_k8s.sh` 即可进行[本地 Kubernetes 验证](./docs/performance.zh-CN.md#63-本地-kubernetes-验证)。设置 `IMQUIC_EXAMPLES_DIR` 可加入独立客户端互操作测试。脚本会打印结果目录，并在退出时删除临时命名空间。
+在安装了 Google Chrome 的 OrbStack 主机上运行 `./scripts/verify_local_k8s.sh` 即可进行[本地 Kubernetes 验证](./docs/performance.zh-CN.md#local-k8s)。设置 `IMQUIC_EXAMPLES_DIR` 可加入独立客户端互操作测试。脚本会打印结果目录，并在退出时删除临时命名空间。
 
 ---
 

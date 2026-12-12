@@ -314,7 +314,7 @@ sudo systemctl enable --now lunacast
 
 - **Helm 与全链路可观测**：使用标准 Chart [`deploy/helm/lunacast/`](../deploy/helm/lunacast/) 一键部署（通过 `helm lint`/`helm template` 校验，支持 `DaemonSet`/`StatefulSet`、`--server-mode=sfu|relay`、三级 `--cascade-reannounce` 及可选 `recorder`/`rtmpIngest`），导入 [`deploy/grafana/lunacast-overview.json`](../deploy/grafana/lunacast-overview.json)（覆盖 26 组 Prometheus 指标）并启用 [`deploy/k8s/monitoring/`](../deploy/k8s/monitoring/) 告警规则。
 - **合规录制与 DVR 点播回放**：签发录制器票据（`lunacast token --room=<id> --sub=rec1 --hidden=true --recorder=true --can-publish=false`）并运行 `lunacast-recorder record --room <id> --format both`（输出 `0600` `.moqa` + CMAF fMP4 + 可选 S3 SigV4 分片上传）。`web/meeting.html` 所有参会者自动收到房间 MSF Catalog 标记 `com.lunacast.recording.active.v1` 并点亮 **`● REC`** 指示徽章；使用 `lunacast-recorder replay` 回放并配合 `lunacast-cli fetch --from-ms <pts_ms>` 精准定位。
-- **零转码 OBS RTMP/RTMPS 直播推流**：运行 `lunacast-rtmp-ingest --rtmp-listen=0.0.0.0:1935 --tls-cert-file=... --tls-key-file=... --relay-addr=...`，通过 `web/watch.html` 低延迟直播原生 H.264/H.265 + AAC-LC（`mp4a.40.2`）/ Opus 流。
+- 使用 **OBS 直播推流**时，运行 `lunacast-rtmp-ingest --rtmp-listen=0.0.0.0:1935 --tls-cert-file=... --tls-key-file=... --relay-addr=...`，打开 `web/watch.html` 播放 OBS 经 RTMP/RTMPS 推送的 H.264/H.265 视频和 AAC-LC（`mp4a.40.2`）或 Opus 音频，无需转码。
 - **实时 AI 语音 Agent 与自动 E2EE 纪元轮换**：配置 `--agent-dispatch-webhook=<https-url>` 实现首人入会自动调度与 `RESET_STREAM(CANCELLED=0x0)` 语音打断（见 `examples/05_ai_voice_agent_demo.sh`）；签发管理员票据（`lunacast token --room=<id> --sub=mod --admin=true`）向 `e2ee-ctrl` 发布 `lunacast.e2ee.epoch.v1` 事件驱动全员自动有界轮换（`cur < next <= cur + 64`）及可插拔 KMS/MLS PCS 密钥注入，踢人 Webhook 自动携带 `"recommended_e2ee_rotation": true`。
 
 ---

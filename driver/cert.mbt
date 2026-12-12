@@ -433,7 +433,7 @@ pub fn generate_deterministic_p256_cert(
 }
 
 ///|
-/// Build a `@tls.Server` enforcing ChaCha20-Poly1305 first (2.96x faster in pure MoonBit).
+/// Build a `@tls.Server` that prefers ChaCha20-Poly1305.
 pub fn build_tls_server(
   cert : ServerCert,
   alpn~ : Array[String] = ["h3", "moqt-23"],
