@@ -2,7 +2,7 @@
 /// Phase 4 Native Relay benchmark & full-stack L2b+L3+L4 RSS verification harness.
 ///
 /// Modes (passed via CLI arg):
-/// - `latency` (default): 1-to-100 fan-out benchmark using zero-closure `poll_peer_next`,
+/// - `latency [subscribers]` (default 100): 1-to-N fan-out using zero-closure `poll_peer_next`,
 ///   deferring ACKs to the next frame tick (real non-zero in-flight watermarks), touching
 ///   emitted prefix + payload bytes to defeat dead-code elimination, and reporting P50/P95/P99/Max
 ///   latency in microseconds plus honest zero-copy slice-delivery rate.
@@ -53,7 +53,9 @@ fn run_latency_bench(
     track_ns: { parts: [b"bench", b"stage"], },
     name: b"video-hd",
   }
-  ignore(engine.register_publisher(pub_p, track, 0UL, kind=Video))
+  guard engine.register_publisher(pub_p, track, 0UL, kind=Video) is Some(_) else {
+    abort("latency benchmark could not register publisher")
+  }
 
   let viewers : Array[@relay.PeerId] = Array(capacity=subscribers)
   let pending_acks : Array[InFlightCredit] = Array(capacity=subscribers)
@@ -61,7 +63,9 @@ fn run_latency_bench(
     let vp = engine.add_peer().unwrap()
     viewers.push(vp)
     pending_acks.push({ stream_id: 0UL, bytes: 0, })
-    ignore(engine.subscribe(vp, 0UL, track))
+    guard engine.subscribe(vp, 0UL, track) is Ok(..) else {
+      abort("latency benchmark could not subscribe viewer \{i}")
+    }
   }
 
   let kf_props = mk_loc_props(0UL, true, false)
@@ -180,6 +184,10 @@ fn run_latency_bench(
   }
 
   let total_us = @bench.monotonic_clock_end(t_all)
+  let expected = rounds.to_uint64() * subscribers.to_uint64()
+  if total_deliveries != expected {
+    abort("incomplete fan-out: delivered \{total_deliveries} of \{expected}")
+  }
   samples.sort()
   let p50 = samples[samples.length() / 2]
   let p95 = samples[samples.length() * 95 / 100]
@@ -395,7 +403,11 @@ fn parse_pos_int(s : String, fallback : Int32) -> Int32 {
     if c < 48 || c > 57 {
       return fallback
     }
-    acc = acc * 10 + (c - 48)
+    let digit = c - 48
+    if acc > (2_147_483_647 - digit) / 10 {
+      return fallback
+    }
+    acc = acc * 10 + digit
   }
   if acc <= 0 {
     fallback
@@ -558,6 +570,22 @@ fn main {
     let secs = if args.length() >= 3 { parse_pos_int(args[2], 3) } else { 3 }
     run_soak_wallclock(secs)
   } else {
-    run_latency_bench(3000, 100, 4096)
+    // The publisher consumes one peer slot. Each viewer uses a single subscription.
+    let limit = @relay.RelayConfig::default().max_peers - 1
+    let subscribers = if args.length() >= 3 {
+      parse_pos_int(args[2], 0)
+    } else {
+      100
+    }
+    guard mode == "latency" &&
+      args.length() <= 3 &&
+      subscribers >= 1 &&
+      subscribers <= limit else {
+      println(
+        "Usage: phase4_relay_bench latency [subscribers] (1..\{limit}, default 100)",
+      )
+      @env.exit(2)
+    }
+    run_latency_bench(3000, subscribers, 4096)
   }
 }

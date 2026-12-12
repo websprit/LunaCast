@@ -12,7 +12,7 @@ spec:
         - alert: LunaCastPacerDropSpike
           expr: |
             sum by (node_id, reason) (rate(lunacast_pacer_dropped_objects_total[5m]))
-              / clamp_min(sum by (node_id) (rate(lunacast_objects_fanned_out_total[5m])), 1) > 0.05
+              / on (node_id) group_left clamp_min(sum by (node_id) (rate(lunacast_objects_fanned_out_total[5m])), 1) > 0.05
           for: 3m
           labels:
             severity: warning
@@ -29,6 +29,29 @@ spec:
             summary: "LunaCast ClusterDirectory resync storm on node {{ $labels.node_id }}"
             description: "More than 5 full directory resyncs in 10 minutes; inspect etcd/Redis/Gossip network health."
 
+        - alert: LunaCastExpiredRoutes
+          expr: sum by (node_id, kind) (lunacast_route_leases{state="expired"}) > 0
+          for: 30s
+          labels:
+            severity: critical
+          annotations:
+            summary: "LunaCast routes have exceeded their lease deadline"
+        - alert: LunaCastRouteWritesFailing
+          expr: sum by (node_id, kind) (increase(lunacast_route_write_failures_total[5m])) > 5
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "LunaCast directory writes are failing repeatedly"
+        - alert: LunaCastSlowSFUTicks
+          expr: |
+            sum by (node_id, worker_slot) (rate(lunacast_sfu_tick_overruns_total[5m]))
+              / clamp_min(sum by (node_id, worker_slot) (rate(lunacast_sfu_tick_duration_ms_count[5m])), 0.01) > 0.01
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "More than 1% of SFU control ticks exceed 100 ms"
         - alert: LunaCastHighFirstFrameLatency
           expr: |
             histogram_quantile(0.99, sum by (node_id, le) (rate(lunacast_first_frame_latency_ms_bucket[5m]))) > 500

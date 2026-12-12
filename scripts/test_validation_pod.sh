@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Runs inside the validation image, including private loopback test servers.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+targets=(. cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk)
+uname -sm
+moon version
+lunacast --version
+python3 scripts/check_package_boundaries.py
+python3 scripts/check_protocol_matrix.py
+python3 scripts/check_deploy_manifests.py
+make -C bpf selftest CLANG=gcc
+moon fmt --check
+moon check --target native --deny-warn
+moon check --target wasm-gc --deny-warn "${targets[@]}"
+./scripts/build_web_wasm.sh
+moon test --target native -j 2
+LUNACAST_TEST_REDIS=1 moon test --target native server/route_redis_test.mbt
+moon test --target wasm-gc "${targets[@]}"
+node scripts/test_sframe_webcrypto.mjs
+./scripts/test_cli_e2e.sh
+./scripts/build_ffi.sh
+python3 sdk/python/tests/test_python_sdk.py -v
+node --test sdk/ts/test/*.test.mjs
+./examples/05_ai_voice_agent_demo.sh --smoke-check
+./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
+# Only skip the old external cluster probe. The host validates the live
+# worker slots and eBPF attachments separately, in this same namespace.
+./scripts/bench_chaos_k8s.sh --skip-k8s
+./scripts/bench_phase5_cluster.sh
+RUNS=1 ./scripts/bench_phase4_relay.sh
+for n in 500 1000; do phase4_relay_bench latency "$n"; done
+moon bench --target native server/sfu_schedule_wbtest.mbt
+echo VALIDATION_POD_OK

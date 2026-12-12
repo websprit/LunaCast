@@ -210,18 +210,9 @@ fn WorkerRuntime::apply_incoming_room_sync(
       ],
     }
     let had_ns = self.has_any_sibling_ns(pub_ns)
-    self.record_sibling_ns(pub_ns, peer_slot)
+    self.record_sibling_ns(pub_ns, peer_slot, now_ms~)
     if !had_ns {
       self.fanout_external_ns_event(ctx, pub_ns, true, now_us)
-      if self.cfg.worker_slot == b'\x00' &&
-        self.cfg.workers > 1 &&
-        self.cfg.cluster_kind != StandaloneDir {
-        ignore(
-          ctx.pending_ext_ns_announces.try_put(pub_ns) catch {
-            _ => false
-          },
-        )
-      }
     }
     self.record_sibling_room_track(peer_slot, room_id, uid, tname)
     let caps : @sfu.ParticipantCapabilities = {
@@ -477,7 +468,7 @@ fn WorkerRuntime::tick_ws_sfu_subscribers(
   self : WorkerRuntime,
   ctx : WorkerRunCtx,
   now_us : Int64,
-  now_ms : UInt64,
+  tick_cache : Map[@relay.TrackId, @sfu.VideoTrackDemand],
 ) -> Unit {
   for _, wp in self.ws_peers {
     let ws_cong : @sfu.TransportCongestion = {
@@ -488,92 +479,17 @@ fn WorkerRuntime::tick_ws_sfu_subscribers(
       pto_count: 0,
       jwt_rate_cap_bps: wp.max_bitrate_bps,
     }
-    let mut audio_reserved = 0L
-    let demands : Array[@sfu.VideoTrackDemand] = []
-    let active_ags : Array[String] = []
-    let sub_lookup : Array[
-      (String, UInt64, @relay.TrackId, @wire.FullTrackName),
-    ] = []
-    let mut ui_idx = 0
-    for entry in wp.req_streams {
-      if entry.1 is SubSubscribe(req_id) &&
-        self.relay.subscription_track(wp.peer_id, req_id) is Some(sub_tr) {
-        if is_system_reserved_namespace(sub_tr.track_ns) {
-          continue
-        }
-        if is_audio_track_name(sub_tr.name) {
-          audio_reserved += 64_000L
-          continue
-        }
-        guard self.relay.find_track(sub_tr) is Some(tid) else { continue }
-        let (part_id, is_dom) = match
-          parse_room_participant_ns(sub_tr.track_ns) {
-          Some((rid, uid)) => (uid, self.dominant_speaker(rid) == Some(uid))
-          None => ("", false)
-        }
-        let (ag, layers) = self.resolve_simulcast_demand_layers(sub_tr)
-        if active_ags.contains(ag) {
-          continue
-        }
-        active_ags.push(ag)
-        demands.push({
-          alt_group: ag,
-          participant_id: part_id,
-          is_active_speaker: is_dom,
-          is_screen_share: is_screen_share_track_name(sub_tr.name),
-          ui_priority: ui_idx,
-          layers,
-        })
-        sub_lookup.push((ag, req_id, tid, sub_tr))
-        ui_idx += 1
-      }
-    }
-    for
-      sact in wp.switcher.prune_groups_not_in(active_ags, self.dynacast, now_ms) {
-      self.apply_ws_switch_action(wp, sact, now_us, ctx=Some(ctx))
-    }
-    let allocs = wp.bwe.allocate(ws_cong, audio_reserved, demands, now_ms)
-    for alloc in allocs {
-      for item in sub_lookup {
-        let (ag, req_id, tid, cur_sub_tr) = item
-        if ag == alloc.alt_group {
-          self.relay.set_subscription_max_layers(
-            wp.peer_id,
-            req_id,
-            tid,
-            alloc.max_lid,
-            alloc.max_tid,
-          )
-          let cong_paused = alloc.layer_index < 0
-          let cong_changed = self.relay.set_subscription_congestion_paused(
-            wp.peer_id,
-            req_id,
-            tid,
-            cong_paused,
-          )
-          if cong_changed && !cong_paused {
-            self.dispatch_dynacast_action(
-              @sfu.SeedKeyframe(track=cur_sub_tr, attempt=0),
-              now_us,
-            )
-          }
-          if wp.switcher.active_track(ag) is None {
-            ignore(
-              wp.switcher.request_switch(ag, cur_sub_tr, self.dynacast, now_ms),
-            )
-          }
-          if alloc.target_track is Some(ttr) {
-            for
-              sact in wp.switcher.request_switch(ag, ttr, self.dynacast, now_ms) {
-              self.apply_ws_switch_action(wp, sact, now_us, ctx=Some(ctx))
-            }
-          }
-          break
-        }
-      }
-    }
-    for sact in wp.switcher.tick(self.dynacast, now_ms) {
-      self.apply_ws_switch_action(wp, sact, now_us, ctx=Some(ctx))
-    }
+    ignore(
+      self.schedule_sfu_peer(
+        wp.peer_id,
+        wp.req_streams,
+        wp.switcher,
+        wp.bwe,
+        ws_cong,
+        tick_cache,
+        now_us,
+        act => self.apply_ws_switch_action(wp, act, now_us, ctx=Some(ctx)),
+      ),
+    )
   }
 }

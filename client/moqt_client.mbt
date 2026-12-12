@@ -33,7 +33,7 @@ pub fn MoqtClientConfig::new(
   insecure_dev_cert~ : Bool = false,
   auth_jwt~ : Bytes = b"",
   high_throughput~ : Bool = false,
-  implementation~ : Bytes = b"lunacast-client/0.1.0",
+  implementation~ : Bytes = b"lunacast-client/0.2.0",
 ) -> MoqtClientConfig {
   {
     endpoint,
@@ -140,6 +140,7 @@ pub fn parse_trusted_certs(raw : BytesView) -> Array[Bytes] raise {
 pub struct MoqtClient {
   priv server_addr : @socket.Addr
   priv quic : @conn.Client
+  priv activity : @driver.ClientActivity
   priv moqt : @session.MoqtSession
   priv mut udp : @socket.UdpClient
   priv clock : @driver.MonotonicClock
@@ -254,6 +255,7 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
   {
     server_addr,
     quic,
+    activity: @driver.ClientActivity::new(quic),
     moqt: @session.MoqtSession::new(
       Client,
       transport=NativeQuic,
@@ -529,7 +531,8 @@ fn MoqtClient::flush_moqt(self : MoqtClient) -> Unit {
       @session.ResetStream(sid, code) => self.quic.sender.abandon(sid, code)
       @session.StopSending(sid, code) =>
         self.quic.sender.queue_control(StopSending(id=sid, error_code=code))
-      @session.ReleaseStream(sid) => self.quic.streams.release(sid)
+      @session.ReleaseStream(sid) =>
+        @driver.release_client_stream(self.quic, sid)
       @session.CloseSession(code, _) => {
         self.quic.close(code, b"", self.clock.now_us(), application=true)
         self.closed = true
@@ -780,7 +783,7 @@ pub async fn MoqtClient::pump_once(
     return
   }
   let us0 = self.clock.now_us()
-  self.quic.tick(us0)
+  self.activity.tick(us0)
 
   if self.quic.is_connected() && !self.setup_sent {
     self.setup_sent = true
@@ -822,7 +825,7 @@ pub async fn MoqtClient::pump_once(
     guard rx_opt is Some(n) && n > 0 else { break }
     rx_loops += 1
     let pkt = Bytes::from_array(self.rx_buf[:n])
-    self.quic.recv(pkt, self.clock.now_us()) catch {
+    self.activity.recv(pkt, self.clock.now_us()) catch {
       _ => ()
     }
   }

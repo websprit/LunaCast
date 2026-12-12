@@ -143,9 +143,109 @@ test "Stage 8.1: CascadeTreeState prefix aggregation, anti-loop hop_path, holddo
     5_200UL,
   )
   assert_eq(pm2.length(), 0)
+  // Both re-announcements share the Mid node id. Compare hop paths for equal costs.
+  let tied : @cluster.RouteOrigin = {
+    ..slow_rt,
+    route_cost: origin_rt.route_cost,
+  }
+  let (pm3, _) = state.plan_tick(
+    2,
+    20UL,
+    150U,
+    2_000UL,
+    10_000UL,
+    [(deep_ns, tied), (deep_ns, origin_rt)],
+    _ => false,
+    5_400UL,
+  )
+  assert_true(pm3.is_empty())
   // Drain immediately withdraws all announced prefixes without waiting for holddown.
   let drained = state.drain_withdraw_all()
   assert_eq(drained, [agg])
+  assert_eq(state.active_count(), 0)
+}
+
+///|
+test "CascadeTreeState admits and keeps 256 prefixes live under renewal and churn" {
+  let pulls : Array[(@wire.TrackNamespace, @cluster.RouteOrigin)] = []
+  for i in 0..<256 {
+    let ns : @wire.TrackNamespace = {
+      parts: [b"room", Bytes::make(1, i.to_byte()), b"alice"],
+    }
+    pulls.push(
+      (
+        ns,
+        {
+          namespace_prefix: ns,
+          origin_node: 1,
+          hop_count: b'\x00',
+          revision: 1UL,
+          lease_until_ms: 99_999UL,
+          hop_path: [1],
+          route_cost: 100U,
+          origin_epoch: 10UL,
+        },
+      ),
+    )
+  }
+  let state = @server.CascadeTreeState::new()
+  let deadlines : Map[Bytes, UInt64] = Map([])
+  let ttl = @cluster.default_lease_ttl_ms
+  for tick in 0..<=300 {
+    let now = tick.to_uint64() * 200UL
+    // Constant cost changes at the head of the input must not starve new prefixes.
+    for i in 0..<16 {
+      let (ns, rt) = pulls[i]
+      pulls[i] = (ns, { ..rt, route_cost: 100U + tick.reinterpret_as_uint(), })
+    }
+    let (pubs, withs) = state.plan_tick(
+      2,
+      20UL,
+      150U,
+      2_000UL,
+      ttl / 3UL,
+      pulls,
+      _ => false,
+      now,
+    )
+    assert_true(withs.is_empty())
+    if tick == 0 {
+      assert_eq(pubs.length(), 16)
+    }
+    for _, expires in deadlines {
+      assert_true(expires > now)
+    }
+    for p in pubs {
+      deadlines[p.namespace_prefix.parts[1]] = now + ttl
+    }
+    if now >= ttl {
+      assert_eq(deadlines.length(), 256)
+      assert_eq(state.active_count(), 256)
+    }
+  }
+  // A mass departure must not consume or wait for admission tokens.
+  let _ = state.plan_tick(
+    2,
+    20UL,
+    150U,
+    2_000UL,
+    ttl / 3UL,
+    [],
+    _ => false,
+    60_200UL,
+  )
+  let (_, withs) = state.plan_tick(
+    2,
+    20UL,
+    150U,
+    2_000UL,
+    ttl / 3UL,
+    [],
+    _ => false,
+    62_200UL,
+  )
+  assert_eq(withs.length(), 256)
+  assert_eq(state.total_withdrawn(), 256UL)
   assert_eq(state.active_count(), 0)
 }
 

@@ -144,13 +144,6 @@ fn decide_impairment(cfg : NetemCfg, rng : Ref[UInt64]) -> Int32? {
 }
 
 ///|
-priv struct ClientLane {
-  client_addr : @socket.Addr
-  upstream_udp : @socket.UdpClient
-  up_tx_q : @async.Queue[Bytes]
-}
-
-///|
 async fn run_proxy(cfg : NetemCfg) -> Unit {
   if cfg.upstream.is_empty() {
     abort(
@@ -161,8 +154,7 @@ async fn run_proxy(cfg : NetemCfg) -> Unit {
   let upstream_addr = @socket.Addr::parse(cfg.upstream[:])
   let srv = @socket.UdpServer(listen_addr)
   defer srv.close()
-  let rng = Ref(cfg.seed)
-  let lanes : Array[ClientLane] = []
+  let pool = LanePool::new(cfg, upstream_addr)
 
   @stdio.stdout.write(
     "NETEM_PROXY_READY listen=\{srv.addr} upstream=\{upstream_addr} loss_pct=\{cfg.loss_pct} rtt_ms=\{cfg.rtt_ms} jitter_ms=\{cfg.jitter_ms} reorder_pct=\{cfg.reorder_pct} seed=\{cfg.seed}\n",
@@ -170,14 +162,13 @@ async fn run_proxy(cfg : NetemCfg) -> Unit {
 
   @async.with_task_group(group => {
     // Dedicated serialized sender for `srv.sendto` (never race concurrent writers on one UDP fd).
-    let client_tx_q : @async.Queue[(Bytes, @socket.Addr)] = @async.Queue(
-      kind=Unbounded,
-    )
-    group.spawn_bg(no_wait=true, allow_failure=true, () => {
+    group.spawn_bg(no_wait=true, () => {
       while !@async.is_being_cancelled() {
-        let (pkt, dst) = client_tx_q.get()
-        srv.sendto(pkt, dst) catch {
-          _ => ()
+        let reply = pool.replies.get()
+        if reply.live.val {
+          srv.sendto(reply.bytes, reply.dst) catch {
+            _ => ()
+          }
         }
       }
     })
@@ -188,90 +179,10 @@ async fn run_proxy(cfg : NetemCfg) -> Unit {
       if n <= 0 {
         continue
       }
-      let pkt = Bytes::from_array(rx_buf[:n])
-      let mut found : ClientLane? = None
-      for lane in lanes {
-        if @driver.addr_eq(lane.client_addr, peer_addr) {
-          found = Some(lane)
-          break
-        }
+      let lane = pool.get_lane(group, peer_addr)
+      if decide_impairment(cfg, pool.rng) is Some(delay) {
+        lane.incoming.put((Bytes::from_array(rx_buf[:n]), delay))
       }
-      let lane = match found {
-        Some(l) => l
-        None => {
-          if lanes.length() >= 256 {
-            let old = lanes.remove(0)
-            old.upstream_udp.close()
-          }
-          let up = @socket.UdpClient(upstream_addr)
-          let up_tx_q : @async.Queue[Bytes] = @async.Queue(kind=Unbounded)
-          let created : ClientLane = {
-            client_addr: peer_addr,
-            upstream_udp: up,
-            up_tx_q,
-          }
-          lanes.push(created)
-          // Dedicated serialized sender for this lane's `upstream_udp`.
-          group.spawn_bg(no_wait=true, allow_failure=true, () => {
-            while !@async.is_being_cancelled() {
-              let out_pkt = up_tx_q.get()
-              up.send(out_pkt) catch {
-                _ => break
-              }
-            }
-          })
-          // Dedicated upstream->client responder coroutine for this client lane.
-          group.spawn_bg(no_wait=true, allow_failure=true, () => {
-            defer up.close()
-            let rbuf = FixedArray::make(65536, b'\x00')
-            while !@async.is_being_cancelled() {
-              let rn = up.recv(rbuf) catch { _ => break }
-              if rn <= 0 {
-                continue
-              }
-              let rpkt = Bytes::from_array(rbuf[:rn])
-              match decide_impairment(cfg, rng) {
-                None => ()
-                Some(d) =>
-                  if d <= 0 {
-                    ignore(
-                      client_tx_q.try_put((rpkt, peer_addr)) catch {
-                        _ => false
-                      },
-                    )
-                  } else {
-                    group.spawn_bg(no_wait=true, allow_failure=true, () => {
-                      @async.sleep(d)
-                      ignore(
-                        client_tx_q.try_put((rpkt, peer_addr)) catch {
-                          _ => false
-                        },
-                      )
-                    })
-                  }
-              }
-            }
-          })
-          created
-        }
-      }
-
-      match decide_impairment(cfg, rng) {
-        None => ()
-        Some(d) =>
-          if d <= 0 {
-            ignore(lane.up_tx_q.try_put(pkt) catch { _ => false })
-          } else {
-            let target_q = lane.up_tx_q
-            group.spawn_bg(no_wait=true, allow_failure=true, () => {
-              @async.sleep(d)
-              ignore(target_q.try_put(pkt) catch { _ => false })
-            })
-          }
-      }
-    }
-    for l in lanes {
-      l.upstream_udp.close()
     }
   })
 }

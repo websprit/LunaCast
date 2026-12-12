@@ -43,8 +43,6 @@ priv struct WorkerRunCtx {
   clock : @driver.MonotonicClock
   pending_ns_announces : @async.Queue[@wire.TrackNamespace]
   pending_ns_withdraws : @async.Queue[@wire.TrackNamespace]
-  pending_ext_ns_announces : @async.Queue[@wire.TrackNamespace]
-  pending_ext_ns_withdraws : @async.Queue[@wire.TrackNamespace]
   mut bound_quic_addr : @socket.Addr?
   mut bound_mesh_addr : @socket.Addr?
   mut kick_quic_tx : () -> Unit
@@ -194,7 +192,6 @@ pub struct WorkerRuntime {
   priv relay : @relay.RelayEngine
   priv loop_pub_peer : @relay.PeerId
   priv loop_sub_peer : @relay.PeerId
-  priv mesh_pub_peer : @relay.PeerId
   priv sfu_pub_peer : @relay.PeerId
   priv rooms : @sfu.RoomManager
   priv dynacast : @sfu.DynacastController
@@ -207,7 +204,7 @@ pub struct WorkerRuntime {
     (@sfu.ActiveSpeakerObserver, String)?,
   ]
   priv parsed_room_catalogs : Map[String, (UInt64, @msf.MsfCatalog)]
-  priv mut last_sfu_tick_ms : UInt64
+  priv mut next_sfu_tick_ms : UInt64
   priv room_catalog_aliases : Map[String, UInt64]
   priv room_catalog_empty_since : Map[String, UInt64]
   priv muted_participant_roles : Map[String, Bool]
@@ -224,22 +221,24 @@ pub struct WorkerRuntime {
   priv loop_pulls : @cascade.LoopPullTable
   priv active_l2_pulls : Map[Bytes, ActiveL2Pull]
   priv active_l3_pulls : Map[Bytes, ActiveL3Pull]
+  priv route_leases : RouteLeases
+  priv sibling_pulls : Map[Byte, SiblingPulls]
   priv cascade_tree : CascadeTreeState
   priv pending_loop_reqs : @async.Queue[(Byte, UInt32, @wire.FullTrackName)]
   priv sibling_loops : Array[(Byte, String)]
-  priv sibling_ns_owners : Array[(@wire.TrackNamespace, Byte)]
+  priv sibling_ns_owners : Map[Bytes, (@wire.TrackNamespace, Array[Byte])]
   priv sibling_room_tracks : Array[(Byte, String, String, String)]
   priv sibling_recorders : Array[(Byte, String, String)]
   priv sibling_sinks : Map[Bytes, Array[SiblingSubSink]]
   priv mut sibling_sink_count : Int32
   priv l2_ctrl_conns : Map[String, @socket.Tcp]
-  priv l2_ctrl_locks : Map[String, @async.Semaphore]
-  priv pending_sibling_resync : @async.Queue[(Byte, String)]
+  priv l2_ctrl_locks : Map[String, L2ControlSlot]
+  priv pending_sibling_resync : Map[Byte, String]
   priv pending_mesh_reqs : @async.Queue[
     (UInt16, String, Byte, @wire.FullTrackName),
   ]
   priv pending_mesh_unsubs : @async.Queue[(UInt16, @wire.FullTrackName)]
-  priv local_published_ns : Array[@wire.TrackNamespace]
+  priv local_published_ns : Map[Bytes, @wire.TrackNamespace]
   priv mut virtual_alias_seq : UInt64
   priv mut loop_sub_req_seq : UInt64
   priv mut last_cascade_reap_ms : UInt64
@@ -260,6 +259,7 @@ pub struct WorkerRuntime {
   priv mut directory_full_resyncs_cached : UInt64
   priv sub_setup_hist : FixedHistogram8
   priv first_frame_hist : FixedHistogram8
+  priv sfu_tick_hist : FixedHistogram8
   priv track_pub_start_ms : Map[Bytes, UInt64]
   /// Plan B whole-node metrics cache on Worker 0 (`sibling_slot -> WorkerMetricsSnapshot`).
   priv sibling_metrics : Map[Byte, WorkerMetricsSnapshot]
@@ -283,9 +283,6 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
   }
   guard relay.add_peer(is_internal=true) is Some(loop_sub_peer) else {
     raise Failure::Failure("failed allocating internal loop_sub_peer")
-  }
-  guard relay.add_peer(is_internal=true) is Some(mesh_pub_peer) else {
-    raise Failure::Failure("failed allocating internal mesh_pub_peer")
   }
   guard relay.add_peer(is_internal=true) is Some(sfu_pub_peer) else {
     raise Failure::Failure("failed allocating internal sfu_pub_peer")
@@ -321,7 +318,6 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     relay,
     loop_pub_peer,
     loop_sub_peer,
-    mesh_pub_peer,
     sfu_pub_peer,
     rooms: @sfu.RoomManager::new(),
     dynacast: @sfu.DynacastController::new(),
@@ -331,7 +327,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     switcher_tid_cache: Map([]),
     audio_speaker_tid_cache: Map([]),
     parsed_room_catalogs: Map([]),
-    last_sfu_tick_ms: 0UL,
+    next_sfu_tick_ms: 0UL,
     room_catalog_aliases: Map([]),
     room_catalog_empty_since: Map([]),
     muted_participant_roles: Map([]),
@@ -348,20 +344,22 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     loop_pulls: @cascade.LoopPullTable::new(),
     active_l2_pulls: Map([]),
     active_l3_pulls: Map([]),
+    route_leases: RouteLeases::new(),
+    sibling_pulls: Map([]),
     cascade_tree: CascadeTreeState::new(),
     pending_loop_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
     sibling_loops,
-    sibling_ns_owners: [],
+    sibling_ns_owners: Map([]),
     sibling_room_tracks: [],
     sibling_recorders: [],
     sibling_sinks: Map([]),
     sibling_sink_count: 0,
     l2_ctrl_conns: Map([]),
     l2_ctrl_locks: Map([]),
-    pending_sibling_resync: @async.Queue(kind=Blocking(internal_queue_cap)),
+    pending_sibling_resync: Map([]),
     pending_mesh_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
     pending_mesh_unsubs: @async.Queue(kind=Blocking(internal_queue_cap)),
-    local_published_ns: [],
+    local_published_ns: Map([]),
     virtual_alias_seq: 10_000UL,
     loop_sub_req_seq: 1UL,
     last_cascade_reap_ms: 0UL,
@@ -380,6 +378,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     directory_full_resyncs_cached: 0UL,
     sub_setup_hist: FixedHistogram8::new(),
     first_frame_hist: FixedHistogram8::new(),
+    sfu_tick_hist: FixedHistogram8::new(),
     track_pub_start_ms: Map([]),
     sibling_metrics: Map([]),
   }
@@ -479,36 +478,31 @@ pub fn WorkerRuntime::register_sibling_loop(
       if old_addr == addr {
         return
       }
+      self.l2_ctrl_locks.remove(old_addr)
       if self.l2_ctrl_conns.get(old_addr) is Some(old_tcp) {
         old_tcp.close()
         self.l2_ctrl_conns.remove(old_addr)
       }
       // Purge stale namespace & room-track ownership records from a restarted/replaced sibling slot.
-      let mut k = 0
-      while k < self.sibling_ns_owners.length() {
-        if self.sibling_ns_owners[k].1 == slot {
-          ignore(self.sibling_ns_owners.remove(k))
-        } else {
-          k += 1
+      let lost : Array[@wire.TrackNamespace] = []
+      for _, (ns, slots) in self.sibling_ns_owners {
+        if slots.contains(slot) {
+          lost.push(ns)
         }
       }
+      for ns in lost {
+        self.remove_sibling_ns(ns, slot)
+      }
+      self.sibling_pulls.remove(slot)
       self.purge_restarted_sibling_rooms(slot, now_ms)
       self.sibling_loops[i] = (slot, addr)
-      ignore(
-        self.pending_sibling_resync.try_put((slot, addr)) catch {
-          _ => false
-        },
-      )
+      self.pending_sibling_resync[slot] = addr
       return
     }
   }
   if self.sibling_loops.length() < 256 {
     self.sibling_loops.push((slot, addr))
-    ignore(
-      self.pending_sibling_resync.try_put((slot, addr)) catch {
-        _ => false
-      },
-    )
+    self.pending_sibling_resync[slot] = addr
   }
 }
 
@@ -531,18 +525,22 @@ fn WorkerRuntime::record_sibling_ns(
   self : WorkerRuntime,
   ns : @wire.TrackNamespace,
   owner_slot : Byte,
+  now_ms~ : UInt64 = 0UL,
 ) -> Unit {
   if owner_slot == self.cfg.worker_slot {
     return
   }
-  for i = 0; i < self.sibling_ns_owners.length(); i = i + 1 {
-    let (cur_ns, cur_slot) = self.sibling_ns_owners[i]
-    if cur_slot == owner_slot && cur_ns == ns {
-      return
-    }
+  if !self.sibling_pulls.contains(owner_slot) {
+    self.sibling_pulls[owner_slot] = SiblingPulls::new(now_ms)
   }
-  if self.sibling_ns_owners.length() < 4096 {
-    self.sibling_ns_owners.push((ns, owner_slot))
+  let key = lease_key(ns)
+  if self.sibling_ns_owners.get(key) is Some((_, slots)) {
+    if !slots.contains(owner_slot) {
+      slots.push(owner_slot)
+    }
+  } else if self.sibling_ns_owners.length() < @cluster.default_max_routes {
+    self.route_leases.dirty = true
+    self.sibling_ns_owners[key] = (ns, [owner_slot])
   }
 }
 
@@ -552,13 +550,16 @@ fn WorkerRuntime::remove_sibling_ns(
   ns : @wire.TrackNamespace,
   owner_slot : Byte,
 ) -> Unit {
-  let mut i = 0
-  while i < self.sibling_ns_owners.length() {
-    let (cur_ns, cur_slot) = self.sibling_ns_owners[i]
-    if cur_slot == owner_slot && cur_ns == ns {
-      ignore(self.sibling_ns_owners.remove(i))
-    } else {
-      i += 1
+  let key = lease_key(ns)
+  guard self.sibling_ns_owners.get(key) is Some((_, slots)) else { return }
+  for i, slot in slots {
+    if slot == owner_slot {
+      ignore(slots.remove(i))
+      if slots.is_empty() {
+        self.sibling_ns_owners.remove(key)
+        self.route_leases.dirty = true
+      }
+      return
     }
   }
 }
@@ -568,12 +569,7 @@ fn WorkerRuntime::has_any_sibling_ns(
   self : WorkerRuntime,
   ns : @wire.TrackNamespace,
 ) -> Bool {
-  for i = 0; i < self.sibling_ns_owners.length(); i = i + 1 {
-    if self.sibling_ns_owners[i].0 == ns {
-      return true
-    }
-  }
-  false
+  self.sibling_ns_owners.contains(lease_key(ns))
 }
 
 ///|
@@ -612,7 +608,7 @@ fn WorkerRuntime::query_external_ns_suffixes(
     }
     out.push(sfx)
   }
-  for entry in self.sibling_ns_owners {
+  for _, entry in self.sibling_ns_owners {
     if extract_ns_suffix(sub_prefix, entry.0) is Some(sfx) {
       push_unique(sfx)
     }
@@ -702,10 +698,9 @@ fn WorkerRuntime::find_sibling_owner(
   self : WorkerRuntime,
   target_ns : @wire.TrackNamespace,
 ) -> Byte? {
-  for i = 0; i < self.sibling_ns_owners.length(); i = i + 1 {
-    let (pfx, slot) = self.sibling_ns_owners[i]
+  for _, (pfx, slots) in self.sibling_ns_owners {
     if @cluster.namespace_is_prefix(pfx, target_ns) {
-      return Some(slot)
+      return Some(slots[0])
     }
   }
   None
@@ -841,14 +836,11 @@ fn WorkerRuntime::remove_local_ns_if_unused(
   if self.has_remaining_local_ns(ns) {
     return
   }
-  let mut i = 0
-  while i < self.local_published_ns.length() {
-    if self.local_published_ns[i] == ns {
-      ignore(self.local_published_ns.remove(i))
-      ignore(withdraw_q.try_put(ns) catch { _ => false })
-      return
-    }
-    i += 1
+  let key = lease_key(ns)
+  if self.local_published_ns.contains(key) {
+    self.route_leases.dirty = true
+    self.local_published_ns.remove(key)
+    ignore(withdraw_q.try_put(ns) catch { _ => false })
   }
 }
 

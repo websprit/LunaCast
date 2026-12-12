@@ -777,60 +777,45 @@ fn WorkerRuntime::tick_sfu_controllers(
   now_us : Int64,
 ) -> Unit {
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-  if self.last_sfu_tick_ms != 0UL &&
-    now_ms > self.last_sfu_tick_ms &&
-    now_ms - self.last_sfu_tick_ms < sfu_tick_interval_ms {
+  if now_ms < self.next_sfu_tick_ms {
     return
   }
-  self.last_sfu_tick_ms = if now_ms == 0UL { 1UL } else { now_ms }
+  self.next_sfu_tick_ms = now_ms + sfu_tick_interval_ms
+  let start_us = ctx.clock.now_us()
+  defer self.observe_sfu_tick_us(ctx.clock.now_us() - start_us)
   self.sweep_expired_auth_sessions(now_us)
 
   // 1. Evaluate room ActiveSpeakerObservers and apply dominant-speaker video priority boosts!
   for _, obs in self.room_speakers {
     let snap = obs.evaluate(now_ms)
     for upd in snap.priority_updates {
-      for _, pc in self.conns {
-        if pc.closed {
-          continue
-        }
-        for entry in pc.req_streams {
+      let update = fn(
+        peer : @relay.PeerId,
+        streams : Array[(UInt64, SubStreamKind)],
+      ) {
+        for entry in streams {
           if entry.1 is SubSubscribe(req_id) &&
-            self.relay.subscription_track(pc.peer_id, req_id) ==
-            Some(upd.video_track) {
+            self.relay.subscription_track(peer, req_id) == Some(upd.video_track) {
             ignore(
-              self.relay.set_subscription_priority(
-                pc.peer_id,
-                req_id,
-                upd.priority,
-              ),
+              self.relay.set_subscription_priority(peer, req_id, upd.priority),
             )
           }
         }
       }
-      for _, wp in self.ws_peers {
-        for entry in wp.req_streams {
-          if entry.1 is SubSubscribe(req_id) &&
-            self.relay.subscription_track(wp.peer_id, req_id) ==
-            Some(upd.video_track) {
-            ignore(
-              self.relay.set_subscription_priority(
-                wp.peer_id,
-                req_id,
-                upd.priority,
-              ),
-            )
-          }
+      for _, pc in self.conns {
+        if !pc.closed {
+          update(pc.peer_id, pc.req_streams)
         }
+      }
+      for _, wp in self.ws_peers {
+        update(wp.peer_id, wp.req_streams)
       }
     }
   }
 
-  // 2. Reconcile Dynacast demand for all locally published tracks and run debounce/seeding timers!
-  for _, pc in self.conns {
-    if pc.closed {
-      continue
-    }
-    for tr in pc.published_tracks {
+  // 2. Reconcile all locally published tracks before running Dynacast timers.
+  let reconcile = fn(tracks : Array[@wire.FullTrackName]) {
+    for tr in tracks {
       if is_system_reserved_namespace(tr.track_ns) {
         continue
       }
@@ -840,136 +825,39 @@ fn WorkerRuntime::tick_sfu_controllers(
       }
     }
   }
-  for _, wp in self.ws_peers {
-    for tr in wp.published_tracks {
-      if is_system_reserved_namespace(tr.track_ns) {
-        continue
-      }
-      let cnt = self.total_downstream_demand(tr)
-      for act in self.dynacast.set_subscriber_count(tr, cnt, now_ms) {
-        self.dispatch_dynacast_action(act, now_us)
-      }
+  for _, pc in self.conns {
+    if !pc.closed {
+      reconcile(pc.published_tracks)
     }
+  }
+  for _, wp in self.ws_peers {
+    reconcile(wp.published_tracks)
   }
   for act in self.dynacast.tick(now_ms) {
     self.dispatch_dynacast_action(act, now_us)
   }
 
-  // 3. Per-subscriber QUIC congestion sampling -> Water-Filling BWE -> Pacer max_tid + Switcher!
+  // 3. Resolve each track once across both transports for this tick.
+  let tick_cache : Map[@relay.TrackId, @sfu.VideoTrackDemand] = Map([])
   for cid, pc in self.conns {
     if pc.closed || pc.moqt.state() != @session.Established {
       continue
     }
     guard self.sess_refs.get(cid) is Some(sess) else { continue }
     let cong = sample_quic_congestion(sess, jwt_rate_cap_bps=pc.max_bitrate_bps)
-    let mut audio_reserved = 0L
-    let demands : Array[@sfu.VideoTrackDemand] = []
-    let active_ags : Array[String] = []
-    let sub_lookup : Array[
-      (String, UInt64, @relay.TrackId, @wire.FullTrackName),
-    ] = []
-    let mut ui_idx = 0
-    for entry in pc.req_streams {
-      if entry.1 is SubSubscribe(req_id) &&
-        self.relay.subscription_track(pc.peer_id, req_id) is Some(sub_tr) {
-        if is_system_reserved_namespace(sub_tr.track_ns) {
-          continue
-        }
-        if is_audio_track_name(sub_tr.name) {
-          audio_reserved += 64_000L
-          continue
-        }
-        guard self.relay.find_track(sub_tr) is Some(tid) else { continue }
-        let (part_id, is_dom) = match
-          parse_room_participant_ns(sub_tr.track_ns) {
-          Some((rid, uid)) => (uid, self.dominant_speaker(rid) == Some(uid))
-          None => ("", false)
-        }
-        let (ag, layers) = self.resolve_simulcast_demand_layers(sub_tr)
-        // Deduplicate if a subscriber manually subscribed to multiple renditions of the same altGroup.
-        if active_ags.contains(ag) {
-          continue
-        }
-        active_ags.push(ag)
-        demands.push({
-          alt_group: ag,
-          participant_id: part_id,
-          is_active_speaker: is_dom,
-          is_screen_share: is_screen_share_track_name(sub_tr.name),
-          ui_priority: ui_idx,
-          layers,
-        })
-        sub_lookup.push((ag, req_id, tid, sub_tr))
-        ui_idx += 1
-      }
-    }
-    let mut switcher_dirty = false
-    let groups_before_prune = pc.switcher.group_count()
-    for
-      sact in pc.switcher.prune_groups_not_in(active_ags, self.dynacast, now_ms) {
-      switcher_dirty = true
-      self.apply_peer_switch_action(pc, sact, now_us, ctx=Some(ctx))
-    }
-    if pc.switcher.group_count() != groups_before_prune {
-      switcher_dirty = true
-    }
-    let allocs = pc.bwe.allocate(cong, audio_reserved, demands, now_ms)
-    for alloc in allocs {
-      for item in sub_lookup {
-        let (ag, req_id, tid, cur_sub_tr) = item
-        if ag == alloc.alt_group {
-          self.relay.set_subscription_max_layers(
-            pc.peer_id,
-            req_id,
-            tid,
-            alloc.max_lid,
-            alloc.max_tid,
-          )
-          let cong_paused = alloc.layer_index < 0
-          let cong_changed = self.relay.set_subscription_congestion_paused(
-            pc.peer_id,
-            req_id,
-            tid,
-            cong_paused,
-          )
-          if cong_changed && !cong_paused {
-            self.dispatch_dynacast_action(
-              @sfu.SeedKeyframe(track=cur_sub_tr, attempt=0),
-              now_us,
-            )
-          }
-          // Seed `SimulcastSwitcher`'s initial active track to the currently bound track first so
-          // any subsequent transition to a different `target_track` uses true overlap keyframe gating!
-          if pc.switcher.active_track(ag) is None {
-            let init_acts = pc.switcher.request_switch(
-              ag,
-              cur_sub_tr,
-              self.dynacast,
-              now_ms,
-            )
-            if !init_acts.is_empty() {
-              switcher_dirty = true
-            }
-          }
-          if alloc.target_track is Some(ttr) {
-            for
-              sact in pc.switcher.request_switch(ag, ttr, self.dynacast, now_ms) {
-              switcher_dirty = true
-              self.apply_peer_switch_action(pc, sact, now_us, ctx=Some(ctx))
-            }
-          }
-          break
-        }
-      }
-    }
-    for sact in pc.switcher.tick(self.dynacast, now_ms) {
-      switcher_dirty = true
-      self.apply_peer_switch_action(pc, sact, now_us, ctx=Some(ctx))
-    }
-    if switcher_dirty {
+    if self.schedule_sfu_peer(
+        pc.peer_id,
+        pc.req_streams,
+        pc.switcher,
+        pc.bwe,
+        cong,
+        tick_cache,
+        now_us,
+        act => self.apply_peer_switch_action(pc, act, now_us, ctx=Some(ctx)),
+      ) {
       self.sync_peer_switcher_watches(pc)
     }
   }
-  self.tick_ws_sfu_subscribers(ctx, now_us, now_ms)
+  self.tick_ws_sfu_subscribers(ctx, now_us, tick_cache)
   self.tick_sfu_recorders(now_ms)
 }

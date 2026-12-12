@@ -237,3 +237,65 @@ async test "Phase 4.1: MoqtClient E2E plaintext, large object reassembly, FETCH,
     group.return_immediately(())
   })
 }
+
+///|
+async test "a live subscription replenishes QUIC credit across multiple stream windows" {
+  let cfg = @server.LunaCastConfig::default().with_overrides(
+    listen_udp="127.0.0.1:0",
+    allow_unauthenticated=true,
+    server_mode=@server.ServerMode::Relay,
+  )
+  let ready : @async.Queue[@server.WorkerReadyInfo] = @async.Queue(
+    kind=Blocking(1),
+  )
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => {
+      @server.WorkerRuntime::new(cfg).run(on_ready=info => {
+        ignore(ready.try_put(info) catch { _ => false })
+      })
+    })
+    let info = ready.get()
+    let config = @client.MoqtClientConfig::new(info.quic_addr.to_string(), trusted_cert_ders=[
+      info.cert_der,
+    ])
+    let publisher = @client.MoqtClient::connect(config)
+    defer publisher.close()
+    let viewer = @client.MoqtClient::connect(config)
+    defer viewer.close()
+    assert_true(publisher.wait_established())
+    assert_true(viewer.wait_established())
+    let track : @wire.FullTrackName = {
+      track_ns: @client.parse_track_namespace("cli/long").unwrap(),
+      name: b"audio",
+    }
+    assert_true(publisher.publish_track(track, 0UL))
+    for i = 0; i < 50 && publisher.pub_ok_count() == 0; i = i + 1 {
+      publisher.pump_once(wait_ms=5)
+    }
+    assert_eq(publisher.pub_ok_count(), 1)
+    assert_true(viewer.subscribe_track(track))
+    for i = 0; i < 50 && viewer.sub_ok_count() == 0; i = i + 1 {
+      viewer.pump_once(wait_ms=5)
+    }
+    assert_eq(viewer.sub_ok_count(), 1)
+    // One control stream plus one unidirectional stream per group. Keep
+    // batches small to isolate stream credit from relay queue capacity.
+    let seen : Map[UInt64, Bool] = Map([])
+    for batch in 0..<40 {
+      for i in 0..<8 {
+        let gid = (batch * 8 + i + 1).to_uint64()
+        publisher.send_subgroup_object(0UL, gid, 0UL, b""[:], b"frame"[:])
+      }
+      let expected = (batch + 1) * 8
+      for i = 0; i < 100 && seen.length() < expected; i = i + 1 {
+        publisher.pump_once(wait_ms=1)
+        viewer.pump_once(wait_ms=3)
+        for obj in viewer.take_received_objects() {
+          seen[obj.group_id] = true
+        }
+      }
+      assert_eq(seen.length(), expected)
+    }
+    group.return_immediately(())
+  })
+}

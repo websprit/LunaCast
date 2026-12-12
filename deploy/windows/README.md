@@ -1,7 +1,7 @@
 # Windows Server Deployment Templates (`deploy/windows/` — Post-MVP Extension Slot)
 
 > [!NOTE]
-> Per [`docs/architecture.md`](../../docs/architecture.md#L197-L205), **Linux and macOS are the verified primary targets** for v0.1.0. Windows Server (`moonc native` + MSVC / IOCP) is preserved as a clean post-MVP extension slot.
+> Per [`docs/architecture.md`](../../docs/architecture.md#L197-L205), **Linux and macOS are the primary deployment targets**. Windows Server (`moonc native` + MSVC / IOCP) is preserved as a clean post-MVP extension slot.
 
 ## Architectural Notes for Windows
 

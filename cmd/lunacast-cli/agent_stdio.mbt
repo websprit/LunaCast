@@ -278,6 +278,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
     })
 
     let mut running = true
+    let mut awaiting_host_reply = false
     while running && !cli.is_closed() {
       // 1. Drain all queued host commands without blocking UDP pumping.
       while (cmd_q.try_get() catch { _ => None }) is Some(cmd_opt) {
@@ -512,11 +513,15 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
         break
       }
 
-      // 2. Pump QUIC + MOQT (4ms tick for sub-10ms AI Barge-In responsiveness).
-      cli.pump_once(wait_ms=4)
+      // A media or timeline event can trigger an immediate host command
+      // (e.g. abort the current utterance). Give stdin a shorter turn after
+      // dispatch, then restore the usual idle interval.
+      cli.pump_once(wait_ms=if awaiting_host_reply { 1 } else { 4 })
+      awaiting_host_reply = false
 
       // 3. Emit received objects (Catalog, EventTimeline, or Media/Data frames).
       for obj in cli.take_received_objects() {
+        awaiting_host_reply = true
         let (ns_s, tr_s, tkey) = match obj.track {
           Some(t) =>
             (

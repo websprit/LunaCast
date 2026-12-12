@@ -256,7 +256,8 @@ kubectl -n lunacast create secret tls lunacast-tls \
 
 # 3. 按实际域名修改 deploy/k8s/configmap.yaml（LUNACAST_ALLOWED_ORIGINS、LUNACAST_PUBLIC_URI 等），
 #    若使用自建镜像仓库，同步替换 daemonset.yaml（或 statefulset.yaml）中的 image 字段。
-#    注意：daemonset.yaml / statefulset.yaml 默认将 `--ws-listen=127.0.0.1:8443` 锁定在回环地址（供同机 sidecar/反代终止 TLS，避免公网暴露明文 WS）；
+#    daemonset.yaml / statefulset.yaml 默认将 `--ws-listen=127.0.0.1:8443` 绑定到回环地址。
+#    由同机 sidecar 或反向代理终止 TLS，避免公网暴露明文 WS。
 #    如需在 8443 对外原生终止 WSS/HTTPS，请改为 `--ws-listen=0.0.0.0:8443`，将 `lunacast-tls` 挂载至 `/var/run/lunacast/tls`，
 #    并添加 `--tls-cert-file=/var/run/lunacast/tls/tls.crt` 与 `--tls-key-file=/var/run/lunacast/tls/tls.key`。
 #    因服务端默认启用 fail-closed 鉴权，请务必在 `lunacast-secrets` 中配置有效的 `auth-jwt-secret`（或 Ed25519 公钥）。
@@ -304,10 +305,10 @@ sudo systemctl enable --now lunacast
 
 ### 5.6 v0.2 企业级扩展能力（Helm、合规录制、OBS RTMP 推流、AI Agent 与自动 E2EE 轮换）
 
-- **Helm 与全链路可观测**：使用标准 Chart [`deploy/helm/lunacast/`](../deploy/helm/lunacast/) 一键部署（通过 `helm lint`/`helm template` 校验，支持 `DaemonSet`/`StatefulSet`、`--server-mode=sfu|relay`、三级 `--cascade-reannounce` 及可选 `recorder`/`rtmpIngest`），导入 [`deploy/grafana/lunacast-overview.json`](../deploy/grafana/lunacast-overview.json)（覆盖 22 组 Prometheus 指标）并启用 [`deploy/k8s/monitoring/`](../deploy/k8s/monitoring/) 告警规则。
+- **Helm 与全链路可观测**：使用标准 Chart [`deploy/helm/lunacast/`](../deploy/helm/lunacast/) 一键部署（通过 `helm lint`/`helm template` 校验，支持 `DaemonSet`/`StatefulSet`、`--server-mode=sfu|relay`、三级 `--cascade-reannounce` 及可选 `recorder`/`rtmpIngest`），导入 [`deploy/grafana/lunacast-overview.json`](../deploy/grafana/lunacast-overview.json)（覆盖 26 组 Prometheus 指标）并启用 [`deploy/k8s/monitoring/`](../deploy/k8s/monitoring/) 告警规则。
 - **合规录制与 DVR 点播回放**：签发录制器票据（`lunacast token --room=<id> --sub=rec1 --hidden=true --recorder=true --can-publish=false`）并运行 `lunacast-recorder record --room <id> --format both`（输出 `0600` `.moqa` + CMAF fMP4 + 可选 S3 SigV4 分片上传）。`web/meeting.html` 所有参会者自动收到房间 MSF Catalog 标记 `com.lunacast.recording.active.v1` 并点亮 **`● REC`** 指示徽章；使用 `lunacast-recorder replay` 回放并配合 `lunacast-cli fetch --from-ms <pts_ms>` 精准定位。
 - **零转码 OBS RTMP/RTMPS 直播推流**：运行 `lunacast-rtmp-ingest --rtmp-listen=0.0.0.0:1935 --tls-cert-file=... --tls-key-file=... --relay-addr=...`，通过 `web/watch.html` 低延迟直播原生 H.264/H.265 + AAC-LC（`mp4a.40.2`）/ Opus 流。
-- **实时 AI 语音 Agent 与自动 E2EE 纪元轮换**：配置 `--agent-dispatch-webhook=<https-url>` 实现首人入会自动调度与 `<20ms` `RESET_STREAM(CANCELLED=0x0)` 语音打断（见 `examples/05_ai_voice_agent_demo.sh`）；签发管理员票据（`lunacast token --room=<id> --sub=mod --admin=true`）向 `e2ee-ctrl` 发布 `lunacast.e2ee.epoch.v1` 事件驱动全员自动有界轮换（`cur < next <= cur + 64`）及可插拔 KMS/MLS PCS 密钥注入，踢人 Webhook 自动携带 `"recommended_e2ee_rotation": true`。
+- **实时 AI 语音 Agent 与自动 E2EE 纪元轮换**：配置 `--agent-dispatch-webhook=<https-url>` 实现首人入会自动调度与 `RESET_STREAM(CANCELLED=0x0)` 语音打断（见 `examples/05_ai_voice_agent_demo.sh`）；签发管理员票据（`lunacast token --room=<id> --sub=mod --admin=true`）向 `e2ee-ctrl` 发布 `lunacast.e2ee.epoch.v1` 事件驱动全员自动有界轮换（`cur < next <= cur + 64`）及可插拔 KMS/MLS PCS 密钥注入，踢人 Webhook 自动携带 `"recommended_e2ee_rotation": true`。
 
 ---
 
@@ -322,6 +323,10 @@ sudo systemctl enable --now lunacast
 | `lunacast_cache_bytes_used` | 当前缓存字节数（严格低于 `lunacast_cache_cap_bytes`，空房归 `0`） |
 | `lunacast_node_draining` | 正常运行时为 `0`，优雅排空期间为 `1` |
 | `lunacast_cascade_active_pulls` | 跨 Worker / 跨节点活跃级联拉流数 |
+| `lunacast_route_leases` | 按 `origin` 和 `cascade` 查看最后确认的租约状态。正常续租时 `expired` 为 0 |
+| `lunacast_route_write_failures_total` | 写入或撤销失败累计次数。持续增长时检查目录服务连接和写入延迟 |
+| `lunacast_sfu_tick_duration_ms` | 每个 Worker 的 SFU 控制循环耗时直方图，单位为毫秒 |
+| `lunacast_sfu_tick_overruns_total` | 控制循环超过 100 毫秒的累计次数。持续增长时检查 CPU 和房间订阅数 |
 
 ### 常见问题排查
 

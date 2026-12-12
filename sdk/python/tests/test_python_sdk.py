@@ -81,7 +81,7 @@ class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(pt, b"hello-secure-objects")
 
-    async def test_async_agent_session_and_sub_20ms_barge_in_reset(self) -> None:
+    async def test_async_agent_session_and_barge_in_reset(self) -> None:
         srv_bin = REPO_ROOT / "_build" / "native" / "release" / "build" / "cmd" / "lunacast" / "lunacast.exe"
         self.assertTrue(srv_bin.is_file(), f"Missing server binary: {srv_bin}")
 
@@ -170,7 +170,7 @@ class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(rst.code, RESET_CANCELLED)
                 self.assertEqual(agent.barge_in_count, 1)
                 self.assertEqual(barge_reasons, ["event:alice"])
-                # Verify sub-50ms local round-trip interruption (typically ~3-12ms).
+                # Keep the integration timeout separate from the 20 ms performance target.
                 self.assertLess(elapsed_ms, 150.0)
 
                 ev_int = await asyncio.wait_for(human_cli.event_timelines.get(), timeout=3.0)

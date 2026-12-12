@@ -1,0 +1,128 @@
+///|
+/// Cache video ladders and speaker status by generational track ID for
+/// one synchronous tick. UI priority remains local to each subscriber.
+fn WorkerRuntime::collect_sfu_demands(
+  self : WorkerRuntime,
+  peer_id : @relay.PeerId,
+  req_streams : Array[(UInt64, SubStreamKind)],
+  tick_cache : Map[@relay.TrackId, @sfu.VideoTrackDemand],
+) -> (
+  Int64,
+  Array[@sfu.VideoTrackDemand],
+  Map[String, (UInt64, @relay.TrackId, @wire.FullTrackName)],
+) {
+  let mut audio_reserved = 0L
+  let demands : Array[@sfu.VideoTrackDemand] = []
+  let by_group : Map[String, (UInt64, @relay.TrackId, @wire.FullTrackName)] = Map([],
+  )
+  for entry in req_streams {
+    guard entry.1 is SubSubscribe(req_id) &&
+      self.relay.subscription_track(peer_id, req_id) is Some(tr) &&
+      !is_system_reserved_namespace(tr.track_ns) else {
+      continue
+    }
+    if is_audio_track_name(tr.name) {
+      audio_reserved += 64_000L
+      continue
+    }
+    guard self.relay.find_track(tr) is Some(tid) else { continue }
+    let demand = match tick_cache.get(tid) {
+      Some(d) => d
+      None => {
+        let (participant_id, is_active_speaker) = match
+          parse_room_participant_ns(tr.track_ns) {
+          Some((rid, uid)) => (uid, self.dominant_speaker(rid) == Some(uid))
+          None => ("", false)
+        }
+        let (alt_group, layers) = self.resolve_simulcast_demand_layers(tr)
+        let d : @sfu.VideoTrackDemand = {
+          alt_group,
+          participant_id,
+          is_active_speaker,
+          is_screen_share: is_screen_share_track_name(tr.name),
+          ui_priority: 0,
+          layers,
+        }
+        tick_cache[tid] = d
+        d
+      }
+    }
+    // Keep the first subscription when multiple renditions share an altGroup.
+    if !by_group.contains(demand.alt_group) {
+      by_group[demand.alt_group] = (req_id, tid, tr)
+      demands.push({ ..demand, ui_priority: demands.length(), })
+    }
+  }
+  (audio_reserved, demands, by_group)
+}
+
+///|
+/// Apply the same allocation policy on both transports. The return value
+/// tells QUIC whether to refresh its media watch index.
+fn WorkerRuntime::schedule_sfu_peer(
+  self : WorkerRuntime,
+  peer_id : @relay.PeerId,
+  req_streams : Array[(UInt64, SubStreamKind)],
+  switcher : @sfu.SimulcastSwitcher,
+  bwe : @sfu.PeerBandwidthAllocator,
+  congestion : @sfu.TransportCongestion,
+  tick_cache : Map[@relay.TrackId, @sfu.VideoTrackDemand],
+  now_us : Int64,
+  apply_action : (@sfu.SwitchAction) -> Unit,
+) -> Bool {
+  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  let (audio_reserved, demands, by_group) = self.collect_sfu_demands(
+    peer_id, req_streams, tick_cache,
+  )
+  let mut dirty = false
+  let before = switcher.group_count()
+  for
+    act in switcher.prune_groups_not_in(
+      by_group.keys().to_array(),
+      self.dynacast,
+      now_ms,
+    ) {
+    dirty = true
+    apply_action(act)
+  }
+  if switcher.group_count() != before {
+    dirty = true
+  }
+  for alloc in bwe.allocate(congestion, audio_reserved, demands, now_ms) {
+    let ag = alloc.alt_group
+    guard by_group.get(ag) is Some((req_id, tid, tr)) else { continue }
+    self.relay.set_subscription_max_layers(
+      peer_id,
+      req_id,
+      tid,
+      alloc.max_lid,
+      alloc.max_tid,
+    )
+    let paused = alloc.layer_index < 0
+    if self.relay.set_subscription_congestion_paused(
+        peer_id, req_id, tid, paused,
+      ) &&
+      !paused {
+      self.dispatch_dynacast_action(
+        @sfu.SeedKeyframe(track=tr, attempt=0),
+        now_us,
+      )
+    }
+    // Seed the bound rendition before starting a keyframe-gated switch.
+    if switcher.active_track(ag) is None &&
+      !switcher.request_switch(ag, tr, self.dynacast, now_ms).is_empty() {
+      dirty = true
+    }
+    if alloc.target_track is Some(target) {
+      for act in switcher.request_switch(ag, target, self.dynacast, now_ms) {
+        dirty = true
+        apply_action(act)
+      }
+    }
+  }
+  for act in switcher.tick(self.dynacast, now_ms) {
+    dirty = true
+    apply_action(act)
+  }
+  dirty
+}

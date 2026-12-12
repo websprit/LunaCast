@@ -3,7 +3,7 @@
 # - Builds `cmd/lunacast`, `cmd/lunacast-cli`, and `liblunacast_core` (`ffi/`)
 # - In `--smoke-check` mode: runs an automated end-to-end verification of HMAC-signed
 #   `agent.dispatch` webhooks, Python `AgentSession`, streaming 48kHz TTS Subgroup audio,
-#   MSF `eventtimeline` transcripts, and `<20ms` Barge-In QUIC `RESET_STREAM(CANCELLED=0x0)`.
+#   MSF `eventtimeline` transcripts, and Barge-In QUIC `RESET_STREAM(CANCELLED=0x0)`.
 # - Without `--smoke-check`: connects `examples/ai_agent_echo.py` to a target room.
 set -euo pipefail
 

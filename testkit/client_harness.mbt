@@ -19,7 +19,7 @@ pub async fn MoqtNetClient::connect(
     server_name="localhost",
     trusted_cert_ders=[trusted_cert_der],
     high_throughput~,
-    implementation=b"lunacast-net-client/0.1.0",
+    implementation=b"lunacast-net-client/0.2.0",
   )
   { inner: @client.MoqtClient::connect(cfg), }
 }

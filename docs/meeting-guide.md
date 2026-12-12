@@ -305,10 +305,10 @@ sudo systemctl enable --now lunacast
 
 ### 5.6 v0.2 Enterprise Add-Ons (Helm, Compliance Recording, OBS RTMP Ingest, AI Agents & Auto E2EE PCS)
 
-- **Helm & Observability**: Deploy on Kubernetes with [`deploy/helm/lunacast/`](../deploy/helm/lunacast/) (`helm lint` & `helm template` verified; supports `DaemonSet`/`StatefulSet`, `--server-mode=sfu|relay`, 3-tier `--cascade-reannounce`, optional `recorder` & `rtmpIngest`), import [`deploy/grafana/lunacast-overview.json`](../deploy/grafana/lunacast-overview.json) (22 Prometheus metrics), and apply [`deploy/k8s/monitoring/`](../deploy/k8s/monitoring/).
+- **Helm & Observability**: Deploy on Kubernetes with [`deploy/helm/lunacast/`](../deploy/helm/lunacast/) (`helm lint` & `helm template` verified; supports `DaemonSet`/`StatefulSet`, `--server-mode=sfu|relay`, 3-tier `--cascade-reannounce`, optional `recorder` & `rtmpIngest`), import [`deploy/grafana/lunacast-overview.json`](../deploy/grafana/lunacast-overview.json) (26 Prometheus metrics), and apply [`deploy/k8s/monitoring/`](../deploy/k8s/monitoring/).
 - **Compliance Recording & DVR Replay**: Mint a recorder JWT (`lunacast token --room=<id> --sub=rec1 --hidden=true --recorder=true --can-publish=false`) and run `lunacast-recorder record --room <id> --format both` (`.moqa` + CMAF fMP4 + optional S3 SigV4 Multipart). Every participant in `web/meeting.html` automatically sees the **`● REC`** compliance indicator via MSF catalog track `com.lunacast.recording.active.v1`. Replay with `lunacast-recorder replay` and seek with `lunacast-cli fetch --from-ms <pts_ms>`.
 - **Zero-Transcode OBS RTMP/RTMPS Live Ingest**: Run `lunacast-rtmp-ingest --rtmp-listen=0.0.0.0:1935 --tls-cert-file=... --tls-key-file=... --relay-addr=...` and open `web/watch.html` to play native H.264/H.265 + AAC-LC (`mp4a.40.2`) / Opus streams with sub-second latency.
-- **AI Voice Agents & Automatic E2EE Rotation**: Configure `--agent-dispatch-webhook=<https-url>` for first-human auto-dispatch + `<20ms` Barge-In `RESET_STREAM(CANCELLED=0x0)` (`examples/05_ai_voice_agent_demo.sh`). Mint an admin JWT (`lunacast token --room=<id> --sub=mod --admin=true`) to publish `lunacast.e2ee.epoch.v1` events on `e2ee-ctrl` for automatic bounded epoch rotation (`cur < next <= cur + 64`) and pluggable KMS/MLS PCS injection; `/kick` webhooks include `"recommended_e2ee_rotation": true`.
+- **AI Voice Agents & Automatic E2EE Rotation**: Configure `--agent-dispatch-webhook=<https-url>` for first-human auto-dispatch + Barge-In `RESET_STREAM(CANCELLED=0x0)` (`examples/05_ai_voice_agent_demo.sh`). Mint an admin JWT (`lunacast token --room=<id> --sub=mod --admin=true`) to publish `lunacast.e2ee.epoch.v1` events on `e2ee-ctrl` for automatic bounded epoch rotation (`cur < next <= cur + 64`) and pluggable KMS/MLS PCS injection; `/kick` webhooks include `"recommended_e2ee_rotation": true`.
 
 ---
 
@@ -323,6 +323,10 @@ sudo systemctl enable --now lunacast
 | `lunacast_cache_bytes_used` | Bounded below `lunacast_cache_cap_bytes` (returns to `0` on empty room) |
 | `lunacast_node_draining` | `0` during normal operation; `1` during graceful drain |
 | `lunacast_cascade_active_pulls` | Active inter-worker / inter-node pulls |
+| `lunacast_route_leases` | Last confirmed lease states for `origin` and `cascade`. Expect zero `expired` routes during normal renewals |
+| `lunacast_route_write_failures_total` | Failed publications or withdrawals. Check directory connectivity and write latency if it keeps rising |
+| `lunacast_sfu_tick_duration_ms` | Duration of the SFU control tick per worker, in milliseconds |
+| `lunacast_sfu_tick_overruns_total` | Count of ticks longer than 100 ms. Check CPU and room subscriptions if it keeps rising |
 
 ### Common Issues
 

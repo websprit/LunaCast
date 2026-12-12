@@ -58,6 +58,8 @@ pub fn parse_trusted_certs(BytesView) -> Array[Bytes] raise
 
 pub fn random_cid_secret(config_rotation? : Byte) -> @cid.CidSecret raise
 
+pub fn release_client_stream(@conn.Client, UInt64) -> Unit
+
 pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, on_ready~ : (@socket.Addr) -> Unit, on_socket_bound? : (Int32, @socket.Addr) -> Unit raise, on_kick_ready? : (() -> Unit) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, on_shutdown? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
 
 pub fn system_rand(Int32) -> Bytes
@@ -67,6 +69,13 @@ pub fn udp_server_raw_fd(@socket.UdpServer) -> Int32
 // Errors
 
 // Types and methods
+pub struct ClientActivity {
+  // private fields
+}
+pub fn ClientActivity::new(@conn.Client) -> Self
+pub fn ClientActivity::recv(Self, Bytes, Int64) -> Unit raise
+pub fn ClientActivity::tick(Self, Int64) -> Unit
+
 #derive(Eq, @debug.Debug)
 pub(all) struct DriverStats {
   mut packets_in : UInt64

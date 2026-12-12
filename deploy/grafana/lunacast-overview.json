@@ -4,7 +4,7 @@
   "tags": ["lunacast", "moqt", "sfu", "quic", "webtransport"],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "10s",
   "templating": {
     "list": [
@@ -169,6 +169,35 @@
       "gridPos": { "h": 7, "w": 12, "x": 12, "y": 23 },
       "targets": [
         { "expr": "sum by (node_id, worker_slot) (rate(lunacast_cascade_bytes_total{node_id=~\"$node_id\"}[1m]))", "legendFormat": "node={{node_id}} slot={{worker_slot}}" }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Directory route leases",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 30 },
+      "targets": [
+        { "expr": "lunacast_route_leases{node_id=~\"$node_id\"}", "legendFormat": "{{node_id}} {{kind}} {{state}}" }
+      ]
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Directory write failures over 5 minutes",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 30 },
+      "targets": [
+        { "expr": "increase(lunacast_route_write_failures_total{node_id=~\"$node_id\"}[5m])", "legendFormat": "{{node_id}} {{kind}}" }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "SFU tick latency (ms) and overruns",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 30 },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (node_id, worker_slot, le) (rate(lunacast_sfu_tick_duration_ms_bucket{node_id=~\"$node_id\"}[5m])))", "legendFormat": "P95 {{node_id}}/{{worker_slot}}" },
+        { "expr": "histogram_quantile(0.99, sum by (node_id, worker_slot, le) (rate(lunacast_sfu_tick_duration_ms_bucket{node_id=~\"$node_id\"}[5m])))", "legendFormat": "P99 {{node_id}}/{{worker_slot}}" },
+        { "expr": "increase(lunacast_sfu_tick_overruns_total{node_id=~\"$node_id\"}[5m])", "legendFormat": "overruns/5m {{node_id}}/{{worker_slot}}" }
       ]
     }
   ]

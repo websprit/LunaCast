@@ -270,7 +270,7 @@ async fn build_client_config(opts : CliOpts) -> @client.MoqtClientConfig {
     insecure_dev_cert=opts.insecure_dev_cert,
     auth_jwt=jwt_bytes,
     high_throughput=true,
-    implementation=b"lunacast-cli/0.1.0",
+    implementation=b"lunacast-cli/0.2.0",
   )
 }
 

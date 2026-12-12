@@ -3,7 +3,7 @@
 /// and mounted secret-file loader (`server/config_parse.mbt`).
 
 ///|
-pub let version_string : String = "lunacast 0.1.0 (draft-ietf-moq-transport-23)"
+pub let version_string : String = "lunacast 0.2.0 (draft-ietf-moq-transport-23)"
 
 ///|
 fn parse_u32_simple(s : StringView) -> Int32? {

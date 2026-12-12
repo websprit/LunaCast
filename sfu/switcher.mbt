@@ -518,9 +518,23 @@ pub fn SimulcastSwitcher::prune_groups_not_in(
     return []
   }
   let stale : Array[String] = []
-  for k, _ in self.groups {
-    if !active_groups.contains(k) {
-      stale.push(k)
+  // Keep small rooms allocation-light. For large rooms index the live keys
+  // once, retaining switcher iteration order for the removal actions.
+  if active_groups.length() <= 8 || self.groups.length() <= 8 {
+    for k, _ in self.groups {
+      if !active_groups.contains(k) {
+        stale.push(k)
+      }
+    }
+  } else {
+    let active : Map[String, Unit] = Map([], capacity=active_groups.length())
+    for k in active_groups {
+      active[k] = ()
+    }
+    for k, _ in self.groups {
+      if !active.contains(k) {
+        stale.push(k)
+      }
     }
   }
   let out : Array[SwitchAction] = []

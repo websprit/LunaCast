@@ -45,7 +45,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: lunacast
-          image: ghcr.io/websprit/lunacast:v0.1.0
+          image: ghcr.io/websprit/lunacast:v0.2.0
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/lunacast

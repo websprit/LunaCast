@@ -17,7 +17,7 @@ class AgentSession:
       `eventtimeline` transcript/status track (`room/<room_id>/<agent_uid>/events`, with `0x7B` header)
     - Automatically discovers and subscribes to human participants' audio and event tracks
       via the room's MSF Catalog (`lunacast/v1/room/<room_id>/catalog`)
-    - Supports streaming TTS Subgroup generation with `<20ms` Barge-In interruption:
+    - Supports streaming TTS Subgroup generation with Barge-In interruption:
       when a human participant starts speaking (`voice_activity == True` or `barge_in` event)
       while the AI is speaking, `AgentSession` immediately aborts the active TTS Subgroup via
       QUIC `RESET_STREAM(CANCELLED = 0x0)` so downstream browsers flush their AudioWorklet buffer!
@@ -109,7 +109,7 @@ class AgentSession:
         return sg
 
     async def barge_in(self, reason: str = "human_speech") -> bool:
-        """Immediately interrupt active AI speech via QUIC `RESET_STREAM(CANCELLED)` (`<20ms`)."""
+        """Immediately interrupt active AI speech via QUIC `RESET_STREAM(CANCELLED)`."""
         sg = self._active_tts_subgroup
         if sg is None or sg.closed:
             return False

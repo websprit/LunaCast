@@ -210,7 +210,7 @@ pub fn MeshQuicClient::connect(
     transport=NativeQuic,
     max_data_streams=128,
     max_request_streams=64,
-    implementation=b"lunacast-mesh/0.1.0",
+    implementation=b"lunacast-mesh/0.2.0",
   )
   let cli : MeshQuicClient = {
     local_node,
@@ -275,7 +275,8 @@ fn MeshQuicClient::flush_moqt_actions(
       @session.ResetStream(sid, code) => self.quic_cli.sender.abandon(sid, code)
       @session.StopSending(sid, code) =>
         self.quic_cli.sender.queue_control(StopSending(id=sid, error_code=code))
-      @session.ReleaseStream(sid) => self.quic_cli.streams.release(sid)
+      @session.ReleaseStream(sid) =>
+        @driver.release_client_stream(self.quic_cli, sid)
       @session.CloseSession(code, _reason) => {
         self.quic_cli.close(code, b"", now_us, application=true)
         self.closed = true
@@ -383,12 +384,14 @@ fn extract_largest_location(
 
 ///|
 /// Step the client QUIC + MOQT state machine upon receiving packets or timer ticks, injecting
-/// received media chunks directly into `relay` under `mesh_pub_peer`.
+/// received media chunks directly into `relay` under `mesh_pub_peer`. When
+/// the link uses its own QUIC clock, pass the node clock for cache timestamps.
 pub fn MeshQuicClient::step(
   self : MeshQuicClient,
   relay : @relay.RelayEngine,
   mesh_pub_peer : @relay.PeerId,
   now_us : Int64,
+  relay_now_ms? : UInt64,
   on_sub_ok~ : (@wire.FullTrackName, UInt64, @wire.Location?) -> Unit = (
     _,
     _,
@@ -413,6 +416,7 @@ pub fn MeshQuicClient::step(
     return
   }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  let media_ms = relay_now_ms.unwrap_or(now_ms)
   self.moqt.on_timer(now_ms)
   if self.established &&
     (
@@ -458,7 +462,7 @@ pub fn MeshQuicClient::step(
             fin,
             ch => {
               ignore(
-                relay.on_object_chunk(mesh_pub_peer, ch, now_ms, on_ingested~),
+                relay.on_object_chunk(mesh_pub_peer, ch, media_ms, on_ingested~),
               )
             },
             on_subgroup_header=hdr => {
@@ -475,7 +479,7 @@ pub fn MeshQuicClient::step(
         for dg in self.quic_cli.take_datagrams() {
           self.moqt.on_datagram(dg[:], ch => {
             ignore(
-              relay.on_object_chunk(mesh_pub_peer, ch, now_ms, on_ingested~),
+              relay.on_object_chunk(mesh_pub_peer, ch, media_ms, on_ingested~),
             )
           })
         }
@@ -643,7 +647,7 @@ pub fn MeshQuicClient::step(
           group_id,
           end_of_group,
           subgroup_id~,
-          now_ms~,
+          now_ms=media_ms,
         )
         if self.moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
           on_subgroup_finished(tr_name, group_id, subgroup_id, end_of_group)

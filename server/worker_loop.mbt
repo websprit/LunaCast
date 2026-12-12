@@ -157,8 +157,6 @@ pub async fn WorkerRuntime::run(
     clock: @driver.MonotonicClock::start(),
     pending_ns_announces: @async.Queue(kind=Blocking(internal_queue_cap)),
     pending_ns_withdraws: @async.Queue(kind=Blocking(internal_queue_cap)),
-    pending_ext_ns_announces: @async.Queue(kind=Blocking(internal_queue_cap)),
-    pending_ext_ns_withdraws: @async.Queue(kind=Blocking(internal_queue_cap)),
     bound_quic_addr: None,
     bound_mesh_addr: None,
     kick_quic_tx: () => (),

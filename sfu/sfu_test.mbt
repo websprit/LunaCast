@@ -409,6 +409,35 @@ test "SFU RoomManager aggregates MSF catalog, enforces capabilities, Kick revoca
 }
 
 ///|
+test "SimulcastSwitcher pruning keeps live groups and aborts stale overlaps in switcher order" {
+  let dc = @sfu.DynacastController::new()
+  let sw = @sfu.SimulcastSwitcher::new()
+  let low = mk_tr([b"room", b"r", b"a"], b"video-180p")
+  let high = mk_tr([b"room", b"r", b"a"], b"video-720p")
+  for i in 0..<16 {
+    ignore(sw.request_switch("g\{i}", low, dc, 10UL))
+  }
+  for i in [2, 7] {
+    ignore(sw.request_switch("g\{i}", high, dc, 20UL))
+  }
+  let active = ["g8", "g8", "g6", "g5", "g4", "g3", "g1", "g0", "g13", "g11"]
+  let aborted : Array[String] = []
+  for action in sw.prune_groups_not_in(active, dc, 30UL) {
+    if action is @sfu.AbortOverlap(alt_group~, ..) {
+      aborted.push(alt_group)
+    }
+  }
+  assert_eq(aborted, ["g2", "g7"])
+  assert_eq(sw.group_count(), 9)
+  for key in active {
+    assert_eq(sw.active_track(key), Some(low))
+  }
+  ignore(sw.prune_groups_not_in(["g13"], dc, 40UL))
+  assert_eq(sw.group_count(), 1)
+  assert_eq(sw.active_track("g13"), Some(low))
+}
+
+///|
 test "SimulcastSwitcher: has_pending_track, watched_tracks, group_count, and on_track_object_meta_each" {
   let dc = @sfu.DynacastController::new()
   let sw = @sfu.SimulcastSwitcher::new()

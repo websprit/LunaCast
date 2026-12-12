@@ -9,3 +9,9 @@ __pycache__
 *.log
 .DS_Store
 node_modules
+*.key
+*.pem
+.env
+.env.*
+.moonagent
+.repos

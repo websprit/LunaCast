@@ -898,14 +898,13 @@ fn WorkerRuntime::notify_local_publish(
   ns : @wire.TrackNamespace,
 ) -> Unit {
   self.wake_all_rendezvous(ctx, ctx.clock.now_us())
-  for existing in self.local_published_ns {
-    if existing == ns {
-      return
-    }
+  let key = lease_key(ns)
+  if self.local_published_ns.contains(key) ||
+    self.local_published_ns.length() >= @cluster.default_max_routes {
+    return
   }
-  if self.local_published_ns.length() < 4096 {
-    self.local_published_ns.push(ns)
-  }
+  self.route_leases.dirty = true
+  self.local_published_ns[key] = ns
   ignore(ctx.pending_ns_announces.try_put(ns) catch { _ => false })
 }
 

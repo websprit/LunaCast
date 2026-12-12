@@ -6,14 +6,14 @@
 
 > **项目状态：`v0.2.0` — Phase 0–7 与演进阶段 1–8 全部完成**
 >
-> 全仓 **30 个模块包**（11 个跨目标 Sans-I/O 核心包 + 19 个 Native 运行时/SDK/归档/RTMP/集群/压测包）、与 `meetecho/imquic` 及无头 Chrome 的双跨栈互操作、MOQT `draft-23` Range Filters（`0x25–0x29`）、SFU 智能调度与单轨 SVC（`LID+TID`）、**RFC 9605 (`SFrame`) + RFC 10079 + `moq-secure-objects` + LOC `0x0A`** 端到端加密与 `e2ee-ctrl` 自动 PCS 纪元协调、纯同步 C ABI（`ffi/`）、Python `asyncio` 与 `@lunacast/client` TS SDK（`<20ms` `RESET_STREAM` 语音打断）、合规录制与 CMAF/S3/DVR（`cmd/lunacast-recorder`）、零转码 OBS RTMP/RTMPS 推流网关（`cmd/lunacast-rtmp-ingest` + `web/watch.html`）、三级 `Edge->Mid->Origin` 树状级联、零宿主导入 `wasm-gc` 浏览器 SDK（`web/lunacast_wasm.wasm`）以及经静态契约核验的 Helm / Grafana / Prometheus / Kubernetes / systemd 部署套件均已交付并完成实测验证。
+> 全仓 **30 个模块包**（11 个跨目标 Sans-I/O 核心包 + 19 个 Native 运行时/SDK/归档/RTMP/集群/压测包）、与 `meetecho/imquic` 及无头 Chrome 的双跨栈互操作、MOQT `draft-23` Range Filters（`0x25–0x29`）、SFU 智能调度与单轨 SVC（`LID+TID`）、**RFC 9605 (`SFrame`) + RFC 10079 + `moq-secure-objects` + LOC `0x0A`** 端到端加密与 `e2ee-ctrl` 自动 PCS 纪元协调、纯同步 C ABI（`ffi/`）、Python `asyncio` 与 `@lunacast/client` TS SDK（`RESET_STREAM` 语音打断）、合规录制与 CMAF/S3/DVR（`cmd/lunacast-recorder`）、零转码 OBS RTMP/RTMPS 推流网关（`cmd/lunacast-rtmp-ingest` + `web/watch.html`）、三级 `Edge->Mid->Origin` 树状级联、零宿主导入 `wasm-gc` 浏览器 SDK（`web/lunacast_wasm.wasm`）以及经静态契约核验的 Helm / Grafana / Prometheus / Kubernetes / systemd 部署套件均已交付并完成实测验证。
 
 ---
 
 ## 为什么做 LunaCast？
 
 - **原生面向 MoQ，摆脱传统 WebRTC 历史包袱**：传统 WebRTC SFU 背负 `SDP + ICE + DTLS + SRTP + SCTP` 五层历史复杂度；LunaCast 基于 IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**，直接将实时媒体发布/订阅统一在 **QUIC**、**WebTransport over HTTP/3**（`draft-ietf-webtrans-http3-17`）与 **WebSocket `QMUX-v1`** 多路复用降级通道之上。
-- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 237 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
+- **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**约 276 KiB 零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
 - **零堆分配热路径与确定性低内存**：媒体转发采用 `#valtype` 栈值描述符、`SlotMap` $O(1)$ 密集数组直访与只读 `BytesView` 切片透传——稳态 Subgroup 转发 **`0` 次 `moonbit_malloc`**，1 推 100 扇出延迟 **P50 `52.3 us` / P99 `116.6 us`**，在线真实 UDP QUIC 全栈常驻内存仅 **`~59.8 KiB / conn`**。
 - **标准 `RFC 9605 (SFrame)` 端到端加密与零解密会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人提权、MOQT `REQUEST_UPDATE` Dynacast 启停及隔离 `altGroup`（`encryptionScheme: "sframe"`）关键帧边界跨轨切层；双目标 `sframe/` 核心包与零依赖浏览器 WebCrypto 栈（`web/e2ee_crypto.js`）实现比特级同构的 **IETF `RFC 9605` + `RFC 10079` SFrame** 媒体端到端加密。
 
@@ -50,7 +50,7 @@
 # 4) 局域网 HTTPS 多方互动视频会议室 (H.264/H.265 + Opus、屏幕共享、主讲人高亮、闭麦/踢人)
 ./examples/04_browser_meeting_demo.sh
 
-# 5) 实时多模态 AI 语音 Agent (HMAC agent.dispatch、MSF eventtimeline、<20ms RESET_STREAM 语音打断)
+# 5) 实时多模态 AI 语音 Agent (HMAC agent.dispatch、MSF eventtimeline、RESET_STREAM 语音打断)
 ./examples/05_ai_voice_agent_demo.sh --smoke-check
 
 # 6) OBS RTMP/RTMPS -> MOQT 零转码推流 + 合规录制 (.moqa/CMAF/DVR --from-ms 精准回放)
@@ -143,7 +143,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 | `driver/`、`cluster/`、`cascade/`、`server/` | UDP QUIC/mTLS 驱动、`etcd`/`redis`/`gossip`/`standalone` 目录、L1/L2/L3 与三级树状级联、JWT 鉴权（`e2ee-ctrl` 管理员红线）、WS `QMUX-v1`、房间 API/Webhook 与 `agent.dispatch` | Native |
 | `client/`、`archive/`、`rtmp/`、`ffi/`、`sdk/` | Layer-2 Native QUIC 客户端、`.moqa`/CMAF/S3 SigV4 归档、纯 MoonBit RTMP/FLV 解复用、纯同步 C ABI（`liblunacast_core`）、Python `asyncio` 与 `@lunacast/client` TS SDK | Native / 多语言 |
 | `cmd/{lunacast,lunacast-cli,lunacast-recorder,lunacast-rtmp-ingest}/` | 闭包严格隔离的四路生产二进制：核心服务（`lunacast`）、管道与 Sidecar CLI（`lunacast-cli`）、合规录制/DVR 回放（`lunacast-recorder`）、零转码 RTMP/RTMPS 推流网关（`lunacast-rtmp-ingest`） | Native |
-| `deploy/`、`examples/`、`bpf/`、`bench/`、`testkit/` | Helm Chart、Grafana（22 指标）、PrometheusRule/ServiceMonitor、K8s/systemd/Windows（`check_deploy_manifests.py`）、示例套件、Linux eBPF 路由、混沌/弱网压测与测试客户端 | Native / Ops |
+| `deploy/`、`examples/`、`bpf/`、`bench/`、`testkit/` | Helm Chart、Grafana（26 指标）、PrometheusRule/ServiceMonitor、K8s/systemd/Windows（`check_deploy_manifests.py`）、示例套件、Linux eBPF 路由、混沌/弱网压测与测试客户端 | Native / Ops |
 
 ---
 
@@ -158,7 +158,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 - [x] **Phase 6 — SFU 会议层、浏览器 Wasm-GC SDK 与部署清单**：实现 `sfu/`、`wasm_sdk/`（`web/lunacast_wasm.wasm`）、`web/` WebTransport + WS `QMUX-v1` + WebCodecs 舞台、HS256/EdDSA/JWK JWT 鉴权、房间管理 API + 防 SSRF 签名 Webhook 及 K8s/systemd 清单。
 - [x] **Phase 7 — 真多轨 Simulcast 切层、内置 Token CLI 与交付闭环**：打通 MSF `altGroup` 关键帧边界跨轨原子重绑定（`rebind_subscription_track`）、内置 `lunacast token` 安全签发子命令、浏览器双档位 Simulcast 推流（含无摄像头合成源回退）及可运行 `examples/` 套件。
 - [x] **演进阶段 1–4 — 协议一致性底座、集群治理、纯 Relay 模式与 Native CLI 生态**：完成机器校验 `docs/protocol-matrix.json`、四包 Fuzz/一致性套件、MoonBit <-> WebCrypto 扁平双槽 SFrame Epoch 轮换与 E2EE 默认隐藏音量头模式、向后兼容 `LO`/`LS` `hop_path`/成本/`node_epoch` 防护、多租户配额/`429` 限流/脱敏 `[AUDIT]` JSON、`--server-mode=relay` 纯 MoQ 模式、全节点 L2 Prometheus 指标聚合、跨平台无 root 弱网矩阵 `scripts/bench_netem_matrix.sh`、Layer 2 `client/` 与 `cmd/lunacast-cli`（支持 FFmpeg/AI 管道推拉流、`fetch` 与 `probe`）。
-- [x] **v0.2 阶段 5–8 — 标准深化、AI Agent 生态、直播录制与企业级 K8s 运维**：完成 MOQT `draft-23` Range Filters（`0x25–0x29`）、标准 `moq-secure-objects` + LOC `0x0A`、MSF `eventtimeline`/`mediatimeline`、WT 动态流控与 SVC `LID+TID` 裁剪（阶段 5）；纯同步 C ABI（`ffi/`）、Python `asyncio` 与 `@lunacast/client` TS SDK、`<20ms` `RESET_STREAM` 语音打断与 HMAC `agent.dispatch`（阶段 6）；`archive/` + `cmd/lunacast-recorder`（`.moqa`/CMAF/S3 SigV4/DVR 与 `● REC` 合规标记）及 `rtmp/` + `cmd/lunacast-rtmp-ingest` + 浏览器 AAC-LC `web/watch.html`（阶段 7）；三级 `Edge->Mid->Origin` `--cascade-reannounce` 树状级联、管理员独占 `e2ee-ctrl` PCS 协调、Grafana/PrometheusRule/Helm Chart 与 `scripts/bench_chaos_k8s.sh`（阶段 8）。
+- [x] **v0.2 阶段 5–8 — 标准深化、AI Agent 生态、直播录制与企业级 K8s 运维**：完成 MOQT `draft-23` Range Filters（`0x25–0x29`）、标准 `moq-secure-objects` + LOC `0x0A`、MSF `eventtimeline`/`mediatimeline`、WT 动态流控与 SVC `LID+TID` 裁剪（阶段 5）；纯同步 C ABI（`ffi/`）、Python `asyncio` 与 `@lunacast/client` TS SDK、`RESET_STREAM` 语音打断与 HMAC `agent.dispatch`（阶段 6）；`archive/` + `cmd/lunacast-recorder`（`.moqa`/CMAF/S3 SigV4/DVR 与 `● REC` 合规标记）及 `rtmp/` + `cmd/lunacast-rtmp-ingest` + 浏览器 AAC-LC `web/watch.html`（阶段 7）；三级 `Edge->Mid->Origin` `--cascade-reannounce` 树状级联、管理员独占 `e2ee-ctrl` PCS 协调、Grafana/PrometheusRule/Helm Chart 与 `scripts/bench_chaos_k8s.sh`（阶段 8）。
 
 ---
 
@@ -214,6 +214,8 @@ node --test sdk/ts/test/*.test.mjs
 ./scripts/bench_chaos_k8s.sh --skip-k8s
 QUICK=1 ./scripts/bench_netem_matrix.sh
 ```
+
+在安装了 Google Chrome 的 OrbStack 主机上运行 `./scripts/verify_local_k8s.sh` 即可进行[本地 Kubernetes 验证](./docs/performance.zh-CN.md#63-本地-kubernetes-验证)。设置 `IMQUIC_EXAMPLES_DIR` 可加入独立客户端互操作测试。脚本会打印结果目录，并在退出时删除临时命名空间。
 
 ---
 

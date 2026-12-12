@@ -14,7 +14,7 @@ This document summarizes LunaCast's measured performance across microbenchmarks,
 | Steady-State Subgroup Forwarding Heap Allocs<br><sub>Subgroup is a MOQT unidirectional stream unit; zero heap allocations on forwarding avoids GC pauses and tail jitter</sub> | **`0` `moonbit_malloc` calls** | `0` | `bench/phase4_relay_bench` |
 | Resident Memory per Live Connection<br><sub>Three scopes: Relay routing only (L4) / with MOQT+H3 state machines (Sans-I/O) / full live QUIC+TLS stack</sub> | **`5.87 KiB`** (L4) / **`16.32 KiB`** (Sans-I/O) / **`59.84 KiB`** (Live UDP QUIC) | `< 64 KiB` | `bench/phase4_relay_bench` |
 | Single-Core Encrypted UDP Loopback<br><sub>358.2 Mbps is end-to-end single-core UDP+QUIC+WebTransport loopback; 1.12 Gbps is raw ChaCha20 cipher microbenchmark</sub> | **Median `358.2 Mbps` / Max `392.0 Mbps`** (`ChaCha20-Poly1305` `1.12 Gbps`) | `>= 350 Mbps` | `bench/phase2_udp_bench` |
-| Zero-Import `wasm-gc` Browser SDK Binary<br><sub>Requires no external JS runtime or bundler; browsers instantiate it directly via the native WebAssembly API</sub> | **`242,298 B` (~237 KiB)** (`web/lunacast_wasm.wasm`) | Zero host imports | `scripts/build_web_wasm.sh` |
+| Zero-Import `wasm-gc` Browser SDK Binary<br><sub>Requires no external JS runtime or bundler; browsers instantiate it directly via the native WebAssembly API</sub> | **`282,811 B` (~276 KiB)** (`web/lunacast_wasm.wasm`) | Zero host imports | `scripts/build_web_wasm.sh` |
 | 4-Worker K8s Pod Memory (Idle / 6-Party + 1080p Screen)<br><sub>Combined OS resident memory (RSS) across 1 Supervisor + 4 Worker processes</sub> | **Idle `33.0 MiB` total / Load `42.1 MiB` total** across 5 processes | Bounded | K8s stress probe |
 | Browser Main-Thread Overhead (6-Party + 1080p Screen)<br><sub>Audio plays via one persistent AudioWorklet ring buffer (not muted) instead of per-frame nodes; long tasks follow W3C >50 ms jank threshold</sub> | **`0` transient `AudioBufferSourceNode`/s**, **`0` long tasks (>50 ms)**, **`2.0–2.9 MB` heap delta** | Smooth 60 Hz UI | Headless Chrome profiler |
 | Dev Portal `/api/token` HS256 Mint Latency<br><sub>Signs HS256 JWTs directly in-process instead of spawning a CLI subprocess per request</sub> | **`~1.0 ms/req`** (in-process HS256, down from `~8.0 ms/req`) | `< 2 ms/req` | `examples/meeting_dev_server.py` |
@@ -90,15 +90,39 @@ Measured against a **4-Worker Linux Pod** (`--role=standalone --workers=4 --disp
 
 ---
 
-## 6. Reproducible Weak-Network Impairment Matrix (`scripts/bench_netem_matrix.sh`)
+## 6. Network impairment and scaling tests
 
-Using the rootless deterministic `bench/udp_netem_proxy` (`--loss-pct`, `--rtt-ms`, `--jitter-ms`, `--reorder-pct`, `--seed`) fronting `lunacast --server-mode=relay`, `QUICK=1 ./scripts/bench_netem_matrix.sh` produces repeatable end-to-end QUIC + MOQT + RFC 9605 SFrame comparisons on both macOS and unprivileged Linux containers:
+### 6.1 Delivery and latency
 
-| Profile | Subs | Bitrate | SFrame | Delivery | FF P50 (ms) | E2E P50 / P95 / P99 (ms) | Server RSS (KiB) |
-| --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
-| `clean` (`0%` loss / `0 ms` RTT) | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 9.6 / 4.1 | `11.7 / 19.4 / 20.6` · `7.7 / 14.5 / 15.4` | 7,280 / 7,472 |
-| `loss1_rtt30` (`1%` loss / `30 ms` RTT) | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 37.8 / 38.3 | `42.4 / 49.4 / 49.6` · `41.0 / 94.6 / 96.4` | 6,384 / 6,544 |
-| `loss5_rtt60_reord2` (`5%` loss / `60 ms` RTT / `2%` reorder) | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 73.8 / 69.1 | `69.6 / 81.5 / 86.4` · `79.3 / 2185.7 / 2187.3` | 6,992 / 7,280 |
+`scripts/bench_netem_matrix.sh` starts a fresh single-worker relay for each cell and a separate UDP proxy for impaired cells. Up to eight subscriptions connect concurrently. Media starts only after the publisher and every subscriber receive confirmation. The publisher sends one independent keyframe every 20 ms, with 5,000 or 25,000 payload bytes at 2 or 10 Mbps, excluding protocol and SFrame overhead. The default is 20 frames with up to 8 seconds for trailing deliveries. Earlier runs used smaller fixed payloads and are not directly comparable.
+
+The table shows one macOS arm64 loopback run of `SWEEP=1` with seed `20261209`. Each cell uses one publisher, ten subscribers, 2 Mbps, SFrame off and no additional jitter or reordering. Values are **delivery rate / end-to-end P99 of delivered objects** out of 200 expected deliveries per cell. RTT is the round-trip delay applied to each client connection.
+
+| Independent loss per direction | 10 ms RTT | 50 ms RTT | 100 ms RTT | 200 ms RTT |
+| --- | ---: | ---: | ---: | ---: |
+| 0% | 100% / 26 ms | 100% / 71 ms | 100% / 211 ms | 100% / 802 ms |
+| 1% | 100% / 56 ms | 100% / 284 ms | 100% / 1011 ms | 100% / 1998 ms |
+| 3% | 100% / 54 ms | 100% / 268 ms | 100% / 1406 ms | 35% / 1201 ms |
+| 5% | 100% / 78 ms | 100% / 817 ms | 100% / 1887 ms | 26% / 1293 ms |
+
+Only unique objects received by each subscriber count. SFrame cells also require successful authentication. Pacer counters include chunks, so a single object may contribute multiple drops. With low delivery, latency percentiles are biased toward surviving samples. The seed fixes the random sequence while scheduling and QUIC retransmissions still vary. These short bursts cannot establish sustainable throughput.
+
+### 6.2 Scale and recovery
+
+- In-process relay runs used 100, 500 and 1,000 subscribers with three trials each and 3,000 objects of 4 KiB per trial. The median of the three P99 values was **0.130, 0.824 and 2.935 ms**, respectively, with 14.4 million deliveries in total. These measurements exclude network and encryption.
+- The SFU microbenchmark schedules all-to-all rooms of 6, 16, 32 and 64 participants with one camera each. Each sample includes demand collection, allocation and switch scheduling. It excludes connection setup, network I/O, speaker evaluation and waiting for keyframes. Use `lunacast_sfu_tick_duration_ms` and `lunacast_sfu_tick_overruns_total` to monitor the 100 ms budget in production.
+- Local QUIC runs with 1, 2, 4 and 8 workers each delivered 320/320 objects to 16 SFrame subscribers from one publisher. A real Redis test uses independent workers in a single process with loopback QUIC/mTLS to exercise 2, 3 and 5 nodes, 257 routes, late joins after lease expiry and new and existing subscribers after an empty restart. These functional checks leave cross-host capacity for separate measurement.
+
+### 6.3 Local Kubernetes verification
+
+Run `./scripts/verify_local_k8s.sh` with OrbStack Kubernetes, Docker, kubectl, Helm, the Prometheus Operator CRDs, MoonBit, Python 3, OpenSSL and Google Chrome installed. Set `IMQUIC_EXAMPLES_DIR` to the built imquic examples directory to include independent clients. The script pins the Docker and Kubernetes contexts to `orbstack`, builds the `validation` target, writes logs and JSON to `RESULTS_DIR` (a temporary directory by default) and deletes its test namespace on exit.
+
+- Tests inside a Linux Pod cover both compilation targets, the SDKs, CLI, recorder, RTMP, simulated failures and benchmarks. Separate Pods exercise Redis, etcd, gossip, mTLS forwarding and worker restarts. A fresh subscription after a restart checks recovery. The eBPF test uses UID 0 with `BPF` and `NET_ADMIN` capabilities and disables fallback.
+- Both Helm workload kinds receive server-side dry runs. For live tests, the fixture removes host networking and host ports and probes loopback inside each container. Promtool checks both rule sets and evaluates synthetic series.
+- Chrome runs headless on the Mac against a Pod. The six participants are six pages using synthetic media. The test checks decoded audio and video, Simulcast publication, screen sharing, SFrame, key rotation, native WSS, WebTransport, TLS reload and draining.
+- Each subscriber can retry one handshake before SUBSCRIBE. JSON distinguishes `setup_retries`, `closed_early`, `auth_errors` and `delivery_pct`. Incomplete cells, zero delivery and authentication errors fail the run. A successful benchmark can still have partial delivery. The AI demo reports measured interruption time. The 20 ms target depends on scheduling and network latency.
+
+On a single OrbStack arm64 node, 20 of 36 matrix cells and 12 of 16 sweep cells delivered all objects. All cells completed setup and authentication errors were zero. Two subscribers closed early in the matrix. At 100 subscribers and 10 Mbps, the SFrame run without injected impairment delivered 86.55% on a separate repeat. With 5% loss, 60 ms RTT and 2% reordering, the unencrypted run delivered 8.2%. The AI interruption round trip measured 21.64 ms in the Pod and 19.60 ms on macOS. These short samples share a development machine with other work and cannot establish a capacity limit.
 
 ---
 
@@ -120,6 +144,21 @@ Using the rootless deterministic `bench/udp_netem_proxy` (`--loss-pct`, `--rtt-m
 # 5. Measure Wasm-GC SDK binary size
 ./scripts/build_web_wasm.sh
 
-# 6. Reproducible weak-network impairment matrix (add QUICK=1 for fast smoke run)
+# 6. Quick smoke, full 36-cell matrix and 16-cell loss and RTT sweep
 QUICK=1 ./scripts/bench_netem_matrix.sh
+OUT_JSON=netem.json ./scripts/bench_netem_matrix.sh
+SWEEP=1 OUT_JSON=sweep.json ./scripts/bench_netem_matrix.sh
+
+# 7. In-process fan-out, SFU scheduling and multi-process delivery
+moon build --release --target native bench/phase4_relay_bench
+for trial in 1 2 3; do
+  for n in 100 500 1000; do
+    _build/native/release/build/bench/phase4_relay_bench/phase4_relay_bench.exe latency "$n"
+  done
+done
+moon bench --target native server/sfu_schedule_wbtest.mbt
+./scripts/bench_worker_scale.sh
+
+# 8. Requires redis-server on PATH. Optionally set LUNACAST_REDIS_SOAK to 30m, 1h, 6h or 24h
+LUNACAST_TEST_REDIS=1 moon test --target native server/route_redis_test.mbt
 ```

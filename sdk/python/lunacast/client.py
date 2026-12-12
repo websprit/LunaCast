@@ -70,7 +70,7 @@ def _default_cli_binary() -> str:
 
 
 class SubgroupStream:
-    """Streaming multi-object MOQT Subgroup handle supporting `<20ms` Barge-In `RESET_STREAM`."""
+    """Streaming multi-object MOQT Subgroup handle supporting Barge-In `RESET_STREAM`."""
 
     def __init__(self, client: AsyncMoqtClient, stream_id: int, group_id: int) -> None:
         self._client = client
@@ -455,7 +455,7 @@ class AsyncMoqtClient:
         return SubgroupStream(self, int(res["stream_id"]), group_id)
 
     async def interrupt_stream(self, subgroup: SubgroupStream, code: int = RESET_CANCELLED) -> None:
-        """Abort an in-flight Subgroup stream in `<20ms` via QUIC `RESET_STREAM`."""
+        """Abort an in-flight Subgroup stream via QUIC `RESET_STREAM`."""
         await subgroup.abort(code=code)
 
     async def publish_event_timeline(

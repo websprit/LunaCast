@@ -1,8 +1,5 @@
 ///|
-/// Level 3 Inter-Node Raw QUIC mTLS Mesh & `ClusterDirectory` Synchronization:
-/// - Instantiates the configured `ClusterDirectory` adapter (`standalone` / `etcd` / `redis` / `gossip`)
-/// - Synchronizes local namespace publish/withdraw events and node heartbeats with directory & siblings
-/// - Runs the dedicated mTLS Mesh QUIC server (`--mesh-listen`) and per-origin outbound pullers
+/// Level 3 inter-node mTLS mesh server and outbound QUIC pullers.
 
 ///|
 let l3_origin_penalty_ms : UInt64 = 5_000UL
@@ -73,436 +70,6 @@ fn WorkerRuntime::mark_l3_origin_penalized(
     self.l3_origin_penalty_until_ms.clear()
   }
   self.l3_origin_penalty_until_ms[origin_node] = now_ms + l3_origin_penalty_ms
-}
-
-///|
-/// Build the configured `ClusterDirectory` adapter. Fails closed (raises) on misconfiguration
-/// instead of silently downgrading to `StandaloneDirectory`.
-async fn build_directory(
-  cfg : LunaCastConfig,
-) -> (&@cluster.ClusterDirectory, @cluster.StaticGossipDirectory?) {
-  match cfg.cluster_kind {
-    StandaloneDir =>
-      (
-        (
-          @cluster.StandaloneDirectory::new(local_node=cfg.node_id) :
-          &@cluster.ClusterDirectory),
-        None,
-      )
-    EtcdDir => {
-      let eps = if cfg.cluster_endpoints.is_empty() {
-        ["http://127.0.0.1:2379"]
-      } else {
-        cfg.cluster_endpoints
-      }
-      let dir_sec = @cluster.derive_subkey(
-        cfg.cluster_secret[:],
-        b"lunacast-dir-kv-v1"[:],
-      )
-      (
-        (
-          @cluster.EtcdDirectory::new(
-            local_node=cfg.node_id,
-            endpoints=eps,
-            bearer_token=cfg.etcd_token,
-            auth_secret=dir_sec,
-          ) : &@cluster.ClusterDirectory),
-        None,
-      )
-    }
-    RedisDir => {
-      let ep = if cfg.cluster_endpoints.is_empty() {
-        "127.0.0.1:6379"
-      } else {
-        cfg.cluster_endpoints[0]
-      }
-      let dir_sec = @cluster.derive_subkey(
-        cfg.cluster_secret[:],
-        b"lunacast-dir-kv-v1"[:],
-      )
-      (
-        (
-          @cluster.RedisDirectory::new(
-            local_node=cfg.node_id,
-            endpoint=ep,
-            username=cfg.redis_username,
-            password=cfg.redis_password,
-            auth_secret=dir_sec,
-          ) : &@cluster.ClusterDirectory),
-        None,
-      )
-    }
-    GossipDir => {
-      let bind_addr = if cfg.gossip_listen_udp.is_empty() {
-        "127.0.0.1:0"
-      } else {
-        cfg.gossip_listen_udp
-      }
-      let g = @cluster.StaticGossipDirectory::bind(
-        local_node=cfg.node_id,
-        bind_addr~,
-        seed_peers=cfg.cluster_endpoints,
-        secret=cfg.cluster_secret,
-      )
-      ((g : &@cluster.ClusterDirectory), Some(g))
-    }
-  }
-}
-
-///|
-async fn WorkerRuntime::broadcast_dir_delta_to_siblings(
-  self : WorkerRuntime,
-  delta : @cluster.ClusterDelta,
-) -> Unit {
-  match delta {
-    NodeChanged(nd) =>
-      if nd.node_id != self.cfg.node_id {
-        if (Some(@cluster.encode_node_record(nd)) catch { _ => None })
-          is Some(raw) {
-          self.broadcast_to_siblings(@cascade.loop_op_dir_node_upsert, raw[:])
-        }
-      }
-    NodeExpired(nid) =>
-      if nid != self.cfg.node_id {
-        self.broadcast_to_siblings(
-          @cascade.loop_op_dir_node_remove,
-          b""[:],
-          track_slot=nid.to_uint(),
-        )
-      }
-    RoutePublished(rt) =>
-      if rt.origin_node != self.cfg.node_id {
-        if (Some(@cluster.encode_route_origin(rt)) catch { _ => None })
-          is Some(raw) {
-          self.broadcast_to_siblings(@cascade.loop_op_dir_route_upsert, raw[:])
-        }
-      }
-    RouteWithdrawn(namespace_prefix~, origin_node~) =>
-      if origin_node != self.cfg.node_id {
-        if encode_ns_body(namespace_prefix) is Some(nb) {
-          self.broadcast_to_siblings(
-            @cascade.loop_op_dir_route_withdraw,
-            nb[:],
-            track_slot=origin_node.to_uint(),
-          )
-        }
-      }
-    SubjectRevoked(rv) => {
-      let ub = @cluster.string_to_utf8_bytes(rv.subject)
-      let rb = Buffer(capacity=8 + ub.length())
-      let gu = rv.revoke_below_gen.reinterpret_as_uint64()
-      for k = 7; k >= 0; k = k - 1 {
-        rb.write_byte(((gu >> (k * 8)) & 0xFFUL).to_byte())
-      }
-      rb.write_bytesview(ub[:])
-      self.broadcast_to_siblings(@cascade.loop_op_auth_revoke, rb.to_bytes()[:])
-    }
-    TrackMuteChanged(mt) =>
-      if (Some(@cascade.encode_track_name_body(mt.track)) catch { _ => None })
-        is Some(tb) {
-        let mb = Buffer(capacity=1 + tb.length())
-        mb.write_byte(if mt.muted { b'\x01' } else { b'\x00' })
-        mb.write_bytesview(tb[:])
-        self.broadcast_to_siblings(
-          @cascade.loop_op_track_mute,
-          mb.to_bytes()[:],
-        )
-      }
-  }
-}
-
-///|
-/// Coroutine C: Publish/withdraw announcements to siblings + `ClusterDirectory` sync.
-async fn WorkerRuntime::run_directory_sync_loop(
-  self : WorkerRuntime,
-  ctx : WorkerRunCtx,
-  gossip_opt : @cluster.StaticGossipDirectory?,
-) -> Unit {
-  let mut last_sync_ms = 0UL
-  let mut last_gossip_pull_ms = 0UL
-  let mut last_metrics_push_ms = 0UL
-  while !self.stop_flag {
-    // Replay local published namespaces onto newly registered or restarted L2 siblings!
-    while (self.pending_sibling_resync.try_get() catch { _ => None })
-          is Some((_sib_slot, sib_addr)) {
-      for ns in self.local_published_ns {
-        if encode_ns_body(ns) is Some(nb) {
-          self.send_l2_ctrl_frame(
-            sib_addr,
-            @cascade.loop_op_pub_ns,
-            self.cfg.worker_slot.to_uint(),
-            nb[:],
-          )
-        }
-      }
-      for line in self.snapshot_local_room_syncs() {
-        self.send_l2_ctrl_frame(
-          sib_addr,
-          @cascade.loop_op_room_sync,
-          self.cfg.worker_slot.to_uint(),
-          line[:],
-        )
-      }
-      if self.cfg.worker_slot == b'\x00' {
-        // Replay active track mutes & subject revocations so restarted siblings cannot lose policy!
-        for muted_tr in self.relay.export_muted_tracks() {
-          if (Some(@cascade.encode_track_name_body(muted_tr)) catch {
-              _ => None
-            })
-            is Some(tb) {
-            let mb = Buffer(capacity=1 + tb.length())
-            mb.write_byte(b'\x01')
-            mb.write_bytesview(tb[:])
-            self.send_l2_ctrl_frame(
-              sib_addr,
-              @cascade.loop_op_track_mute,
-              0U,
-              mb.to_bytes()[:],
-            )
-          }
-        }
-        for rev_entry in self.auth.export_subject_revocations() {
-          let (uid, min_gen) = rev_entry
-          let ub = @cluster.string_to_utf8_bytes(uid)
-          let rb = Buffer(capacity=8 + ub.length())
-          let gu = min_gen.reinterpret_as_uint64()
-          for k = 7; k >= 0; k = k - 1 {
-            rb.write_byte(((gu >> (k * 8)) & 0xFFUL).to_byte())
-          }
-          rb.write_bytesview(ub[:])
-          self.send_l2_ctrl_frame(
-            sib_addr,
-            @cascade.loop_op_auth_revoke,
-            0U,
-            rb.to_bytes()[:],
-          )
-        }
-      }
-    }
-    // Drain immediate namespace announcements FIRST so sibling routing tables (`loop_op_pub_ns`)
-    // are always populated BEFORE any `loop_op_room_sync` triggers downstream MSF catalog updates!
-    while true {
-      let ns_opt = queue_get_timeout(ctx.pending_ns_announces, 20)
-      guard ns_opt is Some(ns) else { break }
-      if encode_ns_body(ns) is Some(nb) {
-        self.broadcast_to_siblings(@cascade.loop_op_pub_ns, nb[:])
-      }
-      let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
-      ignore(
-        ctx.dir.publish_route(
-          {
-            namespace_prefix: ns,
-            origin_node: self.cfg.node_id,
-            hop_count: b'\x00',
-            revision: 0UL,
-            lease_until_ms: 0UL,
-            hop_path: [self.cfg.node_id],
-            route_cost: self.cfg.cascade_link_cost,
-            origin_epoch: self.node_epoch,
-          },
-          ttl_ms=@cluster.default_lease_ttl_ms,
-          now_ms~,
-        ) catch {
-          _ => false
-        },
-      )
-    }
-    while (self.pending_room_syncs.try_get() catch { _ => None })
-          is Some(sync_payload) {
-      self.broadcast_to_siblings(@cascade.loop_op_room_sync, sync_payload[:])
-    }
-    // Drain sibling-proxied external namespace announcements on Worker 0.
-    while true {
-      let ext_opt = ctx.pending_ext_ns_announces.try_get() catch { _ => None }
-      guard ext_opt is Some(ns) else { break }
-      let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
-      ignore(
-        ctx.dir.publish_route(
-          {
-            namespace_prefix: ns,
-            origin_node: self.cfg.node_id,
-            hop_count: b'\x00',
-            revision: 0UL,
-            lease_until_ms: 0UL,
-            hop_path: [self.cfg.node_id],
-            route_cost: self.cfg.cascade_link_cost,
-            origin_epoch: self.node_epoch,
-          },
-          ttl_ms=@cluster.default_lease_ttl_ms,
-          now_ms~,
-        ) catch {
-          _ => false
-        },
-      )
-    }
-    // Drain immediate namespace withdrawals.
-    while true {
-      let w_opt = ctx.pending_ns_withdraws.try_get() catch { _ => None }
-      guard w_opt is Some(ns) else { break }
-      if encode_ns_body(ns) is Some(nb) {
-        self.broadcast_to_siblings(@cascade.loop_op_unpub_ns, nb[:])
-      }
-      if !self.has_any_sibling_ns(ns) {
-        ctx.dir.withdraw_route(ns, self.cfg.node_id) catch {
-          _ => ()
-        }
-      }
-    }
-    // Drain sibling-proxied external namespace withdrawals on Worker 0.
-    while true {
-      let ew_opt = ctx.pending_ext_ns_withdraws.try_get() catch { _ => None }
-      guard ew_opt is Some(ns) else { break }
-      if !self.has_remaining_local_ns(ns) && !self.has_any_sibling_ns(ns) {
-        ctx.dir.withdraw_route(ns, self.cfg.node_id) catch {
-          _ => ()
-        }
-      }
-    }
-    let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
-    if ctx.bound_quic_addr is Some(qaddr) &&
-      (last_sync_ms == 0UL || now_ms - last_sync_ms >= 200UL) {
-      last_sync_ms = now_ms
-      if self.cfg.worker_slot == b'\x00' {
-        let pub_uri = if self.cfg.public_uri.is_empty() {
-          "moqt://\{qaddr}"
-        } else {
-          self.cfg.public_uri
-        }
-        let mesh_str = if !self.cfg.mesh_advertise.is_empty() {
-          self.cfg.mesh_advertise
-        } else {
-          match ctx.bound_mesh_addr {
-            Some(ma) => ma.to_string()
-            None => ""
-          }
-        }
-        let st : @cluster.NodeStatus = if self.draining {
-          Draining
-        } else {
-          Healthy
-        }
-        let reg_ok = Some(
-          ctx.dir.register_or_renew_node(
-            {
-              node_id: self.cfg.node_id,
-              public_uri: pub_uri,
-              mesh_addr: mesh_str,
-              worker_count: self.cfg.workers.to_byte(),
-              status: st,
-              revision: 0UL,
-              lease_until_ms: 0UL,
-              node_epoch: self.node_epoch,
-            },
-            ttl_ms=@cluster.default_lease_ttl_ms,
-            now_ms~,
-          ),
-        ) catch {
-          _ => None
-        }
-        if reg_ok is Some(_) {
-          self.dir_synced_once = true
-        }
-        if gossip_opt is Some(g) &&
-          (last_gossip_pull_ms == 0UL || now_ms - last_gossip_pull_ms >= 2000UL) {
-          last_gossip_pull_ms = now_ms
-          g.request_anti_entropy() catch {
-            _ => ()
-          }
-        }
-      }
-      let deltas = ctx.dir.sync(now_ms~) catch { _ => [] }
-      if self.cfg.worker_slot == b'\x00' {
-        self.directory_full_resyncs_cached = ctx.dir.full_resync_count()
-      } else if last_metrics_push_ms == 0UL ||
-        now_ms - last_metrics_push_ms >= 1_000UL {
-        if self.lookup_sibling_addr(b'\x00') is Some(w0_addr) {
-          last_metrics_push_ms = now_ms
-          let snap_wire = encode_worker_metrics_snapshot(
-            self.capture_local_metrics_snapshot(now_ms),
-          )
-          self.send_l2_ctrl_frame(
-            w0_addr,
-            @cascade.loop_op_metrics_snapshot,
-            self.cfg.worker_slot.to_uint(),
-            snap_wire[:],
-          )
-        }
-      }
-      self.tick_cascade_tree_reannounce(ctx, now_ms)
-      let sync_now_us = ctx.clock.now_us()
-      for d in deltas {
-        match d {
-          RoutePublished(rt) =>
-            if rt.origin_node != self.cfg.node_id &&
-              !self.has_any_sibling_ns(rt.namespace_prefix) {
-              self.fanout_external_ns_event(
-                ctx,
-                rt.namespace_prefix,
-                true,
-                sync_now_us,
-              )
-            }
-          RouteWithdrawn(namespace_prefix~, origin_node~) =>
-            if origin_node != self.cfg.node_id {
-              self.fanout_external_ns_event(
-                ctx, namespace_prefix, false, sync_now_us,
-              )
-            }
-          SubjectRevoked(rv) => {
-            ignore(
-              self.enforce_local_subject_revocation(
-                rv.subject,
-                rv.revoke_below_gen,
-                sync_now_us,
-              ),
-            )
-            match parse_room_revocation_key(rv.subject) {
-              Some((target_rid, target_uid)) => {
-                let r_tr = self.rooms.resolve_participant_tracks(
-                  target_rid, target_uid, "",
-                )
-                if self.rooms.kick_participant(target_rid, target_uid, now_ms)
-                  is Ok(k) {
-                  self.on_sfu_participant_removed(
-                    target_rid, target_uid, r_tr, now_ms,
-                  )
-                  if k.catalog_update is Some(upd) {
-                    self.publish_room_catalog_update(upd, now_ms)
-                  }
-                }
-              }
-              None =>
-                for rid in self.rooms.room_ids() {
-                  let r_tr = self.rooms.resolve_participant_tracks(
-                    rid,
-                    rv.subject,
-                    "",
-                  )
-                  if self.rooms.kick_participant(rid, rv.subject, now_ms)
-                    is Ok(k) {
-                    self.on_sfu_participant_removed(
-                      rid,
-                      rv.subject,
-                      r_tr,
-                      now_ms,
-                    )
-                    if k.catalog_update is Some(upd) {
-                      self.publish_room_catalog_update(upd, now_ms)
-                    }
-                  }
-                }
-            }
-          }
-          TrackMuteChanged(mt) =>
-            self.apply_local_track_or_role_mute(mt.track, mt.muted)
-          _ => ()
-        }
-        if self.cfg.worker_slot == b'\x00' && self.cfg.workers > 1 {
-          self.broadcast_dir_delta_to_siblings(d)
-        }
-      }
-    }
-  }
 }
 
 ///|
@@ -700,11 +267,19 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     _ => None
   }
   guard cli_opt is Some(mcli) else { return }
+  let activity = @driver.ClientActivity::new(mcli.quic_cli)
   let u_opt = Some(@socket.UdpClient(@socket.Addr::parse(mesh_ep[:]))) catch {
     _ => None
   }
   guard u_opt is Some(udp_cli) else { return }
   defer udp_cli.close()
+  // A track alias is scoped to its MOQT session. Two origins can both
+  // start at alias zero on the same rendezvous worker.
+  guard self.relay.add_peer(is_internal=true) is Some(mesh_pub_peer) else {
+    return
+  }
+  // Unwind the pull table below first, then release this connection's peer.
+  defer ignore(self.relay.remove_peer(mesh_pub_peer, on_downstream=deliver_dc))
   let queued_before_est : Array[(UInt16, @wire.FullTrackName)] = []
   defer {
     while !queued_before_est.is_empty() {
@@ -715,7 +290,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     }
     mcli.fail_all_pulls(
       self.relay,
-      self.mesh_pub_peer,
+      mesh_pub_peer,
       on_sub_error=(tr, code, msg) => {
         self.fail_or_failover_l3_pull(
           ctx,
@@ -795,6 +370,23 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     )
   }
 
+  // A new QUIC client starts with last_rx = 0. Reusing worker uptime
+  // would immediately expire a first connection opened after one idle window.
+  let link_clock = @driver.MonotonicClock::start()
+  let step = fn(us : Int64) {
+    mcli.step(
+      self.relay,
+      mesh_pub_peer,
+      us,
+      relay_now_ms=(ctx.clock.now_us() / 1000L).reinterpret_as_uint64(),
+      on_sub_ok~,
+      on_sub_error~,
+      on_pub_done~,
+      on_ingested~,
+      on_subgroup_finished=on_sg_fin,
+      on_downstream=deliver_dc,
+    )
+  }
   while !self.stop_flag && !mcli.is_closed() {
     while (unsub_q.try_get() catch { _ => None }) is Some(utr) {
       let mut removed_queued = false
@@ -813,7 +405,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
             origin_node,
             utr,
             self.relay,
-            self.mesh_pub_peer,
+            mesh_pub_peer,
             on_downstream=deliver_dc,
           ),
         )
@@ -834,19 +426,9 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
         queued_before_est.push(item)
       }
     }
-    let us = ctx.clock.now_us()
-    mcli.quic_cli.tick(us)
-    mcli.step(
-      self.relay,
-      self.mesh_pub_peer,
-      us,
-      on_sub_ok~,
-      on_sub_error~,
-      on_pub_done~,
-      on_ingested~,
-      on_subgroup_finished=on_sg_fin,
-      on_downstream=deliver_dc,
-    )
+    let us = link_clock.now_us()
+    activity.tick(us)
+    step(us)
     if mcli.is_established() && !queued_before_est.is_empty() {
       while !queued_before_est.is_empty() {
         let (onid, tr) = queued_before_est.remove(0)
@@ -857,19 +439,9 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
           )
         }
       }
-      mcli.step(
-        self.relay,
-        self.mesh_pub_peer,
-        ctx.clock.now_us(),
-        on_sub_ok~,
-        on_sub_error~,
-        on_pub_done~,
-        on_ingested~,
-        on_subgroup_finished=on_sg_fin,
-        on_downstream=deliver_dc,
-      )
+      step(link_clock.now_us())
     }
-    for pkt in mcli.quic_cli.poll_out(ctx.clock.now_us()) {
+    for pkt in mcli.quic_cli.poll_out(link_clock.now_us()) {
       udp_cli.send(pkt) catch {
         _ => ()
       }
@@ -879,20 +451,10 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     }
     if rx_opt is Some(n) && n > 0 {
       let p = Bytes::from_array(rbuf[:n])
-      mcli.quic_cli.recv(p, ctx.clock.now_us()) catch {
+      activity.recv(p, link_clock.now_us()) catch {
         _ => ()
       }
-      mcli.step(
-        self.relay,
-        self.mesh_pub_peer,
-        ctx.clock.now_us(),
-        on_sub_ok~,
-        on_sub_error~,
-        on_pub_done~,
-        on_ingested~,
-        on_subgroup_finished=on_sg_fin,
-        on_downstream=deliver_dc,
-      )
+      step(link_clock.now_us())
     }
   }
 }

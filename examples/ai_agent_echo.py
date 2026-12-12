@@ -6,13 +6,13 @@ Modes:
      python3 examples/ai_agent_echo.py --addr 127.0.0.1:4433 --room demo --insecure-dev-cert
    Joins `room/<room>/<agent_uid>`, watches `lunacast/v1/room/<room>/catalog`, subscribes to
    human audio & `eventtimeline` tracks, streams 20ms 48kHz synthetic/TTS audio chunks + MSF
-   `eventtimeline` transcripts, and aborts active speech in `<20ms` via QUIC `RESET_STREAM(0x0)`
+   `eventtimeline` transcripts, and aborts active speech via QUIC `RESET_STREAM(0x0)`
    whenever human barge-in occurs.
 2. Self-Contained End-to-End Smoke Verification (`--smoke-check`):
      python3 examples/ai_agent_echo.py --smoke-check
    Spins up an ephemeral `lunacast` SFU + local HMAC-verified `agent.dispatch` webhook receiver,
    verifies automatic AI Agent dispatch when `alice` joins, verifies bidirectional audio +
-   `eventtimeline` captions + `<20ms` Barge-In `RESET_STREAM(CANCELLED)`, and exits 0.
+   `eventtimeline` captions + Barge-In `RESET_STREAM(CANCELLED)`, and exits 0.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def synthesize_48khz_tone_frame(frame_idx: int, freq_hz: float = 440.0) -> bytes
 
 
 class EchoVoiceAgent:
-    """Pluggable Voice Agent responding to human prompts and supporting `<20ms` Barge-In."""
+    """Pluggable Voice Agent responding to human prompts and supporting Barge-In."""
 
     def __init__(self, session: AgentSession, *, utterance_frames: int = 20) -> None:
         self.session = session
@@ -250,7 +250,7 @@ async def run_smoke_check() -> None:
                 assert "Summarize Q4" in first_caption.records[0]["data"]["text"]
                 print("[2/3] Verified AI Agent streaming 48kHz audio + MSF eventtimeline transcript")
 
-                # 3. Mid-sentence Human Barge-In -> verify `<20ms` QUIC RESET_STREAM(CANCELLED=0x0)!
+                # 3. Mid-sentence Human Barge-In -> verify QUIC RESET_STREAM(CANCELLED=0x0)!
                 t_barge = time.perf_counter()
                 await human_cli.publish_event_timeline(
                     2, 2, 0, [{"T": int(time.time() * 1000), "data": {"type": "barge_in"}}]

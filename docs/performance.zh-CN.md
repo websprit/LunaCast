@@ -14,7 +14,7 @@
 | 稳态 Subgroup 转发堆分配<br><sub>Subgroup 为 MOQT 单向媒体流单元；转发过程不触发堆内存分配，避免 GC 停顿与延迟毛刺</sub> | **`0` 次 `moonbit_malloc`** | `0` | `bench/phase4_relay_bench` |
 | 单连接常驻内存<br><sub>三档分别为：纯 Relay 路由层（L4）/ 含 MOQT+H3 协议状态机（Sans-I/O）/ 含完整 QUIC+TLS 真实网络栈</sub> | **`5.87 KiB`**（L4）/ **`16.32 KiB`**（Sans-I/O）/ **`59.84 KiB`**（真实 UDP QUIC） | `< 64 KiB` | `bench/phase4_relay_bench` |
 | 单核加密 UDP 回环吞吐<br><sub>358.2 Mbps 为单核完整 UDP+QUIC+WebTransport 加密回环实测；1.12 Gbps 为纯 ChaCha20 加密算法微基准</sub> | **中位数 `358.2 Mbps` / 峰值 `392.0 Mbps`**（`ChaCha20-Poly1305` `1.12 Gbps`） | `>= 350 Mbps` | `bench/phase2_udp_bench` |
-| 零宿主导入 `wasm-gc` SDK 体积<br><sub>不依赖任何外部 JS 运行时或打包器，浏览器通过原生 WebAssembly API 即可直接实例化</sub> | **`242,298 B`（约 237 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 | `scripts/build_web_wasm.sh` |
+| 零宿主导入 `wasm-gc` SDK 体积<br><sub>不依赖任何外部 JS 运行时或打包器，浏览器通过原生 WebAssembly API 即可直接实例化</sub> | **`282,811 B`（约 276 KiB）**（`web/lunacast_wasm.wasm`） | 零宿主导入 | `scripts/build_web_wasm.sh` |
 | 4-Worker K8s Pod 总内存（空载 / 6 人满载 + 1080p 屏）<br><sub>1 个 Supervisor + 4 个 Worker 共 5 个进程的操作系统常驻内存（RSS）总和</sub> | **空载 `33.0 MiB` / 满载 `42.1 MiB`**（Supervisor + 4 Workers 共 5 进程） | 有界收敛 | K8s 实测 |
 | 浏览器主线程开销（6 人满载 + 1080p 屏）<br><sub>常驻单个 AudioWorklet 环形缓冲播音（非无音频），不再每帧新建临时节点；长任务按 W3C >50 ms 卡顿标准统计</sub> | **临时音频节点创建 `0/s`**、**主线程长任务（>50 ms）`0` 次**、**堆增长 `2.0–2.9 MB`** | 60 Hz 流畅 UI | Headless Chrome Profiler |
 | 开发门户 `/api/token` HS256 签发延迟<br><sub>在 Python 进程内直接用 HMAC-SHA256 签名，替代每次请求 fork 外部 CLI 子进程</sub> | **`~1.0 ms/req`**（进程内签发，较 fork 子进程 `~8.0 ms/req` 提速 ~8×） | `< 2 ms/req` | `examples/meeting_dev_server.py` |
@@ -90,15 +90,39 @@
 
 ---
 
-## 6. 弱网可重复损伤矩阵基准（`scripts/bench_netem_matrix.sh`）
+## 6. 弱网与规模测试
 
-基于跨平台无 root 确定性损伤代理 `bench/udp_netem_proxy`（`--loss-pct`、`--rtt-ms`、`--jitter-ms`、`--reorder-pct`、`--seed`）前置 `lunacast --server-mode=relay`，可在 macOS 与无特权 Linux 容器内 100% 复现弱网 QUIC + MOQT + RFC 9605 SFrame 对照实验（`QUICK=1 ./scripts/bench_netem_matrix.sh` 实测）：
+### 6.1 送达率与延迟
 
-| 损伤档位 | 订阅数 | 码率 | SFrame | 送达率 | 首帧 P50 (ms) | E2E P50 / P95 / P99 (ms) | 服务端 RSS (KiB) |
-| --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
-| `clean`（`0%` 丢包 / `0 ms` RTT） | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 9.6 / 4.1 | `11.7 / 19.4 / 20.6` · `7.7 / 14.5 / 15.4` | 7,280 / 7,472 |
-| `loss1_rtt30`（`1%` 丢包 / `30 ms` RTT） | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 37.8 / 38.3 | `42.4 / 49.4 / 49.6` · `41.0 / 94.6 / 96.4` | 6,384 / 6,544 |
-| `loss5_rtt60_reord2`（`5%` 丢包 / `60 ms` RTT / `2%` 乱序） | 4 | 2 Mbps | OFF / ON | 100.0% / 100.0% | 73.8 / 69.1 | `69.6 / 81.5 / 86.4` · `79.3 / 2185.7 / 2187.3` | 6,992 / 7,280 |
+`scripts/bench_netem_matrix.sh` 为每组测试启动独立的单 Worker Relay，弱网组额外启动 UDP 代理。客户端最多并行建立 8 个订阅，收到全部发布与订阅确认后开始计时。每 20 毫秒发送一个独立关键帧，2 Mbps 和 10 Mbps 分别对应 5,000 和 25,000 字节净载荷，不含协议与 SFrame 开销。默认发送 20 帧，最后一帧后最多再收 8 秒。此前采用更小固定载荷的结果无法直接比较。
+
+下表为 macOS arm64 上 `SWEEP=1` 的一次回环采样（种子 `20261209`）。每组一推十订，2 Mbps，关闭 SFrame，不增加抖动或乱序。表格中每格为 **送达率 / 已送达对象的端到端 P99**，每组预期 200 次交付。RTT 是代理对每条客户端连接施加的往返延迟。
+
+| 双向独立丢包率 | RTT 10 ms | RTT 50 ms | RTT 100 ms | RTT 200 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 0% | 100% / 26 ms | 100% / 71 ms | 100% / 211 ms | 100% / 802 ms |
+| 1% | 100% / 56 ms | 100% / 284 ms | 100% / 1011 ms | 100% / 1998 ms |
+| 3% | 100% / 54 ms | 100% / 268 ms | 100% / 1406 ms | 35% / 1201 ms |
+| 5% | 100% / 78 ms | 100% / 817 ms | 100% / 1887 ms | 26% / 1293 ms |
+
+只统计每位订阅者收到的唯一对象，开启 SFrame 时还需通过认证。Pacer 计数包括分块丢弃，同一对象可能贡献多次。低送达率会使延迟分位数偏向幸存样本。种子固定了随机数序列，系统调度和 QUIC 重传仍会改变结果。这些短时样本不能当作持续吞吐上限。
+
+### 6.2 规模与恢复
+
+- Relay 进程内测试在 100、500 和 1,000 个订阅者下各跑 3 次，每次发送 3,000 个 4 KiB 对象。三次 P99 的中位数分别为 **0.130、0.824、2.935 毫秒**，共 1,440 万次交付。该测量不含网络与加密。
+- SFU 微基准按 6、16、32、64 人全互订，每人一个摄像头。每次测量包含需求收集、分配和切层调度，排除连接、网络、主讲人计算及等待关键帧的时间。线上可用 `lunacast_sfu_tick_duration_ms` 和 `lunacast_sfu_tick_overruns_total` 检查 100 毫秒调度预算。
+- 1、2、4、8 个 Worker 各跑一次本机 QUIC 测试，一推十六订，开启 SFrame，四组均完成 320/320 次交付。真实 Redis 测试在同一进程内通过独立的 Worker 和回环 QUIC/mTLS 依次验证 2、3、5 节点、257 条路由、跨租期晚加入与空库重启后的新旧订阅。这些测试验证功能，跨机容量仍需单独测量。
+
+### 6.3 本地 Kubernetes 验证
+
+安装 OrbStack Kubernetes、Docker、kubectl、Helm、Prometheus Operator CRD、MoonBit、Python 3、OpenSSL 和 Google Chrome 后运行 `./scripts/verify_local_k8s.sh`。设置 `IMQUIC_EXAMPLES_DIR` 指向编译好的 imquic 示例目录，可加入独立客户端。脚本将 Docker 与 Kubernetes 上下文固定为 `orbstack`，构建 `validation` 镜像，将日志和 JSON 保存到 `RESULTS_DIR`（默认临时目录），退出时删除测试命名空间。
+
+- Linux Pod 内覆盖双目标编译与测试、SDK、CLI、录制、RTMP、故障模拟和基准。多个独立 Pod 验证 Redis、etcd、Gossip、mTLS 转发及 Worker 重启。重启后通过重新订阅验证恢复。eBPF 测试用 UID 0 并授予 `BPF` 和 `NET_ADMIN` 能力，关闭自动回退。
+- 两种 Helm 工作负载均通过 Kubernetes API 做服务端试运行。实际启动测试时移除宿主网络和宿主端口，改由容器内探针访问回环地址。Promtool 检查两套告警规则，并用合成时序验证触发行为。
+- Mac 上的无头 Chrome 连接 Pod，六个页面分别使用合成音视频源。验证范围包括音视频解码、Simulcast 发布、屏幕共享、SFrame、密钥轮换、原生 WSS、WebTransport、TLS 热加载和排空。
+- 每个订阅端在发出 SUBSCRIBE 前最多重试一次握手。JSON 分别记录 `setup_retries`、`closed_early`、`auth_errors` 和 `delivery_pct`。测试组执行失败、零送达或鉴权错误会导致脚本失败。压测正常结束时仍可能有部分对象未送达。AI 示例报告实测打断耗时，20 毫秒目标受调度与网络延迟影响。
+
+单台 OrbStack arm64 节点上，36 组矩阵中 20 组完整送达，16 组扫描中 12 组完整送达。各组均完成建连，鉴权错误为零，矩阵中有两个订阅提前断开。100 个订阅、10 Mbps 时，单独复测未注入弱网的 SFrame 组，送达率为 86.55%。丢包 5%、RTT 60 毫秒、乱序 2% 时，未加密组的送达率为 8.2%。AI 打断往返耗时在 Pod 内为 21.64 毫秒，在 macOS 上为 19.60 毫秒。短时采样期间开发机还有其他负载，无法据此确定容量上限。
 
 ---
 
@@ -120,6 +144,21 @@
 # 5. 构建并查看 Wasm-GC SDK 体积
 ./scripts/build_web_wasm.sh
 
-# 6. 可复现弱网损伤矩阵基准（加 QUICK=1 可快速冒烟运行）
+# 6. 快速冒烟、36 组完整矩阵、16 组独立丢包和延迟扫描
 QUICK=1 ./scripts/bench_netem_matrix.sh
+OUT_JSON=netem.json ./scripts/bench_netem_matrix.sh
+SWEEP=1 OUT_JSON=sweep.json ./scripts/bench_netem_matrix.sh
+
+# 7. 进程内扇出、SFU 调度和多进程连通性
+moon build --release --target native bench/phase4_relay_bench
+for trial in 1 2 3; do
+  for n in 100 500 1000; do
+    _build/native/release/build/bench/phase4_relay_bench/phase4_relay_bench.exe latency "$n"
+  done
+done
+moon bench --target native server/sfu_schedule_wbtest.mbt
+./scripts/bench_worker_scale.sh
+
+# 8. 需本机安装 redis-server。可加 LUNACAST_REDIS_SOAK=30m、1h、6h 或 24h
+LUNACAST_TEST_REDIS=1 moon test --target native server/route_redis_test.mbt
 ```

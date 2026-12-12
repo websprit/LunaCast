@@ -23,6 +23,11 @@ let first_frame_bucket_bounds : FixedArray[UInt64] = [
 ]
 
 ///|
+let sfu_tick_bucket_bounds : FixedArray[UInt64] = [
+  1UL, 2UL, 5UL, 10UL, 25UL, 50UL, sfu_tick_interval_ms,
+]
+
+///|
 /// Zero-heap-allocation 8-bucket cumulative histogram (`7` finite bounds + `+Inf`).
 priv struct FixedHistogram8 {
   /// Non-cumulative per-bucket hits (`[0..6]` finite bounds, `[7]` overflow `+Inf`).
@@ -91,6 +96,7 @@ priv struct WorkerMetricsSnapshot {
   directory_full_resyncs : UInt64
   sub_setup_hist : FixedHistogram8
   first_frame_hist : FixedHistogram8
+  sfu_tick_hist : FixedHistogram8
 }
 
 ///|
@@ -128,8 +134,13 @@ fn read_m_u32(b : BytesView, off : Int32) -> Int32 {
 }
 
 ///|
-/// Fixed binary wire length: 4 + 5*4 + 16*8 + 2*(10*8) = 312 bytes (< 512 B per L2 frame).
-let worker_metrics_snapshot_wire_len : Int32 = 312
+/// The original 312-byte prefix ends after two histograms. New senders
+/// append one 80-byte histogram, keeping the L2 body below 512 bytes.
+let legacy_worker_metrics_wire_len : Int32 = 312
+
+///|
+let worker_metrics_snapshot_wire_len : Int32 = legacy_worker_metrics_wire_len +
+  80
 
 ///|
 fn encode_worker_metrics_snapshot(snap : WorkerMetricsSnapshot) -> Bytes {
@@ -159,7 +170,7 @@ fn encode_worker_metrics_snapshot(snap : WorkerMetricsSnapshot) -> Bytes {
   write_m_u64(buf, snap.cascade_upstream_pulls)
   write_m_u64(buf, snap.cascade_bytes_total)
   write_m_u64(buf, snap.directory_full_resyncs)
-  for h in [snap.sub_setup_hist, snap.first_frame_hist] {
+  for h in [snap.sub_setup_hist, snap.first_frame_hist, snap.sfu_tick_hist] {
     for i = 0; i < 8; i = i + 1 {
       write_m_u64(buf, h.buckets[i])
     }
@@ -170,11 +181,25 @@ fn encode_worker_metrics_snapshot(snap : WorkerMetricsSnapshot) -> Bytes {
 }
 
 ///|
+fn read_m_histogram(raw : BytesView, off : Int32) -> FixedHistogram8 {
+  let h = FixedHistogram8::new()
+  for i in 0..<8 {
+    h.buckets[i] = read_m_u64(raw, off + 8 * i)
+  }
+  h.sum_ms = read_m_u64(raw, off + 64)
+  h.count = read_m_u64(raw, off + 72)
+  h
+}
+
+///|
 fn decode_worker_metrics_snapshot(
   raw : BytesView,
   now_ms : UInt64,
 ) -> WorkerMetricsSnapshot? {
-  if raw.length() != worker_metrics_snapshot_wire_len ||
+  if (
+      raw.length() != worker_metrics_snapshot_wire_len &&
+      raw.length() != legacy_worker_metrics_wire_len
+    ) ||
     raw.unsafe_get(0) != metrics_snapshot_magic_0 ||
     raw.unsafe_get(1) != metrics_snapshot_magic_1 {
     return None
@@ -202,24 +227,6 @@ fn decode_worker_metrics_snapshot(
   let cascade_upstream_pulls = read_m_u64(raw, 128)
   let cascade_bytes_total = read_m_u64(raw, 136)
   let directory_full_resyncs = read_m_u64(raw, 144)
-  let sub_h = FixedHistogram8::new()
-  let mut off = 152
-  for i = 0; i < 8; i = i + 1 {
-    sub_h.buckets[i] = read_m_u64(raw, off)
-    off += 8
-  }
-  sub_h.sum_ms = read_m_u64(raw, off)
-  off += 8
-  sub_h.count = read_m_u64(raw, off)
-  off += 8
-  let ff_h = FixedHistogram8::new()
-  for i = 0; i < 8; i = i + 1 {
-    ff_h.buckets[i] = read_m_u64(raw, off)
-    off += 8
-  }
-  ff_h.sum_ms = read_m_u64(raw, off)
-  off += 8
-  ff_h.count = read_m_u64(raw, off)
   Some({
     worker_slot,
     updated_at_ms: now_ms,
@@ -245,8 +252,13 @@ fn decode_worker_metrics_snapshot(
     active_rooms,
     active_room_participants,
     directory_full_resyncs,
-    sub_setup_hist: sub_h,
-    first_frame_hist: ff_h,
+    sub_setup_hist: read_m_histogram(raw, 152),
+    first_frame_hist: read_m_histogram(raw, 232),
+    sfu_tick_hist: if raw.length() == worker_metrics_snapshot_wire_len {
+      read_m_histogram(raw, legacy_worker_metrics_wire_len)
+    } else {
+      FixedHistogram8::new()
+    },
   })
 }
 
@@ -287,6 +299,7 @@ fn WorkerRuntime::capture_local_metrics_snapshot(
     directory_full_resyncs: self.directory_full_resyncs_cached,
     sub_setup_hist: self.sub_setup_hist.clone(),
     first_frame_hist: self.first_frame_hist.clone(),
+    sfu_tick_hist: self.sfu_tick_hist.clone(),
   }
 }
 
@@ -598,6 +611,38 @@ fn render_prometheus_metrics(
     snaps,
     s => s.directory_full_resyncs.to_string(),
   )
+  // Directory writes for every worker are owned by slot zero.
+  if rt.cfg.worker_slot == b'\x00' {
+    sb.write_string(
+      "# HELP lunacast_route_leases Directory routes by last confirmed lease state.\n",
+    )
+    sb.write_string("# TYPE lunacast_route_leases gauge\n")
+    sb.write_string(
+      "# HELP lunacast_route_write_failures_total Failed route publications and withdrawals.\n",
+    )
+    sb.write_string("# TYPE lunacast_route_write_failures_total counter\n")
+    let stats = [
+      ("origin", rt.route_leases.lease_stats(now_ms)),
+      ("cascade", rt.cascade_tree.lease_stats(now_ms)),
+    ]
+    for (kind, (pending, live, expired, _)) in stats {
+      for
+        (state, n) in [
+          ("pending", pending),
+          ("live", live),
+          ("expired", expired),
+        ] {
+        sb.write_string(
+          "lunacast_route_leases{node_id=\"\{nid}\",kind=\"\{kind}\",state=\"\{state}\"} \{n}\n",
+        )
+      }
+    }
+    for (kind, (_, _, _, failures)) in stats {
+      sb.write_string(
+        "lunacast_route_write_failures_total{node_id=\"\{nid}\",kind=\"\{kind}\"} \{failures}\n",
+      )
+    }
+  }
   write_prom_histogram_family(
     sb,
     "lunacast_subscribe_setup_duration_ms",
@@ -615,6 +660,24 @@ fn render_prometheus_metrics(
     snaps,
     first_frame_bucket_bounds,
     s => s.first_frame_hist,
+  )
+  write_prom_histogram_family(
+    sb,
+    "lunacast_sfu_tick_duration_ms",
+    "SFU control tick duration rounded up to whole milliseconds.",
+    nid,
+    snaps,
+    sfu_tick_bucket_bounds,
+    s => s.sfu_tick_hist,
+  )
+  write_prom_metric_family(
+    sb,
+    "lunacast_sfu_tick_overruns_total",
+    "Total SFU control ticks exceeding the scheduling interval.",
+    "counter",
+    nid,
+    snaps,
+    s => s.sfu_tick_hist.buckets[7].to_string(),
   )
   sb.to_string()
 }
@@ -662,6 +725,20 @@ fn log_event(
   fields~ : Array[(String, String)] = [],
 ) -> Unit {
   println(format_log_event(format, level, component, msg, fields, @async.now()))
+}
+
+///|
+fn WorkerRuntime::observe_sfu_tick_us(
+  self : WorkerRuntime,
+  dur_us : Int64,
+) -> Unit {
+  // A tick that runs even one microsecond past its deadline is an overrun.
+  let ms = if dur_us <= 0L {
+    0UL
+  } else {
+    (dur_us.reinterpret_as_uint64() + 999UL) / 1000UL
+  }
+  self.sfu_tick_hist.observe_ms(sfu_tick_bucket_bounds, ms)
 }
 
 ///|

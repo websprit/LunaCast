@@ -136,7 +136,7 @@ pub fn LunaClient::new(
       transport~,
       max_data_streams=256,
       max_request_streams=64,
-      implementation=b"lunacast-wasm-sdk/0.1.0",
+      implementation=b"lunacast-wasm-sdk/0.2.0",
     ),
     target_buffer_ms,
     default_playhead: SharedSyncPlayhead::new(target_buffer_ms~),

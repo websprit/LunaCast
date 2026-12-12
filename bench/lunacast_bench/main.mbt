@@ -227,17 +227,32 @@ fn percentile_ms(samples : Array[Double], pct : Int32) -> Double {
     return 0.0
   }
   let sorted = samples.copy()
-  for i = 1; i < sorted.length(); i = i + 1 {
-    let cur = sorted[i]
-    let mut j = i - 1
-    while j >= 0 && sorted[j] > cur {
-      sorted[j + 1] = sorted[j]
-      j -= 1
-    }
-    sorted[j + 1] = cur
-  }
+  sorted.sort()
   let idx = (sorted.length() - 1) * pct / 100
   sorted[idx]
+}
+
+///|
+/// Retry a lost subscriber handshake once, before any SUBSCRIBE is issued.
+/// Preserve the retry count separately from media delivery measurements.
+async fn connect_subscriber(
+  ep : String,
+  cert : Bytes,
+  retries : Ref[Int32],
+) -> @testkit.MoqtNetClient {
+  for attempt in 0..<2 {
+    if attempt > 0 {
+      retries.val += 1
+    }
+    let peer = @testkit.MoqtNetClient::connect(ep, cert, high_throughput=true)
+    let mut connected = false
+    defer (if !connected { peer.close() })
+    connected = peer.wait_established(max_steps=600)
+    if connected {
+      return peer
+    }
+  }
+  fail("subscriber handshake failed twice")
 }
 
 ///|
@@ -267,7 +282,16 @@ async fn run_netem_cell(
       b"video"
     },
   }
-  let payload_size = if bitrate_mbps >= 10 { 2400 } else { 900 }
+  guard bitrate_mbps > 0 &&
+    bitrate_mbps <= 100 &&
+    num_subs > 0 &&
+    num_subs <= 255 &&
+    num_frames > 0 &&
+    num_frames <= 100000 else {
+    fail("netem expects 1..255 subscribers, 1..100 Mbps, 1..100000 frames")
+  }
+  // Nominal 50 fps, excluding protocol and SFrame overhead.
+  let payload_size = bitrate_mbps * 2500
   let raw_payload = Bytes::make(payload_size, b'\x7A')
   let tx_kr = if sframe_on {
     Some(
@@ -302,6 +326,7 @@ async fn run_netem_cell(
     cert_der,
     high_throughput=true,
   )
+  defer pub_cli.close()
   if !pub_cli.wait_established(max_steps=400) {
     abort("netem publisher failed handshake")
   }
@@ -310,111 +335,124 @@ async fn run_netem_cell(
     pub_cli.pump_once(wait_ms=10)
   }
 
-  let subs : Array[@testkit.MoqtNetClient] = Array(capacity=num_subs)
+  guard pub_cli.pub_ok_count() > 0 else { fail("publisher not acknowledged") }
   let first_frame_ms : Array[Double] = []
-  let sub_saw_first = FixedArray::make(num_subs, false)
-  let sub_t0 = @bench.monotonic_clock_start()
-  for i = 0; i < num_subs; i = i + 1 {
-    let sc = @testkit.MoqtNetClient::connect(
-      server_ep,
-      cert_der,
-      high_throughput=true,
-    )
-    if !sc.wait_established(max_steps=400) {
-      abort("netem subscriber \{i} failed handshake")
-    }
-    ignore(sc.subscribe_track(track))
-    pub_cli.pump_once(wait_ms=2)
-    subs.push(sc)
-  }
-  for _step = 0; _step < 150; _step = _step + 1 {
-    let mut ready = 0
-    for sc in subs {
-      if sc.sub_ok_count() > 0 {
-        ready += 1
-      } else {
-        sc.pump_once(wait_ms=8)
-      }
-    }
-    pub_cli.pump_once(wait_ms=2)
-    if ready == num_subs {
-      break
-    }
-  }
-
   let send_ts : Map[UInt64, @bench.Timestamp] = Map([])
   let e2e_samples : Array[Double] = []
   let mut total_rx = 0
   let mut auth_errs = 0
-  let t_send_start = @bench.monotonic_clock_start()
-  for f = 1; f <= num_frames; f = f + 1 {
-    let g = f.to_uint64()
-    let props = mk_kf_props(g * 20_000UL)
-    let wire_payload = match tx_enc {
-      Some(enc) => enc.encrypt_frame(raw_payload[:], g, 0UL, true)
-      None => raw_payload
-    }
-    send_ts[g] = @bench.monotonic_clock_start()
-    pub_cli.send_subgroup_object(0UL, g, 0UL, props[:], wire_payload[:])
-    pub_cli.pump_once(wait_ms=4)
-    for i = 0; i < subs.length(); i = i + 1 {
-      subs[i].pump_once(wait_ms=2)
-      for obj in subs[i].take_received_objects() {
-        let (gid, oid, data) = obj
-        if rx_krs[i] is Some(rkr) {
-          let dec_ok = (Some(
-              rkr.decrypt_frame(data[:], "pub", "video", gid, oid, true),
-            ) catch {
-              _ => None
-            })
-            is Some(_)
-          if !dec_ok {
-            auth_errs += 1
-            continue
-          }
-        }
-        total_rx += 1
-        if !sub_saw_first[i] {
-          sub_saw_first[i] = true
-          first_frame_ms.push(@bench.monotonic_clock_end(t_send_start) / 1000.0)
-        }
-        if send_ts.get(gid) is Some(ts0) {
-          e2e_samples.push(@bench.monotonic_clock_end(ts0) / 1000.0)
-        }
-      }
-    }
-  }
-  // Drain tail in-flight objects under delayed/lossy links, exiting early once all arrive.
+  let mut closed_early = 0
+  let setup_retries = Ref(0)
   let expected_rx = num_subs * num_frames
-  for _tail = 0; _tail < 120 && total_rx < expected_rx; _tail = _tail + 1 {
-    pub_cli.pump_once(wait_ms=8)
-    for i = 0; i < subs.length(); i = i + 1 {
-      subs[i].pump_once(wait_ms=6)
-      for obj in subs[i].take_received_objects() {
-        let (gid, oid, data) = obj
-        if rx_krs[i] is Some(rkr) {
-          let dec_ok = (Some(
-              rkr.decrypt_frame(data[:], "pub", "video", gid, oid, true),
-            ) catch {
-              _ => None
-            })
-            is Some(_)
-          if !dec_ok {
-            auth_errs += 1
-            continue
+  let sub_t0 = @bench.monotonic_clock_start()
+  let mut t_send_start = sub_t0
+  // Each client has one reader. Serial waits multiply the RTT by N and
+  // can starve the publisher of ACKs while the last clients connect.
+  @async.with_task_group(group => {
+    let connecting = @async.Semaphore(8)
+    let mut ready = 0
+    for i in 0..<num_subs {
+      group.spawn_bg(no_wait=true, () => {
+        let sc = {
+          connecting.acquire()
+          defer connecting.release()
+          let peer = connect_subscriber(server_ep, cert_der, setup_retries)
+          let mut accepted = false
+          defer (if !accepted { peer.close() })
+          guard peer.subscribe_track(track) else {
+            fail("subscriber \{i} setup failed")
+          }
+          for _ in 0..<600 {
+            if peer.sub_ok_count() > 0 {
+              break
+            }
+            peer.pump_once(wait_ms=8)
+          }
+          guard peer.sub_ok_count() > 0 else {
+            fail("subscriber \{i} not acknowledged")
+          }
+          accepted = true
+          peer
+        }
+        defer sc.close()
+        ready += 1
+        let mut received = 0
+        let seen = Array::make(num_frames, false)
+        while received < num_frames && !@async.is_being_cancelled() {
+          // A closed QUIC endpoint returns immediately from pump_once.
+          // Do not spin and prevent the rest of the task group from running.
+          if !sc.is_established() {
+            closed_early += 1
+            break
+          }
+          sc.pump_once(wait_ms=8)
+          for (gid, oid, data) in sc.take_received_objects() {
+            guard send_ts.get(gid) is Some(ts) else { continue }
+            let index = gid.to_int() - 1
+            if oid != 0UL || seen[index] {
+              continue
+            }
+            if rx_krs[i] is Some(rkr) &&
+              (Some(rkr.decrypt_frame(data[:], "pub", "video", gid, oid, true)) catch {
+                _ => None
+              })
+              is None {
+              auth_errs += 1
+              continue
+            }
+            if received == 0 {
+              first_frame_ms.push(
+                @bench.monotonic_clock_end(t_send_start) / 1000.0,
+              )
+            }
+            seen[index] = true
+            received += 1
+            total_rx += 1
+            e2e_samples.push(@bench.monotonic_clock_end(ts) / 1000.0)
           }
         }
-        total_rx += 1
-        if !sub_saw_first[i] {
-          sub_saw_first[i] = true
-          first_frame_ms.push(@bench.monotonic_clock_end(t_send_start) / 1000.0)
-        }
-        if send_ts.get(gid) is Some(ts0) {
-          e2e_samples.push(@bench.monotonic_clock_end(ts0) / 1000.0)
-        }
+      })
+    }
+    while ready < num_subs {
+      guard pub_cli.is_established() else {
+        fail("publisher disconnected during setup")
+      }
+      pub_cli.pump_once(wait_ms=5)
+      if @bench.monotonic_clock_end(sub_t0) > 45_000_000.0 {
+        fail("subscription barrier timed out at \{ready} of \{num_subs}")
       }
     }
-  }
+    t_send_start = @bench.monotonic_clock_start()
+    for f in 1..<=num_frames {
+      guard pub_cli.is_established() else {
+        fail("publisher disconnected during media")
+      }
+      let g = f.to_uint64()
+      let props = mk_kf_props(g * 1_800UL)
+      let wire_payload = match tx_enc {
+        Some(enc) => enc.encrypt_frame(raw_payload[:], g, 0UL, true)
+        None => raw_payload
+      }
+      send_ts[g] = @bench.monotonic_clock_start()
+      pub_cli.send_subgroup_object(0UL, g, 0UL, props[:], wire_payload[:])
+      let target_us = f.to_double() * 20_000.0
+      pub_cli.pump_once(wait_ms=2)
+      while pub_cli.is_established() &&
+            @bench.monotonic_clock_end(t_send_start) < target_us {
+        pub_cli.pump_once(wait_ms=2)
+      }
+    }
+    // A wall-clock receive window is independent of the subscriber count.
+    let tail = @bench.monotonic_clock_start()
+    while total_rx < expected_rx &&
+          @bench.monotonic_clock_end(tail) < 8_000_000.0 {
+      if pub_cli.is_established() {
+        pub_cli.pump_once(wait_ms=5)
+      } else {
+        @async.sleep(5)
+      }
+    }
+  })
   let total_elapsed_ms = @bench.monotonic_clock_end(sub_t0) / 1000.0
   let delivery_pct = if expected_rx > 0 {
     total_rx.to_double() * 100.0 / expected_rx.to_double()
@@ -427,13 +465,9 @@ async fn run_netem_cell(
   let e2e_p95 = percentile_ms(e2e_samples, 95)
   let e2e_p99 = percentile_ms(e2e_samples, 99)
 
-  pub_cli.close()
-  for sc in subs {
-    sc.close()
-  }
   let sf_str = if sframe_on { "true" } else { "false" }
   @stdio.stdout.write(
-    "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"elapsed_ms\":\{total_elapsed_ms}}\n",
+    "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"setup_retries\":\{setup_retries.val},\"closed_early\":\{closed_early},\"elapsed_ms\":\{total_elapsed_ms}}\n",
   )
 }
 

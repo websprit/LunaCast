@@ -75,8 +75,7 @@ priv struct ActivePeerConn {
   mut last_claims : AuthClaims?
   stream_grants : Array[StreamAuthGrant]
   mut max_bitrate_bps : Int64
-  mut rate_tokens_bytes : Int64
-  mut rate_last_ms : UInt64
+  media_rate : MediaRateLimiter
   mut last_keepalive_ms : UInt64
   allowed_origins : Array[String]
   require_origin : Bool
@@ -126,8 +125,7 @@ fn ActivePeerConn::new(
     last_claims: None,
     stream_grants: [],
     max_bitrate_bps: 0L,
-    rate_tokens_bytes: 0L,
-    rate_last_ms: 0UL,
+    media_rate: MediaRateLimiter::new(),
     last_keepalive_ms: 0UL,
     allowed_origins,
     require_origin,
@@ -147,7 +145,7 @@ fn ActivePeerConn::new(
       transport=NativeQuic,
       max_data_streams=64,
       max_request_streams=32,
-      implementation=b"lunacast/0.1.0",
+      implementation=b"lunacast/0.2.0",
     ),
     ctrl_sid: None,
     bidi_alloc: @driver.ServerBidiAlloc::new(initial_max_streams=64UL),
@@ -381,64 +379,45 @@ fn ActivePeerConn::pump_media_out(
   }
 
   // 2. Enforce optional JWT `rate` token-bucket cap before pumping media onto QUIC.
-  if self.max_bitrate_bps > 0L {
-    let bytes_per_sec = self.max_bitrate_bps / 8L
-    let burst = if bytes_per_sec / 4L > 4096L {
-      bytes_per_sec / 4L
-    } else {
-      4096L
-    }
-    if self.rate_last_ms == 0UL {
-      self.rate_tokens_bytes = burst
-      self.rate_last_ms = now_ms
-    } else if now_ms > self.rate_last_ms {
-      let dt = (now_ms - self.rate_last_ms).reinterpret_as_int64()
-      let refill = bytes_per_sec * dt / 1000L
-      let next_tok = self.rate_tokens_bytes + refill
-      self.rate_tokens_bytes = if next_tok > burst { burst } else { next_tok }
-      self.rate_last_ms = now_ms
-    }
-    if self.rate_tokens_bytes <= 0L {
-      let mut r_ops = 0
-      while r_ops < 32 {
-        match relay.poll_peer_reset_only(self.peer_id, now_ms~) {
-          ResetStream(stream_id=psid, code~) => {
-            r_ops += 1
-            let mut s_i = 0
-            while s_i < self.out_uni.length() {
-              if self.out_uni[s_i].pacer_sid == psid {
-                let slot = self.out_uni.remove(s_i)
-                let wire_code = if self.is_wt {
-                  @webtransport_h3.wt_app_code_to_h3(code.to_uint())
-                } else {
-                  code
-                }
-                sess.reset(slot.quic_sid, wire_code)
-                break
+  self.media_rate.refill(self.max_bitrate_bps, now_ms)
+  if !self.media_rate.can_send() {
+    let mut r_ops = 0
+    while r_ops < 32 {
+      match relay.poll_peer_reset_only(self.peer_id, now_ms~) {
+        ResetStream(stream_id=psid, code~) => {
+          r_ops += 1
+          let mut s_i = 0
+          while s_i < self.out_uni.length() {
+            if self.out_uni[s_i].pacer_sid == psid {
+              let slot = self.out_uni.remove(s_i)
+              let wire_code = if self.is_wt {
+                @webtransport_h3.wt_app_code_to_h3(code.to_uint())
+              } else {
+                code
               }
-              s_i += 1
+              sess.reset(slot.quic_sid, wire_code)
+              break
             }
+            s_i += 1
           }
-          _ => break
         }
+        _ => break
       }
-      return
     }
+    return
   }
 
   // 3. Pull zero-alloc `PacerOp`s from `RelayEngine` and emit onto QUIC / WebTransport!
   let mut ops = 0
   while ops < 64 {
-    if self.max_bitrate_bps > 0L && self.rate_tokens_bytes <= 0L {
+    if !self.media_rate.can_send() {
       break
     }
     match relay.poll_peer_next(self.peer_id, now_ms) {
       Idle => break
       SendDatagram(dg_view) => {
         ops += 1
-        if self.max_bitrate_bps > 0L {
-          self.rate_tokens_bytes -= dg_view.length().to_int64()
-        }
+        self.media_rate.charge(dg_view.length())
         if self.is_wt {
           if self.wt_session_id is Some(wsid) &&
             (Some(@webtransport_h3.encode_datagram(wsid, dg_view)) catch {
@@ -501,9 +480,7 @@ fn ActivePeerConn::pump_media_out(
         }
         let slot = self.out_uni[slot_idx]
         let total_w = prefix.length() + payload.length()
-        if self.max_bitrate_bps > 0L {
-          self.rate_tokens_bytes -= total_w.to_int64()
-        }
+        self.media_rate.charge(total_w)
         // Zero-copy shared payload queueing: `moonquic` `Sender::queue_stream` stores immutable
         // `Bytes` references in `held.parts` and coalesces adjacent parts into full-MTU `STREAM`
         // frames during `materialize`, so all `N` subscribers share the exact same `payload`
@@ -729,7 +706,7 @@ fn ActivePeerConn::on_quic_session_wake(
         transport=WebTransport,
         max_data_streams=128,
         max_request_streams=32,
-        implementation=b"lunacast/0.1.0",
+        implementation=b"lunacast/0.2.0",
       )
     } else if alpn_str == "moqt-23" {
       self.is_wt = false

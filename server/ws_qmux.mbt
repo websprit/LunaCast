@@ -97,15 +97,14 @@ async fn handle_ws_qmux_session_core(
     transport=WebTransport,
     max_data_streams=256,
     max_request_streams=64,
-    implementation=b"lunacast-ws-qmux/0.1.0",
+    implementation=b"lunacast-ws-qmux/0.2.0",
   )
   let ctrl_sid = 3UL
   let mut next_srv_uni = 7UL
   let pacer_uni_map : Map[UInt64, UInt64] = Map([])
   let pacer_uni_order : Array[UInt64] = []
   let pending_rv : Array[PendingRendezvous] = []
-  let mut rate_tokens_bytes = 0L
-  let mut rate_last_ms = 0UL
+  let media_rate = MediaRateLimiter::new()
   let mut last_rx_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
   let mut goaway_sent = false
   let mut closed = false
@@ -405,33 +404,16 @@ async fn handle_ws_qmux_session_core(
     if closed || moqt.state() != Established {
       return
     }
-    if wp.max_bitrate_bps > 0L {
-      let bytes_per_sec = wp.max_bitrate_bps / 8L
-      let burst = if bytes_per_sec / 4L > 4096L {
-        bytes_per_sec / 4L
-      } else {
-        4096L
-      }
-      if rate_last_ms == 0UL {
-        rate_tokens_bytes = burst
-        rate_last_ms = now_ms
-      } else if now_ms > rate_last_ms {
-        let dt = (now_ms - rate_last_ms).reinterpret_as_int64()
-        let refill = bytes_per_sec * dt / 1000L
-        let next_tok = rate_tokens_bytes + refill
-        rate_tokens_bytes = if next_tok > burst { burst } else { next_tok }
-        rate_last_ms = now_ms
-      }
-      if rate_tokens_bytes <= 0L {
-        drain_reset_only_ws(now_ms)
-        return
-      }
+    media_rate.refill(wp.max_bitrate_bps, now_ms)
+    if !media_rate.can_send() {
+      drain_reset_only_ws(now_ms)
+      return
     }
     let mut ops = 0
     while ops < 64 &&
           !closed &&
           wp.tx_in_flight_bytes < max_ws_tx_in_flight_bytes {
-      if wp.max_bitrate_bps > 0L && rate_tokens_bytes <= 0L {
+      if !media_rate.can_send() {
         drain_reset_only_ws(now_ms)
         break
       }
@@ -439,9 +421,7 @@ async fn handle_ws_qmux_session_core(
         Idle => break
         SendDatagram(dg) => {
           ops += 1
-          if wp.max_bitrate_bps > 0L {
-            rate_tokens_bytes -= dg.length().to_int64()
-          }
+          media_rate.charge(dg.length())
           ignore(send_frame(Datagram(data=shared_or_owned_bytes(dg))))
         }
         ResetStream(stream_id=psid, code~) => {
@@ -479,9 +459,7 @@ async fn handle_ws_qmux_session_core(
             }
           }
           let total = prefix.length() + payload.length()
-          if wp.max_bitrate_bps > 0L {
-            rate_tokens_bytes -= total.to_int64()
-          }
+          media_rate.charge(total)
           if total <= ws_qmux_tx_slice_bytes {
             let wire = encode_qmux_stream_parts(wsid, fin, prefix, payload)
             if !enqueue_tx(wire, psid, total) {

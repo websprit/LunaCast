@@ -28,6 +28,9 @@ pub(open) trait ClusterDirectory {
   ) -> Bool
   async fn sync(Self, now_ms~ : UInt64) -> Array[ClusterDelta]
   fn healthy_nodes(Self, now_ms~ : UInt64) -> Array[NodeRecord]
+  fn healthy_routes(Self, exclude_node~ : UInt16, now_ms~ : UInt64) -> Array[
+    RouteOrigin,
+  ] = _
   fn get_node(Self, UInt16, now_ms~ : UInt64) -> NodeRecord?
   fn lookup_revocation(Self, String, now_ms~ : UInt64) -> Int64
   fn is_track_muted_in_dir(Self, @wire.FullTrackName, now_ms~ : UInt64) -> Bool

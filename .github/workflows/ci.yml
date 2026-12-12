@@ -27,7 +27,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev linux-libc-dev
+          sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev linux-libc-dev redis-server
           sudo ln -sf /usr/include/$(uname -m)-linux-gnu/asm /usr/include/asm || true
 
       - name: Install MoonBit toolchain
@@ -82,6 +82,12 @@ jobs:
           ./examples/05_ai_voice_agent_demo.sh --smoke-check
           ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
           SOAK_SECONDS=2 ./scripts/bench_chaos_k8s.sh --skip-k8s
+
+      - name: Verify late joins across Redis route expiry and restart
+        if: runner.os == 'Linux'
+        env:
+          LUNACAST_TEST_REDIS: "1"
+        run: moon test --target native server/route_redis_test.mbt
 
       - name: Run Headless Chrome WebTransport + MOQT draft-23 E2E
         run: ./scripts/interop_phase2_chrome.sh

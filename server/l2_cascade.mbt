@@ -22,158 +22,6 @@ fn decode_ns_body(raw : BytesView) -> @wire.TrackNamespace? {
 }
 
 ///|
-async fn WorkerRuntime::connect_l2_ctrl_conn(
-  self : WorkerRuntime,
-  addr_str : String,
-) -> @socket.Tcp? {
-  let addr_opt = Some(@socket.Addr::parse(addr_str[:])) catch { _ => None }
-  guard addr_opt is Some(addr) else { return None }
-  let conn_opt = @async.with_timeout_opt(500, () => @socket.Tcp::connect(addr)) catch {
-    _ => None
-  }
-  guard conn_opt is Some(tcp) else { return None }
-  let l2_secret = effective_l2_secret(self.cfg)
-  let hs_ok = Some(
-    @cascade.perform_loop_client_handshake(
-      tcp,
-      self.cfg.worker_slot,
-      l2_secret[:],
-      timeout_ms=500,
-    ),
-  ) catch {
-    _ => None
-  }
-  if hs_ok is Some(_) {
-    Some(tcp)
-  } else {
-    tcp.close()
-    None
-  }
-}
-
-///|
-async fn WorkerRuntime::send_l2_ctrl_frame(
-  self : WorkerRuntime,
-  addr_str : String,
-  op : Byte,
-  track_slot : UInt32,
-  payload : BytesView,
-  keep_alive~ : Bool = true,
-) -> Unit {
-  if addr_str.is_empty() {
-    return
-  }
-  let hdr : @cascade.LoopHeader = {
-    op,
-    flags: b'\x00',
-    track_slot,
-    group_id: 0UL,
-    subgroup_id: 0U,
-    object_id: 0U,
-    priority: b'\x00',
-    status_byte: b'\x00',
-    loc_flags16: 0,
-    props_len: 0,
-    payload_len: 0,
-  }
-  guard (Some(@cascade.encode_loop_frame(hdr, b""[:], payload)) catch {
-      _ => None
-    })
-    is Some(frame) else {
-    return
-  }
-  // Serialize writes & connection establishment per sibling address to prevent interleaved L2 frames!
-  let sem = match self.l2_ctrl_locks.get(addr_str) {
-    Some(s) => s
-    None => {
-      let s = @async.Semaphore(1)
-      self.l2_ctrl_locks[addr_str] = s
-      s
-    }
-  }
-  sem.acquire()
-  defer sem.release()
-  // Fast path: reuse persistent authenticated L2 control connection if available.
-  if keep_alive && self.l2_ctrl_conns.get(addr_str) is Some(cached_tcp) {
-    let w_ok = Some(cached_tcp.write(frame)) catch { _ => None }
-    if w_ok is Some(_) {
-      return
-    }
-    cached_tcp.close()
-    self.l2_ctrl_conns.remove(addr_str)
-  }
-  guard self.connect_l2_ctrl_conn(addr_str) is Some(tcp) else { return }
-  let w_ok = Some(tcp.write(frame)) catch { _ => None }
-  if keep_alive && w_ok is Some(_) {
-    if self.l2_ctrl_conns.get(addr_str) is Some(prev) {
-      prev.close()
-    }
-    self.l2_ctrl_conns[addr_str] = tcp
-  } else {
-    tcp.close()
-  }
-}
-
-///|
-async fn WorkerRuntime::broadcast_to_siblings(
-  self : WorkerRuntime,
-  op : Byte,
-  payload : BytesView,
-  track_slot? : UInt32,
-) -> Unit {
-  let tslot = match track_slot {
-    Some(s) => s
-    None => self.cfg.worker_slot.to_uint()
-  }
-  for entry in self.sibling_loops {
-    let (slot, addr_str) = entry
-    if slot == self.cfg.worker_slot || addr_str.is_empty() {
-      continue
-    }
-    if slot == b'\xFF' &&
-      self.cfg.workers < 256 &&
-      op != @cascade.loop_op_drain_goaway {
-      continue
-    }
-    self.send_l2_ctrl_frame(addr_str, op, tslot, payload)
-  }
-}
-
-///|
-async fn WorkerRuntime::notify_supervisor_drain(
-  self : WorkerRuntime,
-  payload : BytesView,
-) -> Unit {
-  if !self.cfg.supervisor_ctrl_tcp.is_empty() {
-    self.send_l2_ctrl_frame(
-      self.cfg.supervisor_ctrl_tcp,
-      @cascade.loop_op_drain_goaway,
-      self.cfg.worker_slot.to_uint(),
-      payload,
-      keep_alive=false,
-    )
-  }
-}
-
-///|
-async fn WorkerRuntime::notify_supervisor_ready(
-  self : WorkerRuntime,
-  quic_addr : @socket.Addr,
-  loop_addr : @socket.Addr,
-) -> Unit {
-  if !self.cfg.supervisor_ctrl_tcp.is_empty() {
-    let payload = @cluster.string_to_utf8_bytes("\{quic_addr}|\{loop_addr}")
-    self.send_l2_ctrl_frame(
-      self.cfg.supervisor_ctrl_tcp,
-      @cascade.loop_op_worker_ready,
-      self.cfg.worker_slot.to_uint(),
-      payload[:],
-      keep_alive=false,
-    )
-  }
-}
-
-///|
 fn enqueue_sink_ctrl_frame(sink : SiblingSubSink, frame : Bytes) -> Unit {
   if (sink.tx_queue.try_put(frame) catch { _ => false }) {
     sink.queued_frames += 1
@@ -368,16 +216,11 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           continue
         }
         let had_before = self.has_any_sibling_ns(ns)
-        self.record_sibling_ns(ns, peer_slot)
+        self.record_sibling_ns(ns, peer_slot, now_ms~)
         if !had_before {
           self.fanout_external_ns_event(ctx, ns, true, ctx.clock.now_us())
         }
         self.wake_all_rendezvous(ctx, ctx.clock.now_us())
-        if self.cfg.worker_slot == b'\x00' &&
-          self.cfg.workers > 1 &&
-          self.cfg.cluster_kind != StandaloneDir {
-          ignore(ctx.pending_ext_ns_announces.try_put(ns) catch { _ => false })
-        }
       }
     } else if hdr.op == @cascade.loop_op_unpub_ns {
       if peer_is_worker && decode_ns_body(body[:]) is Some(ns) {
@@ -390,13 +233,16 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         if had_before && !self.has_any_sibling_ns(ns) {
           self.fanout_external_ns_event(ctx, ns, false, ctx.clock.now_us())
         }
-        if self.cfg.worker_slot == b'\x00' &&
-          self.cfg.workers > 1 &&
-          self.cfg.cluster_kind != StandaloneDir &&
-          !self.has_remaining_local_ns(ns) &&
-          !self.has_any_sibling_ns(ns) {
-          ignore(ctx.pending_ext_ns_withdraws.try_put(ns) catch { _ => false })
-        }
+      }
+    } else if hdr.op == loop_op_owner_snapshot {
+      if peer_is_worker && peer_slot != self.cfg.worker_slot {
+        self.receive_owner_snapshot(
+          ctx,
+          peer_slot,
+          hdr.track_slot,
+          body[:],
+          now_ms,
+        )
       }
     } else if hdr.op == @cascade.loop_op_dir_node_upsert {
       if peer_is_w0 &&
@@ -423,22 +269,17 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         self.cfg.worker_slot != b'\x00' &&
         (Some(@cluster.decode_route_origin(body[:])) catch { _ => None })
         is Some(rt) {
-        let added = ctx.dir.publish_route(
-          rt,
-          ttl_ms=@cluster.default_lease_ttl_ms * 2UL,
-          now_ms~,
-        ) catch {
-          _ => false
-        }
-        if added {
-          self.fanout_external_ns_event(
-            ctx,
-            rt.namespace_prefix,
-            true,
-            ctx.clock.now_us(),
-          )
-          self.wake_all_rendezvous(ctx, ctx.clock.now_us())
-        }
+        // Directory sync fans out actual deltas once per change. A successful
+        // renewal also returns true and must not wake subscribers every tick.
+        ignore(
+          ctx.dir.publish_route(
+            rt,
+            ttl_ms=@cluster.default_lease_ttl_ms * 2UL,
+            now_ms~,
+          ) catch {
+            _ => false
+          },
+        )
       }
     } else if hdr.op == @cascade.loop_op_dir_route_withdraw {
       if peer_is_w0 &&
@@ -448,7 +289,6 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         ctx.dir.withdraw_route(ns, orig) catch {
           _ => ()
         }
-        self.fanout_external_ns_event(ctx, ns, false, ctx.clock.now_us())
       }
     } else if hdr.op == @cascade.loop_op_unsub_track {
       if peer_is_worker {

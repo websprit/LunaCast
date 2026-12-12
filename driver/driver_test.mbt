@@ -36,7 +36,9 @@ test "ServerBidiAlloc and ServerStreamAlloc enforce peer stream limits" {
 }
 
 ///|
-test "server-initiated bidi stream round-trip, 8B routing CID, and >16 stream release" {
+fn new_driver_pair(
+  idle_us~ : Int64 = 30_000_000L,
+) -> (@conn.Client, @conn.Endpoint[String], @cid.CidSecret, Int64, Int64) raise {
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=10)
   let secret = @driver.random_cid_secret(config_rotation=b'\x01')
   let cfg : @driver.QuicServerConfig = {
@@ -53,7 +55,7 @@ test "server-initiated bidi stream round-trip, 8B routing CID, and >16 stream re
   let scid = b"\xaa\xbb\xcc\xdd\x11\x22\x33\x44"
   let dcid = b"\x83\x94\xc8\xf0\x3e\x51\x57\x08"
   let params = @conn.Limits::new(
-    idle_timeout=30_000UL,
+    idle_timeout=(idle_us / 1000L).reinterpret_as_uint64(),
     data=262_144UL,
     stream_data_bidi_local=65_536UL,
     stream_data_bidi_remote=65_536UL,
@@ -69,6 +71,7 @@ test "server-initiated bidi stream round-trip, 8B routing CID, and >16 stream re
   let wall_now = @async.now() / 1000L
   let quic_cfg : @conn.Config = {
     ..@conn.Config::default(),
+    idle_timeout: idle_us,
     streams_bidi: 32UL,
     streams_uni: 16UL,
     max_datagram_frame_size: 1200UL,
@@ -99,7 +102,61 @@ test "server-initiated bidi stream round-trip, 8B routing CID, and >16 stream re
   }
   assert_true(client.is_connected())
   assert_eq(client.suite_code(), 4867)
+  (client, server, secret, us, wall_now)
+}
 
+///|
+test "client activity follows authenticated 1-RTT packets across native and mesh idle windows" {
+  for idle_us in [30_000_000L, 60_000_000L] {
+    let (client, server, _, start, wall) = new_driver_pair(idle_us~)
+    let activity = @driver.ClientActivity::new(client)
+    let sess = server.conn(server.conn_ids()[0]).unwrap()
+    let mut now = start
+    let mut last = b""
+    for _ in 0..<6 {
+      for packet in client.poll_out(now) {
+        server.recv(packet, "peer", now, wall~)
+      }
+      sess.write(1UL, b"data", fin=false)
+      while server.poll_out(now) is Some((packet, _)) {
+        activity.recv(packet, now)
+        last = packet
+      }
+      assert_eq(client.read(1UL), b"data")
+      assert_true(client.confirmed)
+      now += idle_us / 2L
+      activity.tick(now)
+      assert_eq(client.phase(), Active)
+    }
+    // Drop the first copy after the original handshake deadline. The PTO
+    // must still retransmit while fresh application traffic keeps us alive.
+    let sid = client.open_uni()
+    client.write(sid, b"retry", fin=true)
+    assert_false(client.poll_out(now).is_empty())
+    let retry = client.sender.recovery.pto_deadline().unwrap()
+    assert_true(retry > now && retry < now + idle_us / 2L)
+    activity.tick(retry)
+    for packet in client.poll_out(retry) {
+      server.recv(packet, "peer", retry, wall~)
+    }
+    assert_eq(sess.read(sid), b"retry")
+    // Neither a duplicate nor an unauthenticated packet extends the timeout.
+    activity.recv(last, retry)
+    activity.recv(b"\x40\x00", retry)
+    now += idle_us / 2L
+    activity.tick(now - 1L)
+    assert_eq(client.phase(), Active)
+    activity.tick(now)
+    assert_eq(client.phase(), Closing)
+    activity.tick(client.close_at)
+    assert_eq(client.phase(), Draining)
+  }
+}
+
+///|
+test "server-initiated bidi stream round-trip, 8B routing CID, and >16 stream release" {
+  let (client, server, secret, start, wall_now) = new_driver_pair()
+  let mut us = start
   let srv_cid = client.server_cid()
   assert_eq(srv_cid.length(), 8)
   assert_eq(

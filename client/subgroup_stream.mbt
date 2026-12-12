@@ -1,5 +1,5 @@
 ///|
-/// Streaming Subgroup Writer & `<20ms` Barge-In `RESET_STREAM` Primitives (`client/subgroup_stream.mbt`):
+/// Streaming Subgroup Writer & Barge-In `RESET_STREAM` Primitives (`client/subgroup_stream.mbt`):
 /// Allows AI Voice/Multimodal Agents (and low-latency live encoders) to stream multiple sequential
 /// objects onto one open QUIC Subgroup stream and immediately abort in-flight speech/generation
 /// via `RESET_STREAM(CANCELLED = 0x0)` when human barge-in occurs.
@@ -115,7 +115,7 @@ pub fn MoqtClient::finish_subgroup_stream(
 
 ///|
 /// Immediately abort an open Subgroup stream via QUIC `RESET_STREAM` (default `CANCELLED = 0x0`),
-/// flushing the reset packet onto the UDP socket immediately for `<20ms` AI Barge-In interruption!
+/// flushing the reset packet onto the UDP socket immediately for AI Barge-In interruption!
 pub async fn MoqtClient::abort_subgroup_stream(
   self : MoqtClient,
   stream_id : UInt64,

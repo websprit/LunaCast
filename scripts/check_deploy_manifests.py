@@ -19,6 +19,7 @@ Verifies without third-party dependencies:
    - Loopback-bound `--admin-http=127.0.0.1:` (never `0.0.0.0` under `hostNetwork: true`)
    - Separate `/livez` liveness and `/readyz` readiness probes
 6. If PyYAML (`yaml`) is installed, also parses every `.yaml` file strictly.
+7. Release identifiers, SDKs and default deployment images agree with `moon.mod`.
 """
 
 from __future__ import annotations
@@ -47,6 +48,49 @@ FORBIDDEN_CLI_FLAGS = {
     "auth-jwt-secret",
     "webhook-secret",
 }
+
+
+def check_release_versions(failures: list[str]) -> None:
+    """Keep independent package and deployment entry points on the same release."""
+    version_field = r'^version\s*=\s*"([^"]+)"'
+    versions = re.findall(version_field, (ROOT / "moon.mod").read_text(encoding="utf-8"), re.MULTILINE)
+    if len(versions) != 1:
+        failures.append("moon.mod: expected a single module version")
+        return
+    version = versions[0]
+
+    def expect(name: str, pattern: str, *, prefix: str = "") -> None:
+        path = ROOT / name
+        if not path.is_file():
+            failures.append(f"Missing release metadata file: {name}")
+            return
+        found = re.findall(pattern, path.read_text(encoding="utf-8"), re.MULTILINE)
+        expected = prefix + version
+        if not found or any(value != expected for value in found):
+            failures.append(f"{name}: expected {expected} from moon.mod, found {found}")
+
+    expect("lunacast.mbt", r'fn version\(\)\s*->\s*String\s*\{\s*"([^"]+)"')
+    expect("server/config_parse.mbt", r'version_string\s*:\s*String\s*=\s*"lunacast (\S+) ')
+    # Include every SETUP implementation literal, including both server transport paths.
+    for name in (
+        "moqt/session/session_state.mbt", "server/peer_bridge.mbt", "server/ws_qmux.mbt",
+        "cascade/mesh_quic.mbt", "client/moqt_client.mbt", "wasm_sdk/client.mbt",
+        "cmd/lunacast-cli/main.mbt", "cmd/lunacast-recorder/main.mbt",
+        "cmd/lunacast-rtmp-ingest/main.mbt", "testkit/client_harness.mbt",
+    ):
+        expect(name, r'\bimplementation(?:~\s*:\s*Bytes)?\s*=\s*b"[^"/]+/([^"]+)"')
+    expect("ffi/c_bridge.c", r'return "lunacast-core/([^"]+)"')
+    expect("ffi/include/lunacast.h", r'"lunacast-core/([^"]+)"')
+    expect("sdk/python/pyproject.toml", version_field)
+    expect("sdk/python/lunacast/__init__.py", r'^__version__\s*=\s*"([^"]+)"')
+    expect("sdk/ts/package.json", r'^\s*"version"\s*:\s*"([^"]+)"')
+    expect("deploy/helm/lunacast/Chart.yaml", r'^version:\s*"?([^"\s]+)')
+    expect("deploy/helm/lunacast/Chart.yaml", r'^appVersion:\s*"?([^"\s]+)')
+    expect("deploy/helm/lunacast/values.yaml", r'^\s*tag:\s*"?([^"\s]+)', prefix="v")
+    for workload in ("daemonset", "statefulset"):
+        expect(f"deploy/k8s/{workload}.yaml", r'^\s*image:\s*"?\S+/lunacast:([^"\s]+)', prefix="v")
+    for name in ("README.md", "README.zh-CN.md"):
+        expect(name, r'^> \*\*[^\n`]*`v([^`]+)`')
 
 
 def extract_supported_contract() -> tuple[set[str], set[str]]:
@@ -214,7 +258,7 @@ def extract_exported_metrics() -> set[str]:
     names = set(re.findall(r'"(lunacast_[a-z0-9_]+)"', src))
     names.update(re.findall(r"(lunacast_[a-z0-9_]+)\{", src))
     # Histograms also export `_bucket`, `_sum`, and `_count` series in Prometheus format.
-    for h in ("lunacast_subscribe_setup_duration_ms", "lunacast_first_frame_latency_ms"):
+    for h in ("lunacast_subscribe_setup_duration_ms", "lunacast_first_frame_latency_ms", "lunacast_sfu_tick_duration_ms"):
         if h in names:
             names.add(f"{h}_bucket")
             names.add(f"{h}_sum")
@@ -378,6 +422,7 @@ def main() -> int:
     valid_flags, valid_envs = extract_supported_contract()
     exported_metrics = extract_exported_metrics()
     failures: list[str] = []
+    check_release_versions(failures)
 
     yaml_files = sorted((DEPLOY_DIR / "k8s").glob("*.yaml"))
     mon_yaml_files = sorted((DEPLOY_DIR / "k8s/monitoring").glob("*.yaml"))

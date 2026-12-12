@@ -3,7 +3,7 @@
 Headless Chrome WebTransport over HTTP/3 + MOQT `draft-23` End-to-End Verification Suite.
 
 Zero third-party Python dependencies (uses Chrome's native `--remote-debugging-pipe` FD 3/4 CDP
-transport). Runs two live browser suites against MoonBit release binaries:
+transport). Runs three live browser suites against MoonBit release binaries:
   1. Phase 2 `bench/wt_echo`: WebTransport handshake (`serverCertificateHashes`), 4 KiB client
      bidi echo, 4 KiB uni round-trip, 64-stream burst (> 32 stream quota credit recycle),
      HTTP/3 Datagram echo, server-initiated bidi (`sid=1`), and `CLOSE_WEBTRANSPORT_SESSION`.
@@ -24,6 +24,7 @@ import fcntl
 import http.server
 import json
 import os
+import secrets
 import select
 import shutil
 import signal
@@ -35,6 +36,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -293,15 +295,7 @@ def terminate_proc(proc: subprocess.Popen) -> None:
             proc.wait(timeout=2)
 
 
-def run_suite_wt_echo(chrome_bin: str) -> None:
-    wt_bin = ROOT_DIR / "_build/native/release/build/bench/wt_echo/wt_echo.exe"
-    udp_port, http_port = pick_free_ports(2)
-    srv = subprocess.Popen(
-        [str(wt_bin), str(udp_port), str(http_port)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+def run_suite_wt_echo(chrome_bin: str, udp_port: int, http_port: int) -> None:
     cdp: CdpPipeSession | None = None
     try:
         # Wait until HTTP harness port accepts connections.
@@ -340,7 +334,6 @@ def run_suite_wt_echo(chrome_bin: str) -> None:
     finally:
         if cdp is not None:
             cdp.close()
-        terminate_proc(srv)
 
 
 MOQT_CHROME_HTML_TEMPLATE = """<!DOCTYPE html>
@@ -409,7 +402,7 @@ MOQT_CHROME_HTML_TEMPLATE = """<!DOCTYPE html>
 
   try {
     const hash = new Uint8Array(__CERT_HASH_ARRAY__);
-    const url = 'https://127.0.0.1:__QUIC_PORT__/moq';
+    const url = 'https://__QUIC_HOST__:__QUIC_PORT__/moq';
     const opts = {
       serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }],
       protocols: ['moqt-23'],
@@ -535,29 +528,16 @@ MOQT_CHROME_HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
-def run_suite_lunacast_moqt(chrome_bin: str) -> None:
-    lc_bin = ROOT_DIR / "_build/native/release/build/cmd/lunacast/lunacast.exe"
-    qport, aport, hport = pick_free_ports(3)
-    admin_tok = "chrome_e2e_admin_tok_9f8e7d"
-    env = os.environ.copy()
-    env["LUNACAST_ADMIN_TOKEN"] = admin_tok
-    env["LUNACAST_CLUSTER_SECRET"] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+class TestServer(NamedTuple):
+    host: str
+    quic_port: int
+    admin_port: int
+    page_port: int
+    admin_token: str
 
-    srv = subprocess.Popen(
-        [
-            str(lc_bin),
-            "--role=standalone",
-            "--workers=1",
-            "--allow-unauthenticated=true",
-            f"--listen=127.0.0.1:{qport}",
-            f"--admin-http=127.0.0.1:{aport}",
-            f"--allowed-origins=http://127.0.0.1:{hport}",
-        ],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+
+def run_suite_lunacast_moqt(chrome_bin: str, server: TestServer) -> None:
+    host, qport, aport, hport, admin_tok = server
     cdp: CdpPipeSession | None = None
     httpd: http.server.HTTPServer | None = None
     try:
@@ -578,6 +558,7 @@ def run_suite_lunacast_moqt(chrome_bin: str) -> None:
 
         html_bytes = (
             MOQT_CHROME_HTML_TEMPLATE.replace("__CERT_HASH_ARRAY__", json.dumps(cert_bytes))
+            .replace("__QUIC_HOST__", host)
             .replace("__QUIC_PORT__", str(qport))
             .encode("utf-8")
         )
@@ -650,7 +631,6 @@ def run_suite_lunacast_moqt(chrome_bin: str) -> None:
         if httpd is not None:
             httpd.shutdown()
             httpd.server_close()
-        terminate_proc(srv)
 
 
 WASM_SDK_CHROME_HTML_TEMPLATE = """<!DOCTYPE html>
@@ -693,7 +673,7 @@ function makeRecorder() {
 }
 
 (async () => {
-  const wtUrl = "https://127.0.0.1:__QUIC_PORT__/moq";
+  const wtUrl = "https://__QUIC_HOST__:__QUIC_PORT__/moq";
   const adminUrl = "http://127.0.0.1:__ADMIN_PORT__";
 
   const pubRec = makeRecorder();
@@ -782,34 +762,13 @@ function makeRecorder() {
 """
 
 
-def run_suite_web_wasm_sdk(chrome_bin: str) -> None:
-    lc_bin = ROOT_DIR / "_build/native/release/build/cmd/lunacast/lunacast.exe"
+def run_suite_web_wasm_sdk(chrome_bin: str, server: TestServer) -> None:
+    host, qport, aport, hport, admin_tok = server
     web_dir = ROOT_DIR / "web"
     wasm_path = web_dir / "lunacast_wasm.wasm"
     if not wasm_path.is_file():
         raise RuntimeError(f"Missing Wasm-GC SDK artifact: {wasm_path} (run scripts/build_web_wasm.sh)")
 
-    qport, aport, hport = pick_free_ports(3)
-    admin_tok = "chrome_wasm_e2e_admin_tok"
-    env = os.environ.copy()
-    env["LUNACAST_ADMIN_TOKEN"] = admin_tok
-    env["LUNACAST_CLUSTER_SECRET"] = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-
-    srv = subprocess.Popen(
-        [
-            str(lc_bin),
-            "--role=standalone",
-            "--workers=1",
-            "--allow-unauthenticated=true",
-            f"--listen=127.0.0.1:{qport}",
-            f"--admin-http=127.0.0.1:{aport}",
-            f"--allowed-origins=http://127.0.0.1:{hport}",
-        ],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
     cdp: CdpPipeSession | None = None
     httpd: http.server.HTTPServer | None = None
     try:
@@ -825,7 +784,8 @@ def run_suite_web_wasm_sdk(chrome_bin: str) -> None:
             raise RuntimeError("lunacast /healthz did not become ready for Suite 3")
 
         html_bytes = (
-            WASM_SDK_CHROME_HTML_TEMPLATE.replace("__QUIC_PORT__", str(qport))
+            WASM_SDK_CHROME_HTML_TEMPLATE.replace("__QUIC_HOST__", host)
+            .replace("__QUIC_PORT__", str(qport))
             .replace("__ADMIN_PORT__", str(aport))
             .encode("utf-8")
         )
@@ -941,7 +901,32 @@ def run_suite_web_wasm_sdk(chrome_bin: str) -> None:
         if httpd is not None:
             httpd.shutdown()
             httpd.server_close()
-        terminate_proc(srv)
+
+
+def start_local_server() -> tuple[subprocess.Popen, TestServer]:
+    lc_bin = ROOT_DIR / "_build/native/release/build/cmd/lunacast/lunacast.exe"
+    qport, aport, hport = pick_free_ports(3)
+    admin_tok = secrets.token_hex(24)
+    env = os.environ.copy()
+    env["LUNACAST_ADMIN_TOKEN"] = admin_tok
+    env["LUNACAST_CLUSTER_SECRET"] = secrets.token_hex(32)
+
+    srv = subprocess.Popen(
+        [
+            str(lc_bin),
+            "--role=standalone",
+            "--workers=1",
+            "--allow-unauthenticated=true",
+            f"--listen=127.0.0.1:{qport}",
+            f"--admin-http=127.0.0.1:{aport}",
+            f"--allowed-origins=http://127.0.0.1:{hport}",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return srv, TestServer("127.0.0.1", qport, aport, hport, admin_tok)
 
 
 def main() -> int:
@@ -957,9 +942,24 @@ def main() -> int:
         return 1
 
     print(f"Using browser: {chrome_bin}")
-    run_suite_wt_echo(chrome_bin)
-    run_suite_lunacast_moqt(chrome_bin)
-    run_suite_web_wasm_sdk(chrome_bin)
+    wt_bin = ROOT_DIR / "_build/native/release/build/bench/wt_echo/wt_echo.exe"
+    udp_port, http_port = pick_free_ports(2)
+    srv = subprocess.Popen(
+        [str(wt_bin), str(udp_port), str(http_port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        run_suite_wt_echo(chrome_bin, udp_port, http_port)
+    finally:
+        terminate_proc(srv)
+    for suite in (run_suite_lunacast_moqt, run_suite_web_wasm_sdk):
+        srv, server = start_local_server()
+        try:
+            suite(chrome_bin, server)
+        finally:
+            terminate_proc(srv)
     print("ALL_CHROME_WEBTRANSPORT_E2E_PASSED")
     return 0
 
