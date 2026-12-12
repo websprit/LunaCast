@@ -217,6 +217,12 @@ flowchart TD
 
 ---
 
+### 5.3 Public QUIC listeners
+
+`driver.run_server_transport` selects one engine at startup. The worker consumes `QuicPeer` events, opens streams, sends datagrams, samples congestion and feeds the relay pacer. All engines share the MoonBit WebTransport, MOQT, authentication and SFU logic. The MoonQUIC adapter wraps the existing UDP endpoint. Optional [Linux plugins](./quic-engines.md) own their sockets and TLS contexts. Routing CIDs, proxy envelopes, eBPF dispatch, native clients and the mTLS mesh still use MoonQUIC.
+
+The plugin ABI uses listener-local connection keys and QUIC stream IDs. Callbacks enter the bridge synchronously during polling. The bridge copies borrowed data on the event-loop thread and limits each batch to 32 MiB. Overflow closes the affected connections. A peer cancelling a media stream releases its pacer slot. Unacknowledged-byte visibility varies by backend, so compare receiver delivery alongside queue counters. Plugin buffers and worker threads add to the core memory and CPU budgets.
+
 ## 6. Core Protocol Specifications (2026 IETF Baseline)
 
 ### 6.1 `webtransport_h3` (Browser Ingress, Independently Publishable)

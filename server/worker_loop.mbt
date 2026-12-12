@@ -105,7 +105,11 @@ pub async fn WorkerRuntime::run(
     } else {
       b""
     },
-    custom_tls_server: Some(self.public_tls_server.tls_server()),
+    custom_tls_server: if self.cfg.quic_engine == MoonQuic {
+      Some(self.public_tls_server.tls_server())
+    } else {
+      None
+    },
     drain_grace_ms: self.cfg.drain_grace_ms,
   }
 
@@ -326,10 +330,11 @@ pub async fn WorkerRuntime::run(
     }
 
     // Main QUIC/WebTransport + MOQT `RelayEngine` Server Loop (with `SIGTERM` graceful GOAWAY hook)!
-    @driver.run_quic_udp_server(
+    @driver.run_server_transport(
       quic_cfg,
       self.cert,
-      congestion=self.cfg.quic_cc,
+      engine=self.cfg.quic_engine,
+      congestion?=self.cfg.quic_cc,
       on_socket_bound=(udp_fd, _baddr) => {
         if !self.cfg.ebpf_sock_name.is_empty() {
           match
@@ -382,7 +387,7 @@ pub async fn WorkerRuntime::run(
         })
       },
       should_stop=() => self.stop_flag,
-      on_shutdown=(_ep, now_us) => {
+      on_shutdown=now_us => {
         if single_ebpf_opt is Some(st) {
           st.set_draining(true)
         }
@@ -401,43 +406,41 @@ pub async fn WorkerRuntime::run(
         ignore(self.trigger_local_goaway(target_uri, now_us))
         on_drain_triggered(target_uri)
       },
-      on_drain=(ep, now_us) => {
+      on_drain=(lookup, reload, now_us) => {
         let now_ms = (now_us / 1000L).reinterpret_as_uint64()
         let now_ms_i64 = now_us / 1000L
         let dead : Array[Bytes] = []
         for cid, pc in self.conns {
-          if !ep.conns.contains(cid) || pc.closed {
+          guard !pc.closed && lookup(cid) is Some(s) else {
             dead.push(cid)
             continue
           }
-          if ep.conns.get(cid) is Some(s) {
-            if pc.is_wt && pc.wt is Some(wt_srv) {
-              if wt_srv.expire_early_streams(now_ms_i64) > 0 {
-                pc.flush_wt(s, now_us)
-              }
+          if pc.is_wt && pc.wt is Some(wt_srv) {
+            if wt_srv.expire_early_streams(now_ms_i64) > 0 {
+              pc.flush_wt(s, now_us)
             }
-            pc.moqt.on_timer(now_ms)
-            if pc.last_keepalive_ms == 0UL ||
-              now_ms >= pc.last_keepalive_ms + 10_000UL {
-              if @driver.maybe_queue_session_keepalive(s, now_us) {
-                pc.last_keepalive_ms = now_ms
-              }
-            }
-            pc.flush_moqt(s, now_us)
-            pc.tick_rendezvous(
-              s,
-              self.relay,
-              now_us,
-              on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
-              find_conn_by_peer=find_conn,
-              find_inflight_pull_by_track=find_pull,
-              on_sub_ok_ms=dur => self.observe_sub_setup_ms(dur),
-            )
-            pc.pump_media_out(s, self.relay, now_ms)
           }
+          pc.moqt.on_timer(now_ms)
+          if pc.last_keepalive_ms == 0UL ||
+            now_ms >= pc.last_keepalive_ms + 10_000UL {
+            if s.keepalive(now_us) {
+              pc.last_keepalive_ms = now_ms
+            }
+          }
+          pc.flush_moqt(s, now_us)
+          pc.tick_rendezvous(
+            s,
+            self.relay,
+            now_us,
+            on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
+            find_conn_by_peer=find_conn,
+            find_inflight_pull_by_track=find_pull,
+            on_sub_ok_ms=dur => self.observe_sub_setup_ms(dur),
+          )
+          pc.pump_media_out(s, self.relay, now_ms)
         }
         for cid in dead {
-          if ep.conns.get(cid) is Some(s) && s.phase == @conn.Phase::Active {
+          if lookup(cid) is Some(s) && s.is_active() {
             s.close(0UL, b"", now_us, application=true)
           }
           if self.conns.get(cid) is Some(pc) {
@@ -458,7 +461,8 @@ pub async fn WorkerRuntime::run(
           let cur_bucket = (@async.now() / 1000L / public_cert_bucket_sec).reinterpret_as_uint64()
           if cur_bucket != self.cert_rotation_seq {
             if (Some(derive_public_cert(self.cfg)) catch { _ => None })
-              is Some(fresh_cert) {
+              is Some(fresh_cert) &&
+              reload(fresh_cert) {
               self.public_tls_server.replace_leaf_cert(fresh_cert)
               self.cert = fresh_cert
               self.cert_rotation_seq = cur_bucket
@@ -470,7 +474,7 @@ pub async fn WorkerRuntime::run(
         let pc = match self.conns.get(sess.cid) {
           Some(c) => c
           None => {
-            if sess.phase != @conn.Phase::Active {
+            if !sess.is_active() {
               return
             }
             if self.draining {

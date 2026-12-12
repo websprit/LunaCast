@@ -432,12 +432,11 @@ fn MoqtSession::classify_uni(
         }
       }
     Some((FetchStream(rid), used)) =>
-      match self.fetch_targets.get(rid) {
+      match self.take_fetch_target(rid) {
         None => self.drop_uni(sid, @wire.reset_cancelled, fin)
         Some(_) if self.data_count >= self.max_data_streams =>
           self.drop_uni(sid, @wire.reset_excessive_load, fin)
         Some(desc) => {
-          self.fetch_targets.remove(rid)
           let r = @wire.FetchReader::new(
             rid,
             descending=desc,
@@ -599,3 +598,38 @@ fn MoqtSession::release_tx_alias(
 // ---------------------------------------------------------------------------
 // Request streams (§6.4.2, §9)
 // ---------------------------------------------------------------------------
+
+///|
+/// The request and FETCH data streams have no cross-stream delivery order.
+/// Keep just the expected group order, never the lane or any payload. Limit
+/// outstanding late streams even when a peer acknowledges without sending.
+fn MoqtSession::retire_fetch_target(
+  self : MoqtSession,
+  lane : ReqLane,
+  id : UInt64,
+) -> Unit {
+  guard self.fetch_targets.remove_and_get(id) is Some(desc) else { return }
+  guard lane.local_initiated &&
+    lane.kind == @wire.msg_fetch &&
+    lane.responded &&
+    !lane.aborted &&
+    !lane.failed &&
+    lane.complete &&
+    self.max_data_streams > 0 else {
+    return
+  }
+  if self.late_fetch_targets.length() >= self.max_data_streams {
+    if self.late_fetch_targets.keys().next() is Some(oldest) {
+      self.late_fetch_targets.remove(oldest)
+    }
+  }
+  self.late_fetch_targets[id] = desc
+}
+
+///|
+fn MoqtSession::take_fetch_target(self : MoqtSession, rid : UInt64) -> Bool? {
+  match self.fetch_targets.remove_and_get(rid) {
+    Some(order) => Some(order)
+    None => self.late_fetch_targets.remove_and_get(rid)
+  }
+}

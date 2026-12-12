@@ -14,19 +14,28 @@ pub fn sample_quic_congestion(
   sess : @conn.Session[@socket.Addr],
   jwt_rate_cap_bps~ : Int64 = 0L,
 ) -> @sfu.TransportCongestion {
-  // `moonquic` `Sender::pacing_rate()` returns bytes per microsecond (`1 B/us = 8_000_000 bps`).
-  let pacing_bps = (sess.sender.pacing_rate() * 8_000_000.0).to_int64()
-  let rtt_ms = sess.sender.recovery.rtt().smoothed() / 1_000L
+  sample_congestion(
+    @driver.QuicPeer::from_moon(sess).sample(),
+    jwt_rate_cap_bps~,
+  )
+}
+
+///|
+fn sample_congestion(
+  sample : @driver.QuicSample,
+  jwt_rate_cap_bps~ : Int64,
+) -> @sfu.TransportCongestion {
+  let rtt_ms = sample.rtt_us / 1000L
   {
-    pacing_rate_bps: pacing_bps,
-    cwnd_bytes: sess.sender.window(),
-    in_flight_bytes: sess.sender.recovery.in_flight(),
+    pacing_rate_bps: sample.pacing_rate_bps,
+    cwnd_bytes: sample.cwnd_bytes,
+    in_flight_bytes: sample.in_flight_bytes,
     rtt_ms: if rtt_ms > 0L {
       rtt_ms
     } else {
       1L
     },
-    pto_count: sess.sender.recovery.pto_count(),
+    pto_count: sample.pto_count,
     jwt_rate_cap_bps,
   }
 }

@@ -1,0 +1,53 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/async/shell",
+}
+----
+
+// Run in an all-engine validation image. Clients use MoonQUIC BBR.
+// Rotate server order between deterministic seeds.
+
+async fn main {
+  let args = @env.args()
+  guard args.length() == 2 else {
+    raise Failure::Failure("usage: moon run scripts/compare_quic_engines.mbtx -- NEW_REPORT_DIRECTORY")
+  }
+  let dir = args[1]
+  @shell.Cmd("mkdir", ["--", dir]).run()
+  let engines = ["moonquic", "msquic", "quiche", "picoquic"]
+  let cases = [
+    ("bbr", "clean", 1),
+    ("bbr", "clean", 10),
+    ("bbr", "loss1_rtt30", 10),
+    ("bbr", "loss5_rtt60_reord2", 10),
+    ("default", "clean", 10),
+    ("default", "loss5_rtt60_reord2", 10),
+  ]
+  let mut failed = 0
+  for trial in 0..<3 {
+    let seed = 20261209 + trial
+    for i, cell in cases {
+      let (cc, profile, subs) = cell
+      for j in 0..<engines.length() {
+        let engine = engines[(trial + i + j) % engines.length()]
+        let name = "\{engine}-\{cc}-\{profile}-\{subs}-\{seed}"
+        println("RUN \{name}")
+        let status = @shell.Cmd("env", [
+          "SKIP_BUILD=1", "NETEM_ENGINE=\{engine}", "NETEM_CC=bbr",
+          "NETEM_SERVER_CC=\{cc}", "PROFILE=\{profile}", "SUBS=\{subs}",
+          "SFRAME=1", "MBPS=10", "NETEM_FRAMES=125", "SEED=\{seed}",
+          "REQUIRE_FULL_DELIVERY=1", "OUT_JSON=\{dir}/\{name}.json",
+          "./scripts/bench_netem_matrix.sh",
+        ]).status()
+        if status != 0 {
+          failed += 1
+          println("INCOMPLETE \{name} status=\{status}")
+        }
+      }
+    }
+  }
+  if failed > 0 {
+    raise Failure::Failure("\{failed} cells failed full delivery. Inspect results under \{dir}")
+  }
+}

@@ -53,6 +53,7 @@ spec:
             - --role=standalone
             - --dispatch=$(LUNACAST_DISPATCH)
             - --workers=$(LUNACAST_WORKERS)
+            - --quic-engine=$(LUNACAST_QUIC_ENGINE)
             # Derives node_id = (ordinal + 1) automatically from StatefulSet POD_NAME (e.g. lunacast-0 -> 1).
             - --node-id-from-hostname
             - --listen=0.0.0.0:4433

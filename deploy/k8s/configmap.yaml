@@ -7,6 +7,7 @@ metadata:
     app.kubernetes.io/name: lunacast
 data:
   LUNACAST_WORKERS: "4"
+  LUNACAST_QUIC_ENGINE: "moonquic"
   LUNACAST_DISPATCH: "pure"
   # Default to `standalone` so single-node deployments boot without external etcd.
   # Switch to `etcd` (or `redis`/`gossip`) and set LUNACAST_CLUSTER_ENDPOINTS for multi-node cascade.

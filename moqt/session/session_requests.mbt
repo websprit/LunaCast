@@ -60,7 +60,7 @@ fn MoqtSession::cleanup_lane(self : MoqtSession, lane : ReqLane) -> Unit {
     self.release_tx_alias(a)
   }
   for id in lane.fetch_ids {
-    self.fetch_targets.remove(id)
+    self.retire_fetch_target(lane, id)
   }
   lane.fetch_ids.clear()
   self.act(ReleaseStream(lane.sid))

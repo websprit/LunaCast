@@ -61,6 +61,10 @@ containers:
       - --dispatch=$(LUNACAST_DISPATCH)
       - --ebpf-fallback={{ .Values.server.ebpfFallback }}
       - --workers=$(LUNACAST_WORKERS)
+      - --quic-engine={{ .Values.server.quicEngine }}
+      {{- with .Values.server.quicCC }}
+      - --quic-cc={{ . }}
+      {{- end }}
       - --node-id-from-hostname
       - --listen=0.0.0.0:{{ .Values.server.quicPort }}
       - --mesh-listen=0.0.0.0:{{ .Values.server.meshPort }}

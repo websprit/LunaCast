@@ -62,6 +62,8 @@ pub fn release_client_stream(@conn.Client, UInt64) -> Unit
 
 pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, congestion? : QuicCongestion, on_ready~ : (@socket.Addr) -> Unit, on_socket_bound? : (Int32, @socket.Addr) -> Unit raise, on_kick_ready? : (() -> Unit) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, on_shutdown? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
 
+pub async fn run_server_transport(QuicServerConfig, ServerCert, engine? : QuicEngine, congestion? : QuicCongestion, on_ready~ : (@socket.Addr) -> Unit, on_socket_bound? : (Int32, @socket.Addr) -> Unit raise, on_kick_ready? : (() -> Unit) -> Unit, on_session~ : (QuicPeer, Int64) -> Unit, on_drain~ : ((Bytes) -> QuicPeer?, (ServerCert) -> Bool, Int64) -> Unit, on_shutdown? : (Int64) -> Unit, should_stop? : () -> Bool) -> Unit
+
 pub fn system_rand(Int32) -> Bytes
 
 pub fn udp_server_raw_fd(@socket.UdpServer) -> Int32
@@ -102,6 +104,15 @@ pub struct MonotonicClock {
 pub fn MonotonicClock::now_us(Self) -> Int64
 pub fn MonotonicClock::start() -> Self
 
+pub(all) enum PeerEvent {
+  Connected
+  Readable(UInt64, Bytes, Bool)
+  Reset(UInt64, UInt64)
+  Stopped(UInt64, UInt64)
+  Datagram(Bytes)
+  Closed(UInt64)
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum QuicCongestion {
   NewReno
@@ -110,6 +121,44 @@ pub(all) enum QuicCongestion {
 pub fn QuicCongestion::name(Self) -> String
 pub fn QuicCongestion::parse(String) -> Self raise
 pub fn QuicCongestion::to_moonquic(Self) -> @conn.Congestion
+
+#derive(Eq, @debug.Debug)
+pub(all) enum QuicEngine {
+  MoonQuic
+  MsQuic
+  Quiche
+  PicoQuic
+}
+pub fn QuicEngine::name(Self) -> String
+pub fn QuicEngine::parse(String) -> Self raise
+
+pub struct QuicPeer {
+  cid : Bytes
+  // private fields
+}
+pub fn QuicPeer::alpn(Self) -> String?
+pub fn QuicPeer::buffered(Self, UInt64) -> UInt64
+pub fn QuicPeer::close(Self, UInt64, Bytes, Int64, application? : Bool) -> Unit
+pub fn QuicPeer::from_moon(@conn.Session[@socket.Addr]) -> Self
+pub fn QuicPeer::is_active(Self) -> Bool
+pub fn QuicPeer::keepalive(Self, Int64) -> Bool
+pub fn QuicPeer::open_uni(Self) -> UInt64
+pub fn QuicPeer::release(Self, UInt64) -> Unit
+pub fn QuicPeer::reset(Self, UInt64, UInt64) -> Unit
+pub fn QuicPeer::sample(Self) -> QuicSample
+pub fn QuicPeer::send_datagram(Self, Bytes) -> Bool
+pub fn QuicPeer::stop(Self, UInt64, UInt64) -> Unit
+pub fn QuicPeer::take_events(Self) -> Array[PeerEvent]
+pub fn QuicPeer::write(Self, UInt64, Bytes, fin? : Bool) -> Unit
+
+pub struct QuicSample {
+  pacing_rate_bps : Int64
+  cwnd_bytes : Int64
+  in_flight_bytes : Int64
+  rtt_us : Int64
+  pto_count : Int32
+  bbr : Bool
+}
 
 pub(all) struct QuicServerConfig {
   bind_addr : String

@@ -24,6 +24,8 @@ server:
   workers: 4
   dispatch: ebpf # ebpf | pure
   ebpfFallback: true
+  quicEngine: moonquic # msquic | quiche | picoquic require plugins, workers=1, dispatch=pure
+  quicCC: "" # Leave unset for the engine default, or choose newreno or bbr
   quicPort: 4433
   meshPort: 4434
   wsPort: 8443

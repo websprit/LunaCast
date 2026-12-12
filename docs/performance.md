@@ -6,6 +6,102 @@ This document summarizes LunaCast's measured performance across microbenchmarks,
 
 ---
 
+<a id="quic-engines"></a>
+
+## Public QUIC engine comparison (2026-12-12)
+
+[Per-trial native CSV](./benchmarks/quic-engines-20261212.csv) · [Chrome results by direction](./benchmarks/quic-chrome-20261212.csv)
+
+**Selection**　For this lossy ten-subscriber workload choose MoonQUIC with explicit BBR. Under 5% loss, it delivered 3,750/3,750 frames with a median end-to-end P99 of 318 ms and a worst subscriber P99 of 364 ms across three runs. MsQuic BBR also delivered every frame at P99 1,492 ms. With no injected impairment, quiche and MsQuic approached 1 Gbps aggregate receive goodput on one worker serving 100 subscribers. Keep MoonQUIC for multi-worker CID dispatch or eBPF. See [build and configuration](./quic-engines.md).
+
+**Conditions**　Linux ARM64 Pod on local OrbStack Kubernetes, 16 visible logical CPUs, no CFS quota. Each cell restarted one release relay. The publisher and subscribers always used MoonQUIC BBR. Each SFrame source sent 125 frames of 25,000 bytes at 50 fps, targeting 10 Mbps. A bidirectional UDP proxy applied the impairments. Seeds were 20261209, 20261210 and 20261211 with rotated engine order. The results cover each complete adapter, including differences in BBR implementation, flow-control windows, pacing, TLS and threading. Short runs and scheduling on a shared host introduce noise.
+
+**Reading the tables**　Delivery aggregates unique authenticated frames across three trials. The other columns show medians of per-trial measurements, except Worst, the highest individual subscriber P99 across the three trials. Latencies are in milliseconds. First is P50 from publishing start to first receipt. End-to-end time begins at actual write. Sched P99 starts at the nominal 50 fps schedule and includes publisher backlog. Latency percentiles only cover received frames. RX Mbps divides aggregate payload by total elapsed time including subscription setup and up to 8 seconds of receive tail. CPU is cumulative server process CPU time across threads. RSS is an end-of-test snapshot.
+
+**Completeness**　Run `moon run scripts/compare_quic_engines.mbtx -- /tmp/new-results`. Of 72 cells, 53 delivered every frame and 19 fell short, so strict validation exited nonzero. The total was 63,042/76,500 frames with zero authentication errors, early subscriber closes or UDP receive-buffer error increments. Under 5% loss with BBR, MsQuic retried five handshakes, quiche received 1,212/1,250 frames in one run, and picoquic received 671, 659 and 650 respectively. All default controllers missed frames under that load. Read latency together with delivery.
+
+### BBR, 10 subscribers, 5% loss, 60 ms RTT, 8 ms jitter, 2% reordering
+
+| Engine | CC | Full runs | Delivery | Sent Mbps | RX Mbps | First | P50 / P95 / P99 | Worst | Sched P99 | CPU ms | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MoonQUIC | bbr | 3/3 | 100.00% | 9.99 | 47.6 | 236 | 180 / 287 / 318 | 364 | 468 | 740 | 11.1 |
+| MsQuic | bbr | 3/3 | 100.00% | 10.00 | 28.2 | 267 | 603 / 1132 / 1492 | 1627 | 1522 | 370 | 34.3 |
+| quiche | bbr | 2/3 | 98.99% | 9.99 | 37.5 | 267 | 520 / 2154 / 2577 | 9252 | 2581 | 460 | 22.2 |
+| picoquic | bbr | 0/3 | 52.80% | 10.00 | 11.8 | 265 | 1612 / 2651 / 2915 | 3070 | 2919 | 730 | 21.7 |
+
+### BBR, 10 subscribers, 1% loss, 30 ms RTT, 5 ms jitter
+
+| Engine | CC | Full runs | Delivery | Sent Mbps | RX Mbps | First | P50 / P95 / P99 | Worst | Sched P99 | CPU ms | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MoonQUIC | bbr | 3/3 | 100.00% | 9.99 | 70.8 | 104 | 89 / 117 / 135 | 160 | 157 | 710 | 10.1 |
+| MsQuic | bbr | 3/3 | 100.00% | 9.99 | 67.5 | 149 | 85 / 153 / 231 | 305 | 261 | 210 | 27.6 |
+| quiche | bbr | 3/3 | 100.00% | 10.00 | 72.7 | 120 | 111 / 265 / 336 | 857 | 339 | 250 | 15.3 |
+| picoquic | bbr | 0/3 | 75.95% | 9.99 | 17.0 | 153 | 917 / 1127 / 1210 | 1292 | 1211 | 540 | 21.1 |
+
+### BBR, 10 subscribers, no injected impairment
+
+| Engine | CC | Full runs | Delivery | Sent Mbps | RX Mbps | First | P50 / P95 / P99 | Worst | Sched P99 | CPU ms | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MoonQUIC | bbr | 3/3 | 100.00% | 9.99 | 97.5 | 22 | 25 / 32 / 35 | 36 | 38 | 570 | 9.1 |
+| MsQuic | bbr | 3/3 | 100.00% | 9.99 | 97.6 | 22 | 22 / 34 / 38 | 39 | 42 | 160 | 21.6 |
+| quiche | bbr | 3/3 | 100.00% | 9.99 | 97.2 | 22 | 23 / 30 / 33 | 157 | 36 | 170 | 12.9 |
+| picoquic | bbr | 3/3 | 100.00% | 9.19 | 86.5 | 34 | 42 / 54 / 60 | 81 | 452 | 210 | 14.3 |
+
+### BBR, 1 subscriber, no injected impairment
+
+| Engine | CC | Full runs | Delivery | Sent Mbps | RX Mbps | First | P50 / P95 / P99 | Worst | Sched P99 | CPU ms | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MoonQUIC | bbr | 3/3 | 100.00% | 10.00 | 9.9 | 21 | 25 / 30 / 33 | 137 | 37 | 350 | 8.4 |
+| MsQuic | bbr | 3/3 | 100.00% | 10.00 | 9.9 | 27 | 20 / 27 / 31 | 33 | 34 | 150 | 19.5 |
+| quiche | bbr | 3/3 | 100.00% | 9.99 | 9.9 | 26 | 24 / 33 / 35 | 44 | 37 | 120 | 11.9 |
+| picoquic | bbr | 3/3 | 100.00% | 9.99 | 9.8 | 27 | 32 / 45 / 50 | 155 | 356 | 150 | 13.2 |
+
+### Engine defaults, 10 subscribers, 5% loss, 60 ms RTT, 8 ms jitter, 2% reordering
+
+| Engine | CC | Full runs | Delivery | Sent Mbps | RX Mbps | First | P50 / P95 / P99 | Worst | Sched P99 | CPU ms | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MoonQUIC | newreno | 0/3 | 0.75% | 10.00 | 0.1 | 433 | 433 / 4395 / 4395 | 9927 | 4396 | 1670 | 15.1 |
+| MsQuic | cubic | 0/3 | 40.67% | 10.00 | 6.4 | 286 | 4629 / 8405 / 9571 | 9930 | 9752 | 1650 | 53.4 |
+| quiche | cubic | 0/3 | 36.11% | 10.00 | 7.7 | 338 | 4674 / 9185 / 9534 | 9701 | 9534 | 1550 | 41.6 |
+| picoquic | newreno | 0/3 | 35.87% | 9.99 | 7.5 | 294 | 3765 / 6672 / 7106 | 7715 | 7110 | 930 | 21.7 |
+
+### Engine defaults, 10 subscribers, no injected impairment
+
+| Engine | CC | Full runs | Delivery | Sent Mbps | RX Mbps | First | P50 / P95 / P99 | Worst | Sched P99 | CPU ms | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MoonQUIC | newreno | 3/3 | 100.00% | 9.99 | 97.2 | 20 | 25 / 31 / 34 | 35 | 36 | 570 | 9.2 |
+| MsQuic | cubic | 3/3 | 100.00% | 9.99 | 97.6 | 20 | 23 / 34 / 37 | 38 | 42 | 160 | 21.6 |
+| quiche | cubic | 3/3 | 100.00% | 9.99 | 97.2 | 22 | 21 / 28 / 31 | 34 | 34 | 150 | 12.9 |
+| picoquic | newreno | 3/3 | 100.00% | 9.99 | 92.0 | 41 | 78 / 145 / 161 | 196 | 162 | 220 | 15.1 |
+
+### BBR, 100 subscribers, no injected impairment
+
+Keep one server worker, set `NETEM_SHARDS=5 SUBS=100 MBPS=10 NETEM_FRAMES=125 SFRAME=1 NETEM_CC=bbr NETEM_SERVER_CC=bbr PROFILE=clean` and repeat the three seeds per `NETEM_ENGINE`. Five receiver processes share the client load. This harness measures from publishing start to last receipt using millisecond timestamps, so RX Mbps excludes subscription setup. The 1 Gbps figure describes the target load. Peak capacity remains unmeasured.
+
+| Engine | CC | Full runs | Delivery | Sent Mbps | RX Mbps | First | P50 / P95 / P99 | Worst | Sched P99 | CPU ms | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MoonQUIC | bbr | 3/3 | 100.00% | 9.21 | 443.9 | 101 | 3233 / 3622 / 3650 | 4053 | 3679 | 5670 | 28.8 |
+| MsQuic | bbr | 3/3 | 100.00% | 10.00 | 996.4 | 25 | 23 / 37 / 44 | 49 | 46 | 850 | 35.7 |
+| quiche | bbr | 3/3 | 100.00% | 10.00 | 996.4 | 24 | 22 / 30 / 35 | 59 | 37 | 840 | 20.9 |
+| picoquic | bbr | 2/3 | 1 timeout | 10.00 | 705.5 | 66 | 107 / 533 / 770 | 1187 | 773 | 1270 | 60.6 |
+
+MoonQUIC delivered all frames but 34,134/37,500 samples took at least 1 second from scheduled publication to receipt. MsQuic and quiche recorded zero. One picoquic receiver run timed out with unknown delivery. Its latency and rate columns only cover the two completed runs. UDP receive-buffer errors in the Pod network namespace increased by 1,828 for MoonQUIC, 166 for quiche and zero for MsQuic and picoquic. These counts cannot be assigned to individual sockets.
+
+### Chrome two-way WebTransport and SFrame
+
+Google Chrome 159.0.8154.58, one run per engine, server BBR, 5% loss, 60 ms RTT, 8 ms jitter, 2% reordering, seed 20261209. Sampling lasted 10 seconds after decoding started with a 1-second tail. Paired values describe the two send directions. P99 includes matched frames only. Gaps are maxima across both directions. Audio ends at queue admission and video at canvas draw. All four passed native MOQT, Wasm-GC, WebTransport and WSS interop, screen sharing, six-way conferencing and strict output checks.
+
+| Engine | Audio queue P99 ms | Video draw P99 ms | Max audio gap ms | Max draw gap ms | Video matched % | Gaps ≥1 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MoonQUIC | 162.1 / 155.8 | 314.2 / 283.2 | 130.7 | 266.7 | 93.7 / 97.1 | 0 |
+| MsQuic | 157.7 / 152.3 | 359.4 / 299.4 | 117.4 | 404.2 | 95.8 / 95.8 | 0 |
+| quiche | 158.7 / 153.4 | 331.5 / 307.6 | 137.3 | 336.3 | 97.9 / 96.6 | 0 |
+| picoquic | 156.6 / 168.4 | 354.2 / 318.6 | 135.6 | 287.1 | 99.6 / 90.3 | 0 |
+
+No engine showed a one-second output stall during these browser samples. A single short trial cannot rule out rare stalls. The 100-subscriber and Chrome builds added bridge overflow isolation and a picoquic datagram queue limit after the 72-cell native matrix. Native media used reliable streams.
+
+**Separate verification after the FETCH stream ordering fix.** MoonQUIC, quiche and picoquic passed on the first attempt. On MsQuic one receiver decoded 932 audio frames but received no video within the 20-second startup deadline. It reported zero authentication failures. Three consecutive retries passed under the same profile. The cause remains undetermined. Startup timeouts occur before sampling and are excluded from the table above.
+
 ## 1. Executive Summary (Apple M4 Pro, `--release`)
 
 | Metric | Measured Result | Target / Gate | Source |

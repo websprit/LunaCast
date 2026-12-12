@@ -9,6 +9,7 @@ set -euo pipefail
 #   ./scripts/bench_netem_matrix.sh                    # Full matrix (1/10/100 subs x profiles x SFrame)
 #   SWEEP=1 ./scripts/bench_netem_matrix.sh            # 4 loss rates x 4 RTTs, 10 subs at 2 Mbps
 #   OUT_JSON=report.json ./scripts/bench_netem_matrix.sh
+#   NETEM_ENGINE=msquic NETEM_SERVER_CC=bbr NETEM_CC=bbr PROFILE=clean SUBS=10 MBPS=10 SFRAME=1 ./scripts/bench_netem_matrix.sh
 #   PROFILE=clean SUBS=10 MBPS=2 SFRAME=1 REQUIRE_FULL_DELIVERY=1 ./scripts/bench_netem_matrix.sh
 #   SWEEP=1 PROFILE=loss3_rtt100 ./scripts/bench_netem_matrix.sh
 #   NETEM_FRAMES=500 SUBS=1 MBPS=10 SFRAME=0 PROFILE=loss1_rtt30 ./scripts/bench_netem_matrix.sh
@@ -30,7 +31,17 @@ SEED="${SEED:-20261209}"
 OUT_JSON="${OUT_JSON:-}"
 REQUIRE_FULL_DELIVERY="${REQUIRE_FULL_DELIVERY-0}"
 REQUIRE_SUBSECOND="${REQUIRE_SUBSECOND-0}"
+export NETEM_ENGINE="${NETEM_ENGINE-moonquic}"
+export NETEM_SERVER_CC="${NETEM_SERVER_CC-${NETEM_CC-default}}"
 export NETEM_CC="${NETEM_CC-newreno}"
+case "$NETEM_ENGINE" in
+  moonquic|msquic|quiche|picoquic) ;;
+  *) echo "ERROR: invalid NETEM_ENGINE" >&2; exit 2 ;;
+esac
+case "$NETEM_SERVER_CC" in
+  default|newreno|bbr) ;;
+  *) echo "ERROR: invalid NETEM_SERVER_CC" >&2; exit 2 ;;
+esac
 export NETEM_WINDOW="${NETEM_WINDOW-auto}"
 export NETEM_DELIVERY_MS="${NETEM_DELIVERY_MS-0}"
 NETEM_SHARDS="${NETEM_SHARDS-0}"
@@ -147,7 +158,7 @@ for count in "${SUB_LIST[@]}"; do
 done
 
 echo "=== LunaCast Reproducible Weak-Network Benchmark Matrix (QUICK=${QUICK}, SWEEP=${SWEEP}, SEED=${SEED}) ==="
-echo "QUIC congestion: $NETEM_CC, publisher window: $NETEM_WINDOW"
+echo "Server: $NETEM_ENGINE ($NETEM_SERVER_CC), client: moonquic ($NETEM_CC), publisher window: $NETEM_WINDOW"
 echo "Host: $(uname -s) $(uname -r) $(uname -m)"
 echo "Moon: $(moon version)"
 
@@ -217,16 +228,29 @@ start_cell_endpoint() {
     admin="${ports[workers+slot]}"
     ready=LUNACAST_WORKER_READY
   fi
+  mode+=("--quic-engine=$NETEM_ENGINE")
+  if [[ "$NETEM_SERVER_CC" != default ]]; then mode+=("--quic-cc=$NETEM_SERVER_CC"); fi
   LUNACAST_CLUSTER_SECRET="$CLUSTER_SECRET" \
   LUNACAST_CERT_SEED="$CERT_SEED" \
   LUNACAST_LOCAL_L2_SECRET="$l2_secret" \
   LUNACAST_ADMIN_TOKEN="$ADMIN_TOKEN" \
-  "$LUNACAST" "${mode[@]}" --server-mode=relay --quic-cc="$NETEM_CC" \
+  "$LUNACAST" "${mode[@]}" --server-mode=relay \
     --drain-grace-ms=100 --listen=127.0.0.1:0 --admin-http="$admin" \
     --allow-unauthenticated=true --high-throughput >"$log" 2>&1 &
   pid=$!
   SERVER_PIDS+=("$pid")
   line="$(wait_ready "$pid" "$log" "$ready")"
+  if [[ "$line" != *" quic_engine=$NETEM_ENGINE "* ]]; then
+    echo "ERROR: wrong server engine or stale binary" >&2
+    exit 1
+  fi
+  ACTIVE_SERVER_CC="$(sed -E 's/.* quic_cc=([^ ]+).*/\1/' <<<"$line")"
+  if [[ ! "$ACTIVE_SERVER_CC" =~ ^(newreno|bbr|cubic)$ ]] ||
+      [[ "$NETEM_SERVER_CC" != default && "$NETEM_SERVER_CC" != "$ACTIVE_SERVER_CC" ]]; then
+    echo "ERROR: missing or unexpected server congestion controller" >&2
+    exit 1
+  fi
+  export ACTIVE_SERVER_CC
   if [[ "$NETEM_SPLIT_RELAY" == 0 ]]; then
     admin="$(sed -E 's/.*admin=([^ ]+).*/\1/' <<<"$line")"
   fi
@@ -351,6 +375,14 @@ PY
           cp "$SNAPSHOT" "$report_dir/metrics.txt"
         fi
         RSS_KB="$(measure_server_rss_kb)"
+        # Lifetime process CPU includes startup and all transport threads.
+        export SERVER_CPU_MS=""
+        if [[ -r /proc/${SERVER_PIDS[0]}/stat ]]; then
+          stat_files=()
+          for pid in "${SERVER_PIDS[@]}"; do stat_files+=("/proc/$pid/stat"); done
+          SERVER_CPU_MS="$(awk -v hz="$(getconf CLK_TCK)" '{s += $14 + $15} END {print int(1000*s/hz)}' \
+            "${stat_files[@]}" 2>/dev/null || true)"
+        fi
         stop_cell_server
         python3 - "$CELL_OUT" "$PNAME" "$PLOSS" "$PRTT" "$PREORD" "$SNAPSHOT" "$RSS_KB" "$PJIT" "$subs" "$mbps" "$sf" "$FRAMES" "$NETEM_SHARDS" "$NETEM_SPLIT_RELAY" "$NETEM_RECEIVERS_PER_RELAY" "$udp_before" "$(udp_buffer_errors)" >> "$RESULTS_FILE" <<'PY'
 import json, os, re, sys
@@ -405,6 +437,9 @@ else:
     needed.add(("objects_in", 0))
     obj["metrics_status"] = "ok" if None not in sample and observed >= needed else "partial"
 obj["server_rss_kb"] = int(sys.argv[7])
+obj["server_cpu_ms"] = int(os.environ["SERVER_CPU_MS"]) if os.environ["SERVER_CPU_MS"] else None
+obj["server_quic_engine"] = os.environ["NETEM_ENGINE"]
+obj["server_quic_cc"] = os.environ["ACTIVE_SERVER_CC"]
 print(json.dumps(obj))
 PY
       done

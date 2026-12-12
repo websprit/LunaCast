@@ -1,0 +1,9 @@
+engine,server_cc,profile,seed,direction,sample_ms,audio_queue_p99_ms,video_draw_p99_ms,max_audio_gap_ms,max_video_gap_ms,audio_matched_pct,video_matched_pct,audio_stalls_1s,video_stalls_1s
+moonquic,bbr,loss5_rtt60_reord2,20261209,sender1,10004,162.1,314.2,130.7,266.7,94.6,93.7,0,0
+moonquic,bbr,loss5_rtt60_reord2,20261209,sender2,10004,155.8,283.2,119.6,255.8,95,97.06,0,0
+msquic,bbr,loss5_rtt60_reord2,20261209,sender1,10006,157.7,359.4,117.4,404.2,95.41,95.8,0,0
+msquic,bbr,loss5_rtt60_reord2,20261209,sender2,10006,152.3,299.4,104.6,245.1,98.8,95.8,0,0
+picoquic,bbr,loss5_rtt60_reord2,20261209,sender1,10006,156.6,354.2,123.1,287.1,94,99.58,0,0
+picoquic,bbr,loss5_rtt60_reord2,20261209,sender2,10006,168.4,318.6,135.6,257.6,92.4,90.34,0,0
+quiche,bbr,loss5_rtt60_reord2,20261209,sender1,10006,158.7,331.5,119.7,289.1,94.41,97.91,0,0
+quiche,bbr,loss5_rtt60_reord2,20261209,sender2,10006,153.4,307.6,137.3,336.3,95,96.64,0,0

@@ -6,7 +6,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-echo "=== LunaCast CLI End-to-End Smoke Verification ==="
+ENGINE="${LUNACAST_TEST_QUIC_ENGINE:-moonquic}"
+echo "=== LunaCast CLI End-to-End Smoke Verification ($ENGINE) ==="
 moon build --release --target native cmd/lunacast cmd/lunacast-cli
 LUNACAST="_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
 CLI="_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe"
@@ -28,6 +29,7 @@ LUNACAST_CERT_SEED="$CERT_SEED" \
 LUNACAST_ADMIN_TOKEN="$ADMIN_TOKEN" \
 "$LUNACAST" \
   --role=standalone \
+  --quic-engine="$ENGINE" \
   --server-mode=relay \
   --workers=1 \
   --listen=127.0.0.1:0 \
@@ -44,7 +46,7 @@ for _ in $(seq 1 80); do
   fi
   sleep 0.05
 done
-if [[ -z "$READY_LINE" ]]; then
+if [[ "$READY_LINE" != *" quic_engine=$ENGINE "* ]]; then
   echo "ERROR: lunacast relay failed to start" >&2
   cat "$TMPD/server.log" >&2
   exit 1
@@ -134,8 +136,13 @@ if E2EE_PASS="wrong-passphrase" "$CLI" fetch \
   --ns cli/e2ee/cam1 --track video-sframe \
   --start-group 1 --end-group 1 --framing raw --media-kind video \
   --sframe-room demo --sframe-passphrase-env E2EE_PASS --sframe-epoch 2 \
-  --timeout-ms 2000 --output "$TMPD/bad_out.bin" >/dev/null 2>&1; then
+  --timeout-ms 2000 --output "$TMPD/bad_out.bin" >"$TMPD/bad.log" 2>&1; then
   echo "ERROR: expected SFrame wrong passphrase to fail!" >&2
+  exit 1
+fi
+if [[ -s "$TMPD/bad_out.bin" ]] || ! grep -q 'AuthenticationFailed' "$TMPD/bad.log"; then
+  echo "ERROR: wrong passphrase must fail SFrame authentication without emitting plaintext" >&2
+  cat "$TMPD/bad.log" >&2
   exit 1
 fi
 

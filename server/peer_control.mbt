@@ -8,7 +8,7 @@
 /// Dispatch `MoqtSession` control & lifecycle events into `relay` and invoke local/cascade hooks.
 fn ActivePeerConn::dispatch_moqt_events(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   local_node : UInt16,
   relay : @relay.RelayEngine,
   now_us : Int64,
@@ -19,10 +19,7 @@ fn ActivePeerConn::dispatch_moqt_events(
   on_local_ns_unpublished : (@wire.TrackNamespace) -> Unit,
   on_local_sub_miss : (@wire.FullTrackName) -> Bool,
   on_subgroup_finished : (@wire.FullTrackName, UInt64, UInt64, Bool) -> Unit,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   find_inflight_pull_by_track : (@relay.TrackId) -> (ActivePeerConn, UInt64)?,
   query_external_ns_suffixes~ : (@wire.TrackNamespace, UInt64) -> Array[
     @wire.TrackNamespace,
@@ -900,7 +897,7 @@ fn ActivePeerConn::dispatch_moqt_events(
 /// so per-frame unidirectional media publishers never stall on `MAX_STREAMS_UNI` credit!
 fn ActivePeerConn::queue_release(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   sid : UInt64,
   now_us : Int64,
 ) -> Unit {
@@ -925,7 +922,7 @@ fn ActivePeerConn::queue_release(
 ///|
 fn ActivePeerConn::flush_deferred_releases(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   now_us : Int64,
 ) -> Unit {
   if self.pending_releases.is_empty() {

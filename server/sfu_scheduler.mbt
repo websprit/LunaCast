@@ -844,7 +844,8 @@ fn WorkerRuntime::tick_sfu_controllers(
       continue
     }
     guard self.sess_refs.get(cid) is Some(sess) else { continue }
-    let cong = sample_quic_congestion(sess, jwt_rate_cap_bps=pc.max_bitrate_bps)
+    let sample = sess.sample()
+    let cong = sample_congestion(sample, jwt_rate_cap_bps=pc.max_bitrate_bps)
     if self.schedule_sfu_peer(
         pc.peer_id,
         pc.req_streams,
@@ -854,7 +855,7 @@ fn WorkerRuntime::tick_sfu_controllers(
         tick_cache,
         now_us,
         act => self.apply_peer_switch_action(pc, act, now_us, ctx=Some(ctx)),
-        probe_idle_base=sess.sender.congestion is Bbr,
+        probe_idle_base=sample.bbr,
       ) {
       self.sync_peer_switcher_watches(pc)
     }

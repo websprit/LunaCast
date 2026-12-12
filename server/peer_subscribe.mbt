@@ -7,7 +7,7 @@
 /// an upstream pull is in-flight or failed to open).
 fn ActivePeerConn::execute_subscribe_once(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   relay : @relay.RelayEngine,
   stream_id : UInt64,
   request_id : UInt64,
@@ -16,10 +16,7 @@ fn ActivePeerConn::execute_subscribe_once(
   allow_rendezvous_hold : Bool,
   now_us : Int64,
   on_local_sub_miss : (@wire.FullTrackName) -> Bool,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   find_inflight_pull_by_track : (@relay.TrackId) -> (ActivePeerConn, UInt64)?,
   started_ms~ : UInt64 = 0UL,
   on_sub_ok_ms~ : (UInt64) -> Unit = _ => (),
@@ -188,7 +185,7 @@ fn ActivePeerConn::execute_subscribe_once(
 /// Re-verify JWT authorization & revocation state and apply `REQUEST_UPDATE` on `stream_id`.
 fn ActivePeerConn::handle_request_update(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   relay : @relay.RelayEngine,
   stream_id : UInt64,
   upd_req_id : UInt64,

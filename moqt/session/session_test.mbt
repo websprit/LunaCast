@@ -899,3 +899,51 @@ test "SETUP negotiates MAX_FILTER_RANGES option cleanly" {
   assert_eq(cli.peer_max_filter_ranges(), 16UL)
   assert_eq(srv.peer_max_filter_ranges(), 12UL)
 }
+
+///|
+test "REQUEST_OK with FIN can precede FETCH data, with bounded single-use targets" {
+  let cli = @session.MoqtSession::new(Client, max_data_streams=1)
+  let srv = @session.MoqtSession::new(Server)
+  handshake(cli, srv)
+  for i in 0..<3 {
+    let sid = (i * 4).to_uint64()
+    let f : @wire.ControlMsg = Fetch(
+      request_id=cli.next_request_id(),
+      track=track(b"late"),
+      params=[],
+    )
+    assert_true(cli.send_request(sid, f, fin=true))
+    ignore(pump(cli, srv))
+    if i == 2 {
+      assert_true(srv.respond_error(sid, @wire.req_err_does_not_exist))
+    } else {
+      assert_true(srv.respond_ok(sid, fin=true))
+    }
+    ignore(pump(srv, cli))
+    assert_eq(cli.open_request_streams(), 0)
+  }
+  ignore(cli.take_events())
+  let seen : Array[UInt64] = []
+  // Evicted, rejected, valid late stream, then duplicate of the valid stream.
+  for i, rid in [0UL, 4UL, 2UL, 2UL] {
+    let b = Buffer()
+    @wire.encode_fetch_header(b, rid)
+    @wire.FetchWriter::new().write_object(
+      b,
+      rid,
+      Some(0UL),
+      0UL,
+      b'\x10',
+      b""[:],
+      b"late"[:],
+    )
+    let bytes = b.to_bytes()
+    let sid = 7UL + i.to_uint64() * 4UL
+    cli.on_uni_stream_data(sid, bytes[:1], false, noop)
+    cli.on_uni_stream_data(sid, bytes[1:], true, chunk => {
+      seen.push(chunk.group_id)
+    })
+  }
+  assert_eq(seen, [2UL])
+  assert_eq(cli.take_events(), [FetchFinished(stream_id=15UL, request_id=2UL)])
+}

@@ -192,6 +192,7 @@ pub fn parse_cli_args(
   let mut require_origin_explicit = false
   let mut high_throughput = base.high_throughput
   let mut quic_cc = base.quic_cc
+  let mut quic_engine = base.quic_engine
   let mut auth_jwt_secret = base.auth_jwt_secret
   let mut auth_jwt_secret_file = base.auth_jwt_secret_file
   let mut auth_jwt_ed25519_pub = base.auth_jwt_ed25519_pub
@@ -718,8 +719,13 @@ pub fn parse_cli_args(
           Some(n) if n >= 0 && n <= 100_000 => admin_rate_limit_rpm = n
           _ => return Err("--admin-rate-limit-rpm must be in 0..100000")
         }
+      "quic-engine" =>
+        quic_engine = @driver.QuicEngine::parse(val.to_owned()) catch {
+          Failure::Failure(msg) => return Err(msg)
+          err => return Err(err.to_string())
+        }
       "quic-cc" =>
-        quic_cc = @driver.QuicCongestion::parse(val.to_owned()) catch {
+        quic_cc = Some(@driver.QuicCongestion::parse(val.to_owned())) catch {
           Failure::Failure(msg) => return Err(msg)
           err => return Err(err.to_string())
         }
@@ -745,6 +751,20 @@ pub fn parse_cli_args(
     }
   }
 
+  if quic_engine != MoonQuic {
+    if role == Router ||
+      (role == Standalone && workers > 1) ||
+      dispatch != Pure ||
+      !proxy_return_udp.is_empty() ||
+      !ebpf_sock_name.is_empty() {
+      return Err(
+        "--quic-engine requires a direct listener. CID routing and eBPF require moonquic",
+      )
+    }
+    if quic_engine == MsQuic && quic_cc == Some(NewReno) {
+      return Err("msquic does not support --quic-cc=newreno")
+    }
+  }
   if node_id_from_host {
     match resolve_auto_node_id() {
       Ok(nid) => node_id = nid
@@ -805,6 +825,7 @@ pub fn parse_cli_args(
     require_origin,
     high_throughput,
     quic_cc,
+    quic_engine,
     auth_jwt_secret,
     auth_jwt_secret_file,
     auth_jwt_ed25519_pub,

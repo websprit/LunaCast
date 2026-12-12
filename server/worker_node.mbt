@@ -213,10 +213,10 @@ pub struct WorkerRuntime {
   priv agent_dispatched_rooms : Map[String, UInt64]
   priv active_recorder_peers : Map[@relay.PeerId, (String, String)]
   priv conns : Map[Bytes, ActivePeerConn]
-  priv sess_refs : Map[Bytes, @conn.Session[@socket.Addr]]
+  priv sess_refs : Map[Bytes, @driver.QuicPeer]
   priv peer_to_cid : Map[@relay.PeerId, Bytes]
   priv mesh_conns : Map[Bytes, ActivePeerConn]
-  priv mesh_sess_refs : Map[Bytes, @conn.Session[@socket.Addr]]
+  priv mesh_sess_refs : Map[Bytes, @driver.QuicPeer]
   priv mesh_peer_to_cid : Map[@relay.PeerId, Bytes]
   priv loop_pulls : @cascade.LoopPullTable
   priv active_l2_pulls : Map[Bytes, ActiveL2Pull]
@@ -659,7 +659,7 @@ fn WorkerRuntime::fanout_external_ns_event(
 
   let emit_on_map = fn(
     conn_map : Map[Bytes, ActivePeerConn],
-    sess_map : Map[Bytes, @conn.Session[@socket.Addr]],
+    sess_map : Map[Bytes, @driver.QuicPeer],
   ) -> Unit {
     for cid, pc in conn_map {
       if pc.closed {
@@ -747,7 +747,7 @@ pub fn WorkerRuntime::trigger_local_goaway(
 fn WorkerRuntime::find_conn_by_peer(
   self : WorkerRuntime,
   target_pid : @relay.PeerId,
-) -> (ActivePeerConn, @conn.Session[@socket.Addr])? {
+) -> (ActivePeerConn, @driver.QuicPeer)? {
   if self.peer_to_cid.get(target_pid) is Some(cid) {
     if self.conns.get(cid) is Some(pc) && self.sess_refs.get(cid) is Some(s) {
       return Some((pc, s))

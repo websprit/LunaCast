@@ -1,5 +1,6 @@
 import {
   "moonbitlang/core/bench",
+  "moonbitlang/core/encoding/utf8",
   "moonbitlang/async",
   "moonbitlang/async/socket",
   "moonbitstack/mooncrypt/asn1",
@@ -16,8 +17,12 @@ import {
   "websprit/lunacast/cid",
 }
 
+import {
+  "moonbitlang/core/env",
+} for "test"
+
 supported_targets = "native"
 
 options(
-  "native-stub": [ "native_sock.c", "ebpf_reuseport.c" ],
+  "native-stub": [ "engine_stub.c", "native_sock.c", "ebpf_reuseport.c" ],
 )

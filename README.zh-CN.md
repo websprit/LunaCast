@@ -44,7 +44,9 @@ python3 scripts/check_package_boundaries.py
 
 在仓库根目录执行 MoonBit 命令，由 `moon.work` 选择修复版。该版本包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。其他工作区仅依赖已发布的模块时，不会继承此覆盖配置。
 
-原生发送端默认使用 NewReno。可为 `lunacast`、`lunacast-cli`、`lunacast-recorder` 或 `lunacast-rtmp-ingest` 分别指定 `--quic-cc=bbr`。服务端选项作用于公网 QUIC 监听器及其 Worker。浏览器上行和内部 mTLS Mesh 各自选择拥塞控制。使用 `lunacast-cli probe --addr localhost:4433 --insecure-dev-cert --quic-cc=bbr --json` 可在本地开发环境核对客户端实际使用的 `quic_cc`。
+公网监听器支持 `--quic-engine=moonquic|msquic|quiche|picoquic`，默认内置 MoonQUIC。其余三种引擎需使用 [Linux 插件镜像](./docs/quic-engines.zh-CN.md)，设置 `--workers=1` 和 `--dispatch=pure`。重启后在就绪日志中核对 `quic_engine` 和 `quic_cc`。详见 [Kubernetes 和 Chrome 对比实测](./docs/performance.zh-CN.md#quic-engines)。
+
+MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubic。可为 `lunacast`、`lunacast-cli`、`lunacast-recorder` 或 `lunacast-rtmp-ingest` 分别指定 `--quic-cc=bbr`。服务端选项作用于公网监听器。原生客户端和内部 mTLS Mesh 使用 MoonQUIC，浏览器自行选择上行拥塞控制。`lunacast-cli probe --json` 中的 `quic_cc` 表示客户端配置。
 
 ### 1. 一键运行端到端示例套件
 

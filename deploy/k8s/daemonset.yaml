@@ -47,6 +47,7 @@ spec:
             - --role=standalone
             - --dispatch=$(LUNACAST_DISPATCH)
             - --workers=$(LUNACAST_WORKERS)
+            - --quic-engine=$(LUNACAST_QUIC_ENGINE)
             # Dynamically derive a deterministic non-zero 16-bit node_id from POD_NAME / HOSTNAME.
             - --node-id-from-hostname
             - --listen=0.0.0.0:4433

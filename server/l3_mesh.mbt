@@ -92,39 +92,39 @@ async fn WorkerRuntime::run_l3_mesh_server(
     local_cert=self.mesh_cert,
     trusted_peer_certs=trusted_mesh_certs[:],
   )
-  @driver.run_quic_udp_server(
+  @driver.run_server_transport(
     mcfg,
     self.mesh_cert,
     on_ready=maddr => ctx.bound_mesh_addr = Some(maddr),
     should_stop=() => self.stop_flag,
-    on_drain=(ep, now_us) => {
+    on_drain=(lookup, _reload, now_us) => {
       let now_ms = (now_us / 1000L).reinterpret_as_uint64()
       let dead : Array[Bytes] = []
       for cid, pc in self.mesh_conns {
-        if !ep.conns.contains(cid) || pc.closed {
+        guard !pc.closed && lookup(cid) is Some(s) else {
           dead.push(cid)
-        } else if ep.conns.get(cid) is Some(s) {
-          pc.moqt.on_timer(now_ms)
-          if pc.last_keepalive_ms == 0UL ||
-            now_ms >= pc.last_keepalive_ms + 10_000UL {
-            if @driver.maybe_queue_session_keepalive(s, now_us) {
-              pc.last_keepalive_ms = now_ms
-            }
-          }
-          pc.flush_moqt(s, now_us)
-          pc.tick_rendezvous(
-            s,
-            self.relay,
-            now_us,
-            on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
-            find_conn_by_peer=find_conn,
-            find_inflight_pull_by_track=find_pull,
-          )
-          pc.pump_media_out(s, self.relay, now_ms)
+          continue
         }
+        pc.moqt.on_timer(now_ms)
+        if pc.last_keepalive_ms == 0UL ||
+          now_ms >= pc.last_keepalive_ms + 10_000UL {
+          if s.keepalive(now_us) {
+            pc.last_keepalive_ms = now_ms
+          }
+        }
+        pc.flush_moqt(s, now_us)
+        pc.tick_rendezvous(
+          s,
+          self.relay,
+          now_us,
+          on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
+          find_conn_by_peer=find_conn,
+          find_inflight_pull_by_track=find_pull,
+        )
+        pc.pump_media_out(s, self.relay, now_ms)
       }
       for cid in dead {
-        if ep.conns.get(cid) is Some(s) && s.phase == @conn.Phase::Active {
+        if lookup(cid) is Some(s) && s.is_active() {
           s.close(0UL, b"", now_us, application=true)
         }
         if self.mesh_conns.get(cid) is Some(pc) {
@@ -140,7 +140,7 @@ async fn WorkerRuntime::run_l3_mesh_server(
       let pc = match self.mesh_conns.get(sess.cid) {
         Some(c) => c
         None => {
-          if sess.phase != @conn.Phase::Active {
+          if !sess.is_active() {
             return
           }
           guard self.relay.add_peer() is Some(pid) else {

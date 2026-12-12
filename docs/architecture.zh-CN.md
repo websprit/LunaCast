@@ -217,6 +217,12 @@ flowchart TD
 
 ---
 
+### 5.3 公网 QUIC 监听器
+
+`driver.run_server_transport` 在启动时选择一个引擎。Worker 通过 `QuicPeer` 消费事件、开启流、发送数据报、采样拥塞并向中继调度器反馈。四种引擎共用 MoonBit 的 WebTransport、MOQT、认证和 SFU 逻辑。MoonQUIC 适配器封装原有 UDP 端点。可选的 [Linux 插件](./quic-engines.zh-CN.md) 自行管理套接字与 TLS 上下文。路由 CID、代理封装、eBPF 分发、原生客户端和 mTLS Mesh 继续使用 MoonQUIC。
+
+插件 ABI 采用监听器内唯一的连接键与 QUIC 流 ID。插件只在轮询时同步回调，桥接层在事件循环线程复制借用的数据，每批上限 32 MiB，超限时关闭受影响连接。对端取消媒体流时释放对应调度槽位。各引擎对未确认字节的可见性不同，分析队列计数时需结合接收端交付率。插件缓冲区和工作线程会额外消耗内存与 CPU。
+
 ## 6. 核心协议层实现要点（对齐 2026 最新 IETF 标准）
 
 ### 6.1 `webtransport_h3`（浏览器接入，独立可拆包）

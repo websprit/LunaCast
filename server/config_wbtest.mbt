@@ -180,3 +180,50 @@ test "domain-separated KDF derives distinct CID, proxy, public-cert, and mesh-ce
   }
   assert_true(bad_seed)
 }
+
+///|
+test "public QUIC engine selection preserves engine defaults and explicit BBR" {
+  let base = LunaCastConfig::default()
+  assert_eq(base.quic_engine(), MoonQuic)
+  assert_eq(base.quic_cc_name(), "newreno")
+  for name in ["moonquic", "msquic", "quiche", "picoquic"] {
+    let option = "--quic-engine=\{name}"
+    let cfg = match parse_cli_args([option][:]) {
+      Ok(cfg) => cfg
+      Err(msg) => fail(msg)
+    }
+    assert_eq(cfg.quic_engine().name(), name)
+    assert_eq(
+      cfg.quic_cc_name(),
+      if name == "msquic" || name == "quiche" {
+        "cubic"
+      } else {
+        "newreno"
+      },
+    )
+    assert_eq(cfg.with_overrides(quic_cc=Bbr).quic_engine(), cfg.quic_engine())
+    let worker = ["--role=worker"]
+    append_worker_tail_args(cfg, 0, "127.0.0.1:4433", worker)
+    assert_true(worker.contains(option))
+    assert_false(worker.contains("--quic-cc=newreno"))
+    match parse_cli_args([option, "--quic-cc=bbr"][:]) {
+      Ok(c) => assert_eq(c.quic_cc_name(), "bbr")
+      Err(msg) => fail(msg)
+    }
+  }
+  assert_eq(base.with_overrides(quic_engine=Quiche).quic_cc_name(), "cubic")
+}
+
+///|
+test "no silent QUIC fallback for incompatible listener or congestion options" {
+  for
+    arg in [
+      "--quic-cc=newreno", "--role=router", "--workers=2", "--dispatch=ebpf", "--proxy-return=127.0.0.1:4433",
+      "--ebpf-sock=worker",
+    ] {
+    assert_true(parse_cli_args([arg, "--quic-engine=msquic"][:]) is Err(_))
+  }
+  for bad in ["", "quic", "msquic.so", "../msquic"] {
+    assert_true(parse_cli_args(["--quic-engine=\{bad}"][:]) is Err(_))
+  }
+}

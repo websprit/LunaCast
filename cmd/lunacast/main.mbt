@@ -85,7 +85,7 @@ async fn main {
                 None => "off"
               }
               println(
-                "LUNACAST_READY mode=single node=\{info.node_id} listen=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s} admin=\{admin_s} cert_sha256=\{info.cert_sha256_hex}",
+                "LUNACAST_READY mode=single node=\{info.node_id} listen=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s} admin=\{admin_s} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()} cert_sha256=\{info.cert_sha256_hex}",
               )
             })
           } else {
@@ -96,7 +96,7 @@ async fn main {
               pids,
             ) => {
               println(
-                "LUNACAST_READY mode=multiprocess node=\{cfg.node_id()} workers=\{cfg.workers()} listen=\{pub_addr} worker_pids=\{format_pids(pids[:])} cert_sha256=\{sha_hex}",
+                "LUNACAST_READY mode=multiprocess node=\{cfg.node_id()} workers=\{cfg.workers()} listen=\{pub_addr} worker_pids=\{format_pids(pids[:])} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()} cert_sha256=\{sha_hex}",
               )
             })
           }
@@ -108,7 +108,7 @@ async fn main {
               None => "off"
             }
             println(
-              "LUNACAST_WORKER_READY node=\{info.node_id} slot=\{info.worker_slot} quic=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s}",
+              "LUNACAST_WORKER_READY node=\{info.node_id} slot=\{info.worker_slot} quic=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()}",
             )
           })
         }

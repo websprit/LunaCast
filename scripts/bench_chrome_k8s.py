@@ -36,10 +36,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--image", required=True)
-    parser.add_argument(
-        "--quic-cc", choices=("newreno", "bbr"), default="newreno",
-        help="QUIC congestion control for the LunaCast servers (default: newreno)",
-    )
+    parser.add_argument("--quic-engine", choices=("moonquic", "msquic", "quiche", "picoquic"), default="moonquic")
+    parser.add_argument("--quic-cc", choices=("default", "newreno", "bbr"), default="default")
     parser.add_argument(
         "--profile", choices=NETEM_PROFILES, default="loss1_rtt30",
         help="UDP impairment for the two-way SFrame call (default: %(default)s)",
@@ -53,6 +51,9 @@ def main() -> int:
         help="Require 25 audio queue admissions/s and 10 canvas draws/s, with no gap of 1 s or longer",
     )
     args = parser.parse_args()
+    transport = [f"--quic-engine={args.quic_engine}"]
+    if args.quic_cc != "default":
+        transport.append(f"--quic-cc={args.quic_cc}")
     if args.sample_seconds < 5:
         parser.error("--sample-seconds must be at least 5")
     netem_port = 4443
@@ -109,7 +110,7 @@ def main() -> int:
                 **base, "name": label, "command": ["/usr/local/bin/lunacast"],
                 "args": [
                     "--role=standalone", "--workers=1", "--allow-unauthenticated=true",
-                    f"--quic-cc={args.quic_cc}",
+                    *transport,
                     f"--listen=0.0.0.0:{quic}", f"--admin-http=127.0.0.1:{admin}",
                     f"--allowed-origins=http://127.0.0.1:{page}",
                 ],
@@ -129,7 +130,7 @@ def main() -> int:
                 "command": ["/usr/local/bin/lunacast"],
                 "args": [
                     "--role=standalone", "--workers=1", "--server-mode=sfu",
-                    f"--quic-cc={args.quic_cc}",
+                    *transport,
                     "--listen=0.0.0.0:4433", "--admin-http=0.0.0.0:8080",
                     "--ws-listen=0.0.0.0:8443", "--tls-cert-file=/tls/tls.crt",
                     "--tls-key-file=/tls/tls.key", "--auto-room-catalog=true",
@@ -160,6 +161,19 @@ def main() -> int:
             }}],
         }})
         subprocess.run([*kubectl, "wait", "--for=condition=Ready", f"pod/{name}", "--timeout=45s"], check=True)
+        effective_cc = None
+        for container in ("chrome-sfu", "chrome-moqt", "chrome-wasm"):
+            logs = subprocess.check_output(
+                [*kubectl, "logs", f"pod/{name}", "-c", container], text=True, timeout=10,
+            )
+            ready = next((line for line in logs.splitlines() if line.startswith("LUNACAST_READY ")), "")
+            fields = dict(item.split("=", 1) for item in ready.split() if "=" in item)
+            cc = fields.get("quic_cc")
+            if (fields.get("quic_engine") != args.quic_engine or not cc
+                    or (args.quic_cc != "default" and args.quic_cc != cc)
+                    or (effective_cc is not None and cc != effective_cc)):
+                raise RuntimeError(f"Missing or unexpected QUIC engine/controller in {container}")
+            effective_cc = cc
         ip = subprocess.check_output(
             [*kubectl, "get", f"pod/{name}", "-o", "jsonpath={.status.podIP}"], text=True,
         ).strip()
@@ -197,7 +211,8 @@ def main() -> int:
         if not any(expected.issubset(line.split()) for line in proxy_log.splitlines()):
             raise RuntimeError(f"SFU proxy failed to confirm impairment profile {args.profile}")
         print("CHROME_NETEM_PROFILE", json.dumps({
-            "profile": args.profile, "server_quic_cc": args.quic_cc, **netem,
+            "profile": args.profile, "server_quic_engine": args.quic_engine,
+            "server_quic_cc": effective_cc, **netem,
         }))
         return meeting.main(signing_seed=seed, netem_port=netem_port,
                             sample_seconds=args.sample_seconds, require_output=args.require_output)

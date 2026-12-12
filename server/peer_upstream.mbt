@@ -67,10 +67,7 @@ fn fail_upstream_pull(
   reason : Bytes,
   relay : @relay.RelayEngine,
   now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   details~ : Array[@wire.KeyValuePair] = [],
   on_ws_pull_err~ : (
     @relay.PeerId,
@@ -101,10 +98,7 @@ fn fail_upstream_fetch(
   error_code : UInt64,
   reason : Bytes,
   now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   details~ : Array[@wire.KeyValuePair] = [],
 ) -> Unit {
   if find_conn_by_peer(fp.down_peer) is Some((d_conn, d_sess)) {
@@ -135,14 +129,11 @@ fn open_upstream_fetch_proxy(
   descending : Bool,
   inc_props : Bool,
   up_conn : ActivePeerConn,
-  up_sess : @conn.Session[@socket.Addr],
+  up_sess : @driver.QuicPeer,
   now_us : Int64,
   now_ms : UInt64,
 ) -> Bool {
   if up_conn.upstream_fetches.length() >= max_upstream_fetches_per_conn {
-    return false
-  }
-  guard up_conn.open_app_bidi_stream(up_sess) is Some(srv_bsid) else {
     return false
   }
   let mut fill_timeout = default_fill_timeout_ms
@@ -159,6 +150,9 @@ fn open_upstream_fetch_proxy(
     // §9.19.4: FILL_TIMEOUT = 0 forbids waiting on upstream delivery.
     return false
   }
+  guard up_conn.open_app_bidi_stream(up_sess) is Some(srv_bsid) else {
+    return false
+  }
   let up_req_id = up_conn.moqt.next_request_id()
   let msg = @wire.ControlMsg::Fetch(
     request_id=up_req_id,
@@ -166,6 +160,7 @@ fn open_upstream_fetch_proxy(
     params=fwd_params,
   )
   if !up_conn.moqt.send_request(srv_bsid, msg, fin=true) {
+    up_sess.reset(srv_bsid, @wire.err_internal_error)
     return false
   }
   up_conn.upstream_fetches.push({
@@ -197,10 +192,7 @@ fn open_upstream_fetch_proxy(
 fn UpstreamFetchProxy::emit_wire(
   self : UpstreamFetchProxy,
   chunk : Bytes,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
 ) -> Unit {
   if chunk.is_empty() {
     return
@@ -225,10 +217,7 @@ fn UpstreamFetchProxy::emit_wire(
 fn ActivePeerConn::forward_upstream_fetch_chunk(
   self : ActivePeerConn,
   ch : @wire.ObjectChunk,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
 ) -> Unit {
   for fp in self.upstream_fetches {
     if fp.up_req_id != ch.request_id {
@@ -333,7 +322,7 @@ fn ActivePeerConn::forward_upstream_fetch_chunk(
 /// `SUBSCRIBE` or `REQUEST_UPDATE` carries `FILL_PARAMETERS (0x23)`.
 fn ActivePeerConn::emit_fill_fetch_stream(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   relay : @relay.RelayEngine,
   sub_req_id : UInt64,
   fill_req_id : UInt64,
@@ -430,10 +419,7 @@ fn dispatch_upstream_action(
   uact : @relay.UpstreamAction,
   now_us : Int64,
   now_ms : UInt64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   on_opened_pull~ : (ActivePeerConn, UInt64) -> Unit = (_, _) => (),
   on_open_failed~ : () -> Unit = () => (),
 ) -> Unit {
@@ -476,6 +462,7 @@ fn dispatch_upstream_action(
                 on_opened_pull(up_conn, srv_bsid)
                 up_conn.flush_moqt(up_sess, now_us)
               } else {
+                up_sess.reset(srv_bsid, @wire.err_internal_error)
                 on_open_failed()
               }
             }
@@ -546,10 +533,7 @@ fn dispatch_upstream_action(
 fn deliver_ns_notify_to_peer(
   note : @relay.NamespaceNotify,
   now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   on_ws_ns~ : (@relay.NamespaceNotify) -> Unit = _ => (),
 ) -> Unit {
   match note {
@@ -596,10 +580,7 @@ fn deliver_ns_notify_to_peer(
 fn deliver_downstream_ctrl_to_peer(
   dc : @relay.DownstreamControl,
   now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   on_ws_dc~ : (@relay.DownstreamControl) -> Unit = _ => (),
 ) -> Unit {
   match dc {
@@ -690,6 +671,7 @@ fn deliver_downstream_ctrl_to_peer(
             target_conn.req_streams.push((srv_bsid, SubSubscribe(sub_req_id)))
             target_conn.flush_moqt(target_sess, now_us)
           } else {
+            target_sess.reset(srv_bsid, @wire.err_internal_error)
             send_skipped()
           }
         } else {
@@ -718,10 +700,7 @@ fn ActivePeerConn::fail_all_upstream_pulls(
   self : ActivePeerConn,
   relay : @relay.RelayEngine,
   now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   on_ws_pull_err~ : (
     @relay.PeerId,
     UInt64,
@@ -755,13 +734,10 @@ fn ActivePeerConn::fail_all_upstream_pulls(
 /// Expire any in-flight `UpstreamPull` or `UpstreamFetchProxy` past its deadline.
 fn ActivePeerConn::tick_upstream_pulls(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   relay : @relay.RelayEngine,
   now_us : Int64,
-  find_conn_by_peer : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )?,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
 ) -> Unit {
   if self.upstream_pulls.is_empty() && self.upstream_fetches.is_empty() {
     return
@@ -806,14 +782,13 @@ fn ActivePeerConn::tick_upstream_pulls(
 /// `deadline_ms` elapses!
 fn ActivePeerConn::tick_rendezvous(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   relay : @relay.RelayEngine,
   now_us : Int64,
   on_local_sub_miss~ : (@wire.FullTrackName) -> Bool = _ => false,
-  find_conn_by_peer~ : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )? = _ => None,
+  find_conn_by_peer~ : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)? = _ => {
+    None
+  },
   find_inflight_pull_by_track~ : (@relay.TrackId) -> (ActivePeerConn, UInt64)? = _ => {
     None
   },
@@ -893,7 +868,7 @@ fn ActivePeerConn::tick_rendezvous(
 /// explicitly replies `REQUEST_ERROR`.
 fn ActivePeerConn::fail_cascade_wait(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   track : @wire.FullTrackName,
   error_code : UInt64,
   reason : Bytes,

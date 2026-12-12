@@ -44,7 +44,9 @@ python3 scripts/check_package_boundaries.py
 
 Run MoonBit commands from the repository root so `moon.work` selects the fork. The fork includes the PTO and BBR fixes and keeps NewReno as the default. A dependency on the published module in a different workspace does not inherit this override.
 
-Native senders default to NewReno. Select `--quic-cc=bbr` independently for `lunacast`, `lunacast-cli`, `lunacast-recorder` or `lunacast-rtmp-ingest`. The server setting applies to its public QUIC listener and workers. Browser uplinks and the internal mTLS mesh choose their controllers separately. For a local development server, run `lunacast-cli probe --addr localhost:4433 --insecure-dev-cert --quic-cc=bbr --json` to check the client's actual `quic_cc` value.
+The public listener accepts `--quic-engine=moonquic|msquic|quiche|picoquic`. MoonQUIC remains the built-in default. The other three require the [Linux plugin image](./docs/quic-engines.md), `--workers=1` and `--dispatch=pure`. Check `quic_engine` and `quic_cc` in the ready line after a restart. See the [Kubernetes and Chrome comparison](./docs/performance.md#quic-engines).
+
+MoonQUIC and picoquic default to NewReno. MsQuic and quiche default to Cubic. Select `--quic-cc=bbr` independently for `lunacast`, `lunacast-cli`, `lunacast-recorder` or `lunacast-rtmp-ingest`. The server setting applies to its public listener. Native clients and the internal mTLS mesh use MoonQUIC. Browser uplinks choose their own controller. The `quic_cc` value in `lunacast-cli probe --json` describes the client.
 
 ### 1. Run Runnable End-to-End Examples
 

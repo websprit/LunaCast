@@ -271,6 +271,8 @@ pub struct MoqtSession {
   priv rx_aliases : Map[UInt64, RxAlias]
   priv tx_aliases : Map[UInt64, TxAlias]
   priv fetch_targets : Map[UInt64, Bool]
+  // Successful FETCH requests awaiting their independent data stream.
+  priv late_fetch_targets : Map[UInt64, Bool]
   priv mut dg_cache_alias : UInt64
   priv mut dg_cache_valid : Bool
   priv mut dropped_datagrams : UInt64
@@ -345,6 +347,7 @@ pub fn MoqtSession::new(
     rx_aliases: Map([]),
     tx_aliases: Map([]),
     fetch_targets: Map([]),
+    late_fetch_targets: Map([]),
     dg_cache_alias: 0UL,
     dg_cache_valid: false,
     dropped_datagrams: 0UL,

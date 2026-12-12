@@ -57,7 +57,12 @@ async test "Stage A3: FETCH cache miss proxies upstream to publisher and streams
       },
     ]
     assert_true(sub_cli.send_fetch(track, fetch_params) is Some(_))
-    for _i = 0; _i < 40 && sub_cli.fetch_finished_count() == 0; _i = _i + 1 {
+    // The FETCH stream FIN and REQUEST_OK travel on independent QUIC
+    // streams. Either can arrive first, including on loopback.
+    for _i in 0..<40 {
+      if sub_cli.fetch_finished_count() > 0 && sub_cli.req_ok_count() > 0 {
+        break
+      }
       sub_cli.pump_once(wait_ms=5)
       pub_cli.pump_once(wait_ms=5)
     }

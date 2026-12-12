@@ -21,6 +21,14 @@ node scripts/test_sframe_webcrypto.mjs
 node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs
 python3 scripts/test_chrome_netem.py
 ./scripts/test_cli_e2e.sh
+if [[ "${LUNACAST_TEST_QUIC_PLUGINS:-0}" == 1 ]]; then
+  cc -I "$HOME/.moon/include" engines/bridge_test.c "$HOME/.moon/lib/runtime/runtime.c" \
+    -ldl -lm -o /tmp/lc-bridge-test
+  /tmp/lc-bridge-test
+  for engine in msquic quiche picoquic; do
+    LUNACAST_TEST_QUIC_ENGINE="$engine" ./scripts/test_cli_e2e.sh
+  done
+fi
 ./scripts/build_ffi.sh
 python3 sdk/python/tests/test_python_sdk.py -v
 node --test sdk/ts/test/*.test.mjs

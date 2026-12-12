@@ -521,6 +521,24 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
       continue
     }
     idle_ms = 0
+    // A finite file capture can span several independent QUIC streams.
+    // Give an earlier, fragmented object one short receive window to join
+    // this sort batch. Keep stdout and open-ended streaming immediate.
+    if out_file is Some(_) && opts.max_objects > 0 {
+      let until = @async.now() + 10L
+      for _ in 0..<8 {
+        if rx_count + objs.length() >= opts.max_objects ||
+          objs.length() >= 32 ||
+          cli.is_closed() ||
+          @async.now() >= until {
+          break
+        }
+        cli.pump_once(wait_ms=1)
+        for obj in cli.take_received_objects() {
+          objs.push(obj)
+        }
+      }
+    }
     for i = 1; i < objs.length(); i = i + 1 {
       let cur = objs[i]
       let mut j = i - 1
@@ -702,6 +720,9 @@ async fn run_fetch(opts : CliOpts) -> Unit {
     }
     let out_bytes = @client.encode_framed_output(opts.framing, plain[:])
     write_output_bytes(out_file, out_bytes)
+  }
+  if cli.fetch_finished_count() == fetch_fin_base {
+    raise Failure::Failure("FETCH ended before the data stream finished")
   }
 }
 

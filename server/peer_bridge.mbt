@@ -184,7 +184,7 @@ fn ActivePeerConn::find_inflight_pull(
 ///|
 fn ActivePeerConn::write_app_stream(
   _self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   sid : UInt64,
   data : BytesView,
   fin : Bool,
@@ -197,7 +197,7 @@ fn ActivePeerConn::write_app_stream(
 /// running over HTTP/3. Returns `(quic_sid, wt_header_bytes_written)`.
 fn ActivePeerConn::open_app_uni_stream(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
 ) -> (UInt64, Int32) {
   let qsid = sess.open_uni()
   if self.is_wt && self.wt_session_id is Some(wt_sid) {
@@ -216,7 +216,7 @@ fn ActivePeerConn::open_app_uni_stream(
 ///|
 fn ActivePeerConn::open_app_bidi_stream(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
 ) -> UInt64? {
   if self.is_wt {
     guard self.wt is Some(wt_srv) && self.wt_session_id is Some(wt_sid) else {
@@ -239,7 +239,7 @@ fn ActivePeerConn::open_app_bidi_stream(
 ///|
 fn ActivePeerConn::send_server_setup(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   local_node : UInt16,
 ) -> Unit {
   if self.ctrl_sid is Some(_) {
@@ -263,7 +263,7 @@ fn ActivePeerConn::send_server_setup(
 ///|
 fn ActivePeerConn::flush_wt(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   now_us : Int64,
 ) -> Unit {
   guard self.wt is Some(wt_srv) else { return }
@@ -286,7 +286,7 @@ fn ActivePeerConn::flush_wt(
 ///|
 fn ActivePeerConn::flush_moqt(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   now_us : Int64,
 ) -> Unit {
   for act in self.moqt.take_actions() {
@@ -354,7 +354,7 @@ fn shared_or_owned_bytes(v : BytesView) -> Bytes {
 /// out of `RelayEngine::poll_peer_next` into `sess`!
 fn ActivePeerConn::pump_media_out(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   relay : @relay.RelayEngine,
   now_ms : UInt64,
 ) -> Unit {
@@ -523,7 +523,7 @@ fn ActivePeerConn::pump_media_out(
 /// Issue MOQT `GOAWAY(new_session_uri)` AND (if WebTransport) `DRAIN_WEBTRANSPORT_SESSION` Capsule!
 fn ActivePeerConn::send_graceful_drain(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   new_uri : String,
   now_us : Int64,
 ) -> Unit {
@@ -617,7 +617,7 @@ fn ActivePeerConn::remove_published_prefix(
 /// locally (so L2 Loopback TCP and L3 mTLS Mesh hooks can pull seamlessly).
 fn ActivePeerConn::on_quic_session_wake(
   self : ActivePeerConn,
-  sess : @conn.Session[@socket.Addr],
+  sess : @driver.QuicPeer,
   local_node : UInt16,
   relay : @relay.RelayEngine,
   now_us : Int64,
@@ -636,10 +636,9 @@ fn ActivePeerConn::on_quic_session_wake(
     _,
     _,
   ) => (),
-  find_conn_by_peer~ : (@relay.PeerId) -> (
-    ActivePeerConn,
-    @conn.Session[@socket.Addr],
-  )? = _ => None,
+  find_conn_by_peer~ : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)? = _ => {
+    None
+  },
   find_inflight_pull_by_track~ : (@relay.TrackId) -> (ActivePeerConn, UInt64)? = _ => {
     None
   },
@@ -747,10 +746,8 @@ fn ActivePeerConn::on_quic_session_wake(
   self.deferred_bidi.clear()
   for qev in sess.take_events() {
     match qev {
-      @conn.Event::Connected => ()
-      @conn.Event::Readable(sid) => {
-        let data = sess.read(sid)
-        let fin = sess.finished(sid)
+      @driver.PeerEvent::Connected => ()
+      @driver.PeerEvent::Readable(sid, data, fin) => {
         if data.length() == 0 && !fin {
           continue
         }
@@ -773,7 +770,7 @@ fn ActivePeerConn::on_quic_session_wake(
           }
         }
       }
-      @conn.Event::Reset(sid, code) =>
+      @driver.PeerEvent::Reset(sid, code) =>
         if self.is_wt {
           if self.wt is Some(wt_srv) {
             wt_srv.on_stream_reset(sid, code)
@@ -781,7 +778,17 @@ fn ActivePeerConn::on_quic_session_wake(
         } else {
           self.moqt.on_stream_reset(sid, code~)
         }
-      @conn.Event::Stopped(sid, _code) =>
+      @driver.PeerEvent::Stopped(sid, code) => {
+        // STOP_SENDING cancels only this subgroup. Drop its pacer mapping
+        // before another object can be written to a shut-down stream.
+        for i, slot in self.out_uni {
+          if slot.quic_sid == sid {
+            ignore(self.out_uni.remove(i))
+            relay.on_peer_stream_evicted(self.peer_id, slot.pacer_sid)
+            sess.reset(sid, code)
+            break
+          }
+        }
         if !self.is_wt {
           self.moqt.on_stop_sending(sid)
         } else if sid == 3UL || sid == 7UL || sid == 11UL {
@@ -796,17 +803,16 @@ fn ActivePeerConn::on_quic_session_wake(
         } else if self.wt_session_id is Some(wsid) && sid != wsid {
           self.moqt.on_stop_sending(sid)
         }
-      @conn.Event::Datagram =>
-        for dg in sess.take_datagrams() {
-          if self.is_wt {
-            if self.wt is Some(wt_srv) {
-              wt_srv.on_datagram(dg)
-            }
-          } else {
-            self.moqt.on_datagram(dg[:], ingest_chunk)
+      }
+      @driver.PeerEvent::Datagram(dg) =>
+        if self.is_wt {
+          if self.wt is Some(wt_srv) {
+            wt_srv.on_datagram(dg)
           }
+        } else {
+          self.moqt.on_datagram(dg[:], ingest_chunk)
         }
-      @conn.Event::Closed(_) => self.closed = true
+      @driver.PeerEvent::Closed(_) => self.closed = true
     }
   }
   for item in self.deferred_bidi {
@@ -886,7 +892,7 @@ fn ActivePeerConn::on_quic_session_wake(
       self.moqt.on_bidi_stream_data(bsid, bdata[:], bfin)
     }
     self.flush_wt(sess, now_us)
-    if self.closed && sess.phase == @conn.Phase::Active {
+    if self.closed && sess.is_active() {
       sess.close(0UL, b"", now_us, application=true)
     }
   }

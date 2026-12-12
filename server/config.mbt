@@ -88,7 +88,8 @@ pub struct LunaCastConfig {
   priv allowed_origins : Array[String]
   priv require_origin : Bool
   priv high_throughput : Bool
-  priv quic_cc : @driver.QuicCongestion
+  priv quic_cc : @driver.QuicCongestion?
+  priv quic_engine : @driver.QuicEngine
   priv auth_jwt_secret : Bytes
   priv auth_jwt_secret_file : String
   priv auth_jwt_ed25519_pub : Bytes
@@ -204,8 +205,27 @@ pub fn LunaCastConfig::high_throughput(self : LunaCastConfig) -> Bool {
 }
 
 ///|
+/// Backward-compatible MoonQUIC controller. Use quic_cc_name() for the
+/// effective controller across engines, including native Cubic defaults.
 pub fn LunaCastConfig::quic_cc(self : LunaCastConfig) -> @driver.QuicCongestion {
-  self.quic_cc
+  self.quic_cc.unwrap_or(NewReno)
+}
+
+///|
+pub fn LunaCastConfig::quic_engine(self : LunaCastConfig) -> @driver.QuicEngine {
+  self.quic_engine
+}
+
+///|
+pub fn LunaCastConfig::quic_cc_name(self : LunaCastConfig) -> String {
+  match self.quic_cc {
+    Some(cc) => cc.name()
+    None =>
+      match self.quic_engine {
+        MsQuic | Quiche => "cubic"
+        _ => "newreno"
+      }
+  }
 }
 
 ///|
@@ -424,7 +444,8 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     allowed_origins: [],
     require_origin: false,
     high_throughput: false,
-    quic_cc: NewReno,
+    quic_cc: None,
+    quic_engine: MoonQuic,
     auth_jwt_secret: b"",
     auth_jwt_secret_file: "",
     auth_jwt_ed25519_pub: b"",
@@ -500,6 +521,7 @@ pub fn LunaCastConfig::with_overrides(
   require_origin? : Bool,
   high_throughput? : Bool,
   quic_cc? : @driver.QuicCongestion,
+  quic_engine? : @driver.QuicEngine,
   auth_jwt_secret? : Bytes,
   auth_jwt_ed25519_pub? : Bytes,
   auth_required_root? : String,
@@ -661,7 +683,12 @@ pub fn LunaCastConfig::with_overrides(
     allowed_origins: next_origins,
     require_origin: next_req_origin,
     high_throughput: high_throughput.unwrap_or(self.high_throughput),
-    quic_cc: quic_cc.unwrap_or(self.quic_cc),
+    quic_cc: if quic_cc is Some(_) {
+      quic_cc
+    } else {
+      self.quic_cc
+    },
+    quic_engine: quic_engine.unwrap_or(self.quic_engine),
     auth_jwt_secret: jwt_sec,
     auth_jwt_secret_file: self.auth_jwt_secret_file,
     auth_jwt_ed25519_pub: jwt_ed,

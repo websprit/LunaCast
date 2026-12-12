@@ -274,7 +274,8 @@ pub fn cli_usage_text() -> String {
   "Core options:\n" +
   "  --role=standalone|worker|router   Server role (default: standalone)\n" +
   "  --server-mode=sfu|relay           Runtime mode: full SFU or pure MoQ Relay (default: sfu)\n" +
-  "  --quic-cc=newreno|bbr             Public QUIC sender congestion control (default: newreno)\n" +
+  "  --quic-engine=moonquic|msquic|quiche|picoquic  Public listener (default: moonquic)\n" +
+  "  --quic-cc=newreno|bbr             Override engine default (msquic rejects newreno)\n" +
   "  --log-format=text|json            Control-plane log output format (default: text)\n" +
   "  --wt-max-sessions=<1..16>         WebTransport concurrent sessions & flow-control credits (default: 1)\n" +
   "  --agent-dispatch-webhook=<url>    HMAC-signed AI Agent room dispatch webhook URL\n" +
