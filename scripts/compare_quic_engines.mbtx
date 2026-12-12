@@ -6,24 +6,35 @@ import {
 ----
 
 // Run in an all-engine validation image. Clients use MoonQUIC BBR.
-// Rotate server order between deterministic seeds.
+// Rotate server order between deterministic seeds. The optional loss suite
+// uses a single receiver process so partial deliveries retain their timings.
 
 async fn main {
   let args = @env.args()
-  guard args.length() == 2 else {
-    raise Failure::Failure("usage: moon run scripts/compare_quic_engines.mbtx -- NEW_REPORT_DIRECTORY")
+  let loss = args.length() == 3 && args[2] == "--loss"
+  guard args.length() == 2 || loss else {
+    raise Failure::Failure("usage: moon run scripts/compare_quic_engines.mbtx -- NEW_REPORT_DIRECTORY [--loss]")
   }
   let dir = args[1]
   @shell.Cmd("mkdir", ["--", dir]).run()
   let engines = ["moonquic", "msquic", "quiche", "picoquic"]
-  let cases = [
-    ("bbr", "clean", 1),
-    ("bbr", "clean", 10),
-    ("bbr", "loss1_rtt30", 10),
-    ("bbr", "loss5_rtt60_reord2", 10),
-    ("default", "clean", 10),
-    ("default", "loss5_rtt60_reord2", 10),
-  ]
+  let frames = if loss { 500 } else { 125 }
+  let cases = if loss {
+    [
+      ("bbr", "loss5_rtt60_reord2", 10),
+      ("bbr", "loss10_rtt60_reord2", 10),
+      ("bbr", "loss20_rtt60_reord2", 10),
+    ]
+  } else {
+    [
+      ("bbr", "clean", 1),
+      ("bbr", "clean", 10),
+      ("bbr", "loss1_rtt30", 10),
+      ("bbr", "loss5_rtt60_reord2", 10),
+      ("default", "clean", 10),
+      ("default", "loss5_rtt60_reord2", 10),
+    ]
+  }
   let mut failed = 0
   for trial in 0..<3 {
     let seed = 20261209 + trial
@@ -36,7 +47,8 @@ async fn main {
         let status = @shell.Cmd("env", [
           "SKIP_BUILD=1", "NETEM_ENGINE=\{engine}", "NETEM_CC=bbr",
           "NETEM_SERVER_CC=\{cc}", "PROFILE=\{profile}", "SUBS=\{subs}",
-          "SFRAME=1", "MBPS=10", "NETEM_FRAMES=125", "SEED=\{seed}",
+          "SFRAME=1", "MBPS=10", "NETEM_FRAMES=\{frames}", "SEED=\{seed}",
+          "NETEM_SHARDS=0", "NETEM_DELIVERY_MS=0", "NETEM_WINDOW=auto",
           "REQUIRE_FULL_DELIVERY=1", "OUT_JSON=\{dir}/\{name}.json",
           "./scripts/bench_netem_matrix.sh",
         ]).status()

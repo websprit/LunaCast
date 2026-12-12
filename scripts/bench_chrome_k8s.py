@@ -29,6 +29,7 @@ NETEM_PROFILES = {
     "loss5_rtt60_reord2": {"loss-pct": 5, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
     "loss8_rtt60_reord2": {"loss-pct": 8, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
     "loss10_rtt60_reord2": {"loss-pct": 10, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
+    "loss20_rtt60_reord2": {"loss-pct": 20, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
 }
 
 
@@ -39,8 +40,20 @@ def main() -> int:
     parser.add_argument("--quic-engine", choices=("moonquic", "msquic", "quiche", "picoquic"), default="moonquic")
     parser.add_argument("--quic-cc", choices=("default", "newreno", "bbr"), default="default")
     parser.add_argument(
-        "--profile", choices=NETEM_PROFILES, default="loss1_rtt30",
-        help="UDP impairment for the two-way SFrame call (default: %(default)s)",
+        "--profile", choices=NETEM_PROFILES,
+        help="UDP impairment for the two-way SFrame call (default: loss1_rtt30)",
+    )
+    parser.add_argument(
+        "--handshake-batches", type=int, default=0,
+        help="After the call, run N batches of four parallel pinned WebTransport openings (requires --profile)",
+    )
+    parser.add_argument(
+        "--handshake-mode", choices=("sdk", "direct"), default="sdk",
+        help="Only for --handshake-batches: SDK opening (default) or one native WebTransport attempt in 8 s",
+    )
+    parser.add_argument(
+        "--netem-seed", type=int, default=20261209,
+        help="Unsigned 64-bit UDP impairment seed, independent of credentials (default: %(default)s)",
     )
     parser.add_argument(
         "--sample-seconds", type=int, default=5,
@@ -51,13 +64,20 @@ def main() -> int:
         help="Require 25 audio queue admissions/s and 10 canvas draws/s, with no gap of 1 s or longer",
     )
     args = parser.parse_args()
+    if args.handshake_batches < 0:
+        parser.error("--handshake-batches must be nonnegative")
+    if args.handshake_batches and not args.profile:
+        parser.error("--handshake-batches requires --profile")
+    args.profile = args.profile or "loss1_rtt30"
     transport = [f"--quic-engine={args.quic_engine}"]
     if args.quic_cc != "default":
         transport.append(f"--quic-cc={args.quic_cc}")
     if args.sample_seconds < 5:
         parser.error("--sample-seconds must be at least 5")
+    if not 0 <= args.netem_seed < 2**64:
+        parser.error("--netem-seed must be an unsigned 64-bit integer")
     netem_port = 4443
-    netem = {**NETEM_PROFILES[args.profile], "seed": 20261209}
+    netem = {**NETEM_PROFILES[args.profile], "seed": args.netem_seed}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     name = "chrome-sfu-" + secrets.token_hex(4)
     kubectl = ["kubectl", "--context", "orbstack", "-n", args.namespace]
@@ -215,7 +235,8 @@ def main() -> int:
             "server_quic_cc": effective_cc, **netem,
         }))
         return meeting.main(signing_seed=seed, netem_port=netem_port,
-                            sample_seconds=args.sample_seconds, require_output=args.require_output)
+                            sample_seconds=args.sample_seconds, require_output=args.require_output,
+                            handshake_batches=args.handshake_batches, handshake_mode=args.handshake_mode)
 
 
 if __name__ == "__main__":

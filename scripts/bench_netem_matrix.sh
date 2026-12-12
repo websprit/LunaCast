@@ -144,7 +144,9 @@ select_axis() {
 # Keep the default smoke matrix small. Higher loss profiles share the same
 # delay and reordering settings for direct comparison with the 5% path.
 if [[ "$SWEEP" == 0 && -n "${PROFILE+x}" ]]; then
-  PROFILES+=("loss8_rtt60_reord2:8:60:8:2" "loss10_rtt60_reord2:10:60:8:2")
+  for loss in 8 10 20; do
+    PROFILES+=("loss${loss}_rtt60_reord2:$loss:60:8:2")
+  done
 fi
 if [[ -n "${PROFILE+x}" ]]; then PROFILES=("$(select_axis PROFILE "$PROFILE" "${PROFILES[@]}")"); fi
 if [[ -n "${SUBS+x}" ]]; then SUB_LIST=("$(select_axis SUBS "$SUBS" "${SUB_LIST[@]}")"); fi
@@ -266,6 +268,10 @@ start_cell_endpoint() {
     pid=$!
     PROXY_PIDS+=("$pid")
     line="$(wait_ready "$pid" "$log" NETEM_PROXY_READY)"
+    if [[ " $line " != *" loss_pct=$PLOSS rtt_ms=$PRTT jitter_ms=$PJIT reorder_pct=$PREORD seed=$stream_seed "* ]]; then
+      echo "ERROR: proxy did not confirm requested impairment: $line" >&2
+      exit 1
+    fi
     addr="$(sed -E 's/.*listen=([^ ]+).*/\1/' <<<"$line")"
   fi
   TARGET_ADDR+="${TARGET_ADDR:+,}$addr"
@@ -488,7 +494,11 @@ bad = sum("error" in r or r["auth_errors"] > 0 or not (0 < r["received"] <= r["e
 if bad:
     sys.exit(f"{bad} invalid, zero-delivery or authentication-failed cells")
 # A prebuilt client may predate an optional diagnostic counter.
-for field, label in [("setup_retries", "Subscriber handshake retries"), ("closed_early", "Subscribers closed early")]:
+for field, label in [
+    ("initial_restarts", "Pre-handshake Initial restarts"),
+    ("setup_retries", "Subscriber handshake retries"),
+    ("closed_early", "Subscribers closed early"),
+]:
     total = sum(r[field] for r in rows) if all(r.get(field) is not None for r in rows) else "N/A"
     print(f"{label}: {total}")
 full = sum(r["received"] == r["expected"] for r in rows)

@@ -64,7 +64,20 @@ fn config(cert: &str, key: &str, cc: i32) -> Result<Config, Box<dyn std::error::
     config.enable_pacing(true);
     match cc {
         0 => (),
-        1 => config.set_cc_algorithm(Cc::Bbr2Gcongestion),
+        1 => {
+            config.set_cc_algorithm(Cc::Bbr2Gcongestion);
+            // After a *confirmed spurious loss*, let quiche switch to
+            // time-based recovery. A reordered media burst can otherwise
+            // repeatedly trigger loss recovery from packet number gaps.
+            config.set_enable_relaxed_loss_threshold(true);
+            // Give delivery samples two extra rounds to recover from those
+            // gaps before declaring a bandwidth plateau. Keep BBR's loss
+            // exit, pacing gains and initial congestion window unchanged.
+            config.set_custom_bbr_params(quiche::BbrParams {
+                startup_full_bw_rounds: Some(5),
+                ..Default::default()
+            });
+        }
         2 => config.set_cc_algorithm(Cc::Reno),
         3 => config.set_cc_algorithm(Cc::CUBIC),
         _ => return Err("unknown congestion controller".into()),

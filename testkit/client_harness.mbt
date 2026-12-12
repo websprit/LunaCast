@@ -262,7 +262,7 @@ pub async fn MoqtNetClient::pump_once(
 ///|
 pub async fn MoqtNetClient::wait_established(
   self : MoqtNetClient,
-  max_steps~ : Int32 = 80,
+  max_steps~ : Int32 = 200,
 ) -> Bool {
   self.inner.wait_established(max_steps~)
 }
@@ -295,4 +295,9 @@ pub fn MoqtNetClient::publish_credit(
   use_bytes? : Bool,
 ) -> PublishCredit {
   self.inner.publish_credit(payload_bytes, use_bytes?)
+}
+
+///|
+pub fn MoqtNetClient::initial_restarts(self : MoqtNetClient) -> Int32 {
+  self.inner.initial_restarts()
 }

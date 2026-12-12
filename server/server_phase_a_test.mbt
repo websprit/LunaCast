@@ -145,7 +145,12 @@ async test "Stage A3: SUBSCRIBE with FILL_PARAMETERS emits Fill Fetch Stream alo
     assert_true(
       sub_cli.subscribe_track_with_params(track, sub_params) is Some(_),
     )
-    for _i = 0; _i < 35 && sub_cli.fetch_finished_count() == 0; _i = _i + 1 {
+    // The fill stream can finish before SUBSCRIBE_OK on the request
+    // stream. Pump until both independently ordered events have arrived.
+    for _i = 0; _i < 35; _i = _i + 1 {
+      if sub_cli.fetch_finished_count() > 0 && sub_cli.sub_ok_count() > 0 {
+        break
+      }
       sub_cli.pump_once(wait_ms=6)
       pub_cli.pump_once(wait_ms=2)
     }

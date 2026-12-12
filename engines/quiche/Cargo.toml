@@ -10,5 +10,6 @@ license = "Apache-2.0"
 crate-type = ["cdylib"]
 
 [dependencies]
-quiche = { version = "=0.30.1", features = ["gcongestion"] }
+# The pinned release exposes BbrParams overrides through the internal feature.
+quiche = { version = "=0.30.1", features = ["gcongestion", "internal"] }
 getrandom = "=0.3.4"

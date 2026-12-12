@@ -6,10 +6,28 @@ LunaCast 公网服务端在启动时选择 QUIC 实现。四种引擎均支持�
 
 | `--quic-engine` | 实测版本 | 默认拥塞控制 | `--quic-cc=bbr` | `--quic-cc=newreno` |
 | --- | --- | --- | --- | --- |
-| `moonquic` | websprit 分支 `46d343e` | NewReno | 分支的 BBR 实现 | 支持 |
+| `moonquic` | websprit 分支 `56f97a5` | NewReno | 分支的 BBR 实现 | 支持 |
 | `msquic` | Microsoft 2.5.14 | Cubic | 预览版 BBR | 拒绝启动 |
 | `quiche` | Cloudflare 0.30.1 | Cubic | BBRv2 gcongestion | Reno |
-| `picoquic` | private-octopus `d99fc523` | NewReno | picoquic BBR | 支持 |
+| `picoquic` | private-octopus `d99fc523` + [媒体补丁](../engines/picoquic/bbr-media.patch) | NewReno | BBR1L | 支持 |
+
+### MoonQUIC 单 worker 加速
+
+[MoonQUIC 分支改动](https://github.com/websprit/moonquic/pull/1)按流维护未确认字节数和待发送状态，避免轮询空闲流。LunaCast 在 Linux 上将已到发送时间的 UDP 包按最多 16 个一批提交，立即发送未满批次，短写只补发未提交的后缀。代理回程和不支持批量发送的平台保留逐包路径。
+
+使用 OpenSSL 3 开发头文件编译且运行时可加载 `libcrypto.so.3` 时，Linux 服务端默认用 EVP 执行协商好的 1-RTT ChaCha20-Poly1305 和包头保护。每个方向和密钥阶段独立持有上下文。TLS 协商、密钥派生、拥塞控制及 SFrame 保持不变。缺少支持或启动前设置 `LUNACAST_DISABLE_NATIVE_CRYPTO=1` 时使用 MoonBit 实现。认证失败会丢弃该包。
+
+双向传输时，Chrome 在上行丢包后可能只发出对下行的确认。若最近 32 个包号内出现缺口，MoonQUIC 可将新的接收范围随已有的单个 STREAM 或 DATAGRAM 帧反馈给对端。每个符合条件的新最大包号最多反馈一次，遵守报文空间与最大确认延迟限制。不会单独发送确认包，也不会改变正常确认的调度。
+
+Linux 直发且启用批量发送时，MoonQUIC BBR 对已确认的连接每轮最多取两个就绪包。每包独立检查发送时间和拥塞窗口。握手时可对缺片和重复请求发出有限探测。详见[握手与百端对照](./benchmarks/quic-tail-20261212.zh-CN.md)。
+
+### BBR 丢包恢复与发送节奏
+
+请同时重新构建可选插件和服务端以启用这些设置。各引擎的默认拥塞控制保持不变。弱网以 MoonQUIC BBR 为基准，高并发以 MsQuic BBR 为基准。
+
+- **quiche** 在确认误判丢包后放宽丢包判定。BBRv2 启动阶段判定带宽停止增长的等待时间从 3 轮延长到 5 轮，初始窗口、发送增益和丢包退出条件保持不变。配置依赖锁定版本的 `internal` 特性，升级时需重跑乱序测试。
+- **picoquic** 显式选择 BBR 时采用 BBR1L。构建时对锁定源码的导出副本打补丁。发送额度以 8 ms 为目标，受 MTU 和 64 KiB 限制。确认乱序后，1-RTT 丢包判定门限可从 3 个包提高到最多 32 个包，时间判定仍然生效。丢包率按 32 个包平滑，保留 20% 门限和连续超时响应。UDP 适配器尚未传递 ECN 信号。
+- 仅公网 picoquic BBR 连接采用 32 KiB 流写入水位，让 25,000 字节的帧能在首个 ACK 前写完。其他连接沿用配置的水位（默认 20 KiB）。队列预算和截止时间不变。picoquic 发送循环在一次唤醒没有产出数据时继续检查其他到期连接，遇到本地 UDP 发送受阻时在下一轮重试原数据报一次。
 
 ## 构建与切换
 
@@ -45,4 +63,5 @@ Helm 参数为 `server.quicEngine`、`server.quicCC`、`server.workers` 和 `ser
 - 各适配器的流控窗口、ACK 策略和发送节奏不同。MsQuic 关闭发送缓冲并跟踪完成回调，picoquic 读取发送队列与 ACK 区间，quiche 统计等待交给库的字节。即便队列归零，仍需接收端确认实际交付。MoonQUIC 的高吞吐预设不会覆盖插件的传输参数。
 - 在验证镜像中运行 `LUNACAST_TEST_QUIC_PLUGINS=1 moon test --target native driver/engine_test.mbt`。Linux 下运行 `cc -I ~/.moon/include engines/bridge_test.c ~/.moon/lib/runtime/runtime.c -ldl -lm -o /tmp/lc-bridge-test && /tmp/lc-bridge-test` 验证超限隔离。Rust 适配器另支持 `cargo test --release --locked --manifest-path engines/quiche/Cargo.toml`。
 - 在独立 Pod 的验证镜像中运行 `moon run scripts/compare_quic_engines.mbtx -- /tmp/new-results`，每次选择新目录。脚本保留 72 个单项 JSON 文件，任一项未完整交付时返回非零状态。复现单项时为 `scripts/bench_netem_matrix.sh` 分别指定 `NETEM_ENGINE`、`NETEM_SERVER_CC` 和客户端的 `NETEM_CC`。
+- 在输出目录后追加 `--loss` 可运行 [36 轮持续丢包专项](./benchmarks/quic-loss-20261212.zh-CN.md)，每轮使用 BBR 和 SFrame 发布 500 帧。单进程客户端在部分交付时也会统计从计划发布到接收达到 1 秒的帧数。Chrome 可选择对应档位并通过 `--netem-seed` 复测指定种子。
 - 在宿主机构建 release 版服务端、UDP 代理和 Web SDK。使用本地 OrbStack 上下文与 Google Chrome，针对每种引擎运行 `python3 scripts/bench_chrome_k8s.py --namespace YOUR_LOCAL_NAMESPACE --image lunacast:validation-all --quic-engine=quiche --quic-cc=bbr --profile=loss5_rtt60_reord2 --sample-seconds=10 --require-output`。

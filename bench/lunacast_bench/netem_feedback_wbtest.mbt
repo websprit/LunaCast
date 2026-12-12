@@ -1,4 +1,11 @@
 ///|
+test "single-process tail counts received samples at and above one second" {
+  assert_eq(scheduled_tail([]), (0.0, 0))
+  assert_eq(scheduled_tail([1.0, 999.999]), (999.999, 0))
+  assert_eq(scheduled_tail([1200.5, 1000.0, 900.0, 1000.0]), (1200.5, 3))
+}
+
+///|
 test "blocked pump time belongs to one gate even when multiple limits bind" {
   let stalls = ShardStalls::new()
   for

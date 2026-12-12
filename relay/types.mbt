@@ -261,7 +261,7 @@ pub(all) struct RelayConfig {
   max_pending_bytes_per_peer : Int32
   /// Maximum queued chunks across all streams of one peer (prevents 0-byte chunk CPU/mem DoS).
   max_queued_chunks_per_peer : Int32
-  /// Low-watermark write ceiling per QUIC stream (16..24 KiB, default 20 KiB).
+  /// Pause new writes at this many outstanding bytes per stream (default 20 KiB).
   stream_write_watermark_bytes : Int32
   /// Mild congestion lag threshold triggering Level 1 LOC shedding (default 150 ms).
   level1_lag_ms : UInt64

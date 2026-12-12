@@ -8,7 +8,106 @@ This document summarizes LunaCast's measured performance across microbenchmarks,
 
 <a id="quic-engines"></a>
 
-## Public QUIC engine comparison (2026-12-12)
+## Chrome drawing and latency with 100 subscribers (2026-12-12)
+
+**Across 30 thirty-second calls at 20% loss, median draw P99 fell from 531.7 to 468.1 ms and match rate fell from 95.61% to 92.69%.** The final build used [MoonQUIC `56f97a5`](https://github.com/websprit/moonquic/pull/1). Live fps fell from 21.06 to 20.28. Of 30 calls, 28 passed and two had draw gaps over three seconds. Direct connections succeeded in 511/512 probes. A single worker still showed multi-second delays under contention.
+
+[Measurements, failures and reproduction](./benchmarks/quic-tail-20261212.md)
+
+## Chrome handshakes and draws at 20% loss (2026-12-12)
+
+[Measurements and reproduction](./benchmarks/quic-stable-20261212.md) · [Directional CSV](./benchmarks/quic-stable-chrome-20261212.csv) · [Handshake CSV](./benchmarks/quic-stable-handshakes-20261212.csv)
+
+MoonQUIC `219a78b` with browser changes improved the median 720p draw match from 79.52% to 95.61%. Draw P99 rose from 488.4 to 531.7 ms. All 15 thirty-second calls met the output gates, 14 passed the strict checks and one needed a retry. The independent SDK test opened 256/256 connections.
+
+## Sustained Chrome playback under loss (2026-12-12)
+
+[Trials and reproduction](./benchmarks/quic-continuity-20261212.md) · [Chrome CSV](./benchmarks/quic-continuity-chrome-20261212.csv)
+
+MoonQUIC `fa5c895` passed 13 of 15 full 30-second calls at 20% loss. All 14 sampled calls had audio and video gaps below a second. At 5% loss, 720p draw matching recovered to 98.33%. The earlier builds remain below for comparison.
+
+## Single-worker fan-out, setup and playback recovery (2026-12-12)
+
+[Updated results and limits](./benchmarks/quic-fanout-20261212.md) · [Native trials](./benchmarks/quic-fanout-20261212.csv) · [Chrome measurements](./benchmarks/quic-fanout-chrome-20261212.csv)
+
+One worker exceeded 950 Mbps in the clean 100-subscriber SFrame test with [Linux 1-RTT acceleration](./quic-engines.md). The offered aggregate load was capped at 1 Gbps. Unsharded runs distinguish early Initial restarts before handshake keys (`initial_restarts`) from full subscriber reconnects before subscription (`setup_retries`). Chrome lowers camera bitrate under pressure. Video gaps above one second persist at 20% loss. The earlier same-day report below provides the baseline.
+
+## Four-engine loss and full performance results (2026-12-12)
+
+[Four-engine report](./benchmarks/quic-loss-20261212.md) · [Native CSV](./benchmarks/quic-loss-20261212.csv) · [Chrome CSV](./benchmarks/quic-loss-chrome-20261212.csv)
+
+At 10% loss with ten subscribers, MoonQUIC and picoquic delivered all 15,000 frames each. Their median P99s were 377 ms and 742 ms. At 20% loss, none of the four engines passed the Chrome output check in three attempts. For the clean 100-subscriber test MsQuic reached 994 Mbps. The report separates setup failures from media results and includes the complete 36-cell and 16-cell suites for every engine. Earlier comparisons below used different trial lengths or builds.
+
+## BBR recovery on public QUIC endpoints (2026-12-12)
+
+[Native trials](./benchmarks/quic-recovery-20261212.csv) · [Chrome output by direction](./benchmarks/quic-recovery-chrome-20261212.csv) · [Controller and build details](./quic-engines.md)
+
+Use **MoonQUIC** as the loss reference and **MsQuic** as the concurrency reference. The following comparison reran the `0ba80b6` build and the updated adapters in local OrbStack Kubernetes on ARM64. The server uses a single worker. Clients use MoonQUIC BBR and SFrame over reliable streams, with 25,000-byte frames at 50 fps (10 Mbps). Both server builds select BBR explicitly. This includes a controller change to BBR1L on picoquic.
+
+### Ten subscribers under loss
+
+A bidirectional proxy applied 5% loss, 60 ms RTT, 8 ms jitter and 2% reordering. Each short trial published 125 frames. Delivery sums three seeds (20261209–20261211). P99 is the median of the three trial P99s from actual write to receipt, counting received frames only. Worst is the largest individual subscriber P99 across those trials.
+
+| Engine | Frames before → after | P99 before → after (ms) | Worst before → after (ms) |
+| --- | ---: | ---: | ---: |
+| MoonQUIC | 3,750 → 3,750 | 336 → 322 | 397 → 370 |
+| quiche | 3,750 → 3,750 | 1,950 → 600 | 2,673 → 825 |
+| picoquic | 2,045 → 3,750 | 2,590 → 327 | 2,762 → 359 |
+
+picoquic recorded 23,496 pacer drops before the change and zero after it. These counters count queue events, which can exceed frame counts. One subscriber retried its handshake in the updated short tests. With 500 frames and the same unsharded setup, the updated quiche and picoquic delivered all 15,000 frames each. Median P99 was 760 and 326 ms respectively.
+
+### Checking individual frames against one second
+
+Two receiver processes shared the ten subscribers. The stricter measurement starts at the scheduled publication time and includes publisher backlog. Each updated run delivered 5,000 frames. The 5% rows combine the same three seeds. The 8% rows cover seed 20261209 only. The last two columns measure the maximum across all samples and the count at or above one second.
+
+| Loss | Engine | Write-to-receipt P99 (ms) | Worst subscriber P99 (ms) | Scheduled max (ms) | ≥1 s / frames |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 5% | MoonQUIC | 299 | 344 | 614 | 0 / 15,000 |
+| 5% | quiche | 718 | 1,029 | 1,068 | 13 / 15,000 |
+| 5% | picoquic | 332 | 505 | 681 | 0 / 15,000 |
+| 8% | MoonQUIC | 345 | 357 | 581 | 0 / 5,000 |
+| 8% | quiche | 1,297 | 1,601 | 1,801 | 126 / 5,000 |
+| 8% | picoquic | 474 | 666 | 825 | 0 / 5,000 |
+
+At 5% loss all 13 slow samples occurred after frame 200. At 8%, frames 101–300 accounted for 113 of the 126 slow samples. A short startup test can miss the largest delays.
+
+The updated quiche failed the subsecond check on two of three 5% runs and the 8% run. All four earlier quiche runs timed out waiting for a receiver, leaving delivery and latency unknown. For a repeatable check, run the following in a validation Pod with all plugins and change the engine, seed or profile as needed.
+
+```sh
+NETEM_ENGINE=quiche NETEM_SERVER_CC=bbr NETEM_CC=bbr PROFILE=loss5_rtt60_reord2 \
+  SUBS=10 NETEM_SHARDS=2 MBPS=10 SFRAME=1 NETEM_FRAMES=500 SEED=20261209 \
+  REQUIRE_FULL_DELIVERY=1 REQUIRE_SUBSECOND=1 OUT_JSON=/tmp/tail.json ./scripts/bench_netem_matrix.sh
+```
+
+### 100 subscribers without injected impairment
+
+Five receiver processes shared one relay. Each updated engine delivered 37,500/37,500 frames over three trials of 125 frames, with no scheduled latency reaching one second. Aggregate receive goodput excludes subscription setup. The offered load was 1 Gbps. Similar results near that ceiling cannot establish peak capacity.
+
+| Engine | Complete before → after | Median Mbps before → after | P99 before → after (ms) | Updated UDP receive-buffer errors |
+| --- | ---: | ---: | ---: | ---: |
+| MsQuic | 3/3 → 3/3 | 996.4 → 996.4 | 42 → 46 | 0 |
+| quiche | 3/3 → 3/3 | 998.4 → 996.8 | 35 → 33 | 164 |
+| picoquic | 2/3 → 3/3 | 805.0 → 990.9 | 135 → 42 | 0 |
+
+One earlier picoquic trial timed out. Only its two completed runs contribute to the earlier medians. UDP error counts cover the Pod network namespace. They cannot be assigned to a particular socket.
+
+### Google Chrome 159 and WebTransport
+
+All 11 runs passed the WebTransport, MOQT, Wasm-GC, WSS meeting and SFrame output checks. Each profile had one 10-second sample per build and engine after decoding began, plus a one-second tail. Values below use the slower direction for each metric, in milliseconds. Audio ends at queue admission and video at canvas draw. No output gap reached one second. Only matched frames contribute to P99. The lowest updated video match rate was 85.77%, so these samples cannot demonstrate full delivery or rule out rare stalls.
+
+| Loss | Engine | Audio P99 | Video P99 | Max audio / video gap after |
+| --- | --- | ---: | ---: | ---: |
+| 5% | MoonQUIC | 165.5 → 162.5 | 333.0 → 333.0 | 121.1 / 426.3 |
+| 5% | MsQuic | 154.7 → 165.2 | 327.8 → 370.3 | 139.4 / 444.4 |
+| 5% | quiche | 155.9 → 159.7 | 426.3 → 322.4 | 127.7 / 340.6 |
+| 5% | picoquic | 168.8 → 172.3 | 365.0 → 378.7 | 140.5 / 329.5 |
+| 8% | MoonQUIC | 174.4 | 343.0 | 138.3 / 356.8 |
+| 8% | quiche | 172.0 | 426.2 | 180.6 / 463.1 |
+| 8% | picoquic | 174.9 | 439.3 | 164.6 / 475.0 |
+
+Arrows compare the two builds. The 8% Chrome results cover the updated build only. The small changes on the reference engines illustrate run-to-run variability. The native improvements on picoquic did not translate to a lower video P99 in this Chrome sample.
+
+## Initial public QUIC comparison before recovery tuning (2026-12-12)
 
 [Per-trial native CSV](./benchmarks/quic-engines-20261212.csv) · [Chrome results by direction](./benchmarks/quic-chrome-20261212.csv)
 
@@ -349,6 +448,8 @@ Google Chrome 159 used WebTransport, 720p camera video, Opus and bidirectional S
 A separate 30-second call at 10% loss had maximum draw and PCM enqueue gaps of 572.3 and 142.0 ms. A hidden reference can restore decoding without a draw. Audio callbacks can fire with a suspended context. The original 8% run had no PCM enqueues in either direction. The output gate checks actual queue admissions and canvas draws. It cannot verify speaker output. These samples do not guarantee a bound on other networks or longer calls.
 
 ---
+
+<a id="reproduce-benchmarks"></a>
 
 ## 7. Reproducing Benchmarks
 

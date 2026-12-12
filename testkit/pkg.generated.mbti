@@ -20,6 +20,7 @@ pub fn MoqtNetClient::close_request_stream(Self, UInt64) -> Bool
 pub async fn MoqtNetClient::connect(String, Bytes, high_throughput? : Bool, quic_cc? : String) -> Self
 pub fn MoqtNetClient::fetch_finished_count(Self) -> Int32
 pub fn MoqtNetClient::goaway_uri(Self) -> String?
+pub fn MoqtNetClient::initial_restarts(Self) -> Int32
 pub fn MoqtNetClient::is_established(Self) -> Bool
 pub fn MoqtNetClient::last_ok_largest(Self) -> @wire.Location?
 pub fn MoqtNetClient::last_req_error(Self) -> UInt64?

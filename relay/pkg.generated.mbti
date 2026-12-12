@@ -243,7 +243,7 @@ pub struct RelayEngine {
   // private fields
 }
 pub fn RelayEngine::active_unpaused_subscribers(Self, @wire.FullTrackName) -> Int32
-pub fn RelayEngine::add_peer(Self, is_server_side? : Bool, is_internal? : Bool) -> PeerId?
+pub fn RelayEngine::add_peer(Self, is_server_side? : Bool, is_internal? : Bool, stream_write_watermark_bytes? : Int32) -> PeerId?
 pub fn RelayEngine::config(Self) -> RelayConfig
 pub fn RelayEngine::drain_peer(Self, PeerId, UInt64, Int32, (PacerOp) -> Unit) -> Int32
 pub fn RelayEngine::export_muted_tracks(Self) -> Array[@wire.FullTrackName]

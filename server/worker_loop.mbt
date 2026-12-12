@@ -1,4 +1,15 @@
 ///|
+/// picoquic counts queued bytes and unacknowledged stream ranges. Leave
+/// room for a complete large media object while retaining per-peer bounds.
+fn LunaCastConfig::public_stream_watermark(self : LunaCastConfig) -> Int32? {
+  if self.quic_engine == PicoQuic && self.quic_cc == Some(Bbr) {
+    Some(32 * 1024)
+  } else {
+    None
+  }
+}
+
+///|
 /// Run this worker's complete event loop (QUIC/WebTransport media server + L2 Loopback TCP server &
 /// puller + optional L3 Raw QUIC mTLS mesh server & puller + ClusterDirectory control coroutine +
 /// optional authenticated Admin HTTP server + OS `SIGTERM` graceful `GOAWAY` drain).
@@ -486,7 +497,10 @@ pub async fn WorkerRuntime::run(
               )
               return
             }
-            guard self.relay.add_peer() is Some(pid) else {
+            guard self.relay.add_peer(
+                stream_write_watermark_bytes?=self.cfg.public_stream_watermark(),
+              )
+              is Some(pid) else {
               sess.close(
                 @wire.err_internal_error,
                 b"",

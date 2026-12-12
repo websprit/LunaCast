@@ -5,8 +5,39 @@ import contextlib
 import io
 import json
 import unittest
+from unittest.mock import patch
 
-from e2e_chrome_meeting import netem_measurements, report_netem_call
+from bench_chrome_k8s import NETEM_PROFILES, main as bench_main
+from e2e_chrome_meeting import (
+    netem_measurements, report_netem_call, report_netem_handshake, verify_netem_call, verify_netem_handshakes,
+)
+
+
+class NetemProfilesTest(unittest.TestCase):
+    def test_unknown_handshake_mode_is_rejected_before_setup(self):
+        argv = ["bench", "--namespace", "test", "--image", "test", "--handshake-mode", "other"]
+        with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as raised:
+                bench_main()
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--handshake-mode", err.getvalue())
+
+    def test_handshake_batches_require_an_explicit_profile_and_nonnegative_count(self):
+        argv = ["bench", "--namespace", "test", "--image", "test", "--handshake-batches"]
+        for count, reason in [("-1", "nonnegative"), ("2", "requires --profile")]:
+            with self.subTest(count=count), patch("sys.argv", argv + [count]), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as raised:
+                    bench_main()
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(reason, err.getvalue())
+
+    def test_loss_sweep_changes_only_packet_loss(self):
+        for loss in (5, 8, 10, 20):
+            with self.subTest(loss=loss):
+                self.assertEqual(NETEM_PROFILES[f"loss{loss}_rtt60_reord2"], {
+                    "loss-pct": loss, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2,
+                })
 
 
 def probes():
@@ -26,6 +57,143 @@ def probes():
     }
 
 
+class NetemHandshakeTest(unittest.TestCase):
+    def test_batch_allows_one_sdk_retry_and_emits_four_timings(self):
+        ready = [[400, "ready", 1], [5400, "ready", 2], [280, "ready", 1], [330, "ready", 1]]
+        with patch("e2e_chrome_meeting.create_page_session", return_value="tab"), \
+                patch("e2e_chrome_meeting.wait_meeting_ready"), \
+                patch("e2e_chrome_meeting.eval_await", return_value=ready) as run, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            verify_netem_handshakes(None, 1234, "https://private-endpoint", 1)
+        self.assertIn("session._connectWt", run.call_args.args[2])
+        self.assertEqual(out.getvalue(), f"HS_BATCH 0 {json.dumps(ready)}\n")
+
+    def test_direct_batch_uses_pinned_native_open_without_sdk_retry(self):
+        ready = [[200, "ready", 1]] * 4
+        with patch("e2e_chrome_meeting.create_page_session", return_value="tab"), \
+                patch("e2e_chrome_meeting.wait_meeting_ready"), \
+                patch("e2e_chrome_meeting.eval_await", return_value=ready) as run, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            verify_netem_handshakes(None, 1234, "https://private-endpoint", 1, mode="direct")
+        script = run.call_args.args[2]
+        self.assertNotIn("session._connectWt", script)
+        self.assertEqual(script.count("new WebTransport("), 1)
+        self.assertIn("protocols: [MOQT_PROTO]", script)
+        self.assertIn("algorithm: 'sha-256', value: pin", script)
+        self.assertIn("Promise.race([transport.ready, timeout])", script)
+        self.assertEqual(out.getvalue(), f"HS_BATCH 0 {json.dumps(ready)}\n")
+
+    def test_direct_batch_fails_on_retry_missing_attempt_or_timeout(self):
+        rows = [[300, "ready", 1], [5000, "ready", 2], [0, "ready", None], [8000, "TimeoutError", 1]]
+        with patch("e2e_chrome_meeting.create_page_session", return_value="tab"), \
+                patch("e2e_chrome_meeting.wait_meeting_ready"), \
+                patch("e2e_chrome_meeting.eval_await", return_value=rows), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaisesRegex(RuntimeError, "3/4 WebTransport handshake probes failed"):
+                verify_netem_handshakes(None, 1234, "https://private-endpoint", 1, mode="direct")
+        self.assertEqual(out.getvalue(), f"HS_BATCH 0 {json.dumps(rows)}\n")
+
+    def test_batch_keeps_timeouts_and_runs_remaining_probes_before_failing(self):
+        ready = [[200, "ready", 1]] * 4
+        partial = ready[:3] + [[8000, "TimeoutError", 2]]
+        replies = [partial, TimeoutError("private CDP diagnostics"), ready]
+        with patch("e2e_chrome_meeting.create_page_session", side_effect=["tab", "fresh"]), \
+                patch("e2e_chrome_meeting.wait_meeting_ready"), patch("e2e_chrome_meeting.time.sleep"), \
+                patch("e2e_chrome_meeting.eval_await", side_effect=replies) as run, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaisesRegex(RuntimeError, "5/12 WebTransport handshake probes failed"):
+                verify_netem_handshakes(None, 1234, "https://private-endpoint", 3)
+        self.assertEqual([call.args[1] for call in run.call_args_list], ["tab", "tab", "fresh"])
+        first, lost, last = out.getvalue().splitlines()
+        self.assertEqual(first, f"HS_BATCH 0 {json.dumps(partial)}")
+        self.assertTrue(lost.startswith("HS_BATCH 1 "))
+        self.assertEqual([r[1:] for r in json.loads(lost.split(" ", 2)[2])], [["TimeoutError", None]] * 4)
+        self.assertEqual(last, f"HS_BATCH 2 {json.dumps(ready)}")
+        self.assertNotIn("private", out.getvalue())
+
+    def parse(self, line):
+        tag, raw = line.split(" ", 1)
+        self.assertEqual(tag, "CHROME_NETEM_HANDSHAKE")
+        return json.loads(raw)
+
+    def test_ready_is_per_attempt_while_join_includes_retry_and_media_setup(self):
+        timing = {
+            "joinMs": 816.1251,
+            "opens": [
+                {"status": "rejected", "elapsedMs": 401, "message": "private-token"},
+                {"status": "ready", "elapsedMs": 125.684, "url": "https://private-endpoint"},
+            ],
+        }
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            report_netem_handshake("sender1", True, timing)
+        self.assertEqual(self.parse(out.getvalue()), {
+            "uid": "sender1", "joined": True, "join_ms": 816.13, "attempts": 2,
+            "rejections": 1, "ready_ms": 125.68,
+            "opens": [{"status": "rejected", "elapsed_ms": 401}, {"status": "ready", "elapsed_ms": 125.68}],
+        })
+
+    def test_failed_join_still_reports_both_users_before_raising(self):
+        replies = [
+            {"joinMs": 250, "opens": [{"status": "ready", "elapsedMs": 100}]}, True,
+            {"joinMs": 8000, "opens": [{"status": "rejected", "elapsedMs": 800},
+                                       {"status": "pending"}]}, False, "opening failed",
+        ]
+        with patch("e2e_chrome_meeting.create_page_session", side_effect=["tab1", "tab2"]), \
+                patch("e2e_chrome_meeting.wait_meeting_ready"), \
+                patch("e2e_chrome_meeting.eval_await", side_effect=replies), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaisesRegex(RuntimeError, "sender2 could not join"):
+                verify_netem_call(None, 1234, "private-code", "https://private-endpoint")
+        left, right = map(self.parse, out.getvalue().splitlines())
+        self.assertEqual((left["uid"], left["joined"], left["ready_ms"]), ("sender1", True, 100))
+        self.assertEqual((right["uid"], right["joined"], right["join_ms"]), ("sender2", False, 8000))
+        self.assertEqual((right["attempts"], right["rejections"]), (2, 1))
+        self.assertIsNone(right["ready_ms"])
+        self.assertEqual(right["opens"][1], {"status": "pending", "elapsed_ms": None})
+
+    def test_repeated_correct_endpoint_still_fails_single_open_gate(self):
+        endpoint = "https://private-endpoint"
+        timing = {"opens": [{"status": "ready", "elapsedMs": 100}]}
+        snap = {"joined": True, "transport": "WebTransport", "e2eeEnabled": True,
+                "stats": {"e2eeAuthFailures": 0, "e2eeDecryptedFrames": 10, "e2eeEncryptedFrames": 10}}
+        replies = [timing, True, timing, True, 100, 5100,
+                   snap, {"endpoints": [endpoint, endpoint]}, snap, {"endpoints": ["https://other"]},
+                   None, None]
+        with patch("e2e_chrome_meeting.create_page_session", side_effect=["tab1", "tab2"]), \
+                patch("e2e_chrome_meeting.wait_meeting_ready"), patch("e2e_chrome_meeting.poll_snapshot"), \
+                patch("e2e_chrome_meeting.time.sleep"), patch("e2e_chrome_meeting.report_netem_call") as report, \
+                patch("e2e_chrome_meeting.eval_await", side_effect=replies), contextlib.redirect_stdout(io.StringIO()):
+            verify_netem_call(None, 1234, "private-code", endpoint)
+        retry, wrong_path = report.call_args.args[5]
+        self.assertIn("opens=2, single_expected_open=False, unexpected_endpoint=False", retry)
+        self.assertIn("opens=1, single_expected_open=False, unexpected_endpoint=True", wrong_path)
+        self.assertNotIn("https://", retry + wrong_path)
+
+    def test_no_transport_attempt_is_distinct_from_a_missing_probe(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            report_netem_handshake("sender1", False, {"joinMs": 5, "opens": []})
+            report_netem_handshake("sender2", False, None)
+        no_open, missing = map(self.parse, out.getvalue().splitlines())
+        self.assertEqual((no_open["attempts"], no_open["rejections"]), (0, 0))
+        for key in ("attempts", "rejections", "opens", "ready_ms", "join_ms"):
+            self.assertIsNone(missing[key])
+
+    def test_thrown_join_uses_partial_timing_and_preserves_original_error(self):
+        for timing in ({"joinMs": 800, "opens": [{"status": "ready", "elapsedMs": 100}]},
+                       EOFError("lost probe")):
+            with self.subTest(timing=timing), \
+                    patch("e2e_chrome_meeting.create_page_session", return_value="tab1"), \
+                    patch("e2e_chrome_meeting.wait_meeting_ready"), \
+                    patch("e2e_chrome_meeting.eval_await", side_effect=[RuntimeError("join threw"), timing]), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                with self.assertRaisesRegex(RuntimeError, "join threw"):
+                    verify_netem_call(None, 1234, "private-code", "https://private-endpoint")
+                result = self.parse(out.getvalue())
+                self.assertFalse(result["joined"])
+                self.assertEqual(result["ready_ms"], 100 if isinstance(timing, dict) else None)
+                self.assertEqual(result["join_ms"], 800 if isinstance(timing, dict) else None)
+
+
 class NetemMeasurementsTest(unittest.TestCase):
     def test_media_bitrate_uses_encrypted_payloads_inside_the_live_sample(self):
         tx, rx = probes()
@@ -36,6 +204,35 @@ class NetemMeasurementsTest(unittest.TestCase):
         result = netem_measurements(tx, rx, 0, 5000)
         self.assertEqual(result["video"]["published_payload_kbps"], 160.0)
         self.assertEqual(result["audio"]["published_payload_kbps"], 40.0)
+        self.assertNotIn("decoded_resolutions", result["video"])
+        self.assertNotIn("keyframe_payload_max_bytes", result["video"])
+
+    def test_live_decoder_sizes_and_sender_keyframes_are_directional(self):
+        left, right = [dict(**tx, **rx) for tx, rx in (probes(), probes())]
+        for side, width, height in ((left, 640, 360), (right, 1280, 720)):
+            side["videoResolutions"] = [
+                (width, height, t) for _, t in side["decoded"]["video"]
+            ] + [(320, 180, -10), (320, 180, 5010)]
+            side["sizes"] = {"audio": [], "video": [], "keyframe": []}
+        left["videoResolutions"][0] = (720, 1280, 0)
+        right["sizes"]["keyframe"] = [(9000, -1), (8000, 0), (1000, 500), (9500, 5100)]
+        right["sizes"]["video"] = right["sizes"]["keyframe"] + [(8700, 0)]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            report_netem_call(["left", "right"], [left, right], 0, 5000, 5)
+        result = json.loads(out.getvalue().split(" ", 1)[1])
+        self.assertEqual(result["left"]["video"]["decoded_resolutions"], {"720x1280": 1, "640x360": 99})
+        self.assertEqual(result["right"]["video"]["decoded_resolutions"], {"1280x720": 100})
+        self.assertEqual(result["left"]["video"]["keyframe_payload_max_bytes"], 8000)
+        self.assertIsNone(result["right"]["video"]["keyframe_payload_max_bytes"])
+
+    def test_camera_publication_gap_includes_sample_edges_and_ignores_drain(self):
+        for first, last, gap in ((0, 8, 450), (25, 40, 850), (90, 99, 550)):
+            with self.subTest(first=first, last=last):
+                tx, rx = probes()
+                for events in (tx["sent"], rx["received"], rx["decoded"]):
+                    del events["video"][first:last + 1]
+                tx["sent"]["video"].extend([(-1, -1000), (100, 5900)])
+                self.assertEqual(netem_measurements(tx, rx, 0, 5000)["video"]["publish_gap_max_ms"], gap)
 
     def test_suspended_context_keeps_decodes_but_never_invents_playout(self):
         tx, rx = probes()
@@ -143,9 +340,22 @@ class NetemMeasurementsTest(unittest.TestCase):
         result = netem_measurements(tx, rx, 0, 5000)["video"]
         self.assertEqual(result["max_consecutive_missed"], 19)
         self.assertEqual(result["decode_gap_max_ms"], 1000)
+        self.assertEqual(result["decode_gap_activity"], {
+            "start_ms": 1000, "end_ms": 2000,
+            "published": 19, "received": 19, "decoded": 0,
+        })
         self.assertEqual(result["decode_stalls_200ms"], 3)  # 200, 1000, 300
         self.assertEqual(result["decode_stalls_1s"], 1)
         self.assertEqual(result["matched_decode_pct"], 72.0)
+
+    def test_draw_gap_activity_uses_relative_offsets_and_excludes_drain(self):
+        tx, rx = probes()
+        rx["output"]["video"] = [(40, 2000), (60, 3000), (80, 4010)]
+        result = netem_measurements(tx, rx, 1000, 4000)["video"]["output"]
+        self.assertEqual(result["draw_gap_activity"], {
+            "start_ms": 0, "end_ms": 1000,
+            "published": 19, "received": 19, "decoded": 19,
+        })
 
     def test_duplicate_and_noncausal_outputs_in_the_drain_are_rejected(self):
         for pts, at in ((99, 5400), (99, 4600)):

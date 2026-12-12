@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include "picoquic.h"
 #include "picoquic_internal.h"
-#include "picoquic_bbr.h"
+#include "picoquic_bbr1.h"
 #include "picoquic_cubic.h"
 #include "picoquic_newreno.h"
 
@@ -23,6 +23,9 @@ typedef struct {
     picoquic_quic_t *quic;
     int fd;
     struct sockaddr_storage local;
+    struct sockaddr_storage destination;
+    uint8_t outgoing[PICOQUIC_MAX_PACKET_SIZE];
+    size_t retry_len;
     uint64_t clock, last_tick, next_id;
     lc_emit emit;
     void *ctx;
@@ -206,16 +209,16 @@ static void *start(const char *host, uint16_t port, const char *cert,
         goto fail;
     }
     const picoquic_congestion_algorithm_t *algos[] = {
-        NULL, picoquic_bbr_algorithm, picoquic_newreno_algorithm, picoquic_cubic_algorithm
+        NULL, picoquic_bbr1L_algorithm, picoquic_newreno_algorithm, picoquic_cubic_algorithm
     };
     if (cc < 0 || cc > 3) {
         snprintf(err, cap, "unsupported picoquic congestion control");
         goto fail;
     }
-    // The pinned BBR parser reads Q as a fraction of one second of pacing
-    // credit. A 4 ms quantum covers timer jitter across 1 ms host polls.
+    // BBR1L retains picoquic's ECN and sustained loss responses. Q limits
+    // accumulated pacing credit to 8 ms, subject to the MTU and 64 KiB caps.
     if (cc) picoquic_set_default_congestion_algorithm_ex(
-        s->quic, algos[cc], cc == 1 ? "Q0.004:" : NULL);
+        s->quic, algos[cc], cc == 1 ? "Q0.008:" : NULL);
     picoquic_set_accept_0rtt(s->quic, 0);
     picoquic_set_alpn_select_fn_v2(s->quic, select_alpn);
     picoquic_set_default_idle_timeout(s->quic, 60000);
@@ -232,10 +235,23 @@ fail:
     return NULL;
 }
 
+// A full local socket blocks all peers. Address-specific errors, on the
+// other hand, must not block unrelated connections on this listener.
+static int socket_blocked(listener *s, size_t n)
+{
+    socklen_t len = s->destination.ss_family == AF_INET ?
+        sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+    ssize_t written;
+    do {
+        written = sendto(s->fd, s->outgoing, n, 0, (struct sockaddr *)&s->destination, len);
+    } while (written < 0 && errno == EINTR);
+    return written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS);
+}
+
 static int pump(listener *s)
 {
     uint8_t packet[65536];
-    struct sockaddr_storage from, to;
+    struct sockaddr_storage from;
     for (int i = 0; i < PACKET_BUDGET; ++i) {
         socklen_t len = sizeof(from);
         ssize_t n = recvfrom(s->fd, packet, sizeof(packet), 0, (struct sockaddr *)&from, &len);
@@ -248,20 +264,30 @@ static int pump(listener *s)
             picoquic_incoming_packet(s->quic, packet, (size_t)n, (struct sockaddr *)&from,
                                      (struct sockaddr *)&s->local, 0, 0, s->clock);
     }
+    // QUIC already assigned a packet number. Retry the same datagram once
+    // on the next poll, then leave any further recovery to the transport.
+    if (s->retry_len) {
+        size_t n = s->retry_len;
+        s->retry_len = 0;
+        if (socket_blocked(s, n)) return 0;
+    }
     for (int i = 0; i < PACKET_BUDGET; ++i) {
         int iface = 0;
         size_t n = 0;
-        int rc = picoquic_prepare_next_packet(s->quic, s->clock, packet, PICOQUIC_MAX_PACKET_SIZE,
-                                               &n, &to, &from, &iface, NULL, NULL);
+        int rc = picoquic_prepare_next_packet(s->quic, s->clock, s->outgoing, sizeof(s->outgoing),
+                                               &n, &s->destination, &from, &iface, NULL, NULL);
         // A single connection may close or fail. Keep serving other peers.
         if (rc) continue;
-        if (!n) break;
-        socklen_t len = to.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
-        ssize_t written;
-        do {
-            written = sendto(s->fd, packet, n, 0, (struct sockaddr *)&to, len);
-        } while (written < 0 && errno == EINTR);
-        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) break;
+        if (!n) {
+            // prepare_next_packet services only one due connection. An
+            // empty wakeup can be followed by a different, writable peer.
+            if (picoquic_get_next_wake_delay(s->quic, s->clock, 1) > 0) break;
+            continue;
+        }
+        if (socket_blocked(s, n)) {
+            s->retry_len = n;
+            break;
+        }
     }
     return 0;
 }

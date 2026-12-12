@@ -6,9 +6,20 @@ const MAX_FRAMES = 8;
 const MAX_BYTES = 512 * 1024;
 // The SDK stops displaying deltas after 120 ms of lateness. A decoder
 // may still need one to produce the next on-time frame in the same GOP.
+const DISPLAY_LIMIT_US = 120_000;
 const REFERENCE_LIMIT_US = 480_000;
 const REPAIR_WAIT_MS = 320;
 const REPAIR_FRAMES = 12;
+const MAX_REPAIR_WAIT_MS = 460;
+const SCHEDULED_FRAMES = 16;
+// A reordered burst can contain several pictures for a single paint.
+// Keep the reference chain, but prefer a ready successor when the older
+// picture has accumulated more than this much *additional* transit time.
+const CATCH_UP_MS = 380;
+const TRANSIT_WINDOW_MS = 4000;
+// An arriving reference can release every buffered delta in this turn,
+// before WebCodecs has a chance to drain decodeQueueSize.
+export const MAX_VIDEO_DECODE_QUEUE = SCHEDULED_FRAMES + 1;
 
 // Share one request budget per track across gap expiry, decode errors and
 // retries. An absent timestamp must not suppress a request on a new page.
@@ -25,6 +36,16 @@ function sameStream(a, b) {
 
 function sameGroup(a, b) {
   return sameStream(a, b) && a.groupId === b.groupId;
+}
+
+// Both the SDK's local clock and WebCrypto arrival stamps use performance.now().
+// Time spent authenticating and reordering consumes the original frame budget.
+function lateUs(ev, now = performance.now()) {
+  if (ev.schedule?.kind === "DropLate") {
+    return Number(ev.schedule.lateByUs) + (now - (ev.receivedAtMs ?? now)) * 1000;
+  }
+  if (ev.schedule?.presentAtUs == null) return 0;
+  return Math.max(0, now * 1000 - Number(ev.schedule.presentAtUs));
 }
 
 export class VideoFrameOrder {
@@ -46,6 +67,7 @@ export class VideoFrameOrder {
   interrupt() {
     for (const entry of this.pending) this.remove(entry);
     this.next = null;
+    this.transit = null;
   }
 
   reset() {
@@ -86,6 +108,14 @@ export class VideoFrameOrder {
     }, Math.min(ms, Math.ceil(remaining)));
   }
 
+  // Independent WebTransport streams can deliver an on-time successor
+  // while its missing reference is still recovering. An authenticated
+  // frame with a local playout deadline can start repair on the first gap.
+  // The display cutoff and the absolute reference deadline still apply.
+  scheduled(ev) {
+    return ev.sframeKid != null && ev.schedule?.kind === "RenderAt" && ev.schedule.presentAtUs != null;
+  }
+
   hold(ev) {
     const active = this.current && sameGroup(ev, this.current);
     for (const entry of this.pending) {
@@ -98,15 +128,19 @@ export class VideoFrameOrder {
       }
     }
     const now = performance.now();
-    const repairing = now < this.repairUntil;
-    const maxFrames = repairing ? REPAIR_FRAMES : MAX_FRAMES;
+    const scheduled = this.scheduled(ev);
+    const repairing = scheduled || now < this.repairUntil;
+    const maxFrames = scheduled ? SCHEDULED_FRAMES : repairing ? REPAIR_FRAMES : MAX_FRAMES;
     if (this.pending.size >= maxFrames || this.bytes + ev.payload.byteLength > MAX_BYTES) {
       this.dropped(ev, true);
       return;
     }
     // Copy only held frames so views can't retain a much larger QUIC read.
-    const late = ev.schedule?.kind === "DropLate" ? Number(ev.schedule.lateByUs) : 0;
-    const budget = Math.min(REPAIR_WAIT_MS, (REFERENCE_LIMIT_US - late) / 1000);
+    const late = lateUs(ev, now);
+    // Spend only the playout headroom still available after authentication.
+    // Never extend a late reference or reset the deadline on IDR arrival.
+    const lead = scheduled ? Math.max(0, Number(ev.schedule.presentAtUs) / 1000 - now) : 0;
+    const budget = Math.min(REPAIR_WAIT_MS + lead, MAX_REPAIR_WAIT_MS, (REFERENCE_LIMIT_US - late) / 1000);
     const entry = {
       ev: {...ev, payload: ev.payload.slice()},
       timer: null,
@@ -114,12 +148,42 @@ export class VideoFrameOrder {
     };
     this.bytes += entry.ev.payload.byteLength;
     this.pending.add(entry);
-    this.armTimer(entry, repairing ? REPAIR_WAIT_MS : active ? GAP_WAIT_MS : IDR_WAIT_MS);
+    this.armTimer(entry, repairing ? MAX_REPAIR_WAIT_MS : active ? GAP_WAIT_MS : IDR_WAIT_MS);
+  }
+
+  // Neither wall clock synchronization nor an absolute capture time is
+  // available. The minimum recent arrival minus PTS includes both clock
+  // offset and path delay. Never use PTS to extend a playout deadline.
+  observeTransit(ev) {
+    if (!this.scheduled(ev) || !Number.isFinite(ev.receivedAtMs) ||
+        !Number.isSafeInteger(Number(ev.timestampUs))) return;
+    const at = ev.receivedAtMs;
+    const offset = at - Number(ev.timestampUs) / 1000;
+    const prev = this.transit;
+    if (!prev || !sameStream(prev, ev) || at - prev.at >= TRANSIT_WINDOW_MS ||
+        offset < prev.offset || offset - prev.offset > 1000) {
+      this.transit = {track: ev.track, sframeKid: ev.sframeKid, at, offset};
+    }
+  }
+
+  superseded(ev, now) {
+    const base = this.transit;
+    if (!this.pending.size || !base || !sameStream(base, ev) || !this.scheduled(ev) ||
+        !Number.isSafeInteger(Number(ev.timestampUs)) || now - base.at >= TRANSIT_WINDOW_MS ||
+        now - Number(ev.timestampUs) / 1000 - base.offset <= CATCH_UP_MS) return false;
+    for (const {ev: next, deadline} of this.pending) {
+      if (sameGroup(ev, next) && next.objectId === ev.objectId + 1n &&
+          next.timestampUs > ev.timestampUs && Number.isSafeInteger(Number(next.timestampUs)) &&
+          now < deadline && this.scheduled(next) && lateUs(next, now) <= DISPLAY_LIMIT_US) return true;
+    }
+    return false;
   }
 
   emit(ev) {
+    const now = performance.now();
     this.next = ev.objectId + 1n;
-    this.submit(ev, ev.schedule?.kind === "DropLate");
+    this.submit(ev, ev.schedule?.kind === "DropLate" ||
+      lateUs(ev, now) > DISPLAY_LIMIT_US || this.superseded(ev, now));
   }
 
   push(ev) {
@@ -129,6 +193,15 @@ export class VideoFrameOrder {
       // the same authenticated KID and suppress exact duplicate IDRs.
       if (cur && ev.sframeKid != null && ev.sframeKid === cur.sframeKid && ev.groupId < cur.groupId) return;
       if (cur && sameGroup(ev, cur) && ev.timestampUs === cur.timestampUs && ev.payload.length === cur.length) return;
+      if (lateUs(ev) > REFERENCE_LIMIT_US) {
+        // Don't invalidate the active reference chain or a newer pending GOP.
+        for (const entry of this.pending) {
+          if (sameGroup(ev, entry.ev)) this.remove(entry);
+        }
+        this.requestKeyframe(ev);
+        return;
+      }
+      this.observeTransit(ev);
       this.lastObjectId = ev.objectId;
       for (const entry of this.pending) {
         if (!sameStream(ev, entry.ev) || ev.groupId > entry.ev.groupId ||
@@ -138,7 +211,8 @@ export class VideoFrameOrder {
           if (entry.ev.objectId > this.lastObjectId) this.lastObjectId = entry.ev.objectId;
           // The IDR arrived. Any remaining gap is now in the active GOP.
           if (!cur || !sameGroup(ev, cur)) {
-            this.armTimer(entry, performance.now() < this.repairUntil ? REPAIR_WAIT_MS : GAP_WAIT_MS);
+            const repairing = this.scheduled(entry.ev) || performance.now() < this.repairUntil;
+            this.armTimer(entry, repairing ? MAX_REPAIR_WAIT_MS : GAP_WAIT_MS);
           }
         }
       }
@@ -159,9 +233,10 @@ export class VideoFrameOrder {
       }
       // Retransmitted references may themselves arrive out of order.
       // An old duplicate must never invalidate the next expected delta.
-      if (ev.schedule?.kind === "DropLate") {
+      const late = lateUs(ev);
+      if (ev.schedule?.kind === "DropLate" || late > DISPLAY_LIMIT_US) {
         if (cur && sameGroup(ev, cur) && (this.next === null || ev.objectId < this.next)) return;
-        if (!(ev.schedule.lateByUs <= REFERENCE_LIMIT_US) ||
+        if (!(late <= REFERENCE_LIMIT_US) ||
             (ev.sframeKid == null && (!cur || !sameGroup(ev, cur)))) {
           this.dropped(ev);
           return;
@@ -170,8 +245,12 @@ export class VideoFrameOrder {
         // Keep the same byte cap and never render a late reference.
         this.repairUntil = performance.now() + 4000;
       }
-      if (!cur || ev.groupId > cur.groupId) return this.hold(ev);
+      if (!cur || ev.groupId > cur.groupId) {
+        this.observeTransit(ev);
+        return this.hold(ev);
+      }
       if (this.next === null || ev.objectId < this.next) return;
+      this.observeTransit(ev);
       if (ev.objectId > this.next) return this.hold(ev);
     }
     this.emit(ev);

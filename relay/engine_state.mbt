@@ -533,13 +533,22 @@ pub fn RelayEngine::config(self : RelayEngine) -> RelayConfig {
 }
 
 ///|
+/// Optional stream credit applies to this peer only. For example,
+/// `relay.add_peer(stream_write_watermark_bytes=32_768)` allows a transport
+/// that counts unacknowledged bytes to finish a larger object before its
+/// first ACK. This does not change peer queue or delivery time limits.
 pub fn RelayEngine::add_peer(
   self : RelayEngine,
   is_server_side~ : Bool = true,
   is_internal~ : Bool = false,
+  stream_write_watermark_bytes? : Int32,
 ) -> PeerId? {
-  match
-    self.peers.insert(PeerState::new(self.config, is_server_side, is_internal)) {
+  let config = if stream_write_watermark_bytes is Some(n) && n > 0 {
+    { ..self.config, stream_write_watermark_bytes: n, }
+  } else {
+    self.config
+  }
+  match self.peers.insert(PeerState::new(config, is_server_side, is_internal)) {
     None => None
     Some(key) => {
       if is_internal {

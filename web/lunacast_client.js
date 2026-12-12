@@ -17,6 +17,7 @@ const te = new TextEncoder();
 
 const MAX_UNI_QUEUE_SOFT = 64;
 const MAX_UNI_QUEUE_HARD = 192;
+const MAX_UNI_IN_FLIGHT = 32;
 const MAX_WS_BUFFERED_SOFT = 2 * 1024 * 1024;
 const MAX_WS_BUFFERED_HARD = 8 * 1024 * 1024;
 
@@ -404,7 +405,7 @@ export class LunaCastSession {
       if (mode === "ws") {
         await wait(this._connectWs(wsTarget));
       } else if (mode === "wt") {
-        await wait(this._connectWt(wtUrl, adminUrl, serverCertHashBytes, 8000));
+        await wait(this._connectWt(wtUrl, adminUrl, serverCertHashBytes, 8000, true));
       } else {
         try {
           await wait(this._connectWt(wtUrl, adminUrl, serverCertHashBytes, 3500));
@@ -435,7 +436,7 @@ export class LunaCastSession {
     }
   }
 
-  async _connectWt(wtUrl, adminUrl, serverCertHashBytes, readyTimeoutMs = 8000) {
+  async _connectWt(wtUrl, adminUrl, serverCertHashBytes, readyTimeoutMs = 8000, retryOpening = false) {
     if (typeof WebTransport === "undefined") {
       throw new Error("WebTransport API unavailable in this browser");
     }
@@ -451,47 +452,51 @@ export class LunaCastSession {
       }
     }
     if (this.closed) throw new Error("Session closed during certificate lookup");
-    let wt = new WebTransport(wtUrl, opts);
-    this.pendingTransport = wt;
-    try {
-      await withTimeout(wt.ready, readyTimeoutMs, "WebTransport handshake timed out", () => {
-        try { wt.close(); } catch {}
-      });
-    } catch (err) {
-      try { wt.close(); } catch {}
-      if (!this.closed && serverCertHashBytes && adminUrl) {
-        try {
-          const fresh = await fetchServerCertHash(adminUrl, 3000);
-          let same = fresh.bytes.length === serverCertHashBytes.length;
-          if (same) {
-            for (let i = 0; i < fresh.bytes.length; i++) {
-              if (fresh.bytes[i] !== serverCertHashBytes[i]) {
-                same = false;
-                break;
-              }
-            }
-          }
-          if (!same) {
-            const retryOpts = {
-              protocols: [MOQT_PROTO],
-              serverCertificateHashes: [{ algorithm: "sha-256", value: fresh.bytes }],
-            };
-            if (this.closed) throw err;
-            wt = new WebTransport(wtUrl, retryOpts);
-            this.pendingTransport = wt;
-            await withTimeout(wt.ready, readyTimeoutMs, "WebTransport handshake retry timed out", () => {
-              try { wt.close(); } catch {}
-            });
-          } else {
-            throw err;
-          }
-        } catch {
-          try { wt.close(); } catch {}
-          throw err;
-        }
-      } else {
+    const deadline = performance.now() + readyTimeoutMs;
+    const pinnedRetry = retryOpening && Boolean(opts.serverCertificateHashes);
+    const open = async (options, timeout, onTimeout = null) => {
+      const transport = new WebTransport(wtUrl, options);
+      this.pendingTransport = transport;
+      // Both promises can reject on an opening failure. The active session
+      // installs its normal close handler only after ready has resolved.
+      transport.closed?.catch(() => {});
+      try {
+        await withTimeout(transport.ready, timeout, "WebTransport handshake timed out", onTimeout);
+        return transport;
+      } catch (err) {
+        try { transport.close(); } catch {}
+        if (this.pendingTransport === transport) this.pendingTransport = null;
         throw err;
       }
+    };
+    let wt;
+    let firstTimedOut = false;
+    try {
+      // A stalled pinned handshake can consume the entire opening budget.
+      // Leave 40% for one fresh connection when there is no WSS fallback.
+      wt = pinnedRetry
+        ? await open(opts, Math.ceil(readyTimeoutMs * 0.6), () => { firstTimedOut = true; })
+        : await open(opts, readyTimeoutMs);
+    } catch (err) {
+      if (this.closed || performance.now() >= deadline) throw err;
+      // Forced WT has no WSS fallback. Allow one fresh connection under
+      // the same pin and deadline, before SETUP or any application write.
+      const transient = pinnedRetry &&
+        (firstTimedOut || err.name === "WebTransportError" || err.name === "NetworkError");
+      let rotated = false;
+      if (!firstTimedOut && serverCertHashBytes && adminUrl) {
+        const remaining = Math.floor(deadline - performance.now());
+        if (remaining <= 0) throw err;
+        const fresh = await fetchServerCertHash(adminUrl, Math.min(3000, remaining)).catch(() => null);
+        if (fresh && (fresh.bytes.length !== serverCertHashBytes.length ||
+            fresh.bytes.some((byte, i) => byte !== serverCertHashBytes[i]))) {
+          opts.serverCertificateHashes = [{algorithm: "sha-256", value: fresh.bytes}];
+          rotated = true;
+        }
+      }
+      const remaining = Math.floor(deadline - performance.now());
+      if (this.closed || remaining <= 0 || (!rotated && !transient)) throw err;
+      wt = await open(opts, remaining);
     }
     if (this.closed) throw new Error("Session closed during WebTransport handshake");
     this.pendingTransport = null;
@@ -852,8 +857,13 @@ export class LunaCastSession {
     ).catch(() => {});
   }
 
+  get mediaSendOccupancy() {
+    if (this.transportKind !== "webtransport") return 0;
+    return this.uniQueue.length ? 1 : this.uniInFlight / MAX_UNI_IN_FLIGHT;
+  }
+
   _pumpUniQueue() {
-    while (!this.closed && this.uniInFlight < 32 && this.uniQueue.length > 0) {
+    while (!this.closed && this.uniInFlight < MAX_UNI_IN_FLIGHT && this.uniQueue.length > 0) {
       const act = this.uniQueue.shift();
       this.uniInFlight += 1;
       this._execUniAction(act)
@@ -874,9 +884,18 @@ export class LunaCastSession {
       const u = await this.wt.createUnidirectionalStream(opts);
       const w = u.getWriter();
       try {
-        if (act.header && act.header.length > 0) await w.write(act.header);
-        if (act.payload && act.payload.length > 0) await w.write(act.payload);
-        else if (act.data && act.data.length > 0) await w.write(act.data);
+        // A separate tiny header write can put an otherwise single-packet
+        // media object on two packets. Bound the copy for larger pictures.
+        if (act.header?.length && act.payload?.length && act.header.length + act.payload.length <= 16 * 1024) {
+          const data = new Uint8Array(act.header.length + act.payload.length);
+          data.set(act.header);
+          data.set(act.payload, act.header.length);
+          await w.write(data);
+        } else {
+          if (act.header?.length) await w.write(act.header);
+          if (act.payload?.length) await w.write(act.payload);
+          else if (act.data?.length) await w.write(act.data);
+        }
         if (act.fin) await w.close();
       } catch {
         try { await w.abort(0); } catch {}

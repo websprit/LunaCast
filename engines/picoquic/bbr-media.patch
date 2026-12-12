@@ -1,0 +1,33 @@
+--- a/picoquic/bbr1.c
++++ b/picoquic/bbr1.c
+@@ -22,2 +22,3 @@
+ #include "picoquic_internal.h"
++#include "bbr_media.h"
+ #include <stdlib.h>
+@@ -366,2 +367,2 @@
+-    else if (bbr1_state->pacing_rate < BBR1_PACING_RATE_MEDIUM) {
++    else if (bbr1_state->pacing_rate * bbr1_state->quantum_ratio < 2 * path_x->send_mtu) {
+         bbr1_state->send_quantum = 2ull * path_x->send_mtu;
+@@ -1412,3 +1413,5 @@
+             if (ack_state->lost_packet_number >= bbr1_state->congestion_sequence &&
+-                picoquic_cc_hystart_loss_test(&bbr1_state->rtt_filter, notification, ack_state->lost_packet_number, 0.20)) {
++                lc_bbr_loss(&bbr1_state->rtt_filter.smoothed_drop_rate,
++                    &bbr1_state->rtt_filter.last_lost_packet_number, ack_state->lost_packet_number,
++                    notification == picoquic_congestion_notification_timeout && path_x->nb_retransmit > 0)) {
+                 if (bbr1_state->loss_reactions) {
+--- a/picoquic/loss_recovery.c
++++ b/picoquic/loss_recovery.c
+@@ -22,2 +22,3 @@
+ #include "picoquic_internal.h"
++#include "bbr_media.h"
+ #include "picoquic_unified_log.h"
+@@ -570,2 +571,8 @@
+-        if (delta_seq >= 3) {
++        int64_t threshold = 3;
++        if (old_p->ptype == picoquic_packet_1rtt_protected && old_p->send_path != NULL &&
++            cnx->congestion_alg != NULL &&
++            cnx->congestion_alg->congestion_algorithm_number == PICOQUIC_CC_ALGO_NUMBER_BBR1L) {
++            threshold = lc_bbr_reorder_threshold(old_p->send_path->max_reorder_gap);
++        }
++        if (delta_seq >= threshold) {
+             /* Last acknowledged packet is ways ahead. That means this packet

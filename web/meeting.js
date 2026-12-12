@@ -8,7 +8,8 @@
 import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
 import { createMeetingCleanup } from "./meeting_lifecycle.js";
 import { AudioFrameOrder } from "./audio_reorder.js";
-import { VideoFrameOrder, takeKeyframeSlot } from "./video_reorder.js";
+import { MAX_VIDEO_DECODE_QUEUE, VideoFrameOrder, takeKeyframeSlot } from "./video_reorder.js";
+import { CameraSendBudget } from "./camera_send.js";
 import { createRoomE2eeContext, E2eeEpochCoordinator, isSFrameTrack } from "./e2ee_crypto.js";
 
 const $ = (id) => document.getElementById(id);
@@ -609,6 +610,7 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
             log(`VideoDecoder (${label}, ${slot.codec}) halted after repeated decode failures: ${e.message}`);
           } else {
             log(`VideoDecoder (${label}, ${slot.codec}) error: ${e.message}; awaiting next keyframe`);
+            if (order.current) order.requestKeyframe(order.current);
           }
         }
       },
@@ -647,6 +649,17 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
   };
 
   const order = new VideoFrameOrder((ev, referenceOnly) => {
+    if (slot.decoder?.decodeQueueSize >= MAX_VIDEO_DECODE_QUEUE ||
+        slot.referenceOnly?.size >= MAX_VIDEO_DECODE_QUEUE) {
+      // Retire all pending callbacks before restarting at a fresh IDR.
+      try { slot.decoder.close(); } catch {}
+      slot.needsRebuild = true;
+      if (!ev.isKeyframe) {
+        order.interrupt();
+        order.requestKeyframe(ev);
+        return;
+      }
+    }
     if (ev.isKeyframe && (slot.needsRebuild || !slot.decoder || slot.decoder.state !== "configured")) {
       if (!configure()) {
         order.interrupt();
@@ -655,17 +668,7 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
     }
     if (slot.decoder && slot.decoder.state === "configured") {
       const timestamp = Number(ev.timestampUs);
-      if (referenceOnly) {
-        // A late delta can repair the reference chain after authentication.
-        // Don't let recovery work build a decoder backlog or reach the canvas.
-        if (slot.decoder.decodeQueueSize >= 8 || slot.referenceOnly.size >= 8) {
-          slot.needsRebuild = true;
-          order.interrupt();
-          order.requestKeyframe(ev);
-          return;
-        }
-        slot.referenceOnly.add(timestamp);
-      }
+      if (referenceOnly) slot.referenceOnly.add(timestamp);
       try {
         slot.decoder.decode(
           new EncodedVideoChunk({
@@ -679,6 +682,7 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
         try { if (slot.decoder.state !== "closed") slot.decoder.close(); } catch {}
         slot.needsRebuild = true;
         order.interrupt();
+        order.requestKeyframe(ev);
       }
     }
   }, (ev) => {
@@ -1446,6 +1450,7 @@ function openVideoEncoder(
   if (isHevc) cfg.hevc = { format: "annexb" };
   else cfg.avc = { format: "annexb" };
   enc.configure(cfg);
+  st.encoderConfig = cfg;
   return enc;
 }
 
@@ -1593,6 +1598,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
         encH: r.h,
         needsKeyframe: true,
         encodedCount: 0,
+        lastKeyframeMs: null,
         frameEncryptor: createManagedEncryptorRef(uid, "video"),
         streamState: { groupId: 1n, objectId: 0n, txChain: Promise.resolve(), closed: false },
         enc: null,
@@ -1689,7 +1695,16 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
       return { frame: rawFrame, owned: false };
     };
 
+    const sendBudget = new CameraSendBudget();
+    let lastCameraSendMs = null;
     const encodeCameraFrameAcrossLayers = (rawFrame) => {
+      const now = performance.now();
+      const scale = sendBudget.captureScale(activeSess.mediaSendOccupancy, now, lastCameraSendMs, forceCameraKeyframe);
+      if (scale === 0) return;
+      // After a long capture or transport stall the decoder may already have
+      // discarded the last GOP. Resume with a single independent picture.
+      if (lastCameraSendMs !== null && now - lastCameraSendMs > 320) forceCameraKeyframe = true;
+      lastCameraSendMs = now;
       const { frame, owned } = bakeUprightCameraFrame(rawFrame);
       try {
         const fw = frame.displayWidth || frame.codedWidth || 0;
@@ -1707,6 +1722,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
         for (const item of localVideoEncoders) {
           const targetW = isPortrait ? item.h : item.w;
           const targetH = isPortrait ? item.w : item.h;
+          const bitrate = Math.max(64_000, Math.round(item.bps * scale));
           if (item.encW !== targetW || item.encH !== targetH) {
             try {
               if (item.enc && item.enc.state !== "closed") item.enc.close();
@@ -1719,7 +1735,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
               item.alias,
               targetW,
               targetH,
-              item.bps,
+              bitrate,
               24,
               item.name,
               false,
@@ -1738,10 +1754,15 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
             item.enc.state === "configured" &&
             item.enc.encodeQueueSize <= MAX_ENCODER_QUEUE
           ) {
-            // At 24 fps a lost reference costs at most half a second of
-            // encoded camera frames before another independent picture.
+            const cfg = item.streamState.encoderConfig;
+            if (cfg.bitrate !== bitrate) {
+              item.enc.configure({ ...cfg, bitrate });
+              cfg.bitrate = bitrate;
+            }
             // Count from the last forced refresh to avoid adjacent IDRs.
-            const kf = item.needsKeyframe || item.encodedCount >= 12;
+            const kf = item.needsKeyframe ||
+              sendBudget.keyframeDue(item.encodedCount, item.lastKeyframeMs, now);
+            if (kf) item.lastKeyframeMs = now;
             item.needsKeyframe = false;
             item.encodedCount = kf ? 1 : item.encodedCount + 1;
             item.enc.encode(frame, { keyFrame: kf });
@@ -2536,7 +2557,10 @@ async function joinMeeting(overrides = {}) {
     newSess = new LunaCastSession({
       wasmUrl: "./lunacast_wasm.wasm",
       authJwt: jwt,
-      targetBufferMs: 60,
+      // Allow successive QUIC loss recovery rounds relative to the audio
+      // driving the shared clock. This is the SDK's scheduling margin.
+      // The live decoder still draws available pictures immediately.
+      targetBufferMs: mode === "ws" ? 60 : 240,
       onClose: (reason) => {
         if (session === newSess) {
           const expectedAfterLeave = sessionEpoch + 1;
@@ -2744,7 +2768,7 @@ async function joinMeeting(overrides = {}) {
               return;
             }
             const wireCopy = new Uint8Array(ev.payload);
-            const evMeta = { ...ev, payload: wireCopy };
+            const evMeta = { ...ev, payload: wireCopy, receivedAtMs: performance.now() };
             holder[chainKey] = holder[chainKey]
               .then(async () => {
                 if (session !== newSess || activeE2eeCtx !== e2eeNow) return;

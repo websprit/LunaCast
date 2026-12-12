@@ -6,10 +6,28 @@ The public LunaCast server selects its QUIC implementation at startup. All four 
 
 | `--quic-engine` | Version used | Default CC | `--quic-cc=bbr` | `--quic-cc=newreno` |
 | --- | --- | --- | --- | --- |
-| `moonquic` | websprit fork `46d343e` | NewReno | Fork BBR | Yes |
+| `moonquic` | websprit fork `56f97a5` | NewReno | Fork BBR | Yes |
 | `msquic` | Microsoft 2.5.14 | Cubic | Preview BBR | Rejected |
 | `quiche` | Cloudflare 0.30.1 | Cubic | BBRv2 gcongestion | Reno |
-| `picoquic` | private-octopus `d99fc523` | NewReno | picoquic BBR | Yes |
+| `picoquic` | private-octopus `d99fc523` + [media patch](../engines/picoquic/bbr-media.patch) | NewReno | BBR1L | Yes |
+
+### MoonQUIC single-worker acceleration
+
+[The MoonQUIC fork](https://github.com/websprit/moonquic/pull/1) tracks unacknowledged bytes and queued work per stream to skip idle polling. On Linux the driver submits up to 16 UDP packets already released by the pacer. It flushes partial batches immediately and retries only the unsent suffix. Proxy returns and platforms without batch support retain individual sends.
+
+With OpenSSL 3 development headers at build time and `libcrypto.so.3` available at runtime, the Linux server uses EVP for negotiated 1-RTT ChaCha20-Poly1305 and header protection by default. Each direction and key phase has its own contexts. TLS negotiation, key derivation, congestion control and SFrame are unchanged. Missing support or setting `LUNACAST_DISABLE_NATIVE_CRYPTO=1` before startup selects the MoonBit implementation. Authentication failures discard the packet.
+
+In a two-way call Chrome may send only acknowledgements for incoming media after losing uplink packets. When a gap occurs within the last 32 packet numbers, MoonQUIC can report fresh receive ranges on an existing packet carrying a single STREAM or DATAGRAM frame. Each eligible new high is reported at most once, within the packet size and acknowledgement delay limits. This adds no standalone packets and leaves ordinary ACK scheduling unchanged.
+
+On direct Linux sockets with batch sends, MoonQUIC BBR polls up to two ready packets per established connection per turn. Each packet still checks pacing and congestion credit. Handshakes use bounded probes for missing fragments and repeated requests. See [handshake and fan-out results](./benchmarks/quic-tail-20261212.md).
+
+### BBR recovery and pacing
+
+Rebuild the optional plugins and server together to use these settings. Engine defaults are unchanged. We use MoonQUIC BBR as the reference under loss and MsQuic BBR as the high-concurrency reference.
+
+- **quiche** enables relaxed loss detection after a confirmed spurious loss. BBRv2 waits five rounds instead of three before declaring a bandwidth plateau in startup. The initial window, pacing gains and loss exit stay unchanged. The configuration uses the pinned crate's `internal` feature, so rerun the reordering test when upgrading.
+- **picoquic** maps explicit BBR to BBR1L. The build patches an export of the pinned source. Pacing credit targets 8 ms within MTU and 64 KiB bounds. Confirmed reordering can raise the 1-RTT loss threshold from 3 to at most 32 packets. Time-based detection remains active. The loss filter smooths over 32 packets and retains the 20% threshold and repeated-timeout response. The UDP adapter does not signal ECN.
+- Only public picoquic BBR peers get a 32 KiB stream write watermark, allowing a 25,000-byte frame to finish before the first ACK. Other peers keep the configured watermark (20 KiB by default). Queue budgets and deadlines are unchanged. The picoquic pump also checks other due connections after an empty wakeup and retries a locally blocked UDP datagram once on the next poll.
 
 ## Build and select
 
@@ -45,4 +63,5 @@ Helm exposes `server.quicEngine`, `server.quicCC`, `server.workers` and `server.
 - The adapters use different flow-control windows, ACK policies and pacing implementations. MsQuic uses send completion with buffering disabled, picoquic reads send queues and ACK ranges, and quiche reports bytes waiting to enter the library. A zero queue reading alone cannot confirm delivery. The high-throughput MoonQUIC preset does not override plugin transport parameters.
 - Test the adapter with `LUNACAST_TEST_QUIC_PLUGINS=1 moon test --target native driver/engine_test.mbt` in the validation image. On Linux run `cc -I ~/.moon/include engines/bridge_test.c ~/.moon/lib/runtime/runtime.c -ldl -lm -o /tmp/lc-bridge-test && /tmp/lc-bridge-test` to exercise overflow isolation. The Rust adapter also supports `cargo test --release --locked --manifest-path engines/quiche/Cargo.toml`.
 - Run `moon run scripts/compare_quic_engines.mbtx -- /tmp/new-results` from the validation image in an isolated Pod. Choose a new output directory. The runner keeps all 72 per-cell JSON files and exits unsuccessfully if any cell misses full delivery. To isolate one cell, set `NETEM_ENGINE`, `NETEM_SERVER_CC` and the client `NETEM_CC` separately for `scripts/bench_netem_matrix.sh`.
+- Append `--loss` after the output directory for [36 sustained loss trials](./benchmarks/quic-loss-20261212.md) with BBR, SFrame and 500 frames. The independent client counts scheduled delays of at least one second even for partial delivery. Select the matching Chrome profile and pass `--netem-seed` to repeat a particular seed.
 - From the host, build the release server, UDP proxy and web SDK. Run `python3 scripts/bench_chrome_k8s.py --namespace YOUR_LOCAL_NAMESPACE --image lunacast:validation-all --quic-engine=quiche --quic-cc=bbr --profile=loss5_rtt60_reord2 --sample-seconds=10 --require-output` for each engine with Google Chrome and the local OrbStack context.

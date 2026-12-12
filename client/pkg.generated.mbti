@@ -57,6 +57,7 @@ pub async fn MoqtClient::connect(MoqtClientConfig) -> Self
 pub fn MoqtClient::fetch_finished_count(Self) -> Int32
 pub fn MoqtClient::finish_subgroup_stream(Self, UInt64) -> Bool
 pub fn MoqtClient::goaway_uri(Self) -> String?
+pub fn MoqtClient::initial_restarts(Self) -> Int32
 pub fn MoqtClient::is_closed(Self) -> Bool
 pub fn MoqtClient::is_established(Self) -> Bool
 pub fn MoqtClient::last_ok_largest(Self) -> @wire.Location?

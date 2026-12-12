@@ -90,8 +90,12 @@ pub fn parse_trusted_certs(raw : BytesView) -> Array[Bytes] raise {
 ///|
 pub struct MoqtClient {
   priv server_addr : @socket.Addr
-  priv quic : @conn.Client
-  priv activity : @driver.ClientActivity
+  priv mut quic : @conn.Client
+  priv mut activity : @driver.ClientActivity
+  priv new_transport : () -> @conn.Client raise
+  priv mut initial_started_us : Int64
+  priv mut initial_restarts : Int32
+  priv mut control_probe : ControlProbe?
   priv mut pto_events_total : Int64
   priv moqt : @session.MoqtSession
   priv mut udp : @socket.UdpClient
@@ -161,19 +165,6 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
     streams_uni: 128UL,
     max_datagram_frame_size: 1200UL,
   }
-  let scid = @driver.crypto_rand(8)
-  let dcid = @driver.crypto_rand(8)
-  let params = @conn.Limits::new(
-    idle_timeout=30_000UL,
-    data=quic_cfg.initial_max_data,
-    stream_data_bidi_local=quic_cfg.initial_max_stream_data,
-    stream_data_bidi_remote=quic_cfg.initial_max_stream_data,
-    stream_data_uni=quic_cfg.initial_max_stream_data,
-    streams_bidi=quic_cfg.streams_bidi,
-    streams_uni=quic_cfg.streams_uni,
-    datagram_frame=quic_cfg.max_datagram_frame_size,
-  ).params()
-  params.push({ kind: @conn.Kind::InitialScid, value: scid, })
   let tls_cli = @driver.build_tls_client(
     cfg.trusted_cert_ders[:],
     alpn=["moqt-23"],
@@ -195,22 +186,43 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
     }
   }
   let clock = @driver.MonotonicClock::start()
-  let quic = @conn.Client::new(
-    tls_cli,
-    sni,
-    @conn.encode(params[:]),
-    @driver.system_rand,
-    dcid,
-    scid,
-    @async.now() / 1000L,
-    cfg=quic_cfg,
-    congestion=cfg.quic_cc.to_moonquic(),
-  )
+  let congestion = cfg.quic_cc.to_moonquic()
+  let new_transport = () => {
+    let scid = @driver.crypto_rand(8)
+    let dcid = @driver.crypto_rand(8)
+    let params = @conn.Limits::new(
+      idle_timeout=30_000UL,
+      data=quic_cfg.initial_max_data,
+      stream_data_bidi_local=quic_cfg.initial_max_stream_data,
+      stream_data_bidi_remote=quic_cfg.initial_max_stream_data,
+      stream_data_uni=quic_cfg.initial_max_stream_data,
+      streams_bidi=quic_cfg.streams_bidi,
+      streams_uni=quic_cfg.streams_uni,
+      datagram_frame=quic_cfg.max_datagram_frame_size,
+    ).params()
+    params.push({ kind: @conn.Kind::InitialScid, value: scid, })
+    @conn.Client::new(
+      tls_cli,
+      sni,
+      @conn.encode(params[:]),
+      @driver.system_rand,
+      dcid,
+      scid,
+      @async.now() / 1000L,
+      cfg=quic_cfg,
+      congestion~,
+    )
+  }
+  let quic = new_transport()
   let udp = @socket.UdpClient(server_addr)
   {
     server_addr,
     quic,
     activity: @driver.ClientActivity::new(quic),
+    new_transport,
+    initial_started_us: -1L,
+    initial_restarts: 0,
+    control_probe: None,
     pto_events_total: 0L,
     moqt: @session.MoqtSession::new(
       Client,
@@ -478,6 +490,7 @@ pub fn MoqtClient::publish_track_with_props(
   )
   self.flush_moqt()
   if ok {
+    self.watch_control(bsid, self.clock.now_us())
     Some(bsid)
   } else {
     None
@@ -507,6 +520,7 @@ pub fn MoqtClient::subscribe_track_with_params(
   )
   self.flush_moqt()
   if ok {
+    self.watch_control(bsid, self.clock.now_us())
     Some(bsid)
   } else {
     None
@@ -696,6 +710,11 @@ pub async fn MoqtClient::pump_once(
   }
   let us0 = self.clock.now_us()
   self.tick_transport(us0)
+  if !self.setup_sent {
+    self.recover_initial(us0)
+  } else if self.control_probe is Some(_) {
+    self.probe_control(us0)
+  }
 
   if self.quic.is_connected() && !self.setup_sent {
     self.setup_sent = true
@@ -719,6 +738,7 @@ pub async fn MoqtClient::pump_once(
       let csid = self.quic.open_uni()
       self.ctrl_sid = Some(csid)
       self.quic.write(csid, sb, fin=false)
+      self.watch_control(csid, us0)
     }
   }
 
@@ -765,6 +785,7 @@ pub async fn MoqtClient::pump_once(
           self.moqt.on_datagram(dg[:], ch => ignore(self.ingest_chunk(0UL, ch)))
         }
       @conn.Event::Reset(sid, code) => {
+        self.finish_control(sid)
         self.release_partial_rx(sid)
         self.moqt.on_stream_reset(sid, code~)
       }
@@ -783,6 +804,7 @@ pub async fn MoqtClient::pump_once(
   for mev in self.moqt.take_events() {
     match mev {
       @session.SetupComplete(peer_opts) => {
+        self.control_probe = None
         self.established = true
         self.moqt_setup_us = self.clock.now_us()
         for kv in peer_opts {
@@ -831,7 +853,8 @@ pub async fn MoqtClient::pump_once(
             self.quic.write(usid, fbuf.to_bytes(), fin=true)
           }
         }
-      @session.ResponseReceived(msg~, ..) =>
+      @session.ResponseReceived(stream_id~, msg~) => {
+        self.finish_control(stream_id)
         match msg {
           @wire.ControlMsg::SubscribeOk(track_properties~, ..) => {
             self.sub_ok_count += 1
@@ -852,6 +875,7 @@ pub async fn MoqtClient::pump_once(
             self.last_req_error = Some(error_code)
           _ => ()
         }
+      }
       @session.StreamMessage(msg~, ..) =>
         match msg {
           @wire.ControlMsg::Namespace(suffix~, ..) =>
@@ -888,12 +912,19 @@ pub async fn MoqtClient::pump_once(
 }
 
 ///|
+/// Bound both pump work and elapsed time. The 1.6 s default accommodates
+/// two initial PTOs. A fresh connection never renews this caller's budget.
 pub async fn MoqtClient::wait_established(
   self : MoqtClient,
-  max_steps~ : Int32 = 80,
+  max_steps~ : Int32 = 200,
 ) -> Bool {
+  let deadline = self.clock.now_us() + max_steps.to_int64() * 8_000L
   for i = 0; i < max_steps && !self.is_established() && !self.closed; i = i + 1 {
-    self.pump_once(wait_ms=8)
+    let wait_ms = recv_wait_ms(8, Some(deadline), self.clock.now_us())
+    if wait_ms == 0 {
+      break
+    }
+    self.pump_once(wait_ms~)
   }
   self.is_established()
 }

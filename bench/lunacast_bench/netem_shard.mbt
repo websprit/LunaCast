@@ -269,6 +269,7 @@ async fn NetemShard::subscribe(
     report_times("rx", self.part, i, row)
   })
   let retries = Ref(0)
+  let initial_restarts = Ref(0)
   let mut ready = 0
   let connecting = @async.Semaphore(2)
   // Also bound orphan receivers if the publisher process dies.
@@ -279,7 +280,13 @@ async fn NetemShard::subscribe(
           let peer = {
             connecting.acquire()
             defer connecting.release()
-            let client = connect_subscriber(server, cert, retries, quic_cc=cc)
+            let client = connect_subscriber(
+              server,
+              cert,
+              retries,
+              initial_restarts,
+              quic_cc=cc,
+            )
             let mut accepted = false
             defer (if !accepted { client.close() })
             // A sibling worker can observe a PUBLISH announcement slightly

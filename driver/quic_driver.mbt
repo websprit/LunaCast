@@ -497,6 +497,7 @@ pub fn[A] build_quic_endpoint(
     tls_srv,
     congestion=congestion.to_moonquic(),
     rand~,
+    app_cipher=prepare_packet_cipher,
     cid=() => cid_gen.generate(rand),
     address?,
   )
@@ -548,7 +549,7 @@ pub fn[A] earliest_paced_us(
 ) -> Int64? {
   let mut best : Int64? = None
   for _, sess in endpoint.conns {
-    if sess.sender.paced_at(now_us) is Some(at) {
+    if sess.sender.send_wakeup_at(now_us) is Some(at) {
       match best {
         None => best = Some(at)
         Some(prev) => if at < prev { best = Some(at) }
@@ -557,9 +558,6 @@ pub fn[A] earliest_paced_us(
   }
   best
 }
-
-///|
-/// Drain pending outgoing QUIC packets from `endpoint` to `udp_srv` with error counting.
 
 ///|
 async fn send_udp_packet(
@@ -590,18 +588,25 @@ async fn send_udp_packet(
 }
 
 ///|
+/// Drain immediately available packets. Only direct sockets use sendmmsg.
 async fn drain_endpoint_out(
   endpoint : @conn.Endpoint[@socket.Addr],
   udp_srv : @socket.UdpServer,
   clock : MonotonicClock,
+  batch? : UdpBatch,
   max_burst~ : Int32 = 64,
   proxy_return_addr? : @socket.Addr,
   proxy_auth_key~ : BytesView = b""[:],
   stats? : DriverStats,
 ) -> Int32 {
   let mut sent = 0
-  while sent < max_burst {
-    let next = endpoint.poll_out(clock.now_us()) catch {
+  let mut pending = 0
+  while sent < max_burst && !@async.is_being_cancelled() {
+    let pair = endpoint.congestion is Bbr &&
+      batch is Some(io) &&
+      io.enabled &&
+      proxy_return_addr is None
+    let next = endpoint.poll_out(clock.now_us(), pair~) catch {
       _ => {
         if stats is Some(st) {
           st.poll_out_errors += 1UL
@@ -611,16 +616,29 @@ async fn drain_endpoint_out(
     }
     match next {
       Some((pkt, to)) => {
-        send_udp_packet(
-          udp_srv, pkt, to, proxy_return_addr, proxy_auth_key, stats,
-        )
-        if stats is Some(st) {
-          st.packets_out += 1UL
+        if batch is Some(io) && io.enabled && proxy_return_addr is None {
+          io.packets[pending] = pkt
+          io.peers[pending] = to
+          pending += 1
+          if pending == io.packets.length() {
+            io.flush(udp_srv, pending, stats)
+            pending = 0
+          }
+        } else {
+          send_udp_packet(
+            udp_srv, pkt, to, proxy_return_addr, proxy_auth_key, stats,
+          )
+          if stats is Some(st) {
+            st.packets_out += 1UL
+          }
         }
         sent += 1
       }
       None => break
     }
+  }
+  if pending > 0 && batch is Some(io) {
+    io.flush(udp_srv, pending, stats)
   }
   sent
 }
@@ -662,7 +680,13 @@ pub async fn run_quic_udp_server(
     }
   }
   defer close_srv()
-  on_socket_bound(udp_server_raw_fd(udp_srv), udp_srv.addr)
+  let fd = udp_server_raw_fd(udp_srv)
+  let batch = if ffi_udp_prepare(fd) && cfg.proxy_return_addr is None {
+    Some(UdpBatch::new(fd, udp_srv.addr))
+  } else {
+    None
+  }
+  on_socket_bound(fd, udp_srv.addr)
   on_ready(udp_srv.addr)
 
   let clock = MonotonicClock::start()
@@ -751,6 +775,7 @@ pub async fn run_quic_udp_server(
                   endpoint,
                   udp_srv,
                   clock,
+                  batch?,
                   max_burst=64,
                   proxy_return_addr?=cfg.proxy_return_addr,
                   proxy_auth_key=auth_key,
@@ -854,7 +879,7 @@ pub async fn run_quic_udp_server(
       // Hot path UDP receive loop (64 KiB reusable buffer; never runs O(N) on_drain per packet)
       let rbuf = FixedArray::make(65536, b'\x00')
       while !should_stop() && !@async.is_being_cancelled() {
-        let (n, from) = udp_srv.recvfrom(rbuf) catch {
+        let (n, from) = recv_udp_packet(udp_srv, rbuf, batch) catch {
           _ =>
             if should_stop() || srv_closed || @async.is_being_cancelled() {
               break

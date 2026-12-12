@@ -1,4 +1,31 @@
 ///|
+test "one subscriber can finish a fragmented object without relaxing another's watermark" {
+  let relay = @relay.RelayEngine::new()
+  let publisher = relay.add_peer().unwrap()
+  let wider = relay.add_peer(stream_write_watermark_bytes=32_768).unwrap()
+  let normal = relay.add_peer().unwrap()
+  let track = mk_track([b"live"], b"video")
+  assert_true(relay.register_publisher(publisher, track, 0UL) is Some(_))
+  for peer in [wider, normal] {
+    assert_true(relay.subscribe(peer, 0UL, track) is Ok(..))
+  }
+  let first = mk_chunk(0UL, 1UL, 0UL, 0UL, b"", make_payload(20_480, b'a'))
+  let head = { ..first, payload_len: 25_000, }
+  let tail = { ..head, offset: 20_480, data: make_payload(4520, b'b')[:], }
+  ignore(relay.on_object_chunk(publisher, head, 10UL))
+  for peer in [wider, normal] {
+    assert_true(relay.poll_peer_next(peer, 10UL) is SendSubgroupObject(..))
+  }
+  ignore(relay.on_object_chunk(publisher, tail, 11UL))
+  assert_true(relay.poll_peer_next(normal, 11UL) is Idle)
+  guard relay.poll_peer_next(wider, 11UL) is SendSubgroupObject(payload~, ..) else {
+    fail("a 25 KB object should fit in the larger stream window")
+  }
+  assert_eq(payload.length(), 4520)
+  assert_eq(relay.config().stream_write_watermark_bytes, 20_480)
+}
+
+///|
 fn large_video_route(timeout_ms~ : UInt64 = 0UL) -> @relay.SubRoute {
   let tid : @relay.TrackId = { key: { idx: 0, gen: 1U, }, }
   {

@@ -222,6 +222,23 @@ async fn run_rss_clients(
 }
 
 ///|
+/// Count only authenticated, unique deliveries. An undelivered object has
+/// no latency sample and is accounted for separately by expected - received.
+fn scheduled_tail(samples : Array[Double]) -> (Double, Int32) {
+  let mut peak = 0.0
+  let mut slow = 0
+  for ms in samples {
+    if ms > peak {
+      peak = ms
+    }
+    if ms >= 1000.0 {
+      slow += 1
+    }
+  }
+  (peak, slow)
+}
+
+///|
 fn percentile_ms(samples : Array[Double], pct : Int32) -> Double {
   if samples.is_empty() {
     return 0.0
@@ -239,6 +256,7 @@ async fn connect_subscriber(
   ep : String,
   cert : Bytes,
   retries : Ref[Int32],
+  initial_restarts : Ref[Int32],
   quic_cc~ : String,
 ) -> @testkit.MoqtNetClient {
   for attempt in 0..<2 {
@@ -257,6 +275,7 @@ async fn connect_subscriber(
       fail("subscriber QUIC congestion does not match NETEM_CC=\{quic_cc}")
     }
     connected = peer.wait_established(max_steps=600)
+    initial_restarts.val += peer.initial_restarts()
     if connected {
       return peer
     }
@@ -358,7 +377,9 @@ async fn run_netem_cell(
   )
   defer pub_cli.close()
   if !pub_cli.wait_established(max_steps=400) {
-    abort("netem publisher failed handshake")
+    fail(
+      "netem publisher failed handshake after \{pub_cli.initial_restarts()} Initial restarts",
+    )
   }
   let actual_cc = pub_cli.quic_cc()
   guard actual_cc == quic_cc else {
@@ -366,8 +387,16 @@ async fn run_netem_cell(
       "publisher QUIC congestion \{actual_cc} does not match NETEM_CC=\{quic_cc}",
     )
   }
-  ignore(pub_cli.publish_track(track, 0UL))
+  guard pub_cli.publish_track(track, 0UL) else {
+    fail("publisher request failed")
+  }
   for _i = 0; _i < 120 && pub_cli.pub_ok_count() == 0; _i = _i + 1 {
+    guard pub_cli.is_established() else {
+      fail("publisher closed before confirmation")
+    }
+    if pub_cli.last_req_error() is Some(code) {
+      fail("publisher rejected with code \{code}")
+    }
     pub_cli.pump_once(wait_ms=10)
   }
 
@@ -388,6 +417,7 @@ async fn run_netem_cell(
   let mut auth_errs = 0
   let mut closed_early = 0
   let setup_retries = Ref(0)
+  let initial_restarts = Ref(pub_cli.initial_restarts())
   let expected_rx = num_subs * num_frames
   let sub_t0 = @bench.monotonic_clock_start()
   let mut t_send_start = sub_t0
@@ -407,6 +437,7 @@ async fn run_netem_cell(
             server_ep,
             cert_der,
             setup_retries,
+            initial_restarts,
             quic_cc~,
           )
           let mut accepted = false
@@ -424,6 +455,12 @@ async fn run_netem_cell(
           for _ in 0..<600 {
             if peer.sub_ok_count() > 0 {
               break
+            }
+            guard peer.is_established() else {
+              fail("subscriber \{i} closed before confirmation")
+            }
+            if peer.last_req_error() is Some(code) {
+              fail("subscriber \{i} rejected with code \{code}")
             }
             peer.pump_once(wait_ms=8)
           }
@@ -548,6 +585,9 @@ async fn run_netem_cell(
     }
   })
   let total_elapsed_ms = @bench.monotonic_clock_end(sub_t0) / 1000.0
+  // Exclude subscription setup while retaining publisher backpressure
+  // and the receive tail in the aggregate media goodput denominator.
+  let media_elapsed_ms = @bench.monotonic_clock_end(t_send_start) / 1000.0
   let delivery_pct = if expected_rx > 0 {
     total_rx.to_double() * 100.0 / expected_rx.to_double()
   } else {
@@ -567,11 +607,12 @@ async fn run_netem_cell(
   let e2e_p95 = percentile_ms(e2e_samples, 95)
   let e2e_p99 = percentile_ms(e2e_samples, 99)
   let scheduled_p99 = percentile_ms(scheduled_samples, 99)
+  let (scheduled_max, scheduled_slow) = scheduled_tail(scheduled_samples)
   let transport = feedback.summary(pub_cli)
 
   let sf_str = if sframe_on { "true" } else { "false" }
   @stdio.stdout.write(
-    "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"setup_retries\":\{setup_retries.val},\"closed_early\":\{closed_early},\"publish_ms\":\{publish_ms},\"blocked_ms\":\{blocked_ms},\"offered_mbps\":\{offered_mbps},\"delivery_timeout_ms\":\{deadline_ms},\"quic_cc\":\"\{actual_cc}\",\"window_mode\":\"\{window}\",\"scheduled_p99_ms\":\{scheduled_p99},\"transport\":\{transport.stringify()},\"elapsed_ms\":\{total_elapsed_ms}}\n",
+    "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"setup_retries\":\{setup_retries.val},\"initial_restarts\":\{initial_restarts.val},\"closed_early\":\{closed_early},\"publish_ms\":\{publish_ms},\"blocked_ms\":\{blocked_ms},\"offered_mbps\":\{offered_mbps},\"delivery_timeout_ms\":\{deadline_ms},\"quic_cc\":\"\{actual_cc}\",\"window_mode\":\"\{window}\",\"scheduled_p99_ms\":\{scheduled_p99},\"scheduled_max_ms\":\{scheduled_max},\"scheduled_over_1s\":\{scheduled_slow},\"media_elapsed_ms\":\{media_elapsed_ms},\"transport\":\{transport.stringify()},\"elapsed_ms\":\{total_elapsed_ms}}\n",
   )
 }
 

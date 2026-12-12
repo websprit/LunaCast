@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "picoquic.h"
+#include "bbr_media.h"
 
 typedef struct {
     int fd;
@@ -152,8 +153,32 @@ static int complete(client *c)
            c->stopped == 1 && c->aborted == 1 && !api->buffered(server, c->id, 3);
 }
 
+static void test_bbr_media(void)
+{
+    assert(lc_bbr_reorder_threshold(0) == 3);
+    assert(lc_bbr_reorder_threshold(2) == 3);
+    assert(lc_bbr_reorder_threshold(3) == 4);
+    assert(lc_bbr_reorder_threshold(17) == 18);
+    assert(lc_bbr_reorder_threshold(UINT64_MAX) == 32);
+    double rate = 0;
+    uint64_t last = 0;
+    // Isolated losses and duplicate indications must not collapse the window.
+    for (uint64_t packet = 20; packet <= 2000; packet += 20)
+        assert(!lc_bbr_loss(&rate, &last, packet, 0));
+    double before = rate;
+    assert(!lc_bbr_loss(&rate, &last, 2000, 0) && rate == before);
+    assert(!lc_bbr_loss(&rate, &last, 1999, 0) && rate == before);
+    // A sustained burst still signals congestion, even without ECN.
+    for (uint64_t packet = 2001; packet < 2016; packet++)
+        lc_bbr_loss(&rate, &last, packet, 0);
+    assert(lc_bbr_loss(&rate, &last, 2016, 0));
+    assert(!lc_bbr_loss(&rate, &last, UINT64_MAX - 1, 0));
+    assert(lc_bbr_loss(&rate, &last, UINT64_MAX, 1));
+}
+
 int main(void)
 {
+    test_bbr_media();
     api = lc_quic_plugin();
     assert(api->abi == 1 && !strcmp(api->name, "picoquic"));
     now = picoquic_current_time();

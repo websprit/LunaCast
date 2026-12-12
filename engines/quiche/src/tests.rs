@@ -39,13 +39,15 @@ struct Client {
     request: bool,
     got_dgram: bool,
     downstream: u32,
+    reorder: bool,
+    delayed: Option<(Vec<u8>, RecvInfo)>,
     stopped: bool,
     response: Vec<u8>,
     fin: bool,
 }
 
 impl Client {
-    fn new(alpn: &[u8], port: u16) -> Self {
+    fn new(alpn: &[u8], port: u16, reorder: bool) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let local = socket.local_addr().unwrap();
@@ -53,11 +55,13 @@ impl Client {
         let mut cfg = Config::new(quiche::PROTOCOL_VERSION).unwrap();
         cfg.set_application_protos(&[alpn]).unwrap();
         cfg.verify_peer(false);
-        cfg.set_initial_max_data(8192);
+        // Leave enough credit for a gap and at least three later packets.
+        let credit = if reorder { 16_384 } else { 4096 };
+        cfg.set_initial_max_data(2 * credit);
         cfg.set_initial_max_streams_uni(2);
         cfg.set_initial_max_streams_bidi(2);
         cfg.set_initial_max_stream_data_bidi_remote(4096);
-        cfg.set_initial_max_stream_data_uni(4096);
+        cfg.set_initial_max_stream_data_uni(credit);
         cfg.set_max_send_udp_payload_size(MTU);
         cfg.enable_dgram(true, 8, 8);
         let cid = ConnectionId::from_ref(b"test-client");
@@ -68,9 +72,17 @@ impl Client {
             request: false,
             got_dgram: false,
             downstream: 0,
+            reorder,
+            delayed: None,
             stopped: false,
             response: vec![],
             fin: false,
+        }
+    }
+
+    fn flush(&mut self, buf: &mut [u8]) {
+        while let Ok((n, info)) = self.conn.send(buf) {
+            self.socket.send_to(&buf[..n], info.to).unwrap();
         }
     }
 
@@ -81,6 +93,10 @@ impl Client {
             if self.got_dgram {
                 // Force recovery without making the unreliable echo itself flaky.
                 self.downstream += 1;
+                if self.reorder && self.downstream == 1 {
+                    self.delayed = Some((buf[..n].to_vec(), RecvInfo { from, to }));
+                    continue;
+                }
                 if self.downstream.is_multiple_of(11) {
                     continue;
                 }
@@ -114,8 +130,15 @@ impl Client {
             assert_eq!(&buf[..n], b"ping");
             self.got_dgram = true;
         }
-        while let Ok((n, info)) = self.conn.send(&mut buf) {
-            self.socket.send_to(&buf[..n], info.to).unwrap();
+        self.flush(&mut buf);
+        // Report the gap to the sender before filling it. Later losses (every
+        // 11th packet) are real and must still be recovered through FIN.
+        if self.downstream >= 4 {
+            if let Some((mut bytes, info)) = self.delayed.take() {
+                self.conn.recv(&mut bytes, info).unwrap();
+                self.conn.send_ack_eliciting().unwrap();
+                self.flush(&mut buf);
+            }
         }
     }
 }
@@ -185,7 +208,10 @@ fn exercise(cc: i32) {
         0
     );
     std::fs::remove_dir_all(root).unwrap();
-    let mut clients = [Client::new(b"h3", port), Client::new(b"moqt-23", port)];
+    let mut clients = [
+        Client::new(b"h3", port, false),
+        Client::new(b"moqt-23", port, cc == 1),
+    ];
     let payload: Vec<u8> = (0..65536).map(|i| (i / 137) as u8).collect();
     let mut connected = HashMap::new();
     let mut events: Vec<Event> = vec![];
@@ -252,8 +278,14 @@ fn exercise(cc: i32) {
             .any(|alpn| alpn.as_slice() == client.conn.application_proto()));
         assert_eq!(client.response, payload);
         assert!(client.downstream >= 11);
+        assert!(client.delayed.is_none());
     }
     for &id in connected.keys() {
+        let peer = unsafe { &*server }.peers.get(&id).unwrap();
+        assert_eq!(peer.conn.gcongestion_enabled(), Some(cc == 1));
+        if cc == 1 && peer.conn.application_proto() == b"moqt-23" {
+            assert!(peer.conn.stats().spurious_lost > 0);
+        }
         assert_eq!(unsafe { (api.buffered)(server, id, 3) }, 0);
         assert!(unsafe { (api.stat)(server, id, 2) } > 0);
         assert_eq!(

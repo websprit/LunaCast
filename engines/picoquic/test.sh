@@ -12,9 +12,11 @@ for name in a b; do
         -subj /CN=localhost -addext subjectAltName=DNS:localhost \
         -keyout "$name.key" -out "$name.pem"
 done
-ptls="$src/build/_deps/picotls-build"
-cc -O2 -Wall -Wextra -Werror -I"$src/picoquic/picoquic" "$here/test.c" \
-    "$out/liblc_picoquic.so" -Wl,--start-group "$src/build/libpicoquic-core.a" \
-    "$ptls/libpicotls-core.a" "$ptls/libpicotls-openssl.a" "$ptls/libpicotls-minicrypto.a" \
-    -Wl,--end-group -lcrypto -lpthread -lm -o test
-./test
+ptls="$src/luna-build/_deps/picotls-build"
+for suite in pump_test test; do
+    cc -O2 -Wall -Wextra -Werror -I"$src/picoquic/picoquic" -I"$src/picotls/include" "$here/$suite.c" \
+        "$out/liblc_picoquic.so" -Wl,--start-group "$src/luna-build/libpicoquic-core.a" \
+        "$ptls/libpicotls-core.a" "$ptls/libpicotls-openssl.a" "$ptls/libpicotls-minicrypto.a" \
+        -Wl,--end-group -lssl -lcrypto -lpthread -lm -o "$suite"
+    "./$suite"
+done

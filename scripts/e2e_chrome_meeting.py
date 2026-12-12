@@ -40,6 +40,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -419,6 +420,17 @@ def netem_measurements(tx: dict, rx: dict, start_ms: float, end_ms: float,
                 longest = max(longest, consecutive)
             times = [start_ms, *callbacks, end_ms]
             gaps = [b - a for a, b in zip(times, times[1:])]
+            # Keep the first tied maximum. Count activity in the same live
+            # interval, excluding both boundary callbacks and the drain.
+            gap_index = gaps.index(max(gaps))
+            left, right = times[gap_index:gap_index + 2]
+            gap_activity = {
+                "start_ms": round(left - start_ms, 2),
+                "end_ms": round(right - start_ms, 2),
+                "published": sum(left < at < right for at in sent.values()),
+                "received": sum(left < at < right for at in received.values()),
+                "decoded": sum(left < at < right for _, at in rx["decoded"][kind]),
+            }
             if require_output and name != "decode":
                 # Neither callbacks for earlier publications nor draining
                 # the last publications can mask inadequate live progress.
@@ -438,6 +450,7 @@ def netem_measurements(tx: dict, rx: dict, start_ms: float, end_ms: float,
                 "max_consecutive_missed": longest,
                 f"{name}_gap_p99_ms": percentile(gaps, 99),
                 f"{name}_gap_max_ms": round(max(gaps), 2),
+                f"{name}_gap_activity": gap_activity,
                 f"{name}_stalls_200ms": sum(gap >= 200 for gap in gaps),
                 f"{name}_stalls_1s": sum(gap >= 1000 for gap in gaps),
             }
@@ -460,6 +473,18 @@ def netem_measurements(tx: dict, rx: dict, start_ms: float, end_ms: float,
             payload_bytes = sum(n for n, at in tx["sizes"][kind] if start_ms <= at <= end_ms)
             result[kind]["published_payload_kbps"] = round(payload_bytes * 8 / (end_ms - start_ms), 1)
         outputs[kind] = frames
+    # Measure camera silence at the sender, including both sample edges, even
+    # when decoding stalls. Older probes lack resolution and keyframe sizes.
+    times = [start_ms, *(at for _, at in tx["sent"]["video"] if start_ms <= at <= end_ms), end_ms]
+    result["video"]["publish_gap_max_ms"] = round(max(b - a for a, b in zip(times, times[1:])), 2)
+    if "videoResolutions" in rx:
+        result["video"]["decoded_resolutions"] = dict(Counter(
+            f"{w}x{h}" for w, h, at in rx["videoResolutions"] if start_ms <= at <= end_ms
+        ))
+    if "keyframe" in tx.get("sizes", {}):
+        result["video"]["keyframe_payload_max_bytes"] = max(
+            (n for n, at in tx["sizes"]["keyframe"] if start_ms <= at <= end_ms), default=None
+        )
     skew = []
     if outputs["audio"]:
         for pts, at in outputs["video"]:
@@ -534,6 +559,107 @@ def report_netem_call(users, probes, start_ms, end_ms, sample_seconds, failures=
     print("CHROME_NETEM_SFRAME_OK", json.dumps({**timing, **report}))
 
 
+def report_netem_handshake(uid, joined, timing):
+    """Log timings separately from the uninterrupted-call and playback checks."""
+    # Only export durations and known states. Browser errors and URLs can
+    # contain the endpoint or session material.
+    def duration(value):
+        return round(value, 2) if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+    opens = []
+    if timing is not None:
+        for item in timing["opens"]:
+            status = item["status"]
+            opens.append({
+                "status": status if status in ("ready", "rejected", "pending") else "unknown",
+                "elapsed_ms": duration(item.get("elapsedMs")),
+            })
+    print("CHROME_NETEM_HANDSHAKE", json.dumps({
+        "uid": uid, "joined": joined,
+        "join_ms": duration(timing.get("joinMs")) if timing is not None else None,
+        "attempts": len(opens) if timing is not None else None,
+        "rejections": sum(o["status"] == "rejected" for o in opens) if timing is not None else None,
+        "ready_ms": next((o["elapsed_ms"] for o in opens if o["status"] == "ready"), None),
+        "opens": opens if timing is not None else None,
+    }), flush=True)
+
+
+def verify_netem_handshakes(cdp, web_port, wt_url, batches, mode="sdk"):
+    """Probe pinned WebTransport openings before any MOQT writes."""
+    probe = """
+        let transport, timer;
+        const start = performance.now();
+        const measured = status => [Math.round(performance.now() - start), status, 1];
+        try {
+          const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new DOMException('expired', 'TimeoutError')), 8000);
+          });
+          transport = new WebTransport(url, {
+            protocols: [MOQT_PROTO],
+            serverCertificateHashes: [{algorithm: 'sha-256', value: pin}],
+          });
+          transport.closed.catch(() => {});
+          await Promise.race([transport.ready, timeout]);
+          // A delayed timer must not turn a late readiness callback into a pass.
+          return measured(performance.now() - start >= 8000 ? 'TimeoutError' : 'ready');
+        } catch (err) {
+          return measured(err.name);
+        } finally {
+          clearTimeout(timer);
+          try { transport?.close(); } catch {}
+        }
+    """ if mode == "direct" else """
+        const session = new LunaCastSession();
+        let pending, attempts = 0;
+        Object.defineProperty(session, 'pendingTransport', {
+          get() { return pending; },
+          set(value) { if (value) attempts++; pending = value; }
+        });
+        const start = performance.now();
+        const measured = status => [Math.round(performance.now() - start), status, attempts];
+        try {
+          await session._connectWt(url, '', pin, 8000, true);
+          return measured('ready');
+        } catch (err) {
+          return measured(err.message === 'WebTransport handshake timed out' ? 'TimeoutError' : err.name);
+        } finally {
+          session.close({notify: false});
+        }
+    """
+    script = """(async url => {
+      const {LunaCastSession, MOQT_PROTO, fetchServerCertHash} = await import('./lunacast_client.js');
+      const {bytes: pin} = await fetchServerCertHash(location.origin);
+      return Promise.all(Array.from({length: 4}, async () => {
+    """ + probe + """
+      }));
+    })(""" + json.dumps(wt_url) + ")"
+    sid = None
+    failures = 0
+    for i in range(batches):
+        start = time.monotonic()
+        try:
+            if sid is None:
+                sid = create_page_session(cdp, f"https://127.0.0.1:{web_port}/meeting.html?room=netem&uid=verify")
+                wait_meeting_ready(cdp, sid)
+            result = eval_await(cdp, sid, script, timeout=15)
+            if (not isinstance(result, list) or len(result) != 4
+                    or any(not isinstance(row, list) or len(row) != 3 for row in result)):
+                raise RuntimeError("Incomplete handshake batch")
+        except (RuntimeError, EOFError, OSError) as exc:
+            # No per-session timings survived this batch. Retain its duration
+            # and failure type, without logging CDP errors or inventing opens.
+            sid = None
+            elapsed = round((time.monotonic() - start) * 1000)
+            result = [[elapsed, type(exc).__name__, None] for _ in range(4)]
+        print("HS_BATCH", i, json.dumps(result), flush=True)
+        failures += sum(status != "ready" or (mode == "direct" and attempts != 1)
+                        for _, status, attempts in result)
+        if i + 1 < batches:
+            time.sleep(0.08)
+    if failures:
+        raise RuntimeError(f"{failures}/{4 * batches} WebTransport handshake probes failed")
+
+
 def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, require_output=False):
     """Exercise two real WebTransport connections over an impaired UDP proxy."""
     users = ["sender1", "sender2"]
@@ -546,12 +672,14 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
         # One camera layer prevents two renditions sharing a capture timestamp.
         options = dict(room="netem", uid=uid, mode="wt", videoMode="single720",
                        accessCode=access_code, e2eeKey=passphrase)
-        eval_await(cdp, sid, """
+        join_script = """
             (async (opts) => {
               const {LunaCastSession} = await import('./lunacast_client.js');
               const clock = () => performance.timeOrigin + performance.now();
               const probe = window.netemProbe = {
-                endpoints: [], sizes: {audio: [], video: []}, sent: {audio: [], video: []}, received: {audio: [], video: []},
+                handshake: {opens: []},
+                endpoints: [], sizes: {audio: [], video: [], keyframe: []}, videoResolutions: [],
+                sent: {audio: [], video: []}, received: {audio: [], video: []},
                 decoded: {audio: [], video: []}, output: {audio: [], video: []},
                 playback: {resumes: 0, suspends: 0, callbacks: [], worklet: [], fallback: []},
                 opusDriftUs: 0, invalidOpusOutput: false,
@@ -561,14 +689,32 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
               const keyframePts = new Set();
               window.WebTransport = class extends WebTransport {
                 constructor(url, options) {
-                  super(url, options);
+                  const attempt = {status: 'pending'};
+                  probe.handshake.opens.push(attempt);
+                  const start = performance.now();
+                  const settle = status => {
+                    attempt.elapsedMs = performance.now() - start;
+                    attempt.status = status;
+                  };
+                  try {
+                    super(url, options);
+                  } catch (err) {
+                    settle('rejected');
+                    throw err;
+                  }
                   probe.endpoints.push(url);
+                  // Observe the same ready promise without awaiting or replacing it.
+                  this.ready.then(() => settle('ready'), () => settle('rejected'));
                 }
               };
               const publish = LunaCastSession.prototype.publishLocFrame;
               LunaCastSession.prototype.publishLocFrame = function(frame) {
                 const at = clock();
-                if (!frame.isAudio && frame.isKeyframe) probe.keyframes.submitted.push(at);
+                if (!frame.isAudio && frame.isKeyframe) {
+                  probe.keyframes.submitted.push(at);
+                  // Two submissions may share a clock tick. Record the exact payload here.
+                  probe.sizes.keyframe.push([frame.payload.byteLength, at]);
+                }
                 const kind = frame.isAudio ? 'audio' : 'video';
                 probe.sent[kind].push([Number(frame.timestampUs), at]);
                 probe.sizes[kind].push([frame.payload.byteLength, at]);
@@ -608,6 +754,7 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                     const at = clock();
                     decoded.add(frame);
                     probe.decoded.video.push([frame.timestamp, at]);
+                    probe.videoResolutions.push([frame.displayWidth, frame.displayHeight, at]);
                     if (keyframePts.delete(frame.timestamp)) probe.keyframes.decoded.push(at);
                     init.output(frame);
                   }});
@@ -672,9 +819,30 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                   probe.decoderInputs.audio.push(clock());
                 }
               };
-              await window.__lunacastMeeting.join(opts);
-            })(""" + json.dumps(options) + ")")
-        if not eval_await(cdp, sid, "window.__lunacastMeeting.snapshot().joined"):
+              const joinStarted = performance.now();
+              try {
+                await window.__lunacastMeeting.join(opts);
+              } finally {
+                probe.handshake.joinMs = performance.now() - joinStarted;
+              }
+              return probe.handshake;
+            })(""" + json.dumps(options) + ")"
+        timing = None
+        try:
+            timing = eval_await(cdp, sid, join_script)
+            joined = eval_await(cdp, sid, "window.__lunacastMeeting.snapshot().joined")
+        except Exception:
+            # Preserve a thrown join or a lost CDP connection. Missing browser
+            # timings must not be counted as zero attempts or zero latency.
+            if timing is None:
+                try:
+                    timing = eval_await(cdp, sid, "window.netemProbe?.handshake", timeout=1)
+                except Exception:
+                    pass
+            report_netem_handshake(uid, False, timing)
+            raise
+        report_netem_handshake(uid, joined, timing)
+        if not joined:
             reason = eval_await(cdp, sid, "document.getElementById('lobbyError').textContent")
             raise RuntimeError(f"{uid} could not join netem meeting: {reason}")
     try:
@@ -702,7 +870,17 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
         if (not snap["joined"] or not snap["e2eeEnabled"] or snap["transport"] != "WebTransport"
                 or probe["endpoints"] != [wt_url] or snap["stats"]["e2eeAuthFailures"]
                 or not snap["stats"]["e2eeDecryptedFrames"] or not snap["stats"]["e2eeEncryptedFrames"]):
-            failures.append(f"Expected an uninterrupted encrypted netem call for {uid}")
+            # Keep retries distinct from failed authentication without
+            # recording endpoint URLs, certificates or session material.
+            failures.append(
+                f"Expected an uninterrupted encrypted netem call for {uid} "
+                f"(joined={snap['joined']}, WT={snap['transport'] == 'WebTransport'}, "
+                f"opens={len(probe['endpoints'])}, "
+                f"single_expected_open={probe['endpoints'] == [wt_url]}, "
+                f"unexpected_endpoint={any(url != wt_url for url in probe['endpoints'])}, "
+                f"encrypted={snap['e2eeEnabled']}, auth_errors={snap['stats']['e2eeAuthFailures']}, "
+                f"rx={snap['stats']['e2eeDecryptedFrames']}, tx={snap['stats']['e2eeEncryptedFrames']})"
+            )
         probes.append(probe)
     report_netem_call(users, probes, start_ms, end_ms, sample_seconds, failures, require_output=require_output)
     for sid in sessions:
@@ -710,7 +888,8 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
 
 
 def main(*, signing_seed: str | None = None, netem_port: int | None = None,
-         sample_seconds: int = 5, require_output: bool = False) -> int:
+         sample_seconds: int = 5, require_output: bool = False, handshake_batches: int = 0,
+         handshake_mode: str = "sdk") -> int:
     signal.signal(signal.SIGTERM, lambda _sig, _frm: sys.exit(143))
 
     chrome_bin = find_chrome_binary()
@@ -1134,7 +1313,19 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             web_proc = start_portal([f"--wt-url={netem_url}"])
             wait_http_ok(opener, f"https://127.0.0.1:{web_port}/api/config")
             running_netem = True
-            verify_netem_call(cdp, web_port, access_code, netem_url, sample_seconds, require_output)
+            try:
+                verify_netem_call(cdp, web_port, access_code, netem_url, sample_seconds, require_output)
+            except Exception:
+                if handshake_batches:
+                    # A failed call can still be publishing. Isolate the probe
+                    # from those tabs and preserve the original call failure.
+                    cdp.close()
+                    cdp = None
+                    cdp = HttpsAwareCdpSession(chrome_bin, quic_origins)
+                    verify_netem_handshakes(cdp, web_port, netem_url, handshake_batches, handshake_mode)
+                raise
+            if handshake_batches:
+                verify_netem_handshakes(cdp, web_port, netem_url, handshake_batches, handshake_mode)
         print("CHROME_MEETING_E2E_OK")
         return 0
     except Exception:

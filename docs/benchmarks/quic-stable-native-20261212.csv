@@ -1,0 +1,12 @@
+suite,seed,require_subsecond,exit_code,throughput_mbps,server_quic_engine,server_quic_cc,profile,sframe,subs,received,expected,auth_errors,setup_retries,initial_restarts,e2e_p99_ms,scheduled_p99_ms,scheduled_max_ms,scheduled_over_1s
+native,20261209,False,0,995.6193,moonquic,bbr,clean,True,100,12500,12500,0,,,42,44,48,0
+native,20261210,False,0,616.6749,moonquic,bbr,clean,True,100,12500,12500,0,,,2400,2521,2567,12300
+native,20261211,False,0,993.2459,moonquic,bbr,clean,True,100,12500,12500,0,,,64,65,69,0
+native,20261209,False,0,94.8864,moonquic,bbr,loss20_rtt60_reord2,True,10,5000,5000,0,1,0,574.022079,614.2986040000001,874.667784,0
+native,20261210,False,0,95.8608,moonquic,bbr,loss20_rtt60_reord2,True,10,5000,5000,0,0,0,580.4651829999999,709.8673260000005,945.6247579999999,0
+native,20261211,False,0,95.5422,moonquic,bbr,loss20_rtt60_reord2,True,10,5000,5000,0,0,0,556.831121,650.774869,871.2894550000001,0
+isolated,20261209,True,0,994.8269,moonquic,bbr,clean,True,100,12500,12500,0,,,45,47,53,0
+isolated,20261210,True,0,995.2229,moonquic,bbr,clean,True,100,12500,12500,0,,,42,43,50,0
+isolated,20261211,True,0,995.6193,moonquic,bbr,clean,True,100,12500,12500,0,,,37,41,48,0
+isolated,20261212,True,0,994.8269,moonquic,bbr,clean,True,100,12500,12500,0,,,46,48,55,0
+isolated,20261213,True,0,996.0159,moonquic,bbr,clean,True,100,12500,12500,0,,,77,79,103,0

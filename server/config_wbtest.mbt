@@ -193,6 +193,15 @@ test "public QUIC engine selection preserves engine defaults and explicit BBR" {
       Err(msg) => fail(msg)
     }
     assert_eq(cfg.quic_engine().name(), name)
+    assert_eq(cfg.public_stream_watermark(), None)
+    assert_eq(
+      cfg.with_overrides(quic_cc=Bbr).public_stream_watermark(),
+      if name == "picoquic" {
+        Some(32_768)
+      } else {
+        None
+      },
+    )
     assert_eq(
       cfg.quic_cc_name(),
       if name == "msquic" || name == "quiche" {
