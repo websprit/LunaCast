@@ -9,7 +9,8 @@ import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
 import { createMeetingCleanup } from "./meeting_lifecycle.js";
 import { AudioFrameOrder } from "./audio_reorder.js";
 import { MAX_VIDEO_DECODE_QUEUE, VideoFrameOrder, takeKeyframeSlot } from "./video_reorder.js";
-import { CameraResolution, CameraSendBudget, CameraWrites, CameraKeyBudget, applyCameraUpdate, recoveryBitrate } from "./camera_send.js";
+import { CameraResolution, CameraSendBudget, CameraWrites, CameraKeyBudget,
+  applyCameraUpdate, cameraOpenRecovery, recoveryBitrate } from "./camera_send.js";
 import { createRoomE2eeContext, E2eeEpochCoordinator, isSFrameTrack } from "./e2ee_crypto.js";
 
 const $ = (id) => document.getElementById(id);
@@ -1417,6 +1418,7 @@ function openVideoEncoder(
       chunk.copyTo(data);
       const picture = !isScreen && activeSess.cameraTemporal
         ? activeSess.cameraTemporal.wrap(data, curOid, metadata?.svc?.temporalLayerId) : null;
+      const referenceFrame = picture != null && picture.temporalId < activeSess.cameraTemporal.layers - 1;
       const alignedTsUs = normTs(chunk.timestamp);
       const sendPayload = (wireBytes) => {
         if (session !== activeSess || st.closed) return Promise.resolve();
@@ -1438,8 +1440,13 @@ function openVideoEncoder(
             endOfGroup: false,
             priority: isKf ? 0x20 : 0x80,
             temporalId: picture?.temporalId ?? 0,
-            referenceFrame: picture != null && picture.temporalId < activeSess.cameraTemporal.layers - 1,
+            referenceFrame,
             cameraWrites: st.keyWrites ?? st.cameraWrites,
+            // Plain H.264 deltas may be references. With temporal layers,
+            // losing a disposable enhancement must not cause an IDR.
+            openRecovery: !isScreen && onBackpressureDrop && (!picture || isKf || referenceFrame)
+              ? cameraOpenRecovery(st, curGid, () => session === activeSess, onBackpressureDrop)
+              : null,
           })
           .then((res) => {
             if (isKf && st.encodingGroup === curGid) st.encodingGroup = null;
@@ -1801,6 +1808,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
           forceCameraKeyframe = false;
         }
         for (const item of localVideoEncoders) {
+          if (now < item.streamState.openRetryAfter) continue;
           const w = size?.width ?? item.w;
           const h = size?.height ?? item.h;
           const targetW = isPortrait ? h : w;

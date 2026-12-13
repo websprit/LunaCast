@@ -133,7 +133,7 @@ The two password fields on the lobby form serve completely different roles and m
 
 ### 3.6 Weak-network audio and video
 
-Choose the same preset on both ends under **Video Quality** or set `vmode` in the meeting link. Enable SFrame and WebTransport for repair. Without encryption or on WebSocket the camera uses ordinary adaptive recovery. To disable repair, rejoin with `adaptive-ramp`. Ordinary meeting defaults are unchanged.
+Choose the same preset on both ends under **Video Quality** or set `vmode` in the meeting link. Enable SFrame and WebTransport for repair. Without encryption or on WebSocket the camera uses ordinary adaptive recovery. To disable repair, rejoin with `adaptive-ramp`. The default meeting preset is unchanged.
 
 | Video Quality | Meeting link | When to use it |
 | --- | --- | --- |
@@ -141,6 +141,10 @@ Choose the same preset on both ends under **Video Quality** or set `vmode` in th
 | Adaptive + timed FETCH | `vmode=adaptive-fetch` | A single immediate successor can trigger a repair. Persistent gaps can trigger an earlier keyframe request based on measured response times. Experimental. |
 | Adaptive + timed FETCH and sliding FEC | `vmode=adaptive-sliding` | Add overlapping four-frame windows to timed FETCH. The receiver can reconstruct one missing camera delta per window. Extra parity can consume up to 8% of the admitted camera ciphertext bytes. Experimental. |
 | Adaptive + keyframe FEC and delivery feedback | `vmode=adaptive-idr` | Keep timed FETCH and vary the keyframe shard width with available capacity. An encrypted receipt after authentication helps the sender adjust the next keyframe bitrate. Experimental. |
+
+Live WebTransport calls request low-latency sending from the browser. The camera keeps at most one spare unidirectional stream. If a reference frame cannot open a stream, the sender retries it once and requests a keyframe if the retry fails. Two consecutive failed groups can delay the next encode by 100 ms. Audio, screen shares and disposable enhancement frames skip this recovery path.
+
+At low bitrates, `adaptive-idr` temporarily lowers the target by 7% when large delta frames coincide with repeated spikes in stream close time. This can reduce both frame size and picture quality. See the [Chrome uplink measurements](./benchmarks/stream-open-20261214.md).
 
 All four presets protect keyframes. The sender briefly lowers the keyframe bitrate target when writes back up and sends parity when capacity permits. A receiver with a contiguous prefix can complete up to two trailing shards in the first three presets and up to three in `adaptive-idr`. If an earlier gap hides more bytes, the receiver still needs the original or a new keyframe. It also fetches missing deltas on demand and skips requests unlikely to meet the decoder deadline. See the [recovery tests](./media-recovery.md).
 

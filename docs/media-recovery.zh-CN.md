@@ -76,6 +76,8 @@ python3 scripts/summarize_chrome_media.py --directions "$OUT/media.csv" > "$OUT/
 | `--group-trace` | 沿接收页、SFU、发布页追踪关键帧请求，直至接收页收到新 IDR。`request_ok` 仅表示本地完成，另查 SFU 的 `receive`、`enqueue` 或 `reject`。开启 QUIC 追踪后，按请求末字节识别首次发送、重发和检测到的丢包。 加密媒体预热超时时，以最后一次启动快照为零点，尽量保留浏览器和 SFU 事件供排查。该轮不产生性能样本。 |
 | `--media-trace` | 用发布端、组号和对象号关联各连接的流编号及接收时间戳。分别查看 `publish → uplink_first → in_first`、`in_last → out_last`、`out_first → tx_first`、`tx_first → downlink_first`、`out_last → wire` 和 `received → draw`。修复帧查看 `publish_to_recovered`。对照 IDR 与首个差分帧。`delta` 汇总也包含首个差分帧。 |
 
+实时摄像头开流被拒时，参考帧会优先使用备用流，没有备用流就立即再申请一次。重试仍失败则请求 IDR。逐帧记录跟踪首次开流，重试成功后仍可能看到 `error=1` 和空白的 `opened_ms`。请用 `received_ms` 和 `draw_ms` 核对交付。排查额度不足时，在同一个 Chrome QUIC 会话中对照单向流的 `STREAMS_BLOCKED` 和下一次 `MAX_STREAMS`。参见[开流诊断与实测](./benchmarks/stream-open-20261214.zh-CN.md)。
+
 媒体 CSV 的时间以采样起点为零，单位为毫秒。`wire_ms` 表示接收端 SDK 在解密前拿到原轨完整帧，`recovered_ms` 表示修复帧通过认证，`received_ms` 表示考虑人为暂扣后最早可用的副本。关闭修复时 `wire_ms` 等于 `received_ms`，`recovered_ms` 留空。逐帧 CSV 在修复实验中追加这两列。媒体汇总将旧数据的 `out_last_to_received` 与新数据的 `out_last_to_wire` 分开统计。
 
 `--trace-quic` 需要同时启用组追踪或媒体追踪。脚本在本地解析临时 Chrome NetLog，要求受损路径上正好有两条 WebTransport 会话。原始 NetLog 随临时目录一同删除。`uplink_repeat_bytes` 统计重复的 STREAM 字节区间，`uplink_lost_packets` 统计 Chrome 对该流宣告丢失的包。一个包可能携带多个流。MoonQUIC 在构造含 STREAM 的包时记录 `tx_bytes` 和 `tx_repeat_bytes`，不含网络头部，不能证明 UDP 已送达。`tx_last_ms` 可能晚于接收时间。
@@ -183,6 +185,8 @@ media_trial tail_3 loss1_rtt30 20261243 --camera-resolution adaptive-ramp --repa
 ```
 
 `sliding` 和 `idr` 分别以 `adaptive` 为对照。所有档位均保留原始视频轨。测试时保持 SFU 策略相同，另用 `--quic-media-policy priority` 或 `both` 复测下行排序。请将 `--camera-fec-pct` 和时间分层实验分开运行。
+
+以下 11/32 和 17/32 等阈值为负载比例。实时摄像头正在预开或持有备用流时，按 31 个可用基础名额计算比例。只有实际发送中的流计入分子。
 
 | `--key-recovery` | 相对前一档增加的行为 |
 | --- | --- |

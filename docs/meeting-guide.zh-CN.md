@@ -133,7 +133,7 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 
 ### 3.6 弱网下的音视频
 
-发布端和订阅端在 **Video Quality** 中选择同一档位，也可在会议链接中设置 `vmode`。补帧需要启用 SFrame 和 WebTransport。未启用加密或回退到 WebSocket 时沿用普通自适应恢复。要停用补帧，重新入会时选择 `adaptive-ramp`。普通会议默认设置不变。
+发布端和订阅端在 **Video Quality** 中选择同一档位，也可在会议链接中设置 `vmode`。补帧需要启用 SFrame 和 WebTransport。未启用加密或回退到 WebSocket 时沿用普通自适应恢复。要停用补帧，重新入会时选择 `adaptive-ramp`。默认会议档位不变。
 
 | Video Quality | 会议链接 | 适用场景 |
 | --- | --- | --- |
@@ -141,6 +141,10 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 | Adaptive + timed FETCH | `vmode=adaptive-fetch` | 一张紧邻缺口的后续帧也能触发补帧。持续缺帧时可依据实测响应时间提前请求关键帧。实验功能。 |
 | Adaptive + timed FETCH and sliding FEC | `vmode=adaptive-sliding` | 在自适应 FETCH 上叠加重叠的四帧窗口，每个窗口可重建一个缺失的摄像头差分帧。额外校验最多占已接纳摄像头密文字节数的 8%。实验功能。 |
 | Adaptive + keyframe FEC and delivery feedback | `vmode=adaptive-idr` | 采用自适应 FETCH，按可用带宽选择关键帧分片宽度。接收端认证成功后回传加密回执，发送端据此调整下一张关键帧的目标码率。实验功能。 |
+
+实时 WebTransport 通话会向浏览器请求低延迟发送。摄像头最多预开一条备用单向流。当前参考帧开流失败时，发送端只重试一次。重试失败就请求新关键帧。连续两组都失败时，下一次编码会稍等 100 毫秒。音频、屏幕共享和可丢弃的增强帧不触发这条恢复路径。
+
+在 `adaptive-idr` 的低码率区间，如果较大差分帧伴随多次关闭延迟突增，发送端会暂时将编码目标下调 7%。这会减少每帧的数据量，也可能降低画质。参见[Chrome 上行实测](./benchmarks/stream-open-20261214.zh-CN.md)。
 
 四档都保护关键帧。发送端根据写入积压短暂调低关键帧目标码率，有余量时为关键帧发送校验数据。接收端拿到连续前缀后，前三档最多可提前补齐最后两片，`adaptive-idr` 最多可补齐三片。若更早的缺口阻塞了后续数据，仍需等待原件或新的关键帧。接收端还会按需补取缺失的差分帧，预计赶不上解码期限时跳过请求。详见[恢复测试方法](./media-recovery.zh-CN.md)。
 

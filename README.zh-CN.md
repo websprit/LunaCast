@@ -138,11 +138,11 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 | Chrome，20% 丢包，每组 10 轮十分钟通话 | 普通自适应通过 10/10 轮，原先仅用 FETCH 的方案通过 9/10 轮。绘制 P99 中位数分别为 359.6、359.3 毫秒，绘制匹配率中位数为 96.87%、97.21%，最长画面间隔为 797.5、1054.3 毫秒。 | [参考帧恢复](./docs/benchmarks/reference-recovery-20261213.zh-CN.md) |
 | Chrome，20% 丢包，四帧异或（v2 双端实验） | 另一次配对测试中，异或组 10/10 轮通过，P99 中位数为 347.25 毫秒，最长间隔 943.4 毫秒。与配对的按需补帧组相比，PSNR 中位数降低 3.95 dB。 | [参考帧恢复](./docs/benchmarks/reference-recovery-20261213.zh-CN.md) |
 
-普通会议的默认设置保持不变。在启用 SFrame 的 WebTransport 通话中，双方选择 `adaptive-repair` 可按发送积压调整关键帧码率、为关键帧尾部添加校验，并减少来不及用于解码的补帧请求。参见[关键帧恢复对照测试](./docs/benchmarks/keyframe-recovery-20261213.zh-CN.md)。
+默认会议档位不变。实时 WebTransport 通话会向浏览器请求低延迟发送，并在摄像头参考帧开流失败时重试一次。在启用 SFrame 的 WebTransport 通话中，双方选择 `adaptive-repair` 可按发送积压调整关键帧码率、为关键帧尾部添加校验，并减少来不及用于解码的补帧请求。参见[关键帧恢复对照测试](./docs/benchmarks/keyframe-recovery-20261213.zh-CN.md)。
 
 另有两个基于 `adaptive-repair` 的[实验性会议档位](./docs/meeting-guide.zh-CN.md)。`adaptive-fetch` 根据等待解码的帧数调整补取时机。`adaptive-sliding` 在此基础上为摄像头差分帧增加重叠窗口校验。[十分钟对照](./docs/benchmarks/sliding-recovery-20261213.zh-CN.md)中，完整实验组的最坏停顿缩短，但绘制 P99 没有稳定改善。
 
-在加密 WebTransport 会议中，两端选择 `adaptive-idr` 可试用按帧调整的分片、最多三片关键帧校验和接收回执。MoonQUIC 的下行重传调度由 SFU 单独设置 `LUNACAST_QUIC_MEDIA_POLICY=keyframe`。两项默认关闭。参见[测试方法](./docs/media-recovery.zh-CN.md)和[实测结果](./docs/benchmarks/adaptive-idr-20261213.zh-CN.md)。
+在加密 WebTransport 会议中，两端选择 `adaptive-idr` 可试用按帧调整的分片、最多三片关键帧校验和接收回执。MoonQUIC 的下行重传调度由 SFU 单独设置 `LUNACAST_QUIC_MEDIA_POLICY=keyframe`。两项默认关闭。参见[测试方法](./docs/media-recovery.zh-CN.md)和[实测结果](./docs/benchmarks/stream-open-20261214.zh-CN.md)。
 
 测试条件、逐轮数据、适用范围和复测命令见[性能指南](./docs/performance.zh-CN.md)。
 

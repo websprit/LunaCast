@@ -393,6 +393,9 @@ export class LunaCastSession {
     this.actionChain = Promise.resolve();
     this.uniInFlight = 0;
     this.liveMedia = liveMedia;
+    this.cameraSpare = null;
+    this.openingSpare = false;
+    this.spareBackoffUntil = 0;
     this.uniClosing = 0;
     this.uniQueue = [];
     this.uniIdleResolvers = [];
@@ -458,6 +461,8 @@ export class LunaCastSession {
       throw new Error("WebTransport API unavailable in this browser");
     }
     const opts = { protocols: [MOQT_PROTO] };
+    // The server's congestion controller only governs its own sends.
+    if (this.liveMedia) opts.congestionControl = "low-latency";
     if (serverCertHashBytes) {
       opts.serverCertificateHashes = [{ algorithm: "sha-256", value: serverCertHashBytes }];
     } else if (adminUrl) {
@@ -924,14 +929,19 @@ export class LunaCastSession {
     ).catch(() => {});
   }
 
+  _uniCapacity() {
+    // The unused stream takes a slot, but has no media bytes waiting.
+    return MAX_UNI_IN_FLIGHT - (this.cameraSpare || this.openingSpare ? 1 : 0);
+  }
+
   get mediaSendOccupancy() {
     if (this.closed || this.transportKind !== "webtransport") return 0;
     // Continue to charge every outstanding FIN to bitrate adaptation and FEC.
-    return this.uniQueue.length ? 1 : Math.min(1, this.uniInFlight / MAX_UNI_IN_FLIGHT);
+    return this.uniQueue.length ? 1 : Math.min(1, this.uniInFlight / this._uniCapacity());
   }
 
   _freeUniSlots() {
-    return MAX_UNI_IN_FLIGHT + Math.min(this.uniClosing, MAX_UNI_FIN_LOANS) - this.uniInFlight;
+    return this._uniCapacity() + Math.min(this.uniClosing, MAX_UNI_FIN_LOANS) - this.uniInFlight;
   }
 
   get cameraProbeSlots() {
@@ -984,6 +994,26 @@ export class LunaCastSession {
     this._notifyUniIdleIfDrained();
   }
 
+  // An exhausted MAX_STREAMS limit can reject even a high-priority open.
+  // Keep one unused stream for the current camera chain. Refill only after
+  // a working open, never while the media queue needs the slot.
+  async _reserveCameraStream(wt) {
+    if (this.closed || this.cameraSpare || this.openingSpare || this.uniQueue.length ||
+        this._freeUniSlots() <= AUDIO_HEADROOM || performance.now() < this.spareBackoffUntil) return;
+    this.openingSpare = true;
+    try {
+      const stream = await wt.createUnidirectionalStream({sendOrder: 85});
+      if (this.closed || wt !== this.wt) await stream.abort();
+      else this.cameraSpare = stream;
+    } catch {
+      // A rejected speculative open must not add pressure or force an IDR.
+      this.spareBackoffUntil = performance.now() + 100;
+    } finally {
+      this.openingSpare = false;
+      if (!this.closed && !this.cameraSpare) this._pumpUniQueue();
+    }
+  }
+
   async _execUniAction(act) {
     if (this.closed) return;
     if (this.transportKind === "webtransport" && this.wt) {
@@ -993,8 +1023,29 @@ export class LunaCastSession {
       const write = meter?.begin(bytes, act.isVital);
       let w;
       let completed = false;
+      const wt = this.wt;
+      const recovery = act.openRecovery;
+      const current = () => !this.closed && this.wt === wt && recovery?.current();
+      let retried = false;
       try {
-        const u = await this.wt.createUnidirectionalStream(opts);
+        let u;
+        try {
+          u = await wt.createUnidirectionalStream(opts);
+        } catch (err) {
+          if (!current() || (err?.name !== "NetworkError" && err?.name !== "QuotaExceededError")) throw err;
+          // No bytes were accepted. Reuse this queue entry, LOC header
+          // and ciphertext exactly once, without re-encoding the frame.
+          retried = true;
+          u = this.cameraSpare;
+          this.cameraSpare = null;
+          if (u) this._pumpUniQueue();
+          if (!u) u = await wt.createUnidirectionalStream({sendOrder: act.isVital ? 90 : 70});
+          if (!current()) {
+            await u.abort();
+            return;
+          }
+        }
+        if (!retried && current()) this._reserveCameraStream(wt);
         w = u.getWriter();
         // A separate tiny header write can put an otherwise single-packet
         // media object on two packets. Bound the copy for larger pictures.
@@ -1023,6 +1074,7 @@ export class LunaCastSession {
         }
         completed = true;
       } catch (err) {
+        if (retried && current()) recovery.refresh();
         if (!w) throw err;
         try { await w.abort(0); } catch {}
       } finally {
@@ -1315,6 +1367,7 @@ export class LunaCastSession {
       ? frameOpts.payload
       : new Uint8Array(frameOpts.payload || 0);
     const sendOrder = isAudio ? 100 : isKeyframe ? 50 : 10 - (frameOpts.temporalId ?? 0);
+    const openRecovery = this.liveMedia && !isAudio ? frameOpts.openRecovery : null;
     if (typeof this.client.encodeLocFrameHeader === "function") {
       const header = this.client.encodeLocFrameHeader({
         trackAlias: frameOpts.trackAlias,
@@ -1339,12 +1392,13 @@ export class LunaCastSession {
         sendOrder,
         isVital: isAudio || isKeyframe,
         cameraWrites: frameOpts.cameraWrites,
+        openRecovery,
       };
       this._queueUniAction(uact, this.actionChain);
       return { sent: true };
     }
     this.client.publishLocFrame({ ...frameOpts, omitVideoMarking, returnWire: false });
-    await this.flushActions({sendOrder, isVital: isAudio || isKeyframe, cameraWrites: frameOpts.cameraWrites});
+    await this.flushActions({sendOrder, isVital: isAudio || isKeyframe, cameraWrites: frameOpts.cameraWrites, openRecovery});
     return { sent: true };
   }
 
@@ -1356,6 +1410,8 @@ export class LunaCastSession {
     if (this.closed) return;
     this.closed = true;
     this.rejectConnect?.(new Error(reason || "Session closed during connect"));
+    this.cameraSpare?.abort().catch(() => {});
+    this.cameraSpare = null;
     this.keyFec?.close();
     this.slidingFec?.close();
     this.cameraRepair?.close();

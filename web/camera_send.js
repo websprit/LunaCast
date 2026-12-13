@@ -25,6 +25,26 @@ export function applyCameraUpdate(layer, update, now = performance.now()) {
   return false;
 }
 
+// A queued send may settle after a newer IDR, camera restart or leave.
+// All dependent frames in one damaged chain share a single IDR request.
+export function cameraOpenRecovery(state, groupId, active, requestKeyframe) {
+  const current = () => active() && !state.closed && state.groupId === groupId &&
+    state.openFailedGroup !== groupId && !(state.encodingGroup > groupId);
+  return {
+    current,
+    refresh(now = performance.now()) {
+      if (!current()) return;
+      // Ask immediately. If the next group is refused too, keep the IDR
+      // armed but give the peer a short chance to grant more credit.
+      const repeat = state.openFailedGroup === groupId - 1n && now - state.openFailedAt < 250;
+      state.openRetryAfter = repeat ? now + 100 : 0;
+      state.openFailedAt = now;
+      state.openFailedGroup = groupId;
+      requestKeyframe();
+    },
+  };
+}
+
 // A new IDR can arrive while the preceding GOP still occupies half the
 // WT slots. Give the encoder a temporary smaller target rather than queue
 // an extra picture or change dimensions mid-call. This is a rate hint,
@@ -116,6 +136,12 @@ export class CameraKeyBudget {
   // rate is a hint. Bound its effect on quality and restore it after the
   // first few deltas rather than reducing the entire GOP.
   bitrate(target, keyFrame, occupancy, writes, now = performance.now()) {
+    // At 24 fps a target near one packet per frame leaves little room
+    // for LOC, SFrame and QUIC headers. Preserve the normal high-rate
+    // adaptation and all capture, reference and display deadlines.
+    if (this.adaptiveIdr && target <= 1150 * 8 * 24 && writes?.referencePressure?.(now)) {
+      target = Math.max(64_000, Math.round(target * 0.93));
+    }
     this.target = target;
     const {delay, drain} = this.sample(occupancy, writes, now);
     if (keyFrame) {
@@ -258,6 +284,13 @@ export class CameraWrites {
     this.bytesPerMs = 0;
     this.lastRelease = -Infinity;
     this.idr = null;
+    this.referenceUntil = -Infinity;
+    this.sampleCount = this.slowCount = 0;
+    this.sawFast = this.sawWide = false;
+  }
+
+  referencePressure(now) {
+    return now < this.referenceUntil && now - this.lastRelease < 500;
   }
 
   begin(bytes, keyframe, now = performance.now()) {
@@ -266,7 +299,7 @@ export class CameraWrites {
       this.drainedBytes = this.bytesPerMs = 0;
     }
     this.pendingBytes += bytes;
-    const write = {bytes, start: now, written: false};
+    const write = {bytes, keyframe, start: now, written: false};
     if (keyframe) this.idr = write;
     return write;
   }
@@ -275,6 +308,24 @@ export class CameraWrites {
     this.pendingBytes -= write.bytes;
     if (this.idr === write) this.idr = null;
     if (!success) return;
+    // FIN duration includes transport backpressure and acknowledgement
+    // delay. A consistently high RTT or one slow close is insufficient.
+    if (now - this.lastRelease >= 500) {
+      this.referenceUntil = -Infinity;
+      this.sampleCount = this.slowCount = 0;
+      this.sawFast = this.sawWide = false;
+    }
+    if (!write.keyframe) {
+      const age = now - write.start;
+      if (age >= 160) this.slowCount++;
+      if (age < 100) this.sawFast = true;
+      if (write.bytes >= 1080) this.sawWide = true;
+      if (++this.sampleCount === 16) {
+        if (this.slowCount >= 2 && this.sawFast && this.sawWide) this.referenceUntil = now + 2500;
+        this.sampleCount = this.slowCount = 0;
+        this.sawFast = this.sawWide = false;
+      }
+    }
     this.lastRelease = now;
     this.drainedBytes += write.bytes;
     const elapsed = now - this.windowStart;

@@ -20,6 +20,7 @@ moon test --target wasm-gc "${targets[@]}"
 node scripts/test_sframe_webcrypto.mjs
 node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs scripts/test_camera_adapt.mjs scripts/test_camera_fec.mjs scripts/test_chrome_quality.mjs
 node --test scripts/test_camera_repair.mjs scripts/test_camera_budget.mjs scripts/test_key_shards.mjs scripts/test_key_fec.mjs scripts/test_key_delivery.mjs scripts/test_sliding_fec.mjs
+node --test scripts/test_camera_open.mjs scripts/test_camera_rate_guard.mjs
 python3 scripts/test_chrome_netem.py
 python3 scripts/test_chrome_groups.py
 python3 scripts/test_chrome_media.py

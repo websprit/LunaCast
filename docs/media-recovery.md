@@ -76,6 +76,8 @@ For setup problems, inspect `CHROME_NETEM_HANDSHAKE` before judging playback. Wi
 | `--group-trace` | Follow keyframe requests from the receiving tab through the SFU to the publisher and back to the next IDR. `request_ok` marks local completion. Check `receive`, `enqueue` or `reject` on the SFU. With QUIC tracing the request’s last byte identifies its first send, repeats and detected loss. If encrypted media times out during warmup, zero denotes the last startup snapshot. Browser and SFU events remain available for diagnosis. This call has no performance sample. |
 | `--media-trace` | Join sender, group and object IDs with each connection’s stream ID and receiver timestamps. Check `publish → uplink_first → in_first`, `in_last → out_last`, `out_first → tx_first`, `tx_first → downlink_first`, `out_last → wire` and `received → draw` separately. Use `publish_to_recovered` for repaired frames. Compare IDRs and first deltas. The `delta` summary also includes first deltas. |
 
+If Chrome refuses a camera reference stream, the live sender uses a spare or immediately tries one more open. A failed retry requests an IDR. The frame trace observes the first open, so a recovered frame can still show `error=1` and a blank `opened_ms`. Check `received_ms` and `draw_ms` for delivery. To diagnose credit exhaustion, compare the unidirectional `STREAMS_BLOCKED` with the next `MAX_STREAMS` on the same Chrome QUIC session. See the [stream diagnostics and measurements](./benchmarks/stream-open-20261214.md).
+
 Media CSV times use milliseconds from sample start. `wire_ms` marks the original complete frame at the receiving SDK before decryption. `recovered_ms` marks an authenticated repair. `received_ms` is the earliest available copy, accounting for deliberate holds. With repair disabled, `wire_ms` equals `received_ms` and `recovered_ms` is blank. The frame CSV adds the two extra columns during repair experiments. The media summary keeps older `out_last_to_received` data separate from `out_last_to_wire`.
 
 `--trace-quic` requires a group or media trace. The runner locally parses a temporary Chrome NetLog for exactly two impaired WebTransport sessions and removes it when the temporary directory closes. `uplink_repeat_bytes` counts repeated STREAM ranges, and `uplink_lost_packets` counts Chrome loss declarations for a stream. A single packet can carry multiple streams. MoonQUIC reports `tx_bytes` and `tx_repeat_bytes` at STREAM packet construction. They exclude network headers and cannot establish UDP delivery. `tx_last_ms` can follow receipt.
@@ -183,6 +185,8 @@ media_trial tail_3 loss1_rtt30 20261243 --camera-resolution adaptive-ramp --repa
 ```
 
 Compare `sliding` and `idr` separately against `adaptive`. All modes retain the original video track. Use the same SFU policy across modes, then repeat with `--quic-media-policy priority` or `both` to test downlink ordering. Run the `--camera-fec-pct` and temporal layer experiments separately.
+
+Thresholds such as 11/32 and 17/32 are fractions of send capacity. While the live camera is opening or holding a spare, the denominator is 31 available base slots. The numerator counts actual in-flight sends.
 
 | `--key-recovery` | Behavior added at each step |
 | --- | --- |
