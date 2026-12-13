@@ -56,7 +56,14 @@ fn ActivePeerConn::dispatch_moqt_events(
     deliver_downstream_ctrl_to_peer(dc, now_us, find_conn_by_peer, on_ws_dc~)
   }
   let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
-    dispatch_upstream_action(uact, now_us, now_ms, find_conn_by_peer)
+    dispatch_upstream_action(
+      uact,
+      now_us,
+      now_ms,
+      find_conn_by_peer,
+      relay,
+      ws_peers=self.ws_peers,
+    )
   }
 
   // 4. Process `MoqtSession` control & lifecycle events!

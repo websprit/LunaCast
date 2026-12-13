@@ -13,10 +13,10 @@ Each section uses the latest measurements for its workload. The four-engine test
 | Four servers, 10 subscribers, 5% / 10% / 20% loss | MoonQUIC delivered 15,000/15,000 frames at each loss rate. Median write-to-receipt P99 was 307 / 388 / 545 ms. | [Four-engine comparison and CSV](./benchmarks/quic-fanout-20261212.md) |
 | Full matrix and RTT sweep | The four servers delivered all frames in 143/144 matrix cells and 64/64 sweep cells. | [Workloads and failures](./benchmarks/quic-fanout-20261212.md#full-suites) |
 | MoonQUIC `56f97a5`, both endpoints rebuilt | With 10 subscribers and 20% loss, all 15,000 frames arrived at 95.48 Mbps. Write P99 was 533.66 ms and scheduled P99 was 713.81 ms. | [Native trials](./benchmarks/quic-tail-20261212.md) |
-| Chrome 159, 20% loss, 30 calls of 30 seconds | 28/30 passed. Median draw P99 was 468.1 ms with 92.69% matched. Two calls had gaps over 3 seconds. The longest gap was 3,705.8 ms. | [Calls and handshakes](./benchmarks/quic-tail-20261212.md) |
+| Chrome 159, 20% loss, two-way SFrame | 30/30 short calls passed on the first attempt. Median draw P99 was 405.2 ms and median match was 93.09%. 3/4 ten-minute calls with control order 200 passed. The longest video gap in those calls was 1011.5 ms. | [Chrome control streams, 2026-12-13](./benchmarks/chrome-control-20261213.md) |
 | Clean path, 100 subscribers sharing a host with Chrome and builds | All frames arrived. One worker delivered every frame within a second in 7/10 runs, six workers in 10/10. | [Concurrent fan-out](./benchmarks/quic-tail-20261212.md) |
 
-The comparison and follow-up are dated 2026-12-12. Both used local OrbStack Kubernetes on Linux arm64. The 5%, 10% and 20% comparisons and the MoonQUIC loss trials applied bidirectional loss, 60 ms RTT, 8 ms jitter and 2% reordering from the handshake. Chrome uses its own congestion controller. Server options and build requirements are in the [QUIC engine guide](./quic-engines.md).
+The four-engine and native trials ran on 2026-12-12 and the Chrome recovery trials on 2026-12-13. All used local OrbStack Kubernetes on Linux arm64. The 5%, 10% and 20% comparisons and the MoonQUIC loss trials applied bidirectional loss, 60 ms RTT, 8 ms jitter and 2% reordering from the handshake. Chrome uses its own congestion controller. Server options and build requirements are in the [QUIC engine guide](./quic-engines.md).
 
 ## Forwarding and memory checks (2026-12-13)
 
@@ -110,6 +110,12 @@ python3 scripts/bench_chrome_k8s.py --namespace "$NS" --image "$IMG" \
   --quic-engine moonquic --quic-cc bbr --profile loss20_rtt60_reord2 \
   --netem-seed 20261210 --sample-seconds 10 --require-output
 ```
+
+Use `--sample-seconds 600` for a ten-minute call. Add `--frame-trace frames.csv` to match the two tabs by video timestamp. Choose a new file. Times are milliseconds from sample start with a one-second tail. Each publish call gets a row, with missing stages left blank. `queued` and `in_flight` precede admission. `admitted` records SDK acceptance. `written_ms` and `closed_ms` measure local WebTransport completions and cannot establish remote receipt. Once both tabs finish sampling, the CSV survives a failed playback check.
+
+Add `--group-trace groups.csv` to record keyframe feedback across the receiving tab, local SFU Pod and publishing tab. Use a second new file if also tracing frames. Run `python3 scripts/summarize_chrome_groups.py groups.csv` for per-stage timings. The trace includes setup and teardown events. Negative times precede the sample. Cross-machine measurements require synchronized clocks. A local `request_ok` indicates browser processing only.
+
+Add `--trace-quic` alongside `--group-trace` for a breakdown of Chrome’s first send, repeated sends and detected packet losses. The benchmark parses the temporary Chrome NetLog locally and deletes it with the test directory. The group CSV contains only relative times, fixed sender labels, event types and numeric values. Each QUIC event tracks the last byte of a request. The [control stream study](./benchmarks/chrome-control-20261213.md) describes the clock precision and matching rules.
 
 <a id="reproduce-benchmarks"></a>
 

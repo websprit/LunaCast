@@ -135,7 +135,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 | 100 个在线 QUIC 订阅端 | 每连接 RSS 增量为 Ubuntu 59.80 KiB、macOS 58.56 KiB | [CI，2026-12-13](https://github.com/websprit/LunaCast/actions/runs/49037961413) |
 | 四引擎对照，BBR、SFrame、10 个订阅端 | 5%、10%、20% 丢包下 MoonQUIC 每档均收齐 15,000 帧，写入至接收 P99 中位数分别为 307、388、545 ms。 | [Kubernetes 对照，2026-12-12](./docs/benchmarks/quic-fanout-20261212.zh-CN.md) |
 | MoonQUIC `56f97a5`，无损路径，100 个订阅端 | 收发两端重新构建，三轮收齐 37,500/37,500 帧，聚合目标 1 Gbps，接收吞吐中位数为 994.43 Mbps。 | [原生专项，2026-12-12](./docs/benchmarks/quic-tail-20261212.zh-CN.md) |
-| Chrome 与 MoonQUIC，20% 丢包，每轮 30 秒 | 28/30 轮通话通过，绘制 P99 中位数为 468.1 ms。两轮画面间隔超过 3 秒。 | [Chrome 专项，2026-12-12](./docs/benchmarks/quic-tail-20261212.zh-CN.md) |
+| Chrome 与 MoonQUIC，20% 丢包，双向 SFrame | 30 秒短测首次通过 30/30 轮，绘制 P99 中位数为 405.2 ms，匹配率中位数为 93.09%。控制流优先级为 200 时，10 分钟长测通过 3/4 轮，最长画面间隔为 1011.5 ms。 | [Chrome 控制流，2026-12-13](./docs/benchmarks/chrome-control-20261213.zh-CN.md) |
 
 测试条件、逐轮数据、适用范围和复测命令见[性能指南](./docs/performance.zh-CN.md)。
 

@@ -224,8 +224,9 @@ priv struct TrackHub {
   mut default_group_order : GroupOrder
   mut track_properties : Array[@wire.KeyValuePair]
   mut dynamic_groups : Bool
-  mut has_outstanding_new_group_req : Bool
-  mut outstanding_new_group_req : UInt64
+  /// Highest group successfully dispatched before the latest attempt.
+  mut prior_new_group : UInt64?
+  mut outstanding_new_group_req : UpstreamAction?
   mut upstream_paused : Bool
   mut muted : Bool
   mut cache : TrackCache
@@ -940,8 +941,8 @@ fn RelayEngine::get_or_create_track(
         default_group_order,
         track_properties: [],
         dynamic_groups: false,
-        has_outstanding_new_group_req: false,
-        outstanding_new_group_req: 0UL,
+        prior_new_group: None,
+        outstanding_new_group_req: None,
         upstream_paused: false,
         muted: self.muted_tracks.contains(track_key),
         cache: real_cache,

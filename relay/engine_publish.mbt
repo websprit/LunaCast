@@ -401,10 +401,32 @@ pub fn RelayEngine::register_publisher(
   hub.upstream_paused = false
   apply_track_properties(hub, track_properties)
   if old_pub != peer || !was_bound {
+    hub.prior_new_group = None
+    hub.outstanding_new_group_req = None
+    // A live publisher swap can restart group numbering at zero. Unlike
+    // cache eviction, it invalidates even the largest advertised location.
+    if was_bound {
+      hub.upstream_largest = None
+      hub.cache.clear()
+      hub.cache.largest = ObjLocation::none()
+    }
     // Clear stale group watermarks on existing subscribers so a fresh publisher starting at
     // Group 0 is never dropped as `DroppedStaleGroup`!
     for i = 0; i < hub.subs.length(); i = i + 1 {
-      if self.peers.get(hub.subs[i].peer_id.key) is Some(sp) {
+      let binding = hub.subs[i]
+      if self.peers.get(binding.peer_id.key) is Some(sp) {
+        if was_bound {
+          if binding.staged_head < binding.staged_replays.length() &&
+            sp.staged_replay_subs > 0 {
+            sp.staged_replay_subs -= 1
+          }
+          binding.staged_replays.clear()
+          binding.staged_head = 0
+          sp.pacer.discard_subscription_media({
+            req_id: binding.req_id,
+            track: tid,
+          })
+        }
         sp.pacer.reset_track_watermarks(tid)
       }
     }

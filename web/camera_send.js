@@ -17,33 +17,68 @@ export class CameraSendBudget {
     this.healthySince = null;
     this.lastDecrease = -Infinity;
     this.stalled = false;
+    this.critical = false;
   }
 
   // Under persistent pressure leave one capture interval for outstanding
   // writes to drain. A requested IDR bypasses thinning, never a full queue.
-  captureScale(occupancy, now, lastSend, forceKeyframe) {
+  captureScale(occupancy, now, lastSend, forceKeyframe, renditions) {
     const scale = this.sample(occupancy, now);
-    if (!forceKeyframe && scale <= 0.25 && occupancy >= RESUME &&
-        lastSend !== null && now - lastSend < 60) return 0;
-    return scale;
+    if (!scale || forceKeyframe || scale > 0.25 || lastSend === null || now - lastSend >= 60) return scale;
+    // The first delta can queue behind a multi-packet IDR before the
+    // outstanding stream count rises. Space captures before encoding.
+    let afterKeyframe = false;
+    for (const layer of renditions ?? []) {
+      if (layer.dynacastPaused) continue;
+      if (layer.needsKeyframe) return scale;
+      if (layer.encodedCount === 1) afterKeyframe = true;
+    }
+    return afterKeyframe || occupancy >= RESUME ? 0 : scale;
   }
 
-  // Space large IDRs farther apart at low bitrate. If capture slows down,
-  // refresh on the first submitted frame after 15 nominal 24 fps intervals.
-  keyframeDue(encodedCount, lastKeyframeMs, now) {
-    return encodedCount >= (this.scale <= 0.25 ? 16 : 12) ||
-      lastKeyframeMs === null || now - lastKeyframeMs >= 625;
+  // At a low rate an IDR can cost several ordinary frames. Limit periodic
+  // refreshes to two seconds at 24 fps, keeping the shorter fallback when
+  // capture itself falls below 16 fps. Explicit requests bypass this timer.
+  keyframeDue(encodedCount, lastKeyframeMs, now, shortRefresh = false) {
+    if (lastKeyframeMs === null) return true;
+    const elapsed = now - lastKeyframeMs;
+    if (this.scale > 0.25) return encodedCount >= 12 || elapsed >= 625;
+    if (shortRefresh) return encodedCount >= 16 || elapsed >= 625;
+    return encodedCount >= 48 || elapsed >= 2000 ||
+      // A burst can also delay peer feedback. At critical occupancy
+      // refresh an old GOP on the next admitted capture, never earlier.
+      (elapsed >= 625 && (this.critical || encodedCount * 1000 < elapsed * 16));
+  }
+
+  // Call only for a layer about to encode. The first IDR under a new
+  // SFrame key has no usable predecessor. If it is lost, the receiver
+  // may ignore every delta for that key without requesting a refresh.
+  beginFrame(layer, now) {
+    const keyframe = layer.needsKeyframe ||
+      this.keyframeDue(layer.encodedCount, layer.lastKeyframeMs, now, layer.shortRefresh);
+    if (keyframe) {
+      const kid = layer.frameEncryptor?.fn.kid;
+      const rotated = layer.lastKeyframeKid != null && layer.lastKeyframeKid !== kid;
+      // Also protect a large IDR still in flight across a bitrate cut.
+      layer.shortRefresh = rotated || this.scale > 0.25;
+      layer.lastKeyframeKid = kid;
+      layer.lastKeyframeMs = now;
+      layer.needsKeyframe = false;
+    }
+    layer.encodedCount = keyframe ? 1 : layer.encodedCount + 1;
+    return keyframe;
   }
 
   sample(occupancy, now = performance.now()) {
+    this.critical = occupancy >= CRITICAL;
     if (occupancy >= PAUSE) this.stalled = true;
     if (occupancy <= RESUME) this.stalled = false;
     if (occupancy >= BUSY) {
       this.congestedSince ??= now;
       // Allow a short burst, then wait for the lower bitrate to take effect.
       const sustained = now - this.congestedSince >= 100 && now - this.lastDecrease >= 400;
-      if (occupancy >= CRITICAL || sustained) {
-        this.scale = occupancy >= CRITICAL ? MIN_SCALE : Math.max(MIN_SCALE, this.scale / 3);
+      if (this.critical || sustained) {
+        this.scale = this.critical ? MIN_SCALE : Math.max(MIN_SCALE, this.scale / 3);
         this.lastDecrease = now;
       }
     } else {

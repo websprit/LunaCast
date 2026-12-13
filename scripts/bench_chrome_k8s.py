@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+import csv
 import json
+import math
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import subprocess
@@ -22,6 +25,7 @@ import tempfile
 
 import e2e_chrome_meeting as meeting
 import e2e_chrome_webtransport as wt
+from chrome_quic_trace import control_events
 
 # Keep these bidirectional UDP profiles aligned with bench_netem_matrix.sh.
 NETEM_PROFILES = {
@@ -31,6 +35,59 @@ NETEM_PROFILES = {
     "loss10_rtt60_reord2": {"loss-pct": 10, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
     "loss20_rtt60_reord2": {"loss-pct": 20, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
 }
+
+
+def write_group_trace(path: Path, trace: dict, log: str):
+    """Keep both clocks relative to Chrome sample start. Preserve unpaired events."""
+    events = []
+    for at, source, event, value in trace["events"]:
+        if (source not in ("sender1", "sender2") or event not in {
+                "request", "request_ok", "request_rejected", "request_error",
+                "publisher_request", "publisher_resume", "publisher_pause",
+                "encode_forced", "encode_periodic", "publish_idr", "receive_idr",
+        } or not math.isfinite(at) or value is not None and type(value) is not int):
+            raise ValueError("Unexpected browser group event")
+        events.append((at, source, "chrome", event, value))
+    for at, source, event, seq in trace.get("quic", ()):
+        if (source not in ("sender1", "sender2") or event not in ("quic_first", "quic_repeat", "quic_lost")
+                or not math.isfinite(at) or type(seq) is not int):
+            raise ValueError("Unexpected QUIC event")
+        events.append((at, source, "quic", event, seq))
+    for line in log.splitlines():
+        match = re.fullmatch(
+            r"LUNA_GROUP ([0-9]+) ([12]) "
+            r"(receive|enqueue|reject|dynacast|pause|held|resume|audio_bps|pto|cwnd|flight) ([0-9]+)", line)
+        if match:
+            at, sender, event, value = match.groups()
+            events.append((int(at), "sender" + sender, "sfu", event, int(value)))
+    if any(e[3] == "request_ok" for e in events) and not any(e[3] == "receive" for e in events):
+        print("Warning: browser requests but no SFU receive events. Check image and pod logs.", file=sys.stderr)
+    # Order within a millisecond is significant for the SFU. Preserve log order.
+    events.sort(key=lambda e: e[0])
+    with path.open("x", newline="", encoding="utf-8") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["offset_ms", "publisher", "clock", "event", "value"])
+        for at, source, clock, event, value in events:
+            writer.writerow([f"{at - trace['start_ms']:.1f}", source, clock, event, value])
+
+
+def finish_group_trace(path, trace, netlog, kubectl, name):
+    """Preserve partial evidence even if log capture or playback fails."""
+    problem = None
+    try:
+        log = subprocess.check_output(
+            [*kubectl, "logs", f"pod/{name}", "-c", "chrome-sfu"], text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        log, problem = "", exc
+    if netlog:
+        try:
+            trace["quic"] = control_events(netlog, trace)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            problem = exc
+    write_group_trace(path, trace, log)
+    if problem:
+        raise RuntimeError("Incomplete group trace. Preserved available events.") from problem
 
 
 def main() -> int:
@@ -63,7 +120,27 @@ def main() -> int:
         "--require-output", action="store_true",
         help="Require 25 audio queue admissions/s and 10 canvas draws/s, with no gap of 1 s or longer",
     )
+    parser.add_argument(
+        "--frame-trace", type=Path, metavar="CSV",
+        help="Write per-video-frame Chrome timings to a new CSV, including frames missing at the receiver",
+    )
+    parser.add_argument(
+        "--group-trace", type=Path, metavar="CSV",
+        help="Record Chrome and SFU keyframe feedback events in a new CSV, including startup and tail",
+    )
+    parser.add_argument(
+        "--trace-quic", action="store_true",
+        help="Add Chrome QUIC stream send and loss events to --group-trace using a temporary NetLog",
+    )
     args = parser.parse_args()
+    if args.trace_quic and not args.group_trace:
+        parser.error("--trace-quic requires --group-trace")
+    if args.group_trace and args.frame_trace and args.group_trace.resolve() == args.frame_trace.resolve():
+        parser.error("--group-trace and --frame-trace need distinct files")
+    if args.group_trace and args.group_trace.exists():
+        parser.error("--group-trace needs a new file")
+    if args.frame_trace and args.frame_trace.exists():
+        parser.error("--frame-trace needs a new file")
     if args.handshake_batches < 0:
         parser.error("--handshake-batches must be nonnegative")
     if args.handshake_batches and not args.profile:
@@ -157,7 +234,9 @@ def main() -> int:
                     "--allow-insecure-transport=true", "--high-throughput",
                     f"--allowed-origins=https://127.0.0.1:{port}",
                 ],
-                "env": list(auth.values()),
+                "env": list(auth.values()) + (
+                    [{"name": "LUNACAST_TRACE_GROUP_UPDATES", "value": "1"}] if args.group_trace else []
+                ),
                 "readinessProbe": {"httpGet": {"path": "/readyz", "port": 8080}, "periodSeconds": 1},
                 "volumeMounts": [{"name": "tls", "mountPath": "/tls", "readOnly": True}],
             }, {
@@ -234,9 +313,22 @@ def main() -> int:
             "profile": args.profile, "server_quic_engine": args.quic_engine,
             "server_quic_cc": effective_cc, **netem,
         }))
-        return meeting.main(signing_seed=seed, netem_port=netem_port,
-                            sample_seconds=args.sample_seconds, require_output=args.require_output,
-                            handshake_batches=args.handshake_batches, handshake_mode=args.handshake_mode)
+        group_trace = {} if args.group_trace else None
+        netlog = Path(tmp) / "netlog.json" if args.trace_quic else None
+        try:
+            return meeting.main(signing_seed=seed, netem_port=netem_port,
+                                sample_seconds=args.sample_seconds, require_output=args.require_output,
+                                handshake_batches=args.handshake_batches, handshake_mode=args.handshake_mode,
+                                frame_trace=args.frame_trace, group_trace=group_trace, netlog=netlog)
+        finally:
+            if group_trace:
+                failed = sys.exc_info()[0] is not None
+                try:
+                    finish_group_trace(args.group_trace, group_trace, netlog, kubectl, name)
+                except Exception as exc:
+                    if not failed:
+                        raise
+                    print(f"Warning: incomplete group trace ({type(exc).__name__})", file=sys.stderr)
 
 
 if __name__ == "__main__":

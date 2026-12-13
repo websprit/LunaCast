@@ -908,6 +908,28 @@ pub fn PeerPacer::clear_subscription(
   sub : SubKey,
   code~ : UInt64 = @wire.reset_cancelled,
 ) -> UInt64 {
+  self.discard_subscription_media(sub, code~)
+  let mut opened = 0UL
+  let mut k = 0
+  while k < self.watermarks.length() {
+    if self.watermarks[k].sub == sub {
+      opened = self.watermarks[k].opened_streams
+      ignore(self.watermarks.remove(k))
+    } else {
+      k += 1
+    }
+  }
+  opened
+}
+
+///|
+/// During live publisher replacement keep the subscriber's layer caps
+/// and cumulative PUBLISH_DONE stream count across the cutover.
+fn PeerPacer::discard_subscription_media(
+  self : PeerPacer,
+  sub : SubKey,
+  code~ : UInt64 = @wire.reset_cancelled,
+) -> Unit {
   // Remove matching datagrams from dg_ring.
   let dg_n = self.dg_ring.length()
   for i = 0; i < dg_n; i = i + 1 {
@@ -934,17 +956,6 @@ pub fn PeerPacer::clear_subscription(
       j += 1
     }
   }
-  let mut opened = 0UL
-  let mut k = 0
-  while k < self.watermarks.length() {
-    if self.watermarks[k].sub == sub {
-      opened = self.watermarks[k].opened_streams
-      ignore(self.watermarks.remove(k))
-    } else {
-      k += 1
-    }
-  }
-  opened
 }
 
 ///|

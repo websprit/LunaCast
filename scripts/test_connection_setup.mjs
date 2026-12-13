@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
-import { LunaCastSession, QMUX_STREAM_DATA } from "../web/lunacast_client.js";
+import { LunaCastSession, QMUX_RESET_STREAM, QMUX_STOP_SENDING, QMUX_STREAM_DATA } from "../web/lunacast_client.js";
 
 const wasm = readFileSync(new URL("../web/lunacast_wasm.wasm", import.meta.url));
 
@@ -74,16 +74,20 @@ function fixture(t, mode, {
           }}));
         }});
       }
-      async createUnidirectionalStream() {
+      async createUnidirectionalStream(options) {
+        peer.setupOrder = options?.sendOrder;
         return new WritableStream({write(data) {
           peer.setups++;
           written.resolve(data.slice());
           if (stallWrite) return startWrite.promise;
         }});
       }
-      async createBidirectionalStream() {
+      async createBidirectionalStream(options) {
+        peer.requestOrder = options?.sendOrder;
         return {
-          readable: new ReadableStream(),
+          readable: new ReadableStream({start(input) {
+            peer.resetLastStream = () => input.error(new Error("stream reset"));
+          }}),
           writable: new WritableStream({write() { peer.subscriptions++; }}),
         };
       }
@@ -178,6 +182,253 @@ test("explicit close releases connect even if the control writer stalls", async 
   session.close();
   await assert.rejects(connect, /closed/i);
   assert.equal(peer.closed, true);
+});
+
+async function subscriber(t, mode = "wt") {
+  const {session, peer, connect, written} = fixture(t, mode);
+  const setup = await written;
+  peer.send(setup);
+  await connect;
+  const sid = await session.subscribeTrack(["room", "demo", "alice"], "video-720");
+  assert.equal(peer.subscriptions, 1);
+  return {session, peer, sid};
+}
+
+test("WebTransport control streams take priority over audio and video", async t => {
+  const {peer} = await subscriber(t);
+  assert.equal(peer.setupOrder, 200);
+  assert.equal(peer.requestOrder, 200);
+});
+
+test("WT refresh reports a failed write without poisoning the next subscription", async t => {
+  const {session, peer, sid} = await subscriber(t);
+  const second = await session.subscribeTrack(["room", "demo", "bob"], "video-720");
+  t.mock.method(session.wtBidiWriters.get(sid), "write", async () => { throw new Error("write failed"); });
+  const failed = session.updatePause(sid, false, true);
+  const sent = session.updatePause(Number(second), false, true);
+  assert.deepEqual(await Promise.all([failed, sent]), [false, true]);
+  assert.equal(peer.subscriptions, 3);
+});
+
+test("a WT refresh queued across a reset cannot open a replacement request stream", async t => {
+  const {session, peer, sid} = await subscriber(t);
+  const gate = Promise.withResolvers();
+  session.actionChain = gate.promise;
+  const pending = session.updatePause(sid, false, true);
+  peer.resetLastStream();
+  await nextTurn();
+  assert.equal(session.wtBidiWriters.has(sid), false);
+  gate.resolve();
+  assert.equal(await pending, false);
+  assert.equal(peer.subscriptions, 1);
+  assert.equal(session.wtBidiWriters.size, 0);
+});
+
+test("a WT refresh cannot report success after a reset during its write", async t => {
+  const {session, peer, sid} = await subscriber(t);
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  t.mock.method(session.wtBidiWriters.get(sid), "write", () => {
+    started.resolve();
+    return gate.promise;
+  });
+  const pending = session.updatePause(sid, false, true);
+  await started.promise;
+  peer.resetLastStream();
+  await nextTurn();
+  gate.resolve();
+  assert.equal(await pending, false);
+});
+
+test("closing a session cancels queued WT feedback", async t => {
+  const {session, peer, sid} = await subscriber(t);
+  const pending = session.updatePause(sid, false, true);
+  session.close();
+  assert.equal(await pending, false);
+  assert.equal(peer.subscriptions, 1);
+});
+
+test("QMUX refresh only succeeds on an open WebSocket", async t => {
+  const {session, peer, sid} = await subscriber(t, "ws");
+  assert.equal(await session.updatePause(sid, false, true), true);
+  session.qmux.ws.readyState = 2;
+  assert.equal(await session.updatePause(sid, false, true), false);
+  assert.equal(peer.subscriptions, 2);
+  assert.equal(session.qmux.pendingUpdates.size, 0);
+});
+
+test("a throwing QMUX send releases its pending update", async t => {
+  const {session, peer, sid} = await subscriber(t, "ws");
+  const send = t.mock.method(session.qmux.ws, "send", () => { throw new Error("send failed"); });
+  assert.equal(await session.updatePause(sid, false, true), false);
+  assert.equal(session.qmux.pendingUpdates.size, 0);
+  send.mock.restore();
+  assert.equal(await session.updatePause(sid, false, true), true);
+  assert.equal(peer.subscriptions, 2);
+});
+
+for (const [kind, tag] of [["RESET_STREAM", QMUX_RESET_STREAM], ["STOP_SENDING", QMUX_STOP_SENDING]]) {
+  test(`QMUX ${kind} cancels only the affected stream's queued updates`, async t => {
+    const {session, peer, sid} = await subscriber(t, "ws");
+    const second = await session.subscribeTrack(["room", "demo", "bob"], "video-720");
+    const reset = t.mock.method(session.qmux, "sendReset", () => {});
+    const gate = Promise.withResolvers();
+    session.actionChain = gate.promise;
+    const first = session.updatePause(sid, false, true);
+    const other = session.updatePause(second, false, true);
+    const last = session.updatePause(Number(sid), true);
+    session.qmux.ws.onmessage({data: Uint8Array.of(tag, Number(sid), 0).buffer});
+    gate.resolve();
+    const results = await Promise.all([first, other, last]);
+    await session.actionChain;
+    assert.deepEqual(results, [false, true, false]);
+    assert.equal(peer.subscriptions, 3);
+    assert.equal(reset.mock.callCount(), 1);
+    assert.equal(reset.mock.calls[0].arguments[0], sid);
+    assert.equal(await session.updatePause(sid, false, true), false);
+    assert.equal(session.qmux.pendingUpdates.size, 0);
+  });
+}
+
+async function publisher(t) {
+  const {session, peer, connect, written} = fixture(t, "wt");
+  const setup = await written;
+  peer.send(setup);
+  await connect;
+  const orders = [];
+  const fin = Promise.withResolvers();
+  t.after(() => fin.resolve());
+  session.wt.createUnidirectionalStream = async ({sendOrder} = {}) => {
+    orders.push(sendOrder);
+    return new WritableStream({close: () => fin.promise});
+  };
+  let id = 0n;
+  const send = (kind = "delta") => session.publishLocFrame({
+    trackAlias: kind === "audio" ? 1n : 0n, groupId: 1n, objectId: id++,
+    timestampUs: id * 1000n, isAudio: kind === "audio", isKeyframe: kind === "key",
+    payload: Uint8Array.of(1),
+  });
+  return {session, peer, send, orders, fin};
+}
+
+test("WT event timelines share the soft limit and leave room for live audio", async t => {
+  const {session, send, orders, fin} = await publisher(t);
+  const gate = Promise.withResolvers();
+  session.actionChain = gate.promise;
+  const calls = Array.from({length: 65}, (_, i) => session.publishEventTimeline({
+    groupId: BigInt(i), records: [{T: i, data: "test"}],
+  }));
+  assert.equal(session.uniQueue.length, 64);
+  assert.equal((await send("audio")).sent, true);
+  gate.resolve();
+  fin.resolve();
+  assert.deepEqual(await Promise.all(calls), [...Array(64).fill(true), false]);
+  await session._waitForUniDrain(1000);
+  assert.deepEqual(orders, [...Array(64).fill(undefined), 100]);
+});
+
+test("WT counts media blocked on control toward both queue limits and drain", async t => {
+  const {session, peer, send, orders, fin} = await publisher(t);
+  const gate = Promise.withResolvers();
+  session.actionChain = gate.promise;
+  for (let i = 0; i < 64; i++) assert.equal((await send()).sent, true);
+  assert.deepEqual(await send(), {sent: false, backpressure: "soft"});
+  assert.equal(session.mediaSendOccupancy, 1);
+  assert.equal((await send("key")).sent, true);
+  // Fill remaining slots, then replace every queued delta with audio.
+  for (let i = 0; i < 191; i++) assert.equal((await send("audio")).sent, true);
+  assert.deepEqual(await send("audio"), {sent: false, backpressure: "hard"});
+  assert.deepEqual(await send("key"), {sent: false, backpressure: "hard"});
+  let idle = false;
+  const drained = session._waitForUniDrain().then(() => { idle = true; });
+  const subscribed = session.subscribeRoomCatalog("demo");
+  await nextTurn();
+  assert.equal(idle, false);
+  assert.equal(orders.length, 0);
+  gate.resolve();
+  await subscribed;
+  await nextTurn();
+  assert.equal(peer.subscriptions, 1);
+  assert.equal(orders.length, 32);
+  assert.equal(idle, false);
+  fin.resolve();
+  await drained;
+  assert.deepEqual(orders, [50, ...Array(191).fill(100)]);
+  assert.equal(session.mediaSendOccupancy, 0);
+});
+
+test("WT stream completion cannot bypass pending control and rejection frees only its group", async t => {
+  const {session, send, orders, fin} = await publisher(t);
+  await send();
+  await nextTurn();
+  const gate = Promise.withResolvers();
+  session.actionChain = gate.promise;
+  await send("key");
+  session.actionChain = gate.promise.catch(() => {});
+  await send("audio");
+  fin.resolve();
+  await nextTurn();
+  assert.deepEqual(orders, [10]);
+  assert.equal(session.mediaSendOccupancy, 1);
+  gate.reject(new Error("failed control write"));
+  await session._waitForUniDrain();
+  assert.deepEqual(orders, [10, 100]);
+  assert.equal(session.mediaSendOccupancy, 0);
+});
+
+test("WT capacity checks and failed encodes do not evict pending frames", async t => {
+  const {session, send, orders, fin} = await publisher(t);
+  const gate = Promise.withResolvers();
+  session.actionChain = gate.promise;
+  await send();
+  await send();
+  for (let i = 0; i < 190; i++) await send("audio");
+  assert.equal(session.canSendMedia(true, false), true);
+  t.mock.method(session.client, "encodeLocFrameHeader", () => { throw new Error("bad header"); });
+  await assert.rejects(send("key"), /bad header/);
+  gate.resolve();
+  fin.resolve();
+  await session._waitForUniDrain();
+  assert.deepEqual(orders, [10, 10, ...Array(190).fill(100)]);
+});
+
+test("WT close releases drain and discards media still waiting on control", async t => {
+  const {session, send, orders} = await publisher(t);
+  const gate = Promise.withResolvers();
+  session.actionChain = gate.promise;
+  await send("key");
+  let idle = false;
+  const drained = session._waitForUniDrain().then(() => { idle = true; });
+  await nextTurn();
+  assert.equal(idle, false);
+  session.close();
+  await drained;
+  gate.resolve();
+  await nextTurn();
+  assert.deepEqual(orders, []);
+  assert.equal(session.mediaSendOccupancy, 0);
+});
+
+test("WT counts polled Wasm media and releases a timed-out drain without sending early", async t => {
+  const {session, send, orders, fin} = await publisher(t);
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  session.client.encodeLocFrameHeader = undefined;
+  const gate = Promise.withResolvers();
+  session.actionChain = gate.promise;
+  const pending = [...Array.from({length: 64}, () => send()), send("audio")];
+  assert.equal(session.canSendMedia(false, false), false);
+  const timed = session._waitForUniDrain(10);
+  const drained = session._waitForUniDrain();
+  t.mock.timers.tick(10);
+  await timed;
+  assert.equal(session.uniIdleResolvers.length, 1);
+  assert.equal(orders.length, 0);
+  gate.resolve();
+  fin.resolve();
+  await Promise.all(pending);
+  await drained;
+  assert.deepEqual(orders, [...Array(64).fill(10), 100]);
+  assert.equal(session.mediaSendOccupancy, 0);
 });
 
 test("failed WT falls back to WSS and still requires MOQT SETUP", async t => {

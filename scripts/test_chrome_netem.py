@@ -2,18 +2,110 @@
 """Synthetic Chrome call probes. No browser or cluster required."""
 
 import contextlib
+import csv
 import io
 import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from bench_chrome_k8s import NETEM_PROFILES, main as bench_main
 from e2e_chrome_meeting import (
     netem_measurements, report_netem_call, report_netem_handshake, verify_netem_call, verify_netem_handshakes,
+    write_netem_frame_trace,
 )
 
 
+class GroupTraceTests(unittest.TestCase):
+    def test_quic_needs_group_trace(self):
+        argv = ["bench", "--namespace", "test", "--image", "test", "--trace-quic"]
+        with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                bench_main()
+        self.assertIn("--trace-quic requires --group-trace", err.getvalue())
+
+    def test_log_failure_keeps_other_evidence_and_reports_incomplete_trace(self):
+        import bench_chrome_k8s as bench
+        with tempfile.TemporaryDirectory() as root:
+            trace = dict(start_ms=1000, events=[(1020, "sender1", "request", 1)])
+            path = Path(root, "partial.csv")
+            with patch.object(bench.subprocess, "check_output", side_effect=OSError("failed")), \
+                    patch.object(bench, "control_events", return_value=[(1095, "sender1", "quic_first", 1)]):
+                with self.assertRaisesRegex(RuntimeError, "Incomplete group trace"):
+                    bench.finish_group_trace(path, trace, Path("unused"), ["kubectl"], "test")
+            with path.open() as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([r["clock"] for r in rows], ["chrome", "quic"])
+            self.assertEqual(rows[1]["offset_ms"], "95.0")
+
+    def test_quic_trace_does_not_copy_arbitrary_network_fields(self):
+        import bench_chrome_k8s as bench
+        with tempfile.TemporaryDirectory() as root:
+            trace = dict(start_ms=1000, events=[], quic=[(1000, "sender1", "connection_id", 1)])
+            path = Path(root, "unsafe.csv")
+            with self.assertRaises(ValueError):
+                bench.write_group_trace(path, trace, "")
+            self.assertFalse(path.exists())
+
+    def test_merge_only_known_events_and_keep_independent_number_spaces(self):
+        import bench_chrome_k8s as bench
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "groups.csv")
+            trace = dict(start_ms=1000, end_ms=1500, events=[
+                (998.5, "sender1", "request", 5),
+                (1001.1, "sender1", "request_ok", 5),
+                (1006, "sender1", "publisher_request", None),
+                (1020, "sender1", "publish_idr", 31),
+                (1510, "sender1", "receive_idr", 31),
+            ])
+            log = ("do not copy tokens\nLUNA_GROUP 1003 1 receive 72\n"
+                   "LUNA_GROUP 1004 1 enqueue 31\nLUNA_GROUP 1005 2 reject 7\n"
+                   "LUNA_GROUP 1005 1 enqueue 32 secret\nLUNA_GROUP 1010 3 receive 5\n"
+                   "LUNA_GROUP 1010 2 pause 80000\nLUNA_GROUP 1010 2 flight 3124\n"
+                   "LUNA_GROUP 1015 2 resume 400000\n")
+            bench.write_group_trace(path, trace, log)
+            with path.open() as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([r["event"] for r in rows], [
+                "request", "request_ok", "receive", "enqueue", "reject",
+                "publisher_request", "pause", "flight", "resume", "publish_idr", "receive_idr"])
+            self.assertEqual([r["value"] for r in rows],
+                             ["5", "5", "72", "31", "7", "", "80000", "3124", "400000", "31", "31"])
+            self.assertEqual(rows[0]["offset_ms"], "-1.5")
+            self.assertEqual(rows[4]["publisher"], "sender2")
+            self.assertEqual(rows[-1]["offset_ms"], "510.0")
+            with self.assertRaises(FileExistsError):
+                bench.write_group_trace(path, trace, log)
+
+    def test_warn_if_only_browser_saw_requests(self):
+        import bench_chrome_k8s as bench
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stderr(io.StringIO()) as err:
+            trace = dict(start_ms=1000, events=[])
+            bench.write_group_trace(Path(root, "idle.csv"), trace, "")
+            self.assertFalse(err.getvalue())
+            trace["events"].append((1020, "sender1", "request_ok", 1))
+            bench.write_group_trace(Path(root, "requests.csv"), trace, "")
+            self.assertIn("no SFU receive", err.getvalue())
+
+    def test_trace_outputs_must_be_distinct(self):
+        argv = ["bench", "--namespace", "test", "--image", "test",
+                "--frame-trace", "a.csv", "--group-trace", "./a.csv"]
+        with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                bench_main()
+            self.assertIn("distinct", err.getvalue())
+
+
 class NetemProfilesTest(unittest.TestCase):
+    def test_frame_trace_refuses_an_existing_path_before_setup(self):
+        argv = ["bench", "--namespace", "test", "--image", "test", "--frame-trace", __file__]
+        with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as raised:
+                bench_main()
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--frame-trace", err.getvalue())
+
     def test_unknown_handshake_mode_is_rejected_before_setup(self):
         argv = ["bench", "--namespace", "test", "--image", "test", "--handshake-mode", "other"]
         with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()) as err:
@@ -194,7 +286,68 @@ class NetemHandshakeTest(unittest.TestCase):
                 self.assertEqual(result["join_ms"], 800 if isinstance(timing, dict) else None)
 
 
+class FrameTraceTest(unittest.TestCase):
+    def test_trace_precedes_playback_failure(self):
+        timing = {"opens": [{"status": "ready", "elapsedMs": 100}]}
+        snap = {"joined": True, "transport": "WebTransport", "e2eeEnabled": True,
+                "stats": {"e2eeAuthFailures": 0, "e2eeDecryptedFrames": 10, "e2eeEncryptedFrames": 10}}
+        probe = {"endpoints": ["test"]}
+        replies = [timing, True, timing, True, 100, 5100, snap, probe, snap, probe]
+        with patch("e2e_chrome_meeting.create_page_session", side_effect=["tab1", "tab2"]), \
+                patch("e2e_chrome_meeting.wait_meeting_ready"), patch("e2e_chrome_meeting.poll_snapshot"), \
+                patch("e2e_chrome_meeting.time.sleep"), patch("e2e_chrome_meeting.write_netem_frame_trace") as write, \
+                patch("e2e_chrome_meeting.report_netem_call", side_effect=RuntimeError("playback failed")), \
+                patch("e2e_chrome_meeting.eval_await", side_effect=replies), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "playback failed"):
+                verify_netem_call(None, 1234, "code", "test", frame_trace=Path("trace.csv"))
+        write.assert_called_once_with(Path("trace.csv"), [probe, probe], 100, 5100)
+
+    def test_tracks_opposite_tab_preserves_missing_stages_and_bounds_tail(self):
+        def tab():
+            return {"trace": {"frames": [], "inputs": [], "late": []}, "endpoints": ["private-url"],
+                    "received": {"video": []}, "decoded": {"video": []}, "output": {"video": []}}
+
+        tx, rx = tab(), tab()
+        tx["trace"]["frames"] = [
+            {"pts": p, "publish": at, "key": p == 2, "bytes": 45, "queued": 2, "inFlight": 1,
+             "admitted": p != 3, "private": "secret"} for p, at in enumerate([0, 100, 150, 160, 201])
+        ]
+        tx["trace"]["frames"][2].update(start=152, opened=153, write=154, written=155, closed=156)
+        tx["output"]["video"] = [[3, 199]]
+        rx["received"]["video"] = [[2, 168], [1, 180]]
+        rx["trace"].update(inputs=[[2, 172]], late=[1])
+        rx["decoded"]["video"] = [[2, 178], [1, 1201]]
+        rx["output"]["video"] = [[2, 211]]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "trace.csv"
+            write_netem_frame_trace(path, [tx, rx], 100, 200)
+            with self.assertRaises(FileExistsError):
+                write_netem_frame_trace(path, [tx, rx], 100, 200)
+            data = path.read_text()
+        self.assertNotIn("private-url", data)
+        self.assertNotIn("secret", data)
+        rows = list(csv.DictReader(io.StringIO(data)))
+        self.assertEqual([row["pts_us"] for row in rows], ["1", "2", "3"])
+        late, drawn, rejected = rows
+        self.assertEqual((late["late"], late["decoded_ms"], late["draw_ms"]), ("1", "", ""))
+        self.assertEqual((rejected["admitted"], rejected["received_ms"], rejected["draw_ms"]), ("0", "", ""))
+        self.assertEqual((drawn["sender"], drawn["receiver"], drawn["keyframe"]), ("sender1", "sender2", "1"))
+        stages = ("publish", "start", "opened", "write", "written", "closed", "received", "input", "decoded", "draw")
+        self.assertEqual([float(drawn[name + "_ms"]) for name in stages], [50, 52, 53, 54, 55, 56, 68, 72, 78, 111])
+
+
 class NetemMeasurementsTest(unittest.TestCase):
+    def test_skew_uses_first_audio_callback_on_ties_and_moves_past_duplicates(self):
+        tx, rx = probes()
+        # Two audio callbacks per clock tick. The video always falls
+        # exactly halfway between ticks and matches the first PTS.
+        audio = [(i * 1000, (i // 2) * 40) for i in range(250)]
+        video = [(i * 2000, i * 40 + 20) for i in range(124)]
+        for frames in (tx["sent"], rx["received"], rx["decoded"]):
+            frames.update(audio=audio, video=video)
+        result = netem_measurements(tx, rx, 0, 5000)
+        self.assertEqual(result["decode_av_skew_p95_ms"], 0)
+
     def test_media_bitrate_uses_encrypted_payloads_inside_the_live_sample(self):
         tx, rx = probes()
         tx["sizes"] = {

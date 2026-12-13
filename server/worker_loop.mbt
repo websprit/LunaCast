@@ -511,6 +511,7 @@ pub async fn WorkerRuntime::run(
             }
             let c = ActivePeerConn::new(
               pid,
+              ws_peers=self.ws_peers,
               is_mesh=false,
               auth=self.auth,
               allowed_origins=self.cfg.allowed_origins,

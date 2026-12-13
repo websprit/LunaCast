@@ -309,6 +309,9 @@ fn WorkerRuntime::dispatch_dynacast_action(
     for entry in pc.req_streams {
       if entry.1 is PubTrack(tr, _) && tr == target_track {
         if pc.moqt.send_request_update(entry.0, params) is Some(_) {
+          if group_trace_enabled && !(act is @sfu.PauseUpstream(..)) {
+            trace_video_group(tr, "dynacast", 0UL)
+          }
           if self.sess_refs.get(cid) is Some(s) {
             pc.flush_moqt(s, now_us)
           }
@@ -319,7 +322,7 @@ fn WorkerRuntime::dispatch_dynacast_action(
   }
   for _, wp in self.ws_peers {
     if wp.published_tracks.contains(target_track) {
-      (wp.dynacast_upd_fn)(target_track, params)
+      ignore((wp.send_track_update_fn)(target_track, params))
       return
     }
   }
@@ -364,7 +367,14 @@ fn WorkerRuntime::apply_peer_switch_action(
         let now_ms = (now_us / 1000L).reinterpret_as_uint64()
         let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
         let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
-          dispatch_upstream_action(uact, now_us, now_ms, find_conn)
+          dispatch_upstream_action(
+            uact,
+            now_us,
+            now_ms,
+            find_conn,
+            self.relay,
+            ws_peers=self.ws_peers,
+          )
         }
         for entry in pc.req_streams {
           if entry.1 is SubSubscribe(req_id) &&

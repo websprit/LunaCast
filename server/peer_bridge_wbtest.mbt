@@ -40,7 +40,7 @@ test "wt_check_protocol_offer enforces strict RFC 9651 Structured Field List mat
 test "ActivePeerConn tracks and removes request streams, tracks, and prefixes accurately" {
   let relay = @relay.RelayEngine::new()
   guard relay.add_peer() is Some(pid) else { fail("add_peer failed") }
-  let pc = ActivePeerConn::new(pid)
+  let pc = ActivePeerConn::new(pid, ws_peers=Map([]))
   let ns : @wire.TrackNamespace = { parts: [b"live", b"room1"], }
   let tr : @wire.FullTrackName = { track_ns: ns, name: b"video", }
 

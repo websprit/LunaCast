@@ -222,20 +222,25 @@ fn maybe_forward_new_group_request(
   } else {
     req_group
   }
-  if hub.has_outstanding_new_group_req &&
-    hub.outstanding_new_group_req >= eff_req {
+  // The callback rejects failed sends synchronously. If the previous attempt
+  // survived, retain just its group so a failed higher request cannot erase it.
+  if hub.outstanding_new_group_req
+    is Some(RequestNewGroupUpstream(requested_group=pending, ..)) {
+    if pending >= eff_req {
+      return
+    }
+    hub.prior_new_group = Some(pending)
+  } else if hub.prior_new_group is Some(prior) && prior >= eff_req {
     return
   }
-  hub.has_outstanding_new_group_req = true
-  hub.outstanding_new_group_req = eff_req
-  on_upstream(
-    RequestNewGroupUpstream(
-      peer=hub.publisher_peer,
-      track_id=tid,
-      track=hub.full_name,
-      requested_group=eff_req,
-    ),
+  let action : UpstreamAction = RequestNewGroupUpstream(
+    peer=hub.publisher_peer,
+    track_id=tid,
+    track=hub.full_name,
+    requested_group=eff_req,
   )
+  hub.outstanding_new_group_req = Some(action)
+  on_upstream(action)
 }
 
 ///|

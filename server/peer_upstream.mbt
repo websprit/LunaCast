@@ -420,6 +420,8 @@ fn dispatch_upstream_action(
   now_us : Int64,
   now_ms : UInt64,
   find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
+  relay : @relay.RelayEngine,
+  ws_peers~ : Map[@relay.PeerId, ActiveWsPeer],
   on_opened_pull~ : (ActivePeerConn, UInt64) -> Unit = (_, _) => (),
   on_open_failed~ : () -> Unit = () => (),
 ) -> Unit {
@@ -499,8 +501,16 @@ fn dispatch_upstream_action(
       track_id=tid,
       track=utr,
       requested_group~,
-    ) =>
-      if find_conn_by_peer(up_peer) is Some((up_conn, up_sess)) {
+    ) => {
+      let upd_params : Array[@wire.MessageParam] = [
+        {
+          ptype: @wire.param_new_group_request,
+          value: @wire.VarInt(requested_group),
+        },
+      ]
+      let mut delivered = false
+      if find_conn_by_peer(up_peer) is Some((up_conn, up_sess)) &&
+        !up_conn.closed {
         let mut target_bsid : UInt64? = None
         for entry in up_conn.req_streams {
           match entry.1 {
@@ -515,17 +525,19 @@ fn dispatch_upstream_action(
             _ => ()
           }
         }
-        if target_bsid is Some(bsid) {
-          let upd_params : Array[@wire.MessageParam] = [
-            {
-              ptype: @wire.param_new_group_request,
-              value: @wire.VarInt(requested_group),
-            },
-          ]
-          ignore(up_conn.moqt.send_request_update(bsid, upd_params))
+        if target_bsid is Some(bsid) &&
+          up_conn.moqt.send_request_update(bsid, upd_params) is Some(_) {
+          delivered = true
           up_conn.flush_moqt(up_sess, now_us)
         }
+      } else if ws_peers.get(up_peer) is Some(wp) {
+        delivered = (wp.send_track_update_fn)(utr, upd_params)
       }
+      if !delivered {
+        relay.reject_new_group(uact)
+      }
+      trace_group_update(utr, requested_group, delivered)
+    }
   }
 }
 

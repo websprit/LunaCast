@@ -20,10 +20,13 @@ address and LUNACAST_AUTH_ED25519_SEED_HEX to the matching test signing seed.
 The loopback HTTPS portal uses port LUNACAST_E2E_WEB_PORT (default 18743),
 which must be allowlisted by the SFU. QUIC, admin and native WSS use ports
 4433, 8080 and 8443. Set LUNACAST_E2E_WSS_PORT=0 to use the portal WSS proxy.
+Set LUNACAST_E2E_DROP_RATCHET_IDR=1 to drop the first authenticated video IDR
+after rotation at each receiver during the cluster ratchet check.
 """
 
 from __future__ import annotations
 
+import csv
 import fcntl
 import hashlib
 import ipaddress
@@ -72,7 +75,8 @@ def pick_wildcard_free_ports() -> tuple[int, int, int]:
 class HttpsAwareCdpSession:
     """CDP `--remote-debugging-pipe` session allowing self-signed HTTPS & multi-origin QUIC."""
 
-    def __init__(self, chrome_bin: str, quic_origins: list[str]) -> None:
+    def __init__(self, chrome_bin: str, quic_origins: list[str], netlog: Path | None = None) -> None:
+        self.netlog = netlog
         self.profile_dir = tempfile.mkdtemp(prefix="lunacast_chrome_meet_")
         self.stderr_path = os.path.join(self.profile_dir, "chrome_stderr.log")
         self._stderr_fp = open(self.stderr_path, "wb+")
@@ -94,6 +98,7 @@ class HttpsAwareCdpSession:
         args = [
             chrome_bin,
             "--headless=new",
+            *([f"--log-net-log={netlog}"] if netlog else []),
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-gpu",
@@ -141,6 +146,13 @@ class HttpsAwareCdpSession:
             return ""
 
     def close(self) -> None:
+        if self.netlog and self.proc.poll() is None:
+            # Give Chrome a chance to drain its asynchronous NetLog writer.
+            try:
+                self.call("Browser.close", timeout=3)
+                self.proc.wait(timeout=5)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                pass
         for fd in (self.wfd, self.rfd):
             try:
                 os.close(fd)
@@ -283,6 +295,22 @@ def eval_await(cdp: HttpsAwareCdpSession, sid: str, expr: str, timeout: float = 
     if "exceptionDetails" in res:
         raise RuntimeError(f"Page JS exception: {res['exceptionDetails']}")
     return res.get("result", {}).get("value")
+
+
+def check_ratchet_recovery(cdp: HttpsAwareCdpSession, sid: str) -> None:
+    deadline = time.monotonic() + 4
+    try:
+        while True:
+            stats = eval_await(cdp, sid, "window.ratchetLoss.stats")
+            if (stats["short_refresh"] and stats["draws"] >= 2) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+    finally:
+        eval_await(cdp, sid, "window.ratchetLoss.restore()")
+    print("CHROME_RATCHET_LOSS", json.dumps(stats))
+    if (not stats["short_refresh"] or stats["skipped"] < 1 or stats["draws"] < 2 or
+            stats["first_draw_ms"] is None or stats["first_draw_ms"] >= 1000):
+        raise RuntimeError("Missing video recovery after dropping the first IDR under the new key")
 
 
 def wait_meeting_ready(cdp: HttpsAwareCdpSession, sid: str, timeout: float = 12.0) -> None:
@@ -485,11 +513,19 @@ def netem_measurements(tx: dict, rx: dict, start_ms: float, end_ms: float,
         result["video"]["keyframe_payload_max_bytes"] = max(
             (n for n, at in tx["sizes"]["keyframe"] if start_ms <= at <= end_ms), default=None
         )
+    # Both callback lists are chronological. Keep the first sample on
+    # ties and advance just once through the audio for long calls.
+    audio_pts = {}
+    for pts, at in outputs["audio"]:
+        audio_pts.setdefault(at, pts)
+    times = list(audio_pts)
     skew = []
-    if outputs["audio"]:
+    if times:
+        i = 0
         for pts, at in outputs["video"]:
-            nearest_audio = min(outputs["audio"], key=lambda sample: abs(sample[1] - at))
-            skew.append(abs(nearest_audio[0] - pts) / 1000)
+            while i + 1 < len(times) and abs(times[i + 1] - at) < abs(times[i] - at):
+                i += 1
+            skew.append(abs(audio_pts[times[i]] - pts) / 1000)
     result["decode_av_skew_p95_ms"] = percentile(skew, 95)
     result["keyframes"] = {
         key: sum(start_ms <= at <= end_ms for at in rx["keyframes"][key])
@@ -660,18 +696,55 @@ def verify_netem_handshakes(cdp, web_port, wt_url, batches, mode="sdk"):
         raise RuntimeError(f"{failures}/{4 * batches} WebTransport handshake probes failed")
 
 
-def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, require_output=False):
+def write_netem_frame_trace(path: Path, probes: list[dict], start_ms: float, end_ms: float):
+    """Join single-layer video by LOC timestamp. Include rejected and undrawn frames."""
+    stages = ("publish", "start", "opened", "write", "written", "closed", "received", "input", "decoded", "draw")
+
+    def relative(at):
+        return round(at - start_ms, 2) if at is not None and start_ms <= at <= end_ms + NETEM_TAIL_MS else ""
+
+    with path.open("x", newline="", encoding="utf-8") as out:
+        writer = csv.writer(out)
+        writer.writerow(["sender", "receiver", "pts_us", "keyframe", "bytes", "queued", "in_flight",
+                         "admitted", "error", "late", *(stage + "_ms" for stage in stages)])
+        for i, tx in enumerate(probes):
+            rx = probes[1-i]
+            received = dict(rx["received"]["video"])
+            inputs = dict(rx["trace"]["inputs"])
+            late = set(rx["trace"]["late"])
+            decoded = dict(rx["decoded"]["video"])
+            drawn = dict(rx["output"]["video"])
+            for frame in tx["trace"]["frames"]:
+                if not start_ms <= frame["publish"] <= end_ms:
+                    continue
+                pts = frame["pts"]
+                times = dict(frame, received=received.get(pts), input=inputs.get(pts),
+                             decoded=decoded.get(pts), draw=drawn.get(pts))
+                writer.writerow([f"sender{i+1}", f"sender{2-i}", int(pts), int(frame["key"]), int(frame["bytes"]),
+                                 int(frame["queued"]), int(frame["inFlight"]),
+                                 int(frame["admitted"]) if "admitted" in frame else "", int(frame.get("error", False)),
+                                 int(pts in late) if relative(received.get(pts)) != "" else "",
+                                 *(relative(times.get(stage)) for stage in stages)])
+
+
+def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, require_output=False,
+                      *, frame_trace: Path | None = None, group_trace: dict | None = None,
+                      trace_quic: bool = False):
     """Exercise two real WebTransport connections over an impaired UDP proxy."""
     users = ["sender1", "sender2"]
     sessions = []
     passphrase = secrets.token_hex(12)
+    if group_trace is not None:
+        install = (ROOT_DIR / "scripts/chrome_group_trace.js").read_text(encoding="utf-8")
     for uid in users:
         sid = create_page_session(cdp, f"https://127.0.0.1:{web_port}/meeting.html?room=netem&uid={uid}")
         sessions.append(sid)
         wait_meeting_ready(cdp, sid)
+        if group_trace is not None:
+            eval_await(cdp, sid, install + "(" + json.dumps(uid) + "," + json.dumps(trace_quic) + ")")
         # One camera layer prevents two renditions sharing a capture timestamp.
         options = dict(room="netem", uid=uid, mode="wt", videoMode="single720",
-                       accessCode=access_code, e2eeKey=passphrase)
+                       accessCode=access_code, e2eeKey=passphrase, traceVideo=frame_trace is not None)
         join_script = """
             (async (opts) => {
               const {LunaCastSession} = await import('./lunacast_client.js');
@@ -707,6 +780,51 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                   this.ready.then(() => settle('ready'), () => settle('rejected'));
                 }
               };
+              // Trace only this test page. The SDK passes the same Uint8Array
+              // from publishLocFrame to the queued action. Stream creation
+              // runs synchronously up to the first await in _execUniAction.
+              const trace = opts.traceVideo ? (probe.trace = {frames: [], inputs: [], late: []}) : null;
+              delete opts.traceVideo;
+              const pending = trace && new WeakMap();
+              if (trace) {
+                let opening;
+                const execute = LunaCastSession.prototype._execUniAction;
+                LunaCastSession.prototype._execUniAction = function(act) {
+                  opening = pending.get(act.payload);
+                  if (opening) opening.start = clock();
+                  try { return execute.call(this, act); }
+                  finally { opening = undefined; }
+                };
+                const create = WebTransport.prototype.createUnidirectionalStream;
+                WebTransport.prototype.createUnidirectionalStream = function(...args) {
+                  const row = opening;
+                  const promise = create.apply(this, args);
+                  if (!row) return promise;
+                  const failed = () => { row.error = true; };
+                  // Observe the original promises. Completion is local to
+                  // WebTransport and cannot establish packet delivery.
+                  promise.then(stream => {
+                    row.opened = clock();
+                    const get = stream.getWriter;
+                    stream.getWriter = function() {
+                      const writer = get.call(this);
+                      for (const method of ['write', 'close']) {
+                        const send = writer[method];
+                        writer[method] = function(...data) {
+                          if (method === 'write') row.write ??= clock();
+                          const result = send.apply(this, data);
+                          result.then(() => {
+                            row[method === 'write' ? 'written' : 'closed'] = clock();
+                          }, failed);
+                          return result;
+                        };
+                      }
+                      return writer;
+                    };
+                  }, failed);
+                  return promise;
+                };
+              }
               const publish = LunaCastSession.prototype.publishLocFrame;
               LunaCastSession.prototype.publishLocFrame = function(frame) {
                 const at = clock();
@@ -718,7 +836,15 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                 const kind = frame.isAudio ? 'audio' : 'video';
                 probe.sent[kind].push([Number(frame.timestampUs), at]);
                 probe.sizes[kind].push([frame.payload.byteLength, at]);
-                return publish.call(this, frame);
+                if (!trace || frame.isAudio) return publish.call(this, frame);
+                const row = {pts: Number(frame.timestampUs), publish: at, key: !!frame.isKeyframe,
+                             bytes: frame.payload.byteLength, queued: this.uniQueue.length,
+                             inFlight: this.uniInFlight};
+                trace.frames.push(row);
+                pending.set(frame.payload, row);
+                const result = publish.call(this, frame);
+                result.then(r => { row.admitted = r.sent; }, () => { row.error = true; });
+                return result;
               };
               const connect = LunaCastSession.prototype.connect;
               LunaCastSession.prototype.connect = function(opts) {
@@ -728,7 +854,10 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                     const kind = ev.track.name.startsWith('audio') ? 'audio' : 'video';
                     const at = clock(), pts = Number(ev.timestampUs);
                     probe.received[kind].push([pts, at]);
-                    if (ev.schedule.kind === 'DropLate') probe.dropLate[kind].push(at);
+                    if (ev.schedule.kind === 'DropLate') {
+                      probe.dropLate[kind].push(at);
+                      if (trace && kind === 'video') trace.late.push(pts);
+                    }
                     if (kind === 'video' && ev.isKeyframe) {
                       keyframePts.add(pts);
                       probe.keyframes.received.push(at);
@@ -761,7 +890,9 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                 }
                 decode(chunk) {
                   super.decode(chunk);
-                  probe.decoderInputs.video.push(clock());
+                  const at = clock();
+                  probe.decoderInputs.video.push(at);
+                  if (trace) trace.inputs.push([chunk.timestamp, at]);
                 }
               };
               // Chrome timestamps Opus output by cumulative sample count, even
@@ -882,6 +1013,20 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                 f"rx={snap['stats']['e2eeDecryptedFrames']}, tx={snap['stats']['e2eeEncryptedFrames']})"
             )
         probes.append(probe)
+    if group_trace is not None:
+        # Collect the two small event lists separately from the media probes.
+        # Keep the window boundaries even if the subsequent playback check fails.
+        # Snapshot each page in one JS turn so a new request cannot land
+        # between reading its event list and its stream byte counts.
+        pages = [eval_await(cdp, sid, "({events: window.netemGroupEvents, writes: window.netemGroupWrites})")
+                 for sid in sessions]
+        events = [tuple(event) for page in pages for event in page["events"]]
+        events.sort(key=lambda event: event[0])
+        group_trace.update(start_ms=start_ms, end_ms=end_ms, events=events)
+        if trace_quic:
+            group_trace.update(endpoint=wt_url, writes=[page["writes"] for page in pages])
+    if frame_trace is not None:
+        write_netem_frame_trace(frame_trace, probes, start_ms, end_ms)
     report_netem_call(users, probes, start_ms, end_ms, sample_seconds, failures, require_output=require_output)
     for sid in sessions:
         eval_await(cdp, sid, "window.__lunacastMeeting.leave()")
@@ -889,7 +1034,8 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
 
 def main(*, signing_seed: str | None = None, netem_port: int | None = None,
          sample_seconds: int = 5, require_output: bool = False, handshake_batches: int = 0,
-         handshake_mode: str = "sdk") -> int:
+         handshake_mode: str = "sdk", frame_trace: Path | None = None,
+         group_trace: dict | None = None, netlog: Path | None = None) -> int:
     signal.signal(signal.SIGTERM, lambda _sig, _frm: sys.exit(143))
 
     chrome_bin = find_chrome_binary()
@@ -1033,7 +1179,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             quic_origins.append(f"{sfu_host}:{netem_port}")
         if lan_ip:
             quic_origins.append(f"{lan_ip}:{quic_port}")
-        cdp = HttpsAwareCdpSession(chrome_bin, quic_origins)
+        cdp = HttpsAwareCdpSession(chrome_bin, quic_origins, netlog=netlog)
         print(f"[INFO] {cdp.call('Browser.getVersion')['product']}, SFU={sfu_host}")
 
         alice_url = f"https://{alice_host}:{web_port}/meeting.html?room=standup&uid=alice"
@@ -1270,6 +1416,13 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         )
 
         if remote:
+            drop_idr = os.environ.get("LUNACAST_E2E_DROP_RATCHET_IDR") == "1"
+            if drop_idr:
+                install = (ROOT_DIR / "scripts/chrome_ratchet_loss.js").read_text(encoding="utf-8")
+                for sid in [alice_sid, bob_sid]:
+                    eval_await(cdp, sid, install)
+                # Let both encoders leave the short refresh after the rate cut.
+                time.sleep(1.4)
             for sid in [alice_sid, bob_sid]:
                 eval_await(cdp, sid, "window.__lunacastMeeting.rotateE2eeRatchet()")
             for sid in [alice_sid, bob_sid]:
@@ -1279,6 +1432,8 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
                     lambda s: s["e2eeEpoch"] == 1 and s["stats"]["e2eeDecryptedFrames"] >= start + 5,
                     "continued SFrame decryption after ratchet",
                 )
+                if drop_idr:
+                    check_ratchet_recovery(cdp, sid)
             print("[PASS] SFrame epoch 1 ratchet and continued bidirectional decryption")
             for sid in [alice_sid, bob_sid]:
                 eval_await(cdp, sid, "window.__lunacastMeeting.leave()")
@@ -1314,7 +1469,8 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             wait_http_ok(opener, f"https://127.0.0.1:{web_port}/api/config")
             running_netem = True
             try:
-                verify_netem_call(cdp, web_port, access_code, netem_url, sample_seconds, require_output)
+                verify_netem_call(cdp, web_port, access_code, netem_url, sample_seconds, require_output,
+                                  frame_trace=frame_trace, group_trace=group_trace, trace_quic=bool(netlog))
             except Exception:
                 if handshake_batches:
                     # A failed call can still be publishing. Isolate the probe
@@ -1325,6 +1481,11 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
                     verify_netem_handshakes(cdp, web_port, netem_url, handshake_batches, handshake_mode)
                 raise
             if handshake_batches:
+                if netlog:
+                    # The trace must contain exactly the two meeting sessions.
+                    cdp.close()
+                    cdp = None
+                    cdp = HttpsAwareCdpSession(chrome_bin, quic_origins)
                 verify_netem_handshakes(cdp, web_port, netem_url, handshake_batches, handshake_mode)
         print("CHROME_MEETING_E2E_OK")
         return 0

@@ -70,6 +70,22 @@ pub fn RelayEngine::on_subgroup_header(
 }
 
 ///|
+/// Allow the next NEW_GROUP_REQUEST to retry if upstream dispatch failed.
+/// Pass the original action received by `on_upstream`. Matching by identity
+/// protects a later request for the same group from a stale failure.
+pub fn RelayEngine::reject_new_group(
+  self : RelayEngine,
+  action : UpstreamAction,
+) -> Unit {
+  if action is RequestNewGroupUpstream(track_id~, ..) &&
+    self.tracks.get(track_id.key) is Some(hub) &&
+    hub.outstanding_new_group_req is Some(pending) &&
+    physical_equal(pending, action) {
+    hub.outstanding_new_group_req = None
+  }
+}
+
+///|
 fn RelayEngine::dispatch_object_piece(
   self : RelayEngine,
   tid : TrackId,
@@ -80,13 +96,15 @@ fn RelayEngine::dispatch_object_piece(
   if obj.is_first_piece() {
     hub.objects_in += 1UL
     self.total_objects_in += 1UL
-    if hub.has_outstanding_new_group_req {
+    if hub.outstanding_new_group_req is Some(_) ||
+      hub.prior_new_group is Some(_) {
       let prev_largest_g = match hub.cache.largest_location() {
         Some((g, _)) => g
         None => 0UL
       }
       if hub.cache.largest_location() is None || obj.group_id > prev_largest_g {
-        hub.has_outstanding_new_group_req = false
+        hub.prior_new_group = None
+        hub.outstanding_new_group_req = None
       }
     }
   }

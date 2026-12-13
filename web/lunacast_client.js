@@ -18,6 +18,9 @@ const te = new TextEncoder();
 const MAX_UNI_QUEUE_SOFT = 64;
 const MAX_UNI_QUEUE_HARD = 192;
 const MAX_UNI_IN_FLIGHT = 32;
+// WebTransport schedules larger orders first. Keep the small control and
+// request streams ahead of audio (100), keyframes (50) and deltas (10).
+const CONTROL_SEND_ORDER = 200;
 const MAX_WS_BUFFERED_SOFT = 2 * 1024 * 1024;
 const MAX_WS_BUFFERED_HARD = 8 * 1024 * 1024;
 
@@ -152,6 +155,7 @@ export class WsQmuxTransport {
   constructor(wsUrl) {
     this.wsUrl = wsUrl;
     this.ws = null;
+    this.pendingUpdates = new Set();
     this.nextClientUni = 6n;
     this.onUniChunk = () => {};
     this.onBidiChunk = () => {};
@@ -236,7 +240,7 @@ export class WsQmuxTransport {
   }
 
   sendStreamData(streamId, data, fin = false) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     const CHUNK_CAP = 32_768;
     const sidBytes = encodeQmuxVarInt(streamId);
     if (data.length <= CHUNK_CAP) {
@@ -248,7 +252,7 @@ export class WsQmuxTransport {
           data,
         ),
       );
-      return;
+      return true;
     }
     for (let off = 0; off < data.length; off += CHUNK_CAP) {
       const end = Math.min(off + CHUNK_CAP, data.length);
@@ -262,6 +266,7 @@ export class WsQmuxTransport {
         ),
       );
     }
+    return true;
   }
 
   sendReset(streamId, code) {
@@ -336,6 +341,7 @@ export class WsQmuxTransport {
   }
 
   close() {
+    this.pendingUpdates.clear();
     if (this.ws) this.ws.close();
   }
 }
@@ -785,6 +791,13 @@ export class LunaCastSession {
     this.qmux = qmux;
     this.transportKind = "ws";
     this.negotiatedProtocol = "qmux-v1";
+    // A QMUX writer is shared by all streams. Retire only updates still
+    // waiting on the control chain, without retaining closed stream IDs.
+    const cancelUpdates = sid => {
+      for (const update of qmux.pendingUpdates) {
+        if (update.streamId === sid) qmux.pendingUpdates.delete(update);
+      }
+    };
     qmux.onUniChunk = (sid, chunk, fin) => {
       this._handleUniChunk(sid, chunk, fin);
     };
@@ -795,6 +808,7 @@ export class LunaCastSession {
       this.flushActions().catch(() => {});
     };
     qmux.onStreamReset = (sid, code) => {
+      cancelUpdates(sid);
       const fastSt = this.rxUniFast.get(sid);
       this.rxUniFast.delete(sid);
       if (this.closed || !this.client) return;
@@ -815,6 +829,7 @@ export class LunaCastSession {
       this.flushActions().catch(() => {});
     };
     qmux.onStopSending = (sid, code) => {
+      cancelUpdates(sid);
       if (this.closed || !this.client) return;
       this.client.onStopSending(sid, code);
       this.drainEvents();
@@ -848,22 +863,55 @@ export class LunaCastSession {
     if (this.closed || (this.uniInFlight === 0 && this.uniQueue.length === 0)) {
       return Promise.resolve();
     }
+    let waiter;
     return withTimeout(
       new Promise((res) => {
+        waiter = res;
         this.uniIdleResolvers.push(res);
       }),
       timeoutMs,
       "uni drain timeout",
+      () => {
+        const idx = this.uniIdleResolvers.indexOf(waiter);
+        if (idx >= 0) this.uniIdleResolvers.splice(idx, 1);
+      },
     ).catch(() => {});
   }
 
   get mediaSendOccupancy() {
-    if (this.transportKind !== "webtransport") return 0;
+    if (this.closed || this.transportKind !== "webtransport") return 0;
     return this.uniQueue.length ? 1 : this.uniInFlight / MAX_UNI_IN_FLIGHT;
+  }
+
+  _queueUniAction(act, control) {
+    // Evict only after encoding succeeds. A capacity probe must not drop a frame.
+    if (this.transportKind === "webtransport" && act.isVital && this.uniQueue.length >= MAX_UNI_QUEUE_HARD) {
+      const idx = this.uniQueue.findIndex(a => a.isVital === false);
+      if (idx >= 0) this.uniQueue.splice(idx, 1);
+    }
+    // Reserve space immediately, but never open a stream ahead of SETUP/PUBLISH.
+    // Share one continuation per batch so an evicted payload isn't retained by a stalled write.
+    let gate = this.uniQueue.at(-1)?.gate;
+    if (gate?.control !== control) {
+      gate = {control};
+      control.then(
+        () => {
+          gate.control = null;
+          this._pumpUniQueue();
+        },
+        () => {
+          this.uniQueue = this.uniQueue.filter(a => a.gate !== gate);
+          this._pumpUniQueue();
+        },
+      );
+    }
+    act.gate = gate;
+    this.uniQueue.push(act);
   }
 
   _pumpUniQueue() {
     while (!this.closed && this.uniInFlight < MAX_UNI_IN_FLIGHT && this.uniQueue.length > 0) {
+      if (this.uniQueue[0].gate?.control) break;
       const act = this.uniQueue.shift();
       this.uniInFlight += 1;
       this._execUniAction(act)
@@ -909,7 +957,7 @@ export class LunaCastSession {
     }
   }
 
-  flushActions() {
+  flushActions(media = null, update = null) {
     if (this.closed || !this.client) return Promise.resolve();
     const actions = this.client.pollActions();
     if (actions.length === 0) return this.actionChain;
@@ -924,6 +972,13 @@ export class LunaCastSession {
     }
     let runPromise = this.actionChain;
     if (ctrlActions.length > 0) {
+      // The synchronous Wasm update appends its write to this batch.
+      // Keep its local send result independent of other queued actions.
+      if (update) {
+        const write = ctrlActions.findLast(act => act.type === "WriteStream" &&
+          act.streamId === update.streamId && act.data.length && !act.fin);
+        if (write) write.update = update;
+      }
       runPromise = this.actionChain.then(async () => {
         for (const act of ctrlActions) {
           if (this.closed) break;
@@ -938,20 +993,9 @@ export class LunaCastSession {
       // direct caller without permanently poisoning subsequent control actions!
       this.actionChain = runPromise.catch(() => {});
     }
-    if (uniActions.length > 0) {
-      // Gate media uni streams behind any preceding control actions (`SETUP` / `PUBLISH`)
-      // so initial keyframes never outrun `PUBLISH` on the wire, then fan out concurrently!
-      runPromise.then(
-        () => {
-          if (this.closed) return;
-          for (const uact of uniActions) {
-            this.uniQueue.push(uact);
-          }
-          this._pumpUniQueue();
-        },
-        () => {},
-      );
-    }
+    // The legacy Wasm encoder appends the LOC frame to the polled actions.
+    if (media && uniActions.length) Object.assign(uniActions.at(-1), media);
+    for (const act of uniActions) this._queueUniAction(act, runPromise);
     return runPromise;
   }
 
@@ -959,19 +1003,23 @@ export class LunaCastSession {
     if (this.transportKind === "webtransport" && this.wt) {
       if (act.type === "OpenControlStream") {
         if (!this.wtCtrlWriter) {
-          const u = await this.wt.createUnidirectionalStream();
+          const u = await this.wt.createUnidirectionalStream({sendOrder: CONTROL_SEND_ORDER});
           this.wtCtrlWriter = u.getWriter();
         }
         await this.wtCtrlWriter.write(act.data);
       } else if (act.type === "WriteStream") {
         let writer = this.wtBidiWriters.get(act.streamId);
         if (!writer) {
-          const bidi = await this.wt.createBidirectionalStream();
+          // A reset may have retired the subscription while this update
+          // waited. REQUEST_UPDATE cannot start a new request stream.
+          if (act.update) return;
+          const bidi = await this.wt.createBidirectionalStream({sendOrder: CONTROL_SEND_ORDER});
           writer = bidi.writable.getWriter();
           this.wtBidiWriters.set(act.streamId, writer);
           this._pumpWtBidiReadable(act.streamId, bidi.readable);
         }
         if (act.data.length > 0) await writer.write(act.data);
+        if (act.update) act.update.written = this.wtBidiWriters.get(act.streamId) === writer;
         if (act.fin) {
           await writer.close();
           this.wtBidiWriters.delete(act.streamId);
@@ -1005,7 +1053,9 @@ export class LunaCastSession {
       if (act.type === "OpenControlStream") {
         this.qmux.sendStreamData(2n, act.data, false);
       } else if (act.type === "WriteStream") {
-        this.qmux.sendStreamData(act.streamId, act.data, act.fin);
+        if (act.update && !this.qmux.pendingUpdates.delete(act.update)) return;
+        const written = this.qmux.sendStreamData(act.streamId, act.data, act.fin);
+        if (act.update) act.update.written = written;
       } else if (act.type === "OpenUniDataStream") {
         this.qmux.sendUni(act.data, act.fin);
       } else if (act.type === "ResetStream") {
@@ -1086,6 +1136,8 @@ export class LunaCastSession {
 
   async publishEventTimeline(opts) {
     if (!this.client || this.closed) return false;
+    // Timeline objects use the same uni queue. Reserve space for audio and keyframes.
+    if (this.transportKind === "webtransport" && this.uniQueue.length >= MAX_UNI_QUEUE_SOFT) return false;
     this.client.publishEventTimeline(opts);
     await this.flushActions();
     return true;
@@ -1121,22 +1173,23 @@ export class LunaCastSession {
   async updatePause(streamId, paused, requestKeyframe = false) {
     if (!this.client || this.closed) return false;
     const ok = this.client.updatePause(streamId, paused, requestKeyframe);
-    await this.flushActions();
-    return ok;
+    const update = ok ? { streamId: BigInt(streamId), written: false } : null;
+    const pending = update && this.qmux?.pendingUpdates;
+    pending?.add(update);
+    try {
+      await this.flushActions(null, update);
+    } finally {
+      pending?.delete(update);
+    }
+    // This only confirms a local write. The peer responds asynchronously.
+    return update?.written === true;
   }
 
   canSendMedia(isAudio, isKeyframe) {
     if (!this.client || this.closed) return false;
     if (this.transportKind === "webtransport") {
       if (this.uniQueue.length >= MAX_UNI_QUEUE_HARD) {
-        if (isAudio || isKeyframe) {
-          const dropIdx = this.uniQueue.findIndex((a) => !a.isVital);
-          if (dropIdx >= 0) {
-            this.uniQueue.splice(dropIdx, 1);
-            return true;
-          }
-        }
-        return false;
+        return Boolean(isAudio || isKeyframe) && this.uniQueue.some(a => a.isVital === false);
       }
       if (!isAudio && !isKeyframe && this.uniQueue.length >= MAX_UNI_QUEUE_SOFT) {
         return false;
@@ -1162,6 +1215,7 @@ export class LunaCastSession {
     const payload = frameOpts.payload instanceof Uint8Array
       ? frameOpts.payload
       : new Uint8Array(frameOpts.payload || 0);
+    const sendOrder = isAudio ? 100 : (isKeyframe ? 50 : 10);
     if (typeof this.client.encodeLocFrameHeader === "function") {
       const header = this.client.encodeLocFrameHeader({
         trackAlias: frameOpts.trackAlias,
@@ -1176,7 +1230,6 @@ export class LunaCastSession {
         omitVideoMarking,
         includeSubgroupHeader: true,
       });
-      const sendOrder = isAudio ? 100 : (isKeyframe ? 50 : 10);
       const uact = {
         type: "OpenUniDataStream",
         header,
@@ -1185,18 +1238,11 @@ export class LunaCastSession {
         sendOrder,
         isVital: isAudio || isKeyframe,
       };
-      this.actionChain.then(
-        () => {
-          if (this.closed) return;
-          this.uniQueue.push(uact);
-          this._pumpUniQueue();
-        },
-        () => {},
-      );
+      this._queueUniAction(uact, this.actionChain);
       return { sent: true };
     }
     this.client.publishLocFrame({ ...frameOpts, omitVideoMarking, returnWire: false });
-    await this.flushActions();
+    await this.flushActions({sendOrder, isVital: isAudio || isKeyframe});
     return { sent: true };
   }
 

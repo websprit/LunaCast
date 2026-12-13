@@ -79,6 +79,8 @@ jobs:
           node scripts/test_sframe_webcrypto.mjs
           node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs
           python3 scripts/test_chrome_netem.py
+          python3 scripts/test_chrome_groups.py
+          node --check scripts/chrome_group_trace.js
           ./scripts/test_cli_e2e.sh
           ./scripts/build_ffi.sh
           python3 sdk/python/tests/test_python_sdk.py -v

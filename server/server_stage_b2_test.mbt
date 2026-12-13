@@ -224,7 +224,20 @@ async test "Stage B2: DX endpoints (/certificate.sha256, /announced, /fetch), DN
     // 6. Cross-transport E2E: connect WebSocket `QMUX-v1` subscriber (`GET /ws`) and receive
     //    live + late-join objects published by the Native QUIC publisher!
     let ws = @websocket.Conn::connect("ws://\{admin_ep}/ws")
-    let ws_moqt = @session.MoqtSession::new(Client, transport=WebTransport)
+    let ws_moqt = @session.MoqtSession::new(
+      Client,
+      transport=WebTransport,
+      max_request_updates=1UL,
+    )
+    let flush_ws = async fn() -> Unit {
+      for act in ws_moqt.take_actions() {
+        if act is @session.WriteStream(sid, b, fin) {
+          ws.send_binary(
+            @server.encode_qmux_frame(StreamData(stream_id=sid, fin~, data=b))[:],
+          )
+        }
+      }
+    }
     let cli_setup = try! ws_moqt.build_setup()
     ws.send_binary(
       @server.encode_qmux_frame(
@@ -233,103 +246,152 @@ async test "Stage B2: DX endpoints (/certificate.sha256, /announced, /fetch), DN
     )
     let mut sub_sent = false
     let mut ws_sub_ok = false
+    let mut ws_updates_ok = 0
+    let mut published = false
+    let requested : Array[UInt64] = []
     let ws_objs : Array[Bytes] = []
-    for _step = 0; _step < 40 && ws_objs.is_empty(); _step = _step + 1 {
-      let m_opt = @async.with_timeout_opt(25, () => ws.recv()) catch {
-        _ => None
-      }
-      if m_opt is Some(wmsg) {
-        let raw = wmsg.read_all().binary()
-        if @server.decode_qmux_frame(raw[:]) is Some(fr) {
-          match fr {
-            StreamData(stream_id~, fin~, data~) =>
-              if (stream_id & 0x2UL) != 0UL {
-                ws_moqt.on_uni_stream_data(stream_id, data[:], fin, ch => {
+    @async.with_task_group(reader => {
+      reader.spawn_bg(no_wait=true, () => {
+        while !@async.is_being_cancelled() {
+          let raw = ws.recv().read_all().binary()
+          if @server.decode_qmux_frame(raw[:]) is Some(fr) {
+            match fr {
+              StreamData(stream_id~, fin~, data~) =>
+                if (stream_id & 0x2UL) != 0UL {
+                  ws_moqt.on_uni_stream_data(stream_id, data[:], fin, ch => {
+                    if ch.status == @wire.obj_status_normal {
+                      ws_objs.push(ch.data.to_owned())
+                    }
+                  })
+                } else {
+                  ws_moqt.on_bidi_stream_data(stream_id, data[:], fin)
+                }
+              Datagram(data~) =>
+                ws_moqt.on_datagram(data[:], ch => {
                   if ch.status == @wire.obj_status_normal {
                     ws_objs.push(ch.data.to_owned())
                   }
                 })
-              } else {
-                ws_moqt.on_bidi_stream_data(stream_id, data[:], fin)
-              }
-            Datagram(data~) =>
-              ws_moqt.on_datagram(data[:], ch => {
-                if ch.status == @wire.obj_status_normal {
-                  ws_objs.push(ch.data.to_owned())
-                }
-              })
-            _ => ()
-          }
-        }
-        for ev in ws_moqt.take_events() {
-          match ev {
-            @session.SetupComplete(_) if !sub_sent => {
-              sub_sent = true
-              let rid = ws_moqt.next_request_id()
-              assert_true(
-                ws_moqt.send_request(
-                  0UL,
-                  @wire.ControlMsg::Subscribe(request_id=rid, track~, params=[]),
-                ),
-              )
+              _ => ()
             }
-            @session.ResponseReceived(msg=@wire.ControlMsg::SubscribeOk(..), ..) =>
-              ws_sub_ok = true
-            _ => ()
+          }
+          for ev in ws_moqt.take_events() {
+            match ev {
+              @session.SetupComplete(_) if !sub_sent => {
+                sub_sent = true
+                let rid = ws_moqt.next_request_id()
+                assert_true(
+                  ws_moqt.send_request(
+                    0UL,
+                    @wire.ControlMsg::Subscribe(request_id=rid, track~, params=[]),
+                  ),
+                )
+                flush_ws()
+              }
+              @session.ResponseReceived(
+                msg=@wire.ControlMsg::SubscribeOk(..),
+                ..
+              ) => ws_sub_ok = true
+              @session.ResponseReceived(
+                stream_id=4UL,
+                msg=@wire.ControlMsg::RequestOk(..),
+              ) => published = true
+              @session.ResponseReceived(
+                stream_id=0UL,
+                msg=@wire.ControlMsg::RequestOk(..),
+              ) => ws_updates_ok += 1
+              @session.RequestUpdateReceived(stream_id=4UL, params~, ..) =>
+                for p in params {
+                  if p.ptype == @wire.param_new_group_request &&
+                    p.value is VarInt(group_id) {
+                    requested.push(group_id)
+                  }
+                }
+              _ => ()
+            }
           }
         }
-        for act in ws_moqt.take_actions() {
-          if act is @session.WriteStream(sid, b, fin) {
-            ws.send_binary(
-              @server.encode_qmux_frame(StreamData(stream_id=sid, fin~, data=b))[:],
-            )
-          }
+      })
+      let deadline = @async.now() + 4000L
+      let pump_until = async fn(done : () -> Bool) -> Unit {
+        while !done() && @async.now() < deadline {
+          pub_cli.pump_once(wait_ms=5)
         }
       }
-      pub_cli.pump_once(wait_ms=2)
-    }
-    assert_true(ws_sub_ok)
-    assert_eq(ws_objs.length(), 1)
-    assert_eq(ws_objs[0], b"{\"version\":1,\"tracks\":[]}")
+      pump_until(() => ws_sub_ok && !ws_objs.is_empty())
+      assert_true(ws_sub_ok)
+      assert_eq(ws_objs.length(), 1)
+      assert_eq(ws_objs[0], b"{\"version\":1,\"tracks\":[]}")
 
-    // 7. Verify unified `ws_qmux` control plane handles `REQUEST_UPDATE(PAUSED=1)` -> `REQUEST_OK`!
-    assert_true(
-      ws_moqt.send_request_update(0UL, [
-        { ptype: @wire.param_paused, value: @wire.U8(b'\x01'), },
-      ])
-      is Some(_),
-    )
-    for act in ws_moqt.take_actions() {
-      if act is @session.WriteStream(sid, b, fin) {
-        ws.send_binary(
-          @server.encode_qmux_frame(StreamData(stream_id=sid, fin~, data=b))[:],
-        )
-      }
-    }
-    let mut ws_upd_ok = false
-    for _step = 0; _step < 25 && !ws_upd_ok; _step = _step + 1 {
-      let m_opt = @async.with_timeout_opt(25, () => ws.recv()) catch {
-        _ => None
-      }
-      if m_opt is Some(wmsg) {
-        let raw = wmsg.read_all().binary()
-        if @server.decode_qmux_frame(raw[:])
-          is Some(StreamData(stream_id~, fin~, data~)) &&
-          (stream_id & 0x2UL) == 0UL {
-          ws_moqt.on_bidi_stream_data(stream_id, data[:], fin)
-        }
-        for ev in ws_moqt.take_events() {
-          if ev
-            is @session.ResponseReceived(
-              stream_id=0UL,
-              msg=@wire.ControlMsg::RequestOk(..),
-            ) {
-            ws_upd_ok = true
-          }
-        }
-      }
-    }
-    assert_true(ws_upd_ok)
+      // 7. Verify unified `ws_qmux` control plane handles `REQUEST_UPDATE(PAUSED=1)` -> `REQUEST_OK`!
+      assert_true(
+        ws_moqt.send_request_update(0UL, [
+          { ptype: @wire.param_paused, value: @wire.U8(b'\x01'), },
+        ])
+        is Some(_),
+      )
+      flush_ws()
+      pump_until(() => ws_updates_ok == 1)
+      assert_eq(ws_updates_ok, 1)
+
+      // 8. Reverse the direction. A QMUX PUBLISH must receive both the initial
+      // QUIC subscriber's NEW_GROUP_REQUEST and a later REQUEST_UPDATE.
+      let video = mk_track([b"dx", b"demo"], b"video")
+      assert_true(
+        ws_moqt.send_request(
+          4UL,
+          @wire.ControlMsg::Publish(
+            request_id=ws_moqt.next_request_id(),
+            track=video,
+            track_alias=1UL,
+            params=[],
+            track_properties=[IntPair(@wire.prop_dynamic_groups, 1UL)],
+          ),
+        ),
+      )
+      flush_ws()
+      pump_until(() => published)
+      assert_true(published)
+      let sid = pub_cli
+        .subscribe_track_with_params(video, [
+          { ptype: @wire.param_new_group_request, value: VarInt(11UL), },
+        ])
+        .unwrap()
+      pump_until(() => pub_cli.sub_ok_count() > 0 && !requested.is_empty())
+      assert_eq(pub_cli.sub_ok_count(), 1)
+      assert_eq(requested, [11UL])
+      // Keep the publisher's single update credit occupied. The downstream
+      // update succeeds, but forwarding group 12 must fail and release dedup.
+      let updates : Array[@wire.MessageParam] = [
+        { ptype: @wire.param_new_group_request, value: VarInt(12UL), },
+      ]
+      let before = pub_cli.req_ok_count()
+      assert_true(pub_cli.send_request_update(sid, updates))
+      pump_until(() => pub_cli.req_ok_count() > before)
+      assert_eq(pub_cli.req_ok_count(), before + 1)
+      // The stream-0 response fences processing of the earlier stream-4 ACK
+      // on this ordered QMUX connection, avoiding a retry based on timing.
+      assert_true(ws_moqt.respond_ok(4UL))
+      assert_true(
+        ws_moqt.send_request_update(0UL, [
+          { ptype: @wire.param_paused, value: U8(b'\x00'), },
+        ])
+        is Some(_),
+      )
+      flush_ws()
+      pump_until(() => ws_updates_ok == 2)
+      assert_eq(ws_updates_ok, 2)
+      assert_eq(requested, [11UL])
+      // Repeating the delivered group must leave the only credit for group 12.
+      assert_true(
+        pub_cli.send_request_update(sid, [
+          { ptype: @wire.param_new_group_request, value: VarInt(11UL), },
+        ]),
+      )
+      assert_true(pub_cli.send_request_update(sid, updates))
+      pump_until(() => requested.length() >= 2)
+      assert_eq(requested, [11UL, 12UL])
+    })
 
     ws.close()
     pub_cli.close()

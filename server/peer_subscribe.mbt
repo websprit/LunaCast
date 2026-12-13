@@ -35,6 +35,8 @@ fn ActivePeerConn::execute_subscribe_once(
       now_us,
       now_ms,
       find_conn_by_peer,
+      relay,
+      ws_peers=self.ws_peers,
       on_opened_pull=(c, sid) => last_opened_pull = Some((c, sid)),
       on_open_failed=() => upstream_open_failed = true,
     )
@@ -196,6 +198,10 @@ fn ActivePeerConn::handle_request_update(
   match self.find_req_stream(stream_id) {
     Some(SubSubscribe(orig_req_id)) => {
       if relay.subscription_track(self.peer_id, orig_req_id) is Some(sub_track) {
+        if group_trace_enabled &&
+          params.any(p => p.ptype == @wire.param_new_group_request) {
+          trace_video_group(sub_track, "receive", upd_req_id)
+        }
         if !self.check_request_auth(
             stream_id,
             SubscribeTrack,

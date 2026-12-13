@@ -70,6 +70,8 @@ priv struct UpstreamPull {
 ///|
 priv struct ActivePeerConn {
   peer_id : @relay.PeerId
+  /// Shared with the worker so later QMUX publishers are visible immediately.
+  ws_peers : Map[@relay.PeerId, ActiveWsPeer]
   is_mesh : Bool
   auth : AuthVerifier
   mut last_claims : AuthClaims?
@@ -112,6 +114,7 @@ priv struct ActivePeerConn {
 ///|
 fn ActivePeerConn::new(
   peer_id : @relay.PeerId,
+  ws_peers~ : Map[@relay.PeerId, ActiveWsPeer],
   is_mesh~ : Bool = false,
   auth~ : AuthVerifier = AuthVerifier::new(),
   allowed_origins~ : Array[String] = [],
@@ -120,6 +123,7 @@ fn ActivePeerConn::new(
 ) -> ActivePeerConn {
   {
     peer_id,
+    ws_peers,
     is_mesh,
     auth,
     last_claims: None,

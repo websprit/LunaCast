@@ -147,7 +147,7 @@ async fn WorkerRuntime::run_l3_mesh_server(
             sess.close(@wire.err_internal_error, b"", now_us, application=true)
             return
           }
-          let c = ActivePeerConn::new(pid, is_mesh=true)
+          let c = ActivePeerConn::new(pid, ws_peers=self.ws_peers, is_mesh=true)
           self.mesh_conns[sess.cid] = c
           self.mesh_peer_to_cid[pid] = sess.cid
           c

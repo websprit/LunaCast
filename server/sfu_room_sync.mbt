@@ -442,7 +442,14 @@ fn WorkerRuntime::apply_ws_switch_action(
         let now_ms = (now_us / 1000L).reinterpret_as_uint64()
         let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
         let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
-          dispatch_upstream_action(uact, now_us, now_ms, find_conn)
+          dispatch_upstream_action(
+            uact,
+            now_us,
+            now_ms,
+            find_conn,
+            self.relay,
+            ws_peers=self.ws_peers,
+          )
         }
         for entry in wp.req_streams {
           if entry.1 is SubSubscribe(req_id) &&

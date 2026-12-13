@@ -13,10 +13,10 @@
 | 四引擎、10 个订阅端，丢包 5% / 10% / 20% | MoonQUIC 每档收齐 15,000/15,000 帧，写入至接收 P99 中位数分别为 307 / 388 / 545 ms。 | [四引擎对照与 CSV](./benchmarks/quic-fanout-20261212.zh-CN.md) |
 | 完整矩阵和 RTT 扫描 | 四种服务端在完整矩阵中收齐 143/144 格，扫描收齐 64/64 格。 | [负载与失败记录](./benchmarks/quic-fanout-20261212.zh-CN.md#full-suites) |
 | MoonQUIC `56f97a5`，两端重新构建 | 10 个订阅端、20% 丢包下收齐 15,000 帧，接收吞吐 95.48 Mbps。写入至接收 P99 为 533.66 ms，计划发布至接收 P99 为 713.81 ms。 | [原生专项](./benchmarks/quic-tail-20261212.zh-CN.md) |
-| Chrome 159，20% 丢包，30 轮各 30 秒 | 28/30 轮通过。绘制 P99 中位数为 468.1 ms，匹配率中位数为 92.69%。两轮画面间隔超过 3 秒，最长为 3,705.8 ms。 | [通话与建连专项](./benchmarks/quic-tail-20261212.zh-CN.md) |
+| Chrome 159，20% 丢包，双向 SFrame | 30 秒短测首次通过 30/30 轮，绘制 P99 中位数为 405.2 ms，匹配率中位数为 93.09%。控制流优先级为 200 时，10 分钟长测通过 3/4 轮，最长画面间隔为 1011.5 ms。 | [Chrome 控制流，2026-12-13](./benchmarks/chrome-control-20261213.zh-CN.md) |
 | 无损路径，100 个订阅端，宿主机同时运行 Chrome 和编译任务 | 所有帧均送达。单进程有 7/10 轮在一秒内交付全部帧，六进程有 10/10 轮达标。 | [并发扇出专项](./benchmarks/quic-tail-20261212.zh-CN.md) |
 
-四引擎对照和 MoonQUIC 专项的报告日期均为 2026-12-12，环境为本地 OrbStack Kubernetes、Linux arm64。三档丢包测试从握手开始双向注入丢包、60 ms RTT、8 ms 抖动和 2% 乱序。Chrome 自行选择拥塞控制器。服务端配置和构建方式见 [QUIC 引擎指南](./quic-engines.zh-CN.md)。
+四引擎对照和原生专项的日期为 2026-12-12，Chrome 恢复测试的日期为 2026-12-13。服务端均运行在本地 OrbStack Kubernetes 的 Linux arm64 环境。三档丢包测试从握手开始双向注入丢包、60 ms RTT、8 ms 抖动和 2% 乱序。Chrome 自行选择拥塞控制器。服务端配置和构建方式见 [QUIC 引擎指南](./quic-engines.zh-CN.md)。
 
 ## 转发和内存验证（2026-12-13）
 
@@ -110,6 +110,12 @@ python3 scripts/bench_chrome_k8s.py --namespace "$NS" --image "$IMG" \
   --quic-engine moonquic --quic-cc bbr --profile loss20_rtt60_reord2 \
   --netem-seed 20261210 --sample-seconds 10 --require-output
 ```
+
+将 `--sample-seconds` 设为 `600` 可连续测试十分钟。另加 `--frame-trace frames.csv` 可按视频时间戳关联两个标签页，输出文件必须尚不存在。时间以采样起点为零，单位为毫秒，保留 1 秒收尾。每次发布调用占一行，缺失阶段留空。`queued` 和 `in_flight` 取自提交前，`admitted` 表示 SDK 接收了该帧。`written_ms` 和 `closed_ms` 记录本地 WebTransport 操作完成时间，不能据此推断对端收包时间。两端完成采样后，即使播放检查失败也会保留 CSV。
+
+加上 `--group-trace groups.csv`，可追踪接收标签页、本地 SFU Pod 和发布标签页之间的关键帧反馈。若同时追踪逐帧数据，请分别指定两个新文件。用 `python3 scripts/summarize_chrome_groups.py groups.csv` 汇总各阶段耗时。记录包含采样前后事件，负值表示采样开始前的时间。跨机器测量需要时钟同步。`request_ok` 只表示浏览器本地处理完成。
+
+在 `--group-trace` 之外加上 `--trace-quic`，可区分 Chrome 首次发送、重复发送和传输层检测到的丢包。脚本在本地解析 Chrome 临时 NetLog，随测试目录删除原始日志。组事件 CSV 只含相对时间、固定发送方标签、事件类型和数值。每条 QUIC 事件跟踪请求的末字节。时钟精度和匹配规则见[控制流专项](./benchmarks/chrome-control-20261213.zh-CN.md)。
 
 <a id="reproduce-benchmarks"></a>
 

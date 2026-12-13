@@ -590,8 +590,12 @@ test("camera thins only under sustained backlog and protects requested IDRs", ()
   assert.equal(budget.captureScale(15 / 32, 41, 0, false), 1);
   const floor = budget.captureScale(17 / 32, 90, null, false);
   assert.ok(floor > 0 && floor < 0.25);
+  budget.sample(9 / 32, 100);
   assert.equal(budget.keyframeDue(12, 0, 500), false);
-  assert.equal(budget.keyframeDue(16, 0, 600), true);
+  assert.equal(budget.keyframeDue(16, 0, 600), false);
+  assert.equal(budget.keyframeDue(47, 0, 1999), false);
+  assert.equal(budget.keyframeDue(48, 0, 1999), true);
+  assert.equal(budget.keyframeDue(42, 0, 2000), true);
   assert.equal(budget.keyframeDue(9, 100, 724), false);
   assert.equal(budget.keyframeDue(9, 100, 725), true);
   assert.equal(budget.captureScale(13 / 32, 131, 90, false), 0);
@@ -601,6 +605,76 @@ test("camera thins only under sustained backlog and protects requested IDRs", ()
   assert.equal(budget.captureScale(25 / 32, 255, 192, true), 0);
   for (let now = 300; now < 20000; now += 2500) budget.sample(0, now);
   assert.equal(budget.keyframeDue(12, 0, 500), true);
+});
+
+test("a critical send backlog refreshes an old GOP before feedback, then clears", () => {
+  const budget = new CameraSendBudget();
+  const layer = {encodedCount: 15, lastKeyframeMs: 0, needsKeyframe: false};
+  const floor = budget.captureScale(17 / 32, 624, 530, false, [layer]);
+  assert.ok(floor > 0);
+  assert.equal(budget.beginFrame(layer, 624), false);
+  assert.equal(budget.captureScale(18 / 32, 660, 624, false, [layer]), 0);
+  assert.equal(budget.captureScale(18 / 32, 706, 624, false, [layer]), floor);
+  assert.equal(budget.beginFrame(layer, 706), true);
+  assert.equal(budget.captureScale(18 / 32, 748, 706, false, [layer]), 0);
+  let last = 706;
+  for (let n = 2; n <= 17; n++) {
+    const at = 706 + n * 42;
+    assert.equal(budget.captureScale(8 / 32, at, last, false, [layer]), floor);
+    assert.equal(budget.beginFrame(layer, at), false);
+    last = at;
+  }
+});
+
+test("an active rendition requesting a keyframe bypasses thinning, but never the hard stop", () => {
+  const budget = new CameraSendBudget();
+  const layers = [{needsKeyframe: false}, {needsKeyframe: true, dynacastPaused: true}];
+  const floor = budget.captureScale(17 / 32, 0, null, false, layers);
+  assert.equal(budget.captureScale(15 / 32, 41, 0, false, layers), 0);
+  layers[1].dynacastPaused = false;
+  assert.equal(budget.captureScale(15 / 32, 42, 0, false, layers), floor);
+  assert.equal(budget.captureScale(25 / 32, 83, 42, false, layers), 0);
+});
+
+test("a rate cut after a large IDR keeps the short refresh until the first low-rate IDR", () => {
+  const budget = new CameraSendBudget();
+  const layer = {encodedCount: 0, lastKeyframeMs: null};
+  assert.equal(budget.beginFrame(layer, 0), true);
+  budget.sample(17 / 32, 100);
+  budget.sample(9 / 32, 110);
+  for (let i = 1; i < 15; i++) assert.equal(budget.beginFrame(layer, 42 * i), false);
+  assert.equal(budget.beginFrame(layer, 624), false);
+  assert.equal(budget.beginFrame(layer, 625), true);
+  for (let i = 1; i <= 16; i++) assert.equal(budget.beginFrame(layer, 625 + 42 * i), false);
+});
+
+test("each camera layer sends a second low-rate IDR after a key change, even without feedback", () => {
+  const budget = new CameraSendBudget();
+  budget.sample(17 / 32, 0);
+  budget.sample(9 / 32, 1);
+  const layer = {encodedCount: 0, lastKeyframeMs: null, frameEncryptor: {fn: {kid: 0n}}};
+  const timestamps = [];
+  for (let i = 0; i < 40; i++) {
+    if (i === 5) {
+      layer.frameEncryptor.fn = {kid: 1n};
+      layer.needsKeyframe = true;
+    }
+    if (budget.beginFrame(layer, 42 * i)) timestamps.push(42 * i);
+  }
+  assert.deepEqual(timestamps, [0, 210, 840]);
+});
+
+test("low-rate capture spaces the first delta after an IDR, then returns to full cadence", () => {
+  const budget = new CameraSendBudget();
+  const layers = [{encodedCount: 1}, {encodedCount: 1, dynacastPaused: true}];
+  assert.equal(budget.captureScale(0, 41, 0, false, layers), 1);
+  const floor = budget.sample(17 / 32, 100);
+  assert.equal(budget.captureScale(9 / 32, 141, 100, false, layers), 0);
+  assert.equal(budget.captureScale(9 / 32, 183, 100, false, layers), floor);
+  layers[0].encodedCount = 2;
+  assert.equal(budget.captureScale(9 / 32, 224, 183, false, layers), floor);
+  layers[0].encodedCount = 1;
+  assert.equal(budget.captureScale(9 / 32, 265, 224, true, layers), floor);
 });
 
 function recoveryBurst(t) {
@@ -629,6 +703,20 @@ test("a slow IDR is decoded but a ready successor gets the paint", t => {
   assert.deepEqual(output, [[0n, true], [1n, false], [2n, false]]);
   assert.deepEqual(gaps, []);
   assert.equal(order.bytes, 0);
+});
+
+test("an authenticated burst uses the repair window as its catch-up threshold", t => {
+  const {order, deliver, output} = recoveryBurst(t);
+  deliver(0, 50, 0);
+  deliver(2, 250, 200);
+  deliver(1, 470, 100);
+  assert.deepEqual(output, [[0n, false], [1n, false], [2n, false]]);
+  order.reset();
+  output.length = 0;
+  deliver(0, 1050, 1000);
+  deliver(2, 1250, 1200);
+  deliver(1, 1471, 1100);
+  assert.deepEqual(output, [[0n, false], [1n, true], [2n, false]]);
 });
 
 test("an old reference still draws without a contiguous displayable successor", t => {
@@ -688,6 +776,140 @@ test("a queued delta cannot reach the canvas after its local display window", t 
   assert.deepEqual(gaps, []);
 });
 
+test("a sustained authenticated gap requests one IDR while the original reference can still arrive", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {frame, order, gaps, output} = fixture();
+  const send = id => order.push(frame(id, 1n, {schedule: {kind: "RenderAt", presentAtUs: 500_000n}}));
+  send(0);
+  now = 230;
+  send(2);
+  now = 319;
+  send(3);
+  assert.deepEqual(gaps, []);
+  now = 320;
+  send(4);
+  send(5);
+  assert.deepEqual(gaps, [1n]);
+  assert.deepEqual(output, [0n]);
+  now = 440;
+  send(1);
+  assert.deepEqual(output, [0n, 1n, 2n, 3n, 4n, 5n]);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(gaps, [1n]);
+  assert.equal(order.bytes, 0);
+});
+
+test("decoding a hidden reference cannot postpone a refresh during a visible gap", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {order, frame, gaps} = fixture();
+  order.push(frame(0));
+  now = 290;
+  order.push(frame(1, 1n, {schedule: {kind: "DropLate", lateByUs: 145_000n}}));
+  const send = id => order.push(frame(id, 1n, {schedule: {kind: "RenderAt", presentAtUs: 460_000n}}));
+  now = 310;
+  send(3);
+  now = 320;
+  send(4);
+  assert.deepEqual(gaps, [1n]);
+  send(2);
+  assert.equal(order.bytes, 0);
+});
+
+test("a quiet interval after reordered arrivals cannot defer feedback until the next packet", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {frame, order, gaps} = fixture();
+  const advance = at => {
+    const elapsed = at - now;
+    now = at;
+    t.mock.timers.tick(elapsed);
+  };
+  order.push(frame(0));
+  // Observed at 161.843 s in the 20% trace. The next packet arrives at 600 ms.
+  for (const [id, at] of [[2, 85], [3, 135], [4, 181]]) {
+    advance(at);
+    order.push(frame(id, 1n, {schedule: {kind: "RenderAt", presentAtUs: BigInt(at + 240) * 1000n}}));
+  }
+  advance(319);
+  assert.deepEqual(gaps, []);
+  advance(320);
+  assert.deepEqual(gaps, [1n]);
+  assert.equal(order.bytes, 30);
+  advance(420);
+  order.push(frame(0, 2n));
+  advance(1200);
+  assert.deepEqual(gaps, [1n]);
+  assert.equal(order.bytes, 0);
+});
+
+test("repair before the quiet timer fires cancels feedback", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {order, frame, gaps} = fixture();
+  order.push(frame(0));
+  for (const id of [2, 3]) {
+    order.push(frame(id, 1n, {schedule: {kind: "RenderAt", presentAtUs: 250_000n}}));
+  }
+  now = 275;
+  t.mock.timers.tick(275);
+  order.push(frame(1));
+  now = 900;
+  t.mock.timers.tick(625);
+  assert.equal(order.bytes, 0);
+  assert.deepEqual(gaps, []);
+});
+
+test("a visible frame moves the quiet deadline without extending the buffered frames", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {order, frame, gaps} = fixture();
+  order.push(frame(0));
+  for (const id of [3, 4]) {
+    order.push(frame(id, 1n, {schedule: {kind: "RenderAt", presentAtUs: 250_000n}}));
+  }
+  now = 100;
+  t.mock.timers.tick(100);
+  order.push(frame(1));
+  now = 320;
+  t.mock.timers.tick(220);
+  assert.deepEqual(gaps, []);
+  now = 420;
+  t.mock.timers.tick(100);
+  assert.deepEqual(gaps, [1n]);
+  now = 460;
+  t.mock.timers.tick(40);
+  assert.deepEqual(gaps, [1n]);
+  assert.equal(order.bytes, 20);
+  now = 600;
+  t.mock.timers.tick(140);
+  assert.equal(order.bytes, 0);
+});
+
+test("an idle or unscheduled track cannot trigger an early IDR request", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {frame, order, gaps} = fixture();
+  order.push(frame(0));
+  now = 500;
+  t.mock.timers.tick(500);
+  order.push(frame(2));
+  order.push(frame(3));
+  order.reset();
+  const schedule = {kind: "RenderAt", presentAtUs: 700_000n};
+  order.push(frame(2, 2n, {schedule}));
+  order.push(frame(3, 2n, {schedule}));
+  assert.deepEqual(gaps, []);
+  order.reset();
+});
+
 test("an authenticated scheduled delta survives a two-RTT repair of its reference", t => {
   t.mock.timers.enable({apis: ["setTimeout"]});
   let now = 0;
@@ -704,6 +926,157 @@ test("an authenticated scheduled delta survives a two-RTT repair of its referenc
   assert.deepEqual(output, [[0n, false], [1n, true], [2n, false]]);
   assert.deepEqual(gaps, []);
   assert.equal(order.bytes, 0);
+});
+
+test("late repair in the active GOP unlocks a fresh frame without painting stale references", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {frame} = fixture();
+  const output = [], requests = [];
+  const order = new VideoFrameOrder((ev, hidden) => output.push([ev.objectId, hidden]),
+    ev => requests.push(ev.groupId));
+  order.push(frame(0));
+  order.push(frame(2, 1n, {schedule: {kind: "RenderAt", presentAtUs: 180_000n}}));
+  now = 405;
+  t.mock.timers.tick(405);
+  order.push(frame(3, 1n, {schedule: {kind: "RenderAt", presentAtUs: 490_000n}}));
+  assert.deepEqual(requests, [1n]);
+  now = 507;
+  t.mock.timers.tick(102);
+  order.push(frame(1, 1n, {schedule: {kind: "DropLate", lateByUs: 370_000n}}));
+  assert.deepEqual(output, [[0n, false], [1n, true], [2n, true], [3n, false]]);
+  assert.equal(order.bytes, 0);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(requests, [1n]);
+});
+
+for (const [lead, request, expiry] of [[0, 320, 480], [80, 400, 560], [260, 460, 600]]) {
+  test(`active gap requests at ${request} ms and releases the reference at ${expiry} ms`, t => {
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    const {frame} = fixture();
+    const slots = new Map(), requests = [], output = [];
+    const order = new VideoFrameOrder(ev => output.push(ev.objectId), ev => {
+      if (takeKeyframeSlot(slots, ev.track.name, now)) requests.push(now);
+    });
+    const advance = at => {
+      const elapsed = at - now;
+      now = at;
+      t.mock.timers.tick(elapsed);
+    };
+    order.push(frame(0));
+    order.push(frame(2, 1n, {schedule: {kind: "RenderAt", presentAtUs: BigInt(lead * 1000)}}));
+    advance(request - 1);
+    assert.deepEqual(requests, []);
+    advance(request);
+    assert.deepEqual(requests, [request]);
+    advance(expiry - 1);
+    assert.equal(order.bytes, 10);
+    advance(expiry);
+    assert.equal(order.bytes, 0);
+    order.push(frame(1));
+    assert.deepEqual(output, [0n]);
+    assert.deepEqual(requests, [request]);
+  });
+}
+
+test("a replacement keyframe cancels the second repair timer and starts a clean group", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {frame, order, output, gaps} = fixture();
+  order.push(frame(0));
+  order.push(frame(2, 1n, {schedule: {kind: "RenderAt", presentAtUs: 200_000n}}));
+  now = 460;
+  t.mock.timers.tick(460);
+  assert.deepEqual(gaps, [1n]);
+  assert.equal(order.bytes, 10);
+  order.push(frame(0, 2n));
+  assert.equal(order.bytes, 0);
+  now = 610;
+  t.mock.timers.tick(150);
+  order.push(frame(1, 1n));
+  order.push(frame(1, 2n));
+  assert.deepEqual(output, [0n, 0n, 1n]);
+  assert.deepEqual(gaps, [1n]);
+});
+
+test("a delta preceding its IDR can still repair after the first contiguous frames advance", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {frame} = fixture();
+  const draws = [], submitted = [], requests = [];
+  const order = new VideoFrameOrder((ev, hidden) => {
+    submitted.push(ev.objectId);
+    if (!hidden) draws.push(ev.objectId);
+  }, () => requests.push(now));
+  const advance = at => {
+    const elapsed = at - now;
+    now = at;
+    t.mock.timers.tick(elapsed);
+  };
+  function arrive(id, at, present) {
+    advance(at);
+    order.push(frame(id, 1n, {schedule: {kind: "RenderAt", presentAtUs: BigInt(present * 1000)}}));
+  }
+  // Relative order from the 20261211 stall. Frame 6 arrived 8 ms before
+  // the keyframe. Frame 3 followed 28 ms after the initial 460 ms wait.
+  arrive(6, 0, 200);
+  arrive(0, 8, 10);
+  arrive(4, 43, 45);
+  arrive(2, 44, 63);
+  arrive(1, 50, 52);
+  arrive(5, 140, 150);
+  arrive(7, 160, 380);
+  arrive(8, 200, 421);
+  advance(370);
+  advance(460);
+  advance(488);
+  order.push(frame(3, 1n, {schedule: {kind: "DropLate", lateByUs: 455_000n}}));
+  assert.deepEqual(submitted, [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n]);
+  assert.deepEqual(draws, [0n, 1n, 2n, 7n, 8n]);
+  assert.equal(order.bytes, 0);
+  advance(1200);
+  assert.deepEqual(requests, [370]);
+});
+
+test("a single pre-IDR delta retains the original feedback time and the absolute 600 ms cap", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {frame, order, gaps} = fixture();
+  order.push(frame(3, 1n, {schedule: {kind: "RenderAt", presentAtUs: 240_000n}}));
+  now = 210;
+  t.mock.timers.tick(210);
+  order.push(frame(0));
+  order.push(frame(1));
+  now = 460;
+  t.mock.timers.tick(250);
+  assert.deepEqual(gaps, [1n]);
+  assert.equal(order.bytes, 10);
+  now = 600;
+  t.mock.timers.tick(140);
+  assert.equal(order.bytes, 0);
+});
+
+test("first delta cannot revive an expired pre-IDR frame when the timer runs late", t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const {frame, order, output, gaps} = fixture();
+  order.push(frame(2, 1n, {schedule: {kind: "RenderAt", presentAtUs: 240_000n}}));
+  now = 200;
+  order.push(frame(0));
+  now = 461;
+  order.push(frame(1));
+  assert.deepEqual(output, [0n, 1n]);
+  assert.deepEqual(gaps, [1n]);
+  assert.equal(order.bytes, 0);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(gaps, [1n]);
 });
 
 for (const [lead, deadline] of [[0, 320], [80, 400], [260, 460]]) {
@@ -824,4 +1197,37 @@ test("large media objects retain their original WebTransport buffers", async () 
   assert.equal(writes[1], payload);
   assert.equal(writes[2], "fin");
   session.close();
+});
+
+test("expiring the minimum transit sample keeps the next best recent arrival", t => {
+  const {order, deliver, output, gaps} = recoveryBurst(t);
+  const group = {groupId: 2n};
+  deliver(0, 50, 0);
+  deliver(0, 3451, 3400, group);
+  deliver(2, 3900, 3800, group);
+  // The 50 ms offset just expired. The recent 51 ms sample still shows
+  // that this delta took 409 ms longer than usual, with delta 2 ready.
+  deliver(1, 4160, 3700, group);
+  assert.deepEqual(output, [[0n, false], [0n, false], [1n, true], [2n, false]]);
+  assert.deepEqual(gaps, []);
+  assert.equal(order.bytes, 0);
+});
+
+test("authentication can cross a transit window boundary during catch-up", t => {
+  const {deliver, output} = recoveryBurst(t);
+  deliver(0, 50, 0);
+  deliver(1, 3451, 3400);
+  deliver(3, 3900, 3800);
+  // The original minimum is still valid on arrival, but not at submission.
+  deliver(2, 4160, 3700, {receivedAtMs: 4049});
+  assert.deepEqual(output, [[0n, false], [1n, false], [2n, true], [3n, false]]);
+});
+
+test("a rising transit delay has bounded history cleared by interruption", t => {
+  const {order, deliver} = recoveryBurst(t);
+  for (let i = 0; i < 180; i++) deliver(i, 50 + i * 15, i * 14);
+  assert.equal(order.transit.length, 128);
+  assert.equal(order.transit[0].offset, 102);
+  order.interrupt();
+  assert.equal(order.transit.length, 0);
 });

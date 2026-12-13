@@ -1599,6 +1599,8 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
         needsKeyframe: true,
         encodedCount: 0,
         lastKeyframeMs: null,
+        lastKeyframeKid: null,
+        shortRefresh: false,
         frameEncryptor: createManagedEncryptorRef(uid, "video"),
         streamState: { groupId: 1n, objectId: 0n, txChain: Promise.resolve(), closed: false },
         enc: null,
@@ -1699,7 +1701,9 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     let lastCameraSendMs = null;
     const encodeCameraFrameAcrossLayers = (rawFrame) => {
       const now = performance.now();
-      const scale = sendBudget.captureScale(activeSess.mediaSendOccupancy, now, lastCameraSendMs, forceCameraKeyframe);
+      const scale = sendBudget.captureScale(
+        activeSess.mediaSendOccupancy, now, lastCameraSendMs, forceCameraKeyframe, localVideoEncoders,
+      );
       if (scale === 0) return;
       // After a long capture or transport stall the decoder may already have
       // discarded the last GOP. Resume with a single independent picture.
@@ -1759,13 +1763,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
               item.enc.configure({ ...cfg, bitrate });
               cfg.bitrate = bitrate;
             }
-            // Count from the last forced refresh to avoid adjacent IDRs.
-            const kf = item.needsKeyframe ||
-              sendBudget.keyframeDue(item.encodedCount, item.lastKeyframeMs, now);
-            if (kf) item.lastKeyframeMs = now;
-            item.needsKeyframe = false;
-            item.encodedCount = kf ? 1 : item.encodedCount + 1;
-            item.enc.encode(frame, { keyFrame: kf });
+            item.enc.encode(frame, { keyFrame: sendBudget.beginFrame(item, now) });
           }
         }
       } finally {

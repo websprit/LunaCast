@@ -20,6 +20,8 @@ moon test --target wasm-gc "${targets[@]}"
 node scripts/test_sframe_webcrypto.mjs
 node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs
 python3 scripts/test_chrome_netem.py
+python3 scripts/test_chrome_groups.py
+node --check scripts/chrome_group_trace.js
 ./scripts/test_cli_e2e.sh
 if [[ "${LUNACAST_TEST_QUIC_PLUGINS:-0}" == 1 ]]; then
   cc -I "$HOME/.moon/include" engines/bridge_test.c "$HOME/.moon/lib/runtime/runtime.c" \

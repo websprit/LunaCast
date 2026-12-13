@@ -112,6 +112,7 @@ priv struct TrackAllocState {
 pub struct PeerBandwidthAllocator {
   priv cfg : AllocatorConfig
   priv track_states : Map[String, TrackAllocState]
+  priv mut pending_base : (String, @wire.FullTrackName)?
   priv mut last_budget_bps : Int64
 }
 
@@ -119,7 +120,7 @@ pub struct PeerBandwidthAllocator {
 pub fn PeerBandwidthAllocator::new(
   cfg~ : AllocatorConfig = AllocatorConfig::default(),
 ) -> PeerBandwidthAllocator {
-  { cfg, track_states: Map([]), last_budget_bps: 0L, }
+  { cfg, track_states: Map([]), pending_base: None, last_budget_bps: 0L, }
 }
 
 ///|
@@ -135,11 +136,21 @@ pub fn PeerBandwidthAllocator::remove_group(
   alt_group : String,
 ) -> Unit {
   self.track_states.remove(alt_group)
+  if self.pending_base is Some((group, _)) && group == alt_group {
+    self.pending_base = None
+  }
 }
 
 ///|
 pub fn PeerBandwidthAllocator::clear(self : PeerBandwidthAllocator) -> Unit {
   self.track_states.clear()
+  self.pending_base = None
+}
+
+///|
+fn TransportCongestion::congested(self : TransportCongestion) -> Bool {
+  self.pto_count > 0 ||
+  (self.cwnd_bytes > 0L && self.in_flight_bytes * 10L >= self.cwnd_bytes * 9L)
 }
 
 ///|
@@ -155,9 +166,7 @@ fn PeerBandwidthAllocator::effective_budget_bps(
   } else {
     1_500_000L
   }
-  let congested = c.pto_count > 0 ||
-    (c.cwnd_bytes > 0L && c.in_flight_bytes * 10L >= c.cwnd_bytes * 9L)
-  let mult = if congested {
+  let mult = if c.congested() {
     self.cfg.pacing_utilization * self.cfg.congestion_cut_factor
   } else {
     self.cfg.pacing_utilization
@@ -190,7 +199,8 @@ fn video_demand_comes_before(
 ///|
 /// Run one 100ms water-filling allocation cycle for a single downstream peer.
 /// `probe_idle_base` permits the base layer of one idle video track to
-/// restart a delivery-rate estimator starved of application data.
+/// restart a delivery-rate estimator starved of application data. It also
+/// allows that track to resume at base after two healthy, funded ticks.
 pub fn PeerBandwidthAllocator::allocate(
   self : PeerBandwidthAllocator,
   congestion : TransportCongestion,
@@ -201,6 +211,9 @@ pub fn PeerBandwidthAllocator::allocate(
 ) -> Array[LayerAllocation] {
   let budget = self.effective_budget_bps(congestion)
   self.last_budget_bps = budget
+  // Consume the previous sample even when the subscription disappears.
+  let pending_base = self.pending_base
+  self.pending_base = None
   // Step 1: Hard-reserve all audio tracks first (voice is NEVER starved!).
   let mut remaining = budget -
     (if audio_reserved_bps < 0L { 0L } else { audio_reserved_bps })
@@ -266,7 +279,26 @@ pub fn PeerBandwidthAllocator::allocate(
       base_bps
     }
     let blocked = upgrading_from_paused && now_ms < st.upgrade_blocked_until_ms
-    if !blocked && remaining >= need {
+    // A brief BBR pacing dip can pause the only camera. Do not hold a
+    // fully funded base layer for the entire quality-upgrade cooldown.
+    // The second pass still observes the original deadline for higher layers.
+    let resume_base = if blocked &&
+      probe_idle_base &&
+      videos.length() == 1 &&
+      remaining >= need &&
+      !congestion.congested() &&
+      v.layers.all(layer => layer.track == v.layers[0].track) {
+      let candidate = Some((v.alt_group, v.layers[0].track))
+      if pending_base == candidate {
+        true
+      } else {
+        self.pending_base = candidate
+        false
+      }
+    } else {
+      false
+    }
+    if (!blocked || resume_base) && remaining >= need {
       chosen[idx] = 0
       remaining -= base_bps
     } else if probe_idle_base &&

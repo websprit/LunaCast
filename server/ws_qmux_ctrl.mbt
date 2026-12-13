@@ -36,7 +36,7 @@ priv struct ActiveWsPeer {
   dc_fn : (@relay.DownstreamControl) -> Unit
   ns_fn : (@relay.NamespaceNotify) -> Unit
   ext_ns_fn : (@wire.TrackNamespace, Bool) -> Unit
-  dynacast_upd_fn : (@wire.FullTrackName, Array[@wire.MessageParam]) -> Unit
+  send_track_update_fn : (@wire.FullTrackName, Array[@wire.MessageParam]) -> Bool
   pull_waiter_ok_fn : (
     UInt64,
     UInt64,
@@ -227,6 +227,8 @@ fn execute_ws_subscribe_once(
       cur_us,
       cur_ms,
       find_conn,
+      rt.relay,
+      ws_peers=rt.ws_peers,
       on_opened_pull=(c, sid) => last_opened_pull = Some((c, sid)),
       on_open_failed=() => upstream_open_failed = true,
     )
@@ -379,7 +381,14 @@ async fn dispatch_ws_moqt_events(
     rt.deliver_ns_any(note, cur_us)
   }
   let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
-    dispatch_upstream_action(uact, cur_us, cur_ms, find_conn)
+    dispatch_upstream_action(
+      uact,
+      cur_us,
+      cur_ms,
+      find_conn,
+      rt.relay,
+      ws_peers=rt.ws_peers,
+    )
   }
 
   for ev in moqt.take_events() {

@@ -11,12 +11,19 @@ const REFERENCE_LIMIT_US = 480_000;
 const REPAIR_WAIT_MS = 320;
 const REPAIR_FRAMES = 12;
 const MAX_REPAIR_WAIT_MS = 460;
+// Less than 16 frame intervals at 24 fps. The existing frame/byte caps
+// still apply if the sender runs faster or a second group appears.
+const ACTIVE_REPAIR_LIMIT_MS = 600;
+const KEYFRAME_INTERVAL_MS = 400;
 const SCHEDULED_FRAMES = 16;
 // A reordered burst can contain several pictures for a single paint.
 // Keep the reference chain, but prefer a ready successor when the older
 // picture has accumulated more than this much *additional* transit time.
-const CATCH_UP_MS = 380;
+const CATCH_UP_MS = REPAIR_WAIT_MS;
 const TRANSIT_WINDOW_MS = 4000;
+// Four seconds at 30 fps plus headroom. Bound even a burst of frames
+// with successively larger offsets and identical arrival timestamps.
+const MAX_TRANSIT_SAMPLES = 128;
 // An arriving reference can release every buffered delta in this turn,
 // before WebCodecs has a chance to drain decodeQueueSize.
 export const MAX_VIDEO_DECODE_QUEUE = SCHEDULED_FRAMES + 1;
@@ -25,7 +32,7 @@ export const MAX_VIDEO_DECODE_QUEUE = SCHEDULED_FRAMES + 1;
 // retries. An absent timestamp must not suppress a request on a new page.
 export function takeKeyframeSlot(lastSent, trackKey, now = performance.now()) {
   const previous = lastSent.get(trackKey);
-  if (previous !== undefined && now - previous < 400) return false;
+  if (previous !== undefined && now - previous < KEYFRAME_INTERVAL_MS) return false;
   lastSent.set(trackKey, now);
   return true;
 }
@@ -54,6 +61,8 @@ export class VideoFrameOrder {
     this.requestKeyframe = requestKeyframe;
     // An active group and the next IDR's deltas share the same two caps.
     this.pending = new Set();
+    this.transit = [];
+    this.refreshTimer = null;
     this.bytes = 0;
     this.reset();
   }
@@ -61,13 +70,18 @@ export class VideoFrameOrder {
   remove(entry) {
     clearTimeout(entry.timer);
     this.pending.delete(entry);
+    if (this.pending.size < 2 && this.refreshTimer !== null) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
+    }
     this.bytes -= entry.ev.payload.byteLength;
   }
 
   interrupt() {
     for (const entry of this.pending) this.remove(entry);
     this.next = null;
-    this.transit = null;
+    this.transit.length = 0;
+    this.refreshAfter = Infinity;
   }
 
   reset() {
@@ -98,12 +112,23 @@ export class VideoFrameOrder {
     if (active || pending || overflow) this.requestKeyframe(ev);
   }
 
-  armTimer(entry, ms) {
+  armTimer(entry, ms, requestFirst = false) {
     clearTimeout(entry.timer);
     // A delayed IDR must not give its pending deltas another full budget.
     const remaining = Math.max(0, entry.deadline - performance.now());
     entry.timer = setTimeout(() => {
-      this.repairUntil = performance.now() + 4000;
+      const now = performance.now();
+      if (requestFirst && now < entry.deadline) {
+        // Keep the original request time even on a sparse stream. A new
+        // IDR arriving first will remove the pending deltas and timer.
+        this.armTimer(entry, ACTIVE_REPAIR_LIMIT_MS);
+        if (this.refreshAfter !== Infinity) {
+          this.refreshAfter = Infinity;
+          this.requestKeyframe(entry.ev);
+        }
+        return;
+      }
+      this.repairUntil = now + 4000;
       this.dropped(entry.ev);
     }, Math.min(ms, Math.ceil(remaining)));
   }
@@ -140,36 +165,80 @@ export class VideoFrameOrder {
     // Spend only the playout headroom still available after authentication.
     // Never extend a late reference or reset the deadline on IDR arrival.
     const lead = scheduled ? Math.max(0, Number(ev.schedule.presentAtUs) / 1000 - now) : 0;
-    const budget = Math.min(REPAIR_WAIT_MS + lead, MAX_REPAIR_WAIT_MS, (REFERENCE_LIMIT_US - late) / 1000);
+    const referenceMs = (REFERENCE_LIMIT_US - late) / 1000;
+    const budget = Math.min(REPAIR_WAIT_MS + lead, MAX_REPAIR_WAIT_MS, referenceMs);
+    // Only the current authenticated GOP has a usable decoder reference.
+    // Let its repair race the refresh without changing display eligibility.
+    const activeMs = scheduled ? Math.min(ACTIVE_REPAIR_LIMIT_MS, referenceMs + lead) : budget;
+    const retainMs = active ? activeMs : budget;
     const entry = {
       ev: {...ev, payload: ev.payload.slice()},
       timer: null,
-      deadline: now + budget,
+      deadline: now + retainMs,
+      activeDeadline: now + activeMs,
     };
     this.bytes += entry.ev.payload.byteLength;
     this.pending.add(entry);
-    this.armTimer(entry, repairing ? MAX_REPAIR_WAIT_MS : active ? GAP_WAIT_MS : IDR_WAIT_MS);
+    this.armTimer(entry, repairing ? budget : active ? GAP_WAIT_MS : IDR_WAIT_MS, retainMs > budget);
+    if (scheduled) this.checkRefresh();
+  }
+
+  // A burst of deltas can be followed by silence. Once two authenticated
+  // frames confirm the gap, do not depend on a third arrival for feedback.
+  // Recheck the live queue and latest visible submission when the timer
+  // fires. Never retain a frame in the timer or extend its repair budget.
+  checkRefresh() {
+    if (!this.current || this.pending.size < 2 || this.refreshAfter === Infinity) return;
+    let candidate = null;
+    for (const {ev} of this.pending) {
+      if (!this.scheduled(ev) || !sameStream(ev, this.current)) continue;
+      if (candidate) {
+        const remaining = this.refreshAfter - performance.now();
+        if (remaining <= 0) {
+          this.refreshAfter = Infinity;
+          this.requestKeyframe(ev);
+        } else if (this.refreshTimer === null) {
+          this.refreshTimer = setTimeout(() => {
+            this.refreshTimer = null;
+            this.checkRefresh();
+          }, Math.ceil(remaining));
+        }
+        return;
+      }
+      candidate = ev;
+    }
   }
 
   // Neither wall clock synchronization nor an absolute capture time is
   // available. The minimum recent arrival minus PTS includes both clock
   // offset and path delay. Never use PTS to extend a playout deadline.
+  transitBase(now) {
+    const samples = this.transit;
+    while (samples.length && now - samples[0].at >= TRANSIT_WINDOW_MS) samples.shift();
+    return samples[0];
+  }
+
   observeTransit(ev) {
     if (!this.scheduled(ev) || !Number.isFinite(ev.receivedAtMs) ||
         !Number.isSafeInteger(Number(ev.timestampUs))) return;
     const at = ev.receivedAtMs;
     const offset = at - Number(ev.timestampUs) / 1000;
-    const prev = this.transit;
-    if (!prev || !sameStream(prev, ev) || at - prev.at >= TRANSIT_WINDOW_MS ||
-        offset < prev.offset || offset - prev.offset > 1000) {
-      this.transit = {track: ev.track, sframeKid: ev.sframeKid, at, offset};
+    const samples = this.transit;
+    const base = this.transitBase(at);
+    if (base && (!sameStream(base, ev) || at < samples.at(-1).at || offset - base.offset > 1000)) {
+      samples.length = 0;
     }
+    // A newer, smaller offset outlives every larger one behind it.
+    // Keep the other candidates for when the current minimum expires.
+    while (samples.length && samples.at(-1).offset >= offset) samples.pop();
+    if (samples.length === MAX_TRANSIT_SAMPLES) samples.shift();
+    samples.push({track: ev.track, sframeKid: ev.sframeKid, at, offset});
   }
 
   superseded(ev, now) {
-    const base = this.transit;
-    if (!this.pending.size || !base || !sameStream(base, ev) || !this.scheduled(ev) ||
-        !Number.isSafeInteger(Number(ev.timestampUs)) || now - base.at >= TRANSIT_WINDOW_MS ||
+    if (!this.pending.size || !this.scheduled(ev)) return false;
+    const base = this.transitBase(now);
+    if (!base || !sameStream(base, ev) || !Number.isSafeInteger(Number(ev.timestampUs)) ||
         now - Number(ev.timestampUs) / 1000 - base.offset <= CATCH_UP_MS) return false;
     for (const {ev: next, deadline} of this.pending) {
       if (sameGroup(ev, next) && next.objectId === ev.objectId + 1n &&
@@ -181,9 +250,25 @@ export class VideoFrameOrder {
 
   emit(ev) {
     const now = performance.now();
+    const hidden = ev.schedule?.kind === "DropLate" ||
+      lateUs(ev, now) > DISPLAY_LIMIT_US || this.superseded(ev, now);
+    // A decoder-only delta cannot end a visible freeze. Give the new
+    // reference chain one repair window, then let feedback race repair.
+    if (!hidden || ev.isKeyframe) this.refreshAfter = now + REPAIR_WAIT_MS;
     this.next = ev.objectId + 1n;
-    this.submit(ev, ev.schedule?.kind === "DropLate" ||
-      lateUs(ev, now) > DISPLAY_LIMIT_US || this.superseded(ev, now));
+    this.submit(ev, hidden);
+    // A keyframe alone cannot confirm progress. Once its first delta
+    // advances the chain, earlier arrivals in this GOP get the same
+    // repair limit as active deltas, measured from their original arrival.
+    if (!ev.isKeyframe && ev.objectId === 1n && this.next !== null) {
+      for (const entry of this.pending) {
+        if (entry.activeDeadline <= entry.deadline || !sameGroup(ev, entry.ev)) continue;
+        const remaining = entry.deadline - performance.now();
+        if (remaining <= 0) continue;
+        entry.deadline = entry.activeDeadline;
+        this.armTimer(entry, Math.ceil(remaining), true);
+      }
+    }
   }
 
   push(ev) {
@@ -271,5 +356,6 @@ export class VideoFrameOrder {
       }
       if (this.next === next) break;
     }
+    if (this.pending.size >= 2) this.checkRefresh();
   }
 }

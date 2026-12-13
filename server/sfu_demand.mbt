@@ -107,10 +107,41 @@ fn WorkerRuntime::schedule_sfu_peer(
       alloc.max_tid,
     )
     let paused = alloc.layer_index < 0
-    if self.relay.set_subscription_congestion_paused(
-        peer_id, req_id, tid, paused,
-      ) &&
-      !paused {
+    let changed = self.relay.set_subscription_congestion_paused(
+      peer_id, req_id, tid, paused,
+    )
+    if group_trace_enabled && (paused || changed) {
+      trace_video_group(
+        tr,
+        if !paused {
+          "resume"
+        } else if changed {
+          "pause"
+        } else {
+          "held"
+        },
+        bwe.last_budget_bps().reinterpret_as_uint64(),
+      )
+      if paused {
+        trace_video_group(
+          tr,
+          "audio_bps",
+          audio_reserved.reinterpret_as_uint64(),
+        )
+        trace_video_group(tr, "pto", congestion.pto_count.to_uint64())
+        trace_video_group(
+          tr,
+          "cwnd",
+          congestion.cwnd_bytes.reinterpret_as_uint64(),
+        )
+        trace_video_group(
+          tr,
+          "flight",
+          congestion.in_flight_bytes.reinterpret_as_uint64(),
+        )
+      }
+    }
+    if changed && !paused {
       self.dispatch_dynacast_action(
         @sfu.SeedKeyframe(track=tr, attempt=0),
         now_us,

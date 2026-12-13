@@ -198,13 +198,20 @@ async fn handle_ws_qmux_session_core(
         }
       }
     },
-    dynacast_upd_fn: (target_track, params) => {
+    send_track_update_fn: fn(target_track, params) {
+      if closed || kick_close_code is Some(_) {
+        return false
+      }
       for entry in req_streams {
         if entry.1 is PubTrack(tr, _) && tr == target_track {
-          ignore(moqt.send_request_update(entry.0, params))
-          break
+          guard moqt.send_request_update(entry.0, params) is Some(_) else {
+            return false
+          }
+          ignore(rx_q.try_put(WsRxEvent::Wake) catch { _ => false })
+          return true
         }
       }
+      false
     },
     pull_waiter_ok_fn: (sid, alias_id, ok_params, tprops) => {
       ignore(
@@ -242,7 +249,14 @@ async fn handle_ws_qmux_session_core(
     wp.bwe.clear()
     let find_conn = fn(pid : @relay.PeerId) { rt.find_conn_by_peer(pid) }
     let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
-      dispatch_upstream_action(uact, end_us, end_ms, find_conn)
+      dispatch_upstream_action(
+        uact,
+        end_us,
+        end_ms,
+        find_conn,
+        rt.relay,
+        ws_peers=rt.ws_peers,
+      )
     }
     ignore(
       rt.relay.remove_peer(

@@ -59,6 +59,70 @@ test "SFU per-tick ladder cache preserves the first subscription and each peer's
 }
 
 ///|
+test "BBR resumes one video track promptly after a transient pause with audio" {
+  // A remote publisher makes the keyframe request observable on the L2 queue.
+  let rt = WorkerRuntime::new(
+    LunaCastConfig::default().with_overrides(
+      workers=2,
+      cluster_secret=Bytes::make(32, b'\x55'),
+      allow_unauthenticated=true,
+    ),
+  )
+  let source = rt.relay.add_peer().unwrap()
+  let peer = rt.relay.add_peer().unwrap()
+  let ns : @wire.TrackNamespace = { parts: [b"room", b"demo", b"alice"], }
+  let video : @wire.FullTrackName = {
+    track_ns: ns,
+    name: b"video-720p-sframe",
+  }
+  let audio : @wire.FullTrackName = { track_ns: ns, name: b"audio-sframe", }
+  let streams : Array[(UInt64, SubStreamKind)] = []
+  for i, track in [audio, video] {
+    let req = (2 * i).to_uint64()
+    assert_true(rt.relay.register_publisher(source, track, req) is Some(_))
+    assert_true(rt.relay.subscribe(peer, req, track) is @relay.Ok(..))
+    streams.push((req, SubSubscribe(req)))
+  }
+  let switcher = @sfu.SimulcastSwitcher::new()
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let mut now_us = 0L
+  let tick = fn(rate : Int64) {
+    now_us += 100_000L
+    ignore(
+      rt.schedule_sfu_peer(
+        peer,
+        streams,
+        switcher,
+        bwe,
+        @sfu.TransportCongestion::unconstrained(rate),
+        Map([]),
+        now_us,
+        _ => (),
+        probe_idle_base=true,
+      ),
+    )
+  }
+  tick(500_000L)
+  assert_eq(rt.relay.active_unpaused_subscribers(video), 1)
+  tick(173_000L)
+  assert_eq(rt.relay.active_unpaused_subscribers(video), 0)
+  assert_eq(rt.relay.active_unpaused_subscribers(audio), 1)
+  assert_true(rt.pending_room_syncs.try_get() is None)
+  tick(500_000L)
+  tick(500_000L)
+  assert_eq(rt.relay.active_unpaused_subscribers(video), 1)
+  assert_eq(rt.relay.active_unpaused_subscribers(audio), 1)
+  let raw = rt.pending_room_syncs.try_get().unwrap()
+  let msg = @cluster.decode_utf8_strict(raw[:])
+  guard @json.parse(msg[:]) is Object(obj) else {
+    fail("expected keyframe request")
+  }
+  assert_eq(json_str_field(obj, "op"), "keyframe")
+  assert_eq(json_str_field(obj, "track"), "video-720p-sframe")
+  assert_true(rt.pending_room_syncs.try_get() is None)
+}
+
+///|
 /// Run "moon bench --target native server/sfu_schedule_wbtest.mbt".
 /// One sample schedules a whole room, one camera per publisher. Connection
 /// setup, wire I/O, active speaker evaluation and keyframe arrival are excluded.
