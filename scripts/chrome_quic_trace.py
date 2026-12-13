@@ -4,9 +4,10 @@ from collections import defaultdict
 import json
 
 
-def read_sessions(path, url):
+def read_sessions(path, url, *, incoming=None):
     # Chrome writes one event per line. A long call can produce hundreds of
-    # megabytes, so keep only client-initiated bidirectional STREAM metadata.
+    # megabytes. Include uni streams only for a media trace. Do not retain
+    # raw event parameters, packet bodies, addresses or endpoint URLs.
     sessions = {}
     pending = defaultdict(list)
     packets = {}
@@ -19,6 +20,7 @@ def read_sessions(path, url):
         epoch = int(constants["timeTickOffset"])
         alive = types["QUIC_SESSION_WEBTRANSPORT_CLIENT_ALIVE"]
         frame = types["QUIC_SESSION_STREAM_FRAME_SENT"]
+        received = types.get("QUIC_SESSION_STREAM_FRAME_RECEIVED")
         merged = types.get("QUIC_SESSION_STREAM_FRAME_COALESCED")
         sent = types["QUIC_SESSION_PACKET_SENT"]
         lost = types["QUIC_SESSION_PACKET_LOST"]
@@ -35,17 +37,24 @@ def read_sessions(path, url):
             params = e.get("params", {})
             if kind == alive and params.get("url") == url:
                 sessions[source] = []
+                if incoming is not None:
+                    incoming[source] = {}
             elif source in sessions:
                 at = epoch + int(e["time"])
                 if kind == frame or kind == merged:
                     sid = int(params["stream_id"])
-                    if sid > 0 and sid % 4 == 0 and int(params["length"]) > 0:
+                    if (sid > 0 and (sid % 4 == 0 or incoming is not None and sid % 4 == 2)
+                            and int(params["length"]) > 0):
                         start = int(params["offset"])
                         if kind == merged:
                             if not pending[source] or pending[source][-1][:2] != (sid, start):
                                 raise ValueError("Unmatched coalesced STREAM frame")
                             pending[source].pop()
                         pending[source].append((sid, start, start + int(params["length"])))
+                elif incoming is not None and kind == received and int(params["length"]) > 0:
+                    sid = int(params["stream_id"])
+                    if sid % 4 == 3:
+                        incoming[source].setdefault(sid, at)
                 elif kind == sent and pending[source]:
                     # Frame events precede the packet carrying them. A packet
                     # may contain multiple streams, or several byte ranges.
@@ -93,7 +102,14 @@ def control_events(path, trace):
             if lo > covered:
                 raise ValueError("Gap in WebTransport stream layout")
             covered = max(hi, covered)
-        if covered != 3 + sum(w[1] for w in writes):
+        # CDP snapshots the pages before leave(). A fresh request may be
+        # logged after the snapshot. Require a complete, exact prefix and
+        # a separate suffix strictly after the snapshot on this same page.
+        expected = 3 + sum(w[1] for w in writes)
+        after_snapshot = (covered > expected and "snapshots" in trace and all(
+            lo >= expected and at > trace["snapshots"][index] + 5
+            for lo, hi, at, _ in spans if hi > expected))
+        if covered != expected and not after_snapshot:
             raise ValueError("Unrecognized WebTransport stream layout or incomplete capture")
         end = 3 + writes[0][1]
         for (at, seq), (_, length) in zip(requests, writes[1:]):

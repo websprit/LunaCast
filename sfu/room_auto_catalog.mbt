@@ -40,15 +40,7 @@ pub fn RoomManager::auto_register_published_track(
   } else {
     None
   }
-  let is_event_tl = low == "events" ||
-    low == "event" ||
-    low == "captions" ||
-    low == "caption" ||
-    low == "transcript" ||
-    low == "chat" ||
-    low == "e2ee-ctrl" ||
-    low.has_suffix("-events") ||
-    low.has_prefix("events-")
+  let is_event_tl = @relay.is_event_timeline_name(string_to_utf8(track_name))
   let is_audio = !is_event_tl && classify_track_source_role(low) == "microphone"
   let new_mt = if is_event_tl {
     let ev_type = if low == "e2ee-ctrl" {

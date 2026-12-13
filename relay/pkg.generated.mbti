@@ -21,6 +21,8 @@ pub fn encode_track_key(@wire.FullTrackName) -> Bytes
 
 pub let invalid_slot : Int32
 
+pub fn is_event_timeline_name(Bytes) -> Bool
+
 pub fn is_keyframe_object(@loc.LocFastMeta, UInt64, UInt64) -> Bool
 
 pub fn namespace_has_prefix(@wire.TrackNamespace, @wire.TrackNamespace) -> Bool
@@ -216,6 +218,12 @@ pub fn PeerPacer::subscription_stream_count(Self, SubKey) -> UInt64
 pub fn PeerPacer::ttl_dropped(Self) -> UInt64
 pub fn PeerPacer::update_subscription_priority(Self, SubKey, Byte, UInt64) -> Unit
 
+#derive(Eq, @debug.Debug)
+pub(all) enum PeerStreamInfo {
+  Missing
+  Media(sub~ : SubKey, kind~ : TrackKind, group_id~ : UInt64, object_id~ : UInt64, is_keyframe~ : Bool, is_delta~ : Bool, auxiliary_event~ : Bool, newer_keyframe~ : Bool, pub_priority~ : Byte, arrival_ms~ : UInt64, delivery_timeout_ms~ : UInt64, last_piece~ : Bool)
+}
+
 pub(all) struct RelayConfig {
   global_cache_cap_bytes : Int64
   video_track_cache_cap_bytes : Int32
@@ -268,7 +276,10 @@ pub fn RelayEngine::on_subgroup_finished(Self, PeerId, UInt64, UInt64, Bool, sub
 pub fn RelayEngine::on_subgroup_header(Self, PeerId, @wire.SubgroupHeader) -> Unit
 pub fn RelayEngine::on_upstream_publish_state_notify(Self, @wire.FullTrackName, Array[@wire.MessageParam], (DownstreamControl) -> Unit) -> Unit
 pub fn RelayEngine::on_upstream_stream_reset(Self, PeerId, UInt64, UInt64, UInt64, code? : UInt64) -> Unit
+pub fn RelayEngine::peer_delivery_revision(Self, PeerId) -> UInt64
 pub fn RelayEngine::peer_stats(Self, PeerId) -> PacerStats?
+pub fn RelayEngine::peer_stream_info(Self, PeerId, UInt64) -> PeerStreamInfo
+pub fn RelayEngine::poll_keyframe_recovery(Self, UInt64) -> UpstreamAction?
 pub fn RelayEngine::poll_peer_next(Self, PeerId, UInt64) -> PacerOp
 pub fn RelayEngine::poll_peer_reset_only(Self, PeerId, now_ms? : UInt64) -> PacerOp
 pub fn RelayEngine::publish_namespace(Self, PeerId, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool

@@ -18,7 +18,8 @@ fn WorkerRuntime::collect_sfu_demands(
   for entry in req_streams {
     guard entry.1 is SubSubscribe(req_id) &&
       self.relay.subscription_track(peer_id, req_id) is Some(tr) &&
-      !is_system_reserved_namespace(tr.track_ns) else {
+      !is_system_reserved_namespace(tr.track_ns) &&
+      !@relay.is_event_timeline_name(tr.name) else {
       continue
     }
     if is_audio_track_name(tr.name) {

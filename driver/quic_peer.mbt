@@ -145,6 +145,32 @@ fn PluginPeer::send(
 }
 
 ///|
+/// Optional local benchmark hook for MoonQUIC STREAM scheduling.
+/// Reports stream, offset, byte count, FIN and repeated transmission.
+/// Plugin engines do not expose equivalent packet metadata.
+pub fn QuicPeer::observe_streams(
+  self : QuicPeer,
+  observer : ((UInt64, UInt64, Int32, Bool, Bool) -> Unit)?,
+) -> Unit {
+  if self.backend is Moon(s) {
+    s.set_stream_observer(observer)
+  }
+}
+
+///|
+/// Rank an already written stream for MoonQUIC's next send opportunity.
+/// Higher ranks go first. Plugin engines retain their native scheduling.
+pub fn QuicPeer::set_stream_priority(
+  self : QuicPeer,
+  sid : UInt64,
+  rank : Int32,
+) -> Unit {
+  if self.backend is Moon(s) {
+    s.set_stream_priority(sid, rank)
+  }
+}
+
+///|
 pub fn QuicPeer::write(
   self : QuicPeer,
   sid : UInt64,

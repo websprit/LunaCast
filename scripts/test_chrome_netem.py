@@ -287,6 +287,33 @@ class NetemHandshakeTest(unittest.TestCase):
 
 
 class FrameTraceTest(unittest.TestCase):
+    def test_held_wire_arrivals_are_unavailable_until_release_or_repair(self):
+        from e2e_chrome_meeting import merge_authenticated_repairs
+        probe = dict(received={"video": [[1, 100], [2, 120], [3, 130], [4, 160]]},
+                     repairs=[[1, 140]], heldVideo=[[1, None], [2, 150], [3, None]])
+        merge_authenticated_repairs(probe)
+        self.assertEqual(probe["wireVideo"], [[1, 100], [2, 120], [3, 130], [4, 160]])
+        self.assertEqual(probe["received"]["video"], [(1, 140), (2, 150), (4, 160)])
+
+    def test_reject_invalid_hold_correlations(self):
+        from e2e_chrome_meeting import merge_authenticated_repairs
+        for holds in ([[2, None]], [[1, 99]], [[1, None], [1, 110]]):
+            with self.subTest(holds=holds), self.assertRaises(RuntimeError):
+                merge_authenticated_repairs(
+                    dict(received={"video": [[1, 100]]}, repairs=[], heldVideo=holds)
+                )
+
+    def test_repair_does_not_inflate_counts_or_hide_duplicate_arrivals(self):
+        from e2e_chrome_meeting import merge_authenticated_repairs
+        probe = dict(received={"video": [[2, 330], [1, 420]]}, repairs=[[1, 312], [3, 360], [2, 365]])
+        merge_authenticated_repairs(probe)
+        self.assertEqual(probe["received"]["video"], [(1, 312), (2, 330), (3, 360)])
+        self.assertEqual(probe["wireVideo"], [[2, 330], [1, 420]])
+        probe["repairs"] = [[1, 320], [1, 330]]
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+            merge_authenticated_repairs(probe)
+
+
     def test_trace_precedes_playback_failure(self):
         timing = {"opens": [{"status": "ready", "elapsedMs": 100}]}
         snap = {"joined": True, "transport": "WebTransport", "e2eeEnabled": True,

@@ -462,6 +462,16 @@ pub async fn WorkerRuntime::run(
           self.sess_refs.remove(cid)
         }
         if self.cfg.server_mode == Sfu {
+          while self.relay.poll_keyframe_recovery(now_ms) is Some(action) {
+            dispatch_upstream_action(
+              action,
+              now_us,
+              now_ms,
+              find_conn,
+              self.relay,
+              ws_peers=self.ws_peers,
+            )
+          }
           self.tick_sfu_controllers(ctx, now_us)
           self.reap_empty_room_catalogs(ctx, now_us)
         }

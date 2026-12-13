@@ -153,6 +153,66 @@ pub fn RelayEngine::latest_cached_object(
 }
 
 ///|
+/// Compare ASCII track-name tokens without decoding arbitrary MOQT bytes or
+/// allocating a lowercase copy on every scheduler tick.
+fn track_token_at(name : Bytes, offset : Int32, token : Bytes) -> Bool {
+  guard offset >= 0 && name.length() - offset >= token.length() else {
+    return false
+  }
+  for i in 0..<token.length() {
+    let mut c = name.unsafe_get(offset + i).to_int()
+    if c >= 65 && c <= 90 {
+      c += 32
+    }
+    if c != token.unsafe_get(i).to_int() {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Non-control event timelines use data streams with lower priority than
+/// video. The room key-rotation timeline stays at control priority.
+fn auxiliary_event_name(name : Bytes) -> Bool {
+  let n = name.length()
+  if n >= 7 &&
+    (
+      track_token_at(name, 0, b"events-") ||
+      track_token_at(name, n - 7, b"-events")
+    ) {
+    return true
+  }
+  match n {
+    4 => track_token_at(name, 0, b"chat")
+    5 => track_token_at(name, 0, b"event")
+    6 => track_token_at(name, 0, b"events")
+    7 => track_token_at(name, 0, b"caption")
+    8 => track_token_at(name, 0, b"captions")
+    10 => track_token_at(name, 0, b"transcript")
+    _ => false
+  }
+}
+
+///|
+/// Naming convention shared with automatic MSF room catalog generation.
+pub fn is_event_timeline_name(name : Bytes) -> Bool {
+  auxiliary_event_name(name) ||
+  (name.length() == 9 && track_token_at(name, 0, b"e2ee-ctrl"))
+}
+
+///|
+/// Keep the existing video fallback for direct API callers. An explicit
+/// publisher kind or subscription hint always overrides this default.
+fn default_track_kind(track : @wire.FullTrackName) -> TrackKind {
+  if is_event_timeline_name(track.name) {
+    Data
+  } else {
+    Video
+  }
+}
+
+///|
 /// Classify a track's default `(TrackKind, CacheMode?)` so audio tracks never waste `KeyframeOnly`
 /// cache slots or get evicted as video streams, and system room catalogs stay `KeyframeOnly`.
 pub fn classify_track_kind_and_cache(
@@ -163,23 +223,12 @@ pub fn classify_track_kind_and_cache(
     return (Data, Some(KeyframeOnly))
   }
   let name = track.name
-  let n = name.length()
-  let starts_ci = fn(prefix : Bytes) -> Bool {
-    if n < prefix.length() {
-      return false
-    }
-    for i = 0; i < prefix.length(); i = i + 1 {
-      let mut c = name.unsafe_get(i).to_int()
-      if c >= 65 && c <= 90 {
-        c = c + 32
-      }
-      if c != prefix.unsafe_get(i).to_int() {
-        return false
-      }
-    }
-    true
+  if is_event_timeline_name(name) {
+    return (Data, None)
   }
-  if starts_ci(b"audio") || starts_ci(b"opus") || starts_ci(b"mic") {
+  if track_token_at(name, 0, b"audio") ||
+    track_token_at(name, 0, b"opus") ||
+    track_token_at(name, 0, b"mic") {
     return (Audio, Some(Disabled))
   }
   (Video, None)

@@ -227,6 +227,8 @@ priv struct TrackHub {
   /// Highest group successfully dispatched before the latest attempt.
   mut prior_new_group : UInt64?
   mut outstanding_new_group_req : UpstreamAction?
+  mut latest_video_group : UInt64
+  mut last_recovery : (UInt64, UInt64)?
   mut upstream_paused : Bool
   mut muted : Bool
   mut cache : TrackCache
@@ -469,6 +471,7 @@ pub struct RelayEngine {
   priv peers : SlotMap[PeerState]
   priv tracks : SlotMap[TrackHub]
   priv track_index : Map[Bytes, TrackId]
+  priv expired_keys : Map[TrackId, UInt64]
   priv ns_tracks : Map[Bytes, Array[TrackId]]
   priv ns_trie : NamespaceTrie
   priv sub_tracks : Array[SubTracksEntry]
@@ -492,6 +495,7 @@ pub fn RelayEngine::new(
     peers: SlotMap::new(capacity=32, max_slots=config.max_peers),
     tracks: SlotMap::new(capacity=32, max_slots=config.max_tracks),
     track_index: Map([]),
+    expired_keys: Map([]),
     ns_tracks: Map([]),
     ns_trie: NamespaceTrie::new(max_entries=config.max_trie_entries),
     sub_tracks: [],
@@ -549,7 +553,9 @@ pub fn RelayEngine::add_peer(
   } else {
     self.config
   }
-  match self.peers.insert(PeerState::new(config, is_server_side, is_internal)) {
+  let state = PeerState::new(config, is_server_side, is_internal)
+  state.pacer.expired_keys = Some(self.expired_keys)
+  match self.peers.insert(state) {
     None => None
     Some(key) => {
       if is_internal {
@@ -943,6 +949,8 @@ fn RelayEngine::get_or_create_track(
         dynamic_groups: false,
         prior_new_group: None,
         outstanding_new_group_req: None,
+        latest_video_group: 0UL,
+        last_recovery: None,
         upstream_paused: false,
         muted: self.muted_tracks.contains(track_key),
         cache: real_cache,
@@ -975,6 +983,7 @@ fn RelayEngine::maybe_gc_track(self : RelayEngine, tid : TrackId) -> Unit {
     hub.cache.clear_and_unregister()
     self.track_index.remove(hub.track_key)
     self.ns_tracks_remove(hub.full_name.track_ns, tid)
+    self.expired_keys.remove(tid)
     ignore(self.tracks.remove(tid.key))
   }
 }

@@ -929,9 +929,15 @@ export class LunaCastSession {
     if (this.closed) return;
     if (this.transportKind === "webtransport" && this.wt) {
       const opts = typeof act.sendOrder === "number" ? { sendOrder: act.sendOrder } : undefined;
-      const u = await this.wt.createUnidirectionalStream(opts);
-      const w = u.getWriter();
+      const meter = act.cameraWrites;
+      const write = meter?.begin(
+        (act.header?.length ?? 0) + (act.payload?.length ?? act.data?.length ?? 0), act.isVital,
+      );
+      let w;
+      let completed = false;
       try {
+        const u = await this.wt.createUnidirectionalStream(opts);
+        w = u.getWriter();
         // A separate tiny header write can put an otherwise single-packet
         // media object on two packets. Bound the copy for larger pictures.
         if (act.header?.length && act.payload?.length && act.header.length + act.payload.length <= 16 * 1024) {
@@ -944,9 +950,14 @@ export class LunaCastSession {
           if (act.payload?.length) await w.write(act.payload);
           else if (act.data?.length) await w.write(act.data);
         }
+        if (write) write.written = true;
         if (act.fin) await w.close();
-      } catch {
+        completed = true;
+      } catch (err) {
+        if (!w) throw err;
         try { await w.abort(0); } catch {}
+      } finally {
+        meter?.finish(write, completed);
       }
     } else if (this.transportKind === "ws" && this.qmux) {
       if (act.header) {
@@ -1237,12 +1248,13 @@ export class LunaCastSession {
         fin: true,
         sendOrder,
         isVital: isAudio || isKeyframe,
+        cameraWrites: frameOpts.cameraWrites,
       };
       this._queueUniAction(uact, this.actionChain);
       return { sent: true };
     }
     this.client.publishLocFrame({ ...frameOpts, omitVideoMarking, returnWire: false });
-    await this.flushActions({sendOrder, isVital: isAudio || isKeyframe});
+    await this.flushActions({sendOrder, isVital: isAudio || isKeyframe, cameraWrites: frameOpts.cameraWrites});
     return { sent: true };
   }
 

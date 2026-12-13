@@ -316,7 +316,7 @@ pub fn RelayEngine::register_publisher(
   peer : PeerId,
   track : @wire.FullTrackName,
   rx_alias : UInt64,
-  kind~ : TrackKind = Video,
+  kind~ : TrackKind = default_track_kind(track),
   default_priority~ : Byte = b'\x80',
   default_group_order~ : GroupOrder = Descending,
   track_properties~ : Array[@wire.KeyValuePair] = [],
@@ -403,6 +403,9 @@ pub fn RelayEngine::register_publisher(
   if old_pub != peer || !was_bound {
     hub.prior_new_group = None
     hub.outstanding_new_group_req = None
+    self.expired_keys.remove(tid)
+    hub.latest_video_group = 0UL
+    hub.last_recovery = None
     // A live publisher swap can restart group numbering at zero. Unlike
     // cache eviction, it invalidates even the largest advertised location.
     if was_bound {

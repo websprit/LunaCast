@@ -924,6 +924,11 @@ fn WorkerRuntime::cleanup_dead_peer(
   pc : ActivePeerConn,
   now_us : Int64,
 ) -> Unit {
+  if pc.media_trace is Some(trace) {
+    for slot in pc.out_uni {
+      trace.finish(slot.quic_sid, true)
+    }
+  }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
   for sact in pc.switcher.clear(self.dynacast, now_ms) {

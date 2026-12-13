@@ -113,7 +113,7 @@ The two password fields on the lobby form serve completely different roles and m
 | `room` | `standup` | Room ID (`[A-Za-z0-9_-]{1,32}`) |
 | `uid` | `alice` | Participant UID / display name (`[A-Za-z0-9_-]{1,32}`, must be distinct per window/device in the same room) |
 | `mode` | `auto` \| `wt` \| `ws` | Transport mode (`auto` prefers WebTransport then falls back to WS QMUX-v1) |
-| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` | Camera Simulcast / single-layer preset |
+| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` \| `adaptive-ramp` | Camera Simulcast / single-layer preset. Choose Adaptive Single Layer under Video Quality to start at 360p with a low bitrate and change resolution at keyframes based on send pressure. With WebSocket fallback the camera still ramps up, but WebTransport backlog feedback is unavailable. |
 | `codec` | `h264` \| `h265` | Video codec preference (`h265` probes HW support and falls back to H.264) |
 | `rate` | `0` (or `500000`) | Optional receiver bitrate cap in bps (`0` = uncapped) |
 | `wt` | `https://host:4433/moq` | Dev override for WebTransport URL (auto-minted same-origin JWTs are blocked from being sent to untrusted external hosts) |

@@ -2,7 +2,7 @@
 
 English | [简体中文](./performance.zh-CN.md)
 
-Each section uses the latest measurements for its workload. The four-engine tests use identical workloads. The MoonQUIC follow-up uses a different build, and the CI checks measure memory and in-process forwarding separately.
+Use the native matrix for per-subscriber delivery and the Chrome measurements for playout. The two workloads have different clients, payloads and success criteria. CI measures forwarding and memory separately.
 
 <a id="quic-engines"></a>
 
@@ -10,13 +10,13 @@ Each section uses the latest measurements for its workload. The four-engine test
 
 | Workload | Result | Evidence |
 | --- | --- | --- |
-| Four servers, 10 subscribers, 5% / 10% / 20% loss | MoonQUIC delivered 15,000/15,000 frames at each loss rate. Median write-to-receipt P99 was 307 / 388 / 545 ms. | [Four-engine comparison and CSV](./benchmarks/quic-fanout-20261212.md) |
-| Full matrix and RTT sweep | The four servers delivered all frames in 143/144 matrix cells and 64/64 sweep cells. | [Workloads and failures](./benchmarks/quic-fanout-20261212.md#full-suites) |
-| MoonQUIC `56f97a5`, both endpoints rebuilt | With 10 subscribers and 20% loss, all 15,000 frames arrived at 95.48 Mbps. Write P99 was 533.66 ms and scheduled P99 was 713.81 ms. | [Native trials](./benchmarks/quic-tail-20261212.md) |
-| Chrome 159, 20% loss, two-way SFrame | 30/30 short calls passed on the first attempt. Median draw P99 was 405.2 ms and median match was 93.09%. 3/4 ten-minute calls with control order 200 passed. The longest video gap in those calls was 1011.5 ms. | [Chrome control streams, 2026-12-13](./benchmarks/chrome-control-20261213.md) |
-| Clean path, 100 subscribers sharing a host with Chrome and builds | All frames arrived. One worker delivered every frame within a second in 7/10 runs, six workers in 10/10. | [Concurrent fan-out](./benchmarks/quic-tail-20261212.md) |
+| Four engines, BBR, SFrame and 10 subscribers | At 5%, 10% and 20% loss, MoonQUIC delivered 15,000/15,000 frames per profile. Median write-to-receipt P99 was 306, 411 and 579 ms. | [Native matrix](./benchmarks/media-quic-20261213.md) |
+| Full matrix and RTT sweep | All frames arrived in 144/144 full cells and 64/64 sweep cells. The full matrix still recorded 24,144 deliveries at least one second after scheduled publication. | [Native matrix](./benchmarks/media-quic-20261213.md) |
+| MoonQUIC `7a7e132`, 20% loss, 10 subscribers | Median receive throughput was 93.78 Mbps. Five of 15,000 frames arrived at least one second after scheduled publication. | [Native matrix](./benchmarks/media-quic-20261213.md) |
+| Chrome, Adaptive Single Layer, 20% loss | 9/10 ten-minute calls passed. Median draw P99 was 359.85 ms, median match 96.85% and longest video gap 1010.4 ms. All decoded video frames were 360p. | [Chrome calls](./benchmarks/media-recovery-20261213.md) |
+| 2026-12-12 · Clean path, 100 subscribers sharing a host with Chrome and builds | All frames arrived. One worker delivered every frame within a second in 7/10 runs, six workers in 10/10. | [Concurrent fan-out](./benchmarks/quic-tail-20261212.md) |
 
-The four-engine and native trials ran on 2026-12-12 and the Chrome recovery trials on 2026-12-13. All used local OrbStack Kubernetes on Linux arm64. The 5%, 10% and 20% comparisons and the MoonQUIC loss trials applied bidirectional loss, 60 ms RTT, 8 ms jitter and 2% reordering from the handshake. Chrome uses its own congestion controller. Server options and build requirements are in the [QUIC engine guide](./quic-engines.md).
+The 2026-12-13 comparison ran on local OrbStack Kubernetes (Linux arm64) with concurrent Chrome and build jobs. Random loss applied in both directions from setup with 60 ms RTT, 8 ms jitter and 2% reordering. See the [media recovery runbook](./media-recovery.md) for trial flags, failure handling and the timeline CSV. The separate concurrent fan-out test dates from 2026-12-12.
 
 ## Forwarding and memory checks (2026-12-13)
 
@@ -121,7 +121,7 @@ Add `--trace-quic` alongside `--group-trace` for a breakdown of Chrome’s first
 
 ## Reproducing individual benchmarks
 
-Run from the repository root with fresh output paths. Use the [four-engine commands](./benchmarks/quic-fanout-20261212.md) for the full BBR comparison. The commands below also cover the default controller and the L2 tests. Run browser examples on the host.
+Run from the repository root with fresh output paths. Use the [four-engine commands](./benchmarks/media-quic-20261213.md) for the full BBR comparison. The commands below also cover the default controller and the L2 tests. Run browser examples on the host.
 
 ```bash
 # 1. Single-core encrypted UDP loopback throughput

@@ -389,7 +389,7 @@ pub fn RelayEngine::subscribe(
   track : @wire.FullTrackName,
   params~ : Array[@wire.MessageParam] = [],
   now_ms~ : UInt64 = 0UL,
-  kind_hint~ : TrackKind = Video,
+  kind_hint~ : TrackKind = default_track_kind(track),
   on_upstream~ : (UpstreamAction) -> Unit = fn(_) { () },
 ) -> SubscribeResult {
   if is_forbidden_relay_namespace(track.track_ns) {

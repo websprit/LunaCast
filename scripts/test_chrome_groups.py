@@ -59,6 +59,18 @@ class QuicTraceTests(unittest.TestCase):
         self.add(12, 2, packet_number=3)
         self.assertEqual(self.extract(), [(1012, "sender2", "quic_first", 1)])
 
+    def test_allow_only_unobserved_suffix_after_browser_snapshot(self):
+        self.trace["snapshots"] = [1020, 1020]
+        self.add(8, 1, stream_id=20, offset=8, length=4)
+        self.add(8, 2, packet_number=2)
+        self.add(26, 1, stream_id=20, offset=12, length=4)
+        self.add(26, 2, packet_number=3)
+        self.assertEqual(self.extract(), [(1008, "sender2", "quic_first", 1)])
+        self.trace["snapshots"] = [1100, 1100]
+        with self.assertRaisesRegex(ValueError, "stream layout"):
+            self.extract()
+
+
     def test_refuse_byte_holes_and_ambiguous_sessions(self):
         self.add(12, 1, stream_id=20, offset=10, length=2)
         self.add(12, 2, packet_number=3)

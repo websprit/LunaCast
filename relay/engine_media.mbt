@@ -94,6 +94,9 @@ fn RelayEngine::dispatch_object_piece(
   now_ms : UInt64,
 ) -> Int32 {
   if obj.is_first_piece() {
+    if hub.kind == Video && obj.group_id > hub.latest_video_group {
+      hub.latest_video_group = obj.group_id
+    }
     hub.objects_in += 1UL
     self.total_objects_in += 1UL
     if hub.outstanding_new_group_req is Some(_) ||
@@ -511,6 +514,78 @@ pub fn RelayEngine::poll_peer_next(
 }
 
 ///|
+/// Metadata for the most recent object emitted on a live pacer stream.
+/// `is_delta` requires explicit dependent video marking on a normal picture.
+/// `auxiliary_event` excludes the E2EE key-rotation and system control tracks.
+/// `is_keyframe` denotes an independent base-layer picture. A newer such
+/// picture has left the pacer when `newer_keyframe` is true, but delivery
+/// has not necessarily been acknowledged by the transport.
+#valtype
+#derive(Eq, Debug)
+pub(all) enum PeerStreamInfo {
+  Missing
+  Media(
+    sub~ : SubKey,
+    kind~ : TrackKind,
+    group_id~ : UInt64,
+    object_id~ : UInt64,
+    is_keyframe~ : Bool,
+    is_delta~ : Bool,
+    auxiliary_event~ : Bool,
+    newer_keyframe~ : Bool,
+    pub_priority~ : Byte,
+    arrival_ms~ : UInt64,
+    delivery_timeout_ms~ : UInt64,
+    last_piece~ : Bool,
+  )
+}
+
+///|
+/// Look up a stream returned by `poll_peer_next`. Stream IDs are local to
+/// each peer. A rotated, evicted or fully released stream returns `Missing`.
+pub fn RelayEngine::peer_stream_info(
+  self : RelayEngine,
+  peer : PeerId,
+  stream_id : UInt64,
+) -> PeerStreamInfo {
+  guard self.peers.get(peer.key) is Some(p) else { return Missing }
+  for st in p.pacer.streams {
+    if st.stream_id == stream_id && st.has_prev_oid {
+      return Media(
+        sub=st.sub,
+        kind=st.kind,
+        group_id=st.group_id,
+        object_id=st.prev_sent_oid,
+        is_keyframe=st.prev_keyframe,
+        is_delta=st.prev_delta,
+        auxiliary_event=st.kind == Data &&
+          self.tracks.get(st.sub.track.key) is Some(hub) &&
+          !is_system_lunacast_namespace(hub.full_name.track_ns) &&
+          auxiliary_event_name(hub.full_name.name),
+        newer_keyframe=st.kind == Video &&
+          st.wm.last_emitted_keyframe_group > st.group_id,
+        pub_priority=st.prev_priority,
+        arrival_ms=st.prev_arrival_ms,
+        delivery_timeout_ms=st.delivery_timeout_ms,
+        last_piece=st.prev_last_piece,
+      )
+    }
+  }
+  Missing
+}
+
+///|
+/// Changes when a subscription update alters a live stream's delivery
+/// timeout. Compare for equality only, once per peer before draining.
+pub fn RelayEngine::peer_delivery_revision(
+  self : RelayEngine,
+  peer : PeerId,
+) -> UInt64 {
+  guard self.peers.get(peer.key) is Some(p) else { return 0UL }
+  p.pacer.delivery_revision
+}
+
+///|
 /// Drain a queued 0-byte `ResetStream` for `peer` even while token-bucket rate-capped,
 /// proactively shedding stale video frames/groups when `now_ms` is provided so rate limits drop
 /// frames immediately instead of stalling until the 128 KiB buffer ceiling.
@@ -738,4 +813,38 @@ pub fn RelayEngine::handle_fetch(
       Error(code=req_code, reason="FETCH range/filter error")
     }
   }
+}
+
+///|
+/// Coalesce expired keyframe prefixes across subscribers. The next group
+/// supersedes the request, and recovery is limited to once per 500 ms per
+/// publication. Use the same deduplication as subscriber NEW_GROUP_REQUEST.
+pub fn RelayEngine::poll_keyframe_recovery(
+  self : RelayEngine,
+  now_ms : UInt64,
+) -> UpstreamAction? {
+  while !self.expired_keys.is_empty() {
+    guard self.expired_keys.keys().next() is Some(tid) else { break }
+    let gid = self.expired_keys[tid]
+    self.expired_keys.remove(tid)
+    guard self.tracks.get(tid.key) is Some(hub) &&
+      hub.kind == Video &&
+      hub.publisher_bound &&
+      !hub.muted &&
+      hub.latest_video_group == gid &&
+      gid != 0xFFFF_FFFF_FFFF_FFFFUL else {
+      continue
+    }
+    if hub.last_recovery is Some((prev, at)) &&
+      (gid <= prev || now_ms < at || now_ms - at < 500UL) {
+      continue
+    }
+    let mut action = None
+    maybe_forward_new_group_request(tid, hub, gid + 1UL, a => action = Some(a))
+    if action is Some(_) {
+      hub.last_recovery = Some((gid, now_ms))
+      return action
+    }
+  }
+  None
 }

@@ -59,16 +59,28 @@ async test "a read that completes before a timeout handoff is delivered exactly 
 
 ///|
 async test "a timeout before receipt cannot dispatch stale buffer contents" {
+  // With two sleeps, a preempted event loop can resume the simulated
+  // read before delivering the earlier timeout. This socket has no sender.
+  let server = @socket.UdpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  let stale = FixedArray::make(4, b'x')
   let mut seen = 0
-  recv_batch(
-    1,
-    None,
-    () => 10_000L,
-    () => {
-      @async.sleep(20)
-      4
-    },
-    (_, _) => seen += 1,
-  )
+  let mut cancelled = false
+  @async.with_timeout(5000, () => {
+    recv_batch(
+      1,
+      None,
+      () => 10_000L,
+      () => {
+        defer {
+          cancelled = @async.is_being_cancelled()
+        }
+        let (n, _) = server.recvfrom(stale)
+        n
+      },
+      (_, _) => seen += 1,
+    )
+  })
+  assert_true(cancelled)
   assert_eq(seen, 0)
 }

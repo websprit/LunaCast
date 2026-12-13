@@ -1,5 +1,5 @@
 // Sample once per capture, before encoding any rendition. WebTransport's
-// outstanding writes include streams waiting for their FIN to be acknowledged.
+// outstanding writes include streams waiting for the local close to settle.
 // A raw camera frame can be skipped safely; an already encoded delta cannot.
 // With 32 slots and 24 camera + 50 microphone objects/s, 11 outstanding
 // streams represent about 150 ms of media. Reserve seven slots for audio.
@@ -10,9 +10,112 @@ const RESUME = 13 / 32;
 const HEALTHY = 9 / 32;
 const MIN_SCALE = 1 / 8;
 
-export class CameraSendBudget {
+// Keep the single camera's capture, track identity and bitrate budget fixed
+// across size experiments. Only change the encoder at a keyframe boundary.
+const HEIGHTS = [720, 540, 360, 270];
+const RECOVERY_SCALE = [1, 0.55, 0.3, MIN_SCALE];
+
+export class CameraResolution {
+  constructor(mode = "720p") {
+    // Ramp changes only the initial size and rate. Recovery still uses
+    // the same sustained occupancy checks and keyframe boundaries.
+    const ramp = mode === "adaptive-ramp";
+    this.adaptive = mode === "adaptive" || ramp;
+    this.initialScale = ramp ? MIN_SCALE : 1;
+    this.index = this.adaptive ? (ramp ? 2 : 0) : ["720p", "540p", "360p"].indexOf(mode);
+    if (this.index < 0) throw new RangeError("Unknown single camera resolution");
+    this.direction = 0;
+    this.lastSample = -Infinity;
+  }
+
+  get height() {
+    return HEIGHTS[this.index];
+  }
+
+  get width() {
+    return this.height * 16 / 9;
+  }
+
+  sample(scale, occupancy, now, atKeyframe) {
+    if (!this.adaptive) return;
+    // The existing bitrate controller already filters transient pressure.
+    // Require sustained low rate before resizing. Reserve 270p for a
+    // persistently critical backlog even at the minimum bitrate.
+    const lower = this.index === 0 ? scale <= 1 / 3 :
+      this.index === 1 ? scale <= 0.2 :
+      this.index === 2 && scale <= MIN_SCALE && occupancy >= CRITICAL;
+    const higher = this.index > 0 && occupancy < CRITICAL && scale >= RECOVERY_SCALE[this.index];
+    const direction = lower ? 1 : higher ? -1 : 0;
+    // A muted camera or suspended page cannot prove continuous pressure.
+    if (direction !== this.direction || now - this.lastSample > 320) {
+      this.direction = direction;
+      this.since = now;
+    }
+    this.lastSample = now;
+    if (direction && atKeyframe && now - this.since >= (lower ? 1500 : 5000)) {
+      this.index += direction;
+      this.direction = 0;
+    }
+  }
+}
+
+// Only the opted-in camera feeds this meter. Byte counts cover local WT
+// open/write/close operations, not QUIC packets or remote delivery. Keep
+// neither the payload nor a list of old streams after they settle.
+export class CameraWrites {
   constructor() {
-    this.scale = 1;
+    this.pendingBytes = 0;
+    this.drainedBytes = 0;
+    this.windowStart = null;
+    this.bytesPerMs = 0;
+    this.lastRelease = -Infinity;
+    this.idr = null;
+  }
+
+  begin(bytes, keyframe, now = performance.now()) {
+    if (this.pendingBytes === 0 && now - this.lastRelease > 500) {
+      this.windowStart = now;
+      this.drainedBytes = this.bytesPerMs = 0;
+    }
+    this.pendingBytes += bytes;
+    const write = {bytes, start: now, written: false};
+    if (keyframe) this.idr = write;
+    return write;
+  }
+
+  finish(write, success, now = performance.now()) {
+    this.pendingBytes -= write.bytes;
+    if (this.idr === write) this.idr = null;
+    if (!success) return;
+    this.lastRelease = now;
+    this.drainedBytes += write.bytes;
+    const elapsed = now - this.windowStart;
+    if (elapsed >= 500) {
+      this.bytesPerMs = this.drainedBytes / elapsed;
+      this.drainedBytes = 0;
+      this.windowStart = now;
+    }
+  }
+
+  // A large IDR may take several capture intervals to release. Apply
+  // the 60 ms spacing rule only to early deltas, never wait for the FIN.
+  shouldSpace(layer, now, scale) {
+    const n = layer.encodedCount;
+    const idr = this.idr;
+    if (!idr || n < 1 || n > 3 || idr.start < layer.lastKeyframeMs) return false;
+    if (!idr.written) return true;
+    const target = layer.bps * scale / 8000;
+    const drain = this.bytesPerMs && now - this.lastRelease < 500
+      ? Math.min(target, this.bytesPerMs) : target;
+    // Require both a multi-packet keyframe and a significant outstanding
+    // byte budget. Increase the threshold after each early delta.
+    return idr.bytes >= 3072 && this.pendingBytes >= drain * (100 + 75 * (n - 1));
+  }
+}
+
+export class CameraSendBudget {
+  constructor(initialScale = 1) {
+    this.scale = initialScale;
     this.congestedSince = null;
     this.healthySince = null;
     this.lastDecrease = -Infinity;
@@ -24,16 +127,19 @@ export class CameraSendBudget {
   // writes to drain. A requested IDR bypasses thinning, never a full queue.
   captureScale(occupancy, now, lastSend, forceKeyframe, renditions) {
     const scale = this.sample(occupancy, now);
-    if (!scale || forceKeyframe || scale > 0.25 || lastSend === null || now - lastSend >= 60) return scale;
+    if (!scale || forceKeyframe || lastSend === null || now - lastSend >= 60) return scale;
     // The first delta can queue behind a multi-packet IDR before the
     // outstanding stream count rises. Space captures before encoding.
-    let afterKeyframe = false;
+    let space = scale <= 0.25 && occupancy >= RESUME;
     for (const layer of renditions ?? []) {
       if (layer.dynacastPaused) continue;
       if (layer.needsKeyframe) return scale;
-      if (layer.encodedCount === 1) afterKeyframe = true;
+      const writes = layer.streamState?.cameraWrites;
+      if (writes ? writes.shouldSpace(layer, now, scale) : scale <= 0.25 && layer.encodedCount === 1) {
+        space = true;
+      }
     }
-    return afterKeyframe || occupancy >= RESUME ? 0 : scale;
+    return space ? 0 : scale;
   }
 
   // At a low rate an IDR can cost several ordinary frames. Limit periodic

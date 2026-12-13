@@ -18,9 +18,12 @@ moon test --target native -j 2
 LUNACAST_TEST_REDIS=1 moon test --target native server/route_redis_test.mbt
 moon test --target wasm-gc "${targets[@]}"
 node scripts/test_sframe_webcrypto.mjs
-node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs
+node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs scripts/test_camera_adapt.mjs scripts/test_camera_fec.mjs scripts/test_chrome_quality.mjs
 python3 scripts/test_chrome_netem.py
 python3 scripts/test_chrome_groups.py
+python3 scripts/test_chrome_media.py
+python3 scripts/test_chrome_trials.py
+python3 scripts/test_summarize_quic_matrix.py
 node --check scripts/chrome_group_trace.js
 ./scripts/test_cli_e2e.sh
 if [[ "${LUNACAST_TEST_QUIC_PLUGINS:-0}" == 1 ]]; then

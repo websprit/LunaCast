@@ -56,6 +56,11 @@ fn PeerPacer::get_or_create_stream(
     header_sent: false,
     has_prev_oid: false,
     prev_sent_oid: 0UL,
+    prev_keyframe: false,
+    prev_delta: false,
+    prev_priority: route.pub_priority,
+    prev_arrival_ms: 0UL,
+    prev_last_piece: false,
     last_enqueued_oid: 0UL,
     has_enqueued_oid: false,
     in_multi_chunk_obj: false,
@@ -700,11 +705,12 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
 
     // Re-check Level 1 lag on aged single-chunk non-base-keyframe video frames right before send.
     let item_lid = item.meta.layer_id()
-    let item_is_base_kf = is_keyframe_object(
-        item.meta,
-        st.subgroup_id,
-        item.object_id,
-      ) &&
+    let independent = is_keyframe_object(
+      item.meta,
+      st.subgroup_id,
+      item.object_id,
+    )
+    let item_is_base_kf = independent &&
       (item_lid is None || item_lid == Some(b'\x00'))
     if item.is_first_piece &&
       item.is_last_piece &&
@@ -810,6 +816,24 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
       b""[:]
     }
 
+    // Continuations have no LOC properties. Keep the classification and
+    // original queue timestamp of the first piece, even across long gaps.
+    if item.is_first_piece {
+      let video = st.kind == Video && item.status == @wire.obj_status_normal
+      st.prev_keyframe = video && item_is_base_kf
+      st.prev_delta = video &&
+        item.payload_len > 0 &&
+        item.meta.has_video_marking() &&
+        !independent
+      st.prev_priority = item.pub_priority
+      st.prev_arrival_ms = item.arrival_ms
+    }
+    st.prev_last_piece = item.is_last_piece
+    if item.is_last_piece &&
+      st.prev_keyframe &&
+      st.group_id > st.wm.last_emitted_keyframe_group {
+      st.wm.last_emitted_keyframe_group = st.group_id
+    }
     let wire_bytes = prefix_view.length() + item.payload.length()
     // Start the normal stall interval when a fragmented write blocks or
     // finishes. Time spent awaiting upstream bytes does not count against

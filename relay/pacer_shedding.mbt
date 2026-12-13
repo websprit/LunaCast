@@ -10,6 +10,20 @@ fn PeerPacer::reset_video_group(
   while j < self.streams.length() {
     let s = self.streams[j]
     if s.sub == sub && s.group_id == group_id {
+      // A forwarded keyframe prefix cannot be decoded after its stream is
+      // reset. Only request recovery while the upstream object is incomplete.
+      if timed_out &&
+        s.delivery_timeout_ms > 0UL &&
+        s.kind == Video &&
+        s.has_prev_oid &&
+        s.prev_keyframe &&
+        !s.prev_last_piece &&
+        s.in_multi_chunk_obj &&
+        s.multi_chunk_oid == s.prev_sent_oid &&
+        s.wm.latest_keyframe_group == group_id &&
+        self.expired_keys is Some(keys) {
+        keys[sub.track] = keys.get_or_default(sub.track, 0UL).max(group_id)
+      }
       let (b, c) = s.ring.clear_and_sum_bytes()
       self.queued_bytes -= b
       self.queued_chunks -= c

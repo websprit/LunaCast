@@ -133,9 +133,9 @@ See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.0` eng
 | Test | Measurement | Source |
 | --- | --- | --- |
 | 100 live QUIC subscribers | RSS increase per connection of 59.80 KiB on Ubuntu and 58.56 KiB on macOS | [CI, 2026-12-13](https://github.com/websprit/LunaCast/actions/runs/49037961413) |
-| Four engines, BBR and SFrame, 10 subscribers | At 5%, 10% and 20% loss, MoonQUIC delivered all 15,000 frames per profile. Median write-to-receipt P99 was 307, 388 and 545 ms. | [Kubernetes comparison, 2026-12-12](./docs/benchmarks/quic-fanout-20261212.md) |
-| MoonQUIC `56f97a5`, clean path, 100 subscribers | Both endpoints rebuilt, 37,500/37,500 frames delivered across three runs, median receive throughput 994.43 Mbps at a 1 Gbps target. | [Native runs, 2026-12-12](./docs/benchmarks/quic-tail-20261212.md) |
-| Chrome, MoonQUIC, 20% loss, two-way SFrame | 30/30 short calls passed on the first attempt. Median draw P99 was 405.2 ms and median match was 93.09%. 3/4 ten-minute calls with control order 200 passed. The longest video gap in those calls was 1011.5 ms. | [Chrome control streams, 2026-12-13](./docs/benchmarks/chrome-control-20261213.md) |
+| Four engines, BBR, SFrame and 10 subscribers | At 5%, 10% and 20% loss, MoonQUIC delivered 15,000/15,000 frames per profile. Median write-to-receipt P99 was 306, 411 and 579 ms. | [Native matrix](./docs/benchmarks/media-quic-20261213.md) |
+| MoonQUIC `7a7e132`, clean path, 100 subscribers | One and six workers each delivered 37,500/37,500 frames in three trials. Median receive rates were 993.64 and 994.43 Mbps. | [Local fan-out](./docs/benchmarks/media-quic-20261213.md) |
+| Chrome, Adaptive Single Layer, 20% loss | 9/10 ten-minute calls passed. Median draw P99 was 359.85 ms, median match 96.85% and longest video gap 1010.4 ms. All decoded video frames were 360p. | [Chrome calls](./docs/benchmarks/media-recovery-20261213.md) |
 
 See the [performance guide](./docs/performance.md) for test conditions, per-run data, limits and reproduction commands.
 

@@ -44,6 +44,8 @@ priv struct OutUniTrack {
   quic_sid : UInt64
   mut unacked_bytes : Int32
   mut fin_written : Bool
+  mut single_delta : Bool
+  mut delta_expiry_ms : UInt64
 }
 
 ///|
@@ -90,6 +92,8 @@ priv struct ActivePeerConn {
   mut ctrl_sid : UInt64?
   bidi_alloc : @driver.ServerBidiAlloc
   out_uni : Array[OutUniTrack]
+  mut delivery_revision : UInt64
+  mut media_trace : MediaTrace?
   /// Bounded `(stream_id, SubStreamKind)` table tracking every open bidi request stream.
   req_streams : Array[(UInt64, SubStreamKind)]
   /// Active upstream `SUBSCRIBE` pulls initiated by Relay toward a `PublishNamespace` publisher.
@@ -154,6 +158,8 @@ fn ActivePeerConn::new(
     ctrl_sid: None,
     bidi_alloc: @driver.ServerBidiAlloc::new(initial_max_streams=64UL),
     out_uni: [],
+    delivery_revision: 0UL,
+    media_trace: None,
     req_streams: [],
     upstream_pulls: [],
     upstream_fetches: [],
@@ -366,6 +372,9 @@ fn ActivePeerConn::pump_media_out(
     return
   }
   // 1. Feed back real QUIC send-buffer drain progress to `PeerPacer`!
+  let refresh_deadlines = expire_media &&
+    !self.out_uni.is_empty() &&
+    self.delivery_timeouts_changed(relay)
   let mut idx = 0
   while idx < self.out_uni.length() {
     let slot = self.out_uni[idx]
@@ -375,7 +384,14 @@ fn ActivePeerConn::pump_media_out(
       slot.unacked_bytes = cur_buf
       relay.on_peer_stream_acked(self.peer_id, slot.pacer_sid, drained)
     }
-    if slot.fin_written && slot.unacked_bytes == 0 {
+    if slot.single_delta &&
+      slot.delta_due(relay, self.peer_id, now_ms, refresh_deadlines) {
+      self.retire_delta(sess, relay, slot)
+      ignore(self.out_uni.remove(idx))
+    } else if slot.fin_written && slot.unacked_bytes == 0 {
+      if self.media_trace is Some(trace) {
+        trace.finish(slot.quic_sid, false)
+      }
       ignore(self.out_uni.remove(idx))
     } else {
       idx += 1
@@ -394,6 +410,9 @@ fn ActivePeerConn::pump_media_out(
           while s_i < self.out_uni.length() {
             if self.out_uni[s_i].pacer_sid == psid {
               let slot = self.out_uni.remove(s_i)
+              if self.media_trace is Some(trace) {
+                trace.finish(slot.quic_sid, true)
+              }
               let wire_code = if self.is_wt {
                 @webtransport_h3.wt_app_code_to_h3(code.to_uint())
               } else {
@@ -440,6 +459,9 @@ fn ActivePeerConn::pump_media_out(
         while s_i < self.out_uni.length() {
           if self.out_uni[s_i].pacer_sid == psid {
             let slot = self.out_uni.remove(s_i)
+            if self.media_trace is Some(trace) {
+              trace.finish(slot.quic_sid, true)
+            }
             let wire_code = if self.is_wt {
               @webtransport_h3.wt_app_code_to_h3(code.to_uint())
             } else {
@@ -460,9 +482,13 @@ fn ActivePeerConn::pump_media_out(
             break
           }
         }
-        if slot_idx < 0 {
+        let fresh = slot_idx < 0
+        if fresh {
           if self.out_uni.length() >= max_out_uni_per_conn {
             let evicted = self.out_uni.remove(0)
+            if self.media_trace is Some(trace) {
+              trace.finish(evicted.quic_sid, true)
+            }
             relay.on_peer_stream_evicted(self.peer_id, evicted.pacer_sid)
             let wire_code = if self.is_wt {
               @webtransport_h3.wt_app_code_to_h3(
@@ -479,6 +505,8 @@ fn ActivePeerConn::pump_media_out(
             quic_sid: qsid,
             unacked_bytes: hdr_bytes,
             fin_written: false,
+            single_delta: false,
+            delta_expiry_ms: 0UL,
           })
           slot_idx = self.out_uni.length() - 1
         }
@@ -499,6 +527,12 @@ fn ActivePeerConn::pump_media_out(
         if payload.length() > 0 || (fin && prefix.length() == 0) {
           sess.write(slot.quic_sid, shared_or_owned_bytes(payload), fin~)
         }
+        if (rank_media || expire_media) && prefix.length() > 0 {
+          self.classify_media(sess, relay, slot, fresh)
+        }
+        if self.media_trace is Some(trace) && total_w > 0 {
+          trace.egress(relay, self.peer_id, slot, prefix.length() > 0)
+        }
         if fin {
           slot.fin_written = true
         }
@@ -516,6 +550,9 @@ fn ActivePeerConn::pump_media_out(
           slot.unacked_bytes = expected_unacked
         }
         if slot.fin_written && slot.unacked_bytes == 0 {
+          if self.media_trace is Some(trace) {
+            trace.finish(slot.quic_sid, false)
+          }
           ignore(self.out_uni.remove(slot_idx))
         }
       }
@@ -694,6 +731,9 @@ fn ActivePeerConn::on_quic_session_wake(
         return
       }
       self.is_wt = true
+      if media_trace_enabled {
+        self.media_trace = Some(MediaTrace::attach(sess))
+      }
       let wt_srv = @webtransport_h3.H3WebTransportServer::new(
         max_sessions=self.wt_max_sessions,
         allowed_origins=self.allowed_origins,
@@ -725,6 +765,9 @@ fn ActivePeerConn::on_quic_session_wake(
     if ch.delivery == @wire.Fetch {
       self.forward_upstream_fetch_chunk(ch, find_conn_by_peer)
     } else {
+      if self.media_trace is Some(trace) {
+        trace.ingest(self.moqt, ch)
+      }
       if track_rate_limiter is Some(limiter) &&
         ch.is_first() &&
         self.moqt.rx_track_for_alias(ch.track_alias) is Some(rtr) &&
@@ -788,6 +831,9 @@ fn ActivePeerConn::on_quic_session_wake(
         for i, slot in self.out_uni {
           if slot.quic_sid == sid {
             ignore(self.out_uni.remove(i))
+            if self.media_trace is Some(trace) {
+              trace.finish(sid, true)
+            }
             relay.on_peer_stream_evicted(self.peer_id, slot.pacer_sid)
             sess.reset(sid, code)
             break
@@ -856,6 +902,9 @@ fn ActivePeerConn::on_quic_session_wake(
           }
         @webtransport_h3.WtEvent::ClientUniData(wsid, sid, view, fin) =>
           if self.wt_session_id == Some(wsid) {
+            if self.media_trace is Some(trace) {
+              trace.input_sid = sid
+            }
             self.moqt.on_uni_stream_data(
               sid,
               view,

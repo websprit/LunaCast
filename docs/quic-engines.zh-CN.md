@@ -6,7 +6,7 @@ LunaCast 公网服务端在启动时选择 QUIC 实现。四种引擎均支持�
 
 | `--quic-engine` | 实测版本 | 默认拥塞控制 | `--quic-cc=bbr` | `--quic-cc=newreno` |
 | --- | --- | --- | --- | --- |
-| `moonquic` | websprit 分支 `56f97a5` | NewReno | 分支的 BBR 实现 | 支持 |
+| `moonquic` | websprit 分支 `7a7e132` | NewReno | 分支的 BBR 实现 | 支持 |
 | `msquic` | Microsoft 2.5.14 | Cubic | 预览版 BBR | 拒绝启动 |
 | `quiche` | Cloudflare 0.30.1 | Cubic | BBRv2 gcongestion | Reno |
 | `picoquic` | private-octopus `d99fc523` + [媒体补丁](../engines/picoquic/bbr-media.patch) | NewReno | BBR1L | 支持 |
@@ -20,6 +20,8 @@ LunaCast 公网服务端在启动时选择 QUIC 实现。四种引擎均支持�
 双向传输时，Chrome 在上行丢包后可能只发出对下行的确认。若最近 32 个包号内出现缺口，MoonQUIC 可将新的接收范围随已有的单个 STREAM 或 DATAGRAM 帧反馈给对端。每个符合条件的新最大包号最多反馈一次，遵守报文空间与最大确认延迟限制。不会单独发送确认包，也不会改变正常确认的调度。
 
 Linux 直发且启用批量发送时，MoonQUIC BBR 对已确认的连接每轮最多取两个就绪包。每包独立检查发送时间和拥塞窗口。握手时可对缺片和重复请求发出有限探测。详见[握手与百端对照](./benchmarks/quic-tail-20261212.zh-CN.md)。
+
+LunaCast 通过子模块固定到 [`7a7e132`](https://github.com/websprit/moonquic/commit/7a7e132117b86b7466d4612437c4722e1eaa9266)。重置流时按已发送偏移量报告最终长度，单独的 FIN 在确认前保持有效。可通过 [媒体恢复实验](./media-recovery.zh-CN.md) 启用流调度与包构造追踪。其他引擎保持各自的调度逻辑。
 
 ### BBR 丢包恢复与发送节奏
 

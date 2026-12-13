@@ -2,8 +2,7 @@
 /// Cross-Platform Rootless Deterministic UDP Network Impairment Proxy (`bench/udp_netem_proxy`):
 /// Simulates packet loss, symmetric RTT delay, jitter, and packet reordering over real UDP
 /// sockets on macOS and unprivileged Linux containers (zero `CAP_NET_ADMIN` required).
-/// Uses a deterministic SplitMix64 PRNG (`--seed`) so every weak-network benchmark run is 100%
-/// reproducible.
+/// A seed fixes the random sequence. Periodic faults also depend on arrival times.
 
 ///|
 priv struct NetemCfg {
@@ -14,6 +13,7 @@ priv struct NetemCfg {
   jitter_ms : Int32
   reorder_pct : Int32
   seed : UInt64
+  window : Window?
   self_test : Bool
 }
 
@@ -73,7 +73,7 @@ fn clamp_i32(v : Int32, lo : Int32, hi : Int32) -> Int32 {
 }
 
 ///|
-fn parse_args(args : ArrayView[String]) -> NetemCfg {
+fn parse_args(args : ArrayView[String]) -> NetemCfg raise BadWindow {
   let mut listen = "127.0.0.1:0"
   let mut upstream = ""
   let mut loss_pct = 0
@@ -82,6 +82,11 @@ fn parse_args(args : ArrayView[String]) -> NetemCfg {
   let mut reorder_pct = 0
   let mut seed = 0x1234_5678_9ABC_DEF0UL
   let mut self_test = false
+  let mut cycle = 0
+  let mut burst = 0
+  let mut dip = 0
+  let mut rate = 0
+  let mut capacity = 0
   let mut i = 1
   while i < args.length() {
     let a = args[i]
@@ -101,6 +106,16 @@ fn parse_args(args : ArrayView[String]) -> NetemCfg {
       reorder_pct = clamp_i32(parse_int_or(a[14:], 0), 0, 50)
     } else if a.has_prefix("--seed=") {
       seed = parse_u64_or(a[7:], seed)
+    } else if a.has_prefix("--cycle-ms=") {
+      cycle = positive(a[11:])
+    } else if a.has_prefix("--burst-ms=") {
+      burst = positive(a[11:])
+    } else if a.has_prefix("--dip-ms=") {
+      dip = positive(a[9:])
+    } else if a.has_prefix("--dip-kbps=") {
+      rate = positive(a[11:])
+    } else if a.has_prefix("--queue-bytes=") {
+      capacity = positive(a[14:])
     }
     i += 1
   }
@@ -112,6 +127,7 @@ fn parse_args(args : ArrayView[String]) -> NetemCfg {
     jitter_ms,
     reorder_pct,
     seed,
+    window: make_window(cycle, burst, dip, rate, capacity),
     self_test,
   }
 }
@@ -147,7 +163,7 @@ fn decide_impairment(cfg : NetemCfg, rng : Ref[UInt64]) -> Int32? {
 async fn run_proxy(cfg : NetemCfg) -> Unit {
   if cfg.upstream.is_empty() {
     abort(
-      "Usage: udp_netem_proxy --listen=127.0.0.1:0 --upstream=127.0.0.1:4433 [--loss-pct=0..50] [--rtt-ms=0..2000] [--jitter-ms=0..500] [--reorder-pct=0..50] [--seed=N]",
+      "Usage: udp_netem_proxy --listen=127.0.0.1:0 --upstream=127.0.0.1:4433 [--loss-pct=0..50] [--rtt-ms=0..2000] [--jitter-ms=0..500] [--reorder-pct=0..50] [--seed=N] [--cycle-ms=N (--burst-ms=N | --dip-ms=N --dip-kbps=K [--queue-bytes=B])]",
     )
   }
   let listen_addr = @socket.Addr::parse(cfg.listen[:])
@@ -157,7 +173,7 @@ async fn run_proxy(cfg : NetemCfg) -> Unit {
   let pool = LanePool::new(cfg, upstream_addr)
 
   @stdio.stdout.write(
-    "NETEM_PROXY_READY listen=\{srv.addr} upstream=\{upstream_addr} loss_pct=\{cfg.loss_pct} rtt_ms=\{cfg.rtt_ms} jitter_ms=\{cfg.jitter_ms} reorder_pct=\{cfg.reorder_pct} seed=\{cfg.seed}\n",
+    "NETEM_PROXY_READY listen=\{srv.addr} upstream=\{upstream_addr} loss_pct=\{cfg.loss_pct} rtt_ms=\{cfg.rtt_ms} jitter_ms=\{cfg.jitter_ms} reorder_pct=\{cfg.reorder_pct} seed=\{cfg.seed}\{window_label(cfg.window)}\n",
   )
 
   @async.with_task_group(group => {
@@ -165,6 +181,9 @@ async fn run_proxy(cfg : NetemCfg) -> Unit {
     group.spawn_bg(no_wait=true, () => {
       while !@async.is_being_cancelled() {
         let reply = pool.replies.get()
+        if reply.link is Some(link) {
+          link.release(reply.bytes.length())
+        }
         if reply.live.val {
           srv.sendto(reply.bytes, reply.dst) catch {
             _ => ()
@@ -180,8 +199,8 @@ async fn run_proxy(cfg : NetemCfg) -> Unit {
         continue
       }
       let lane = pool.get_lane(group, peer_addr)
-      if decide_impairment(cfg, pool.rng) is Some(delay) {
-        lane.incoming.put((Bytes::from_array(rx_buf[:n]), delay))
+      if pool.offer(lane.uplink, n) is Some(due) {
+        lane.incoming.put((Bytes::from_array(rx_buf[:n]), due))
       }
     }
   })
@@ -197,6 +216,7 @@ fn run_self_test() -> Unit {
     jitter_ms: 5,
     reorder_pct: 5,
     seed: 42UL,
+    window: None,
     self_test: true,
   }
   let rng = Ref(cfg.seed)
@@ -218,7 +238,7 @@ fn run_self_test() -> Unit {
 
 ///|
 async fn main {
-  let cfg = parse_args(@env.args()[:])
+  let cfg = parse_args(@env.args()[:]) catch { BadWindow(msg) => abort(msg) }
   if cfg.self_test {
     run_self_test()
     return

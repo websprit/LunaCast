@@ -142,11 +142,13 @@ pub fn QuicPeer::close(Self, UInt64, Bytes, Int64, application? : Bool) -> Unit
 pub fn QuicPeer::from_moon(@conn.Session[@socket.Addr]) -> Self
 pub fn QuicPeer::is_active(Self) -> Bool
 pub fn QuicPeer::keepalive(Self, Int64) -> Bool
+pub fn QuicPeer::observe_streams(Self, ((UInt64, UInt64, Int32, Bool, Bool) -> Unit)?) -> Unit
 pub fn QuicPeer::open_uni(Self) -> UInt64
 pub fn QuicPeer::release(Self, UInt64) -> Unit
 pub fn QuicPeer::reset(Self, UInt64, UInt64) -> Unit
 pub fn QuicPeer::sample(Self) -> QuicSample
 pub fn QuicPeer::send_datagram(Self, Bytes) -> Bool
+pub fn QuicPeer::set_stream_priority(Self, UInt64, Int32) -> Unit
 pub fn QuicPeer::stop(Self, UInt64, UInt64) -> Unit
 pub fn QuicPeer::take_events(Self) -> Array[PeerEvent]
 pub fn QuicPeer::write(Self, UInt64, Bytes, fin? : Bool) -> Unit

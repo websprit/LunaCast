@@ -1,4 +1,74 @@
 ///|
+test "event timelines never consume speaker video slots or the audio/video budget" {
+  let rt = WorkerRuntime::new(
+    LunaCastConfig::default().with_overrides(allow_unauthenticated=true),
+  )
+  let publisher = rt.relay.add_peer().unwrap()
+  let subscriber = rt.relay.add_peer().unwrap()
+  let ns : @wire.TrackNamespace = { parts: [b"room", b"demo", b"alice"], }
+  let streams : Array[(UInt64, SubStreamKind)] = []
+  // Publish enough timelines to exhaust the observer's eight video slots
+  // before the custom-named camera if non-audio is mistaken for video.
+  let names = [
+    b"events-lc-fec-v1-720p", b"events-audio", b"video-events", b"EVENTS-sidecar",
+    b"captions", b"event", b"transcript", b"chat", b"e2ee-ctrl", b"audio-sframe",
+    b"lectern-avc",
+  ]
+  for i, name in names {
+    let track : @wire.FullTrackName = { track_ns: ns, name, }
+    let id = i.to_uint64()
+    let (kind, _) = @relay.classify_track_kind_and_cache(track)
+    ignore(rt.relay.register_publisher(publisher, track, id, kind~).unwrap())
+    rt.on_sfu_track_published(publisher, track, 1_000L)
+    assert_true(rt.relay.subscribe(subscriber, id, track) is Ok(..))
+    streams.push((id, SubSubscribe(id)))
+  }
+  let props = Buffer()
+  @wire.encode_kvps(props, [IntPair(0x0CUL, 0x85UL)])
+  let sample : @wire.ObjectChunk = {
+    delivery: Subgroup,
+    track_alias: 9UL,
+    request_id: 0UL,
+    group_id: 1UL,
+    subgroup_id: 0UL,
+    object_id: 0UL,
+    priority: b'\x80',
+    default_priority: false,
+    end_of_group: false,
+    status: @wire.obj_status_normal,
+    properties: props.to_bytes()[:],
+    payload_len: 1,
+    offset: 0,
+    data: b"x"[:],
+  }
+  for i in 1..<=12 {
+    let now = i.to_uint64() * 20UL
+    ignore(
+      rt.relay.on_object_chunk(
+        publisher,
+        { ..sample, object_id: i.to_uint64(), },
+        now,
+        on_ingested=(tr, obj) => {
+          rt.on_sfu_media_ingested(tr, obj, now.reinterpret_as_int64() * 1000L)
+        },
+      ),
+    )
+  }
+  let snap = rt.room_speakers["demo"].evaluate(240UL)
+  assert_eq(snap.dominant, Some("alice"))
+  assert_eq(snap.priority_updates.map(u => u.video_track.name), [b"lectern-avc"])
+  let (audio, demands, index) = rt.collect_sfu_demands(
+    subscriber,
+    streams,
+    Map([]),
+  )
+  assert_eq(audio, 64_000L)
+  assert_eq(demands.length(), 1)
+  assert_true(demands[0].is_active_speaker)
+  assert_eq(index[demands[0].alt_group].2.name, b"lectern-avc")
+}
+
+///|
 test "SFU per-tick ladder cache preserves the first subscription and each peer's UI order" {
   let rt = WorkerRuntime::new(
     LunaCastConfig::default().with_overrides(allow_unauthenticated=true),

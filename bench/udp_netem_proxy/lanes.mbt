@@ -1,7 +1,8 @@
 ///|
 priv struct ClientLane {
   client_addr : @socket.Addr
-  incoming : @async.Queue[(Bytes, Int32)]
+  incoming : @async.Queue[(Bytes, Int64)]
+  uplink : Link?
   live : Ref[Bool]
   owner : @async.Task[Unit]
 }
@@ -10,6 +11,7 @@ priv struct ClientLane {
 priv struct ProxyReply {
   dst : @socket.Addr
   bytes : Bytes
+  link : Link?
   live : Ref[Bool]
 }
 
@@ -33,7 +35,10 @@ fn LanePool::new(
     cfg,
     upstream_addr,
     rng: Ref(cfg.seed),
-    replies: @async.Queue(kind=Unbounded),
+    // Bound delayed replies even during rapid eviction and recreation.
+    replies: @async.Queue(
+      kind=if cfg.window is None { Unbounded } else { Blocking(1024) },
+    ),
     lanes: [],
     capacity,
   }
@@ -46,14 +51,26 @@ fn[T] enqueue_after(
   tasks : @async.TaskGroup[Unit],
   queue : @async.Queue[T],
   data : T,
-  delay_ms : Int32,
+  due : Int64,
+  link : Link?,
+  size : Int32,
 ) -> Unit {
+  let delay_ms = match link {
+    None => due.to_int()
+    Some(path) => ((due - path.now_us()).max(0L) + 999L).div(1000L).to_int()
+  }
+  let deliver = () => {
+    let accepted = queue.try_put(data) catch { _ => false }
+    if !accepted && link is Some(path) {
+      path.release(size)
+    }
+  }
   if delay_ms <= 0 {
-    ignore(queue.try_put(data) catch { _ => false })
+    deliver()
   } else {
     tasks.spawn_bg(no_wait=true, () => {
       @async.sleep(delay_ms)
-      ignore(queue.try_put(data) catch { _ => false })
+      deliver()
     })
   }
 }
@@ -62,7 +79,9 @@ fn[T] enqueue_after(
 async fn LanePool::run_lane(
   self : LanePool,
   dst : @socket.Addr,
-  incoming : @async.Queue[(Bytes, Int32)],
+  incoming : @async.Queue[(Bytes, Int64)],
+  uplink : Link?,
+  downlink : Link?,
   live : Ref[Bool],
 ) -> Unit {
   defer {
@@ -75,26 +94,32 @@ async fn LanePool::run_lane(
     let ready : @async.Queue[Bytes] = @async.Queue(kind=Unbounded)
     tasks.spawn_bg(no_wait=true, () => {
       while !@async.is_being_cancelled() {
-        up.send(ready.get())
+        let packet = ready.get()
+        if uplink is Some(path) {
+          path.release(packet.length())
+        }
+        up.send(packet)
       }
     })
     tasks.spawn_bg(no_wait=true, () => {
       let buf = FixedArray::make(65536, b'\x00')
       while !@async.is_being_cancelled() {
         let n = up.recv(buf)
-        if n > 0 && decide_impairment(self.cfg, self.rng) is Some(delay) {
+        if n > 0 && self.offer(downlink, n) is Some(due) {
           enqueue_after(
             tasks,
             self.replies,
-            { dst, bytes: Bytes::from_array(buf[:n]), live, },
-            delay,
+            { dst, bytes: Bytes::from_array(buf[:n]), link: downlink, live, },
+            due,
+            downlink,
+            n,
           )
         }
       }
     })
     while !@async.is_being_cancelled() {
-      let (bytes, delay) = incoming.get()
-      enqueue_after(tasks, ready, bytes, delay)
+      let (bytes, due) = incoming.get()
+      enqueue_after(tasks, ready, bytes, due, uplink, bytes.length())
     }
   })
 }
@@ -127,12 +152,22 @@ async fn LanePool::get_lane(
       _ => ()
     }
   }
-  let incoming : @async.Queue[(Bytes, Int32)] = @async.Queue(kind=Unbounded)
+  let incoming : @async.Queue[(Bytes, Int64)] = @async.Queue(kind=Unbounded)
+  let (uplink, downlink) = match self.cfg.window {
+    None => (None, None)
+    Some(window) => {
+      // Only lane creation advances this RNG in periodic profiles.
+      let origin = @bench.monotonic_clock_start()
+      let up = Link::new(window, origin, splitmix64(self.rng))
+      let down = Link::new(window, origin, splitmix64(self.rng))
+      (Some(up), Some(down))
+    }
+  }
   let live = Ref(true)
   let owner = group.spawn(no_wait=true, allow_failure=true, () => {
-    self.run_lane(addr, incoming, live)
+    self.run_lane(addr, incoming, uplink, downlink, live)
   })
-  let lane : ClientLane = { client_addr: addr, incoming, live, owner, }
+  let lane : ClientLane = { client_addr: addr, incoming, uplink, live, owner, }
   self.lanes.push(lane)
   lane
 }

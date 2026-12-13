@@ -26,6 +26,7 @@ import tempfile
 import e2e_chrome_meeting as meeting
 import e2e_chrome_webtransport as wt
 from chrome_quic_trace import control_events
+from chrome_media_trace import write_media_trace
 
 # Keep these bidirectional UDP profiles aligned with bench_netem_matrix.sh.
 NETEM_PROFILES = {
@@ -34,6 +35,10 @@ NETEM_PROFILES = {
     "loss8_rtt60_reord2": {"loss-pct": 8, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
     "loss10_rtt60_reord2": {"loss-pct": 10, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
     "loss20_rtt60_reord2": {"loss-pct": 20, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
+    "burst120": {"loss-pct": 5, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2,
+                 "cycle-ms": 5000, "burst-ms": 120},
+    "dip384": {"loss-pct": 5, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2,
+               "cycle-ms": 10000, "dip-ms": 3000, "dip-kbps": 384, "queue-bytes": 12288},
 }
 
 
@@ -71,7 +76,7 @@ def write_group_trace(path: Path, trace: dict, log: str):
             writer.writerow([f"{at - trace['start_ms']:.1f}", source, clock, event, value])
 
 
-def finish_group_trace(path, trace, netlog, kubectl, name):
+def finish_group_trace(path, trace, netlog, kubectl, name, media_path=None, media=None):
     """Preserve partial evidence even if log capture or playback fails."""
     problem = None
     try:
@@ -80,12 +85,15 @@ def finish_group_trace(path, trace, netlog, kubectl, name):
         )
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         log, problem = "", exc
-    if netlog:
+    if netlog and trace:
         try:
             trace["quic"] = control_events(netlog, trace)
         except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
             problem = exc
-    write_group_trace(path, trace, log)
+    if trace:
+        write_group_trace(path, trace, log)
+    if media:
+        write_media_trace(media_path, media, log, netlog)
     if problem:
         raise RuntimeError("Incomplete group trace. Preserved available events.") from problem
 
@@ -130,17 +138,41 @@ def main() -> int:
     )
     parser.add_argument(
         "--trace-quic", action="store_true",
-        help="Add Chrome QUIC stream send and loss events to --group-trace using a temporary NetLog",
+        help="Add Chrome QUIC events to --group-trace or --media-trace using a temporary NetLog",
     )
+    parser.add_argument("--media-trace", type=Path, metavar="CSV",
+                        help="Join publisher, SFU ingress, egress, packet construction and subscriber timings")
+    parser.add_argument("--camera-resolution", choices=("720p", "540p", "360p", "adaptive", "adaptive-ramp"),
+                        default="720p", help="adaptive-ramp starts at 360p and one eighth of the target bitrate")
+    parser.add_argument("--camera-pacing", action="store_true", help="Space captures using recent camera writes")
+    parser.add_argument("--video-delivery-ms", type=int, default=500,
+                        help="Video subscription delivery timeout in milliseconds (0 disables the deadline)")
+    parser.add_argument("--measure-quality", action="store_true",
+                        help="Measure decoded synthetic video against the captured reference on a 320x180 grid")
+    parser.add_argument("--quic-media-policy", choices=("off", "priority", "expire", "both"), default="off",
+                        help="Experimental MoonQUIC SFU scheduling and retirement policy")
+    parser.add_argument("--camera-fec-pct", type=int, default=0,
+                        help="Encrypted keyframe/first-delta parity budget in percent of video bytes (0-25)")
+    parser.add_argument("--camera-fec-hold", choices=("key", "delta"),
+                        help="Test-only erasure injection before authentication, requires --camera-fec-pct")
     args = parser.parse_args()
-    if args.trace_quic and not args.group_trace:
-        parser.error("--trace-quic requires --group-trace")
-    if args.group_trace and args.frame_trace and args.group_trace.resolve() == args.frame_trace.resolve():
-        parser.error("--group-trace and --frame-trace need distinct files")
-    if args.group_trace and args.group_trace.exists():
-        parser.error("--group-trace needs a new file")
-    if args.frame_trace and args.frame_trace.exists():
-        parser.error("--frame-trace needs a new file")
+    if args.quic_media_policy != "off" and args.quic_engine != "moonquic":
+        parser.error("--quic-media-policy requires moonquic")
+    if not 0 <= args.video_delivery_ms <= 60_000:
+        parser.error("--video-delivery-ms must be 0-60000")
+    if not 0 <= args.camera_fec_pct <= 25 or args.camera_fec_hold and not args.camera_fec_pct:
+        parser.error("--camera-fec-pct must be 0-25 and positive for an erasure injection")
+    if args.trace_quic and not (args.group_trace or args.media_trace):
+        parser.error("--trace-quic requires --group-trace or --media-trace")
+    paths = set()
+    for opt in ("group", "frame", "media"):
+        path = getattr(args, opt + "_trace")
+        if path:
+            if path.resolve() in paths:
+                parser.error("Trace outputs need distinct files")
+            if path.exists():
+                parser.error(f"--{opt}-trace needs a new file")
+            paths.add(path.resolve())
     if args.handshake_batches < 0:
         parser.error("--handshake-batches must be nonnegative")
     if args.handshake_batches and not args.profile:
@@ -236,7 +268,9 @@ def main() -> int:
                 ],
                 "env": list(auth.values()) + (
                     [{"name": "LUNACAST_TRACE_GROUP_UPDATES", "value": "1"}] if args.group_trace else []
-                ),
+                ) + (
+                    [{"name": "LUNACAST_TRACE_MEDIA", "value": "1"}] if args.media_trace else []
+                ) + [{"name": "LUNACAST_QUIC_MEDIA_POLICY", "value": args.quic_media_policy}],
                 "readinessProbe": {"httpGet": {"path": "/readyz", "port": 8080}, "periodSeconds": 1},
                 "volumeMounts": [{"name": "tls", "mountPath": "/tls", "readOnly": True}],
             }, {
@@ -311,24 +345,33 @@ def main() -> int:
             raise RuntimeError(f"SFU proxy failed to confirm impairment profile {args.profile}")
         print("CHROME_NETEM_PROFILE", json.dumps({
             "profile": args.profile, "server_quic_engine": args.quic_engine,
-            "server_quic_cc": effective_cc, **netem,
+            "server_quic_cc": effective_cc, "camera_resolution": args.camera_resolution,
+            "camera_pacing": args.camera_pacing, "media_policy": args.quic_media_policy,
+            "measure_quality": args.measure_quality, "fec_pct": args.camera_fec_pct,
+            "fec_hold": args.camera_fec_hold, "video_delivery_ms": args.video_delivery_ms, **netem,
         }))
         group_trace = {} if args.group_trace else None
+        media_trace = {} if args.media_trace else None
         netlog = Path(tmp) / "netlog.json" if args.trace_quic else None
         try:
             return meeting.main(signing_seed=seed, netem_port=netem_port,
                                 sample_seconds=args.sample_seconds, require_output=args.require_output,
                                 handshake_batches=args.handshake_batches, handshake_mode=args.handshake_mode,
-                                frame_trace=args.frame_trace, group_trace=group_trace, netlog=netlog)
+                                frame_trace=args.frame_trace, group_trace=group_trace, netlog=netlog,
+                                media_trace=media_trace, camera_resolution=args.camera_resolution,
+                                camera_pacing=args.camera_pacing, measure_quality=args.measure_quality,
+                                fec_pct=args.camera_fec_pct, fec_hold=args.camera_fec_hold,
+                                video_delivery_ms=args.video_delivery_ms)
         finally:
-            if group_trace:
+            if group_trace or media_trace:
                 failed = sys.exc_info()[0] is not None
                 try:
-                    finish_group_trace(args.group_trace, group_trace, netlog, kubectl, name)
+                    finish_group_trace(args.group_trace, group_trace, netlog, kubectl, name,
+                                       args.media_trace, media_trace)
                 except Exception as exc:
                     if not failed:
                         raise
-                    print(f"Warning: incomplete group trace ({type(exc).__name__})", file=sys.stderr)
+                    print(f"Warning: incomplete diagnostic trace ({type(exc).__name__})", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -77,6 +77,9 @@ pub(all) struct PacerStats {
 priv struct SubWatermark {
   sub : SubKey
   mut latest_keyframe_group : UInt64
+  // A higher group only supersedes a stream once its entire base IDR left
+  // the queue. Zero cannot supersede any group, including group zero.
+  mut last_emitted_keyframe_group : UInt64
   mut has_keyframe : Bool
   mut min_allowed_group : UInt64
   mut opened_streams : UInt64
@@ -224,6 +227,11 @@ priv struct OutStreamState {
   mut header_sent : Bool
   mut has_prev_oid : Bool
   mut prev_sent_oid : UInt64
+  mut prev_keyframe : Bool
+  mut prev_delta : Bool
+  mut prev_priority : Byte
+  mut prev_arrival_ms : UInt64
+  mut prev_last_piece : Bool
   mut last_enqueued_oid : UInt64
   mut has_enqueued_oid : Bool
   mut in_multi_chunk_obj : Bool
@@ -276,10 +284,12 @@ pub struct PeerPacer {
   priv dg_ring : DatagramRing
   priv watermarks : Array[SubWatermark]
   priv pending_resets : ResetRing
+  priv mut expired_keys : Map[TrackId, UInt64]?
   priv mut scratch : FixedArray[Byte]
   priv mut has_swept_ms : Bool
   priv mut last_sweep_ms : UInt64
   priv mut next_queue_deadline_ms : UInt64
+  priv mut delivery_revision : UInt64
   priv mut enqueued_cnt : UInt64
   priv mut sent_objects_cnt : UInt64
   priv mut sent_bytes_cnt : UInt64
@@ -336,10 +346,12 @@ pub fn PeerPacer::new(
     dg_ring: DatagramRing::new(),
     watermarks: [],
     pending_resets: ResetRing::new(max_streams * 2),
+    expired_keys: None,
     scratch: FixedArray::make(512, b'\x00'),
     has_swept_ms: false,
     last_sweep_ms: 0UL,
     next_queue_deadline_ms: 0UL,
+    delivery_revision: 0UL,
     enqueued_cnt: 0UL,
     sent_objects_cnt: 0UL,
     sent_bytes_cnt: 0UL,
@@ -507,6 +519,7 @@ fn PeerPacer::get_or_add_watermark(
   let wm : SubWatermark = {
     sub,
     latest_keyframe_group: 0UL,
+    last_emitted_keyframe_group: 0UL,
     has_keyframe: false,
     min_allowed_group: 0UL,
     opened_streams: 0UL,
@@ -632,6 +645,7 @@ pub fn PeerPacer::reset_track_watermarks(
       self.watermarks[i].min_allowed_group = 0UL
       self.watermarks[i].has_keyframe = false
       self.watermarks[i].latest_keyframe_group = 0UL
+      self.watermarks[i].last_emitted_keyframe_group = 0UL
       self.watermarks[i].active_max_tid = self.watermarks[i].target_max_tid
       self.watermarks[i].active_max_lid = self.watermarks[i].target_max_lid
     }
@@ -824,7 +838,10 @@ pub fn PeerPacer::update_subscription_priority(
   for i = 0; i < self.streams.length(); i = i + 1 {
     if self.streams[i].sub == sub {
       self.streams[i].sub_priority = sub_priority
-      self.streams[i].delivery_timeout_ms = delivery_timeout_ms
+      if self.streams[i].delivery_timeout_ms != delivery_timeout_ms {
+        self.delivery_revision += 1UL
+        self.streams[i].delivery_timeout_ms = delivery_timeout_ms
+      }
       if !self.streams[i].ring.is_empty() {
         self.note_queue_deadline(
           self.streams[i].ring.peek_front().arrival_ms,

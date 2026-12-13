@@ -6,7 +6,7 @@ The public LunaCast server selects its QUIC implementation at startup. All four 
 
 | `--quic-engine` | Version used | Default CC | `--quic-cc=bbr` | `--quic-cc=newreno` |
 | --- | --- | --- | --- | --- |
-| `moonquic` | websprit fork `56f97a5` | NewReno | Fork BBR | Yes |
+| `moonquic` | websprit fork `7a7e132` | NewReno | Fork BBR | Yes |
 | `msquic` | Microsoft 2.5.14 | Cubic | Preview BBR | Rejected |
 | `quiche` | Cloudflare 0.30.1 | Cubic | BBRv2 gcongestion | Reno |
 | `picoquic` | private-octopus `d99fc523` + [media patch](../engines/picoquic/bbr-media.patch) | NewReno | BBR1L | Yes |
@@ -20,6 +20,8 @@ With OpenSSL 3 development headers at build time and `libcrypto.so.3` available 
 In a two-way call Chrome may send only acknowledgements for incoming media after losing uplink packets. When a gap occurs within the last 32 packet numbers, MoonQUIC can report fresh receive ranges on an existing packet carrying a single STREAM or DATAGRAM frame. Each eligible new high is reported at most once, within the packet size and acknowledgement delay limits. This adds no standalone packets and leaves ordinary ACK scheduling unchanged.
 
 On direct Linux sockets with batch sends, MoonQUIC BBR polls up to two ready packets per established connection per turn. Each packet still checks pacing and congestion credit. Handshakes use bounded probes for missing fragments and repeated requests. See [handshake and fan-out results](./benchmarks/quic-tail-20261212.md).
+
+The LunaCast submodule pins [`7a7e132`](https://github.com/websprit/moonquic/commit/7a7e132117b86b7466d4612437c4722e1eaa9266). A reset reports the sent offset as its final size. A standalone FIN stays pending until acknowledged or cancelled. [Media recovery experiments](./media-recovery.md) can enable stream scheduling and packet construction tracing. The other engines retain their own schedulers.
 
 ### BBR recovery and pacing
 

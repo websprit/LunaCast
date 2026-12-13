@@ -43,6 +43,9 @@ fn is_audio_track_name(name : Bytes) -> Bool {
 
 ///|
 fn is_explicit_video_track_name(name : Bytes) -> Bool {
+  if @relay.is_event_timeline_name(name) {
+    return false
+  }
   let s = (@cluster.decode_utf8_strict(name[:]) catch { _ => "" }).to_lower()
   s == "video" ||
   s == "cam" ||
@@ -404,7 +407,7 @@ fn WorkerRuntime::refresh_l2_track_dynacast(
   track : @wire.FullTrackName,
   now_us : Int64,
 ) -> Unit {
-  if self.cfg.server_mode == Relay {
+  if self.cfg.server_mode == Relay || @relay.is_event_timeline_name(track.name) {
     return
   }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
@@ -433,6 +436,7 @@ fn WorkerRuntime::on_sfu_track_published(
   if self.is_track_role_muted(track) {
     self.relay.set_track_muted(track, true)
   }
+  let event_timeline = @relay.is_event_timeline_name(track.name)
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) {
     if self.cfg.auto_room_catalog &&
@@ -441,19 +445,21 @@ fn WorkerRuntime::on_sfu_track_published(
       self.audit("quota_exceeded", uid, room_id, uid, 429, detail=q_err)
       return
     }
-    let obs = match self.room_speakers.get(room_id) {
-      Some(o) => o
-      None => {
-        if self.room_speakers.length() >= self.cfg.max_rooms_per_node {
-          self.room_speakers.clear()
+    if !event_timeline {
+      let obs = match self.room_speakers.get(room_id) {
+        Some(o) => o
+        None => {
+          if self.room_speakers.length() >= self.cfg.max_rooms_per_node {
+            self.room_speakers.clear()
+          }
+          let o = @sfu.ActiveSpeakerObserver::new()
+          self.room_speakers[room_id] = o
+          o
         }
-        let o = @sfu.ActiveSpeakerObserver::new()
-        self.room_speakers[room_id] = o
-        o
       }
-    }
-    if !is_audio_track_name(track.name) {
-      obs.bind_participant_video(uid, Some(track))
+      if !is_audio_track_name(track.name) {
+        obs.bind_participant_video(uid, Some(track))
+      }
     }
     if self.cfg.auto_room_catalog {
       if (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
@@ -515,6 +521,9 @@ fn WorkerRuntime::on_sfu_track_published(
         }
       }
     }
+  }
+  if event_timeline {
+    return
   }
   let sub_cnt = self.total_downstream_demand(track)
   for act in self.dynacast.on_track_published(track, sub_cnt, now_ms) {
@@ -591,25 +600,27 @@ fn WorkerRuntime::on_sfu_track_unpublished(
   if self.is_track_role_muted(track) {
     self.relay.set_track_muted(track, true)
   }
-  let (ag, _) = self.resolve_simulcast_demand_layers(track)
-  self.dynacast.remove_track(track)
-  for _, pc in self.conns {
-    pc.bwe.remove_group(ag)
-    let before_groups = pc.switcher.group_count()
-    let r1 = pc.switcher.remove_group(ag, self.dynacast, now_ms)
-    let r2 = pc.switcher.remove_track(track, self.dynacast, now_ms)
-    if !r1.is_empty() ||
-      !r2.is_empty() ||
-      pc.switcher.group_count() != before_groups {
-      self.sync_peer_switcher_watches(pc)
+  if !@relay.is_event_timeline_name(track.name) {
+    let (ag, _) = self.resolve_simulcast_demand_layers(track)
+    self.dynacast.remove_track(track)
+    for _, pc in self.conns {
+      pc.bwe.remove_group(ag)
+      let before_groups = pc.switcher.group_count()
+      let r1 = pc.switcher.remove_group(ag, self.dynacast, now_ms)
+      let r2 = pc.switcher.remove_track(track, self.dynacast, now_ms)
+      if !r1.is_empty() ||
+        !r2.is_empty() ||
+        pc.switcher.group_count() != before_groups {
+        self.sync_peer_switcher_watches(pc)
+      }
     }
+    for _, wp in self.ws_peers {
+      wp.bwe.remove_group(ag)
+      ignore(wp.switcher.remove_group(ag, self.dynacast, now_ms))
+      ignore(wp.switcher.remove_track(track, self.dynacast, now_ms))
+    }
+    self.switcher_tid_cache.clear()
   }
-  for _, wp in self.ws_peers {
-    wp.bwe.remove_group(ag)
-    ignore(wp.switcher.remove_group(ag, self.dynacast, now_ms))
-    ignore(wp.switcher.remove_track(track, self.dynacast, now_ms))
-  }
-  self.switcher_tid_cache.clear()
   if self.cfg.auto_room_catalog {
     if parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) &&
       (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
@@ -664,7 +675,8 @@ fn WorkerRuntime::on_sfu_media_ingested(
 ) -> Unit {
   if self.cfg.server_mode == Relay ||
     !fobj.is_first_piece() ||
-    fobj.status != @wire.obj_status_normal {
+    fobj.status != @wire.obj_status_normal ||
+    @relay.is_event_timeline_name(track.name) {
     return
   }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
@@ -826,7 +838,8 @@ fn WorkerRuntime::tick_sfu_controllers(
   // 2. Reconcile all locally published tracks before running Dynacast timers.
   let reconcile = fn(tracks : Array[@wire.FullTrackName]) {
     for tr in tracks {
-      if is_system_reserved_namespace(tr.track_ns) {
+      if is_system_reserved_namespace(tr.track_ns) ||
+        @relay.is_event_timeline_name(tr.name) {
         continue
       }
       let cnt = self.total_downstream_demand(tr)

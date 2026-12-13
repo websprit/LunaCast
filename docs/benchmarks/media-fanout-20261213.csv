@@ -1,0 +1,7 @@
+seed,server_quic_engine,server_quic_cc,quic_cc,relay_workers,subs,bitrate_mbps,frames,expected,received,auth_errors,elapsed_ms,e2e_p99_ms,scheduled_p99_ms,scheduled_max_ms,scheduled_over_1s,rx_mbps
+20261209,moonquic,bbr,bbr,1,100,10,125,12500,12500,0,2601,281,283,357,0,961.16878
+20261210,moonquic,bbr,bbr,1,100,10,125,12500,12500,0,2516,51,53,62,0,993.6407
+20261211,moonquic,bbr,bbr,1,100,10,125,12500,12500,0,2511,47,48,61,0,995.61928
+20261209,moonquic,bbr,bbr,6,100,10,125,12500,12500,0,2515,38,41,55,0,994.03579
+20261210,moonquic,bbr,bbr,6,100,10,125,12500,12500,0,2514,33,35,39,0,994.43119
+20261211,moonquic,bbr,bbr,6,100,10,125,12500,12500,0,2514,49,56,72,0,994.43119
