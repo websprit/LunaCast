@@ -98,7 +98,7 @@ Compare the first four calls against `fixed`, and `priority` against `base`. Rep
 - `--camera-resolution` fixes the encoder at `720p` (default), `540p` or `360p`, with the same capture and track identity. `adaptive` starts at 720p. `adaptive-ramp` starts at 360p and one eighth of the target bitrate. Both can step between 720p, 540p, 360p and 270p at keyframe boundaries after sustained pressure or recovery. Check decoded sizes, video payload rate and live FPS together. In the meeting lobby, select Adaptive Single Layer under Video Quality. WebSocket fallback retains the gradual start and lacks the WebTransport backlog signal.
 - `--camera-pacing` uses pending local WebTransport bytes and recent write completions to space early captures behind an IDR. It can skip a raw capture before encoding. Local occupancy is only a pressure signal. The QUIC controller still handles network pacing.
 - `--measure-quality` compares sampled encoder inputs and timestamp-matched decoded video on a 320×180 luma grid. The tabs exchange references through an in-memory BroadcastChannel. PSNR uses pooled squared error and SSIM uses local blocks. Report aligned samples and references alongside scores. Missing frames, freezes, full-resolution detail and subjective quality need separate evidence.
-- `--quic-media-policy priority` lets the SFU rank new and retransmitted stream data together. Control and key rotation keep rank 0, followed by audio (−1), requested camera repairs (−2), keyframes (−3), base video (−4), T1 (−5), higher layers (−6) and auxiliary events (−7). In eight scheduling turns, six prefer priority, one offers fresh streams round robin and one advances the oldest retry. Idle queues lend turns. Flow control, pacing and probes still apply. This changes downlink ordering only.
+- `--quic-media-policy priority` lets the SFU rank new and retransmitted stream data together. Control and key rotation keep rank 0, followed by audio (−1), keyframes (−2), object 0 on the subscribed room track `events-lc-idr-v1` (−3), requested camera repairs (−4), base video (−5), T1 (−6), higher layers (−7) and other auxiliary events (−8). In eight scheduling turns, six prefer priority, one offers fresh streams round robin and one advances the oldest retry. Idle queues lend turns. Flow control, pacing and probes still apply. This changes downlink ordering only.
 
 ## Stage 3 · Retire obsolete deltas and test encrypted repair
 
@@ -126,7 +126,7 @@ The SFU also handles a separate timeout. If it forwarded the prefix of the curre
 media_trial ramp_no_fetch loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
   --measure-quality --quic-media-policy priority
 media_trial fetch loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
-  --measure-quality --quic-media-policy priority --repair-ms 100
+  --measure-quality --quic-media-policy priority --repair-ms 100 --key-recovery off
 media_trial cache loss1_rtt30 20261218 --camera-resolution adaptive-ramp --repair-ms 100 \
   --repair-hold subscriber --media-trace "$OUT/cache.csv"
 media_trial origin loss1_rtt30 20261218 --camera-resolution adaptive-ramp --repair-ms 100 \
@@ -135,15 +135,47 @@ python3 scripts/bench_chrome_k8s.py --namespace "$NS" --image "$IMG" \
   --quic-cc bbr --quic-media-policy priority --repair-fanout
 ```
 
-The lobby’s `adaptive-repair` preset corresponds to `--camera-resolution adaptive-ramp --repair-ms 100`. Enable it on both ends with SFrame and WebTransport to exercise the publisher path. A receiver requests a missing delta only after two authenticated successors in the active group and a gap of 40–240 ms, as configured. Omit `--repair-ms` for ordinary adaptive recovery. The feature defaults to off.
+The lobby’s `adaptive-repair` preset corresponds to `--camera-resolution adaptive-ramp --repair-ms 100 --key-recovery full`. Select it on both ends with SFrame and WebTransport. Ordinary meetings leave repair off. In the benchmark, omit `--repair-ms` for ordinary adaptive recovery or use `--repair-ms 100 --key-recovery off` to reproduce the original FETCH-only mode. A receiver considers requesting a missing delta only after two authenticated successors in the active group and a gap of 40–240 ms, as configured.
 
-After normal FETCH authorization, the SFU checks its cache. On a miss it can combine requests from up to 32 subscribers for the same publisher, track and object with at least 400 ms remaining. A publisher retains up to 64 original ciphertexts of at most 16 KiB each for one second. It earns 10% of admitted video ciphertext bytes for replies, accumulating at most 32 KiB. This excludes SFU cache hits, protocol overhead and retransmissions. A receiver limits outstanding requests to eight and cancels after 500 ms. The minimum interval per track increases from 400 to at most 1,600 ms based on measured response times and timeouts. The SFU accepts at most 16 repair requests per second per receiving connection and keeps at most 16 unacknowledged reply streams there. Stopping one reply releases its queued payload independently of the other subscribers.
+After normal FETCH authorization, the SFU checks its cache. On a miss it can combine requests from up to 32 subscribers for the same publisher, track and object with at least 400 ms remaining. A publisher retains up to 64 original ciphertexts of at most 16 KiB each for one second. It earns 10% of admitted video ciphertext bytes for replies, accumulating at most 32 KiB. This excludes SFU cache hits, protocol overhead and retransmissions. A receiver limits outstanding requests to eight and cancels after at most 500 ms. The minimum interval per track increases from 400 to at most 1,600 ms based on measured response times and timeouts. The SFU accepts at most 16 repair requests per second per receiving connection and keeps at most 16 unacknowledged reply streams there. Stopping one reply releases its queued payload independently of the other subscribers.
 
 `CHROME_NETEM_REPAIR` separates responses, authenticated recoveries, late copies and duplicates. Check `decoded_ms` and `draw_ms` at the same timestamp for visible recovery. Both injection modes delay the original P5 by 843 ms in each direction. The subscriber holds it after wire receipt. The publisher holds it before WebTransport submission. Check `CHROME_NETEM_FETCH_PATHS` with media tracing. The separate `--repair-fanout` test connects one publisher and three receivers directly over WebTransport, delaying the upstream reply stream by another 60 ms to exercise coalescing. It adds no random loss.
 
-Test `--repair-ms 100 --refresh-ms 200` separately for early next-group feedback on persistent gaps. Existing refresh timing remains the default. A publisher may coalesce repeated requests for the same target while encoding or just after admission. At 17/32 occupied slots it can temporarily lower the encoding target for a requested refresh to 70% for 250 ms with a 64 kbit/s floor. Encoded size can still vary.
+Test `--repair-ms 100 --refresh-ms 200` separately for early next-group feedback on persistent gaps. Existing refresh timing remains the default. A publisher may coalesce repeated requests for the same target while encoding or just after admission. With `--key-recovery off` or `selective`, at 17/32 occupied slots it can temporarily lower the encoding target for a requested refresh to 70% for 250 ms with a 64 kbit/s floor. Encoded size can still vary.
 
 Use `python3 scripts/summarize_chrome_media.py --frames "$OUT"/frames*.csv` for frame traces in publication order. Use one call per file or a `call` column. The counts cover draws over 350 ms, how many had an available copy by 350 ms, repaired pictures decoded before original receipt and later pictures drawn in the same group before original receipt. Missing wire times never count as an advance. Overlapping windows count each later draw once.
+
+### Protect keyframes under send pressure
+
+```sh
+for variant in off selective budget full
+do
+  media_trial "idr_$variant" loss20_rtt60_reord2 20261217 --camera-resolution adaptive-ramp \
+    --repair-ms 100 --key-recovery "$variant" --measure-quality --frame-trace "$OUT/frames-$variant.csv"
+done
+for shards in 1 2
+do
+  media_trial "tail_$shards" loss1_rtt30 20261218 --camera-resolution adaptive-ramp \
+    --repair-ms 100 --key-recovery full --key-hold "$shards" --frame-trace "$OUT/tail-$shards.csv"
+done
+```
+
+Each mode adds one mechanism to the preceding control. All four retain the original video track. Use the same SFU policy across modes, then repeat with `--quic-media-policy priority` or `both` to test downlink ordering. Run the `--camera-fec-pct` and temporal layer experiments separately.
+
+| `--key-recovery` | Behavior added at each step |
+| --- | --- |
+| `off` (runner default) | Use only the original FETCH behavior configured by `--repair-ms`. |
+| `selective` | Skip requests if a newer group is waiting, 17/32 local send slots are occupied or the reply is unlikely to beat the earliest successor deadline. After three consecutive requests on a track without a repair reaching the decoder, allow 20–45 ms more for the original. Cancel obsolete requests when the original authenticates or a new keyframe reaches the decoder. Publishers favor pending keyframes and decline cache-miss replies under critical pressure. With selective FETCH, WebTransport publishers prioritize audio, keyframes, keyframe parity, repair replies and ordinary deltas in that order. The SFU downlink policy is configured independently. |
+| `budget` | Before encoding, use pending bytes, recent write completions and the previous keyframe size to target 320 ms of writes. Under light pressure, retain 85–100% of the target bitrate. At 11/32 occupied slots or 160 ms of estimated backlog, set the keyframe bitrate target to 75–90% of the current rate for 125 ms. At 17/32 slots or 260 ms, use 50–70% for 250 ms. The floor is 64 kbit/s. Encoded sizes can still vary. |
+| `full` | After encoding, use the actual keyframe size and estimated remaining write capacity over 420 ms to allow at most two parity shards. A second parity shard requires at least four source shards. Busy senders allow at most one and critical senders none. Ordinary playback still works with the original video ciphertext alone. |
+
+Parity covers camera keyframe ciphertext larger than 720 bytes and at most 16 KiB. Divide it into even shards of up to 720 bytes and compute P (XOR) and Q (weighted XOR) in GF(256). Each equation and its metadata have separate SFrame protection on an independent stream of the `events-lc-idr-v1` timeline. Per sender, cumulative serialized JSON bytes including Base64 cannot exceed 8% of admitted camera ciphertext bytes. Unused credit is capped at 2,400 bytes. Protocol overhead, retransmissions and the separate FETCH budget are excluded.
+
+WebTransport delivers the original in order. The receiver sees only the contiguous prefix before a gap. With a readable SFrame header and just the last shard missing, either P or Q can complete the picture. Two missing trailing shards require both. An earlier gap can hide more data, requiring the original or a refresh. The receiver keeps up to 32 candidates for up to 600 ms each. Reconstructed ciphertext must still pass video authentication and replay checks.
+
+`CHROME_NETEM_KEY` covers the entire call including warm-up. `keyParityZero/One/Two` count allowances after encoding. Check `paritySent` for actual sends. `recovered` counts authenticated keyframes. In the sample interval, `CHROME_NETEM_REPAIR` counts repaired frames submitted for decoding as `useful`. Its `lowYieldSkipped` includes deferred requests that may still be sent. Check the same frame’s timestamps to establish an earlier draw.
+
+`--key-hold 1` or `2` delays the tail of one eligible keyframe per sender by 843 ms. Use `CHROME_NETEM_KEY_HOLD` to check authentication, decode and draw for the same timestamp before tail release and confirm deduplication of the eventual original. This flag excludes `--repair-hold`. Report injections separately from natural loss as in the [keyframe recovery comparison](./benchmarks/keyframe-recovery-20261213.md).
 
 ### Four-frame XOR and temporal scalability
 
@@ -191,7 +223,7 @@ The exporter reads each named `.log` and its sibling `.exit`. To record absent l
 
 Each row uses the lower of the two directions for match rate, live video FPS, payload rate and quality, and the higher for latency and longest gap. Stall counts and repair counts sum both directions. P99 includes only matched publications. Keep the denominator and live progress next to the tail. For a separate native relay comparison, use the [four-engine instructions](./quic-engines.md) and `python3 scripts/summarize_quic_matrix.py RUN_DIR --csv cells.csv --summary groups.csv`. That script expects `loss/`, `classic/`, `full-<engine>.json` and `sweep-<engine>.json`. Add `--suite loss` to summarize only that suite. Native verified delivery measures a different endpoint from Chrome drawing.
 
-To restore the baseline, start a fresh call with `--quic-media-policy off --camera-resolution 720p --video-delivery-ms 500 --camera-fec-pct 0`. Omit pacing, hold, quality and trace flags. For a manually configured SFU, unset `LUNACAST_QUIC_MEDIA_POLICY`, `LUNACAST_TRACE_MEDIA` and `LUNACAST_TRACE_GROUP_UPDATES` and restart the process. After all trials, delete only the disposable namespace created above. Keep the local output directory for review.
+To restore the baseline, start a fresh call with `--quic-media-policy off --camera-resolution 720p --video-delivery-ms 500 --camera-fec-pct 0 --repair-ms 0 --key-recovery off`. Omit pacing, hold, quality and trace flags. For a manually configured SFU, unset `LUNACAST_QUIC_MEDIA_POLICY`, `LUNACAST_TRACE_MEDIA` and `LUNACAST_TRACE_GROUP_UPDATES` and restart the process. After all trials, delete only the disposable namespace created above. Keep the local output directory for review.
 
 ```sh
 kubectl --context orbstack delete namespace "$NS" --wait=false

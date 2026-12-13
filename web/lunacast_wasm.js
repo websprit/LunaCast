@@ -126,8 +126,8 @@ function decodeActionsTLV(u8) {
       const data = u8.subarray(off, off + len); off += len;
       const act = { type: "OpenUniDataStream", fin, data };
       // The Wasm writer emits canonical one-byte FETCH_HEADER (0x05).
-      // Let this short response follow audio and precede video keyframes.
-      if (data[0] === 0x05) Object.assign(act, {sendOrder: 75, isVital: true});
+      // Preserve the original order for callers without selective repair.
+      if (data[0] === 0x05) Object.assign(act, {repair: true, sendOrder: 75, isVital: true});
       actions.push(act);
     } else if (tag === 4) {
       if (off + 16 > u8.length) break;

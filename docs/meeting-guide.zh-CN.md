@@ -113,7 +113,7 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 | `room` | `standup` | 房间 ID（`[A-Za-z0-9_-]{1,32}`） |
 | `uid` | `alice` | 参会者 UID / 昵称（`[A-Za-z0-9_-]{1,32}`，同房间不同窗口须使用不同 UID） |
 | `mode` | `auto` \| `wt` \| `ws` | 传输模式（`auto` 优先 WebTransport，失败自动降级 WSS QMUX-v1） |
-| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` \| `adaptive-ramp` \| `adaptive-repair` | 视频清晰度与 Simulcast 档位。在 Video Quality 中选择 Adaptive Single Layer，可从 360p 低码率起步，并在关键帧处按发送压力调整分辨率。WebSocket 回退后仍会逐步升档，无法根据 WebTransport 的写入积压降档。 选择 `adaptive-repair` 可在 SFrame 加密的 WebTransport 会议中按需补取缺失的参考帧。建议发布端和订阅端都选此档。未启用加密或回退到 WebSocket 时沿用普通自适应恢复。 |
+| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` \| `adaptive-ramp` \| `adaptive-repair` | 视频清晰度与 Simulcast 档位。在 Video Quality 中选择 Adaptive Single Layer，可从 360p 低码率起步，并在关键帧处按发送压力调整分辨率。WebSocket 回退后仍会逐步升档，无法根据 WebTransport 的写入积压降档。 `adaptive-repair` 在此基础上增加下文 3.6 节的弱网恢复功能。 |
 | `codec` | `h264` \| `h265` | 视频编码器偏好（`h265` 探测硬件支持失败时自动回退 H.264） |
 | `rate` | `0`（或 `500000`） | 可选接收带宽上限（bps，`0` 表示不限） |
 | `wt` | `https://host:4433/moq` | 开发调试覆盖 WebTransport 地址（禁止将同源 `/api/token` 自动签发的 JWT 发往非可信外部主机） |
@@ -133,7 +133,11 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 
 ### 3.6 弱网下的音视频
 
-摄像头每编码 12 帧至少发送一幅独立画面。按 24 fps 计算，不含网络延迟的恢复间隔约为半秒。接收端按轨道限制乱序缓存。通过认证的迟到视频帧可以修复参考链，不绘制到画布。音频输出会等待上一次会议完成资源释放。
+在 Video Quality 中选择 **Adaptive + frame repair (encrypted WebTransport)**，或在会议链接中使用 `vmode=adaptive-repair`。发布端和订阅端都应选此档，并启用 SFrame 和 WebTransport。未启用加密或回退到 WebSocket 时沿用普通自适应恢复。要停用补帧，重新入会时选择 `adaptive-ramp`。普通会议默认设置不变。
+
+发送端根据写入积压短暂调低关键帧目标码率，有余量时为关键帧发送校验数据。接收端拿到连续前缀后，最多可以提前补齐最后两片。若更早的缺口阻塞了后续数据，仍需等待原件或新的关键帧。接收端还会按需补取缺失的差分帧，预计赶不上解码期限时跳过请求。详见[恢复测试方法](./media-recovery.zh-CN.md)。
+
+摄像头通常每编码 12 帧或每隔 625 毫秒请求关键帧，低码率下可延长到 48 帧或 2 秒。接收端按轨道限制乱序缓存。通过认证的迟到视频帧可以修复参考链，即使该帧没有绘制到画布。音频输出会等待上一次会议完成资源释放。
 
 `./scripts/verify_local_k8s.sh` 使用 Google Chrome 进行双向加密通话。在 8% 和 10% 丢包下分别检查两个方向各 15 秒，每个方向平均每秒至少有 25 块 PCM 入队、10 帧视频绘制到画布，任何一次间隔均须短于一秒。音频指标测到浏览器将 PCM 交给工作线程或调度音频缓冲区为止，无法确认扬声器是否实际发声。
 

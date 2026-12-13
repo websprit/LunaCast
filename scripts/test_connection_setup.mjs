@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 import { LunaCastSession, QMUX_RESET_STREAM, QMUX_STOP_SENDING, QMUX_STREAM_DATA } from "../web/lunacast_client.js";
+import { WasmLunaClient } from "../web/lunacast_wasm.js";
 
 const wasm = readFileSync(new URL("../web/lunacast_wasm.wasm", import.meta.url));
 
@@ -310,6 +311,30 @@ async function publisher(t) {
   });
   return {session, peer, send, orders, fin};
 }
+
+test("selective FETCH yields to keyframes and their parity on the WT uplink", async t => {
+  const {session, send, orders, fin} = await publisher(t);
+  // Feed a single uni action with the canonical FETCH_HEADER to the real TLV reader.
+  const response = new WasmLunaClient({
+    e: {lunacast_client_poll_actions: () => 1},
+    readOut: () => Uint8Array.of(1, 0, 0, 0, 3, 1, 1, 0, 0, 0, 0x05),
+  }, 1);
+  const fetch = () => {
+    t.mock.method(session.client, "pollActions", () => response.pollActions(), {times: 1});
+    return session.flushActions();
+  };
+  await fetch();
+  session.cameraRepair = {selective: true, close() {}};
+  await send("audio");
+  await send("key");
+  await session.publishEventTimeline({groupId: 1n, records: [{T: 0, data: "test"}]},
+    {sendOrder: 40, isVital: false});
+  await fetch();
+  await send();
+  fin.resolve();
+  await session._waitForUniDrain(1000);
+  assert.deepEqual(orders, [75, 100, 50, 40, 30, 10]);
+});
 
 test("WT event timelines share the soft limit and leave room for live audio", async t => {
   const {session, send, orders, fin} = await publisher(t);

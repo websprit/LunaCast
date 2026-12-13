@@ -357,8 +357,11 @@ pub fn LunaClient::on_uni_data(
     }
   }
   // Hold a newly arrived Subgroup stream whose TrackAlias is not yet bound while SUBSCRIBE is in flight.
+  // A partial object's continuation can look like another subgroup header
+  // (e.g. a catalog split before "room/"). Its alias is already bound.
   if self.moqt.state() == @session.Established &&
-    !self.pending_sub_sids.is_empty() {
+    !self.pending_sub_sids.is_empty() &&
+    !self.rx_partial.contains(stream_id) {
     let parsed_opt = @wire.parse_uni_stream_header(data) catch { _ => None }
     if parsed_opt is Some((Subgroup(h), _)) &&
       self.moqt.rx_track_for_alias(h.track_alias) is None {

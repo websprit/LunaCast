@@ -6,7 +6,7 @@ import {VideoFrameOrder} from "../web/video_reorder.js";
 import {LunaCastSession} from "../web/lunacast_client.js";
 import {encodeSFrameHeader} from "../web/e2ee_crypto.js";
 
-function fixture(t, layers = 1) {
+function fixture(t, layers = 1, options = {}) {
   t.mock.timers.enable({apis: ["setTimeout"]});
   let now = 0;
   t.mock.method(performance, "now", () => now);
@@ -22,7 +22,7 @@ function fixture(t, layers = 1) {
     },
   };
   const repair = new CameraRepair({session, room: "room1", uid: "bob",
-    deliver: ev => deliveries.push(ev), delayMs: 100, refreshMs: 200});
+    deliver: ev => deliveries.push(ev), delayMs: 100, refreshMs: 200, ...options});
   const temporal = layers === 1 ? null : new CameraTemporal(layers);
   const order = new VideoFrameOrder(e => output.push(e.objectId), (_, g) => refreshes.push(g),
     () => ({repair, temporal}));
@@ -448,4 +448,189 @@ test("authenticated history and exact ciphertext races survive overlapping KIDs"
   tick(2200);
   repair.request(frame(7), 5n);
   assert.equal(requests.length, 3);
+});
+
+test("selective FETCH preserves the first P5 trigger and rewards only authenticated decoder input", t => {
+  const {frame, tick, block, repair, order, requests, deliveries, output} = fixture(t, 1, {selective: true});
+  block();
+  tick(99);
+  assert.equal(requests.length, 0);
+  tick(1);
+  assert.equal(requests.length, 1);
+  tick(80);
+  repair.receive({...frame(5), streamId: 0n});
+  const copy = deliveries[0];
+  assert.equal(repair.duplicate(copy), false);
+  repair.authenticated(copy);
+  assert.equal(repair.stats.useful, 0);
+  order.push(copy);
+  assert.deepEqual(output, [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n]);
+  assert.equal(repair.stats.useful, 1);
+  tick(843);
+  assert.equal(repair.duplicate(frame(5)), true);
+  assert.equal(repair.stats.useful, 1);
+});
+
+test("selective FETCH cancels on authenticated original arrival, preserving lane and KID isolation", t => {
+  const {frame, tick, block, repair, cancelled, deliveries} = fixture(t, 1, {selective: true});
+  block();
+  tick(100);
+  const track = {...frame(5).track, namespace: ["room", "room1", "alice"]};
+  repair.request(frame(7, 1n, {track}), 5n);
+  repair.authenticated(frame(5, 1n, {sframeKid: 13n}));
+  assert.deepEqual(cancelled, []);
+  repair.authenticated(frame(5));
+  assert.deepEqual(cancelled, [0n]);
+  assert.equal(repair.stats.cancelled, 1);
+  repair.receive({...frame(5), streamId: 0n});
+  assert.equal(deliveries.length, 0);
+  assert.equal(repair.pending.size, 1);
+  tick(500);
+  assert.deepEqual(cancelled, [0n, 4n]);
+  assert.equal(repair.stats.timedOut, 1);
+});
+
+test("a new IDR cancels the old selective request, but a stale IDR cannot abort one", t => {
+  const {frame, tick, block, repair, order, cancelled} = fixture(t, 1, {selective: true});
+  block();
+  tick(100);
+  order.push(frame(0, 0n));
+  assert.deepEqual(cancelled, []);
+  order.push(frame(0, 2n));
+  assert.deepEqual(cancelled, [0n]);
+  assert.equal(repair.stats.cancelled, 1);
+  assert.equal(repair.pending.size, 0);
+  tick(600);
+  assert.equal(repair.stats.timedOut, 0);
+});
+
+test("an original winning while FETCH waits for WebCrypto cannot be counted as useful", t => {
+  const {frame, tick, block, repair, deliveries} = fixture(t, 1, {selective: true});
+  block();
+  tick(100);
+  repair.receive({...frame(5), streamId: 0n});
+  repair.authenticated(frame(5));
+  assert.equal(repair.duplicate(deliveries[0]), true);
+  assert.equal(repair.stats.useful, 0);
+  assert.equal(repair.stats.late, 1);
+});
+
+test("selective FETCH yields to a queued newer group but keeps the ordinary IDR refresh", t => {
+  const {frame, tick, block, order, requests, repair, refreshes} = fixture(t, 1, {selective: true});
+  block();
+  order.push(frame(1, 2n));
+  tick(100);
+  assert.equal(requests.length, 0);
+  assert.equal(repair.stats.pressureSkipped, 1);
+  tick(100);
+  assert.deepEqual(refreshes, [2n]);
+});
+
+test("selective admission blocks an infeasible late FETCH even if two successors arrive", t => {
+  const {frame, tick, order, requests, repair} = fixture(t, 1, {selective: true});
+  order.push(frame(0));
+  order.push(frame(2));
+  tick(575);
+  order.push(frame(3, 1n, {schedule: {kind: "RenderAt", presentAtUs: 800000n}}));
+  assert.equal(requests.length, 0);
+  assert.equal(repair.stats.deadlineSkipped, 1);
+  tick(30);
+  assert.equal(order.pending.size, 0);
+});
+
+test("response measurements prevent a request when the earliest successor would expire", t => {
+  const {frame, tick, repair, order, requests} = fixture(t, 1, {selective: true});
+  repair.request(frame(7, 0n), 5n);
+  tick(180);
+  repair.receive({...frame(5, 0n), streamId: 0n});
+  repair.retire(0n);
+  tick(220);
+  const future = n => frame(n, 1n, {schedule: {kind: "RenderAt", presentAtUs: 1000000n}});
+  order.push(future(0));
+  order.push(future(2));
+  tick(450);
+  order.push(future(3));
+  assert.equal(requests.length, 1);
+  assert.equal(repair.stats.deadlineSkipped, 1);
+});
+
+test("selective receiver pressure yields to media without affecting the historical baseline", t => {
+  const {frame, repair, session} = fixture(t, 1, {selective: true});
+  session.mediaSendOccupancy = 17 / 32;
+  repair.request(frame(7), 5n);
+  assert.equal(repair.stats.requests, 0);
+  assert.equal(repair.stats.pressureSkipped, 1);
+  const baseline = new CameraRepair({session, room: "room1", uid: "bob",
+    deliver: () => {}, delayMs: 100, keyframeBusy: () => true});
+  t.after(() => baseline.close());
+  baseline.request(frame(7), 5n);
+  assert.equal(baseline.stats.requests, 1);
+  baseline.authenticated(frame(5));
+  assert.equal(baseline.pending.size, 1);
+  baseline.source(frame(0).track.name, frame(0, 1n, {payload: new Uint8Array(1000)}));
+  baseline.source(frame(5).track.name, frame(5));
+  assert.ok(baseline.lookup(frame(5)));
+  assert.equal(baseline.stats.pressureSkipped, 0);
+});
+
+test("a decoder interrupt cannot turn an authenticated FETCH into a successful submission", t => {
+  const {frame, tick, block, repair, order, deliveries} = fixture(t, 1, {selective: true});
+  block();
+  tick(100);
+  repair.receive({...frame(5), streamId: 0n});
+  const copy = deliveries[0];
+  assert.equal(repair.duplicate(copy), false);
+  repair.authenticated(copy);
+  order.submit = () => order.interrupt();
+  order.push(copy);
+  assert.equal(repair.stats.recovered, 1);
+  assert.equal(repair.stats.useful, 0);
+});
+
+test("selective FETCH does not spend publisher credit during a keyframe or critical backlog", t => {
+  let busy = true;
+  const {frame, repair, session} = fixture(t, 1, {selective: true, keyframeBusy: () => busy});
+  const p = frame(5, 1n, {payload: new Uint8Array(96)});
+  repair.source(p.track.name, frame(0, 1n, {payload: new Uint8Array(1000)}));
+  repair.source(p.track.name, p);
+  assert.equal(repair.lookup(p), null);
+  busy = false;
+  session.mediaSendOccupancy = 17 / 32;
+  assert.equal(repair.lookup(p), null);
+  assert.equal(repair.stats.pressureSkipped, 2);
+  session.mediaSendOccupancy = 0;
+  assert.deepEqual(repair.lookup(p).payload, p.payload);
+  assert.equal(repair.stats.served, 1);
+});
+
+test("three losing races defer the next request briefly, a successful submit restores full speed", t => {
+  const {frame, repair, tick, requests, order, deliveries} = fixture(t, 1, {selective: true});
+  for (let n = 1; n <= 3; n++) {
+    repair.request(frame(7, BigInt(n)), 5n);
+    repair.authenticated(frame(5, BigInt(n)));
+    tick(400);
+  }
+  const blocked = (group, now) => {
+    for (const n of [0,1,2,3,4,6,7]) order.push(frame(n, group, {
+      timestampUs: BigInt(now * 1000 + n * 41000),
+      schedule: {kind: "RenderAt", presentAtUs: BigInt(now * 1000 + 250000)},
+    }));
+  };
+  blocked(4n, 1200);
+  tick(100);
+  assert.equal(requests.length, 3);
+  assert.equal(repair.stats.lowYieldSkipped, 1);
+  tick(46);
+  assert.equal(requests.length, 4);
+  tick(80);
+  repair.receive({...frame(5, 4n), timestampUs: 1405000n, streamId: 12n});
+  const copy = deliveries[0];
+  assert.equal(repair.duplicate(copy), false);
+  repair.authenticated(copy);
+  order.push(copy);
+  assert.equal(repair.stats.useful, 1);
+  tick(400);
+  blocked(5n, 1826);
+  tick(100);
+  assert.equal(requests.length, 5);
 });

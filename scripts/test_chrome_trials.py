@@ -14,6 +14,27 @@ def reports(tag, *frames):
     return [f"CHROME_NETEM_{tag} sender{i} " + json.dumps(frame) for i, frame in enumerate(frames, 1)]
 
 
+def key_report(**changes):
+    stats = dict(keyTargets=6, keyReduced=1, keyCritical=1, keyBytes=2000, keyParityZero=2,
+                 keyParityOne=2, keyParityTwo=2, videoBytes=10000, parityBytes=800, paritySent=6,
+                 parityReceived=5, budgetSkipped=1, pressureSkipped=0, protected=4, partial=2,
+                 recovered=1, duplicates=1, invalid=0, held=1, heldRecovered=1, expired=0)
+    return {**stats, **changes}
+
+
+def key_hold(count, **changes):
+    return dict(dict(pts=1473690, missing=count, bytes=630 * count, authenticated=1001,
+                     decoded=1003, drawn=1004, release=1804, original=1837), **changes)
+
+
+def repair_report(**changes):
+    stats = dict(requests=4, timedOut=0, responses=3, recovered=2, duplicates=1, late=1, invalid=0,
+                 served=1, missed=2, videoBytes=5250, servedBytes=200, receivedBytes=300,
+                 receivedVideoBytes=7500, targeted=3, merged=2, earlyRefresh=1, fallback=0,
+                 useful=1, cancelled=1, lowYieldSkipped=4, deadlineSkipped=5, pressureSkipped=3)
+    return {**stats, **changes}
+
+
 def direction(draws, matched, p99, gap, audio_gap):
     return {
         "video": {"published": 100, "published_payload_kbps": draws * 4, "decoded": 100,
@@ -65,6 +86,7 @@ class ChromeTrialTests(unittest.TestCase):
         self.assertEqual(row["video_delivery_ms"], 500)
         self.assertEqual((row["repair_ms"], row["refresh_ms"], row["repair_hold"]), (0, 0, None))
         self.assertEqual((row["fec_window"], row["temporal_layers"]), (0, 1))
+        self.assertEqual((row["key_recovery"], row["key_hold"], row["key_reports"]), ("off", 0, 0))
         self.assertEqual((row["repair_reports"], row["temporal_reports"]), (0, 0))
         self.assertIn("video_delivery_ms", row["defaults_used"])
         self.assertEqual((row["video_matched_pct"], row["video_draw_p99_ms"]), (77, 250))
@@ -162,6 +184,8 @@ class ChromeTrialTests(unittest.TestCase):
         self.assertEqual((row["repair_reports"], row["repair_requests"], row["repair_timed_out"]), (2, 8, 2))
         self.assertEqual((row["repair_received_bytes"], row["repair_received_video_bytes"]), (400, 8000))
         self.assertEqual((row["repair_overhead_pct"], row["repair_early_refresh"]), (5, 2))
+        self.assertIsNone(row.get("repair_useful"))
+        self.assertIsNone(row.get("repair_useful_pct"))
         self.assertNotIn("secret", str(row))
         self.assertLessEqual(set(row), set(FIELDS))
         for key in ("recovered", "duplicates", "served", "invalid"):
@@ -182,6 +206,101 @@ class ChromeTrialTests(unittest.TestCase):
         self.assertEqual(self.write(extras=reports("REPAIR", repair, dict(repair, late=False)))["result"], "invalid")
         duplicate = reports("REPAIR", repair) * 2
         self.assertEqual(self.write(extras=duplicate)["result"], "invalid")
+
+    def test_key_shards_budget_and_useful_requests_are_weighted_by_actual_totals(self):
+        self.profile.update(camera_resolution="adaptive-ramp", repair_ms=100, key_recovery="full", key_hold=2)
+        other = key_report(videoBytes=20000, parityBytes=700, diagnostic="secret")
+        repair = reports("REPAIR", repair_report(), repair_report(requests=6, useful=2))
+        holds = reports("KEY_HOLD", key_hold(2), key_hold(2, drawn=1008.75))
+        row = self.write(extras=repair + reports("KEY", key_report(), other) + holds)
+        self.assertEqual((row["strict_ok"], row["key_reports"], row["key_hold"]), (1, 2, 2))
+        self.assertEqual((row["key_targets"], row["key_bytes"], row["key_parity_two"]), (12, 4000, 4))
+        self.assertEqual((row["key_recovered"], row["key_held_recovered"], row["key_protected"]), (2, 2, 8))
+        self.assertEqual((row["key_video_bytes"], row["key_parity_bytes"]), (30000, 1500))
+        self.assertEqual((row["key_overhead_pct"], row["key_overhead_max_pct"], row["key_budget_ok"]), (5, 8, 1))
+        self.assertEqual((row["key_draw_lead_min_ms"], row["key_draw_lead_max_ms"]), (795.25, 800))
+        self.assertNotIn("1473690", str(row))
+        self.assertEqual((row["repair_useful"], row["repair_cancelled"], row["repair_useful_pct"]), (3, 2, 30))
+        self.assertEqual((row["repair_low_yield_skipped"], row["repair_deadline_skipped"],
+                          row["repair_pressure_skipped"]), (8, 10, 6))
+        self.assertNotIn("secret", str(row))
+        self.assertLessEqual(set(row), set(FIELDS))
+        self.assertEqual(len(FIELDS), len(set(FIELDS)))
+        # One byte over budget fails even when rounded percentages and the pair's total fit.
+        bad = key_report(videoBytes=10000000, parityBytes=800001)
+        row = self.write(extras=repair + reports("KEY", bad, other) + holds)
+        self.assertEqual((row["key_budget_ok"], row["key_overhead_max_pct"], row["strict_ok"]), (0, 8, 0))
+
+    def test_key_recovery_requires_evidence_per_peer(self):
+        self.profile.update(camera_resolution="adaptive-ramp", repair_ms=100, key_recovery="full", key_hold=1)
+        repair = reports("REPAIR", repair_report(), repair_report())
+        holds = reports("KEY_HOLD", key_hold(1), key_hold(1))
+        for key in ("held", "heldRecovered", "duplicates", "recovered", "paritySent", "parityReceived",
+                    "invalid", "videoBytes", "keyTargets", "keyBytes", "protected", "partial"):
+            with self.subTest(key=key):
+                bad = key_report(**{key: int(key == "invalid")})
+                self.assertEqual(self.write(extras=repair + reports("KEY", key_report(), bad) + holds)["result"],
+                                 "experiment_failed")
+        missing = self.write(extras=repair + reports("KEY", key_report()))
+        self.assertEqual((missing["result"], missing["key_reports"]), ("experiment_failed", 1))
+        self.assertNotIn("key_parity_bytes", missing)
+        self.assertEqual(self.write(extras=repair + reports("KEY", key_report()) * 2)["result"], "invalid")
+        keys = reports("KEY", key_report(), key_report())
+        self.assertEqual(self.write(extras=repair + keys + holds)["strict_ok"], 1)
+        self.assertEqual(self.write(extras=repair + keys + holds[:1])["result"], "experiment_failed")
+        self.assertEqual(self.write(extras=repair + keys + holds + holds[:1])["result"], "invalid")
+        for changes in (dict(missing=2), dict(authenticated=None), dict(decoded=1000), dict(drawn=1804),
+                        dict(release=float("inf")), dict(original=1803), dict(pts=False), dict(bytes=721)):
+            with self.subTest(changes=changes):
+                bad = reports("KEY_HOLD", key_hold(1), key_hold(1, **changes))
+                row = self.write(extras=repair + keys + bad)
+                self.assertEqual(row["result"], "experiment_failed")
+                self.assertNotIn("key_draw_lead_min_ms", row)
+        for field in ("useful", "cancelled", "lowYieldSkipped", "deadlineSkipped", "pressureSkipped"):
+            with self.subTest(field=field):
+                bad = repair_report()
+                del bad[field]
+                self.assertEqual(self.write(extras=reports("REPAIR", bad, repair_report()) + keys)["result"], "invalid")
+        for changes in (dict(held=False), dict(invalid=-1), dict(partial="secret"), dict(recovered=1.2)):
+            with self.subTest(changes=changes):
+                row = self.write(extras=repair + reports("KEY", key_report(), key_report(**changes)))
+                self.assertEqual(row["result"], "invalid")
+                self.assertNotIn("secret", str(row))
+        self.profile["key_hold"] = 0
+        idle = key_report(held=0, heldRecovered=0, duplicates=0, recovered=0, partial=0)
+        self.assertEqual(self.write(extras=repair + reports("KEY", idle, idle))["strict_ok"], 1)
+
+    def test_selective_and_budget_modes_do_not_need_parity_or_a_fetch_attempt(self):
+        self.profile.update(camera_resolution="adaptive-ramp", repair_ms=100)
+        selective = dict.fromkeys(key_report(), 0)
+        budget = dict(selective, keyTargets=6, keyBytes=5000, keyParityZero=2, keyParityOne=4)
+        idle = repair_report(requests=0, responses=0, recovered=0, duplicates=0, useful=0, cancelled=0,
+                             receivedBytes=0, servedBytes=0, served=0)
+        repair = reports("REPAIR", idle, idle)
+        for mode, no_fec in (("selective", selective), ("budget", budget)):
+            with self.subTest(mode=mode):
+                self.profile["key_recovery"] = mode
+                row = self.write(extras=repair + reports("KEY", no_fec, no_fec))
+                self.assertEqual(row["strict_ok"], 1)
+                self.assertIsNone(row.get("repair_useful_pct"))
+                self.assertEqual(self.write(extras=repair + reports("KEY", no_fec, dict(no_fec, invalid=1)))["result"],
+                                 "experiment_failed")
+                self.assertEqual(self.write(extras=repair)["result"], "experiment_failed")
+                self.assertEqual(self.write(extras=repair + reports("KEY", selective, budget))["strict_ok"], 0)
+        self.profile["key_recovery"] = "off"
+        self.assertEqual(self.write(extras=repair + reports("KEY", no_fec, no_fec))["result"], "experiment_failed")
+
+    def test_invalid_key_recovery_profile_is_not_exported(self):
+        base = dict(self.profile, camera_resolution="adaptive-ramp", repair_ms=100, key_recovery="full")
+        for changes in (dict(key_recovery="=secret"), dict(key_hold=False), dict(key_hold=3), dict(key_hold=-1),
+                        dict(key_recovery="off", key_hold=1), dict(key_recovery="budget", key_hold=2),
+                        dict(repair_ms=0), dict(camera_resolution="adaptive"), dict(temporal_layers=2),
+                        dict(fec_pct=25), dict(repair_hold="subscriber", key_hold=1)):
+            with self.subTest(changes=changes):
+                self.profile = dict(base, **changes)
+                row = self.write()
+                self.assertEqual(row["result"], "invalid")
+                self.assertNotIn("secret", str(row))
 
     def test_temporal_layers_require_valid_enhancement_and_base_on_both_tabs(self):
         temporal = dict(encoded=100, base=26, enhancement=74, skipped=10, invalid=0)

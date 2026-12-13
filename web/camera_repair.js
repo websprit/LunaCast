@@ -7,6 +7,7 @@ const MAX_FRAME = 16 * 1024;
 const MAX_PENDING = 8;
 const RETAIN_MS = 1000;
 const TIMEOUT_MS = 500;
+const CRITICAL = 17 / 32;
 const camera = /^video-(180|360|720|1080)p(-h265)?-sframe$/;
 const laneId = track => JSON.stringify([track.namespace, track.name]);
 // A new KID can restart both counters. FETCH itself has no KID, so only
@@ -36,8 +37,10 @@ function schedule(session, pts, now, offset) {
 }
 
 export class CameraRepair {
-  constructor({session, room, uid, deliver, onRecovered, delayMs, refreshMs = 0}) {
+  constructor({session, room, uid, deliver, onRecovered, delayMs, refreshMs = 0,
+    selective = false, keyframeBusy = () => false}) {
     if (session.transportKind !== "webtransport" || !Number.isInteger(delayMs) ||
+        typeof selective !== "boolean" || typeof keyframeBusy !== "function" ||
         delayMs < 40 || delayMs > 240 || !Number.isInteger(refreshMs) ||
         (refreshMs && (refreshMs <= delayMs || refreshMs > 320))) {
       throw new RangeError("Invalid camera repair configuration");
@@ -48,6 +51,8 @@ export class CameraRepair {
     this.onRecovered = onRecovered;
     this.delayMs = delayMs;
     this.refreshMs = refreshMs;
+    this.selective = selective;
+    this.keyframeBusy = keyframeBusy;
     this.cache = new Map();
     this.pending = new Map();
     this.completed = new Map();
@@ -58,6 +63,7 @@ export class CameraRepair {
       requests: 0, timedOut: 0, responses: 0, recovered: 0, duplicates: 0, late: 0, invalid: 0,
       served: 0, missed: 0, videoBytes: 0, servedBytes: 0, receivedBytes: 0, receivedVideoBytes: 0,
       targeted: 0, merged: 0, earlyRefresh: 0, fallback: 0,
+      useful: 0, cancelled: 0, lowYieldSkipped: 0, deadlineSkipped: 0, pressureSkipped: 0,
     };
   }
 
@@ -74,9 +80,16 @@ export class CameraRepair {
 
   lookup(ev) {
     const frame = this.cache.get(id(ev));
-    if (!frame || frame.until <= performance.now() || frame.payload.length > this.credit ||
-        this.session.mediaSendOccupancy >= 25 / 32 || this.closed) {
+    if (!frame || frame.until <= performance.now() || frame.payload.length > this.credit || this.closed) {
       this.stats.missed++;
+      return null;
+    }
+    // Serving a cache miss uses the publisher's uplink. Let a pending IDR
+    // drain first, without spending any of the retransmission allowance.
+    if (this.selective ? this.session.mediaSendOccupancy >= CRITICAL || this.keyframeBusy()
+        : this.session.mediaSendOccupancy >= 25 / 32) {
+      this.stats.missed++;
+      if (this.selective) this.stats.pressureSkipped++;
       return null;
     }
     this.credit -= frame.payload.length;
@@ -85,7 +98,7 @@ export class CameraRepair {
     return frame;
   }
 
-  request(ev, objectId, previous = -1n) {
+  request(ev, objectId, previous = -1n, gap = null) {
     const {track, groupId, sframeKid} = ev;
     if (!camera.test(track.name) || this.closed || sframeKid == null || objectId <= 0n ||
         objectId >= ev.objectId) return;
@@ -100,14 +113,48 @@ export class CameraRepair {
     // The browser doesn't expose a portable QUIC loss counter. Use only
     // measured FETCH round trips and unanswered requests from this lane.
     // Back off during a path outage without delaying the first request.
-    const state = this.lastRequest.get(lane) ?? {at: -Infinity, roundTrip: 0, misses: 0};
+    const state = this.lastRequest.get(lane) ?? {at: -Infinity, roundTrip: 0, misses: 0, dry: 0};
     const interval = Math.min(1600, Math.max(400, state.roundTrip * 2) * (1 + state.misses));
     if ([...this.pending.values()].some(p => p.key === key)) return;
-    if (now - state.at < interval) return interval - (now - state.at);
+    let retry = interval - (now - state.at);
+    let timeout = TIMEOUT_MS;
+    // Authenticated deltas of the next group imply a new IDR is
+    // already on its way. Avoid adding a second response to that path.
+    if (this.selective && (gap?.newer || this.session.mediaSendOccupancy >= CRITICAL)) {
+      this.stats.pressureSkipped++;
+      return;
+    }
+    if (this.selective && gap) {
+      // Give naturally reordered originals one short extra interval only
+      // after three requests have failed to advance this decoder chain.
+      // A persistent gap can still retry once; do not move IDR feedback.
+      if (state.dry >= 3 && now - state.at < 3000) {
+        const extra = Math.min(45, Math.max(20, (state.roundTrip || 100) * 0.3));
+        const wait = this.delayMs + extra - gap.age;
+        if (wait > 0 && wait > retry) {
+          this.stats.lowYieldSkipped++;
+          retry = wait;
+        }
+      }
+      // The oldest waiting successor sets an absolute upper bound on
+      // useful arrival. Include time for auth and decoder submission.
+      timeout = Math.min(timeout, gap.deadline - now);
+      const estimate = Math.min(300, Math.max(40, state.roundTrip)) + 10;
+      if (timeout <= Math.max(0, retry) + estimate) {
+        this.stats.deadlineSkipped++;
+        return;
+      }
+    }
+    if (retry > 0) return retry;
     const sid = this.session.client.requestRepair(track.namespace, track.name, groupId, objectId);
     if (sid == null) return 50;
     this.lastRequest.delete(lane);
     if (this.lastRequest.size >= 64) this.lastRequest.delete(this.lastRequest.keys().next().value);
+    if (this.selective) {
+      // A FETCH response alone is not evidence of a useful repair.
+      state.dry = now - state.at >= 3000 ? 1 : Math.min(3, state.dry + 1);
+      state.sid = sid;
+    }
     state.at = now;
     this.lastRequest.set(lane, state);
     const timer = setTimeout(() => {
@@ -116,8 +163,9 @@ export class CameraRepair {
       if (state.at === now) state.misses = Math.min(3, state.misses + 1);
       this.session.client.cancelRepair(sid);
       this.session.flushActions().catch(() => {});
-    }, TIMEOUT_MS);
-    this.pending.set(sid, {key, lane, sframeKid, previous, newest: ev.timestampUs, timer, state, at: now, until: now + TIMEOUT_MS});
+    }, Math.ceil(timeout));
+    this.pending.set(sid, {key, lane, groupId, sframeKid, previous, newest: ev.timestampUs,
+      timer, state, at: now, until: now + timeout});
     this.stats.requests++;
     this.session.flushActions().catch(() => {});
   }
@@ -127,6 +175,35 @@ export class CameraRepair {
     if (!req) return;
     clearTimeout(req.timer);
     this.pending.delete(sid);
+  }
+
+  cancel(sid) {
+    this.retire(sid);
+    // Wasm can already have consumed the FETCH FIN while the copy
+    // waits for WebCrypto. Retiring it above still drops the queued copy.
+    if (this.session.client.cancelRepair(sid) === false) return;
+    this.stats.cancelled++;
+    this.session.flushActions().catch(() => {});
+  }
+
+  submitted(ev) {
+    if (this.closed) return;
+    if (ev.isKeyframe) {
+      if (!this.selective || !this.pending.size) return;
+      const lane = laneId(ev.track);
+      for (const [sid, req] of this.pending) {
+        if (req.lane === lane && (req.sframeKid !== ev.sframeKid || req.groupId < ev.groupId)) {
+          this.cancel(sid);
+        }
+      }
+      return;
+    }
+    const copy = this.completed.get(id(ev, ev.sframeKid));
+    if (!copy?.fetched || copy.submitted || copy.sid !== ev.streamId) return;
+    copy.submitted = true;
+    this.stats.useful++;
+    const state = this.lastRequest.get(laneId(ev.track));
+    if (this.selective && state && state.sid === ev.streamId) state.dry = 0;
   }
 
   releaseTrack(track) {
@@ -208,8 +285,13 @@ export class CameraRepair {
     this.seen.delete(key);
     if (this.seen.size >= 2048) this.seen.delete(this.seen.keys().next().value);
     this.seen.set(key, performance.now() + 3000);
-    if (!ev.fetched && ![...this.pending.values()].some(r => r.key === key)) return;
-    remember(this.completed, key, {payload: ev.payload, fetched: ev.fetched}, 3000);
+    if (!ev.fetched) {
+      if (!this.pending.size) return;
+      const match = [...this.pending].find(([, r]) => r.key === key);
+      if (!match) return;
+      if (this.selective) this.cancel(match[0]);
+    }
+    remember(this.completed, key, {payload: ev.payload, fetched: ev.fetched, sid: ev.streamId}, 3000);
     if (ev.fetched) {
       this.stats.recovered++;
       try {

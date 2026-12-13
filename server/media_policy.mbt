@@ -12,18 +12,36 @@ let rank_media : Bool = media_policy == "priority" || media_policy == "both"
 let expire_media : Bool = media_policy == "expire" || media_policy == "both"
 
 ///|
-let repair_stream_priority : Int32 = -2
+let repair_stream_priority : Int32 = -4
 
 ///|
 /// Keep reliable request and control streams at their default rank (0).
-fn media_stream_priority(info : @relay.PeerStreamInfo) -> Int32 {
+fn media_stream_priority(
+  relay : @relay.RelayEngine,
+  peer : @relay.PeerId,
+  info : @relay.PeerStreamInfo,
+) -> Int32 {
   match info {
     Media(kind=Audio, ..) => -1
-    Media(kind=Video, is_keyframe=true, ..) => -3
-    Media(kind=Video, temporal_id=b'\x00', ..) => -4
-    Media(kind=Video, temporal_id=b'\x01', ..) => -5
-    Media(kind=Video, ..) => -6
-    Media(kind=Data, auxiliary_event=true, ..) => -7
+    Media(kind=Video, is_keyframe=true, ..) => -2
+    Media(kind=Video, temporal_id=b'\x00', ..) => -5
+    Media(kind=Video, temporal_id=b'\x01', ..) => -6
+    Media(kind=Video, ..) => -7
+    Media(kind=Data, auxiliary_event=true, sub~, object_id~, ..) => {
+      // Only the first object of a room IDR parity group can outrank a
+      // delta repair. A rebound subscription may still have old streams.
+      guard object_id == 0UL &&
+        relay.subscription_track(peer, sub.req_id) is Some(track) &&
+        track.name == b"events-lc-idr-v1" &&
+        track.track_ns.parts.length() == 3 &&
+        track.track_ns.parts[0] == b"room" &&
+        !track.track_ns.parts[1].is_empty() &&
+        !track.track_ns.parts[2].is_empty() &&
+        relay.find_track(track) == Some(sub.track) else {
+        return -8
+      }
+      -3
+    }
     _ => 0
   }
 }
@@ -105,7 +123,7 @@ fn ActivePeerConn::classify_media(
   }
   let info = relay.peer_stream_info(self.peer_id, slot.pacer_sid)
   if rank_media {
-    let rank = media_stream_priority(info)
+    let rank = media_stream_priority(relay, self.peer_id, info)
     if rank != 0 {
       sess.set_stream_priority(slot.quic_sid, rank)
     }

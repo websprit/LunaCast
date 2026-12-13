@@ -40,6 +40,19 @@ NETEM_PROFILES = {
     "dip384": {"loss-pct": 5, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2,
                "cycle-ms": 10000, "dip-ms": 3000, "dip-kbps": 384, "queue-bytes": 12288},
 }
+KEY_RECOVERY_MODES = ("off", "selective", "budget", "full")
+
+
+def key_recovery_error(mode, hold, *, repair_ms, camera_resolution, fec_pct, temporal_layers, repair_hold):
+    """Use the same allowed combinations for new calls and imported profile records."""
+    if mode != "off":
+        if not repair_ms or camera_resolution != "adaptive-ramp":
+            return "--key-recovery requires --repair-ms and --camera-resolution adaptive-ramp"
+        if fec_pct or temporal_layers > 1:
+            return "Run --key-recovery separately from --camera-fec-pct and --temporal-layers"
+    if hold and (mode != "full" or repair_hold):
+        return "--key-hold requires --key-recovery full and cannot be combined with --repair-hold"
+    return None
 
 
 def write_group_trace(path: Path, trace: dict, log: str):
@@ -111,7 +124,7 @@ def finish_group_trace(path, trace, netlog, kubectl, name, media_path=None, medi
         raise RuntimeError("Incomplete group trace. Preserved available events.") from problem
 
 
-def main() -> int:
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--image", required=True)
@@ -176,11 +189,15 @@ def main() -> int:
                         help="Escalate unresolved gaps to a targeted keyframe request (0 disables)")
     parser.add_argument("--repair-hold", choices=("subscriber", "publisher"),
                         help="Delay P5 for 843 ms at receiver or before WT send to test cache hit/miss")
+    parser.add_argument("--key-recovery", choices=KEY_RECOVERY_MODES, default="off",
+                        help="Enable selective FETCH, add a keyframe budget, or add fragment FEC (default off)")
+    parser.add_argument("--key-hold", type=int, choices=(1, 2), default=0,
+                        help="With --key-recovery full, withhold one or two keyframe fragments before recovery")
     parser.add_argument("--temporal-layers", type=int, default=1, choices=(1, 2, 3),
                         help="H.264 temporal layers for the encrypted netem pair")
     parser.add_argument("--repair-fanout", action="store_true",
                         help="Run the direct one-publisher, three-subscriber shared FETCH test")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.repair_fanout and any((args.profile, args.trace_quic, args.handshake_batches, args.require_output,
                                    args.media_trace, args.group_trace, args.frame_trace, args.measure_quality,
                                    args.camera_fec_pct, args.temporal_layers > 1, args.repair_ms, args.camera_pacing,
@@ -203,6 +220,11 @@ def main() -> int:
         parser.error("--refresh-ms requires an earlier positive --repair-ms and must be <=320")
     if args.repair_hold and not args.repair_ms or args.repair_ms and args.camera_fec_pct:
         parser.error("Use --repair-ms for repair injection. Run FETCH and FEC separately")
+    error = key_recovery_error(args.key_recovery, args.key_hold, repair_ms=args.repair_ms,
+                               camera_resolution=args.camera_resolution, fec_pct=args.camera_fec_pct,
+                               temporal_layers=args.temporal_layers, repair_hold=args.repair_hold)
+    if error:
+        parser.error(error)
     if args.trace_quic and not (args.group_trace or args.media_trace):
         parser.error("--trace-quic requires --group-trace or --media-trace")
     paths = set()
@@ -219,13 +241,18 @@ def main() -> int:
     if args.handshake_batches and not args.profile:
         parser.error("--handshake-batches requires --profile")
     args.profile = args.profile or "loss1_rtt30"
-    transport = [f"--quic-engine={args.quic_engine}"]
-    if args.quic_cc != "default":
-        transport.append(f"--quic-cc={args.quic_cc}")
     if args.sample_seconds < 5:
         parser.error("--sample-seconds must be at least 5")
     if not 0 <= args.netem_seed < 2**64:
         parser.error("--netem-seed must be an unsigned 64-bit integer")
+    return args
+
+
+def main() -> int:
+    args = parse_args()
+    transport = [f"--quic-engine={args.quic_engine}"]
+    if args.quic_cc != "default":
+        transport.append(f"--quic-cc={args.quic_cc}")
     netem_port = 4443
     netem = {**NETEM_PROFILES[args.profile], "seed": args.netem_seed}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -401,6 +428,7 @@ def main() -> int:
             "measure_quality": args.measure_quality, "fec_pct": args.camera_fec_pct,
             "fec_window": args.camera_fec_window, "repair_ms": args.repair_ms,
             "repair_hold": args.repair_hold, "refresh_ms": args.refresh_ms, "temporal_layers": args.temporal_layers,
+            "key_recovery": args.key_recovery, "key_hold": args.key_hold,
             "fec_hold": args.camera_fec_hold, "video_delivery_ms": args.video_delivery_ms, **netem,
         }))
         group_trace = {} if args.group_trace else None
@@ -416,6 +444,7 @@ def main() -> int:
                                 fec_pct=args.camera_fec_pct, fec_hold=args.camera_fec_hold,
                                 fec_window=args.camera_fec_window, repair_ms=args.repair_ms,
                                 repair_hold=args.repair_hold, refresh_ms=args.refresh_ms,
+                                key_recovery=args.key_recovery, key_hold=args.key_hold,
                                 temporal_layers=args.temporal_layers,
                                 video_delivery_ms=args.video_delivery_ms)
         finally:

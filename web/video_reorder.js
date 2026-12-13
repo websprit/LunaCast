@@ -214,11 +214,15 @@ export class VideoFrameOrder {
     if (!repair && !temporal) return;
     const now = performance.now();
     let first = null, count = 0, since = now, bypass = null;
+    let expires = Infinity, newer = false;
     for (const {ev, since: at, deadline} of this.pending) {
+      if (repair?.selective && deadline > now && sameStream(ev, this.current) &&
+          ev.groupId > this.current.groupId) newer = true;
       if (!sameGroup(ev, this.current) || ev.objectId <= this.next ||
           !this.scheduled(ev) || deadline <= now) continue;
       if (!first || ev.objectId < first.objectId) first = ev;
       since = Math.min(since, at);
+      expires = Math.min(expires, deadline);
       count++;
       if (temporal && ev.previous != null && ev.previous === this.references?.[ev.temporalId] &&
           ev.temporalId < temporal.layers - 1 && (!bypass || ev.objectId < bypass.objectId)) bypass = ev;
@@ -249,7 +253,8 @@ export class VideoFrameOrder {
         const delay = gap.retryAt ?? repair.delayMs;
         if (age >= delay) {
           gap.requested = true;
-          const retry = repair.request(first, this.next, this.lastTimestampUs);
+          const retry = repair.request(first, this.next, this.lastTimestampUs,
+            repair.selective ? {age, deadline: expires, newer} : null);
           if (retry > 0 && !gap.retryAt && age + retry < REPAIR_WAIT_MS) {
             gap.requested = false;
             gap.retryAt = age + retry;
@@ -351,6 +356,9 @@ export class VideoFrameOrder {
     if (!hidden || ev.isKeyframe) this.refreshAfter = now + REPAIR_WAIT_MS;
     this.next = ev.objectId + 1n;
     this.submit(ev, hidden);
+    // A rejected submission interrupts the chain synchronously. Decoder
+    // input is distinct from authenticating a copy or painting a frame.
+    if (this.next !== null && (ev.fetched || ev.isKeyframe)) this.recovery?.().repair?.submitted?.(ev);
     // A keyframe alone cannot confirm progress. Once its first delta
     // advances the chain, earlier arrivals in this GOP get the same
     // repair limit as active deltas, measured from their original arrival.

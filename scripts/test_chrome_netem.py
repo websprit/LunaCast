@@ -10,15 +10,59 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from bench_chrome_k8s import NETEM_PROFILES, main as bench_main
+from bench_chrome_k8s import NETEM_PROFILES, main as bench_main, parse_args
 from e2e_chrome_meeting import (
-    netem_measurements, report_netem_call, report_netem_handshake, verify_netem_call, verify_netem_handshakes,
-    write_netem_frame_trace,
+    KEY_BUDGET_COUNTERS, KEY_FEC_COUNTERS, netem_measurements, report_netem_call, report_netem_handshake,
+    verify_key_recovery, verify_netem_call, verify_netem_handshakes, write_netem_frame_trace,
 )
+
+
+class KeyRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.reports = []
+        self.probes = []
+        for i in range(2):
+            stats = dict.fromkeys(KEY_BUDGET_COUNTERS + KEY_FEC_COUNTERS, 0)
+            stats.update(keyTargets=1, keyBytes=3100, keyParityTwo=1, protected=1, paritySent=2,
+                         parityReceived=2, parityBytes=1600, videoBytes=20000, recovered=1, duplicates=1, partial=1)
+            self.reports.append(stats)
+            pts = 100 + i
+            self.probes.append(dict(delayedKey=dict(pts=101-i, missing=2, bytes=1260, release=950),
+                                    keyDuplicates=[pts], repairs=[[pts, 120]], wireVideo=[[pts, 960]],
+                                    decoded=dict(video=[[pts, 130]]), output=dict(video=[[pts, 140]])))
+
+    def verify(self):
+        failures = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify_key_recovery(["sender1", "sender2"], self.probes, self.reports, "full", 2, failures)
+        return failures
+
+    def test_held_idr_requires_the_opposite_peers_exact_timestamp_and_deduplication(self):
+        self.assertFalse(self.verify())
+        rx = self.probes[0]
+        for key, bad in (("repairs", [[101, 120]]), ("decoded", dict(video=[])), ("output", dict(video=[[100, 950]])),
+                         ("wireVideo", [[100, 949]]), ("keyDuplicates", [101])):
+            with self.subTest(key=key), patch.dict(rx, {key: bad}):
+                self.assertIn("sender1", self.verify()[0])
+        for key in ("repairs", "wireVideo", "keyDuplicates"):
+            with self.subTest(missing=key), patch.dict(rx):
+                del rx[key]
+                self.assertTrue(self.verify())
+
+    def test_lifetime_evidence_must_be_complete_on_both_tabs(self):
+        for key, bad in (("parityBytes", 1601), ("parityReceived", True), ("keyBytes", 0),
+                         ("partial", 0), ("duplicates", 0), ("recovered", 0), ("invalid", -1)):
+            with self.subTest(key=key), patch.dict(self.reports[1], {key: bad}):
+                self.assertIn("sender2", self.verify()[0])
+        del self.reports[1]["invalid"]
+        self.assertTrue(self.verify())
+        self.reports.pop()
+        self.assertTrue(self.verify())
 
 
 class RepairTests(unittest.TestCase):
     def test_reject_conflicting_experiments_before_setup(self):
+        full = "--repair-ms 100 --camera-resolution adaptive-ramp --key-recovery full"
         for options in [
             "--repair-ms 39", "--repair-ms 241", "--refresh-ms 200",
             "--repair-ms 100 --refresh-ms 100", "--repair-hold publisher",
@@ -27,12 +71,29 @@ class RepairTests(unittest.TestCase):
             "--camera-fec-window 4 --camera-fec-pct 25 --camera-fec-hold key",
             "--repair-fanout --profile loss1_rtt30", "--repair-fanout --sample-seconds 60",
             "--repair-fanout --temporal-layers 2", "--repair-fanout --netem-seed 123",
+            "--key-recovery other", "--key-recovery selective --camera-resolution adaptive-ramp",
+            "--key-recovery budget --repair-ms 100", "--key-hold 1",
+            "--repair-ms 100 --camera-resolution adaptive-ramp --key-recovery budget --key-hold 2",
+            full + " --key-hold 0", full + " --key-hold 3", full + " --temporal-layers 2",
+            full + " --camera-fec-pct 25", full + " --key-hold 1 --repair-hold subscriber",
+            full + " --repair-fanout",
         ]:
-            argv = ["bench", "--namespace", "test", "--image", "test", *options.split()]
-            with self.subTest(options=options), patch("sys.argv", argv), \
-                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
-                bench_main()
+            argv = ["--namespace", "test", "--image", "test", *options.split()]
+            with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as err:
+                parse_args(argv)
             self.assertEqual(err.exception.code, 2)
+
+    def test_key_recovery_modes_and_holds_pass_validation(self):
+        base = ["--namespace", "test", "--image", "test"]
+        defaults = parse_args(base)
+        self.assertEqual((defaults.key_recovery, defaults.key_hold), ("off", 0))
+        base += ["--camera-resolution", "adaptive-ramp", "--repair-ms", "100"]
+        for mode, hold in (("off", 0), ("selective", 0), ("budget", 0), ("full", 0), ("full", 1), ("full", 2)):
+            with self.subTest(mode=mode, hold=hold):
+                extra = ["--key-hold", str(hold)] if hold else []
+                args = parse_args([*base, "--key-recovery", mode, *extra])
+                self.assertEqual((args.key_recovery, args.key_hold), (mode, hold))
 
     def test_fanout_checks_order_and_identity_before_counting_replies(self):
         from chrome_repair_fanout import verify_repair_log

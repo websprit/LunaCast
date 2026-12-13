@@ -759,12 +759,82 @@ def write_netem_frame_trace(path: Path, probes: list[dict], start_ms: float, end
                                  *(relative(times.get(stage)) for stage in stages)])
 
 
+KEY_BUDGET_COUNTERS = ("keyTargets", "keyReduced", "keyCritical", "keyBytes",
+                       "keyParityZero", "keyParityOne", "keyParityTwo")
+KEY_FEC_COUNTERS = ("videoBytes", "parityBytes", "paritySent", "parityReceived", "budgetSkipped",
+                    "pressureSkipped", "protected", "partial", "recovered", "duplicates", "invalid", "expired")
+
+
+def key_counters_ok(report, mode, hold):
+    """Check each publisher independently, before rounding or summing across tabs."""
+    if mode in ("budget", "full"):
+        if not report["keyTargets"] or not report["keyBytes"] or (
+                max(report["keyReduced"], report["keyCritical"]) > report["keyTargets"]):
+            return False
+    elif any(report[k] for k in KEY_BUDGET_COUNTERS):
+        return False
+    if report["held"] != int(bool(hold)) or report["heldRecovered"] != report["held"]:
+        return False
+    if mode != "full":
+        return not any(report[k] for k in KEY_FEC_COUNTERS)
+    return (0 < report["parityBytes"] * 100 <= 8 * report["videoBytes"]
+            and 0 < report["protected"] <= report["paritySent"] <= 2 * report["protected"]
+            and report["parityReceived"] > 0 and report["invalid"] == 0
+            and report["recovered"] <= min(report["partial"], report["parityReceived"])
+            and (not hold or (report["duplicates"] > 0 and report["recovered"] > 0)))
+
+
+def key_hold_lead(event, hold):
+    """Milliseconds between the verified canvas draw and release of the same IDR's tail."""
+    if not (type(event.get("pts")) is int and event["pts"] >= 0
+            and type(event.get("missing")) is int and event["missing"] == hold
+            and type(event.get("bytes")) is int and 0 < event["bytes"] <= 720 * hold):
+        return None
+    times = [event.get(k) for k in ("authenticated", "decoded", "drawn", "release", "original")]
+    if not all(type(v) in (float, int) and 0 <= v < 2**53 for v in times):
+        return None
+    auth, decoded, draw, release, original = times
+    return release - draw if auth <= decoded <= draw < release <= original else None
+
+
+def verify_key_recovery(users, probes, reports, mode, hold, failures):
+    """Verify the sender budget and correlate a withheld tail with that exact receiver IDR."""
+    if len(users) != 2 or len(probes) != 2 or len(reports) != 2:
+        failures.append("Incomplete keyframe peer pair")
+        return
+    counters = KEY_BUDGET_COUNTERS + KEY_FEC_COUNTERS
+    required = counters if mode == "full" else KEY_BUDGET_COUNTERS if mode == "budget" else ()
+    for i, (uid, stats) in enumerate(zip(users, reports)):
+        # Lifetime totals for byte credit, including any credit earned before the sample.
+        report = {k: stats.get(k, 0) for k in counters}
+        if any(k not in stats for k in required) or any(type(v) is not int or v < 0 for v in report.values()):
+            failures.append(f"{uid} missing or invalid keyframe counters")
+            continue
+        report.update(held=0, heldRecovered=0)
+        if hold:
+            tx = probes[1-i].get("delayedKey", {})
+            probe = probes[i]
+            pts = tx.get("pts")
+            event = dict(**tx, authenticated=dict(probe.get("repairs", [])).get(pts),
+                         decoded=dict(probe["decoded"]["video"]).get(pts),
+                         drawn=dict(probe["output"]["video"]).get(pts),
+                         original=dict(probe.get("wireVideo", [])).get(pts))
+            report["held"] = int(tx.get("missing") == hold and bool(tx.get("bytes")))
+            report["heldRecovered"] = int(pts in probe.get("keyDuplicates", []) and key_hold_lead(event, hold) is not None)
+            if not report["heldRecovered"]:
+                failures.append(f"{uid} did not authenticate, decode and draw the held IDR before tail release")
+            print("CHROME_NETEM_KEY_HOLD", uid, json.dumps(event))
+        if not key_counters_ok(report, mode, hold):
+            failures.append(f"{uid} invalid keyframe protection or exceeded byte budget")
+        print("CHROME_NETEM_KEY", uid, json.dumps(report))
+
+
 def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, require_output=False,
                       *, frame_trace: Path | None = None, group_trace: dict | None = None,
                       trace_quic: bool = False, media_trace: dict | None = None,
                       camera_resolution="720p", camera_pacing=False, measure_quality=False,
                       fec_pct=0, fec_hold=None, video_delivery_ms=500, fec_window=0, repair_ms=0,
-                      refresh_ms=0, repair_hold=None, temporal_layers=1):
+                      refresh_ms=0, repair_hold=None, temporal_layers=1, key_recovery="off", key_hold=0):
     """Exercise two real WebTransport connections over an impaired UDP proxy."""
     users = ["sender1", "sender2"]
     sessions = []
@@ -788,8 +858,8 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                        cameraResolution=camera_resolution, cameraPacing=camera_pacing,
                        cameraFecPct=fec_pct, videoDeliveryMs=video_delivery_ms,
                        cameraFecWindow=fec_window, repairMs=repair_ms, refreshMs=refresh_ms,
-                       temporalLayers=temporal_layers,
-                       traceVideo=frame_trace is not None or media_trace is not None or repair_hold is not None)
+                       temporalLayers=temporal_layers, keyRecovery=key_recovery, keyHold=key_hold,
+                       traceVideo=bool(frame_trace or media_trace is not None or repair_hold or key_hold))
         join_script = """
             (async (opts) => {
               const {LunaCastSession} = await import('./lunacast_client.js');
@@ -860,6 +930,22 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
               const trace = opts.traceVideo ? (probe.trace = {frames: [], inputs: [], late: []}) : null;
               delete opts.traceVideo;
               const pending = trace && new WeakMap();
+              let allowance = 0;
+              const {keyShardLayout, CameraKeyBudget} = await import('./camera_send.js');
+              if (opts.keyHold) {
+                const {CameraKeyFec} = await import('./key_fec.js');
+                const estimate = CameraKeyBudget.prototype.parity;
+                CameraKeyBudget.prototype.parity = function(...args) {
+                  return allowance = estimate.apply(this, args);
+                };
+                const duplicate = CameraKeyFec.prototype.duplicate;
+                probe.keyDuplicates = [];
+                CameraKeyFec.prototype.duplicate = function(ev, ...args) {
+                  const ignored = duplicate.call(this, ev, ...args);
+                  if (ignored && !ev.keyRecovered) probe.keyDuplicates.push(Number(ev.timestampUs));
+                  return ignored;
+                };
+              }
               if (trace) {
                 let opening;
                 const execute = LunaCastSession.prototype._execUniAction;
@@ -870,6 +956,12 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                     probe.delayed = opening.pts;
                     opening = undefined;
                     return new Promise(done => setTimeout(done, 843)).then(() => this._execUniAction(act));
+                  }
+                  if (opening?.key && probe.keyHold && !probe.delayedKey && this.keyFec?.accepted &&
+                      this.keyFec.credit >= 230000 && opening.allowance >= probe.keyHold) {
+                    const {count, size} = keyShardLayout(opening.bytes);
+                    opening.holdBytes = opening.bytes - (count - probe.keyHold) * size;
+                    probe.delayedKey = {pts: opening.pts, missing: probe.keyHold, bytes: opening.holdBytes};
                   }
                   if (opening) opening.start = clock();
                   try { return execute.call(this, act); }
@@ -892,7 +984,17 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                         const send = writer[method];
                         writer[method] = function(...data) {
                           if (method === 'write') row.write ??= clock();
-                          const result = send.apply(this, data);
+                          // Delay only the last one or two ciphertext shards on the actual
+                          // WT stream. The receiver gets the prefix and both real event streams.
+                          let result;
+                          if (method === 'write' && row.holdBytes && data[0].length >= row.bytes) {
+                            const split = data[0].length - row.holdBytes;
+                            result = send.call(this, data[0].subarray(0, split)).then(async () => {
+                              await new Promise(resolve => setTimeout(resolve, 843));
+                              probe.delayedKey.release = clock();
+                              await send.call(this, data[0].subarray(split));
+                            });
+                          } else result = send.apply(this, data);
                           result.then(() => {
                             row[method === 'write' ? 'written' : 'closed'] = clock();
                           }, failed);
@@ -921,6 +1023,7 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                              group: Number(frame.groupId), obj: Number(frame.objectId),
                              bytes: frame.payload.byteLength, queued: this.uniQueue.length,
                              inFlight: this.uniInFlight};
+                if (opts.keyHold && row.key) row.allowance = allowance;
                 trace.frames.push(row);
                 pending.set(frame.payload, row);
                 const result = publish.call(this, frame);
@@ -1099,6 +1202,8 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
     for uid, sid in zip(users, sessions):
         if repair_ms or temporal_layers > 1:
             initial_extra[uid] = eval_await(cdp, sid, "window.__lunacastMeeting.snapshot()")
+        if key_hold:
+            eval_await(cdp, sid, "window.netemProbe.keyHold=" + str(key_hold))
         if repair_hold:
             eval_await(cdp, sid, "window.netemProbe.hold=" + json.dumps(repair_hold))
     if fec_pct:
@@ -1134,6 +1239,7 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
     end_ms = eval_await(cdp, sessions[0], now)
     time.sleep(NETEM_TAIL_MS / 1000)
     probes, failures = [], []
+    key_reports = []
     for uid, sid in zip(users, sessions):
         snap = eval_await(cdp, sid, "window.__lunacastMeeting.snapshot()")
         probe = eval_await(cdp, sid, "window.netemProbe")
@@ -1143,6 +1249,11 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                                       ("local_code", probe.get("localCloseCode"))) if type(v) is int}
             diag["rejected"] = closed.get("rejected") is True
             print("CHROME_NETEM_CLOSED", uid, json.dumps(diag))
+        if key_recovery != "off":
+            report = snap.get("cameraKey")
+            if report is None:
+                failures.append(f"{uid} missing keyframe instrumentation")
+            key_reports.append(report or {})
         for active, key, label in [(repair_ms, "cameraRepair", "REPAIR"),
                                    (temporal_layers > 1, "cameraTemporal", "TEMPORAL")]:
             if not active:
@@ -1200,6 +1311,8 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                 f"rx={snap['stats']['e2eeDecryptedFrames']}, tx={snap['stats']['e2eeEncryptedFrames']})"
             )
         probes.append(probe)
+    if key_recovery != "off":
+        verify_key_recovery(users, probes, key_reports, key_recovery, key_hold, failures)
     if repair_hold:
         for i, probe in enumerate(probes):
             rx = probes[1-i] if repair_hold == "publisher" else probe
@@ -1238,7 +1351,8 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
          group_trace: dict | None = None, netlog: Path | None = None,
          media_trace: dict | None = None, camera_resolution="720p", camera_pacing=False,
          measure_quality=False, fec_pct=0, fec_hold=None, video_delivery_ms=500,
-         fec_window=0, repair_ms=0, refresh_ms=0, repair_hold=None, temporal_layers=1, repair_fanout=None) -> int:
+         fec_window=0, repair_ms=0, refresh_ms=0, repair_hold=None, temporal_layers=1, repair_fanout=None,
+         key_recovery="off", key_hold=0) -> int:
     signal.signal(signal.SIGTERM, lambda _sig, _frm: sys.exit(143))
 
     chrome_bin = find_chrome_binary()
@@ -1683,7 +1797,8 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
                                   camera_pacing=camera_pacing, measure_quality=measure_quality,
                                   fec_pct=fec_pct, fec_hold=fec_hold, video_delivery_ms=video_delivery_ms,
                                   fec_window=fec_window, repair_ms=repair_ms, refresh_ms=refresh_ms,
-                                  repair_hold=repair_hold, temporal_layers=temporal_layers)
+                                  repair_hold=repair_hold, temporal_layers=temporal_layers,
+                                  key_recovery=key_recovery, key_hold=key_hold)
             except Exception:
                 if handshake_batches:
                     # A failed call can still be publishing. Isolate the probe

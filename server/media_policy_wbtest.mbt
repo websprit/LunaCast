@@ -4,15 +4,17 @@ fn scheduling_fixture(
   key~ : Bool = false,
   temporal_id~ : Byte = b'\x00',
   event~ : Bool = false,
+  track~ : @relay.TrackId = @relay.TrackId::invalid(),
+  object_id~ : UInt64 = 1UL,
   replaced~ : Bool = true,
   timeout~ : UInt64 = 500UL,
   last~ : Bool = true,
 ) -> @relay.PeerStreamInfo {
   Media(
-    sub={ req_id: 8UL, track: @relay.TrackId::invalid(), },
+    sub={ req_id: 8UL, track, },
     kind~,
     group_id=42UL,
-    object_id=if key { 0UL } else { 1UL },
+    object_id=if key { 0UL } else { object_id },
     is_keyframe=key,
     is_delta=kind == Video && !key,
     temporal_id~,
@@ -27,18 +29,54 @@ fn scheduling_fixture(
 
 ///|
 test "QUIC media priority preserves control, audio and base picture precedence" {
-  assert_eq(media_stream_priority(Missing), 0)
-  assert_eq(media_stream_priority(scheduling_fixture(kind=Data)), 0)
-  let audio = media_stream_priority(scheduling_fixture(kind=Audio))
-  let idr = media_stream_priority(scheduling_fixture(key=true))
-  let delta = media_stream_priority(scheduling_fixture())
-  let event = media_stream_priority(scheduling_fixture(kind=Data, event=true))
-  let t1 = media_stream_priority(scheduling_fixture(temporal_id=b'\x01'))
-  let t2 = media_stream_priority(scheduling_fixture(temporal_id=b'\x02'))
+  let relay = @relay.RelayEngine::new()
+  let peer = relay.add_peer().unwrap()
+  let rank = info => media_stream_priority(relay, peer, info)
+  assert_eq(rank(Missing), 0)
+  assert_eq(rank(scheduling_fixture(kind=Data)), 0)
+  let audio = rank(scheduling_fixture(kind=Audio))
+  let idr = rank(scheduling_fixture(key=true))
+  let delta = rank(scheduling_fixture())
+  let event = rank(scheduling_fixture(kind=Data, event=true))
+  let t1 = rank(scheduling_fixture(temporal_id=b'\x01'))
+  let t2 = rank(scheduling_fixture(temporal_id=b'\x02'))
+  assert_true(0 > audio && audio > idr && idr > repair_stream_priority)
   assert_true(
-    0 > audio && audio > repair_stream_priority && repair_stream_priority > idr,
+    repair_stream_priority > delta && delta > t1 && t1 > t2 && t2 > event,
   )
-  assert_true(idr > delta && delta > t1 && t1 > t2 && t2 > event)
+}
+
+///|
+test "only the subscribed room IDR parity object outranks delta repair" {
+  let room = [b"room", b"test", b"publisher"]
+  let parity = b"events-lc-idr-v1"
+  for
+    (parts, name, expected) in [
+      (room, parity, -3),
+      (room, b"events-other", -8),
+      ([b"other", b"test", b"publisher"], parity, -8),
+      ([b"room", b"test"], parity, -8),
+      ([b"room", b"test", b""], parity, -8),
+      (room, b"e2ee-ctrl", 0),
+    ] {
+    let relay = @relay.RelayEngine::new()
+    let publisher = relay.add_peer().unwrap()
+    let peer = relay.add_peer().unwrap()
+    let tr : @wire.FullTrackName = { track_ns: { parts, }, name, }
+    let track = relay.register_publisher(publisher, tr, 3UL, kind=Data).unwrap()
+    assert_true(relay.subscribe(peer, 8UL, tr) is Ok(..))
+    let rank = info => media_stream_priority(relay, peer, info)
+    let event = name != b"e2ee-ctrl"
+    let first = scheduling_fixture(kind=Data, event~, track~, object_id=0UL)
+    assert_eq(rank(first), expected)
+    if expected == -3 {
+      assert_true(rank(scheduling_fixture(key=true)) > expected)
+      assert_true(expected > repair_stream_priority)
+      assert_eq(rank(scheduling_fixture(kind=Data, event~, track~)), -8)
+      assert_eq(rank(scheduling_fixture(kind=Data, event~, object_id=0UL)), -8)
+      assert_eq(media_stream_priority(relay, publisher, first), -8)
+    }
+  }
 }
 
 ///|

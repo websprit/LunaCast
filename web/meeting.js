@@ -9,7 +9,7 @@ import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
 import { createMeetingCleanup } from "./meeting_lifecycle.js";
 import { AudioFrameOrder } from "./audio_reorder.js";
 import { MAX_VIDEO_DECODE_QUEUE, VideoFrameOrder, takeKeyframeSlot } from "./video_reorder.js";
-import { CameraResolution, CameraSendBudget, CameraWrites, applyCameraUpdate, recoveryBitrate } from "./camera_send.js";
+import { CameraResolution, CameraSendBudget, CameraWrites, CameraKeyBudget, applyCameraUpdate, recoveryBitrate } from "./camera_send.js";
 import { createRoomE2eeContext, E2eeEpochCoordinator, isSFrameTrack } from "./e2ee_crypto.js";
 
 const $ = (id) => document.getElementById(id);
@@ -1126,6 +1126,7 @@ async function reconcileCatalogTracks(activeSess, tracks) {
 
   for (const tr of tracks) {
     if (!tr || !tr.namespace || !tr.name || tr.namespace === selfNs) continue;
+    if (tr.name === "events-lc-idr-v1" && !activeSess.keyFec) continue;
     // Experimental parity is useful only to the peer advertising exactly
     // the same budget. Never subscribe to a mismatched repair track.
     if (currentRoom === "netem" && tr.name.startsWith("events-lc-fec-") &&
@@ -1408,6 +1409,9 @@ function openVideoEncoder(
       const alignedTsUs = normTs(chunk.timestamp);
       const sendPayload = (wireBytes) => {
         if (session !== activeSess || st.closed) return Promise.resolve();
+        const parity = isKf && !isScreen && activeSess.keyBudget
+          ? activeSess.keyBudget.parity(wireBytes.length, activeSess.mediaSendOccupancy, st.keyWrites)
+          : 0;
         return activeSess
           .publishLocFrame({
             trackAlias: alias,
@@ -1420,7 +1424,7 @@ function openVideoEncoder(
             priority: isKf ? 0x20 : 0x80,
             temporalId: picture?.temporalId ?? 0,
             referenceFrame: picture != null && picture.temporalId < activeSess.cameraTemporal.layers - 1,
-            cameraWrites: st.cameraWrites,
+            cameraWrites: st.keyWrites ?? st.cameraWrites,
           })
           .then((res) => {
             if (isKf && st.encodingGroup === curGid) st.encodingGroup = null;
@@ -1438,6 +1442,10 @@ function openVideoEncoder(
                 groupId: curGid, objectId: curOid, timestampUs: BigInt(alignedTsUs),
                 payload: wireBytes, isKeyframe: isKf,
               });
+              activeSess.keyFec?.source({
+                name: label, groupId: curGid, objectId: curOid, timestampUs: BigInt(alignedTsUs),
+                payload: wireBytes, isKeyframe: isKf,
+              }, parity);
               activeSess.cameraFec?.source({
                 groupId: curGid, objectId: curOid, timestampUs: BigInt(alignedTsUs),
                 payload: wireBytes, isKeyframe: isKf,
@@ -1645,7 +1653,10 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
         lastKeyframeKid: null,
         shortRefresh: false,
         frameEncryptor: createManagedEncryptorRef(uid, "video"),
-        streamState: { groupId: 1n, objectId: 0n, txChain: Promise.resolve(), closed: false, cameraWrites },
+        streamState: {
+          groupId: 1n, objectId: 0n, txChain: Promise.resolve(), closed: false, cameraWrites,
+          keyWrites: activeSess.keyBudget ? cameraWrites ?? new CameraWrites() : null,
+        },
         enc: null,
       };
       item.enc = openVideoEncoder(
@@ -1783,7 +1794,8 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
           const targetH = isPortrait ? w : h;
           const reserve = activeSess.cameraFec?.stats.ready ? activeSess.cameraFec.pct : 0;
           const target = Math.max(64_000, Math.round(item.bps * scale * (100 / (100 + reserve))));
-          const bitrate = activeSess.cameraRepair ? recoveryBitrate(item, target, now, occupancy) : target;
+          let bitrate = activeSess.cameraRepair && !activeSess.keyBudget
+            ? recoveryBitrate(item, target, now, occupancy) : target;
           if (item.encW !== targetW || item.encH !== targetH) {
             if (size) updateCameraBadge();
             try {
@@ -1818,12 +1830,15 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
             item.enc.state === "configured" &&
             item.enc.encodeQueueSize <= MAX_ENCODER_QUEUE
           ) {
+            const keyFrame = sendBudget.beginFrame(item, now);
+            if (activeSess.keyBudget) {
+              bitrate = activeSess.keyBudget.bitrate(target, keyFrame, occupancy, item.streamState.keyWrites, now);
+            }
             const cfg = item.streamState.encoderConfig;
             if (cfg.bitrate !== bitrate) {
               item.enc.configure({ ...cfg, bitrate });
               cfg.bitrate = bitrate;
             }
-            const keyFrame = sendBudget.beginFrame(item, now);
             item.enc.encode(frame, {keyFrame});
             if (keyFrame) {
               item.streamState.encodingGroup = item.streamState.groupId + 1n;
@@ -2468,6 +2483,7 @@ async function cleanupCurrentSessionResources() {
 
   if (session) {
     const old = session;
+    old.keyFec?.close();
     old.cameraFec?.reset();
     session = null;
     if (!old.closed && pubsToClose.length > 0) {
@@ -2643,9 +2659,10 @@ async function joinMeeting(overrides = {}) {
         if (session !== newSess) return;
         if (ev.type === "Connected") {
           log("MOQT draft-23 handshake established");
-        } else if (ev.type === "PublishAccepted" && newSess.cameraFec) {
+        } else if (ev.type === "PublishAccepted" && (newSess.cameraFec || newSess.keyFec)) {
           const pub = localPublishedStreams.find(p => p.streamId === ev.streamId);
-          if (pub) newSess.cameraFec.accepted(pub.kind);
+          if (pub) newSess.cameraFec?.accepted(pub.kind);
+          if (newSess.keyFec && pub?.alias === newSess.keyFec.alias) newSess.keyFec.accepted = true;
         } else if (ev.type === "CatalogUpdated") {
           log(`Catalog (${ev.tracks.length} tracks)`);
           newSess.cameraFec?.catalog(ev.tracks);
@@ -2684,6 +2701,10 @@ async function joinMeeting(overrides = {}) {
           }
         } else if (ev.type === "EventTimelineUpdated") {
           if (ev.track && Array.isArray(ev.records)) {
+            if (ev.track.name === "events-lc-idr-v1") {
+              newSess.keyFec?.repair(ev);
+              return;
+            }
             if (newSess.cameraFec?.name === ev.track.name) {
               newSess.cameraFec.repair(ev);
               return;
@@ -2852,7 +2873,8 @@ async function joinMeeting(overrides = {}) {
               .then(async () => {
                 if (session !== newSess || activeE2eeCtx !== e2eeNow) return;
                 try {
-                  if (newSess.cameraFec?.duplicate(evMeta) || newSess.cameraRepair?.duplicate(evMeta)) return;
+                  if (newSess.keyFec?.duplicate(evMeta) || newSess.cameraFec?.duplicate(evMeta) ||
+                      newSess.cameraRepair?.duplicate(evMeta)) return;
                   const decRes = await e2eeNow.decryptFrameWithMeta(
                     wireCopy,
                     mapped.uid,
@@ -2863,10 +2885,15 @@ async function joinMeeting(overrides = {}) {
                   );
                   stats.e2eeDecryptedFrames += 1;
                   newSess.cameraFec?.authenticated(evMeta, decRes.kid);
+                  newSess.keyFec?.authenticated(evMeta);
                   newSess.cameraRepair?.authenticated(evMeta, decRes.kid);
                   onReady({ ...evMeta, payload: decRes.plaintext, sframeKid: decRes.kid });
                 } catch (err) {
                   stats.e2eeAuthFailures += 1;
+                  if (evMeta.keyRecovered && newSess.keyFec) {
+                    newSess.keyFec.stats.invalid++;
+                    return;
+                  }
                   if (evMeta.fetched && newSess.cameraRepair) {
                     newSess.cameraRepair.stats.invalid++;
                     return;
@@ -2955,7 +2982,24 @@ async function joinMeeting(overrides = {}) {
     if (delayMs && activeE2eeCtx && newSess.transportKind === "webtransport") {
       const {CameraRepair} = await import("./camera_repair.js");
       if (sessionEpoch !== myEpoch || session !== newSess) return;
+      const mode = overrides.keyRecovery ?? (preset === "adaptive-repair" ? "full" : "off");
+      if (mode === "budget" || mode === "full") newSess.keyBudget = new CameraKeyBudget();
+      if (mode === "full") {
+        const {CameraKeyFec, KEY_KIND} = await import("./key_fec.js");
+        if (sessionEpoch !== myEpoch || session !== newSess) return;
+        newSess.keyFec = new CameraKeyFec({
+          session: newSess, room, uid, context: activeE2eeCtx, alias: nextPublishAlias++, deliver,
+          encryptor: createManagedEncryptorRef(uid, KEY_KIND),
+          onRecovered: detail => window.__lunacastMeeting.onCameraFecRecovered?.(detail),
+        });
+      }
       newSess.cameraRepair = new CameraRepair({
+        selective: mode !== "off",
+        keyframeBusy: () => localVideoEncoders.some(item => {
+          const st = item.streamState;
+          return item.needsKeyframe || (st.encodingGroup != null && performance.now() - st.encodingSince < 200) ||
+            Boolean((st.keyWrites ?? st.cameraWrites)?.idr);
+        }),
         session: newSess, room, uid, deliver, delayMs, refreshMs: overrides.refreshMs ?? 0,
         onRecovered: detail => window.__lunacastMeeting.onCameraFecRecovered?.(detail),
       });
@@ -3005,6 +3049,16 @@ async function joinMeeting(overrides = {}) {
 
     await startLocalMediaPublish(myEpoch, newSess, room, uid, videoMode, codecChoice, cameraOptions);
     if (sessionEpoch !== myEpoch || session !== newSess) return;
+    // The extra timeline must not delay either the camera or the room catalog.
+    if (newSess.keyFec && localPublishedStreams.some(p => p.kind === "video")) {
+      const alias = newSess.keyFec.alias;
+      const name = "events-lc-idr-v1";
+      newSess.publishTrack(["room", room, uid], name, alias).then(streamId => {
+        if (session === newSess && sessionEpoch === myEpoch && streamId != null) {
+          localPublishedStreams.push({streamId, alias, name, kind: "eventtimeline"});
+        }
+      }).catch(() => log("Keyframe parity unavailable. Continuing with the original video track."));
+    }
 
     try {
       catalogStreamId = await newSess.subscribeRoomCatalog(room);
@@ -3190,6 +3244,9 @@ window.__lunacastMeeting = {
   },
   snapshot: () => ({
     cameraFec: session?.cameraFec ? {...session.cameraFec.stats} : null,
+    cameraKey: session?.cameraRepair?.selective ? {
+      ...session.keyBudget?.stats, ...session.keyFec?.stats,
+    } : null,
     cameraRepair: session?.cameraRepair ? {...session.cameraRepair.stats} : null,
     cameraTemporal: session?.cameraTemporal ? {...session.cameraTemporal.stats} : null,
     joined: session !== null,

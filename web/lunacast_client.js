@@ -675,7 +675,17 @@ export class LunaCastSession {
         st.prevOid = oid;
         continue;
       }
-      if (off + payLen > buf.length) { off = startOff; break; }
+      if (off + payLen > buf.length) {
+        // The first object of a camera group is its IDR. Even though LOC
+        // waits for the complete payload, the FEC decoder can use whole
+        // ciphertext shards now. Keep normal reassembly for late originals.
+        if (this.keyFec && st.prevOid === null && dRes.value === 0n) {
+          this.keyFec.prefix(st.trackAlias, st.groupId, st.subgroupId,
+            propsView, payLen, buf.subarray(off));
+        }
+        off = startOff;
+        break;
+      }
       const payloadView = buf.subarray(off, off + payLen);
       off += payLen;
       const oid = st.prevOid === null ? dRes.value : st.prevOid + dRes.value + 1n;
@@ -999,6 +1009,9 @@ export class LunaCastSession {
     const uniActions = [];
     for (const act of actions) {
       if (act.type === "OpenUniDataStream") {
+        // With selective FETCH, put a response below the IDR (50) and
+        // its parity (40), but above a newly encoded camera delta (10).
+        if (act.repair && this.cameraRepair?.selective) act.sendOrder = 30;
         uniActions.push(act);
       } else {
         ctrlActions.push(act);
@@ -1183,12 +1196,12 @@ export class LunaCastSession {
     return sid;
   }
 
-  async publishEventTimeline(opts) {
+  async publishEventTimeline(opts, scheduling = null) {
     if (!this.client || this.closed) return false;
     // Timeline objects use the same uni queue. Reserve space for audio and keyframes.
     if (this.transportKind === "webtransport" && this.uniQueue.length >= MAX_UNI_QUEUE_SOFT) return false;
     this.client.publishEventTimeline(opts);
-    await this.flushActions();
+    await this.flushActions(scheduling);
     return true;
   }
 
@@ -1306,6 +1319,7 @@ export class LunaCastSession {
     if (this.closed) return;
     this.closed = true;
     this.rejectConnect?.(new Error(reason || "Session closed during connect"));
+    this.keyFec?.close();
     this.cameraRepair?.close();
     if (this.pendingTransport) {
       try { this.pendingTransport.close(); } catch {}

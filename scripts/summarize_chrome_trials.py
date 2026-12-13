@@ -8,6 +8,8 @@ repair and temporal events sum both tabs. Missing pairs leave metrics blank.
 FEC counters span the two snapshots (including the drain). Budget enforcement
 uses each publisher's lifetime parity/video byte ratio, before rounding.
 Repair overhead uses total received repair bytes / total received video bytes.
+KEY reports use cumulative parity and video bytes. Enforce the 8% limit
+per sender, and export both the combined and worst sender overhead.
 """
 import argparse
 import csv
@@ -17,24 +19,28 @@ import math
 from pathlib import Path
 import re
 
-from bench_chrome_k8s import NETEM_PROFILES
+from bench_chrome_k8s import KEY_RECOVERY_MODES, NETEM_PROFILES, key_recovery_error
+from e2e_chrome_meeting import KEY_BUDGET_COUNTERS, KEY_FEC_COUNTERS, key_counters_ok, key_hold_lead
 
 TABS = ("sender1", "sender2")
 REPAIR_KEYS = """
 requests timedOut responses recovered duplicates late invalid served missed
 videoBytes servedBytes receivedBytes receivedVideoBytes targeted merged earlyRefresh fallback
 """.split()
+SELECTIVE_KEYS = ("useful", "cancelled", "lowYieldSkipped", "deadlineSkipped", "pressureSkipped")
+KEY_METRICS = KEY_BUDGET_COUNTERS + KEY_FEC_COUNTERS + ("held", "heldRecovered")
 TEMPORAL_KEYS = ("encoded", "base", "enhancement", "skipped", "invalid")
 
 
 def column(prefix, key):
-    return prefix + "_" + re.sub(r"([A-Z])", r"_\1", key).lower()
+    name = re.sub(r"([A-Z])", r"_\1", key).lower()
+    return name if name.startswith(prefix + "_") else prefix + "_" + name
 
 
 FIELDS = """
 trial profile seed loss_pct rtt_ms jitter_ms reorder_pct server_quic_engine server_quic_cc
 media_policy camera_resolution camera_pacing video_delivery_ms measure_quality fec_pct fec_hold fec_window
-repair_ms refresh_ms repair_hold temporal_layers
+repair_ms refresh_ms repair_hold temporal_layers key_recovery key_hold
 defaults_used chrome sample_ms tail_ms require_output exit_code result strict_ok output_ok
 handshake_reports first_ready ready_max_ms join_max_ms
 video_matched_pct video_live_fps video_kbps video_draw_p99_ms max_video_gap_ms max_audio_gap_ms
@@ -43,14 +49,17 @@ decoded_720p decoded_540p decoded_360p decoded_other quality_reports quality_sam
 quality_psnr_db quality_ssim fec_reports fec_ready fec_budget_ok fec_lifetime_overhead_max_pct
 fec_video_bytes fec_parity_bytes fec_payload_bytes fec_parity_sent fec_parity_received
 fec_recovered_key fec_recovered_delta fec_recovered_p5 fec_duplicates fec_late fec_invalid fec_held fec_held_recovered fec_held_expired
-fec_pressure_skipped repair_reports repair_overhead_pct
+fec_pressure_skipped repair_reports repair_overhead_pct repair_useful_pct
 """.split()
-FIELDS += [column("repair", key) for key in REPAIR_KEYS]
+FIELDS += [column("repair", key) for key in (*REPAIR_KEYS, *SELECTIVE_KEYS)]
+FIELDS += ["key_reports", "key_budget_ok", "key_overhead_pct", "key_overhead_max_pct"]
+FIELDS += [column("key", key) for key in KEY_METRICS]
+FIELDS += ["key_draw_lead_min_ms", "key_draw_lead_max_ms"]
 FIELDS += ["temporal_reports", *(column("temporal", key) for key in TEMPORAL_KEYS), "sha256"]
 # Earlier versions of the benchmark had fixed settings before logging these flags.
 DEFAULTS = dict(camera_resolution="720p", camera_pacing=False, video_delivery_ms=500,
                 media_policy="off", measure_quality=False, fec_pct=0, fec_window=0,
-                repair_ms=0, refresh_ms=0, repair_hold=None, temporal_layers=1)
+                repair_ms=0, refresh_ms=0, repair_hold=None, temporal_layers=1, key_recovery="off", key_hold=0)
 
 
 def number(value, *, integer=False, low=0, high=2**64-1):
@@ -85,6 +94,7 @@ def profile(row, data):
         "camera_resolution": ("720p", "540p", "360p", "adaptive", "adaptive-ramp"),
         "fec_hold": (None, "key", "delta", "p5"),
         "repair_hold": (None, "subscriber", "publisher"),
+        "key_recovery": KEY_RECOVERY_MODES,
     }.items():
         if config.get(field) not in options:
             raise ValueError("invalid setting")
@@ -97,6 +107,7 @@ def profile(row, data):
                repair_ms=number(config["repair_ms"], integer=True, high=240),
                refresh_ms=number(config["refresh_ms"], integer=True, high=320),
                temporal_layers=number(config["temporal_layers"], integer=True, low=1, high=3),
+               key_hold=number(config["key_hold"], integer=True, high=2),
                defaults_used="|".join(k for k in DEFAULTS if k not in data))
     if (row["fec_window"] not in (0, 4) or ((row["fec_window"] or row["fec_hold"]) and not row["fec_pct"])
             or (row["fec_hold"] and (row["fec_hold"] == "p5") != bool(row["fec_window"]))):
@@ -104,6 +115,11 @@ def profile(row, data):
     if (0 < row["repair_ms"] < 40 or ((row["repair_hold"] or row["refresh_ms"]) and not row["repair_ms"])
             or (row["refresh_ms"] and row["refresh_ms"] <= row["repair_ms"])):
         raise ValueError("incompatible repair options")
+    error = key_recovery_error(row["key_recovery"], row["key_hold"], repair_ms=row["repair_ms"],
+                               camera_resolution=row["camera_resolution"], fec_pct=row["fec_pct"],
+                               temporal_layers=row["temporal_layers"], repair_hold=row["repair_hold"])
+    if error:
+        raise ValueError(error)
     for field in ("loss-pct", "rtt-ms", "jitter-ms", "reorder-pct"):
         row[field.replace("-", "_")] = data[field]
 
@@ -146,11 +162,31 @@ def output(row, data):
         row["decoded_other"] = total
 
 
-def experiments(row, quality, fec, repair, temporal):
+def key_experiment(row, reports, holds):
+    for key in KEY_METRICS:
+        row[column("key", key)] = sum(number(r[key], integer=True) for r in reports)
+    totals = [(r["parityBytes"], r["videoBytes"]) for r in reports]
+    if all(v for _, v in totals):
+        row["key_overhead_pct"] = round(100 * row["key_parity_bytes"] / row["key_video_bytes"], 4)
+        row["key_overhead_max_pct"] = round(max(100 * p / v for p, v in totals), 4)
+    if row["key_recovery"] == "full":
+        row["key_budget_ok"] = int(all(v and 100 * p <= 8 * v for p, v in totals))
+    if not all(key_counters_ok(r, row["key_recovery"], row["key_hold"]) for r in reports):
+        return False
+    if row["key_hold"]:
+        leads = [key_hold_lead(h, row["key_hold"]) for h in holds]
+        if len(leads) != 2 or None in leads:
+            return False
+        row.update(key_draw_lead_min_ms=round(min(leads), 3), key_draw_lead_max_ms=round(max(leads), 3))
+    return True
+
+
+def experiments(row, quality, fec, repair, temporal, keys, holds):
     row.update(quality_reports=len(quality), fec_reports=len(fec), repair_reports=len(repair),
-               temporal_reports=len(temporal))
+               temporal_reports=len(temporal), key_reports=len(keys))
     ok = (len(quality) == 2 * row["measure_quality"] and len(fec) == 2 * bool(row["fec_pct"])
-          and len(repair) == 2 * bool(row["repair_ms"]) and len(temporal) == 2 * (row["temporal_layers"] > 1))
+          and len(repair) == 2 * bool(row["repair_ms"]) and len(temporal) == 2 * (row["temporal_layers"] > 1)
+          and len(keys) == 2 * (row["key_recovery"] != "off") and len(holds) == 2 * bool(row["key_hold"]))
     if len(quality) == 2:
         row.update(quality_samples=pair(quality, "samples", sum, integer=True),
                    quality_references=pair(quality, "references", sum, integer=True),
@@ -178,12 +214,20 @@ def experiments(row, quality, fec, repair, temporal):
     if len(repair) == 2:
         for key in REPAIR_KEYS:
             row[column("repair", key)] = sum(number(r[key], integer=True) for r in repair)
+        # Before selective FETCH, none of these counters were recorded.
+        if row["key_recovery"] != "off" or any(k in r for r in repair for k in SELECTIVE_KEYS):
+            for key in SELECTIVE_KEYS:
+                row[column("repair", key)] = sum(number(r[key], integer=True) for r in repair)
+            if row["repair_requests"]:
+                row["repair_useful_pct"] = round(100 * row["repair_useful"] / row["repair_requests"], 4)
         video = row["repair_received_video_bytes"]
         if video:
             row["repair_overhead_pct"] = round(100 * row["repair_received_bytes"] / video, 4)
         if any(r["invalid"] or (row["repair_hold"] and not (r["recovered"] and r["duplicates"]))
                or (row["repair_hold"] == "publisher" and not r["served"]) for r in repair):
             ok = False
+    if len(keys) == 2 and not key_experiment(row, keys, holds):
+        ok = False
     if len(temporal) == 2:
         for key in TEMPORAL_KEYS:
             row[column("temporal", key)] = sum(number(t[key], integer=True) for t in temporal)
@@ -195,7 +239,8 @@ def experiments(row, quality, fec, repair, temporal):
 def parse(row, lines):
     # Never export exception text, snapshots, URLs, unknown JSON or caller-controlled labels.
     records = {}
-    tabs = {k: {} for k in ("HANDSHAKE", "QUALITY", "FEC", "REPAIR", "TEMPORAL")}
+    extras = ("QUALITY", "FEC", "REPAIR", "TEMPORAL", "KEY", "KEY_HOLD")
+    tabs = {k: {} for k in ("HANDSHAKE", *extras)}
     for line in lines:
         if not line.startswith("CHROME_NETEM_"):
             continue
@@ -222,7 +267,7 @@ def parse(row, lines):
                join_max_ms=pair(hs, "join_ms", max), first_ready=sum(
                    h["joined"] is True and h["attempts"] == 1 and h["rejections"] == 0
                    and len(h["opens"]) == 1 and h["opens"][0]["status"] == "ready" for h in hs))
-    extras_ok = experiments(row, *(list(tabs[k].values()) for k in ("QUALITY", "FEC", "REPAIR", "TEMPORAL")))
+    extras_ok = experiments(row, *(list(tabs[k].values()) for k in extras))
     if "SFRAME_OK" in records and "SFRAME_FAILED" in records:
         raise ValueError("ambiguous reports")
     failed = "SFRAME_FAILED" in records

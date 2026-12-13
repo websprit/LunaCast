@@ -135,8 +135,10 @@ See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.0` eng
 | 100 live QUIC subscribers | RSS increase per connection of 59.80 KiB on Ubuntu and 58.56 KiB on macOS | [CI, 2026-12-13](https://github.com/websprit/LunaCast/actions/runs/49037961413) |
 | Four engines, BBR, SFrame and 10 subscribers | At 5%, 10% and 20% loss, MoonQUIC delivered 15,000/15,000 frames per profile. Median write-to-receipt P99 was 306, 411 and 579 ms. | [Native matrix](./docs/benchmarks/media-quic-20261213.md) |
 | MoonQUIC `7a7e132`, clean path, 100 subscribers | One and six workers each delivered 37,500/37,500 frames in three trials. Median receive rates were 993.64 and 994.43 Mbps. | [Local fan-out](./docs/benchmarks/media-quic-20261213.md) |
-| Chrome, 20% loss, ten 10-minute calls per group | Ordinary adaptive video passed 10/10 and on-demand repair passed 9/10. Median draw P99 was 359.6 and 359.3 ms, median match 96.87% and 97.21%, and longest gap 797.5 and 1054.3 ms respectively. | [Reference recovery](./docs/benchmarks/reference-recovery-20261213.md) |
+| Chrome, 20% loss, ten 10-minute calls per group | Ordinary adaptive video passed 10/10 and the original FETCH-only mode passed 9/10. Median draw P99 was 359.6 and 359.3 ms, median match 96.87% and 97.21%, and longest gap 797.5 and 1054.3 ms respectively. | [Reference recovery](./docs/benchmarks/reference-recovery-20261213.md) |
 | Chrome, 20% loss, experimental four-frame XOR | In a separate paired test, XOR passed 10/10 with 347.25 ms median draw P99 and a 943.4 ms longest gap. Median PSNR fell by 3.95 dB compared with the paired FETCH group. | [Reference recovery](./docs/benchmarks/reference-recovery-20261213.md) |
+
+Ordinary meeting defaults are unchanged. In an SFrame-encrypted WebTransport call, choose `adaptive-repair` on both ends to adjust keyframe bitrate to the send backlog, protect the keyframe tail with parity and skip FETCH requests unlikely to help the decoder. See the [keyframe recovery comparison](./docs/benchmarks/keyframe-recovery-20261213.md).
 
 See the [performance guide](./docs/performance.md) for test conditions, per-run data, limits and reproduction commands.
 

@@ -35,6 +35,112 @@ export function recoveryBitrate(layer, bitrate, now, occupancy) {
   return now < layer.reducedUntil ? Math.max(64000, Math.round(bitrate * 0.7)) : bitrate;
 }
 
+// Divide the SFrame ciphertext evenly. Only the last source shard may
+// need zero padding. Leave room for Base64, metadata and stream headers.
+export function keyShardLayout(bytes) {
+  if (!Number.isInteger(bytes) || bytes < 1 || bytes > 16 * 1024) return null;
+  const count = Math.ceil(bytes / 720);
+  return {count, size: Math.ceil(bytes / count)};
+}
+
+// One per opted-in camera. A slot can represent a small audio packet or
+// a whole IDR. Also estimate how long the outstanding camera writes need
+// to drain at the smaller of the target and recently completed byte rate.
+// This measures local WebTransport write pressure, not a QUIC RTT.
+export class CameraKeyBudget {
+  constructor() {
+    this.target = 0;
+    this.pressure = 0;
+    this.lastSample = -Infinity;
+    this.recoveringSince = null;
+    this.reducedUntil = -Infinity;
+    this.lastKeyAt = -Infinity;
+    this.stats = {
+      keyTargets: 0, keyReduced: 0, keyCritical: 0, keyBytes: 0,
+      keyParityZero: 0, keyParityOne: 0, keyParityTwo: 0,
+    };
+  }
+
+  sample(occupancy, writes, now) {
+    const target = this.target / 8000;
+    const drain = writes?.bytesPerMs > 0 && now - writes.lastRelease <= 500
+      ? Math.min(target, writes.bytesPerMs) : target;
+    const pending = writes?.pendingBytes ?? 0;
+    const blocked = pending > 0 && writes.windowStart != null &&
+      now - Math.max(writes.windowStart, writes.lastRelease) >= 500;
+    const delay = blocked ? Infinity : pending / drain;
+    const level = occupancy >= CRITICAL || delay >= 260 ? 2 :
+      occupancy >= BUSY || delay >= 160 ? 1 : 0;
+    // Enter pressure immediately. Require a lower watermark for 200 ms
+    // before restoring redundancy. A paused camera proves no recovery.
+    const clear = this.pressure === 2 ? occupancy <= RESUME && delay <= 200 :
+      occupancy <= HEALTHY && delay <= 120;
+    if (now - this.lastSample > 320) this.recoveringSince = null;
+    this.lastSample = now;
+    if (level >= this.pressure || !clear) {
+      this.pressure = Math.max(level, this.pressure);
+      this.recoveringSince = null;
+    } else {
+      this.recoveringSince ??= now;
+      if (now - this.recoveringSince >= 200) {
+        this.pressure--;
+        this.recoveringSince = null;
+      }
+    }
+    return {delay, drain};
+  }
+
+  // Called before encode for both periodic and explicitly requested IDRs.
+  // Aim to fit the previous key and pending writes in 320 ms. The encoder
+  // rate is a hint. Bound its effect on quality and restore it after the
+  // first few deltas rather than reducing the entire GOP.
+  bitrate(target, keyFrame, occupancy, writes, now = performance.now()) {
+    this.target = target;
+    const {delay, drain} = this.sample(occupancy, writes, now);
+    if (keyFrame) {
+      this.stats.keyTargets++;
+      const critical = this.pressure === 2;
+      if (critical) this.stats.keyCritical++;
+      const estimate = now - this.lastKeyAt <= 3000 ? this.lastKeyBytes : 0;
+      const fit = estimate ? (320 - delay) * drain / estimate : 1;
+      const ceiling = critical ? 0.70 : this.pressure ? 0.90 : 1;
+      const floor = critical ? 0.50 : this.pressure ? 0.75 : 0.85;
+      const scale = Math.min(ceiling, Math.max(floor, fit));
+      this.limit = Math.max(64_000, Math.round(target * scale));
+      this.reducedUntil = now;
+      if (this.limit < target) {
+        this.reducedUntil += critical ? 250 : 125;
+        this.stats.keyReduced++;
+      }
+    }
+    return now < this.reducedUntil ? Math.min(target, this.limit) : target;
+  }
+
+  // Check again just before admission. Crypto and encoding can outlast
+  // the free slots seen at capture. Never drop the actual IDR for parity.
+  parity(bytes, occupancy, writes, now = performance.now()) {
+    const layout = keyShardLayout(bytes);
+    if (Number.isSafeInteger(bytes) && bytes > 0) {
+      this.stats.keyBytes += bytes;
+      this.lastKeyAt = now;
+      this.lastKeyBytes = bytes;
+    }
+    let count = 0;
+    if (layout && layout.count > 1 && this.target > 0) {
+      const {delay, drain} = this.sample(occupancy, writes, now);
+      const eventBytes = 4 * Math.ceil(layout.size / 3) + 100;
+      const available = (420 - delay) * drain - bytes;
+      if (this.pressure < 2 && available >= eventBytes) {
+        count = !this.pressure && layout.count >= 4 && available >= 2 * eventBytes ? 2 : 1;
+      }
+    }
+    if (count === 2) this.stats.keyParityTwo++;
+    else if (count === 1) this.stats.keyParityOne++;
+    else this.stats.keyParityZero++;
+    return count;
+  }
+}
+
 // Keep the single camera's capture, track identity and bitrate budget fixed
 // across size experiments. Only change the encoder at a keyframe boundary.
 const HEIGHTS = [720, 540, 360, 270];

@@ -523,7 +523,7 @@ test "Wasm SDK: unpublish_track emits PUBLISH_DONE+FIN and unsubscribe_track can
 }
 
 ///|
-test "LunaClient ignores stale out-of-order MSF catalog snapshots from older QUIC groups" {
+test "LunaClient reassembles catalog updates during SUBSCRIBE and ignores stale snapshots" {
   let cli = @wasm_sdk.LunaClient::new(transport=WebTransport)
   let srv = @session.MoqtSession::new(Server, transport=WebTransport)
   let cli_setup = try! cli.start_handshake()
@@ -593,21 +593,40 @@ test "LunaClient ignores stale out-of-order MSF catalog snapshots from older QUI
     track_ns="room/meet1/bob",
   )
 
-  // Newer group 6 (2 tracks) arrives first.
-  cli.on_uni_data(7UL, mk_cat_stream(6UL, [tr_vid, tr_aud])[:], true)
+  // The first snapshot starts a video SUBSCRIBE. The audio announcement
+  // spans two reads while the video SUBSCRIBE_OK is still in flight.
+  cli.on_uni_data(7UL, mk_cat_stream(3UL, [tr_vid])[:], true)
+  assert_eq(cli.catalog_tracks().length(), 1)
+  ignore(cli.take_events())
+  let video : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"meet1", b"bob"], },
+    name: b"video-720p",
+  }
+  assert_true(cli.subscribe_track(video) is Some(_))
+  let snapshot = mk_cat_stream(6UL, [tr_vid, tr_aud])
+  let split = snapshot.find(b"room/meet1/bob"[:]).unwrap()
+  // ASCII 'roo' is also a valid subgroup header with an unrelated alias.
+  assert_true(
+    @wire.parse_uni_stream_header(snapshot[split:]) is Some((Subgroup(_), _)),
+  )
+  cli.on_uni_data(11UL, snapshot[:split], false)
+  assert_true(cli.rx_partial_buffered_bytes() > 0)
+  cli.on_uni_data(11UL, snapshot[split:], true)
   let evs6 = cli.take_events()
   assert_eq(evs6.length(), 1)
   guard evs6[0] is CatalogUpdated(tracks6) else {
     fail("expected CatalogUpdated")
   }
   assert_eq(tracks6.length(), 2)
+  assert_eq(cli.active_data_streams(), 0)
+  assert_eq(cli.rx_partial_buffered_bytes(), 0)
 
   // Stale out-of-order group 4 (1 track, missing audio) arrives later -> MUST be ignored!
-  cli.on_uni_data(11UL, mk_cat_stream(4UL, [tr_vid])[:], true)
+  cli.on_uni_data(15UL, mk_cat_stream(4UL, [tr_vid])[:], true)
   assert_true(cli.take_events().is_empty())
 
   // Newer group 7 (empty after leave) advances normally!
-  cli.on_uni_data(15UL, mk_cat_stream(7UL, [])[:], true)
+  cli.on_uni_data(19UL, mk_cat_stream(7UL, [])[:], true)
   let evs7 = cli.take_events()
   assert_eq(evs7.length(), 1)
   guard evs7[0] is CatalogUpdated(tracks7) else {
