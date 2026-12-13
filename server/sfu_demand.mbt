@@ -35,7 +35,10 @@ fn WorkerRuntime::collect_sfu_demands(
           Some((rid, uid)) => (uid, self.dominant_speaker(rid) == Some(uid))
           None => ("", false)
         }
-        let (alt_group, layers) = self.resolve_simulcast_demand_layers(tr)
+        let (alt_group, layers) = self.resolve_simulcast_demand_layers(
+          tr,
+          track_id=tid,
+        )
         let d : @sfu.VideoTrackDemand = {
           alt_group,
           participant_id,

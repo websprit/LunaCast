@@ -9,6 +9,12 @@ fn LunaClient::ingest_chunk(
   ch : @wire.ObjectChunk,
   now_local_us : Int64,
 ) -> Unit {
+  // FETCH uses a Request ID. Its synthetic alias zero must never be
+  // interpreted as a live track alias or advance a publisher's clock.
+  if ch.delivery == @wire.Fetch {
+    self.ingest_repair(ch)
+    return
+  }
   if ch.status != @wire.obj_status_normal {
     return
   }
@@ -83,6 +89,23 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
   for ev in self.moqt.take_events() {
     match ev {
       @session.SetupComplete(_) => self.pending_events.push(Connected)
+      @session.RequestReceived(stream_id~, msg~) =>
+        if msg is @wire.ControlMsg::Fetch(request_id~, track~, params~) {
+          self.accept_repair(stream_id, request_id, track, params)
+        } else {
+          ignore(
+            self.moqt.respond_error(stream_id, @wire.req_err_not_supported),
+          )
+        }
+      @session.FetchFinished(request_id~, ..) =>
+        if self.repair_for_request(request_id) is Some((sid, pending)) {
+          pending.finished = true
+          self.finish_repair(sid, pending)
+        }
+      @session.FetchReset(request_id~, ..) =>
+        if self.repair_for_request(request_id) is Some((sid, _)) {
+          self.abandon_repair(sid)
+        }
       @session.RequestUpdateReceived(stream_id~, params~, ..) => {
         // Acknowledge SFU Dynacast/Simulcast `REQUEST_UPDATE` (`PAUSED` / `NEW_GROUP_REQUEST`)
         // and surface it to JS so WebCodecs encoders can seed an immediate IDR keyframe or pause!
@@ -90,11 +113,14 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
         if self.pub_lanes.contains(stream_id) {
           let mut paused_opt : Bool? = None
           let mut req_kf = false
+          let mut requested_group = 0UL
           for p in params {
             if p.ptype == @wire.param_paused && p.value is @wire.U8(b) {
               paused_opt = Some(b != b'\x00')
-            } else if p.ptype == @wire.param_new_group_request {
+            } else if p.ptype == @wire.param_new_group_request &&
+              p.value is @wire.VarInt(group) {
               req_kf = true
+              requested_group = group
             }
           }
           if paused_opt is Some(_) || req_kf {
@@ -103,6 +129,7 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
                 stream_id~,
                 paused=paused_opt,
                 request_keyframe=req_kf,
+                requested_group~,
               ),
             )
           }
@@ -140,6 +167,9 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
               self.auth_state = Unregistered
             }
             ignore(self.remove_pending_sub_sid(stream_id))
+            self.abandon_repair(stream_id)
+            self.release_repairs(stream_id)
+            self.published_tracks.remove(stream_id)
             self.pub_lanes.remove(stream_id)
             self.pub_awaiting_initial_ok.remove(stream_id)
             let alias_opt = self.sub_sid_alias.get(stream_id)
@@ -160,6 +190,7 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
         msg=@wire.ControlMsg::PublishDone(status_code~, reason~, ..),
       ) =>
         if self.sub_sid_alias.get(stream_id) is Some(alias_id) {
+          self.release_repairs(stream_id)
           self.sub_sid_alias.remove(stream_id)
           if self.closing_sub_alias.length() >= 128 {
             self.closing_sub_alias.clear()
@@ -170,6 +201,17 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
           )
         }
       @session.RequestClosed(stream_id~, complete~) => {
+        self.repair_tx.remove(stream_id)
+        if !complete {
+          self.abandon_repair(stream_id)
+        } else if self.repair_rx.get(stream_id) is Some(pending) {
+          // A successful FETCH close implies REQUEST_OK + peer FIN.
+          // Keep a handle for timeout/cancel if a FIN is missing.
+          pending.accepted = true
+          self.finish_repair(stream_id, pending)
+        }
+        self.release_repairs(stream_id)
+        self.published_tracks.remove(stream_id)
         if self.auth_state is RegisterInFlight(stream_id=rsid, ..) &&
           rsid == stream_id {
           self.auth_state = Unregistered

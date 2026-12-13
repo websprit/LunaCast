@@ -8,7 +8,7 @@
 
 ## 准备一次实验
 
-在干净检出的仓库根目录操作。使用宿主机可直连 Pod IP 的本地 OrbStack 集群，安装 MoonBit、Docker、kubectl、Python 3、OpenSSL 和 Google Chrome。若 Chrome 位于其他路径，请设置 `CHROME_BIN`。服务端使用锁定在 `7a7e132` 的 [MoonQUIC fork](https://github.com/websprit/moonquic/commit/7a7e132117b86b7466d4612437c4722e1eaa9266)（[草稿 PR #3](https://github.com/websprit/moonquic/pull/3)）。修改代码后一起重建宿主机工具、Web SDK 和验证镜像。
+在干净检出的仓库根目录操作。使用宿主机可直连 Pod IP 的本地 OrbStack 集群，安装 MoonBit、Docker、kubectl、Python 3、OpenSSL 和 Google Chrome。若 Chrome 位于其他路径，请设置 `CHROME_BIN`。服务端使用锁定在 `7a88fae` 的 [MoonQUIC fork](https://github.com/websprit/moonquic/commit/7a88fae53d953cf0b96d1c8f4a7c6ae1dd19a71a)（[草稿 PR #3](https://github.com/websprit/moonquic/pull/3)）。修改代码后一起重建宿主机工具、Web SDK 和验证镜像。
 
 ```sh
 git submodule update --init --recursive
@@ -98,7 +98,7 @@ media_trial priority loss10_rtt60_reord2 20261209 --quic-media-policy priority
 - `--camera-resolution` 可将编码分辨率固定为 `720p`（默认）、`540p` 或 `360p`，保持采集方式和轨道标识不变。`adaptive` 从 720p 起步，`adaptive-ramp` 从 360p 和目标码率的八分之一起步。两者都在持续受压或恢复后，按关键帧边界在 720p、540p、360p 和 270p 间逐级调节。应同时查看解码尺寸、视频载荷码率和实时帧率。会议页的 Video Quality 可选 Adaptive Single Layer。WebSocket 回退时仍会慢启动，但读不到 WebTransport 写入积压。
 - `--camera-pacing` 根据本地 WebTransport 待完成字节和近期写入完成速度，拉开 IDR 之后几次采集的间隔。必要时可在编码前跳过一次原始采集。本地占用率仅反映压力，网络发包节奏仍由 QUIC 控制。
 - `--measure-quality` 对编码器输入抽样，按时间戳与解码帧配对，在 320×180 亮度网格上比较。两页通过内存中的 BroadcastChannel 交换参考样本。PSNR 基于合并后的均方误差，SSIM 按局部块计算。报告分数时同时给出匹配样本数和参考样本数。缺帧、停顿、原分辨率细节及主观画质需要另行评估。
-- `--quic-media-policy priority` 让 SFU 对新数据和重传数据一起排序。控制流与密钥轮换保持 0 级，依次是音频（−1）、视频关键帧（−2）、其他视频（−3）和辅助事件（−4）。每八次调度中有六次优先按级别选择，一次让新数据轮询，一次推进最早的重传，空闲队列让出机会。流控、发包节奏和探测仍然生效。该策略只改变下行调度。
+- `--quic-media-policy priority` 让 SFU 对新数据和重传数据一起排序。控制流与密钥轮换保持 0 级，依次是音频（−1）、请求的摄像头补帧（−2）、关键帧（−3）、基础视频层（−4）、T1（−5）、更高层（−6）和辅助事件（−7）。每八次调度中有六次优先按级别选择，一次让新数据轮询，一次推进最早的重传，空闲队列让出机会。流控、发包节奏和探测仍然生效。该策略只改变下行调度。
 
 ## 阶段三 · 清理过期差分帧并验证加密修复
 
@@ -118,7 +118,49 @@ python3 scripts/summarize_chrome_media.py "$OUT/expire.csv"
 
 SFU 还会处理另一种超时。如果已经转发当前独立基础层关键帧的首片，接收后续分片时触发订阅端的显式交付超时并重置该组，SFU 会通过已有的 `NEW_GROUP_REQUEST` 请求下一组。多个订阅端的请求按发布轨合并，每轨 500 毫秒内最多一次。较新的组已到达、发布者不支持动态分组或该帧已完整时不触发。此保护独立于 MoonQUIC 的实验策略，`off` 保留该保护。
 
-### 双人 SFrame 修复实验
+## 阶段四 · 缺失参考帧的恢复
+
+### 按需补取一个对象
+
+```sh
+media_trial ramp_no_fetch loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
+  --measure-quality --quic-media-policy priority
+media_trial fetch loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
+  --measure-quality --quic-media-policy priority --repair-ms 100
+media_trial cache loss1_rtt30 20261218 --camera-resolution adaptive-ramp --repair-ms 100 \
+  --repair-hold subscriber --media-trace "$OUT/cache.csv"
+media_trial origin loss1_rtt30 20261218 --camera-resolution adaptive-ramp --repair-ms 100 \
+  --repair-hold publisher --media-trace "$OUT/origin.csv"
+python3 scripts/bench_chrome_k8s.py --namespace "$NS" --image "$IMG" \
+  --quic-cc bbr --quic-media-policy priority --repair-fanout
+```
+
+会议大厅的 `adaptive-repair` 对应 `--camera-resolution adaptive-ramp --repair-ms 100`。使用 SFrame 与 WebTransport，两端都开启即可验证回源。接收端看到同组两个已认证的后续帧，且缺口持续到阈值（40–240 毫秒）后，才请求缺失的差分帧。默认关闭。仅需验证普通自适应模式时省略 `--repair-ms`。
+
+SFU 在常规 FETCH 鉴权后优先读取缓存。同一发布者、轨道和对象的缓存未命中请求，可在剩余期限至少 400 毫秒时合并，最多 32 个订阅端。发布端保留最多 64 个原始密文，每个不超过 16 KiB，最长 1 秒。发布端补发额度为已接纳视频密文的 10%，积累上限为 32 KiB。这个限制不包括 SFU 缓存命中、协议开销和重传。接收端最多同时等待 8 个请求，500 毫秒后取消。单轨最短间隔为 400 毫秒，依据实测响应时间与超时次数延长至最多 1,600 毫秒。SFU 每条接收连接每秒最多接纳 16 个补帧请求，同时最多保留 16 条待确认的响应流。单独停止一条响应流即可释放其排队的载荷，其他订阅端不受影响。
+
+`CHROME_NETEM_REPAIR` 区分收到响应、认证成功、迟到和去重。对照同一时间戳的 `decoded_ms` 与 `draw_ms` 判断是否真正恢复。每个注入方向将 P5 原件延迟 843 毫秒。订阅端在看到原件后暂扣，发布端在交给 WebTransport 前暂扣。带媒体追踪时检查 `CHROME_NETEM_FETCH_PATHS`。单独运行的 `--repair-fanout` 使用直连 WebTransport，一发三收，另将回源数据流延迟 60 毫秒来验证合并。该场景不施加随机丢包。
+
+可另测 `--repair-ms 100 --refresh-ms 200`，缺口持续时提前请求下一组。默认保留原有刷新时机。对同一目标组，发布端可合并编码中或刚接纳的重复请求。发送槽位占用达到 17/32 时，可将请求刷新时的编码目标短暂降至 70%，最低 64 kbit/s，持续 250 毫秒。编码器实际输出大小仍可能波动。
+
+用 `python3 scripts/summarize_chrome_media.py --frames "$OUT"/frames*.csv` 分析按发布顺序记录的逐帧追踪。每个文件保存一次通话，或用 `call` 列区分。脚本统计绘制超过 350 毫秒的帧，其中在 350 毫秒内已有可用副本的帧，以及原件到达前已解码的补帧和同组已绘制的后续帧。缺少原件时间戳时不推断提前量。重叠窗口内的后续帧只计一次。
+
+### 四帧异或与时间分层
+
+```sh
+media_trial xor loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
+  --measure-quality --quic-media-policy priority --camera-fec-pct 25 --camera-fec-window 4
+media_trial xor_p5 loss1_rtt30 20261218 --camera-resolution adaptive-ramp \
+  --camera-fec-pct 25 --camera-fec-window 4 --camera-fec-hold p5
+media_trial layers loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
+  --measure-quality --quic-media-policy priority --temporal-layers 3
+```
+
+`--camera-fec-window 4` 选择 `events-lc-fec-v2-w4-<pct>`。从 P2 开始，保护同组同密钥下连续四个差分帧，跨度不超过 320 毫秒。有一个缺失时用其余三个和校验式重建。额度不足时窗口滑动，成功后从下一帧重新积累。发送槽位占用达到 11/32 时将校验事件频率上限减半，达到 17/32 时暂停。用 `p5` 验证这个窗口。FETCH 与 XOR 分开跑。
+
+`--temporal-layers 2` 或 `3` 要求两端支持对应的 H.264 WebCodecs 时间层。SFU 用 LOC 时间层号调度。只有 SFrame 内的依赖信息与已提交的解码链吻合，接收端才可在等待 175 毫秒后跳过缺失的增强帧。对照 `CHROME_NETEM_TEMPORAL`、绘制覆盖率、帧率和画质。两种实验都限于加密双人测试，普通会议不启用。
+
+### 关键帧与首个差分帧的双人 SFrame 修复实验（v1）
 
 ```sh
 media_trial fec_base loss5_rtt60_reord2 20261211 --measure-quality

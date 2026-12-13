@@ -99,6 +99,7 @@ test "stream info describes the last emitted object and complete replacement" {
       object_id=0UL,
       is_keyframe=false,
       is_delta=true,
+      temporal_id=b'\x00',
       auxiliary_event=false,
       newer_keyframe=false,
       pub_priority=b'\x80',

@@ -17,6 +17,46 @@ from e2e_chrome_meeting import (
 )
 
 
+class RepairTests(unittest.TestCase):
+    def test_reject_conflicting_experiments_before_setup(self):
+        for options in [
+            "--repair-ms 39", "--repair-ms 241", "--refresh-ms 200",
+            "--repair-ms 100 --refresh-ms 100", "--repair-hold publisher",
+            "--repair-ms 100 --camera-fec-pct 25", "--camera-fec-window 4",
+            "--camera-fec-pct 25 --camera-fec-hold p5",
+            "--camera-fec-window 4 --camera-fec-pct 25 --camera-fec-hold key",
+            "--repair-fanout --profile loss1_rtt30", "--repair-fanout --sample-seconds 60",
+            "--repair-fanout --temporal-layers 2", "--repair-fanout --netem-seed 123",
+        ]:
+            argv = ["bench", "--namespace", "test", "--image", "test", *options.split()]
+            with self.subTest(options=options), patch("sys.argv", argv), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                bench_main()
+            self.assertEqual(err.exception.code, 2)
+
+    def test_fanout_checks_order_and_identity_before_counting_replies(self):
+        from chrome_repair_fanout import verify_repair_log
+        events = ["upstream", "join", "join", "reply", "reply", "reply"]
+        lines = [f"LUNA_REPAIR 123 1 9 5 {stage} 4 774" for stage in events]
+        lines.append("LUNA_MEDIA 124 1 9 5 in_first 12")
+        target = dict(group=9, object=5, bytes=752)
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify_repair_log(target, "\n".join(lines))
+        for bad in (lines[1:], lines[:-2] + lines[-2:][::-1], lines + [lines[0]],
+                    lines[:-2] + [lines[-2].replace(" 9 5 ", " 9 6 "), lines[-1]]):
+            with self.assertRaises(RuntimeError):
+                verify_repair_log(target, "\n".join(bad))
+
+    def test_cache_trace_totals_count_only_replies_as_sent_bytes(self):
+        import bench_chrome_k8s as bench
+        log = "LUNA_REPAIR 1 1 9 5 cache 4 774\nLUNA_REPAIR 1 1 9 5 reply 4 774\n"
+        with patch.object(bench.subprocess, "check_output", return_value=log), \
+                patch.object(bench, "write_media_trace"), contextlib.redirect_stdout(io.StringIO()) as out:
+            bench.finish_group_trace(None, None, None, ["kubectl"], "test", Path("media"), {"start_ms": 0})
+        paths = json.loads(out.getvalue().removeprefix("CHROME_NETEM_FETCH_PATHS "))
+        self.assertEqual(paths, dict(cache=1, upstream=0, join=0, reply=1, wire_bytes=774))
+
+
 class GroupTraceTests(unittest.TestCase):
     def test_quic_needs_group_trace(self):
         argv = ["bench", "--namespace", "test", "--image", "test", "--trace-quic"]

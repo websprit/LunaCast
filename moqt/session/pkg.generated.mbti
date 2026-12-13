@@ -52,6 +52,7 @@ pub fn MoqtSession::send_request_update(Self, UInt64, Array[@wire.MessageParam])
 pub fn MoqtSession::session_auth_tokens(Self) -> Array[(UInt64, Bytes)]
 pub fn MoqtSession::state(Self) -> SessionState
 pub fn MoqtSession::stop_data_stream(Self, UInt64, code? : UInt64) -> Bool
+pub fn MoqtSession::stop_fetch_data(Self, UInt64) -> Bool
 pub fn MoqtSession::stream_auth_tokens(Self, UInt64) -> Array[(UInt64, Bytes)]
 pub fn MoqtSession::take_actions(Self) -> Array[SessionAction]
 pub fn MoqtSession::take_events(Self) -> Array[SessionEvent]
@@ -85,6 +86,7 @@ pub(all) enum SessionEvent {
   SubgroupFinished(stream_id~ : UInt64, track_alias~ : UInt64, group_id~ : UInt64, subgroup_id~ : UInt64, last_object_id~ : UInt64?, end_of_group~ : Bool)
   SubgroupReset(stream_id~ : UInt64, track_alias~ : UInt64, group_id~ : UInt64, subgroup_id~ : UInt64, code~ : UInt64)
   FetchFinished(stream_id~ : UInt64, request_id~ : UInt64)
+  FetchReset(stream_id~ : UInt64, request_id~ : UInt64, code~ : UInt64)
 }
 
 #derive(Eq, @debug.Debug)

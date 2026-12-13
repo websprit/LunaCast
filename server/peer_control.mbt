@@ -236,6 +236,10 @@ fn ActivePeerConn::dispatch_moqt_events(
             }
           }
           @wire.ControlMsg::Fetch(request_id~, track~, params~) => {
+            if self.stopped_bidi.contains(stream_id) {
+              self.moqt.on_stop_sending(stream_id)
+              continue
+            }
             if !self.check_request_auth(
                 stream_id,
                 FetchTrack,
@@ -256,6 +260,15 @@ fn ActivePeerConn::dispatch_moqt_events(
                 ),
               )
             } else {
+              let repair = self.video_repair(relay, track, params, filter)
+              if repair is Some(_) && !self.admit_repair(sess, now_ms) {
+                ignore(
+                  self.moqt.respond_error(
+                    stream_id, @wire.req_err_excessive_load,
+                  ),
+                )
+                continue
+              }
               let fbuf = Buffer(capacity=1024)
               match
                 relay.handle_fetch(
@@ -268,13 +281,26 @@ fn ActivePeerConn::dispatch_moqt_events(
                   params~,
                   fbuf,
                 ) {
-                @relay.ServedFromCache(track_id=ftid, ..) => {
+                @relay.ServedFromCache(track_id=ftid, objects_written~) => {
                   let ok_params : Array[@wire.MessageParam] = []
                   if relay.query_track_status(track) is Some(Some((lg, lo))) {
                     ok_params.push({
                       ptype: @wire.param_largest_object,
                       value: @wire.Loc({ group: lg, object: lo, }),
                     })
+                  }
+                  if repair is Some(target) && objects_written == 1 {
+                    target.trace("cache", request_id, fbuf.length())
+                    self.reply_repair(
+                      sess,
+                      target,
+                      stream_id,
+                      request_id,
+                      ok_params,
+                      fbuf.to_bytes(),
+                      now_ms,
+                    )
+                    continue
                   }
                   let tprops = if inc_props {
                     relay.track_properties(ftid)
@@ -308,6 +334,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                       up_sess,
                       now_us,
                       now_ms,
+                      repair,
                     )
                   }
                   if !proxied {
@@ -668,6 +695,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                   is Some(bad_prop) {
                   ignore(self.upstream_fetches.remove(k))
                   ignore(self.moqt.cancel_request(stream_id))
+                  ignore(self.moqt.stop_fetch_data(fp.up_req_id))
                   fail_upstream_fetch(
                     fp,
                     @wire.req_err_unsupported_extension,
@@ -678,7 +706,14 @@ fn ActivePeerConn::dispatch_moqt_events(
                   )
                   break
                 }
-                if find_conn_by_peer(fp.down_peer) is Some((d_conn, d_sess)) {
+                if fp.repair is Some(batch) {
+                  // A reset can still follow REQUEST_OK. Keep the deadline
+                  // active until the control stream has closed cleanly.
+                  batch.params = ok_params.filter(p => {
+                    p.ptype == @wire.param_largest_object
+                  })
+                } else if find_conn_by_peer(fp.down_peer)
+                  is Some((d_conn, d_sess)) {
                   let dtprops = if fp.inc_props { track_properties } else { [] }
                   ignore(
                     d_conn.moqt.respond_ok(
@@ -735,6 +770,10 @@ fn ActivePeerConn::dispatch_moqt_events(
             while fk < self.upstream_fetches.length() {
               if self.upstream_fetches[fk].srv_bsid == stream_id {
                 let fp = self.upstream_fetches.remove(fk)
+                if fp.repair is Some(_) {
+                  ignore(self.moqt.cancel_request(stream_id))
+                }
+                ignore(self.moqt.stop_fetch_data(fp.up_req_id))
                 fail_upstream_fetch(
                   fp,
                   error_code,
@@ -750,27 +789,33 @@ fn ActivePeerConn::dispatch_moqt_events(
           }
           _ => ()
         }
-      @session.FetchFinished(request_id~, ..) => {
-        let mut fk = 0
-        while fk < self.upstream_fetches.length() {
-          if self.upstream_fetches[fk].up_req_id == request_id {
-            let fp = self.upstream_fetches[fk]
-            if fp.down_uni_sid is Some(usid) {
-              ignore(self.upstream_fetches.remove(fk))
-              if find_conn_by_peer(fp.down_peer) is Some((_, d_sess)) {
-                d_sess.write(usid, b"", fin=true)
-              }
-            } else {
-              // Unidirectional FETCH stream finished before REQUEST_OK was dispatched; retain
-              // proxy so `ResponseReceived(RequestOk)` flushes `pending_wire` with `fin=true`.
-              fp.fetch_eof = true
+      @session.FetchReset(request_id~, ..)
+      | @session.FetchFinished(request_id~, ..) =>
+        for fk, fp in self.upstream_fetches {
+          guard fp.up_req_id == request_id else { continue }
+          if mev is @session.FetchReset(..) {
+            ignore(self.upstream_fetches.remove(fk))
+            ignore(self.moqt.cancel_request(fp.srv_bsid))
+            fail_upstream_fetch(
+              fp, @wire.req_err_internal_error, b"upstream fetch reset", now_us,
+              find_conn_by_peer,
+            )
+          } else if fp.repair is Some(batch) && fp.responded {
+            ignore(self.upstream_fetches.remove(fk))
+            fp.finish_repair(batch, relay, now_us, find_conn_by_peer)
+          } else if fp.down_uni_sid is Some(usid) {
+            ignore(self.upstream_fetches.remove(fk))
+            if find_conn_by_peer(fp.down_peer) is Some((_, d_sess)) {
+              d_sess.write(usid, b"", fin=true)
             }
-            break
+          } else {
+            // A repair also waits for the control FIN.
+            fp.fetch_eof = true
           }
-          fk += 1
+          break
         }
-      }
-      @session.RequestClosed(stream_id~, ..) => {
+      @session.RequestClosed(stream_id~, complete~) => {
+        self.stopped_bidi.retain(sid => sid != stream_id)
         let mut rvi = 0
         while rvi < self.pending_rendezvous.length() {
           if self.pending_rendezvous[rvi].stream_id == stream_id {
@@ -797,19 +842,24 @@ fn ActivePeerConn::dispatch_moqt_events(
           }
           ui += 1
         }
-        // Check if an in-flight upstream FETCH proxy control stream closed before receiving data.
-        let mut fi = 0
-        while fi < self.upstream_fetches.length() {
-          if self.upstream_fetches[fi].srv_bsid == stream_id &&
-            !self.upstream_fetches[fi].responded {
-            let fp = self.upstream_fetches.remove(fi)
+        for fi, fp in self.upstream_fetches {
+          guard fp.srv_bsid == stream_id && !fp.responded else { continue }
+          if complete && fp.repair is Some(batch) {
+            // The session requires REQUEST_OK before a successful FETCH FIN.
+            fp.responded = true
+            if fp.fetch_eof {
+              ignore(self.upstream_fetches.remove(fi))
+              fp.finish_repair(batch, relay, now_us, find_conn_by_peer)
+            }
+          } else {
+            ignore(self.upstream_fetches.remove(fi))
+            ignore(self.moqt.stop_fetch_data(fp.up_req_id))
             fail_upstream_fetch(
               fp, @wire.req_err_internal_error, b"upstream fetch stream closed",
               now_us, find_conn_by_peer,
             )
-            break
           }
-          fi += 1
+          break
         }
         // Dispatch exact cleanup by `SubStreamKind`!
         match self.remove_req_stream(stream_id) {

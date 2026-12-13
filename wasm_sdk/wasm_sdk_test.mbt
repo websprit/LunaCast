@@ -942,6 +942,7 @@ test "Round 4 regression: PublisherUpdateRequested (PAUSED + NEW_GROUP_REQUEST),
       stream_id=pub_sid,
       paused=Some(false),
       request_keyframe=true,
+      requested_group=0UL,
     ),
   ])
   ignore(cli.take_actions())

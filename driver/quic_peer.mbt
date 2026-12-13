@@ -120,6 +120,17 @@ pub fn QuicPeer::take_events(self : QuicPeer) -> Array[PeerEvent] {
 }
 
 ///|
+/// Cumulative peer credit for streams numbered 1, 5, 9, ... . Plugin
+/// backends retain the previous conservative bound until their ABI
+/// exposes the transport's evolving MAX_STREAMS_BIDI.
+pub fn QuicPeer::max_server_bidi(self : QuicPeer) -> UInt64 {
+  match self.backend {
+    Moon(s) => s.max_server_bidi()
+    Foreign(_) => 64UL
+  }
+}
+
+///|
 pub fn QuicPeer::open_uni(self : QuicPeer) -> UInt64 {
   match self.backend {
     Moon(s) => s.open_uni()

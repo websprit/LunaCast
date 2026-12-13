@@ -11,6 +11,24 @@ let max_ignored_streams : Int32 = 512
 let max_closed_sessions : Int32 = 512
 
 ///|
+/// Retire a WebTransport request when both halves have completed in
+/// the application. The caller owns the corresponding QUIC release.
+/// Cancellation can precede the read FIN. Ignore that stream until
+/// the peer finishes, even if more request bytes are already in flight.
+pub fn H3WebTransportServer::release_bidi_stream(
+  self : H3WebTransportServer,
+  sid : UInt64,
+) -> Bool {
+  match self.stream_get(sid) {
+    Some(WtBidiReadClosed(_)) => self.stream_remove(sid)
+    Some(WtClientBidi(_)) | Some(WtServerBidi(_)) =>
+      self.mark_ignored_stream(sid)
+    _ => return false
+  }
+  true
+}
+
+///|
 fn H3WebTransportServer::is_ignored_stream(
   self : H3WebTransportServer,
   sid : UInt64,

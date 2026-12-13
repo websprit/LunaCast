@@ -3,10 +3,11 @@
 
 The two tabs are opposite receive directions. Use the lower match rate, live
 FPS, published video payload kbps and quality scores, and the higher latency
-and gap. Counts of stalls, decoded resolutions, quality samples and FEC
-events sum both tabs. Missing pairs leave the corresponding metrics blank.
+and gap. Counts of stalls, decoded resolutions, quality samples, FEC,
+repair and temporal events sum both tabs. Missing pairs leave metrics blank.
 FEC counters span the two snapshots (including the drain). Budget enforcement
 uses each publisher's lifetime parity/video byte ratio, before rounding.
+Repair overhead uses total received repair bytes / total received video bytes.
 """
 import argparse
 import csv
@@ -19,9 +20,21 @@ import re
 from bench_chrome_k8s import NETEM_PROFILES
 
 TABS = ("sender1", "sender2")
+REPAIR_KEYS = """
+requests timedOut responses recovered duplicates late invalid served missed
+videoBytes servedBytes receivedBytes receivedVideoBytes targeted merged earlyRefresh fallback
+""".split()
+TEMPORAL_KEYS = ("encoded", "base", "enhancement", "skipped", "invalid")
+
+
+def column(prefix, key):
+    return prefix + "_" + re.sub(r"([A-Z])", r"_\1", key).lower()
+
+
 FIELDS = """
 trial profile seed loss_pct rtt_ms jitter_ms reorder_pct server_quic_engine server_quic_cc
-media_policy camera_resolution camera_pacing video_delivery_ms measure_quality fec_pct fec_hold
+media_policy camera_resolution camera_pacing video_delivery_ms measure_quality fec_pct fec_hold fec_window
+repair_ms refresh_ms repair_hold temporal_layers
 defaults_used chrome sample_ms tail_ms require_output exit_code result strict_ok output_ok
 handshake_reports first_ready ready_max_ms join_max_ms
 video_matched_pct video_live_fps video_kbps video_draw_p99_ms max_video_gap_ms max_audio_gap_ms
@@ -29,11 +42,15 @@ audio_matched_pct audio_queue_p99_ms video_stalls_1s audio_stalls_1s video_stall
 decoded_720p decoded_540p decoded_360p decoded_other quality_reports quality_samples quality_references
 quality_psnr_db quality_ssim fec_reports fec_ready fec_budget_ok fec_lifetime_overhead_max_pct
 fec_video_bytes fec_parity_bytes fec_payload_bytes fec_parity_sent fec_parity_received
-fec_recovered_key fec_recovered_delta fec_duplicates fec_late fec_invalid fec_held_recovered sha256
+fec_recovered_key fec_recovered_delta fec_recovered_p5 fec_duplicates fec_late fec_invalid fec_held fec_held_recovered fec_held_expired
+fec_pressure_skipped repair_reports repair_overhead_pct
 """.split()
+FIELDS += [column("repair", key) for key in REPAIR_KEYS]
+FIELDS += ["temporal_reports", *(column("temporal", key) for key in TEMPORAL_KEYS), "sha256"]
 # Earlier versions of the benchmark had fixed settings before logging these flags.
 DEFAULTS = dict(camera_resolution="720p", camera_pacing=False, video_delivery_ms=500,
-                media_policy="off", measure_quality=False, fec_pct=0)
+                media_policy="off", measure_quality=False, fec_pct=0, fec_window=0,
+                repair_ms=0, refresh_ms=0, repair_hold=None, temporal_layers=1)
 
 
 def number(value, *, integer=False, low=0, high=2**64-1):
@@ -66,7 +83,8 @@ def profile(row, data):
         "server_quic_cc": ("newreno", "bbr", "cubic"),
         "media_policy": ("off", "priority", "expire", "both"),
         "camera_resolution": ("720p", "540p", "360p", "adaptive", "adaptive-ramp"),
-        "fec_hold": (None, "key", "delta"),
+        "fec_hold": (None, "key", "delta", "p5"),
+        "repair_hold": (None, "subscriber", "publisher"),
     }.items():
         if config.get(field) not in options:
             raise ValueError("invalid setting")
@@ -75,7 +93,17 @@ def profile(row, data):
                camera_pacing=flag(config["camera_pacing"]), measure_quality=flag(config["measure_quality"]),
                video_delivery_ms=number(config["video_delivery_ms"], integer=True, high=60000),
                fec_pct=number(config["fec_pct"], integer=True, high=25),
+               fec_window=number(config["fec_window"], integer=True, high=4),
+               repair_ms=number(config["repair_ms"], integer=True, high=240),
+               refresh_ms=number(config["refresh_ms"], integer=True, high=320),
+               temporal_layers=number(config["temporal_layers"], integer=True, low=1, high=3),
                defaults_used="|".join(k for k in DEFAULTS if k not in data))
+    if (row["fec_window"] not in (0, 4) or ((row["fec_window"] or row["fec_hold"]) and not row["fec_pct"])
+            or (row["fec_hold"] and (row["fec_hold"] == "p5") != bool(row["fec_window"]))):
+        raise ValueError("incompatible FEC options")
+    if (0 < row["repair_ms"] < 40 or ((row["repair_hold"] or row["refresh_ms"]) and not row["repair_ms"])
+            or (row["refresh_ms"] and row["refresh_ms"] <= row["repair_ms"])):
+        raise ValueError("incompatible repair options")
     for field in ("loss-pct", "rtt-ms", "jitter-ms", "reorder-pct"):
         row[field.replace("-", "_")] = data[field]
 
@@ -118,9 +146,11 @@ def output(row, data):
         row["decoded_other"] = total
 
 
-def experiments(row, quality, fec):
-    row.update(quality_reports=len(quality), fec_reports=len(fec))
-    ok = len(quality) == 2 * row["measure_quality"] and len(fec) == 2 * bool(row["fec_pct"])
+def experiments(row, quality, fec, repair, temporal):
+    row.update(quality_reports=len(quality), fec_reports=len(fec), repair_reports=len(repair),
+               temporal_reports=len(temporal))
+    ok = (len(quality) == 2 * row["measure_quality"] and len(fec) == 2 * bool(row["fec_pct"])
+          and len(repair) == 2 * bool(row["repair_ms"]) and len(temporal) == 2 * (row["temporal_layers"] > 1))
     if len(quality) == 2:
         row.update(quality_samples=pair(quality, "samples", sum, integer=True),
                    quality_references=pair(quality, "references", sum, integer=True),
@@ -133,16 +163,31 @@ def experiments(row, quality, fec):
     if len(fec) == 2:
         row["fec_ready"] = sum(flag(f["ready"]) for f in fec)
         for key in ("videoBytes", "parityBytes", "payloadBytes", "paritySent", "parityReceived",
-                    "recoveredKey", "recoveredDelta", "duplicates", "late", "invalid", "heldRecovered"):
-            row["fec_" + re.sub(r"([A-Z])", r"_\1", key).lower()] = pair(fec, key, sum, integer=True)
+                    "recoveredKey", "recoveredDelta", "duplicates", "late", "invalid", "heldRecovered",
+                    "held", "heldExpired", "recoveredP5", "pressureSkipped"):
+            row[column("fec", key)] = pair(fec, key, sum, integer=True)
         totals = [(number(f["lifetimeParityBytes"], integer=True),
                    number(f["lifetimeVideoBytes"], integer=True)) for f in fec]
         row["fec_budget_ok"] = int(all(v and 100 * p <= row["fec_pct"] * v for p, v in totals))
         if all(v for p, v in totals):
             row["fec_lifetime_overhead_max_pct"] = round(max(100 * p / v for p, v in totals), 4)
         if (not row["fec_budget_ok"] or row["fec_ready"] != 2 or row["fec_invalid"] != 0
-                or any(not f["parityReceived"] or (row["fec_hold"] and
-                       not (f["heldRecovered"] and f["duplicates"])) for f in fec)):
+                or any(not f["parityReceived"] or (row["fec_hold"] and not (f["heldRecovered"] and f["duplicates"]))
+                       or (row["fec_hold"] == "p5" and not f.get("recoveredP5")) for f in fec)):
+            ok = False
+    if len(repair) == 2:
+        for key in REPAIR_KEYS:
+            row[column("repair", key)] = sum(number(r[key], integer=True) for r in repair)
+        video = row["repair_received_video_bytes"]
+        if video:
+            row["repair_overhead_pct"] = round(100 * row["repair_received_bytes"] / video, 4)
+        if any(r["invalid"] or (row["repair_hold"] and not (r["recovered"] and r["duplicates"]))
+               or (row["repair_hold"] == "publisher" and not r["served"]) for r in repair):
+            ok = False
+    if len(temporal) == 2:
+        for key in TEMPORAL_KEYS:
+            row[column("temporal", key)] = sum(number(t[key], integer=True) for t in temporal)
+        if any(t["invalid"] or not t["encoded"] or not t["base"] or not t["enhancement"] for t in temporal):
             ok = False
     return ok
 
@@ -150,7 +195,7 @@ def experiments(row, quality, fec):
 def parse(row, lines):
     # Never export exception text, snapshots, URLs, unknown JSON or caller-controlled labels.
     records = {}
-    tabs = {k: {} for k in ("HANDSHAKE", "QUALITY", "FEC")}
+    tabs = {k: {} for k in ("HANDSHAKE", "QUALITY", "FEC", "REPAIR", "TEMPORAL")}
     for line in lines:
         if not line.startswith("CHROME_NETEM_"):
             continue
@@ -177,7 +222,7 @@ def parse(row, lines):
                join_max_ms=pair(hs, "join_ms", max), first_ready=sum(
                    h["joined"] is True and h["attempts"] == 1 and h["rejections"] == 0
                    and len(h["opens"]) == 1 and h["opens"][0]["status"] == "ready" for h in hs))
-    extras_ok = experiments(row, list(tabs["QUALITY"].values()), list(tabs["FEC"].values()))
+    extras_ok = experiments(row, *(list(tabs[k].values()) for k in ("QUALITY", "FEC", "REPAIR", "TEMPORAL")))
     if "SFRAME_OK" in records and "SFRAME_FAILED" in records:
         raise ValueError("ambiguous reports")
     failed = "SFRAME_FAILED" in records

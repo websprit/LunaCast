@@ -8,7 +8,7 @@ The runner opens two Google Chrome tabs with synthetic media, one camera layer p
 
 ## Prepare one run
 
-Start at the repository root in a clean checkout. Use a local OrbStack cluster with host access to Pod IPs, MoonBit, Docker, kubectl, Python 3, OpenSSL and Google Chrome. Set `CHROME_BIN` if Chrome is outside the default search path. The server uses the pinned [MoonQUIC fork](https://github.com/websprit/moonquic/commit/7a7e132117b86b7466d4612437c4722e1eaa9266) at `7a7e132` ([draft PR #3](https://github.com/websprit/moonquic/pull/3)). Rebuild the host tools, web SDK and validation image together after a change.
+Start at the repository root in a clean checkout. Use a local OrbStack cluster with host access to Pod IPs, MoonBit, Docker, kubectl, Python 3, OpenSSL and Google Chrome. Set `CHROME_BIN` if Chrome is outside the default search path. The server uses the pinned [MoonQUIC fork](https://github.com/websprit/moonquic/commit/7a88fae53d953cf0b96d1c8f4a7c6ae1dd19a71a) at `7a88fae` ([draft PR #3](https://github.com/websprit/moonquic/pull/3)). Rebuild the host tools, web SDK and validation image together after a change.
 
 ```sh
 git submodule update --init --recursive
@@ -98,7 +98,7 @@ Compare the first four calls against `fixed`, and `priority` against `base`. Rep
 - `--camera-resolution` fixes the encoder at `720p` (default), `540p` or `360p`, with the same capture and track identity. `adaptive` starts at 720p. `adaptive-ramp` starts at 360p and one eighth of the target bitrate. Both can step between 720p, 540p, 360p and 270p at keyframe boundaries after sustained pressure or recovery. Check decoded sizes, video payload rate and live FPS together. In the meeting lobby, select Adaptive Single Layer under Video Quality. WebSocket fallback retains the gradual start and lacks the WebTransport backlog signal.
 - `--camera-pacing` uses pending local WebTransport bytes and recent write completions to space early captures behind an IDR. It can skip a raw capture before encoding. Local occupancy is only a pressure signal. The QUIC controller still handles network pacing.
 - `--measure-quality` compares sampled encoder inputs and timestamp-matched decoded video on a 320×180 luma grid. The tabs exchange references through an in-memory BroadcastChannel. PSNR uses pooled squared error and SSIM uses local blocks. Report aligned samples and references alongside scores. Missing frames, freezes, full-resolution detail and subjective quality need separate evidence.
-- `--quic-media-policy priority` lets the SFU rank new and retransmitted stream data together. Control and key rotation keep rank 0, followed by audio (−1), video keyframes (−2), other video (−3) and auxiliary events (−4). In eight scheduling turns, six prefer priority, one offers fresh streams round robin and one advances the oldest retry. Idle queues lend turns. Flow control, pacing and probes still apply. This changes downlink ordering only.
+- `--quic-media-policy priority` lets the SFU rank new and retransmitted stream data together. Control and key rotation keep rank 0, followed by audio (−1), requested camera repairs (−2), keyframes (−3), base video (−4), T1 (−5), higher layers (−6) and auxiliary events (−7). In eight scheduling turns, six prefer priority, one offers fresh streams round robin and one advances the oldest retry. Idle queues lend turns. Flow control, pacing and probes still apply. This changes downlink ordering only.
 
 ## Stage 3 · Retire obsolete deltas and test encrypted repair
 
@@ -118,7 +118,49 @@ The extra reset applies only to a completed single-object stream with an explici
 
 The SFU also handles a separate timeout. If it forwarded the prefix of the current independent base-layer keyframe and an explicit subscription deadline resets the group before the remaining fragments arrive, it requests the next group with `NEW_GROUP_REQUEST`. Requests across subscribers coalesce per publication, at most once per 500 ms. A newer group, a complete keyframe or a publisher without dynamic groups suppresses the request. This protection remains active with the optional MoonQUIC policy set to `off`.
 
-### Two-party SFrame repair experiment
+## Stage 4 · Recover a missing reference
+
+### Fetch one object on demand
+
+```sh
+media_trial ramp_no_fetch loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
+  --measure-quality --quic-media-policy priority
+media_trial fetch loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
+  --measure-quality --quic-media-policy priority --repair-ms 100
+media_trial cache loss1_rtt30 20261218 --camera-resolution adaptive-ramp --repair-ms 100 \
+  --repair-hold subscriber --media-trace "$OUT/cache.csv"
+media_trial origin loss1_rtt30 20261218 --camera-resolution adaptive-ramp --repair-ms 100 \
+  --repair-hold publisher --media-trace "$OUT/origin.csv"
+python3 scripts/bench_chrome_k8s.py --namespace "$NS" --image "$IMG" \
+  --quic-cc bbr --quic-media-policy priority --repair-fanout
+```
+
+The lobby’s `adaptive-repair` preset corresponds to `--camera-resolution adaptive-ramp --repair-ms 100`. Enable it on both ends with SFrame and WebTransport to exercise the publisher path. A receiver requests a missing delta only after two authenticated successors in the active group and a gap of 40–240 ms, as configured. Omit `--repair-ms` for ordinary adaptive recovery. The feature defaults to off.
+
+After normal FETCH authorization, the SFU checks its cache. On a miss it can combine requests from up to 32 subscribers for the same publisher, track and object with at least 400 ms remaining. A publisher retains up to 64 original ciphertexts of at most 16 KiB each for one second. It earns 10% of admitted video ciphertext bytes for replies, accumulating at most 32 KiB. This excludes SFU cache hits, protocol overhead and retransmissions. A receiver limits outstanding requests to eight and cancels after 500 ms. The minimum interval per track increases from 400 to at most 1,600 ms based on measured response times and timeouts. The SFU accepts at most 16 repair requests per second per receiving connection and keeps at most 16 unacknowledged reply streams there. Stopping one reply releases its queued payload independently of the other subscribers.
+
+`CHROME_NETEM_REPAIR` separates responses, authenticated recoveries, late copies and duplicates. Check `decoded_ms` and `draw_ms` at the same timestamp for visible recovery. Both injection modes delay the original P5 by 843 ms in each direction. The subscriber holds it after wire receipt. The publisher holds it before WebTransport submission. Check `CHROME_NETEM_FETCH_PATHS` with media tracing. The separate `--repair-fanout` test connects one publisher and three receivers directly over WebTransport, delaying the upstream reply stream by another 60 ms to exercise coalescing. It adds no random loss.
+
+Test `--repair-ms 100 --refresh-ms 200` separately for early next-group feedback on persistent gaps. Existing refresh timing remains the default. A publisher may coalesce repeated requests for the same target while encoding or just after admission. At 17/32 occupied slots it can temporarily lower the encoding target for a requested refresh to 70% for 250 ms with a 64 kbit/s floor. Encoded size can still vary.
+
+Use `python3 scripts/summarize_chrome_media.py --frames "$OUT"/frames*.csv` for frame traces in publication order. Use one call per file or a `call` column. The counts cover draws over 350 ms, how many had an available copy by 350 ms, repaired pictures decoded before original receipt and later pictures drawn in the same group before original receipt. Missing wire times never count as an advance. Overlapping windows count each later draw once.
+
+### Four-frame XOR and temporal scalability
+
+```sh
+media_trial xor loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
+  --measure-quality --quic-media-policy priority --camera-fec-pct 25 --camera-fec-window 4
+media_trial xor_p5 loss1_rtt30 20261218 --camera-resolution adaptive-ramp \
+  --camera-fec-pct 25 --camera-fec-window 4 --camera-fec-hold p5
+media_trial layers loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
+  --measure-quality --quic-media-policy priority --temporal-layers 3
+```
+
+`--camera-fec-window 4` selects `events-lc-fec-v2-w4-<pct>`. Starting at P2, protect four contiguous deltas in the same group under one key spanning up to 320 ms. Three originals and the equation recover one missing picture. The window slides on insufficient credit and starts again after a successful send. At 11/32 occupied slots the maximum parity frequency halves. At 17/32 it stops. Use `p5` to test this window. Run FETCH and XOR separately.
+
+`--temporal-layers 2` or `3` requires matching WebCodecs H.264 support on both peers. The SFU schedules using the LOC temporal ID. A receiver can skip a missing enhancement after 175 ms only when the dependency inside SFrame matches the submitted decoder chain. Check `CHROME_NETEM_TEMPORAL`, draw coverage, FPS and quality together. Both experiments are limited to the encrypted test pair and disabled in ordinary meetings.
+
+### Two-party SFrame keyframe and first-delta experiment (v1)
 
 ```sh
 media_trial fec_base loss5_rtt60_reord2 20261211 --measure-quality

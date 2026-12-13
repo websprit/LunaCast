@@ -113,7 +113,7 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 | `room` | `standup` | 房间 ID（`[A-Za-z0-9_-]{1,32}`） |
 | `uid` | `alice` | 参会者 UID / 昵称（`[A-Za-z0-9_-]{1,32}`，同房间不同窗口须使用不同 UID） |
 | `mode` | `auto` \| `wt` \| `ws` | 传输模式（`auto` 优先 WebTransport，失败自动降级 WSS QMUX-v1） |
-| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` \| `adaptive-ramp` | 视频清晰度与 Simulcast 档位。在 Video Quality 中选择 Adaptive Single Layer，可从 360p 低码率起步，并在关键帧处按发送压力调整分辨率。WebSocket 回退后仍会逐步升档，无法根据 WebTransport 的写入积压降档。 |
+| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` \| `adaptive-ramp` \| `adaptive-repair` | 视频清晰度与 Simulcast 档位。在 Video Quality 中选择 Adaptive Single Layer，可从 360p 低码率起步，并在关键帧处按发送压力调整分辨率。WebSocket 回退后仍会逐步升档，无法根据 WebTransport 的写入积压降档。 选择 `adaptive-repair` 可在 SFrame 加密的 WebTransport 会议中按需补取缺失的参考帧。建议发布端和订阅端都选此档。未启用加密或回退到 WebSocket 时沿用普通自适应恢复。 |
 | `codec` | `h264` \| `h265` | 视频编码器偏好（`h265` 探测硬件支持失败时自动回退 H.264） |
 | `rate` | `0`（或 `500000`） | 可选接收带宽上限（bps，`0` 表示不限） |
 | `wt` | `https://host:4433/moq` | 开发调试覆盖 WebTransport 地址（禁止将同源 `/api/token` 自动签发的 JWT 发往非可信外部主机） |

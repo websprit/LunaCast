@@ -7,6 +7,7 @@ from received, or add individual stage percentiles.
 """
 
 import argparse
+from collections import Counter
 import csv
 import gzip
 import math
@@ -64,20 +65,78 @@ def summarize(rows):
     return result
 
 
+def frame_counts(rows, threshold=350):
+    """Count visible progress in --frame-trace publication order, one call per file.
+
+    A later delta can draw while the original reference is still in transit.
+    Only count it once, even if two recovered references overlap. Missing
+    wire timestamps provide no lower bound on the original's arrival.
+    """
+    counts = Counter(dict(published=0, drawn=0, slow_draws=0, arrived_by_threshold=0,
+                          recovered=0, decoded_before_wire=0, drawn_before_wire=0,
+                          following_draws_before_wire=0))
+    windows = {}
+    for row in rows:
+        lane = row.get("call"), row["sender"]
+        published = float(row["publish_ms"])
+        if not math.isfinite(published) or row["keyframe"] not in ("0", "1"):
+            raise ValueError("Invalid frame publication")
+        last, intervals = windows.get(lane, (published, []))
+        if published < last:
+            raise ValueError("Expected one ordered frame trace per call")
+        if row["keyframe"] == "1":
+            intervals = []
+        windows[lane] = published, intervals
+        counts["published"] += 1
+        draw = elapsed(row, "publish", "draw")
+        received = elapsed(row, "publish", "received")
+        if draw is not None:
+            counts["drawn"] += 1
+            if draw > threshold:
+                counts["slow_draws"] += 1
+                if received is not None and received <= threshold:
+                    counts["arrived_by_threshold"] += 1
+            if any(start <= float(row["draw_ms"]) < end for start, end in intervals):
+                counts["following_draws_before_wire"] += 1
+        recovered = elapsed(row, "publish", "recovered")
+        if recovered is None:
+            continue
+        counts["recovered"] += 1
+        wire = elapsed(row, "publish", "wire")
+        decoded = elapsed(row, "publish", "decoded")
+        if wire is not None and decoded is not None and recovered <= decoded < wire:
+            counts["decoded_before_wire"] += 1
+            intervals.append((float(row["decoded_ms"]), float(row["wire_ms"])))
+            if draw is not None and decoded <= draw < wire:
+                counts["drawn_before_wire"] += 1
+    return counts
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("paths", type=Path, nargs="+")
     p.add_argument("--call", help="Filter a combined CSV on its call column")
+    p.add_argument("--frames", action="store_true",
+                   help="Count draws over 350 ms and recoveries before original receipt in --frame-trace files")
     args = p.parse_args()
     all_rows = []
+    frames = Counter()
     for path in args.paths:
         read = gzip.open if path.suffix == ".gz" else open
         with read(path, "rt", newline="", encoding="utf-8") as f:
-            all_rows.extend(
+            rows = (
                 r
                 for r in csv.DictReader(f)
                 if not args.call or r.get("call") == args.call
             )
+            if args.frames:
+                frames.update(frame_counts(rows))
+            else:
+                all_rows.extend(rows)
+    if args.frames and frames["published"]:
+        for key, value in frames.items():
+            print(key, value)
+        return
     if not all_rows:
         p.error("No matching media samples")
     print("type stage pairs median_ms p99_ms max_ms")

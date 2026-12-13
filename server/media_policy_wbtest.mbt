@@ -2,6 +2,7 @@
 fn scheduling_fixture(
   kind~ : @relay.TrackKind = Video,
   key~ : Bool = false,
+  temporal_id~ : Byte = b'\x00',
   event~ : Bool = false,
   replaced~ : Bool = true,
   timeout~ : UInt64 = 500UL,
@@ -14,6 +15,7 @@ fn scheduling_fixture(
     object_id=if key { 0UL } else { 1UL },
     is_keyframe=key,
     is_delta=kind == Video && !key,
+    temporal_id~,
     auxiliary_event=event,
     newer_keyframe=replaced,
     pub_priority=b'\x80',
@@ -31,7 +33,12 @@ test "QUIC media priority preserves control, audio and base picture precedence" 
   let idr = media_stream_priority(scheduling_fixture(key=true))
   let delta = media_stream_priority(scheduling_fixture())
   let event = media_stream_priority(scheduling_fixture(kind=Data, event=true))
-  assert_true(0 > audio && audio > idr && idr > delta && delta > event)
+  let t1 = media_stream_priority(scheduling_fixture(temporal_id=b'\x01'))
+  let t2 = media_stream_priority(scheduling_fixture(temporal_id=b'\x02'))
+  assert_true(
+    0 > audio && audio > repair_stream_priority && repair_stream_priority > idr,
+  )
+  assert_true(idr > delta && delta > t1 && t1 > t2 && t2 > event)
 }
 
 ///|

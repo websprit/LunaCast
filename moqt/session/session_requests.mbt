@@ -579,6 +579,10 @@ pub fn MoqtSession::on_stream_reset(
         let sub_info = match slot.lane {
           SubgroupData(r) =>
             Some((r.hdr.track_alias, r.hdr.group_id, r.effective_subgroup_id()))
+          FetchData(r) => {
+            self.emit(FetchReset(stream_id=sid, request_id=r.request_id, code~))
+            None
+          }
           _ => None
         }
         self.uni_remove(sid)

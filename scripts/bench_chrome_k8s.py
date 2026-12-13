@@ -93,6 +93,19 @@ def finish_group_trace(path, trace, netlog, kubectl, name, media_path=None, medi
     if trace:
         write_group_trace(path, trace, log)
     if media:
+        paths = {key: 0 for key in ("cache", "upstream", "join", "reply")}
+        wire_bytes = 0
+        for line in log.splitlines():
+            if re.fullmatch(r"LUNA_QUIC_CLOSE \d+ \d+ \d+", line):
+                print(line)
+            hit = re.fullmatch(r"LUNA_REPAIR \d+ [12] \d+ \d+ (cache|upstream|join|reply) \d+ (\d+)", line)
+            if hit:
+                stage, size = hit.groups()
+                paths[stage] += 1
+                if stage == "reply":
+                    wire_bytes += int(size)
+        if any(paths.values()):
+            print("CHROME_NETEM_FETCH_PATHS", json.dumps(dict(**paths, wire_bytes=wire_bytes)))
         write_media_trace(media_path, media, log, netlog)
     if problem:
         raise RuntimeError("Incomplete group trace. Preserved available events.") from problem
@@ -152,16 +165,44 @@ def main() -> int:
     parser.add_argument("--quic-media-policy", choices=("off", "priority", "expire", "both"), default="off",
                         help="Experimental MoonQUIC SFU scheduling and retirement policy")
     parser.add_argument("--camera-fec-pct", type=int, default=0,
-                        help="Encrypted keyframe/first-delta parity budget in percent of video bytes (0-25)")
-    parser.add_argument("--camera-fec-hold", choices=("key", "delta"),
+                        help="Encrypted parity budget in percent of video bytes (0-25)")
+    parser.add_argument("--camera-fec-window", type=int, choices=(0, 4), default=0,
+                        help="Use a four-delta sliding XOR window in place of IDR/first-delta parity")
+    parser.add_argument("--camera-fec-hold", choices=("key", "delta", "p5"),
                         help="Test-only erasure injection before authentication, requires --camera-fec-pct")
+    parser.add_argument("--repair-ms", type=int, default=0,
+                        help="Fetch an active missing delta after 40-240 ms with two successors (0 disables)")
+    parser.add_argument("--refresh-ms", type=int, default=0,
+                        help="Escalate unresolved gaps to a targeted keyframe request (0 disables)")
+    parser.add_argument("--repair-hold", choices=("subscriber", "publisher"),
+                        help="Delay P5 for 843 ms at receiver or before WT send to test cache hit/miss")
+    parser.add_argument("--temporal-layers", type=int, default=1, choices=(1, 2, 3),
+                        help="H.264 temporal layers for the encrypted netem pair")
+    parser.add_argument("--repair-fanout", action="store_true",
+                        help="Run the direct one-publisher, three-subscriber shared FETCH test")
     args = parser.parse_args()
+    if args.repair_fanout and any((args.profile, args.trace_quic, args.handshake_batches, args.require_output,
+                                   args.media_trace, args.group_trace, args.frame_trace, args.measure_quality,
+                                   args.camera_fec_pct, args.temporal_layers > 1, args.repair_ms, args.camera_pacing,
+                                   args.camera_resolution != "720p", args.video_delivery_ms != 500,
+                                   args.netem_seed != parser.get_default("netem_seed"),
+                                   args.sample_seconds != parser.get_default("sample_seconds"))):
+        parser.error("--repair-fanout uses a separate direct call. Omit two-party netem options")
     if args.quic_media_policy != "off" and args.quic_engine != "moonquic":
         parser.error("--quic-media-policy requires moonquic")
     if not 0 <= args.video_delivery_ms <= 60_000:
         parser.error("--video-delivery-ms must be 0-60000")
     if not 0 <= args.camera_fec_pct <= 25 or args.camera_fec_hold and not args.camera_fec_pct:
         parser.error("--camera-fec-pct must be 0-25 and positive for an erasure injection")
+    if (args.camera_fec_window and not args.camera_fec_pct or args.camera_fec_hold and
+            bool(args.camera_fec_window) != (args.camera_fec_hold == "p5")):
+        parser.error("Window FEC requires a positive budget and only supports p5 injection")
+    if args.repair_ms and not 40 <= args.repair_ms <= 240:
+        parser.error("--repair-ms must be 0 or 40-240")
+    if args.refresh_ms and not (0 < args.repair_ms < args.refresh_ms <= 320):
+        parser.error("--refresh-ms requires an earlier positive --repair-ms and must be <=320")
+    if args.repair_hold and not args.repair_ms or args.repair_ms and args.camera_fec_pct:
+        parser.error("Use --repair-ms for repair injection. Run FETCH and FEC separately")
     if args.trace_quic and not (args.group_trace or args.media_trace):
         parser.error("--trace-quic requires --group-trace or --media-trace")
     paths = set()
@@ -269,7 +310,7 @@ def main() -> int:
                 "env": list(auth.values()) + (
                     [{"name": "LUNACAST_TRACE_GROUP_UPDATES", "value": "1"}] if args.group_trace else []
                 ) + (
-                    [{"name": "LUNACAST_TRACE_MEDIA", "value": "1"}] if args.media_trace else []
+                    [{"name": "LUNACAST_TRACE_MEDIA", "value": "1"}] if args.media_trace or args.repair_fanout else []
                 ) + [{"name": "LUNACAST_QUIC_MEDIA_POLICY", "value": args.quic_media_policy}],
                 "readinessProbe": {"httpGet": {"path": "/readyz", "port": 8080}, "periodSeconds": 1},
                 "volumeMounts": [{"name": "tls", "mountPath": "/tls", "readOnly": True}],
@@ -312,6 +353,16 @@ def main() -> int:
         ).strip()
         if not ip:
             raise RuntimeError("SFU Pod did not receive an IP address")
+        if args.repair_fanout:
+            from chrome_repair_fanout import verify_repair_log
+            os.environ.update(LUNACAST_E2E_SFU_IP=ip, LUNACAST_E2E_WEB_PORT=str(port),
+                              LUNACAST_E2E_WSS_PORT="8443", CHROME_BIN=chrome)
+            result = {}
+            status = meeting.main(signing_seed=seed, repair_fanout=result)
+            if status == 0:
+                verify_repair_log(result, subprocess.check_output(
+                    [*kubectl, "logs", f"pod/{name}", "-c", "chrome-sfu"], text=True, timeout=10))
+            return status
         # wt_echo serves a fixed loopback URL. Forward its UDP traffic without
         # impairment, and tunnel TCP for the echo page, admin APIs and WS QMUX.
         with ExitStack() as forwards:
@@ -348,6 +399,8 @@ def main() -> int:
             "server_quic_cc": effective_cc, "camera_resolution": args.camera_resolution,
             "camera_pacing": args.camera_pacing, "media_policy": args.quic_media_policy,
             "measure_quality": args.measure_quality, "fec_pct": args.camera_fec_pct,
+            "fec_window": args.camera_fec_window, "repair_ms": args.repair_ms,
+            "repair_hold": args.repair_hold, "refresh_ms": args.refresh_ms, "temporal_layers": args.temporal_layers,
             "fec_hold": args.camera_fec_hold, "video_delivery_ms": args.video_delivery_ms, **netem,
         }))
         group_trace = {} if args.group_trace else None
@@ -361,6 +414,9 @@ def main() -> int:
                                 media_trace=media_trace, camera_resolution=args.camera_resolution,
                                 camera_pacing=args.camera_pacing, measure_quality=args.measure_quality,
                                 fec_pct=args.camera_fec_pct, fec_hold=args.camera_fec_hold,
+                                fec_window=args.camera_fec_window, repair_ms=args.repair_ms,
+                                repair_hold=args.repair_hold, refresh_ms=args.refresh_ms,
+                                temporal_layers=args.temporal_layers,
                                 video_delivery_ms=args.video_delivery_ms)
         finally:
             if group_trace or media_trace:

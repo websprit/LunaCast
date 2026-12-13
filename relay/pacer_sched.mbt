@@ -58,6 +58,7 @@ fn PeerPacer::get_or_create_stream(
     prev_sent_oid: 0UL,
     prev_keyframe: false,
     prev_delta: false,
+    prev_temporal_id: b'\x00',
     prev_priority: route.pub_priority,
     prev_arrival_ms: 0UL,
     prev_last_piece: false,
@@ -821,6 +822,11 @@ pub fn PeerPacer::poll_next(self : PeerPacer, now_ms : UInt64) -> PacerOp {
     if item.is_first_piece {
       let video = st.kind == Video && item.status == @wire.obj_status_normal
       st.prev_keyframe = video && item_is_base_kf
+      st.prev_temporal_id = if video && item.meta.has_video_marking() {
+        item.meta.temporal_id()
+      } else {
+        b'\x00'
+      }
       st.prev_delta = video &&
         item.payload_len > 0 &&
         item.meta.has_video_marking() &&

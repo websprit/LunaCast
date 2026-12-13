@@ -199,6 +199,7 @@ pub struct WorkerRuntime {
   priv switcher_watch_by_name : Map[Bytes, Array[ActivePeerConn]]
   priv switcher_peer_keys : Map[@relay.PeerId, Array[Bytes]]
   priv switcher_tid_cache : Map[@relay.TrackId, Array[ActivePeerConn]?]
+  priv temporal_rates : Map[@relay.TrackId, TemporalRate]
   priv audio_speaker_tid_cache : Map[
     @relay.TrackId,
     (@sfu.ActiveSpeakerObserver, String)?,
@@ -325,6 +326,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     switcher_watch_by_name: Map([]),
     switcher_peer_keys: Map([]),
     switcher_tid_cache: Map([]),
+    temporal_rates: Map([]),
     audio_speaker_tid_cache: Map([]),
     parsed_room_catalogs: Map([]),
     next_sfu_tick_ms: 0UL,

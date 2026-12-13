@@ -12,13 +12,18 @@ let rank_media : Bool = media_policy == "priority" || media_policy == "both"
 let expire_media : Bool = media_policy == "expire" || media_policy == "both"
 
 ///|
+let repair_stream_priority : Int32 = -2
+
+///|
 /// Keep reliable request and control streams at their default rank (0).
 fn media_stream_priority(info : @relay.PeerStreamInfo) -> Int32 {
   match info {
     Media(kind=Audio, ..) => -1
-    Media(kind=Video, is_keyframe=true, ..) => -2
-    Media(kind=Video, ..) => -3
-    Media(kind=Data, auxiliary_event=true, ..) => -4
+    Media(kind=Video, is_keyframe=true, ..) => -3
+    Media(kind=Video, temporal_id=b'\x00', ..) => -4
+    Media(kind=Video, temporal_id=b'\x01', ..) => -5
+    Media(kind=Video, ..) => -6
+    Media(kind=Data, auxiliary_event=true, ..) => -7
     _ => 0
   }
 }

@@ -11,7 +11,32 @@ from unittest.mock import patch
 
 from chrome_media_trace import write_media_trace
 from bench_chrome_k8s import main
-from summarize_chrome_media import durations, summarize
+from summarize_chrome_media import durations, frame_counts, summarize
+
+
+class FrameCountTests(unittest.TestCase):
+    def test_recovered_reference_and_later_draws_stay_in_one_chain(self):
+        def row(at, key="0", sender="sender1", **times):
+            return dict(sender=sender, publish_ms=str(at), keyframe=key,
+                        **{k + "_ms": str(v) for k, v in times.items()})
+
+        counts = frame_counts([
+            row(0, recovered=300, wire=800, decoded=301),
+            row(10, recovered=310, wire=720, decoded=311, draw=312),
+            row(20, received=350, draw=380),
+            row(30, sender="sender2", received=400, draw=401),
+            row(40, key="1", draw=420),
+            row(50, recovered=430, decoded=431, draw=432),
+            row(60, recovered=460, decoded=461, wire=100, draw=462),
+        ])
+        self.assertEqual(counts, dict(published=7, drawn=6, slow_draws=5,
+                         arrived_by_threshold=1, recovered=4, decoded_before_wire=2,
+                         drawn_before_wire=1, following_draws_before_wire=2))
+
+    def test_never_join_unsorted_calls(self):
+        frame = dict(sender="sender1", keyframe="0", publish_ms="3")
+        with self.assertRaisesRegex(ValueError, "ordered"):
+            frame_counts([frame, dict(frame, publish_ms="2")])
 
 
 class MediaTraceTests(unittest.TestCase):

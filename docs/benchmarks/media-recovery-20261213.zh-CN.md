@@ -1,6 +1,6 @@
 # 本地 Kubernetes 与 Chrome 媒体恢复实测 · 2026-12-13
 
-[English](./media-recovery-20261213.md) · [Chrome 逐轮数据](./media-chrome-20261213.csv) · [逐帧事件](./media-events-20261213.csv.gz) · [原生矩阵](./media-quic-20261213.zh-CN.md) · [复现步骤](../media-recovery.zh-CN.md)
+[English](./media-recovery-20261213.md) · [Chrome 逐轮数据](./media-chrome-20261213.csv) · [逐帧事件](./media-events-20261213.csv.gz) · [原生矩阵](./media-quic-20261213.zh-CN.md) · [复现步骤](../media-recovery.zh-CN.md) · [后续参考帧恢复对照](./reference-recovery-20261213.zh-CN.md)
 
 **20% 丢包下，最终版 Adaptive Single Layer 的十分钟通话通过 9/10 轮。** 每轮取双向较差值后，绘制 P99 的中位数为 359.85 毫秒，绘制匹配率中位数为 96.85%，最长画面间隔为 1010.4 毫秒。10 轮匹配率均达到 96%，但没有一轮的 P99 达到 350 毫秒以内。
 

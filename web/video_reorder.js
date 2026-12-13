@@ -7,7 +7,7 @@ const MAX_BYTES = 512 * 1024;
 // The SDK stops displaying deltas after 120 ms of lateness. A decoder
 // may still need one to produce the next on-time frame in the same GOP.
 const DISPLAY_LIMIT_US = 120_000;
-const REFERENCE_LIMIT_US = 480_000;
+export const REFERENCE_LIMIT_US = 480_000;
 const REPAIR_WAIT_MS = 320;
 const REPAIR_FRAMES = 12;
 const MAX_REPAIR_WAIT_MS = 460;
@@ -56,9 +56,11 @@ function lateUs(ev, now = performance.now()) {
 }
 
 export class VideoFrameOrder {
-  constructor(submit, requestKeyframe) {
+  constructor(submit, requestKeyframe, recovery = null) {
     this.submit = submit;
     this.requestKeyframe = requestKeyframe;
+    this.recovery = recovery;
+    this.gap = null;
     // An active group and the next IDR's deltas share the same two caps.
     this.pending = new Set();
     this.transit = [];
@@ -78,6 +80,7 @@ export class VideoFrameOrder {
   }
 
   interrupt() {
+    this.clearGap();
     for (const entry of this.pending) this.remove(entry);
     this.next = null;
     this.transit.length = 0;
@@ -106,6 +109,7 @@ export class VideoFrameOrder {
       }
     }
     if (active) {
+      this.clearGap();
       this.next = null;
       if (ev.objectId > this.lastObjectId) this.lastObjectId = ev.objectId;
     }
@@ -124,7 +128,7 @@ export class VideoFrameOrder {
         this.armTimer(entry, ACTIVE_REPAIR_LIMIT_MS);
         if (this.refreshAfter !== Infinity) {
           this.refreshAfter = Infinity;
-          this.requestKeyframe(entry.ev);
+          this.requestRefresh(entry.ev);
         }
         return;
       }
@@ -167,12 +171,17 @@ export class VideoFrameOrder {
     const lead = scheduled ? Math.max(0, Number(ev.schedule.presentAtUs) / 1000 - now) : 0;
     const referenceMs = (REFERENCE_LIMIT_US - late) / 1000;
     const budget = Math.min(REPAIR_WAIT_MS + lead, MAX_REPAIR_WAIT_MS, referenceMs);
-    // Only the current authenticated GOP has a usable decoder reference.
-    // Let its repair race the refresh without changing display eligibility.
+    // A P1 can arrive well before its IDR. In repair mode retain early
+    // authenticated deltas through the same bounded reference window.
+    // Signal the gap at the original budget and never extend display.
     const activeMs = scheduled ? Math.min(ACTIVE_REPAIR_LIMIT_MS, referenceMs + lead) : budget;
-    const retainMs = active ? activeMs : budget;
+    const retainMs = active || (scheduled && this.recovery?.().repair) ? activeMs : budget;
+    // At startup no visible picture has armed feedback yet. Let the
+    // earliest timer request one IDR while its deltas remain usable.
+    if (!this.current && !this.pending.size && retainMs > budget) this.refreshAfter = now + budget;
     const entry = {
       ev: {...ev, payload: ev.payload.slice()},
+      since: now,
       timer: null,
       deadline: now + retainMs,
       activeDeadline: now + activeMs,
@@ -183,11 +192,88 @@ export class VideoFrameOrder {
     if (scheduled) this.checkRefresh();
   }
 
+  clearGap() {
+    if (this.gap) clearTimeout(this.gap.timer);
+    this.gap = null;
+  }
+
+  requestRefresh(ev) {
+    if (this.recovery?.().repair && this.current && sameGroup(ev, this.current) &&
+        this.next !== null && this.scheduled(ev) && ev.groupId < 0xffffffffffffffffn) {
+      this.requestKeyframe(ev, ev.groupId + 1n);
+    } else {
+      this.requestKeyframe(ev);
+    }
+  }
+
+  // An IDR for a future group can outrun a pending repair. Re-read the
+  // active chain at each deadline. Never carry the payload into a timer.
+  checkGap() {
+    if (!this.recovery || !this.current || this.next == null) return;
+    const {repair, temporal} = this.recovery();
+    if (!repair && !temporal) return;
+    const now = performance.now();
+    let first = null, count = 0, since = now, bypass = null;
+    for (const {ev, since: at, deadline} of this.pending) {
+      if (!sameGroup(ev, this.current) || ev.objectId <= this.next ||
+          !this.scheduled(ev) || deadline <= now) continue;
+      if (!first || ev.objectId < first.objectId) first = ev;
+      since = Math.min(since, at);
+      count++;
+      if (temporal && ev.previous != null && ev.previous === this.references?.[ev.temporalId] &&
+          ev.temporalId < temporal.layers - 1 && (!bypass || ev.objectId < bypass.objectId)) bypass = ev;
+    }
+    if (!first || (!bypass && (!repair || count < 2))) return;
+    const gap = this.gap ??= {start: Math.max(since, this.advancedAt), requested: false, refreshed: false};
+    clearTimeout(gap.timer);
+    const age = now - gap.start;
+    let wait = Infinity;
+    if (bypass) {
+      // A lower layer is usable independently only when the authenticated
+      // dependency points at the last submitted picture of its decoding
+      // target. Don't restart the full wait after an intentional SFU cut.
+      const remaining = temporal.waitMs - (now - since);
+      if (remaining <= 0) {
+        temporal.stats.skipped += Number(bypass.objectId - this.next);
+        for (const entry of this.pending) {
+          if (sameGroup(entry.ev, bypass) && entry.ev.objectId <= bypass.objectId) this.remove(entry);
+        }
+        this.next = bypass.objectId;
+        this.push(bypass);
+        return;
+      }
+      wait = remaining;
+    }
+    if (repair && count >= 2 && !bypass) {
+      if (!gap.requested) {
+        const delay = gap.retryAt ?? repair.delayMs;
+        if (age >= delay) {
+          gap.requested = true;
+          const retry = repair.request(first, this.next, this.lastTimestampUs);
+          if (retry > 0 && !gap.retryAt && age + retry < REPAIR_WAIT_MS) {
+            gap.requested = false;
+            gap.retryAt = age + retry;
+            wait = Math.min(wait, retry);
+          }
+        } else wait = Math.min(wait, delay - age);
+      }
+      if (repair.refreshMs && !gap.refreshed && this.refreshAfter !== Infinity) {
+        if (age >= repair.refreshMs) {
+          gap.refreshed = true;
+          repair.stats.earlyRefresh++;
+          this.requestRefresh(first);
+        } else wait = Math.min(wait, repair.refreshMs - age);
+      }
+    }
+    if (Number.isFinite(wait)) gap.timer = setTimeout(() => this.checkGap(), Math.ceil(wait));
+  }
+
   // A burst of deltas can be followed by silence. Once two authenticated
   // frames confirm the gap, do not depend on a third arrival for feedback.
   // Recheck the live queue and latest visible submission when the timer
   // fires. Never retain a frame in the timer or extend its repair budget.
   checkRefresh() {
+    this.checkGap();
     if (!this.current || this.pending.size < 2 || this.refreshAfter === Infinity) return;
     let candidate = null;
     for (const {ev} of this.pending) {
@@ -196,7 +282,7 @@ export class VideoFrameOrder {
         const remaining = this.refreshAfter - performance.now();
         if (remaining <= 0) {
           this.refreshAfter = Infinity;
-          this.requestKeyframe(ev);
+          this.requestRefresh(ev);
         } else if (this.refreshTimer === null) {
           this.refreshTimer = setTimeout(() => {
             this.refreshTimer = null;
@@ -250,6 +336,14 @@ export class VideoFrameOrder {
 
   emit(ev) {
     const now = performance.now();
+    this.clearGap();
+    this.advancedAt = now;
+    this.lastTimestampUs = ev.timestampUs;
+    if (ev.isKeyframe) this.references = null;
+    if (ev.temporalId != null) {
+      this.references ??= [];
+      for (let i = ev.temporalId; i < 3; ++i) this.references[i] = ev.objectId;
+    }
     const hidden = ev.schedule?.kind === "DropLate" ||
       lateUs(ev, now) > DISPLAY_LIMIT_US || this.superseded(ev, now);
     // A decoder-only delta cannot end a visible freeze. Give the new
@@ -294,10 +388,10 @@ export class VideoFrameOrder {
           this.remove(entry);
         } else if (ev.groupId === entry.ev.groupId) {
           if (entry.ev.objectId > this.lastObjectId) this.lastObjectId = entry.ev.objectId;
-          // The IDR arrived. Any remaining gap is now in the active GOP.
-          if (!cur || !sameGroup(ev, cur)) {
-            const repairing = this.scheduled(entry.ev) || performance.now() < this.repairUntil;
-            this.armTimer(entry, repairing ? MAX_REPAIR_WAIT_MS : GAP_WAIT_MS);
+          // Scheduled frames already have an absolute timer, including
+          // any feedback before expiry. Only shorten an ordinary IDR wait.
+          if (!this.scheduled(entry.ev) && (!cur || !sameGroup(ev, cur))) {
+            this.armTimer(entry, performance.now() < this.repairUntil ? MAX_REPAIR_WAIT_MS : GAP_WAIT_MS);
           }
         }
       }
@@ -356,6 +450,6 @@ export class VideoFrameOrder {
       }
       if (this.next === next) break;
     }
-    if (this.pending.size >= 2) this.checkRefresh();
+    if (this.pending.size) this.checkRefresh();
   }
 }

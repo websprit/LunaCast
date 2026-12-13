@@ -461,7 +461,7 @@ pub fn lunacast_client_publish_loc_frame(
 /// Plan A TX Zero-Copy Header Encoder: encodes ONLY ~22B MOQT Subgroup + LOC-05 header into `out_buf`.
 /// `flags`: bit 0 = is_keyframe, bit 1 = end_of_group, bit 2 = has_audio_level,
 ///          bit 3 = include_subgroup_header, bit 4 = has_prev_object_id,
-///          bit 5 (0x20) = omit_video_marking.
+///          bit 5 = omit_video_marking, bits 6..8 = temporal_id, bit 9 = reference_frame.
 #export_name("lunacast_client_encode_loc_header")
 pub fn lunacast_client_encode_loc_header(
   handle : Int32,
@@ -520,6 +520,8 @@ pub fn lunacast_client_encode_loc_header(
         priority=prio,
         end_of_group~,
         include_subgroup_header~,
+        temporal_id=((flags >> 6) & 7).to_byte(),
+        reference_frame=(flags & 512) != 0,
       ),
     ) catch {
       _ => None
@@ -758,8 +760,14 @@ pub fn lunacast_client_poll_events(handle : Int32) -> Int32 {
         write_u32_le(buf, reason.length())
         buf.write_bytesview(reason[:])
       }
-      PublisherUpdateRequested(stream_id~, paused~, request_keyframe~) => {
-        buf.write_byte(b'\x09')
+      PublisherUpdateRequested(
+        stream_id~,
+        paused~,
+        request_keyframe~,
+        requested_group~,
+      ) => {
+        // Preserve tag 9 and its original width for untargeted updates.
+        buf.write_byte(if requested_group == 0UL { b'\x09' } else { b'\x0C' })
         write_u64_le(buf, stream_id)
         let p_code : Byte = match paused {
           None => b'\xFF'
@@ -768,6 +776,38 @@ pub fn lunacast_client_poll_events(handle : Int32) -> Int32 {
         }
         buf.write_byte(p_code)
         buf.write_byte(if request_keyframe { b'\x01' } else { b'\x00' })
+        if requested_group != 0UL {
+          write_u64_le(buf, requested_group)
+        }
+      }
+      RepairRequested(stream_id~, track~, group_id~, object_id~) => {
+        buf.write_byte(b'\x0D')
+        write_u64_le(buf, stream_id)
+        encode_track_name_le(buf, track)
+        write_u64_le(buf, group_id)
+        write_u64_le(buf, object_id)
+      }
+      RepairFrame(
+        stream_id~,
+        track~,
+        group_id~,
+        object_id~,
+        timestamp_us~,
+        payload~,
+      ) => {
+        buf.write_byte(b'\x0E')
+        write_u64_le(buf, stream_id)
+        encode_track_name_le(buf, track)
+        write_u64_le(buf, group_id)
+        write_u64_le(buf, object_id)
+        write_u64_le(buf, timestamp_us.reinterpret_as_uint64())
+        // Other publishers can deliver audio between a gap and its
+        // repair. Sample only this publisher's clock without updating it.
+        let key = format_track_ns_string(track.track_ns)
+        let playhead = cli.playheads.get(key).unwrap_or(cli.default_playhead)
+        write_u64_le(buf, playhead.clock_offset_us().reinterpret_as_uint64())
+        write_u32_le(buf, payload.length())
+        buf.write_bytesview(payload[:])
       }
       CatalogUpdated(tracks) => {
         let jarr : Array[@json.Json] = Array(capacity=tracks.length())

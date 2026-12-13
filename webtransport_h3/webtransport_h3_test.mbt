@@ -128,6 +128,42 @@ test "draft-17 webtransport-h3, SETTINGS gating, passthrough, datagram, and CLOS
   srv.on_stream_data(1UL, b"srv-bidi-ack", true)
   assert_eq(srv.take_events().length(), 1)
   ignore(srv.take_actions())
+  assert_false(srv.release_bidi_stream(0UL))
+  assert_false(srv.release_bidi_stream(2UL))
+  assert_true(srv.release_bidi_stream(4UL))
+  assert_false(srv.release_bidi_stream(4UL))
+  assert_true(srv.release_bidi_stream(1UL))
+  // A cancelled response must not be mistaken for another request.
+  assert_true(srv.register_server_bidi_stream(0UL, 5UL))
+  assert_true(srv.release_bidi_stream(5UL))
+  srv.on_stream_data(5UL, b"late", true)
+  assert_eq(srv.take_events().length(), 0)
+  assert_eq(srv.take_actions(), [@webtransport_h3.WtAction::ReleaseStream(5UL)])
+  // Exercise the fast-slot wraparound of long-lived repair sessions.
+  for n in 2..<1026 {
+    let sid = n.to_uint64() * 4UL + 1UL
+    let client_sid = sid + 3UL
+    srv.on_stream_data(client_sid, bidi_pkt, true)
+    assert_true(
+      srv
+      .take_events()
+      .contains(
+        @webtransport_h3.WtEvent::ClientBidiData(
+          0UL,
+          client_sid,
+          b"ping"[:],
+          true,
+        ),
+      ),
+    )
+    assert_true(srv.release_bidi_stream(client_sid))
+    assert_false(srv.release_bidi_stream(client_sid))
+    assert_true(srv.register_server_bidi_stream(0UL, sid))
+    srv.on_stream_data(sid, b"ok", true)
+    assert_eq(srv.take_events().length(), 1)
+    assert_true(srv.release_bidi_stream(sid))
+    assert_false(srv.release_bidi_stream(sid))
+  }
 
   // 4. Datagram delivery & 62-bit varint overflow rejection
   let raw_dg = @webtransport_h3.encode_datagram(0UL, b"live-audio-frame"[:])
@@ -162,6 +198,11 @@ test "draft-17 webtransport-h3, SETTINGS gating, passthrough, datagram, and CLOS
     @webtransport_h3.WtEvent::SessionClosed(0UL, 42U, "bye"),
   )
   let close_acts = srv.take_actions()
+  for sid in [1UL, 4UL, 5UL] {
+    assert_false(
+      close_acts.contains(@webtransport_h3.WtAction::ReleaseStream(sid)),
+    )
+  }
   assert_true(
     close_acts.contains(@webtransport_h3.WtAction::WriteStream(0UL, b"", true)),
   )

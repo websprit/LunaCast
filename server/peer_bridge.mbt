@@ -100,6 +100,9 @@ priv struct ActivePeerConn {
   upstream_pulls : Array[UpstreamPull]
   /// Active upstream `FETCH` proxies forwarding objects on local `CacheMiss` (§3.2.3).
   upstream_fetches : Array[UpstreamFetchProxy]
+  repair_requests : Array[UInt64]
+  repair_replies : Array[UInt64]
+  stopped_bidi : Array[UInt64]
   /// Bounded list of downstream `SUBSCRIBE` requests waiting under `RENDEZVOUS_TIMEOUT` (§9.19.6)
   /// or asynchronous L2/L3 cascade pull setup.
   pending_rendezvous : Array[PendingRendezvous]
@@ -156,13 +159,16 @@ fn ActivePeerConn::new(
       implementation=b"lunacast/0.2.0",
     ),
     ctrl_sid: None,
-    bidi_alloc: @driver.ServerBidiAlloc::new(initial_max_streams=64UL),
+    bidi_alloc: @driver.ServerBidiAlloc::new(initial_max_streams=0UL),
     out_uni: [],
     delivery_revision: 0UL,
     media_trace: None,
     req_streams: [],
     upstream_pulls: [],
     upstream_fetches: [],
+    repair_requests: [],
+    repair_replies: [],
+    stopped_bidi: [],
     pending_rendezvous: [],
     published_prefixes: [],
     published_tracks: [],
@@ -228,6 +234,9 @@ fn ActivePeerConn::open_app_bidi_stream(
   self : ActivePeerConn,
   sess : @driver.QuicPeer,
 ) -> UInt64? {
+  // Stream credit is cumulative, not a lifetime cap of 64 requests.
+  // Only the peer's transport parameters / MAX_STREAMS can raise it.
+  self.bidi_alloc.update_max_streams(sess.max_server_bidi())
   if self.is_wt {
     guard self.wt is Some(wt_srv) && self.wt_session_id is Some(wt_sid) else {
       return None
@@ -239,7 +248,7 @@ fn ActivePeerConn::open_app_bidi_stream(
       return None
     }
     guard self.bidi_alloc.try_open_bidi() is Some(qsid) else { return None }
-    ignore(wt_srv.register_server_bidi_stream(wt_sid, qsid))
+    guard wt_srv.register_server_bidi_stream(wt_sid, qsid) else { return None }
     sess.write(qsid, hdr, fin=false)
     return Some(qsid)
   }
@@ -330,7 +339,12 @@ fn ActivePeerConn::flush_moqt(
         }
         sess.stop(sid, wire_code)
       }
-      @session.ReleaseStream(sid) => self.queue_release(sess, sid, now_us)
+      @session.ReleaseStream(sid) => {
+        if (sid & 2UL) == 0UL && self.wt is Some(wt_srv) {
+          ignore(wt_srv.release_bidi_stream(sid))
+        }
+        self.queue_release(sess, sid, now_us)
+      }
       @session.CloseSession(code, reason) => {
         if self.is_wt &&
           self.wt is Some(wt_srv) &&
@@ -825,35 +839,8 @@ fn ActivePeerConn::on_quic_session_wake(
         } else {
           self.moqt.on_stream_reset(sid, code~)
         }
-      @driver.PeerEvent::Stopped(sid, code) => {
-        // STOP_SENDING cancels only this subgroup. Drop its pacer mapping
-        // before another object can be written to a shut-down stream.
-        for i, slot in self.out_uni {
-          if slot.quic_sid == sid {
-            ignore(self.out_uni.remove(i))
-            if self.media_trace is Some(trace) {
-              trace.finish(sid, true)
-            }
-            relay.on_peer_stream_evicted(self.peer_id, slot.pacer_sid)
-            sess.reset(sid, code)
-            break
-          }
-        }
-        if !self.is_wt {
-          self.moqt.on_stop_sending(sid)
-        } else if sid == 3UL || sid == 7UL || sid == 11UL {
-          // RFC 9114 §6.2.1: STOP_SENDING on server-initiated HTTP/3 critical uni streams (3/7/11).
-          sess.close(
-            @webtransport_h3.h3_closed_critical_stream,
-            b"peer stopped HTTP/3 critical stream",
-            now_us,
-            application=true,
-          )
-          self.closed = true
-        } else if self.wt_session_id is Some(wsid) && sid != wsid {
-          self.moqt.on_stop_sending(sid)
-        }
-      }
+      @driver.PeerEvent::Stopped(sid, code) =>
+        self.on_peer_stopped(sess, relay, sid, code, now_us)
       @driver.PeerEvent::Datagram(dg) =>
         if self.is_wt {
           if self.wt is Some(wt_srv) {
@@ -862,7 +849,14 @@ fn ActivePeerConn::on_quic_session_wake(
         } else {
           self.moqt.on_datagram(dg[:], ingest_chunk)
         }
-      @driver.PeerEvent::Closed(_) => self.closed = true
+      @driver.PeerEvent::Closed(code) => {
+        if media_trace_enabled {
+          println(
+            "LUNA_QUIC_CLOSE \{@env.now()} \{self.peer_id.index()} \{code}",
+          )
+        }
+        self.closed = true
+      }
     }
   }
   for item in self.deferred_bidi {

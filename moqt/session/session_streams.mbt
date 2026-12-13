@@ -633,3 +633,24 @@ fn MoqtSession::take_fetch_target(self : MoqtSession, rid : UInt64) -> Bool? {
     None => self.late_fetch_targets.remove_and_get(rid)
   }
 }
+
+///|
+/// Abandon the data side of a FETCH by Request ID. Its bidirectional
+/// request may already have closed successfully, or a FETCH_HEADER may
+/// have arrived without any object bytes. Do not stop unrelated streams.
+pub fn MoqtSession::stop_fetch_data(self : MoqtSession, rid : UInt64) -> Bool {
+  if self.take_fetch_target(rid) is Some(_) {
+    return true
+  }
+  for slot in self.fast_uni {
+    if slot is Some(s) && s.lane is FetchData(r) && r.request_id == rid {
+      return self.stop_data_stream(s.sid)
+    }
+  }
+  for sid, s in self.overflow_uni {
+    if s.lane is FetchData(r) && r.request_id == rid {
+      return self.stop_data_stream(sid)
+    }
+  }
+  false
+}

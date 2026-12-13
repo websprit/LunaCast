@@ -24,6 +24,7 @@ priv struct UpstreamFetchProxy {
   mut responded : Bool
   mut down_uni_sid : UInt64?
   mut fetch_eof : Bool
+  repair : RepairBatch?
   pending_wire : Buffer
   writer : @wire.FetchWriter
   /// Partial object reassembly buffer when an upstream Fetch object spans multiple QUIC chunks.
@@ -101,6 +102,22 @@ fn fail_upstream_fetch(
   find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   details~ : Array[@wire.KeyValuePair] = [],
 ) -> Unit {
+  if fp.repair is Some(batch) {
+    // Publisher details are private. A REDIRECT without its mandatory
+    // detail would be malformed and tear down every subscriber session.
+    let code = if error_code == @wire.req_err_redirect {
+      @wire.req_err_internal_error
+    } else {
+      error_code
+    }
+    for w in batch.waiters {
+      if find_conn_by_peer(w.peer) is Some((down, sess)) && !down.closed {
+        ignore(down.moqt.respond_error(w.sid, code))
+        down.flush_moqt(sess, now_us)
+      }
+    }
+    return
+  }
   if find_conn_by_peer(fp.down_peer) is Some((d_conn, d_sess)) {
     if !fp.responded {
       ignore(
@@ -132,7 +149,23 @@ fn open_upstream_fetch_proxy(
   up_sess : @driver.QuicPeer,
   now_us : Int64,
   now_ms : UInt64,
+  repair : VideoRepair?,
 ) -> Bool {
+  guard !up_conn.closed else { return false }
+  let batch = if repair is Some(target) {
+    guard target.publisher == up_conn.peer_id else { return false }
+    let waiter = target.waiter(down_peer, down_stream_id, down_req_id)
+    for fp in up_conn.upstream_fetches {
+      if fp.repair is Some(prev) &&
+        prev.join(target, waiter, fp.deadline_ms, now_ms) {
+        target.trace("join", down_req_id, 0)
+        return true
+      }
+    }
+    Some(RepairBatch::new(target, waiter))
+  } else {
+    None
+  }
   if up_conn.upstream_fetches.length() >= max_upstream_fetches_per_conn {
     return false
   }
@@ -161,6 +194,11 @@ fn open_upstream_fetch_proxy(
   )
   if !up_conn.moqt.send_request(srv_bsid, msg, fin=true) {
     up_sess.reset(srv_bsid, @wire.err_internal_error)
+    up_sess.stop(srv_bsid, @wire.reset_cancelled)
+    if up_conn.wt is Some(wt) {
+      ignore(wt.release_bidi_stream(srv_bsid))
+    }
+    up_conn.queue_release(up_sess, srv_bsid, now_us)
     return false
   }
   up_conn.upstream_fetches.push({
@@ -174,6 +212,7 @@ fn open_upstream_fetch_proxy(
     responded: false,
     down_uni_sid: None,
     fetch_eof: false,
+    repair: batch,
     pending_wire: Buffer(capacity=256),
     writer: @wire.FetchWriter::new(descending~),
     cur_oid: 0UL,
@@ -184,6 +223,9 @@ fn open_upstream_fetch_proxy(
     cur_buf: None,
     cur_total: 0,
   })
+  if repair is Some(target) {
+    target.trace("upstream", down_req_id, 0)
+  }
   up_conn.flush_moqt(up_sess, now_us)
   true
 }
@@ -222,6 +264,9 @@ fn ActivePeerConn::forward_upstream_fetch_chunk(
   for fp in self.upstream_fetches {
     if fp.up_req_id != ch.request_id {
       continue
+    }
+    if fp.repair is Some(batch) && !batch.accept_chunk(ch) {
+      return
     }
     let out = Buffer(capacity=ch.data.length() + 48)
     let sg_opt : UInt64? = Some(ch.subgroup_id)
@@ -775,6 +820,7 @@ fn ActivePeerConn::tick_upstream_pulls(
     if now_ms >= self.upstream_fetches[fi].deadline_ms {
       let fp = self.upstream_fetches.remove(fi)
       ignore(self.moqt.cancel_request(fp.srv_bsid))
+      ignore(self.moqt.stop_fetch_data(fp.up_req_id))
       closed_any = true
       fail_upstream_fetch(
         fp, @wire.req_err_timeout, b"upstream fetch timed out", now_us, find_conn_by_peer,

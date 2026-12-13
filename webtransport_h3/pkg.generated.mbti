@@ -143,6 +143,7 @@ pub fn H3WebTransportServer::peer_settings(Self) -> PeerH3Settings?
 pub fn H3WebTransportServer::pending_connect_count(Self) -> Int32
 pub fn H3WebTransportServer::register_server_bidi_stream(Self, UInt64, UInt64) -> Bool
 pub fn H3WebTransportServer::reject_session(Self, UInt64, status? : String) -> Bool
+pub fn H3WebTransportServer::release_bidi_stream(Self, UInt64) -> Bool
 pub fn H3WebTransportServer::send_wt_max_data(Self, UInt64, UInt64) -> Bool
 pub fn H3WebTransportServer::send_wt_max_streams(Self, UInt64, is_bidi~ : Bool, UInt64) -> Bool
 pub fn H3WebTransportServer::server_init_streams(Self) -> Array[Bytes]

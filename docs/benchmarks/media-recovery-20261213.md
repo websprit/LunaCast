@@ -1,6 +1,6 @@
 # Chrome media recovery on local Kubernetes · 2026-12-13
 
-[简体中文](./media-recovery-20261213.zh-CN.md) · [Chrome trials](./media-chrome-20261213.csv) · [Frame events](./media-events-20261213.csv.gz) · [Native matrix](./media-quic-20261213.md) · [Reproduce](../media-recovery.md)
+[简体中文](./media-recovery-20261213.zh-CN.md) · [Chrome trials](./media-chrome-20261213.csv) · [Frame events](./media-events-20261213.csv.gz) · [Native matrix](./media-quic-20261213.md) · [Reproduce](../media-recovery.md) · [Follow-up reference recovery tests](./reference-recovery-20261213.md)
 
 **At 20% loss, 9/10 ten-minute calls passed with the final Adaptive Single Layer preset.** The median slower-direction draw P99 was 359.85 ms. The median lower match rate was 96.85%. The maximum video gap was 1010.4 ms. All ten calls reached at least 96% match. None met the 350 ms P99 target.
 

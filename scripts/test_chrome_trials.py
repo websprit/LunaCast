@@ -10,6 +10,10 @@ import unittest
 from summarize_chrome_trials import FIELDS, main, summarize
 
 
+def reports(tag, *frames):
+    return [f"CHROME_NETEM_{tag} sender{i} " + json.dumps(frame) for i, frame in enumerate(frames, 1)]
+
+
 def direction(draws, matched, p99, gap, audio_gap):
     return {
         "video": {"published": 100, "published_payload_kbps": draws * 4, "decoded": 100,
@@ -59,6 +63,9 @@ class ChromeTrialTests(unittest.TestCase):
         self.assertEqual((row["first_ready"], row["handshake_reports"]), (2, 2))
         self.assertEqual(row["server_quic_cc"], "cubic")
         self.assertEqual(row["video_delivery_ms"], 500)
+        self.assertEqual((row["repair_ms"], row["refresh_ms"], row["repair_hold"]), (0, 0, None))
+        self.assertEqual((row["fec_window"], row["temporal_layers"]), (0, 1))
+        self.assertEqual((row["repair_reports"], row["temporal_reports"]), (0, 0))
         self.assertIn("video_delivery_ms", row["defaults_used"])
         self.assertEqual((row["video_matched_pct"], row["video_draw_p99_ms"]), (77, 250))
         self.assertEqual((row["max_video_gap_ms"], row["max_audio_gap_ms"]), (560, 50))
@@ -124,6 +131,85 @@ class ChromeTrialTests(unittest.TestCase):
         extras[1] = "CHROME_NETEM_FEC sender1 " + json.dumps({**fec, "lifetimeParityBytes": 1501})
         row = self.write(extras=extras)
         self.assertEqual((row["fec_budget_ok"], row["strict_ok"]), (0, 0))
+
+    def test_four_delta_fec_requires_an_actual_p5_repair_on_each_tab_for_injection(self):
+        self.profile.update(fec_pct=25, fec_window=4, fec_hold="p5")
+        fec = dict(ready=True, lifetimeVideoBytes=10000, lifetimeParityBytes=2500, paritySent=3,
+                   parityReceived=3, invalid=0, duplicates=2, recoveredKey=0, recoveredDelta=2, heldRecovered=1,
+                   late=1, videoBytes=2000, parityBytes=400, payloadBytes=250, recoveredP5=1, pressureSkipped=2)
+        row = self.write(extras=reports("FEC", fec, fec))
+        self.assertEqual((row["strict_ok"], row["fec_recovered_p5"], row["fec_pressure_skipped"]), (1, 2, 4))
+        self.assertIsNone(row["fec_held_expired"])
+        row = self.write(extras=reports("FEC", dict(fec, held=2, heldExpired=1), dict(fec, held=1, heldExpired=0)))
+        self.assertEqual((row["fec_held"], row["fec_held_recovered"], row["fec_held_expired"]), (3, 2, 1))
+        row = self.write(extras=reports("FEC", fec, dict(fec, recoveredP5=0)))
+        self.assertEqual(row["result"], "experiment_failed")
+        for changes in (dict(fec_window=0), dict(fec_hold="key"), dict(fec_pct=0), dict(fec_window=2)):
+            with self.subTest(changes=changes):
+                self.profile.update(fec_pct=25, fec_window=4, fec_hold="p5")
+                self.profile.update(changes)
+                self.assertEqual(self.write(extras=reports("FEC", fec, fec))["result"], "invalid")
+
+    def test_repair_combines_bytes_before_division_and_checks_each_injected_direction(self):
+        self.profile.update(repair_ms=100, refresh_ms=180, repair_hold="publisher")
+        repair = dict(requests=4, timedOut=1, responses=3, recovered=2, duplicates=1, late=1, invalid=0,
+                      served=1, missed=2, videoBytes=5250, servedBytes=200, receivedBytes=300, receivedVideoBytes=7500,
+                      targeted=3, merged=2, earlyRefresh=1, fallback=0, diagnostic="secret")
+        other = dict(repair, receivedBytes=100, receivedVideoBytes=500)
+        row = self.write(extras=reports("REPAIR", repair, other))
+        self.assertEqual(row["strict_ok"], 1)
+        self.assertEqual((row["repair_ms"], row["refresh_ms"], row["repair_hold"]), (100, 180, "publisher"))
+        self.assertEqual((row["repair_reports"], row["repair_requests"], row["repair_timed_out"]), (2, 8, 2))
+        self.assertEqual((row["repair_received_bytes"], row["repair_received_video_bytes"]), (400, 8000))
+        self.assertEqual((row["repair_overhead_pct"], row["repair_early_refresh"]), (5, 2))
+        self.assertNotIn("secret", str(row))
+        self.assertLessEqual(set(row), set(FIELDS))
+        for key in ("recovered", "duplicates", "served", "invalid"):
+            with self.subTest(key=key):
+                bad = {**other, key: int(key == "invalid")}
+                self.assertEqual(self.write(extras=reports("REPAIR", repair, bad))["result"], "experiment_failed")
+        self.profile["repair_hold"] = "subscriber"
+        cached = dict(repair, served=0)
+        self.assertEqual(self.write(extras=reports("REPAIR", cached, cached))["strict_ok"], 1)
+        self.profile["repair_hold"] = None
+        clean = dict(cached, recovered=0, duplicates=0, receivedVideoBytes=0, receivedBytes=0)
+        row = self.write(extras=reports("REPAIR", clean, clean))
+        self.assertEqual(row["strict_ok"], 1)
+        self.assertIsNone(row.get("repair_overhead_pct"))
+        row = self.write(extras=reports("REPAIR", repair))
+        self.assertEqual((row["result"], row["repair_reports"]), ("experiment_failed", 1))
+        self.assertNotIn("repair_received_bytes", row)
+        self.assertEqual(self.write(extras=reports("REPAIR", repair, dict(repair, late=False)))["result"], "invalid")
+        duplicate = reports("REPAIR", repair) * 2
+        self.assertEqual(self.write(extras=duplicate)["result"], "invalid")
+
+    def test_temporal_layers_require_valid_enhancement_and_base_on_both_tabs(self):
+        temporal = dict(encoded=100, base=26, enhancement=74, skipped=10, invalid=0)
+        complete = reports("TEMPORAL", temporal, temporal)
+        self.assertEqual(self.write(extras=complete)["result"], "experiment_failed")
+        self.profile.update(temporal_layers=3)
+        row = self.write(extras=complete)
+        self.assertEqual((row["strict_ok"], row["temporal_reports"], row["temporal_encoded"]), (1, 2, 200))
+        self.assertEqual((row["temporal_base"], row["temporal_enhancement"], row["temporal_skipped"]), (52, 148, 20))
+        self.assertLessEqual(set(row), set(FIELDS))
+        self.assertEqual(self.write(extras=complete[:1])["result"], "experiment_failed")
+        for changes in (dict(base=0), dict(enhancement=0), dict(invalid=1), dict(encoded=0)):
+            with self.subTest(changes=changes):
+                extras = reports("TEMPORAL", dict(temporal, **changes), temporal)
+                self.assertEqual(self.write(extras=extras)["result"], "experiment_failed")
+        self.profile["repair_ms"] = 80
+        self.assertEqual(self.write(extras=complete)["result"], "experiment_failed")
+
+    def test_unsafe_experiment_settings_never_reach_the_csv(self):
+        base = self.profile
+        for changes in (dict(repair_hold="=secret"), dict(repair_hold="publisher"), dict(temporal_layers=True),
+                        dict(repair_ms=100, refresh_ms=100), dict(refresh_ms=120), dict(temporal_layers=0),
+                        dict(repair_ms=0.0), dict(repair_ms=10), dict(repair_ms=250)):
+            with self.subTest(changes=changes):
+                self.profile = dict(base, **changes)
+                row = self.write()
+                self.assertEqual(row["result"], "invalid")
+                self.assertNotIn("secret", str(row))
 
     def test_explicit_paths_preserve_missing_trials_and_do_not_export_unrelated_logs(self):
         self.write()

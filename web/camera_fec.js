@@ -1,45 +1,66 @@
 // Opt-in, two-party netem experiment. Source frames stay on the existing
-// encrypted track. One independent MSF event object carries a single XOR
-// equation over an IDR and its first reference, never an entire second GOP.
+// encrypted track. Each independent MSF event carries an XOR equation over
+// the IDR and its first delta (v1), or four consecutive deltas (v2).
 // Reliable delivery can make this slower than waiting for QUIC recovery.
 import {decodeSFrameHeader} from "./e2ee_crypto.js";
 
 export const REPAIR_KIND = "lc-fec-v1";
+export function repairKind(windowSize = 0) {
+  if (windowSize === 0) return REPAIR_KIND;
+  if (windowSize === 4) return "lc-fec-v2-w4";
+  throw new RangeError("Expected FEC window size 0 or 4");
+}
+
 const MAX_SOURCE = 16 * 1024;
 const MAX_EVENT = 24 * 1024;
 const MAX_GROUPS = 8;
 const MAX_AGE_MS = 2000;
-const HEADER = 28;
+const MAX_ORIGINALS = 48; // 2 s at 24 fps, even for an unclosed GOP.
+const MAX_EQUATIONS = 12;
+const MAX_SPAN_US = 320000n;
+const MAX_ID = 0xffffffffffffffffn;
 const VIDEO = /^video-720p(-h265)?-sframe$/;
 const AUDIO = /^audio(-stereo)?-sframe$/;
 const sameBytes = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-function equation(key, delta) {
-  const a = key.payload, b = delta.payload;
-  const bytes = new Uint8Array(HEADER + Math.max(a.length, b.length));
+// Keep the v1 layout. v2 adds the source group and first object to the
+// authenticated equation because several events may cover the same GOP.
+function equation(frames, width) {
+  const n = frames.length;
+  const header = 10 * n + 8 + (width ? 16 : 0);
+  const bytes = new Uint8Array(header + Math.max(...frames.map(f => f.payload.length)));
   const view = new DataView(bytes.buffer);
-  view.setUint16(0, a.length);
-  view.setUint16(2, b.length);
-  view.setBigUint64(4, key.timestampUs);
-  view.setBigUint64(12, delta.timestampUs);
-  view.setBigUint64(20, key.kid);
-  for (let i = 0; i < bytes.length - HEADER; i++) {
-    bytes[HEADER + i] = (a[i] ?? 0) ^ (b[i] ?? 0);
+  view.setBigUint64(10 * n, frames[0].kid);
+  if (width) {
+    view.setBigUint64(10 * n + 8, frames[0].groupId);
+    view.setBigUint64(10 * n + 16, frames[0].objectId);
+  }
+  for (let i = 0; i < n; i++) {
+    const {payload, timestampUs} = frames[i];
+    view.setUint16(2 * i, payload.length);
+    view.setBigUint64(2 * n + 8 * i, timestampUs);
+    for (let p = 0; p < payload.length; p++) bytes[header + p] ^= payload[p];
   }
   return bytes;
 }
 
-function parseEquation(bytes) {
-  if (bytes.length < HEADER) throw new Error("Short repair equation");
+function parseEquation(bytes, width, eventGroup) {
+  const n = width || 2;
+  const header = 10 * n + 8 + (width ? 16 : 0);
+  if (bytes.length < header) throw new Error("Short repair equation");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-  const lengths = [view.getUint16(0), view.getUint16(2)];
-  const pts = [view.getBigUint64(4), view.getBigUint64(12)];
-  if (lengths.some(n => n < 1 || n > MAX_SOURCE) ||
-      Math.max(...lengths) !== bytes.length - HEADER ||
-      pts[1] <= pts[0] || pts[1] > BigInt(Number.MAX_SAFE_INTEGER) || pts[1] - pts[0] > 320000n) {
+  const lengths = Array.from({length: n}, (_, i) => view.getUint16(2 * i));
+  const pts = Array.from({length: n}, (_, i) => view.getBigUint64(2 * n + 8 * i));
+  const groupId = width ? view.getBigUint64(10 * n + 8) : eventGroup;
+  const first = width ? view.getBigUint64(10 * n + 16) : 0n;
+  if ((width && (first < 2n || first + BigInt(n - 1) > MAX_ID)) ||
+      lengths.some(size => size < 1 || size > MAX_SOURCE) ||
+      Math.max(...lengths) !== bytes.length - header ||
+      pts.some((ts, i) => i && ts <= pts[i - 1]) ||
+      pts.at(-1) > BigInt(Number.MAX_SAFE_INTEGER) || pts.at(-1) - pts[0] > MAX_SPAN_US) {
     throw new Error("Invalid repair equation");
   }
-  return {lengths, pts, kid: view.getBigUint64(20), parity: bytes.subarray(HEADER)};
+  return {groupId, first, lengths, pts, kid: view.getBigUint64(10 * n), parity: bytes.subarray(header)};
 }
 
 // Use the existing two-party playhead without advancing the media clock on
@@ -53,7 +74,7 @@ function schedule(session, pts, key) {
 }
 
 export class CameraFec {
-  constructor({uid, room, videoMode, pct, session, context, encryptor, deliver, onRecovered, advertise}) {
+  constructor({uid, room, videoMode, pct, session, context, encryptor, deliver, onRecovered, advertise, windowSize = 0}) {
     if (room !== "netem" || !["sender1", "sender2"].includes(uid) || videoMode !== "single720" ||
         session.transportKind !== "webtransport" || !context || !encryptor ||
         !Number.isInteger(pct) || pct < 1 || pct > 25) {
@@ -66,7 +87,11 @@ export class CameraFec {
     this.localNs = "room/netem/" + uid;
     this.advertise = advertise;
     this.txAudio = this.txVideo = this.rxAudio = this.rxVideo = false;
-    this.name = "events-" + REPAIR_KIND + "-" + pct;
+    this.kind = repairKind(windowSize);
+    this.name = "events-" + this.kind + "-" + pct;
+    this.windowSize = windowSize;
+    this.window = [];
+    this.eventGroup = 0n;
     this.alias = 3n;
     this.session = session;
     this.context = context;
@@ -75,12 +100,14 @@ export class CameraFec {
     this.onRecovered = onRecovered;
     this.track = null;
     this.groups = new Map();
+    this.recent = new Map();
     this.credit = 0;
     this.generation = 0;
     this.stats = {
       enabled: true, ready: false, pct, videoBytes: 0, parityBytes: 0, payloadBytes: 0,
       paritySent: 0, parityReceived: 0, budgetSkipped: 0, busySkipped: 0,
-      originals: 0, recoveredKey: 0, recoveredDelta: 0, duplicates: 0, invalid: 0,
+      originals: 0, recoveredKey: 0, recoveredDelta: 0, recoveredP5: 0, duplicates: 0, invalid: 0,
+      pressureSkipped: 0,
       expired: 0, late: 0, held: 0, heldRecovered: 0, heldExpired: 0,
     };
   }
@@ -121,7 +148,10 @@ export class CameraFec {
     this.generation++;
     clearTimeout(this.timer);
     this.held = this.key = this.track = null;
+    this.window.length = 0;
+    this.sinceParity = Infinity;
     this.groups.clear();
+    this.recent.clear();
     this.credit = 0;
     this.stats.ready = false;
   }
@@ -133,6 +163,7 @@ export class CameraFec {
     this.stats.videoBytes += length;
     // Integer hundredths of a byte. Cap accumulated credit at one event.
     this.credit = Math.min(100 * MAX_EVENT, this.credit + length * this.pct);
+    if (this.windowSize) return this.windowSource(frame);
     if (frame.objectId > 1n || frame.isKeyframe !== (frame.objectId === 0n)) return;
     const key = this.key;
     this.key = null;
@@ -143,24 +174,58 @@ export class CameraFec {
       return;
     }
     if (!key || key.kid !== kid || key.groupId !== frame.groupId ||
-        frame.timestampUs <= key.timestampUs || frame.timestampUs - key.timestampUs > 320000n) return;
-    if (this.sending || this.session.mediaSendOccupancy >= 17 / 32) {
+        frame.timestampUs <= key.timestampUs || frame.timestampUs - key.timestampUs > MAX_SPAN_US) return;
+    return this.protect([key, frame]);
+  }
+
+  // Slide one frame when a candidate cannot be sent. Only spend bandwidth
+  // on contiguous, same-key windows and avoid a large IDR in the XOR.
+  windowSource(frame) {
+    this.sinceParity++;
+    const window = this.window;
+    if (frame.isKeyframe || frame.objectId < 2n || frame.payload.length > MAX_SOURCE) {
+      window.length = 0;
+      return;
+    }
+    const {kid} = decodeSFrameHeader(frame.payload);
+    const last = window.at(-1);
+    if (last && (last.groupId !== frame.groupId || last.kid !== kid ||
+        last.objectId + 1n !== frame.objectId || last.timestampUs >= frame.timestampUs)) window.length = 0;
+    if (window.length === this.windowSize) window.shift();
+    window.push({...frame, kid});
+    if (window.length === this.windowSize && frame.timestampUs - window[0].timestampUs <= MAX_SPAN_US) {
+      return this.protect(window);
+    }
+  }
+
+  protect(frames) {
+    const occupancy = this.session.mediaSendOccupancy;
+    if (this.sending || occupancy >= 17 / 32) {
       this.stats.busySkipped++;
       return;
     }
-    if (this.credit < 100 * Math.max(length, key.payload.length)) {
+    // At the camera controller's busy watermark halve the maximum event
+    // rate. Admission pressure is a local signal, not a packet loss sample.
+    if (this.windowSize && occupancy >= 11 / 32 && this.sinceParity < 2 * this.windowSize) {
+      this.stats.pressureSkipped++;
+      return;
+    }
+    if (this.credit < 100 * Math.max(...frames.map(f => f.payload.length))) {
       this.stats.budgetSkipped++;
       return;
     }
+    const groupId = this.windowSize ? this.eventGroup + 1n : frames[0].groupId;
+    const last = frames.at(-1);
+    const data = equation(frames, this.windowSize);
     this.sending = true;
-    return this.send(key, frame, this.generation).catch(() => this.stats.invalid++)
+    return this.send(data, groupId, last, this.generation).catch(() => this.stats.invalid++)
       .finally(() => { this.sending = false; });
   }
 
-  async send(key, delta, generation) {
+  async send(plain, groupId, last, generation) {
     // A separate SFrame kind authenticates the group, lengths, timestamps,
     // source KID and equation. Video replay counters remain independent.
-    const bytes = await this.encryptor.fn(equation(key, delta), key.groupId, 0n, false);
+    const bytes = await this.encryptor.fn(plain, groupId, 0n, false);
     if (generation !== this.generation) return;
     const data = btoa(String.fromCharCode(...bytes));
     const records = JSON.stringify([{T: 0, data}]);
@@ -168,8 +233,19 @@ export class CameraFec {
       this.stats.budgetSkipped++;
       return;
     }
+    if (this.windowSize) {
+      if (this.session.mediaSendOccupancy >= 17 / 32) {
+        this.stats.busySkipped++;
+        return;
+      }
+      // Encrypting can yield to newer captures. Keep their suffix only.
+      const index = this.window.indexOf(last);
+      if (index >= 0) this.window.splice(0, index + 1);
+      this.sinceParity = 0;
+      this.eventGroup = groupId;
+    }
     this.credit -= 100 * records.length;
-    if (await this.session.publishEventTimeline({trackAlias: this.alias, groupId: key.groupId, records})) {
+    if (await this.session.publishEventTimeline({trackAlias: this.alias, groupId, records})) {
       this.stats.paritySent++;
       this.stats.parityBytes += records.length;
       this.stats.payloadBytes += bytes.length;
@@ -180,21 +256,25 @@ export class CameraFec {
 
   isSource(ev) {
     return this.track && ev.track?.name === this.track && ev.track.namespace.join("/") === this.ns &&
-      (ev.objectId === 0n || ev.objectId === 1n) && ev.isKeyframe === (ev.objectId === 0n) &&
+      (this.windowSize ? ev.objectId >= 2n : ev.objectId === 0n || ev.objectId === 1n) &&
+      ev.isKeyframe === (ev.objectId === 0n) &&
       ev.payload.length <= MAX_SOURCE;
   }
 
   // Optional erasure injection after wire observation but before SFrame.
   // Release the exact late original to exercise authenticated deduplication.
   holdForTest(kind) {
-    if (kind !== "key" && kind !== "delta") throw new Error("Expected key or delta");
-    this.testObject = kind === "key" ? 0n : 1n;
+    if (this.windowSize ? kind !== "p5" : kind !== "key" && kind !== "delta") {
+      throw new Error("Incompatible camera FEC erasure target");
+    }
+    this.testObject = kind === "p5" ? 5n : kind === "key" ? 0n : 1n;
   }
 
   holdOriginal(ev) {
     if (!this.isSource(ev) || ev.recovered || ev.released) return false;
     this.stats.originals++;
     if (this.held || ev.objectId !== this.testObject) return false;
+    if (this.group(ev.groupId, false)?.originals.get(ev.objectId)?.recovered) return false;
     this.stats.held++;
     this.held = {...ev, payload: new Uint8Array(ev.payload), released: true, receivedAtMs: performance.now()};
     this.timer = setTimeout(() => this.release(false), 1200);
@@ -229,7 +309,7 @@ export class CameraFec {
         this.groups.delete(this.groups.keys().next().value);
         this.stats.expired++;
       }
-      slot = {until: now + MAX_AGE_MS, originals: [null, null], equation: null};
+      slot = {until: now + MAX_AGE_MS, originals: new Map(), equations: new Map()};
       this.groups.set(groupId, slot);
     }
     return slot;
@@ -239,8 +319,11 @@ export class CameraFec {
   // Same IDs with different ciphertext still go through replay/auth checks.
   duplicate(ev) {
     if (!this.isSource(ev)) return false;
-    const existing = this.group(ev.groupId, false)?.originals[Number(ev.objectId)];
+    // The last delta can be repaired just before its two-second GOP
+    // expires. Its late original must still race that authenticated copy.
+    const existing = this.recent.get(`${ev.groupId}/${ev.objectId}`);
     if (!existing || (!existing.recovered && !ev.recovered) ||
+        existing.until <= performance.now() ||
         !sameBytes(existing.payload, ev.payload)) return false;
     if (ev.recovered) this.stats.late++;
     else this.stats.duplicates++;
@@ -254,13 +337,19 @@ export class CameraFec {
       this.maybeAdvertise();
     }
     if (!this.isSource(ev)) return;
+    const key = `${ev.groupId}/${ev.objectId}`;
+    this.recent.delete(key);
+    if (this.recent.size >= 128) this.recent.delete(this.recent.keys().next().value);
+    this.recent.set(key, {until: performance.now() + MAX_AGE_MS, payload: ev.payload, recovered: ev.recovered});
     const slot = this.group(ev.groupId, true);
-    slot.originals[Number(ev.objectId)] = {
+    if (slot.originals.size >= MAX_ORIGINALS) slot.originals.delete(slot.originals.keys().next().value);
+    slot.originals.set(ev.objectId, {
       kid, timestampUs: ev.timestampUs, payload: ev.payload, recovered: ev.recovered,
-    };
+    });
     if (ev.recovered) {
       if (ev.isKeyframe) this.stats.recoveredKey++;
       else this.stats.recoveredDelta++;
+      if (ev.objectId === 5n) this.stats.recoveredP5++;
       if (this.held?.groupId === ev.groupId && this.held.objectId === ev.objectId) this.release(true);
       try {
         this.onRecovered?.({
@@ -269,7 +358,11 @@ export class CameraFec {
         });
       } catch { /* Diagnostic listeners cannot interrupt the decode chain. */ }
     }
-    this.recover(ev.groupId, slot);
+    for (const eq of slot.equations.values()) {
+      if (ev.objectId >= eq.first && ev.objectId < eq.first + BigInt(eq.lengths.length)) {
+        this.recover(eq, slot);
+      }
+    }
   }
 
   repair(ev) {
@@ -287,33 +380,43 @@ export class CameraFec {
       throw new Error("Invalid repair record");
     }
     const wire = Uint8Array.from(atob(data), c => c.charCodeAt(0));
-    const {plaintext} = await this.context.decryptFrameWithMeta(wire, this.peer, REPAIR_KIND, ev.groupId, 0n, false);
+    const {plaintext} = await this.context.decryptFrameWithMeta(wire, this.peer, this.kind, ev.groupId, 0n, false);
     if (generation !== this.generation) return;
-    const equation = parseEquation(plaintext);
+    const eq = parseEquation(plaintext, this.windowSize, ev.groupId);
     this.stats.parityReceived++;
-    const slot = this.group(ev.groupId, true);
-    slot.equation = equation;
-    this.recover(ev.groupId, slot);
+    const slot = this.group(eq.groupId, true);
+    if (slot.equations.size >= MAX_EQUATIONS) slot.equations.delete(slot.equations.keys().next().value);
+    slot.equations.set(eq.first, eq);
+    this.recover(eq, slot);
   }
 
-  recover(groupId, slot) {
-    const eq = slot.equation;
-    const [key, delta] = slot.originals;
-    if (!eq || (!key && !delta)) return;
-    slot.equation = null;
-    if (key && delta) { this.stats.late++; return; }
-    const known = key ?? delta;
-    const i = key ? 0 : 1;
-    if (known.kid !== eq.kid || known.timestampUs !== eq.pts[i] || known.payload.length !== eq.lengths[i]) {
+  recover(eq, slot) {
+    let missing = -1;
+    const originals = [];
+    for (let i = 0; i < eq.lengths.length; i++) {
+      const known = slot.originals.get(eq.first + BigInt(i));
+      if (!known) {
+        if (missing !== -1) return; // Two gaps cannot be resolved by a single XOR.
+        missing = i;
+      } else if (known.kid !== eq.kid || known.timestampUs !== eq.pts[i] ||
+                 known.payload.length !== eq.lengths[i]) {
+        slot.equations.delete(eq.first);
+        this.stats.invalid++;
+        return;
+      } else {
+        originals.push(known.payload);
+      }
+    }
+    slot.equations.delete(eq.first);
+    if (missing === -1) { this.stats.late++; return; }
+    const restored = eq.parity.slice();
+    for (const bytes of originals) {
+      for (let i = 0; i < bytes.length; i++) restored[i] ^= bytes[i];
+    }
+    const payload = restored.subarray(0, eq.lengths[missing]);
+    if (restored.subarray(payload.length).some(byte => byte !== 0)) {
       this.stats.invalid++;
       return;
-    }
-    const j = 1 - i;
-    const payload = new Uint8Array(eq.lengths[j]);
-    for (let p = 0; p < eq.parity.length; p++) {
-      const byte = eq.parity[p] ^ (known.payload[p] ?? 0);
-      if (p < payload.length) payload[p] = byte;
-      else if (byte !== 0) { this.stats.invalid++; return; }
     }
     try {
       if (decodeSFrameHeader(payload).kid !== eq.kid) { this.stats.invalid++; return; }
@@ -321,12 +424,13 @@ export class CameraFec {
       this.stats.invalid++;
       return;
     }
-    const timestampUs = eq.pts[j];
+    const timestampUs = eq.pts[missing];
+    const objectId = eq.first + BigInt(missing);
     this.deliver({
       type: "MediaFrame", track: {name: this.track, namespace: this.ns.split("/")},
-      groupId, subgroupId: BigInt(j), objectId: BigInt(j), isKeyframe: j === 0,
+      groupId: eq.groupId, subgroupId: objectId, objectId, isKeyframe: objectId === 0n,
       timestampUs, payload, recovered: true,
-      schedule: schedule(this.session, timestampUs, j === 0),
+      schedule: schedule(this.session, timestampUs, objectId === 0n),
     });
   }
 }

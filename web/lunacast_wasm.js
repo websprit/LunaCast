@@ -47,6 +47,13 @@ function requireStreamIdI64(v) {
   throw new TypeError(`Invalid MOQT streamId: ${String(v)}`);
 }
 
+function requireObjectNumber(v) {
+  if (typeof v !== "bigint" && !Number.isSafeInteger(v)) throw new TypeError("Expected an integer ID");
+  const id = BigInt(v);
+  if (id < 0n || id > 0xffffffffffffffffn) throw new RangeError("ID outside uint64");
+  return id;
+}
+
 function encodeTrackNameLE(nsParts, trackName) {
   const encodedParts = nsParts.map((p) => (typeof p === "string" ? te.encode(p) : p));
   const nameBytes = typeof trackName === "string" ? te.encode(trackName) : trackName;
@@ -117,7 +124,11 @@ function decodeActionsTLV(u8) {
       const len = readU32LE(u8, off); off += 4;
       if (off + len > u8.length) break;
       const data = u8.subarray(off, off + len); off += len;
-      actions.push({ type: "OpenUniDataStream", fin, data });
+      const act = { type: "OpenUniDataStream", fin, data };
+      // The Wasm writer emits canonical one-byte FETCH_HEADER (0x05).
+      // Let this short response follow audio and precede video keyframes.
+      if (data[0] === 0x05) Object.assign(act, {sendOrder: 75, isVital: true});
+      actions.push(act);
     } else if (tag === 4) {
       if (off + 16 > u8.length) break;
       const streamId = readU64LE(u8, off); off += 8;
@@ -224,13 +235,36 @@ function decodeEventsTLV(u8) {
       if (off + len > u8.length) break;
       const reason = td.decode(u8.subarray(off, off + len)); off += len;
       events.push({ type: "TrackEnded", streamId, statusCode, reason });
-    } else if (tag === 9) {
-      if (off + 10 > u8.length) break;
+    } else if (tag === 9 || tag === 12) {
+      if (off + (tag === 9 ? 10 : 18) > u8.length) break;
       const streamId = readU64LE(u8, off); off += 8;
       const pByte = u8[off++];
       const reqKf = u8[off++] !== 0;
       const paused = pByte === 0xff ? null : pByte !== 0;
-      events.push({ type: "PublisherUpdateRequested", streamId, paused, requestKeyframe: reqKf });
+      const requestedGroup = tag === 12 ? readU64LE(u8, off) : 0n;
+      if (tag === 12) off += 8;
+      events.push({ type: "PublisherUpdateRequested", streamId, paused, requestKeyframe: reqKf, requestedGroup });
+    } else if (tag === 13 || tag === 14) {
+      if (off + 8 > u8.length) break;
+      const streamId = readU64LE(u8, off); off += 8;
+      const parsed = decodeTrackNameLE(u8, off);
+      if (!parsed) break;
+      off = parsed.nextOff;
+      if (off + 16 > u8.length) break;
+      const groupId = readU64LE(u8, off); off += 8;
+      const objectId = readU64LE(u8, off); off += 8;
+      const request = {streamId, track: parsed.track, groupId, objectId};
+      if (tag === 13) {
+        events.push({type: "RepairRequested", ...request});
+      } else {
+        if (off + 20 > u8.length) break;
+        const timestampUs = readI64LE(u8, off); off += 8;
+        const clockOffsetUs = readI64LE(u8, off); off += 8;
+        const len = readU32LE(u8, off); off += 4;
+        if (off + len > u8.length) break;
+        const payload = u8.subarray(off, off + len); off += len;
+        events.push({type: "RepairFrame", ...request, timestampUs, clockOffsetUs, payload});
+      }
     } else if (tag === 10) {
       const trParsed = decodeTrackNameLE(u8, off);
       if (!trParsed) break;
@@ -321,6 +355,9 @@ export class WasmLunaClient {
   constructor(mod, handle) {
     this.mod = mod;
     this.handle = handle;
+    // Only these single-write requests can detach a slow WebTransport
+    // FIN acknowledgement from the control queue.
+    this.repairWrites = new Set();
     this.closed = false;
   }
 
@@ -420,8 +457,44 @@ export class WasmLunaClient {
     );
   }
 
-  updatePause(streamId, paused, requestKeyframe = false) {
+  requestRepair(nsParts, trackName, groupId, objectId) {
     this._ensureOpen();
+    const request = this.mod.e.lunacast_client_request_repair;
+    if (typeof request !== "function") return null;
+    const group = requireObjectNumber(groupId);
+    const object = requireObjectNumber(objectId);
+    this.mod.stageIn(encodeTrackNameLE(nsParts, trackName));
+    const sid = request(this.handle, group, object);
+    if (sid < 0n) return null;
+    this.repairWrites.add(sid);
+    return sid;
+  }
+
+  cancelRepair(streamId) {
+    this._ensureOpen();
+    return this.mod.e.lunacast_client_cancel_repair?.(this.handle, requireStreamIdI64(streamId)) === 1;
+  }
+
+  respondRepair(streamId, timestampUs, payload) {
+    this._ensureOpen();
+    const respond = this.mod.e.lunacast_client_respond_repair;
+    if (typeof respond !== "function") return false;
+    const sid = requireStreamIdI64(streamId);
+    const valid = payload instanceof Uint8Array && payload.length > 0 && payload.length <= 16384;
+    const pts = valid ? requireObjectNumber(timestampUs) : 0n;
+    this.mod.stageIn(valid ? payload : new Uint8Array(0));
+    const ok = respond(this.handle, sid, pts) === 1;
+    if (ok) this.repairWrites.add(sid);
+    return ok;
+  }
+
+  updatePause(streamId, paused, requestKeyframe = false, requestedGroup = 0n) {
+    this._ensureOpen();
+    if (!paused && requestKeyframe && requestedGroup && typeof this.mod.e.lunacast_client_request_group === "function") {
+      return this.mod.e.lunacast_client_request_group(
+        this.handle, requireStreamIdI64(streamId), requireObjectNumber(requestedGroup),
+      ) === 1;
+    }
     return (
       this.mod.e.lunacast_client_update_pause(
         this.handle,
@@ -484,9 +557,15 @@ export class WasmLunaClient {
     audioLevelDbov = null,
     omitVideoMarking = false,
     includeSubgroupHeader = true,
+    temporalId = 0,
+    referenceFrame = false,
   }) {
     this._ensureOpen();
-    let flags = 0;
+    if (!Number.isInteger(temporalId) || temporalId < 0 || temporalId > 7 || (isKeyframe && temporalId)) {
+      throw new RangeError("Invalid video temporal ID");
+    }
+    let flags = temporalId << 6;
+    if (referenceFrame) flags |= 512;
     if (isKeyframe) flags |= 1;
     if (endOfGroup) flags |= 2;
     if (audioLevelDbov !== null && audioLevelDbov !== undefined) flags |= 4;
@@ -597,7 +676,13 @@ export class WasmLunaClient {
     this._ensureOpen();
     const n = this.mod.e.lunacast_client_poll_actions(this.handle);
     if (n <= 0) return [];
-    return decodeActionsTLV(this.mod.readOut());
+    const actions = decodeActionsTLV(this.mod.readOut());
+    if (this.repairWrites.size) {
+      for (const act of actions) {
+        if (act.type === "WriteStream" && act.fin && this.repairWrites.delete(act.streamId)) act.repair = true;
+      }
+    }
+    return actions;
   }
 
   pollEvents() {
@@ -615,6 +700,7 @@ export class WasmLunaClient {
   close() {
     if (!this.closed) {
       this.closed = true;
+      this.repairWrites.clear();
       this.mod.e.lunacast_client_free(this.handle);
     }
   }

@@ -37,6 +37,7 @@ export type LunaClientEvent =
       streamId: bigint;
       paused: boolean | null;
       requestKeyframe: boolean;
+      requestedGroup: bigint;
     }
   | {
       type: "EventTimelineUpdated";
@@ -94,7 +95,7 @@ export declare class LunaCastSession {
   }): Promise<boolean>;
   unpublishTrack(streamId: bigint): Promise<boolean>;
   unsubscribeTrack(streamId: bigint): Promise<boolean>;
-  updatePause(streamId: bigint, paused: boolean, requestKeyframe?: boolean): Promise<boolean>;
+  updatePause(streamId: bigint, paused: boolean, requestKeyframe?: boolean, requestedGroup?: bigint): Promise<boolean>;
   close(opts?: { notify?: boolean; reason?: string }): void;
 }
 
@@ -201,8 +202,27 @@ export interface WasmLunaClient {
     records: EventTimelineRecord[] | string;
     gzip?: boolean;
   }): boolean;
+  updatePause(streamId: bigint, paused: boolean, requestKeyframe?: boolean, requestedGroup?: bigint): boolean;
+  requestRepair(nsParts: string[], trackName: string, groupId: bigint, objectId: bigint): bigint | null;
+  cancelRepair(streamId: bigint): boolean;
+  respondRepair(streamId: bigint, timestampUs: bigint, payload: Uint8Array | null): boolean;
   pollActions(): Array<Record<string, unknown>>;
-  pollEvents(): LunaClientEvent[];
+  pollEvents(): Array<LunaClientEvent | {
+    type: "RepairRequested";
+    streamId: bigint;
+    track: TrackName;
+    groupId: bigint;
+    objectId: bigint;
+  } | {
+    type: "RepairFrame";
+    streamId: bigint;
+    track: TrackName;
+    groupId: bigint;
+    objectId: bigint;
+    timestampUs: bigint;
+    clockOffsetUs: bigint;
+    payload: Uint8Array;
+  }>;
   clockOffsetUs(): bigint;
   close(): void;
 }

@@ -65,6 +65,21 @@ pub(all) enum ClientEvent {
     stream_id~ : UInt64,
     paused~ : Bool?,
     request_keyframe~ : Bool,
+    requested_group~ : UInt64,
+  )
+  RepairRequested(
+    stream_id~ : UInt64,
+    track~ : @wire.FullTrackName,
+    group_id~ : UInt64,
+    object_id~ : UInt64,
+  )
+  RepairFrame(
+    stream_id~ : UInt64,
+    track~ : @wire.FullTrackName,
+    group_id~ : UInt64,
+    object_id~ : UInt64,
+    timestamp_us~ : Int64,
+    payload~ : Bytes,
   )
   CatalogUpdated(Array[@msf.MsfTrack])
   EventTimelineUpdated(
@@ -115,6 +130,9 @@ pub struct LunaClient {
   priv pending_sub_sids : Array[UInt64]
   /// Active local `PUBLISH` lanes mapped as `pub_sid -> (track_alias, opened_subgroup_streams)`.
   priv pub_lanes : Map[UInt64, (UInt64, UInt64)]
+  priv published_tracks : Map[UInt64, @wire.FullTrackName]
+  priv repair_rx : Map[UInt64, PendingRepair]
+  priv repair_tx : Map[UInt64, RepairTarget]
   priv pub_awaiting_initial_ok : Map[UInt64, Bool]
   priv mut uses_explicit_publish : Bool
   priv sub_sid_alias : Map[UInt64, UInt64]
@@ -159,6 +177,9 @@ pub fn LunaClient::new(
     rx_partial_bytes: 0,
     pending_sub_sids: [],
     pub_lanes: Map([]),
+    published_tracks: Map([]),
+    repair_rx: Map([]),
+    repair_tx: Map([]),
     pub_awaiting_initial_ok: Map([]),
     uses_explicit_publish: false,
     sub_sid_alias: Map([]),
@@ -395,6 +416,7 @@ pub fn LunaClient::publish_track(
   if ok {
     self.uses_explicit_publish = true
     self.pub_lanes[sid] = (track_alias, 0UL)
+    self.published_tracks[sid] = track
     self.pub_awaiting_initial_ok[sid] = true
     Some(sid)
   } else {
@@ -473,6 +495,8 @@ pub fn LunaClient::unpublish_track(
 ) -> Bool {
   let tracked_count = match self.pub_lanes.get(stream_id) {
     Some((_alias_id, cnt)) => {
+      self.release_repairs(stream_id)
+      self.published_tracks.remove(stream_id)
       self.pub_lanes.remove(stream_id)
       self.pub_awaiting_initial_ok.remove(stream_id)
       cnt
@@ -500,6 +524,7 @@ pub fn LunaClient::unsubscribe_track(
   self : LunaClient,
   stream_id : UInt64,
 ) -> Bool {
+  self.release_repairs(stream_id)
   ignore(self.remove_pending_sub_sid(stream_id))
   let alias_opt = match self.sub_sid_alias.get(stream_id) {
     Some(a) => Some(a)
@@ -524,6 +549,7 @@ pub fn LunaClient::update_subscription_pause(
   stream_id : UInt64,
   paused : Bool,
   request_keyframe~ : Bool = false,
+  requested_group~ : UInt64 = 0UL,
 ) -> Bool {
   let params = self.build_auth_params(stream_id)
   params.push({
@@ -533,7 +559,7 @@ pub fn LunaClient::update_subscription_pause(
   if !paused && request_keyframe {
     params.push({
       ptype: @wire.param_new_group_request,
-      value: @wire.VarInt(0UL),
+      value: @wire.VarInt(requested_group),
     })
   }
   let ok = self.moqt.send_request_update(stream_id, params) is Some(_)
@@ -667,6 +693,8 @@ pub fn LunaClient::encode_loc_frame_header(
   priority~ : Byte = b'\x80',
   end_of_group~ : Bool = false,
   include_subgroup_header~ : Bool = true,
+  temporal_id~ : Byte = b'\x00',
+  reference_frame~ : Bool = false,
 ) -> Bytes raise {
   let pbuf = Buffer(capacity=24)
   let meta = match audio_level_dbov {
@@ -683,9 +711,9 @@ pub fn LunaClient::encode_loc_frame_header(
         start_of_frame=true,
         end_of_frame=true,
         independent=is_keyframe,
-        discardable=!is_keyframe,
+        discardable=!is_keyframe && !reference_frame,
         base_layer_sync=is_keyframe,
-        temporal_id=b'\x00',
+        temporal_id~,
       )
       let mark = Bytes::from_array([b0])
       @loc.LocFastMeta::build(

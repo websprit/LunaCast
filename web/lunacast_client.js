@@ -380,6 +380,7 @@ export class LunaCastSession {
     this.streamIdToAlias = new Map();
     this.aliasToTrack = new Map();
     this.nextServerUniId = 3n;
+    this.nextServerBidiId = 1n;
     this.qmux = null;
     this.actionChain = Promise.resolve();
     this.uniInFlight = 0;
@@ -529,6 +530,12 @@ export class LunaCastSession {
         this._pumpWtUniStream(sid, stream);
       }
     })().catch(() => {});
+
+    // Requests from the SFU (notably a cache-miss FETCH) have their own
+    // writable half. Mirror the logical server bidi IDs used by QMUX.
+    if (wt.incomingBidirectionalStreams) {
+      this._acceptWtRequests(wt.incomingBidirectionalStreams).catch(() => {});
+    }
 
     // Pump incoming WebTransport datagrams into Wasm-GC `onDatagram`.
     if (wt.datagrams && wt.datagrams.readable) {
@@ -740,6 +747,22 @@ export class LunaCastSession {
         this.rxUniFast.delete(streamId);
       }
     })();
+  }
+
+  async _acceptWtRequests(streams) {
+    const reader = streams.getReader();
+    try {
+      while (!this.closed) {
+        const {value, done} = await reader.read();
+        if (done || this.closed) break;
+        const sid = this.nextServerBidiId;
+        this.nextServerBidiId += 4n;
+        this.wtBidiWriters.set(sid, value.writable.getWriter());
+        this._pumpWtBidiReadable(sid, value.readable);
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   _pumpWtBidiReadable(streamId, readable) {
@@ -1023,17 +1046,21 @@ export class LunaCastSession {
         if (!writer) {
           // A reset may have retired the subscription while this update
           // waited. REQUEST_UPDATE cannot start a new request stream.
-          if (act.update) return;
+          if (act.update || (act.streamId & 3n) === 1n) return;
           const bidi = await this.wt.createBidirectionalStream({sendOrder: CONTROL_SEND_ORDER});
           writer = bidi.writable.getWriter();
           this.wtBidiWriters.set(act.streamId, writer);
           this._pumpWtBidiReadable(act.streamId, bidi.readable);
         }
-        if (act.data.length > 0) await writer.write(act.data);
-        if (act.update) act.update.written = this.wtBidiWriters.get(act.streamId) === writer;
-        if (act.fin) {
-          await writer.close();
-          this.wtBidiWriters.delete(act.streamId);
+        try {
+          if (act.data.length > 0) await writer.write(act.data);
+          if (act.update) act.update.written = this.wtBidiWriters.get(act.streamId) === writer;
+          // An already-written FETCH response and its independent data
+          // stream can race. Never serialize the media queue on its FIN ACK.
+          if (act.fin && act.repair) writer.close().catch(() => {});
+          else if (act.fin) await writer.close();
+        } finally {
+          if (act.fin) this.wtBidiWriters.delete(act.streamId);
         }
       } else if (act.type === "OpenUniDataStream") {
         await this._execUniAction(act);
@@ -1081,13 +1108,15 @@ export class LunaCastSession {
 
   _cleanupSubStream(streamId) {
     this.catalogStreamIds.delete(streamId);
-    this.streamIdToTrack.delete(streamId);
     const al = this.streamIdToAlias.get(streamId);
     if (al !== undefined) {
+      const track = this.streamIdToTrack.get(streamId);
+      if (track) this.cameraRepair?.releaseTrack(track);
       this.streamIdToAlias.delete(streamId);
       this.aliasToTrack.delete(al);
       this.mediaTrackAliases.delete(al);
     }
+    this.streamIdToTrack.delete(streamId);
   }
 
   drainEvents() {
@@ -1113,7 +1142,16 @@ export class LunaCastSession {
         } else {
           this.mediaTrackAliases.add(ev.trackAlias);
         }
+      } else if (ev.type === "RepairRequested") {
+        const frame = this.cameraRepair?.lookup(ev);
+        this.client.respondRepair(ev.streamId, frame?.timestampUs ?? 0n, frame?.payload ?? null);
+        this.flushActions().catch(() => {});
+        continue;
+      } else if (ev.type === "RepairFrame") {
+        this.cameraRepair?.receive(ev);
+        continue;
       } else if (ev.type === "TrackEnded" || ev.type === "RequestRejected") {
+        this.cameraRepair?.retire(ev.streamId);
         this._cleanupSubStream(ev.streamId);
       }
       this.onEvent(ev);
@@ -1181,9 +1219,9 @@ export class LunaCastSession {
     return ok;
   }
 
-  async updatePause(streamId, paused, requestKeyframe = false) {
+  async updatePause(streamId, paused, requestKeyframe = false, requestedGroup = 0n) {
     if (!this.client || this.closed) return false;
-    const ok = this.client.updatePause(streamId, paused, requestKeyframe);
+    const ok = this.client.updatePause(streamId, paused, requestKeyframe, requestedGroup);
     const update = ok ? { streamId: BigInt(streamId), written: false } : null;
     const pending = update && this.qmux?.pendingUpdates;
     pending?.add(update);
@@ -1226,7 +1264,7 @@ export class LunaCastSession {
     const payload = frameOpts.payload instanceof Uint8Array
       ? frameOpts.payload
       : new Uint8Array(frameOpts.payload || 0);
-    const sendOrder = isAudio ? 100 : (isKeyframe ? 50 : 10);
+    const sendOrder = isAudio ? 100 : isKeyframe ? 50 : 10 - (frameOpts.temporalId ?? 0);
     if (typeof this.client.encodeLocFrameHeader === "function") {
       const header = this.client.encodeLocFrameHeader({
         trackAlias: frameOpts.trackAlias,
@@ -1240,6 +1278,8 @@ export class LunaCastSession {
         audioLevelDbov: frameOpts.audioLevelDbov ?? null,
         omitVideoMarking,
         includeSubgroupHeader: true,
+        temporalId: frameOpts.temporalId ?? 0,
+        referenceFrame: frameOpts.referenceFrame === true,
       });
       const uact = {
         type: "OpenUniDataStream",
@@ -1266,6 +1306,7 @@ export class LunaCastSession {
     if (this.closed) return;
     this.closed = true;
     this.rejectConnect?.(new Error(reason || "Session closed during connect"));
+    this.cameraRepair?.close();
     if (this.pendingTransport) {
       try { this.pendingTransport.close(); } catch {}
       this.pendingTransport = null;

@@ -229,6 +229,7 @@ priv struct OutStreamState {
   mut prev_sent_oid : UInt64
   mut prev_keyframe : Bool
   mut prev_delta : Bool
+  mut prev_temporal_id : Byte
   mut prev_priority : Byte
   mut prev_arrival_ms : UInt64
   mut prev_last_piece : Bool

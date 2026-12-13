@@ -10,6 +10,31 @@ const RESUME = 13 / 32;
 const HEALTHY = 9 / 32;
 const MIN_SCALE = 1 / 8;
 
+// Preserve a resume and local requests (rotation, camera restart, failed
+// admission). Only a numbered, redundant peer request may be coalesced.
+export function applyCameraUpdate(layer, update, now = performance.now()) {
+  const resume = layer.dynacastPaused && update.paused === false;
+  if (update.paused != null) layer.dynacastPaused = update.paused;
+  const st = layer.streamState;
+  const target = update.requestedGroup;
+  if (!resume && update.requestKeyframe && target > 0n &&
+      ((st.admittedGroup >= target && now - st.admittedAt < 400) ||
+       (st.encodingGroup >= target && now - st.encodingSince < 200))) return true;
+  if (update.requestKeyframe || update.paused === false) layer.needsKeyframe = true;
+  return false;
+}
+
+// A new IDR can arrive while the preceding GOP still occupies half the
+// WT slots. Give the encoder a temporary smaller target rather than queue
+// an extra picture or change dimensions mid-call. This is a rate hint,
+// not a guaranteed bound on the size of an encoded keyframe.
+export function recoveryBitrate(layer, bitrate, now, occupancy) {
+  if (layer.needsKeyframe && layer.lastKeyframeMs != null && occupancy >= CRITICAL) {
+    layer.reducedUntil = now + 250;
+  }
+  return now < layer.reducedUntil ? Math.max(64000, Math.round(bitrate * 0.7)) : bitrate;
+}
+
 // Keep the single camera's capture, track identity and bitrate budget fixed
 // across size experiments. Only change the encoder at a keyframe boundary.
 const HEIGHTS = [720, 540, 360, 270];

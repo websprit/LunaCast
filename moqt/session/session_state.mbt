@@ -80,6 +80,8 @@ pub(all) enum SessionEvent {
   )
   /// Fetch stream ended with FIN.
   FetchFinished(stream_id~ : UInt64, request_id~ : UInt64)
+  /// A FETCH data stream was reset independently of its request stream.
+  FetchReset(stream_id~ : UInt64, request_id~ : UInt64, code~ : UInt64)
 }
 
 ///|

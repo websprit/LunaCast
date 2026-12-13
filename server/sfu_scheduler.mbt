@@ -171,11 +171,11 @@ fn WorkerRuntime::resolve_alt_group_from_cached_catalog(
 ///     over L2/L3 cascade so sibling workers discover full Simulcast ladders automatically;
 /// 2. Falls back to zero-config discovery of sibling video renditions published under the same
 ///    `room/<room_id>/<uid>` namespace (e.g. `video-180p` + `video-720p`);
-/// 3. Falls back to single-track temporal SVC layers (`base` TID 0 / `full` TID 7) when only one
-///    video rendition exists.
+/// 3. Falls back to a single-track temporal ladder when only one video rendition exists.
 fn WorkerRuntime::resolve_simulcast_demand_layers(
   self : WorkerRuntime,
   track : @wire.FullTrackName,
+  track_id? : @relay.TrackId,
 ) -> (String, Array[@sfu.SimulcastLayer]) {
   let tname = @cluster.decode_utf8_strict(track.name[:]) catch { _ => "video" }
   let is_scr = is_screen_share_track_name(track.name)
@@ -226,15 +226,11 @@ fn WorkerRuntime::resolve_simulcast_demand_layers(
     }
   }
   let ns_s = format_namespace_slash(track.track_ns)
-  (
-    "\{ns_s}/\{tname}",
-    [
-      // Keep the base temporal layer below RFC 9002 initial-RTT BDP (~225-300 kbps) so freshly
-      // established QUIC connections are never deadlocked in congestion pause before RTT sampling.
-      { layer_id: "base", track, bitrate_bps: 150_000L, max_tid: b'\x00', },
-      { layer_id: "full", track, bitrate_bps: 1_200_000L, max_tid: b'\x07', },
-    ],
-  )
+  let rate = match track_id {
+    Some(id) => self.temporal_rates.get(id)
+    None => None
+  }
+  ("\{ns_s}/\{tname}", temporal_demand_layers(track, rate))
 }
 
 ///|
@@ -433,6 +429,10 @@ fn WorkerRuntime::on_sfu_track_published(
     is_system_reserved_namespace(track.track_ns) {
     return
   }
+  if !self.temporal_rates.is_empty() &&
+    self.relay.find_track(track) is Some(tid) {
+    self.temporal_rates.remove(tid)
+  }
   if self.is_track_role_muted(track) {
     self.relay.set_track_muted(track, true)
   }
@@ -597,6 +597,10 @@ fn WorkerRuntime::on_sfu_track_unpublished(
     is_system_reserved_namespace(track.track_ns) {
     return
   }
+  if !self.temporal_rates.is_empty() &&
+    self.relay.find_track(track) is Some(tid) {
+    self.temporal_rates.remove(tid)
+  }
   if self.is_track_role_muted(track) {
     self.relay.set_track_muted(track, true)
   }
@@ -673,13 +677,29 @@ fn WorkerRuntime::on_sfu_media_ingested(
   fobj : @relay.FastObjectRef,
   now_us : Int64,
 ) -> Unit {
-  if self.cfg.server_mode == Relay ||
-    !fobj.is_first_piece() ||
-    fobj.status != @wire.obj_status_normal ||
+  if self.cfg.server_mode == Relay || fobj.status != @wire.obj_status_normal {
+    return
+  }
+  let completed_video = fobj.meta.has_video_marking() &&
+    !fobj.meta.has_audio_level() &&
+    fobj.is_last_piece() &&
+    fobj.payload.length() > 0
+  if (!fobj.is_first_piece() && !completed_video) ||
     @relay.is_event_timeline_name(track.name) {
     return
   }
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  if completed_video {
+    self.observe_temporal_rate(
+      fobj.track_id,
+      fobj.meta.temporal_id(),
+      fobj.payload_len,
+      now_ms,
+    )
+  }
+  if !fobj.is_first_piece() {
+    return
+  }
   if fobj.meta.has_audio_level() {
     let cached_opt = match self.audio_speaker_tid_cache.get(fobj.track_id) {
       Some(v) => v
@@ -806,6 +826,9 @@ fn WorkerRuntime::tick_sfu_controllers(
   let start_us = ctx.clock.now_us()
   defer self.observe_sfu_tick_us(ctx.clock.now_us() - start_us)
   self.sweep_expired_auth_sessions(now_us)
+  if !self.temporal_rates.is_empty() {
+    self.temporal_rates.retain((_, rate) => rate.active(now_ms))
+  }
 
   // 1. Evaluate room ActiveSpeakerObservers and apply dominant-speaker video priority boosts!
   for _, obs in self.room_speakers {

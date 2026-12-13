@@ -71,3 +71,34 @@ test "object IDs are absolute on new frame streams and relative only on continua
   )
   assert_eq(next[0], b'\x01')
 }
+
+///|
+test "video headers carry temporal IDs on independently scheduled streams" {
+  let cli = @wasm_sdk.LunaClient::new()
+  for tid in [b'\x00', b'\x01', b'\x02'] {
+    let frame = cli.encode_loc_frame_header(
+        7UL,
+        12UL,
+        5UL,
+        None,
+        1,
+        timestamp_us=123456UL,
+        temporal_id=tid,
+        reference_frame=tid < b'\x02',
+      ) +
+      b"P"
+    guard @wire.parse_uni_stream_header(frame[:])
+      is Some((Subgroup(header), offset)) else {
+      fail("missing temporal frame header")
+    }
+    let reader = @wire.SubgroupReader::new(header)
+    let chunks = []
+    reader.feed(frame[offset:], true, chunk => chunks.push(chunk))
+    assert_eq(chunks.length(), 1)
+    let meta = @loc.parse_loc_properties(chunks[0].properties)
+    assert_true(meta.has_video_marking())
+    assert_eq(meta.temporal_id(), tid)
+    assert_eq(meta.is_discardable(), tid == b'\x02')
+    assert_eq(meta.timestamp_us(), Some(123456UL))
+  }
+}

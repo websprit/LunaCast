@@ -1,4 +1,37 @@
 ///|
+/// Identity of the current live video path for a latency-sensitive
+/// single-object FETCH. This only controls scheduling and sharing.
+/// Authorization, cache lifetime and FETCH range checks still apply.
+pub fn RelayEngine::video_repair_source(
+  self : RelayEngine,
+  peer : PeerId,
+  track : @wire.FullTrackName,
+  group_id : UInt64,
+  object_id : UInt64,
+) -> (TrackId, PeerId, UInt64)? {
+  guard object_id != 0UL &&
+    self.find_track(track) is Some(tid) &&
+    self.tracks.get(tid.key) is Some(hub) &&
+    !hub.muted &&
+    hub.kind == Video &&
+    hub.publisher_peer.is_valid() &&
+    hub.publisher_peer != peer &&
+    hub.cache.mode() != Disabled else {
+    return None
+  }
+  for b in hub.subs {
+    if b.peer_id == peer &&
+      !b.paused &&
+      !b.sfu_congestion_paused &&
+      b.range_filter is None &&
+      b.range.matches(group_id, object_id) {
+      return Some((tid, hub.publisher_peer, b.req_id))
+    }
+  }
+  None
+}
+
+///|
 /// Relay inspection, server-side track mute enforcement, and DX discovery helpers (`relay/engine_query.mbt`).
 
 ///|

@@ -763,7 +763,8 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                       *, frame_trace: Path | None = None, group_trace: dict | None = None,
                       trace_quic: bool = False, media_trace: dict | None = None,
                       camera_resolution="720p", camera_pacing=False, measure_quality=False,
-                      fec_pct=0, fec_hold=None, video_delivery_ms=500):
+                      fec_pct=0, fec_hold=None, video_delivery_ms=500, fec_window=0, repair_ms=0,
+                      refresh_ms=0, repair_hold=None, temporal_layers=1):
     """Exercise two real WebTransport connections over an impaired UDP proxy."""
     users = ["sender1", "sender2"]
     sessions = []
@@ -786,7 +787,9 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                        accessCode=access_code, e2eeKey=passphrase,
                        cameraResolution=camera_resolution, cameraPacing=camera_pacing,
                        cameraFecPct=fec_pct, videoDeliveryMs=video_delivery_ms,
-                       traceVideo=frame_trace is not None or media_trace is not None)
+                       cameraFecWindow=fec_window, repairMs=repair_ms, refreshMs=refresh_ms,
+                       temporalLayers=temporal_layers,
+                       traceVideo=frame_trace is not None or media_trace is not None or repair_hold is not None)
         join_script = """
             (async (opts) => {
               const {LunaCastSession} = await import('./lunacast_client.js');
@@ -811,7 +814,7 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                 dropLate: {audio: [], video: []}, decoderInputs: {audio: [], video: []},
                 keyframes: {submitted: [], received: [], late: [], decoded: []},
               };
-              if (opts.cameraFecPct) {
+              if (opts.cameraFecPct || opts.repairMs) {
                 probe.repairs = [];
                 window.__lunacastMeeting.onCameraFecRecovered = ({pts, at}) => probe.repairs.push([pts, at]);
               }
@@ -834,6 +837,21 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                   probe.endpoints.push(url);
                   // Observe the same ready promise without awaiting or replacing it.
                   this.ready.then(() => settle('ready'), () => settle('rejected'));
+                  // Keep only time and numeric codes. Reasons can contain
+                  // arbitrary remote text. A rejected close may lack a code.
+                  this.closed.then(info => {
+                    if (attempt.status === 'ready') probe.transportClose = {
+                      afterMs: Math.round(performance.now() - start), code: info?.closeCode ?? null,
+                    };
+                  }, () => {
+                    if (attempt.status === 'ready') probe.transportClose = {
+                      afterMs: Math.round(performance.now() - start), rejected: true,
+                    };
+                  });
+                }
+                close(info) {
+                  if (!probe.transportClose && info) probe.localCloseCode = info.closeCode ?? 0;
+                  return super.close(info);
                 }
               };
               // Trace only this test page. The SDK passes the same Uint8Array
@@ -847,6 +865,12 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                 const execute = LunaCastSession.prototype._execUniAction;
                 LunaCastSession.prototype._execUniAction = function(act) {
                   opening = pending.get(act.payload);
+                  if (opening?.obj === 5 && probe.hold === 'publisher') {
+                    probe.hold = null;
+                    probe.delayed = opening.pts;
+                    opening = undefined;
+                    return new Promise(done => setTimeout(done, 843)).then(() => this._execUniAction(act));
+                  }
                   if (opening) opening.start = clock();
                   try { return execute.call(this, act); }
                   finally { opening = undefined; }
@@ -911,6 +935,17 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                     const kind = ev.track.name.startsWith('audio') ? 'audio' : 'video';
                     const at = clock(), pts = Number(ev.timestampUs);
                     probe.received[kind].push([pts, at]);
+                    if (kind === "video" && ev.objectId === 5n && probe.hold === "subscriber") {
+                      probe.hold = null;
+                      probe.delayed = pts;
+                      probe.heldVideo = [[pts, null]];
+                      ev.receivedAtMs = performance.now();
+                      setTimeout(() => {
+                        probe.heldVideo[0][1] = clock();
+                        handle.call(this, ev);
+                      }, 843);
+                      return;
+                    }
                     if (ev.schedule.kind === 'DropLate') {
                       probe.dropLate[kind].push(at);
                       if (trace && kind === 'video') trace.late.push(pts);
@@ -1010,8 +1045,10 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
               // Exercise the actual lobby preset for the adaptive slow start.
               if (opts.cameraResolution === 'adaptive-ramp') {
                 const menu = document.getElementById('videoModeSelect');
-                menu.value = opts.cameraResolution;
-                if (menu.value !== opts.cameraResolution) throw Error('Missing adaptive preset');
+                const preset = opts.repairMs === 100 ? 'adaptive-repair' : opts.cameraResolution;
+                menu.value = preset;
+                if (menu.value !== preset) throw Error('Missing adaptive preset');
+                if (preset === 'adaptive-repair') delete opts.repairMs;
                 delete opts.videoMode;
                 delete opts.cameraResolution;
               }
@@ -1058,6 +1095,12 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
         for uid, sid in zip(users, sessions):
             if eval_await(cdp, sid, "window.netemProbe.deliveryMs") != video_delivery_ms:
                 raise RuntimeError(f"{uid} did not subscribe with the requested video timeout")
+    initial_extra = {}
+    for uid, sid in zip(users, sessions):
+        if repair_ms or temporal_layers > 1:
+            initial_extra[uid] = eval_await(cdp, sid, "window.__lunacastMeeting.snapshot()")
+        if repair_hold:
+            eval_await(cdp, sid, "window.netemProbe.hold=" + json.dumps(repair_hold))
     if fec_pct:
         initial_fec = {}
         for uid, sid in zip(users, sessions):
@@ -1094,7 +1137,37 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
     for uid, sid in zip(users, sessions):
         snap = eval_await(cdp, sid, "window.__lunacastMeeting.snapshot()")
         probe = eval_await(cdp, sid, "window.netemProbe")
-        if fec_pct:
+        if "transportClose" in probe or "localCloseCode" in probe:
+            closed = probe.get("transportClose", {})
+            diag = {k: v for k, v in (("after_ms", closed.get("afterMs")), ("code", closed.get("code")),
+                                      ("local_code", probe.get("localCloseCode"))) if type(v) is int}
+            diag["rejected"] = closed.get("rejected") is True
+            print("CHROME_NETEM_CLOSED", uid, json.dumps(diag))
+        for active, key, label in [(repair_ms, "cameraRepair", "REPAIR"),
+                                   (temporal_layers > 1, "cameraTemporal", "TEMPORAL")]:
+            if not active:
+                continue
+            stats = snap.get(key)
+            if not stats or not initial_extra[uid].get(key):
+                failures.append(f"{uid} missing {label} instrumentation (joined={snap['joined']})")
+                if key == "cameraRepair":
+                    merge_authenticated_repairs(probe)
+                continue
+            totals = {k: v - initial_extra[uid][key][k] for k, v in stats.items()}
+            print("CHROME_NETEM_" + label, uid, json.dumps(totals))
+            if totals["invalid"]:
+                failures.append(f"{uid} invalid {label} observations")
+            if key == "cameraRepair":
+                merge_authenticated_repairs(probe)
+                if repair_hold and (not totals["duplicates"] or not totals["recovered"]
+                                    or (repair_hold == "publisher" and not totals["served"])):
+                    failures.append(f"{uid} did not repair and deduplicate the held reference")
+            elif not totals["base"] or not totals["enhancement"]:
+                failures.append(f"{uid} missing temporal layer")
+        if fec_pct and not snap.get("cameraFec"):
+            merge_authenticated_repairs(probe)
+            failures.append(f"{uid} lost FEC instrumentation (joined={snap['joined']})")
+        elif fec_pct:
             stats = snap["cameraFec"]
             merge_authenticated_repairs(probe)
             totals = {k: v - initial_fec[uid][k] for k, v in stats.items()
@@ -1127,6 +1200,12 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                 f"rx={snap['stats']['e2eeDecryptedFrames']}, tx={snap['stats']['e2eeEncryptedFrames']})"
             )
         probes.append(probe)
+    if repair_hold:
+        for i, probe in enumerate(probes):
+            rx = probes[1-i] if repair_hold == "publisher" else probe
+            pts = probe.get("delayed")
+            if pts is None or pts not in dict(rx["repairs"]) or pts not in dict(rx["decoded"]["video"]):
+                failures.append(f"{users[i]} held P5 was not repaired and decoded")
     if media_trace is not None:
         media_trace.update(start_ms=start_ms, end_ms=end_ms, endpoint=wt_url,
                            frames=[p["trace"]["frames"] for p in probes],
@@ -1158,7 +1237,8 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
          handshake_mode: str = "sdk", frame_trace: Path | None = None,
          group_trace: dict | None = None, netlog: Path | None = None,
          media_trace: dict | None = None, camera_resolution="720p", camera_pacing=False,
-         measure_quality=False, fec_pct=0, fec_hold=None, video_delivery_ms=500) -> int:
+         measure_quality=False, fec_pct=0, fec_hold=None, video_delivery_ms=500,
+         fec_window=0, repair_ms=0, refresh_ms=0, repair_hold=None, temporal_layers=1, repair_fanout=None) -> int:
     signal.signal(signal.SIGTERM, lambda _sig, _frm: sys.exit(143))
 
     chrome_bin = find_chrome_binary()
@@ -1304,6 +1384,11 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             quic_origins.append(f"{lan_ip}:{quic_port}")
         cdp = HttpsAwareCdpSession(chrome_bin, quic_origins, netlog=netlog)
         print(f"[INFO] {cdp.call('Browser.getVersion')['product']}, SFU={sfu_host}")
+        if repair_fanout is not None:
+            from chrome_repair_fanout import verify_repair_fanout
+            running_netem = True
+            repair_fanout.update(verify_repair_fanout(cdp, web_port, access_code, f"https://{sfu_host}:{quic_port}/moq"))
+            return 0
 
         alice_url = f"https://{alice_host}:{web_port}/meeting.html?room=standup&uid=alice"
         bob_url = f"https://127.0.0.1:{web_port}/meeting.html?room=standup&uid=bob"
@@ -1596,7 +1681,9 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
                                   frame_trace=frame_trace, group_trace=group_trace, trace_quic=bool(netlog),
                                   media_trace=media_trace, camera_resolution=camera_resolution,
                                   camera_pacing=camera_pacing, measure_quality=measure_quality,
-                                  fec_pct=fec_pct, fec_hold=fec_hold, video_delivery_ms=video_delivery_ms)
+                                  fec_pct=fec_pct, fec_hold=fec_hold, video_delivery_ms=video_delivery_ms,
+                                  fec_window=fec_window, repair_ms=repair_ms, refresh_ms=refresh_ms,
+                                  repair_hold=repair_hold, temporal_layers=temporal_layers)
             except Exception:
                 if handshake_batches:
                     # A failed call can still be publishing. Isolate the probe

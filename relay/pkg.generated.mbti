@@ -221,7 +221,7 @@ pub fn PeerPacer::update_subscription_priority(Self, SubKey, Byte, UInt64) -> Un
 #derive(Eq, @debug.Debug)
 pub(all) enum PeerStreamInfo {
   Missing
-  Media(sub~ : SubKey, kind~ : TrackKind, group_id~ : UInt64, object_id~ : UInt64, is_keyframe~ : Bool, is_delta~ : Bool, auxiliary_event~ : Bool, newer_keyframe~ : Bool, pub_priority~ : Byte, arrival_ms~ : UInt64, delivery_timeout_ms~ : UInt64, last_piece~ : Bool)
+  Media(sub~ : SubKey, kind~ : TrackKind, group_id~ : UInt64, object_id~ : UInt64, is_keyframe~ : Bool, is_delta~ : Bool, temporal_id~ : Byte, auxiliary_event~ : Bool, newer_keyframe~ : Bool, pub_priority~ : Byte, arrival_ms~ : UInt64, delivery_timeout_ms~ : UInt64, last_piece~ : Bool)
 }
 
 pub(all) struct RelayConfig {
@@ -311,6 +311,7 @@ pub fn RelayEngine::unsubscribe(Self, PeerId, UInt64, on_upstream? : (UpstreamAc
 pub fn RelayEngine::unsubscribe_namespace(Self, PeerId, UInt64, @wire.TrackNamespace) -> Bool
 pub fn RelayEngine::unsubscribe_tracks(Self, PeerId, UInt64, on_upstream? : (UpstreamAction) -> Unit) -> Bool
 pub fn RelayEngine::update_subscription(Self, PeerId, UInt64, Array[@wire.MessageParam], on_upstream? : (UpstreamAction) -> Unit) -> Bool
+pub fn RelayEngine::video_repair_source(Self, PeerId, @wire.FullTrackName, UInt64, UInt64) -> (TrackId, PeerId, UInt64)?
 
 pub(all) struct RelayStats {
   active_peers : Int32

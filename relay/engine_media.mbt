@@ -531,6 +531,7 @@ pub(all) enum PeerStreamInfo {
     object_id~ : UInt64,
     is_keyframe~ : Bool,
     is_delta~ : Bool,
+    temporal_id~ : Byte,
     auxiliary_event~ : Bool,
     newer_keyframe~ : Bool,
     pub_priority~ : Byte,
@@ -558,6 +559,7 @@ pub fn RelayEngine::peer_stream_info(
         object_id=st.prev_sent_oid,
         is_keyframe=st.prev_keyframe,
         is_delta=st.prev_delta,
+        temporal_id=st.prev_temporal_id,
         auxiliary_event=st.kind == Data &&
           self.tracks.get(st.sub.track.key) is Some(hub) &&
           !is_system_lunacast_namespace(hub.full_name.track_ns) &&

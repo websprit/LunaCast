@@ -263,8 +263,19 @@ test "Stage B1: AuthVerifier enforces segment-wise HS256/EdDSA prefix grants, Sc
 
 ///|
 async test "Stage B1: Live MOQT server enforces JWT REGISTER/USE_ALIAS and runtime revocation over QUIC" {
+  check_alias_revocation(Relay)
+}
+
+///|
+async test "SFU removes the live session after revoking its registered JWT generation" {
+  check_alias_revocation(Sfu)
+}
+
+///|
+async fn check_alias_revocation(server_mode : @server.ServerMode) -> Unit {
   let hs_secret = b"lunacast-live-e2e-jwt-secret-key-32b"
   let cfg = @server.LunaCastConfig::default().with_overrides(
+    server_mode~,
     role=Standalone,
     listen_udp="127.0.0.1:0",
     loop_listen_tcp="127.0.0.1:0",
@@ -284,20 +295,25 @@ async test "Stage B1: Live MOQT server enforces JWT REGISTER/USE_ALIAS and runti
     }
     let info = ready_opt.unwrap()
     let ep = info.quic_addr.to_string()
-    let cli = @testkit.MoqtNetClient::connect(ep, info.cert_der)
-    assert_true(cli.wait_established())
 
     let allowed_track = mk_track([b"room", b"alpha", b"alice"], b"cam")
     let forbidden_track = mk_track([b"room", b"alpha", b"bob"], b"cam")
 
     // 1. Publishing without token MUST fail with `req_err_unauthorized (0x1)`.
-    assert_true(cli.publish_track(allowed_track, 0UL))
-    for _i = 0; _i < 20 && cli.last_req_error() is None; _i = _i + 1 {
-      cli.pump_once(wait_ms=6)
+    // last_req_error persists across successful requests. Keep this denial
+    // separate so step 4 must observe the actual response to its PUBLISH.
+    let anon = @testkit.MoqtNetClient::connect(ep, info.cert_der)
+    assert_true(anon.wait_established())
+    assert_true(anon.publish_track(allowed_track, 0UL))
+    for _i = 0; _i < 20 && anon.last_req_error() is None; _i = _i + 1 {
+      anon.pump_once(wait_ms=6)
     }
-    assert_eq(cli.last_req_error(), Some(@wire.req_err_unauthorized))
+    assert_eq(anon.last_req_error(), Some(@wire.req_err_unauthorized))
+    anon.close()
 
     // 2. Mint valid JWT (gen=1) and REGISTER under alias=1 on first PUBLISH -> succeeds!
+    let cli = @testkit.MoqtNetClient::connect(ep, info.cert_der)
+    assert_true(cli.wait_established())
     let exp_sec = @async.now() / 1000L + 600L
     let claims = @server.build_jwt_claims(
       subject="alice",
@@ -341,6 +357,7 @@ async test "Stage B1: Live MOQT server enforces JWT REGISTER/USE_ALIAS and runti
     assert_eq(cli.sub_ok_count(), 1)
 
     // 4. Attempting to PUBLISH to `room/alpha/bob` with alice's alias -> `UNAUTHORIZED (0x1)`!
+    assert_true(cli.last_req_error() is None)
     assert_true(
       cli.publish_track_with_props(forbidden_track, 2UL, [], params=[use_param])
       is Some(_),
@@ -353,18 +370,27 @@ async test "Stage B1: Live MOQT server enforces JWT REGISTER/USE_ALIAS and runti
     }
     assert_eq(cli.last_req_error(), Some(@wire.req_err_unauthorized))
 
-    // 5. Server revokes alice's generation (< 2) -> next USE_ALIAS fails with `EXPIRED_AUTH_TOKEN (0x5)`!
+    // 5. A relay must return EXPIRED_AUTH_TOKEN. In SFU mode the
+    // periodic grant sweep can close the session before that reply.
     rt.auth_verifier().revoke_subject_below("alice", 2L)
     assert_true(
       cli.subscribe_track_with_params(forbidden_track, [use_param]) is Some(_),
     )
-    for _i = 0; _i < 25; _i = _i + 1 {
+    let deadline = @async.now() + 1500L
+    while cli.is_established() && @async.now() < deadline {
       cli.pump_once(wait_ms=5)
-      if cli.last_req_error() == Some(@wire.req_err_expired_auth_token) {
+      if server_mode is Relay &&
+        cli.last_req_error() == Some(@wire.req_err_expired_auth_token) {
         break
       }
     }
-    assert_eq(cli.last_req_error(), Some(@wire.req_err_expired_auth_token))
+    assert_eq(cli.sub_ok_count(), 1)
+    assert_eq(cli.pub_ok_count(), 1)
+    match server_mode {
+      Relay =>
+        assert_eq(cli.last_req_error(), Some(@wire.req_err_expired_auth_token))
+      Sfu => assert_false(cli.is_established())
+    }
 
     cli.close()
     rt.stop()
