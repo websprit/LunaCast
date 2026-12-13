@@ -101,7 +101,8 @@ media_trial priority loss10_rtt60_reord2 20261209 --quic-media-policy priority
 - `--camera-resolution` 可将编码分辨率固定为 `720p`（默认）、`540p` 或 `360p`，保持采集方式和轨道标识不变。`adaptive` 从 720p 起步，`adaptive-ramp` 从 360p 和目标码率的八分之一起步。两者都在持续受压或恢复后，按关键帧边界在 720p、540p、360p 和 270p 间逐级调节。应同时查看解码尺寸、视频载荷码率和实时帧率。会议页的 Video Quality 可选 Adaptive Single Layer。WebSocket 回退时仍会慢启动，但读不到 WebTransport 写入积压。
 - `--camera-pacing` 根据本地 WebTransport 待完成字节和近期写入完成速度，拉开 IDR 之后几次采集的间隔。必要时可在编码前跳过一次原始采集。本地占用率仅反映压力，网络发包节奏仍由 QUIC 控制。
 - `--measure-quality` 对编码器输入抽样，按时间戳与解码帧配对，在 320×180 亮度网格上比较。两页通过内存中的 BroadcastChannel 交换参考样本。PSNR 基于合并后的均方误差，SSIM 按局部块计算。报告分数时同时给出匹配样本数和参考样本数。缺帧、停顿、原分辨率细节及主观画质需要另行评估。
-- `--quic-media-policy priority` 让 SFU 对新数据和重传数据一起排序。控制流与密钥轮换保持 0 级，依次是音频（−1）、关键帧（−2）、已订阅的房间轨道 `events-lc-idr-v1` 上的对象 0（−3）、请求的摄像头补帧（−4）、基础视频层（−5）、T1（−6）、更高层（−7）和其他辅助事件（−8）。每八次调度中有六次优先按级别选择，一次让新数据轮询，一次推进最早的重传，空闲队列让出机会。流控、发包节奏和探测仍然生效。该策略只改变下行调度。
+- `--quic-media-policy priority` 让 SFU 对新数据和重传数据一起排序。控制流与密钥轮换保持 0 级，依次是音频（−1）、关键帧（−2）、已订阅的房间轨道 `events-lc-idr-v1` 或 `events-lc-idr-v2` 上的对象 0（−3）、请求的摄像头补帧（−4）、基础视频层（−5）、T1（−6）、更高层（−7）和其他辅助事件（−8）。每八次调度中有六次优先按级别选择，一次让新数据轮询，一次推进最早的重传，空闲队列让出机会。流控、发包节奏和探测仍然生效。该策略只改变下行调度。
+- `--quic-media-policy keyframe` 让新关键帧与校验片同为 −3 级。独立关键帧流首次打包 FIN 后，下一轮媒体调度将仍有未确认字节的当前关键帧提到 −2 级。被替代后降到 −5 级，不启用过期丢弃。配合 `--media-trace` 查看 `CHROME_NETEM_IDR_PRIORITY`。`retry` 表示提权期间观察到的重复发送，含探测。首次 FIN 至下一轮调度间的重传可能仍使用初始优先级。
 
 ### 区分关闭通知延迟与真实断流
 
@@ -152,11 +153,11 @@ python3 scripts/bench_chrome_k8s.py --namespace "$NS" --image "$IMG" \
   --quic-cc bbr --quic-media-policy priority --repair-fanout
 ```
 
-复现会议大厅档位时，使用 `--camera-resolution adaptive-ramp --repair-ms 100`，再设置 `--key-recovery`。`adaptive-repair` 对应 `full`，`adaptive-fetch` 对应 `adaptive`，`adaptive-sliding` 对应 `sliding`。两端都应使用 SFrame 和 WebTransport 并选择相同档位。普通会议默认关闭补帧。基准脚本中，省略 `--repair-ms` 可验证普通自适应恢复，加上 `--repair-ms 100 --key-recovery off` 可复现原先仅用 FETCH 的方案。固定计时需要同组两个已认证的后续帧。两个自适应计时档位等满基础间隔后，一张已认证、有调度时间且紧邻缺口的后续帧也能触发请求。前提是本地压力低、没有更新的组、同轨近期没有慢响应或低收益补帧。基础等待时间可设为 40–240 毫秒。
+复现会议大厅档位时，使用 `--camera-resolution adaptive-ramp --repair-ms 100`，再设置 `--key-recovery`。`adaptive-repair` 对应 `full`，`adaptive-fetch` 对应 `adaptive`，`adaptive-sliding` 对应 `sliding`，`adaptive-idr` 对应 `idr`。两端都应使用 SFrame 和 WebTransport 并选择相同档位。普通会议默认关闭补帧。基准脚本中，省略 `--repair-ms` 可验证普通自适应恢复，加上 `--repair-ms 100 --key-recovery off` 可复现原先仅用 FETCH 的方案。固定计时需要同组两个已认证的后续帧。三个自适应计时档位等满基础间隔后，一张已认证、有调度时间且紧邻缺口的后续帧也能触发请求。前提是本地压力低、没有更新的组、同轨近期没有慢响应或低收益补帧。基础等待时间可设为 40–240 毫秒。
 
 SFU 在常规 FETCH 鉴权后优先读取缓存。同一发布者、轨道和对象的缓存未命中请求，可在剩余期限至少 400 毫秒时合并，最多 32 个订阅端。发布端保留最多 64 个原始密文，每个不超过 16 KiB，最长 1 秒。发布端补发额度为已接纳视频密文的 10%，积累上限为 32 KiB。这个限制不包括 SFU 缓存命中、协议开销和重传。接收端最多同时保留 8 个请求，每个请求的等待上限为 500 毫秒。单轨最短间隔为 400 毫秒，依据实测响应时间与超时次数延长至最多 1,600 毫秒。SFU 每条接收连接每秒最多接纳 16 个补帧请求，同时最多保留 16 条待确认的响应流。单独停止一条响应流即可释放其排队的载荷，其他订阅端不受影响。
 
-`CHROME_NETEM_REPAIR` 区分收到响应、认证成功、迟到和去重。对照同一时间戳的 `decoded_ms` 与 `draw_ms` 判断是否真正恢复。每个注入方向将 P5 原件延迟 843 毫秒。订阅端在看到原件后暂扣，发布端在交给 WebTransport 前暂扣。带媒体追踪时检查 `CHROME_NETEM_FETCH_PATHS`。单独运行的 `--repair-fanout` 使用直连 WebTransport，一发三收，另将回源数据流延迟 60 毫秒来验证合并。该场景不施加随机丢包。使用 `--repair-fanout adaptive` 可在相同条件下验证自适应 FETCH 时机。
+`CHROME_NETEM_REPAIR` 区分收到响应、认证成功、迟到和去重。对照同一时间戳的 `decoded_ms` 与 `draw_ms` 判断是否真正恢复。每个注入方向将 P5 原件延迟 843 毫秒。订阅端在看到原件后暂扣，发布端在交给 WebTransport 前暂扣。带媒体追踪时检查 `CHROME_NETEM_FETCH_PATHS`。单独运行的 `--repair-fanout` 使用直连 WebTransport，一发三收，另将回源数据流延迟 60 毫秒来验证合并。该场景不施加随机丢包。使用 `--repair-fanout adaptive` 可在相同条件下验证自适应 FETCH 时机。加上 `--repair-fanout idr --quic-media-policy keyframe` 可独立验证三名只接收音视频的订阅者均对同一张关键帧发回有效回执。
 
 用 `--repair-hold isolated` 验证单后续帧补取。接收端扣住原始 P5 共 843 毫秒。最初 340 毫秒仅允许同组 P6 继续通过，暂存 P7 及更后的差分帧。两端都须在期限和实际放行之前，通过一次单后续帧 FETCH 补回 P5、解码 P5 并绘制 P6，且原始 P5 放行后须被识别为重复帧。`CHROME_NETEM_ISOLATED` 以原始 P5 到达为零点记录各阶段毫秒数。
 
@@ -167,7 +168,7 @@ SFU 在常规 FETCH 鉴权后优先读取缓存。同一发布者、轨道和对
 ### 对比关键帧保护、自适应 FETCH 与滑动窗口 FEC
 
 ```sh
-for variant in off selective budget full adaptive sliding
+for variant in off selective budget full adaptive sliding idr
 do
   media_trial "idr_$variant" loss20_rtt60_reord2 20261217 --camera-resolution adaptive-ramp \
     --repair-ms 100 --key-recovery "$variant" --measure-quality --frame-trace "$OUT/frames-$variant.csv"
@@ -177,9 +178,11 @@ do
   media_trial "tail_$shards" loss1_rtt30 20261218 --camera-resolution adaptive-ramp \
     --repair-ms 100 --key-recovery full --key-hold "$shards" --frame-trace "$OUT/tail-$shards.csv"
 done
+media_trial tail_3 loss1_rtt30 20261243 --camera-resolution adaptive-ramp --repair-ms 100 \
+  --key-recovery idr --key-hold 3 --quic-media-policy keyframe --frame-trace "$OUT/tail-3.csv"
 ```
 
-按顺序添加下列机制，前一档作为对照组。六组均保留原始视频轨。测试时保持 SFU 策略相同，另用 `--quic-media-policy priority` 或 `both` 复测下行排序。请将 `--camera-fec-pct` 和时间分层实验分开运行。
+`sliding` 和 `idr` 分别以 `adaptive` 为对照。所有档位均保留原始视频轨。测试时保持 SFU 策略相同，另用 `--quic-media-policy priority` 或 `both` 复测下行排序。请将 `--camera-fec-pct` 和时间分层实验分开运行。
 
 | `--key-recovery` | 相对前一档增加的行为 |
 | --- | --- |
@@ -189,14 +192,19 @@ done
 | `full` | 编码后按关键帧实际大小与 420 毫秒内的预计剩余写入能力，最多发送两片校验。源分片至少四片时才允许发送第二片。繁忙时最多一片，严重积压时不发送。接收端只靠原始视频轨也能正常播放。 |
 | `adaptive` | 将初始 FETCH 等待阈值提前或推后最多 40 毫秒，限制在 40–240 毫秒内。只统计补上当前缺口后可立即解码的连续后续帧，并考虑近期 FETCH 往返时间、绘制与参考帧期限。槽位占用达到 11/32、近期发生超时或紧随缺口的连续帧少于两帧时，可多等一会儿原件。原有退避和刷新时机仍然生效。 |
 | `sliding` | 对连续四个差分帧组成的重叠窗口增加单独加密的异或校验，保留自适应 FETCH 和关键帧校验。 |
+| `idr` | 保留自适应 FETCH，改用 v2 关键帧校验和加密回执，不开启差分帧窗口。 |
 
-关键帧校验只保护大于 720 字节且不超过 16 KiB 的摄像头关键帧密文。按每片最多 720 字节均分，在 GF(256) 上计算 P（异或）和 Q（加权异或）。每片校验和元数据单独通过 SFrame 保护，使用 `events-lc-idr-v1` 时间线的独立流。按发送端累计，含 Base64 的 JSON 记录字节数不超过已接纳摄像头密文字节数的 8%，可积累额度上限为 2,400 字节。这里不含协议开销、重传和另计的 FETCH 流量。
+**v1** 关键帧校验只保护大于 720 字节且不超过 16 KiB 的摄像头关键帧密文。按每片最多 720 字节均分，在 GF(256) 上计算 P（异或）和 Q（加权异或）。每片校验和元数据单独通过 SFrame 保护，使用 `events-lc-idr-v1` 时间线的独立流。按发送端累计，含 Base64 的 JSON 记录字节数不超过已接纳摄像头密文字节数的 8%，可积累额度上限为 2,400 字节。这里不含协议开销、重传和另计的 FETCH 流量。
 
 WebTransport 按序交付原件，接收端只能看到缺口之前的连续前缀。若已有可读的 SFrame 头且只缺最后一片，P 或 Q 任一片即可补齐。若缺最后两片则两者都需要。更早的缺口可能遮住更多数据，仍需等待原件或刷新。接收端同时保留最多 32 个候选，每个最多 600 毫秒。重建密文仍需通过视频认证和防重放检查。
 
-`CHROME_NETEM_KEY` 按整场通话累计，包含预热阶段。`keyParityZero/One/Two` 是编码后允许的校验片数分布，实际发送请看 `paritySent`。`recovered` 计入已通过认证的关键帧。`CHROME_NETEM_REPAIR` 按采样区间统计，`useful` 计入已提交解码的补帧，`lowYieldSkipped` 包含推迟后仍可能发出的请求。判断是否提前绘制仍需核对同一帧的时间戳。
+**v2** 同样只保护 721–16,384 字节的密文，通过 `events-lc-idr-v2` 传送校验片。每张关键帧在 720、512、384 字节三种上限下分别均分密文，按剩余写入能力和可支配额度选择能覆盖最长帧尾的方案。校验预算仍为 8%，最多积累 3,600 字节。每个事件最多 1,200 字节。第三条校验式 R 在 GF(256) 上为第 i 片赋予 2^(2i) 的权重。三条校验式可恢复最多三片，缺少可读前缀时仍需等待原件。按 `keyNarrow`、`thirdSent` 和 `recoveredThree` 分别检查窄片选择、实际第三片发送和三片恢复。
 
-`--key-hold 1` 或 `2` 将两端各一张符合条件的关键帧尾部暂扣 843 毫秒。用 `CHROME_NETEM_KEY_HOLD` 核对同一时间戳的认证、解码和绘制是否都在尾部放行前完成，并确认原件到达后被去重。此项与 `--repair-hold` 互斥。功能注入和自然丢包分别统计，见[关键帧恢复对照测试](./benchmarks/keyframe-recovery-20261213.zh-CN.md)。
+**确认反馈** 使用单独的 `events-lc-idr-ack-v1` 加密轨。发送端核对发布者、轨道、组、密钥编号与计数器，每个订阅者只计一次。只采纳发布后 2 秒内到达的回执。确认耗时超过 450 毫秒时，根据耗时、密文大小和当前压力，下一张关键帧的目标码率最多再降低 15%（繁忙时 25%）。保持 64 kbit/s 下限，多个有效样本只取调节幅度最大的一个，用一次即清除，收到后 2.5 秒过期。WebCodecs 决定最终字节数。`ackDelayMs / ackReceived` 是含回程的平均确认耗时，单向到达和绘制耗时请查逐帧追踪。`ackBytes` 单独统计。回执拥塞或未授权时继续使用本地预算。`ackSkipped` 统计跳过的回执处理，`keyOversized` 统计超出校验大小上限的关键帧。
+
+`CHROME_NETEM_KEY` 按整场通话累计，包含预热阶段。`keyParityZero/One/Two/Three` 是编码后允许的校验片数分布，实际发送请看 `paritySent`。`recovered` 计入已通过认证的关键帧。`CHROME_NETEM_REPAIR` 按采样区间统计，`useful` 计入已提交解码的补帧，`lowYieldSkipped` 包含推迟后仍可能发出的请求。判断是否提前绘制仍需核对同一帧的时间戳。
+
+`--key-hold 1`、`2` 或仅限 `idr` 的 `3` 将两端各一张符合条件的关键帧尾部暂扣 843 毫秒。用 `CHROME_NETEM_KEY_HOLD` 核对同一时间戳的认证、解码和绘制是否都在尾部放行前完成，并确认原件到达后被去重。此项与 `--repair-hold` 互斥。功能注入和自然丢包分别统计，见[关键帧恢复对照测试](./benchmarks/keyframe-recovery-20261213.zh-CN.md)。
 
 ### 解读自适应 FETCH 与滑动窗口 FEC 指标
 

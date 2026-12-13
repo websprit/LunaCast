@@ -1,18 +1,39 @@
 ///|
 /// Opt-in experiments. Stream ordering and retirement can be measured
 /// independently. The default retains the transport's original policy.
-let media_policy : String = @env.get_env_var("LUNACAST_QUIC_MEDIA_POLICY").unwrap_or(
-  "off",
+let media_policy : MediaPolicy = MediaPolicy::parse(
+  @env.get_env_var("LUNACAST_QUIC_MEDIA_POLICY").unwrap_or("off"),
 )
 
 ///|
-let rank_media : Bool = media_policy == "priority" || media_policy == "both"
+priv struct MediaPolicy {
+  rank : Bool
+  expire : Bool
+  keyframe : Bool
+}
 
 ///|
-let expire_media : Bool = media_policy == "expire" || media_policy == "both"
+fn MediaPolicy::parse(value : String) -> MediaPolicy {
+  {
+    rank: value == "priority" || value == "both" || value == "keyframe",
+    expire: value == "expire" || value == "both",
+    keyframe: value == "keyframe",
+  }
+}
+
+///|
+priv enum KeyframeRecovery {
+  Inactive
+  AwaitFin
+  FinSent
+  Promoted
+}
 
 ///|
 let repair_stream_priority : Int32 = -4
+
+///|
+let keyframe_retry_priority : Int32 = -2
 
 ///|
 /// Keep reliable request and control streams at their default rank (0).
@@ -20,10 +41,18 @@ fn media_stream_priority(
   relay : @relay.RelayEngine,
   peer : @relay.PeerId,
   info : @relay.PeerStreamInfo,
+  keyframe~ : Bool = false,
 ) -> Int32 {
   match info {
     Media(kind=Audio, ..) => -1
-    Media(kind=Video, is_keyframe=true, ..) => -2
+    // Interleave new IDR and parity bytes. Reserve the higher video
+    // rank for a stream whose last fresh STREAM frame has been built.
+    Media(kind=Video, is_keyframe=true, ..) =>
+      if keyframe {
+        -3
+      } else {
+        keyframe_retry_priority
+      }
     Media(kind=Video, temporal_id=b'\x00', ..) => -5
     Media(kind=Video, temporal_id=b'\x01', ..) => -6
     Media(kind=Video, ..) => -7
@@ -32,7 +61,7 @@ fn media_stream_priority(
       // delta repair. A rebound subscription may still have old streams.
       guard object_id == 0UL &&
         relay.subscription_track(peer, sub.req_id) is Some(track) &&
-        track.name == b"events-lc-idr-v1" &&
+        (track.name == b"events-lc-idr-v1" || track.name == b"events-lc-idr-v2") &&
         track.track_ns.parts.length() == 3 &&
         track.track_ns.parts[0] == b"room" &&
         !track.track_ns.parts[1].is_empty() &&
@@ -117,20 +146,64 @@ fn ActivePeerConn::classify_media(
   // A second object on this stream can share earlier reference bytes.
   // Never revoke a multiplexed stream or demote its initial picture.
   if !fresh {
+    slot.recovery = Inactive
     slot.single_delta = false
     slot.delta_expiry_ms = 0UL
     return
   }
   let info = relay.peer_stream_info(self.peer_id, slot.pacer_sid)
-  if rank_media {
-    let rank = media_stream_priority(relay, self.peer_id, info)
+  if self.policy.rank {
+    let keyframe = self.policy.keyframe
+    if keyframe && info is Media(kind=Video, is_keyframe=true, ..) {
+      slot.recovery = AwaitFin
+    }
+    let rank = media_stream_priority(relay, self.peer_id, info, keyframe~)
     if rank != 0 {
       sess.set_stream_priority(slot.quic_sid, rank)
     }
   }
-  if expire_media {
+  if self.policy.expire {
     slot.single_delta = delta_candidate(info)
     slot.delta_expiry_ms = media_stream_expiry(info)
+  }
+}
+
+///|
+/// A queued FIN alone says nothing about packetization. After the observer
+/// sees the first FIN, this stream can only retransmit. Change its rank
+/// from the pump, never by re-entering MoonQUIC from the observer.
+fn ActivePeerConn::refresh_keyframe(
+  self : ActivePeerConn,
+  sess : @driver.QuicPeer,
+  relay : @relay.RelayEngine,
+  slot : OutUniTrack,
+) -> Unit {
+  guard slot.fin_written && slot.unacked_bytes > 0 else { return }
+  let info = relay.peer_stream_info(self.peer_id, slot.pacer_sid)
+  let current = info
+    is Media(
+      kind=Video,
+      is_keyframe=true,
+      last_piece=true,
+      newer_keyframe=false,
+      ..
+    )
+  if current && slot.recovery is Promoted {
+    return
+  }
+  // A newer complete keyframe may still be in flight. Keep the old
+  // reference reliable, but let it share ordinary video opportunities.
+  slot.recovery = if current { Promoted } else { Inactive }
+  sess.set_stream_priority(
+    slot.quic_sid,
+    if current {
+      keyframe_retry_priority
+    } else {
+      -5
+    },
+  )
+  if self.media_trace is Some(trace) {
+    trace.keyframe_priority(slot.quic_sid, current)
   }
 }
 

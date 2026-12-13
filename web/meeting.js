@@ -211,8 +211,8 @@ const REPAIR_PRESETS = new Map([
   ["adaptive-repair", "full"],
   ["adaptive-fetch", "adaptive"],
   ["adaptive-sliding", "sliding"],
+  ["adaptive-idr", "idr"],
 ]);
-const IDR_TIMELINE = "events-lc-idr-v1";
 const SLIDING_TIMELINE = "events-lc-slide-v1";
 let forceCameraKeyframe = false;
 
@@ -1135,7 +1135,8 @@ async function reconcileCatalogTracks(activeSess, tracks) {
 
   for (const tr of tracks) {
     if (!tr || !tr.namespace || !tr.name || tr.namespace === selfNs) continue;
-    if (tr.name === IDR_TIMELINE && !activeSess.keyFec) continue;
+    if (tr.name.startsWith("events-lc-idr-") &&
+        tr.name !== activeSess.keyFec?.name && tr.name !== activeSess.keyDelivery?.name) continue;
     if (tr.name === SLIDING_TIMELINE && !activeSess.slidingFec) continue;
     // Experimental parity is useful only to the peer advertising exactly
     // the same budget. Never subscribe to a mismatched repair track.
@@ -1419,9 +1420,13 @@ function openVideoEncoder(
       const alignedTsUs = normTs(chunk.timestamp);
       const sendPayload = (wireBytes) => {
         if (session !== activeSess || st.closed) return Promise.resolve();
-        const parity = isKf && !isScreen && activeSess.keyBudget
-          ? activeSess.keyBudget.parity(wireBytes.length, activeSess.mediaSendOccupancy, st.keyWrites)
+        const budget = isKf && !isScreen ? activeSess.keyBudget : null;
+        const publishedAt = budget ? performance.now() : 0;
+        const parity = budget
+          ? budget.parity(wireBytes.length, activeSess.mediaSendOccupancy, st.keyWrites,
+              publishedAt, activeSess.keyFec?.available(wireBytes.length))
           : 0;
+        const profile = budget?.profile;
         return activeSess
           .publishLocFrame({
             trackAlias: alias,
@@ -1454,7 +1459,8 @@ function openVideoEncoder(
                   payload: wireBytes, isKeyframe: isKf,
                 };
                 activeSess.cameraRepair?.source(label, source);
-                activeSess.keyFec?.source(source, parity);
+                if (isKf) activeSess.keyDelivery?.source(source, publishedAt);
+                activeSess.keyFec?.source(source, parity, profile);
                 activeSess.slidingFec?.source(source);
                 activeSess.cameraFec?.source(source);
               }
@@ -2492,6 +2498,7 @@ async function cleanupCurrentSessionResources() {
   if (session) {
     const old = session;
     old.keyFec?.close();
+    old.keyDelivery?.close();
     old.slidingFec?.close();
     old.cameraFec?.reset();
     session = null;
@@ -2673,6 +2680,7 @@ async function joinMeeting(overrides = {}) {
           const pub = localPublishedStreams.find(p => p.streamId === ev.streamId);
           if (pub) newSess.cameraFec?.accepted(pub.kind);
           if (newSess.keyFec && pub?.alias === newSess.keyFec.alias) newSess.keyFec.accepted = true;
+          if (newSess.keyDelivery && pub?.alias === newSess.keyDelivery.alias) newSess.keyDelivery.accepted = true;
           if (newSess.slidingFec && pub?.alias === newSess.slidingFec.alias) newSess.slidingFec.accepted = true;
         } else if (ev.type === "CatalogUpdated") {
           log(`Catalog (${ev.tracks.length} tracks)`);
@@ -2716,8 +2724,9 @@ async function joinMeeting(overrides = {}) {
               newSess.slidingFec?.repair(ev);
               return;
             }
-            if (ev.track.name === IDR_TIMELINE) {
-              newSess.keyFec?.repair(ev);
+            if (ev.track.name.startsWith("events-lc-idr-")) {
+              if (ev.track.name === newSess.keyDelivery?.name) newSess.keyDelivery.receive(ev);
+              else newSess.keyFec?.repair(ev);
               return;
             }
             if (newSess.cameraFec?.name === ev.track.name) {
@@ -2903,6 +2912,7 @@ async function joinMeeting(overrides = {}) {
                   stats.e2eeDecryptedFrames += 1;
                   newSess.cameraFec?.authenticated(evMeta, decRes.kid);
                   newSess.keyFec?.authenticated(evMeta);
+                  if (evMeta.isKeyframe) newSess.keyDelivery?.authenticated(evMeta);
                   newSess.cameraRepair?.authenticated(evMeta, decRes.kid);
                   onReady({ ...evMeta, payload: decRes.plaintext, sframeKid: decRes.kid });
                 } catch (err) {
@@ -3004,21 +3014,31 @@ async function joinMeeting(overrides = {}) {
       const {CameraRepair} = await import("./camera_repair.js");
       if (sessionEpoch !== myEpoch || session !== newSess) return;
       const mode = overrides.keyRecovery ?? REPAIR_PRESETS.get(preset) ?? "off";
-      const timed = mode === "adaptive" || mode === "sliding";
+      const adaptiveIdr = mode === "idr";
+      const timed = mode === "adaptive" || mode === "sliding" || adaptiveIdr;
       const keyframeBusy = () => localVideoEncoders.some(item => {
         const st = item.streamState;
         return item.needsKeyframe || (st.encodingGroup != null && performance.now() - st.encodingSince < 200) ||
           Boolean((st.keyWrites ?? st.cameraWrites)?.idr);
       });
       const onRecovered = detail => window.__lunacastMeeting.onCameraFecRecovered?.(detail);
-      if (mode === "budget" || mode === "full" || timed) newSess.keyBudget = new CameraKeyBudget();
+      if (mode === "budget" || mode === "full" || timed) newSess.keyBudget = new CameraKeyBudget({adaptiveIdr});
       if (mode === "full" || timed) {
-        const {CameraKeyFec, KEY_KIND} = await import("./key_fec.js");
+        const {CameraKeyFec, KEY_KIND, KEY_KIND_V2} = await import("./key_fec.js");
         if (sessionEpoch !== myEpoch || session !== newSess) return;
         newSess.keyFec = new CameraKeyFec({
           session: newSess, room, uid, context: activeE2eeCtx, alias: nextPublishAlias++, deliver,
-          encryptor: createManagedEncryptorRef(uid, KEY_KIND),
+          adaptiveIdr, encryptor: createManagedEncryptorRef(uid, adaptiveIdr ? KEY_KIND_V2 : KEY_KIND),
           onRecovered,
+        });
+      }
+      if (adaptiveIdr) {
+        const {CameraKeyDelivery, ACK_KIND} = await import("./key_delivery.js");
+        if (sessionEpoch !== myEpoch || session !== newSess) return;
+        newSess.keyDelivery = new CameraKeyDelivery({
+          session: newSess, room, uid, context: activeE2eeCtx, alias: nextPublishAlias++,
+          encryptor: createManagedEncryptorRef(uid, ACK_KIND),
+          onSample: (ms, bytes) => newSess.keyBudget.delivery(ms, bytes),
         });
       }
       if (mode === "sliding") {
@@ -3081,17 +3101,18 @@ async function joinMeeting(overrides = {}) {
     await startLocalMediaPublish(myEpoch, newSess, room, uid, videoMode, codecChoice, cameraOptions);
     if (sessionEpoch !== myEpoch || session !== newSess) return;
     // Submit the optional timelines after media without waiting for their ACKs.
-    const advertiseParity = (name, alias) => {
+    const advertiseTimeline = (name, alias) => {
       newSess.publishTrack(["room", room, uid], name, alias).then(streamId => {
         if (session === newSess && sessionEpoch === myEpoch && streamId != null) {
           localPublishedStreams.push({streamId, alias, name, kind: "eventtimeline"});
         }
-      }).catch(() => log("Parity unavailable. Continuing with the original video track."));
+      }).catch(() => log("Optional recovery timeline unavailable. Continuing with the original video track."));
     };
     if (newSess.keyFec && localPublishedStreams.some(p => p.kind === "video")) {
-      advertiseParity(IDR_TIMELINE, newSess.keyFec.alias);
-      if (newSess.slidingFec) advertiseParity(SLIDING_TIMELINE, newSess.slidingFec.alias);
+      advertiseTimeline(newSess.keyFec.name, newSess.keyFec.alias);
+      if (newSess.slidingFec) advertiseTimeline(SLIDING_TIMELINE, newSess.slidingFec.alias);
     }
+    if (newSess.keyDelivery) advertiseTimeline(newSess.keyDelivery.name, newSess.keyDelivery.alias);
 
     try {
       catalogStreamId = await newSess.subscribeRoomCatalog(room);
@@ -3279,7 +3300,7 @@ window.__lunacastMeeting = {
     cameraFec: session?.cameraFec ? {...session.cameraFec.stats} : null,
     slidingFec: session?.slidingFec ? {...session.slidingFec.stats} : null,
     cameraKey: session?.cameraRepair?.selective ? {
-      ...session.keyBudget?.stats, ...session.keyFec?.stats,
+      ...session.keyBudget?.stats, ...session.keyFec?.stats, ...session.keyDelivery?.stats,
     } : null,
     cameraRepair: session?.cameraRepair ? {...session.cameraRepair.stats} : null,
     cameraTemporal: session?.cameraTemporal ? {...session.cameraTemporal.stats} : null,

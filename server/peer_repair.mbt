@@ -234,7 +234,7 @@ fn ActivePeerConn::reply_repair(
   let (usid, hdr_len) = self.open_app_uni_stream(sess)
   self.repair_replies.push(usid)
   sess.write(usid, wire, fin=true)
-  if rank_media {
+  if self.policy.rank {
     sess.set_stream_priority(usid, repair_stream_priority)
   }
   self.media_rate.charge(hdr_len + wire.length())

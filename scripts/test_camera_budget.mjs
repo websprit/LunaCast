@@ -98,3 +98,60 @@ test("actual encoded bytes can reduce the parity count without raising the captu
   assert.equal(budget.bitrate(64_000, true, 25 / 32, null, 4500), 64_000);
   assert.equal(budget.bitrate(60_000, false, normal, null, 4510), 60_000);
 });
+
+test("v2 chooses the longest recoverable tail within actual credit and queue limits", () => {
+  for (const v of [4, -1, 1.5, null, "1"]) assert.equal(keyShardLayout(3800, v), null);
+  assert.deepEqual(keyShardLayout(3800, 2), {count: 8, size: 475});
+  assert.deepEqual(keyShardLayout(3800, 3), {count: 10, size: 380});
+  const b = new CameraKeyBudget({adaptiveIdr: true});
+  b.bitrate(target, true, normal, null, 0);
+  // Credit here is the spendable number of serialized bytes including this IDR.
+  function choose(bytes, occupancy = normal) {
+    return [b.parity(3800, occupancy, null, 2, bytes), b.profile];
+  }
+  assert.deepEqual(choose(3500), [3, 1]);
+  assert.deepEqual(choose(2300), [3, 2]);
+  assert.deepEqual(choose(640), [1, 3]);
+  assert.equal(choose(500)[0], 0);
+  assert.equal(choose(3500, 12 / 32)[0], 2);
+  assert.equal(choose(3500, 17 / 32)[0], 1);
+  assert.equal(choose(3500, 20 / 32)[0], 0);
+  assert.equal(b.parity(3800, normal, {pendingBytes: 6500, lastRelease: 0}, 3, 3500), 0);
+  assert.equal(b.stats.keyParityThree, 2);
+});
+
+test("authenticated delay reduces the next IDR, expires and cannot raise a local cap", () => {
+  const b = new CameraKeyBudget({adaptiveIdr: true});
+  b.delivery(650, 3800, 5);
+  const rate = b.bitrate(target, true, normal, null, 1000);
+  assert.ok(rate < target && rate >= 0.75 * target);
+  assert.equal(b.bitrate(target, false, normal, null, 1050), target);
+  assert.equal(b.bitrate(target, true, normal, null, 3100), target);
+  b.delivery(900, 4200, 3200);
+  const busy = b.bitrate(target, true, 17 / 32, null, 3300);
+  assert.ok(busy < target * 0.7 && busy >= target * 0.5);
+  assert.equal(b.bitrate(64000, true, normal, null, 3350), 64000);
+  assert.equal(b.stats.deliveryReduced, 2);
+  const fresh = new CameraKeyBudget({adaptiveIdr: true});
+  for (const bad of [NaN, -1, Infinity, 2100, 250]) fresh.delivery(bad, 3800, 100);
+  assert.equal(fresh.bitrate(target, true, normal, null, 200), target);
+});
+
+test("a burst of refreshes preserves one slow delivery sample without extending its lifetime", () => {
+  const b = new CameraKeyBudget({adaptiveIdr: true});
+  b.delivery(800, 4000, 10);
+  b.delivery(150, 4000, 100);
+  assert.equal(b.bitrate(target, true, normal, null, 200), 153_000);
+  assert.equal(b.bitrate(target, true, normal, null, 300), target);
+  b.delivery(800, 4000, 400);
+  b.delivery(170, 4000, 2800);
+  assert.equal(b.bitrate(target, true, normal, null, 3000), target);
+});
+
+test("v2 records oversized IDRs separately and reserves parity for eligible camera keys", () => {
+  const b = new CameraKeyBudget({adaptiveIdr: true});
+  b.bitrate(1_500_000, true, normal, null, 0);
+  for (const n of [720, 16385]) assert.equal(b.parity(n, normal, null, 1), 0);
+  assert.equal(b.stats.keyOversized, 1);
+  assert.equal(b.parity(16384, normal, null, 2), 3);
+});

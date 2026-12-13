@@ -23,6 +23,7 @@ priv struct MediaTransfer {
   mut new_bytes : UInt64
   mut repeat_bytes : UInt64
   mut repeats : UInt64
+  mut promoted : Bool
 }
 
 ///|
@@ -31,17 +32,52 @@ fn MediaTrace::new() -> MediaTrace {
 }
 
 ///|
-fn MediaTrace::attach(sess : @driver.QuicPeer) -> MediaTrace {
-  // Capture only the per-connection trace, never the session or peer.
-  let trace = MediaTrace::new()
+fn ActivePeerConn::observe_media(
+  self : ActivePeerConn,
+  sess : @driver.QuicPeer,
+) -> Unit {
+  let trace = self.media_trace
+  let keyframe = self.policy.keyframe
+  guard keyframe || trace is Some(_) else { return }
+  // Share the single transport callback without retaining the peer or
+  // session. The bounded slot array also handles resets and eviction.
+  let slots = self.out_uni
   sess.observe_streams(
-    Some(fn(sid, _, length, _, repeat) {
-      if trace.streams.get(sid) is Some(tx) {
+    Some(fn(sid, _, length, fin, repeat) {
+      if keyframe && fin && !repeat {
+        for slot in slots {
+          if slot.quic_sid == sid {
+            if slot.recovery is AwaitFin {
+              slot.recovery = FinSent
+            }
+            break
+          }
+        }
+      }
+      if trace is Some(t) && t.streams.get(sid) is Some(tx) {
         tx.record(length, repeat, @env.now())
+        if tx.promoted && repeat && length > 0 && !tx.ambiguous {
+          println(
+            "LUNA_IDR_PRIORITY \{tx.source} \{tx.group_id} \{tx.object_id} \{sid} retry",
+          )
+        }
       }
     }),
   )
-  trace
+}
+
+///|
+fn MediaTrace::keyframe_priority(
+  self : MediaTrace,
+  sid : UInt64,
+  promoted : Bool,
+) -> Unit {
+  guard self.streams.get(sid) is Some(tx) && !tx.ambiguous else { return }
+  tx.promoted = promoted
+  let stage = if promoted { "promote" } else { "demote" }
+  println(
+    "LUNA_IDR_PRIORITY \{tx.source} \{tx.group_id} \{tx.object_id} \{sid} \{stage}",
+  )
 }
 
 ///|
@@ -116,6 +152,7 @@ fn MediaTrace::begin_stream(
     new_bytes: 0UL,
     repeat_bytes: 0UL,
     repeats: 0UL,
+    promoted: false,
   }
   true
 }

@@ -77,7 +77,7 @@ class RepairTests(unittest.TestCase):
 
     def test_new_presets_are_exercised_without_a_key_recovery_override(self):
         for mode, preset, delay in (("adaptive", "adaptive-fetch", 100), ("sliding", "adaptive-sliding", 100),
-                                    ("adaptive", None, 80), ("sliding", None, 90)):
+                                    ("idr", "adaptive-idr", 100), ("adaptive", None, 80), ("sliding", None, 90)):
             with self.subTest(mode=mode, delay=delay), patch("e2e_chrome_meeting.create_page_session"), \
                     patch("e2e_chrome_meeting.wait_meeting_ready"), contextlib.redirect_stdout(io.StringIO()), \
                     patch("e2e_chrome_meeting.eval_await", side_effect=[RuntimeError("stop"), None]) as run:
@@ -141,11 +141,14 @@ class RepairTests(unittest.TestCase):
 
     def test_key_recovery_modes_and_holds_pass_validation(self):
         base = ["--namespace", "test", "--image", "test"]
+        for mode in ("full", "adaptive", "idr"):
+            args = parse_args([*base, "--repair-fanout", mode, "--quic-media-policy", "keyframe"])
+            self.assertEqual(args.repair_fanout, mode)
         defaults = parse_args(base)
         self.assertEqual((defaults.key_recovery, defaults.key_hold), ("off", 0))
         base += ["--camera-resolution", "adaptive-ramp", "--repair-ms", "100"]
         for mode, hold in (("off", 0), ("selective", 0), ("budget", 0), ("full", 0), ("full", 1), ("full", 2),
-                           ("adaptive", 0), ("adaptive", 2), ("sliding", 0), ("sliding", 1)):
+                           ("adaptive", 0), ("adaptive", 2), ("sliding", 0), ("sliding", 1), ("idr", 3)):
             with self.subTest(mode=mode, hold=hold):
                 extra = ["--key-hold", str(hold)] if hold else []
                 args = parse_args([*base, "--key-recovery", mode, *extra])
@@ -176,6 +179,17 @@ class RepairTests(unittest.TestCase):
             bench.finish_group_trace(None, None, None, ["kubectl"], "test", Path("media"), {"start_ms": 0})
         paths = json.loads(out.getvalue().removeprefix("CHROME_NETEM_FETCH_PATHS "))
         self.assertEqual(paths, dict(cache=1, upstream=0, join=0, reply=1, wire_bytes=774))
+
+    def test_idr_priority_trace_separates_promotions_from_actual_repeats(self):
+        import bench_chrome_k8s as bench
+        log = "\n".join("LUNA_IDR_PRIORITY " + s for s in (
+            "1 4 0 11 promote", "1 4 0 11 retry", "1 4 0 11 retry", "1 4 0 11 demote",
+            "1 4 1 11 retry", "2 4 0 11 retry secret", "3 4 0 11 promote"))
+        with patch.object(bench.subprocess, "check_output", return_value=log), \
+                patch.object(bench, "write_media_trace"), contextlib.redirect_stdout(io.StringIO()) as out:
+            bench.finish_group_trace(None, None, None, ["kubectl"], "test", Path("media"), {"start_ms": 0})
+        counts = json.loads(out.getvalue().removeprefix("CHROME_NETEM_IDR_PRIORITY "))
+        self.assertEqual(counts, dict(promote=1, demote=1, retry=2))
 
 
 class GroupTraceTests(unittest.TestCase):

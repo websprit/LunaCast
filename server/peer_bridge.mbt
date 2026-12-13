@@ -44,6 +44,7 @@ priv struct OutUniTrack {
   quic_sid : UInt64
   mut unacked_bytes : Int32
   mut fin_written : Bool
+  mut recovery : KeyframeRecovery
   mut single_delta : Bool
   mut delta_expiry_ms : UInt64
 }
@@ -92,6 +93,7 @@ priv struct ActivePeerConn {
   mut ctrl_sid : UInt64?
   bidi_alloc : @driver.ServerBidiAlloc
   out_uni : Array[OutUniTrack]
+  policy : MediaPolicy
   mut delivery_revision : UInt64
   mut media_trace : MediaTrace?
   /// Bounded `(stream_id, SubStreamKind)` table tracking every open bidi request stream.
@@ -122,6 +124,7 @@ priv struct ActivePeerConn {
 fn ActivePeerConn::new(
   peer_id : @relay.PeerId,
   ws_peers~ : Map[@relay.PeerId, ActiveWsPeer],
+  policy~ : MediaPolicy = media_policy,
   is_mesh~ : Bool = false,
   auth~ : AuthVerifier = AuthVerifier::new(),
   allowed_origins~ : Array[String] = [],
@@ -161,6 +164,7 @@ fn ActivePeerConn::new(
     ctrl_sid: None,
     bidi_alloc: @driver.ServerBidiAlloc::new(initial_max_streams=0UL),
     out_uni: [],
+    policy,
     delivery_revision: 0UL,
     media_trace: None,
     req_streams: [],
@@ -386,9 +390,10 @@ fn ActivePeerConn::pump_media_out(
     return
   }
   // 1. Feed back real QUIC send-buffer drain progress to `PeerPacer`!
-  let refresh_deadlines = expire_media &&
+  let refresh_deadlines = self.policy.expire &&
     !self.out_uni.is_empty() &&
     self.delivery_timeouts_changed(relay)
+  let mut refresh_keyframes = false
   let mut idx = 0
   while idx < self.out_uni.length() {
     let slot = self.out_uni[idx]
@@ -408,9 +413,21 @@ fn ActivePeerConn::pump_media_out(
       }
       ignore(self.out_uni.remove(idx))
     } else {
+      if slot.recovery is (FinSent | Promoted) {
+        refresh_keyframes = true
+      }
       idx += 1
     }
   }
+  // A newer IDR can leave the pacer during this same pump. Decide
+  // after draining it, but still before the transport polls again.
+  defer (if refresh_keyframes {
+    for slot in self.out_uni {
+      if slot.recovery is (FinSent | Promoted) {
+        self.refresh_keyframe(sess, relay, slot)
+      }
+    }
+  })
 
   // 2. Enforce optional JWT `rate` token-bucket cap before pumping media onto QUIC.
   self.media_rate.refill(self.max_bitrate_bps, now_ms)
@@ -519,6 +536,7 @@ fn ActivePeerConn::pump_media_out(
             quic_sid: qsid,
             unacked_bytes: hdr_bytes,
             fin_written: false,
+            recovery: Inactive,
             single_delta: false,
             delta_expiry_ms: 0UL,
           })
@@ -541,7 +559,7 @@ fn ActivePeerConn::pump_media_out(
         if payload.length() > 0 || (fin && prefix.length() == 0) {
           sess.write(slot.quic_sid, shared_or_owned_bytes(payload), fin~)
         }
-        if (rank_media || expire_media) && prefix.length() > 0 {
+        if (self.policy.rank || self.policy.expire) && prefix.length() > 0 {
           self.classify_media(sess, relay, slot, fresh)
         }
         if self.media_trace is Some(trace) && total_w > 0 {
@@ -746,7 +764,7 @@ fn ActivePeerConn::on_quic_session_wake(
       }
       self.is_wt = true
       if media_trace_enabled {
-        self.media_trace = Some(MediaTrace::attach(sess))
+        self.media_trace = Some(MediaTrace::new())
       }
       let wt_srv = @webtransport_h3.H3WebTransportServer::new(
         max_sessions=self.wt_max_sessions,
@@ -773,6 +791,7 @@ fn ActivePeerConn::on_quic_session_wake(
       self.closed = true
       return
     }
+    self.observe_media(sess)
   }
 
   let ingest_chunk = fn(ch : @wire.ObjectChunk) -> Unit {

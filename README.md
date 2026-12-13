@@ -142,6 +142,8 @@ Ordinary meeting defaults are unchanged. In an SFrame-encrypted WebTransport cal
 
 Two experimental [meeting presets](./docs/meeting-guide.md) build on `adaptive-repair`. Use `adaptive-fetch` to time FETCH requests according to how many frames are waiting to decode. Choose `adaptive-sliding` to add overlapping parity windows for camera deltas. In [ten-minute comparisons](./docs/benchmarks/sliding-recovery-20261213.md), the combined build shortened the worst gap without a consistent draw P99 improvement.
 
+In an encrypted WebTransport call, select `adaptive-idr` on both ends to try adaptive shard widths, up to three keyframe parity equations and delivery receipts. Set `LUNACAST_QUIC_MEDIA_POLICY=keyframe` separately on the SFU for MoonQUIC downlink retry scheduling. Both are off by default. See the [test guide](./docs/media-recovery.md) and [results](./docs/benchmarks/adaptive-idr-20261213.md).
+
 See the [performance guide](./docs/performance.md) for test conditions, per-run data, limits and reproduction commands.
 
 

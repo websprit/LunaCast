@@ -804,7 +804,9 @@ KEY_BUDGET_COUNTERS = ("keyTargets", "keyReduced", "keyCritical", "keyBytes",
                        "keyParityZero", "keyParityOne", "keyParityTwo")
 KEY_FEC_COUNTERS = ("videoBytes", "parityBytes", "paritySent", "parityReceived", "budgetSkipped",
                     "pressureSkipped", "protected", "partial", "recovered", "duplicates", "invalid", "expired")
-ADAPTIVE_PRESETS = {"adaptive": "adaptive-fetch", "sliding": "adaptive-sliding"}
+IDR_COUNTERS = ("keyParityThree", "keyNarrow", "deliveryReduced", "thirdSent", "recoveredThree",
+                "ackSent", "ackBytes", "ackReceived", "ackDelayMs", "ackInvalid")
+ADAPTIVE_PRESETS = {"adaptive": "adaptive-fetch", "sliding": "adaptive-sliding", "idr": "adaptive-idr"}
 KEY_FEC_MODES = ("full", *ADAPTIVE_PRESETS)
 ADAPTIVE_COUNTERS = ("adaptiveEarly", "adaptiveDeferred")
 SLIDING_COUNTERS = ("videoBytes", "parityBytes", "paritySent", "parityReceived", "overlappingSent",
@@ -859,8 +861,18 @@ def key_counters_ok(report, mode, hold):
         return False
     if mode not in KEY_FEC_MODES:
         return not any(report[k] for k in KEY_FEC_COUNTERS)
+    third = 0
+    if mode == "idr":
+        third = report["thirdSent"]
+        if not (0 < report["ackSent"] <= report["ackBytes"] and not report["ackInvalid"]
+                and 0 < report["ackReceived"] <= report["ackDelayMs"] <= 2000 * report["ackReceived"]
+                and report["deliveryReduced"] <= min(report["ackReceived"], report["keyTargets"])
+                and third <= min(report["keyParityThree"], report["protected"], report["paritySent"] // 3)
+                and report["recoveredThree"] <= min(report["recovered"], report["parityReceived"] // 3)
+                and (hold != 3 or (third and report["recoveredThree"]))):
+            return False
     return (0 < report["parityBytes"] * 100 <= 8 * report["videoBytes"]
-            and 0 < report["protected"] <= report["paritySent"] <= 2 * report["protected"]
+            and 0 < report["protected"] <= report["paritySent"] <= 2 * report["protected"] + third
             and report["parityReceived"] > 0 and report["invalid"] == 0
             and report["recovered"] <= min(report["partial"], report["parityReceived"])
             and (not hold or (report["duplicates"] > 0 and report["recovered"] > 0)))
@@ -885,6 +897,8 @@ def verify_key_recovery(users, probes, reports, mode, hold, failures):
         failures.append("Incomplete keyframe peer pair")
         return
     counters = KEY_BUDGET_COUNTERS + KEY_FEC_COUNTERS
+    if mode == "idr":
+        counters += IDR_COUNTERS + ("ackSkipped", "keyOversized")
     required = counters if mode in KEY_FEC_MODES else KEY_BUDGET_COUNTERS if mode == "budget" else ()
     for i, (uid, stats) in enumerate(zip(users, reports)):
         # Lifetime totals for byte credit, including any credit earned before the sample.
@@ -1037,13 +1051,15 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
               const trace = opts.traceVideo ? (probe.trace = {frames: [], inputs: [], late: []}) : null;
               delete opts.traceVideo;
               const pending = trace && new WeakMap();
-              let allowance = 0;
+              let allowance = 0, profile = 0;
               const {keyShardLayout, CameraKeyBudget} = await import('./camera_send.js');
               if (opts.keyHold) {
                 const {CameraKeyFec} = await import('./key_fec.js');
                 const estimate = CameraKeyBudget.prototype.parity;
                 CameraKeyBudget.prototype.parity = function(...args) {
-                  return allowance = estimate.apply(this, args);
+                  allowance = estimate.apply(this, args);
+                  profile = this.profile;
+                  return allowance;
                 };
                 const duplicate = CameraKeyFec.prototype.duplicate;
                 probe.keyDuplicates = [];
@@ -1065,8 +1081,9 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                     return new Promise(done => setTimeout(done, 843)).then(() => this._execUniAction(act));
                   }
                   if (opening?.key && probe.keyHold && !probe.delayedKey && this.keyFec?.accepted &&
-                      this.keyFec.credit >= 230000 && opening.allowance >= probe.keyHold) {
-                    const {count, size} = keyShardLayout(opening.bytes);
+                      this.keyFec.credit >= (probe.keyHold === 3 ? 340000 : 230000) &&
+                      opening.allowance >= probe.keyHold) {
+                    const {count, size} = keyShardLayout(opening.bytes, opening.profile);
                     opening.holdBytes = opening.bytes - (count - probe.keyHold) * size;
                     probe.delayedKey = {pts: opening.pts, missing: probe.keyHold, bytes: opening.holdBytes};
                   }
@@ -1092,8 +1109,8 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                         writer[method] = function(...data) {
                           if (method === 'write') row.write ??= clock();
                           if (method === 'close') row.fin = true;
-                          // Delay only the last one or two ciphertext shards on the actual
-                          // WT stream. The receiver gets the prefix and both real event streams.
+                          // Delay only the requested ciphertext shards on the actual
+                          // WT stream. The receiver gets the prefix and real parity streams.
                           let result;
                           if (method === 'write' && row.holdBytes && data[0].length >= row.bytes) {
                             const split = data[0].length - row.holdBytes;
@@ -1131,7 +1148,7 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                              group: Number(frame.groupId), obj: Number(frame.objectId),
                              bytes: frame.payload.byteLength, queued: this.uniQueue.length,
                              inFlight: this.uniInFlight};
-                if (opts.keyHold && row.key) row.allowance = allowance;
+                if (opts.keyHold && row.key) Object.assign(row, {allowance, profile});
                 trace.frames.push(row);
                 pending.set(frame.payload, row);
                 const result = publish.call(this, frame);
@@ -1696,7 +1713,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             from chrome_repair_fanout import verify_repair_fanout
             running_netem = True
             repair_fanout.update(verify_repair_fanout(
-                cdp, web_port, access_code, f"https://{sfu_host}:{quic_port}/moq", adaptive=key_recovery == "adaptive"))
+                cdp, web_port, access_code, f"https://{sfu_host}:{quic_port}/moq", mode=key_recovery))
             return 0
 
         alice_url = f"https://{alice_host}:{web_port}/meeting.html?room=standup&uid=alice"

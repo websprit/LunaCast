@@ -12,7 +12,8 @@ const video = "video-720p-sframe", alias = 7n;
 const track = (name, uid = sender) => ({namespace: ["room", room, uid], name});
 const props = new Uint8Array([10, 11]);
 
-async function setup(t, name = video) {
+async function setup(t, name = video, adaptiveIdr = false) {
+  const kind = adaptiveIdr ? "lc-idr-v2" : KEY_KIND;
   t.mock.timers.enable({apis: ["setTimeout"]});
   let now = 100;
   t.mock.method(performance, "now", () => now);
@@ -21,14 +22,14 @@ async function setup(t, name = video) {
   const a = await createRoomE2eeContextFromRawSecret(room, secret);
   const b = await createRoomE2eeContextFromRawSecret(room, secret);
   const encrypt = a.createStreamEncryptor(sender, "video");
-  const encryptor = {fn: a.createStreamEncryptor(sender, KEY_KIND)};
+  const encryptor = {fn: a.createStreamEncryptor(sender, kind)};
   const events = [], candidates = [], wins = [], submitted = [], schedules = [];
   const camera = track(name);
   const schedule = {kind: "RenderAt", presentAtUs: 240_000n, delayUs: 140_000n};
   const session = {
     transportKind: "webtransport", mediaSendOccupancy: 0, aliasToTrack: new Map([[alias, camera]]),
     async publishEventTimeline({trackAlias, groupId, records}, priority) {
-      events.push({track: track(KEY_TRACK), groupId, objectId: 0n, records: JSON.parse(records),
+      events.push({track: track("events-" + kind), groupId, objectId: 0n, records: JSON.parse(records),
         length: records.length, trackAlias, priority});
       return true;
     },
@@ -37,10 +38,10 @@ async function setup(t, name = video) {
       return {track: camera, isKeyframe: true, timestampUs: args.groupId * 40_000n, schedule};
     }},
   };
-  const tx = new CameraKeyFec({session, room, uid: sender, context: a, encryptor, alias: 3n});
+  const tx = new CameraKeyFec({adaptiveIdr, session, room, uid: sender, context: a, encryptor, alias: 3n});
   tx.accepted = true;
-  const rx = new CameraKeyFec({session, room, uid: viewer, context: b, alias: 3n,
-    encryptor: {fn: b.createStreamEncryptor(viewer, KEY_KIND)},
+  const rx = new CameraKeyFec({adaptiveIdr, session, room, uid: viewer, context: b, alias: 3n,
+    encryptor: {fn: b.createStreamEncryptor(viewer, kind)},
     deliver: ev => candidates.push(ev), onRecovered: info => wins.push(info)});
   const order = new VideoFrameOrder((ev, hidden) => submitted.push({ev, hidden}), () => {});
   t.after(() => { order.reset(); rx.close(); tx.close(); });
@@ -62,8 +63,8 @@ async function setup(t, name = video) {
     assert.equal(events.length, 2);
     return key;
   }
-  function prefix(key, missing, extra = 0) {
-    const {count, size} = keyShardLayout(key.payload.length);
+  function prefix(key, missing, extra = 0, profile = 0) {
+    const {count, size} = keyShardLayout(key.payload.length, profile);
     const bytes = key.payload.subarray(0, (count - missing) * size + extra);
     rx.prefix(alias, key.groupId, 0n, props, key.payload.length, bytes);
   }
@@ -365,4 +366,83 @@ test("bound unfinished groups and release timers and in-flight crypto on close",
   assert.equal(f.rx.slots.size, 0);
   assert.equal(f.rx.recent.size, 0);
   assert.deepEqual(f.candidates, []);
+});
+
+for (const profile of [1, 2, 3]) {
+  test(`v2 profile ${profile} authenticates three lost tail shards before the original`, async t => {
+    const f = await setup(t, "video-720p-h265-sframe", true);
+    await f.warm();
+    await f.warm();
+    const key = await f.frame();
+    await f.tx.source(key, 3, profile);
+    assert.equal(f.events.length, 3);
+    assert.ok(f.events.every(e => e.length <= 1200));
+    assert.ok(f.tx.stats.parityBytes * 100 <= f.tx.stats.videoBytes * 8);
+    f.prefix(key, 3, -1, profile);
+    for (const ev of f.events.reverse()) await f.rx.repair(ev);
+    assert.deepEqual(f.candidates, []);
+    f.prefix(key, 3, 0, profile);
+    assert.equal(f.candidates.length, 1);
+    assert.deepEqual(await f.receive(f.candidates[0]), key.plain);
+    assert.equal(f.rx.stats.recoveredThree, 1);
+    assert.equal(await f.receive(key), undefined);
+    assert.equal(f.rx.stats.duplicates, 1);
+  });
+}
+
+test("v2 never mixes valid equations from distinct layouts or legacy tracks", async t => {
+  const f = await setup(t, video, true);
+  await f.warm();
+  const key = await f.frame();
+  await f.tx.source(key, 1, 1);
+  await f.warm();
+  await f.tx.source(key, 2, 2);
+  f.prefix(key, 2, 0, 1);
+  await f.rx.repair({...f.events[0], track: track(KEY_TRACK)});
+  assert.equal(f.rx.stats.parityReceived, 0);
+  await f.rx.repair(f.events[0]);
+  await f.rx.repair(f.events[2]);
+  assert.equal(f.rx.stats.invalid, 1);
+  assert.deepEqual(f.candidates, []);
+  assert.deepEqual(await f.receive(key), key.plain);
+});
+
+test("v2 validates the authenticated profile and equation before allocating a slot", async t => {
+  const f = await setup(t, video, true);
+  const key = await f.frame();
+  const {size} = keyShardLayout(key.payload.length, 1);
+  let groupId = 0n;
+  for (const [profile, index] of [[0, 0], [4, 1], [1, 3], [2, 0]]) {
+    const data = new Uint8Array(36 + size);
+    new DataView(data.buffer).setUint16(32, key.payload.length);
+    data[34] = profile * 2;
+    data[35] = index;
+    const wire = await f.encryptor.fn(data, ++groupId, 0n, false);
+    await f.rx.repair({track: track("events-lc-idr-v2"), groupId, objectId: 0n,
+      records: [{T: 0, data: Buffer.from(wire).toString("base64")}]});
+  }
+  assert.equal(f.rx.stats.invalid, 4);
+  assert.equal(f.rx.stats.parityReceived, 0);
+  assert.equal(f.rx.slots.size, 0);
+});
+
+test("v2 checks occupancy between equation writes and never spends projected credit twice", async t => {
+  const f = await setup(t, video, true);
+  const key = await f.frame();
+  const first = f.tx.available(key.payload.length);
+  assert.equal(first, f.tx.available(key.payload.length));
+  assert.equal(f.tx.credit, 0);
+  await f.warm();
+  await f.warm();
+  const publish = f.session.publishEventTimeline;
+  f.session.publishEventTimeline = async (...args) => {
+    const ok = await publish(...args);
+    f.session.mediaSendOccupancy = 16 / 32;
+    return ok;
+  };
+  await f.tx.source(key, 3, 1);
+  assert.equal(f.events.length, 2);
+  assert.equal(f.tx.stats.pressureSkipped, 1);
+  assert.equal(f.tx.stats.thirdSent, 0);
+  assert.equal(f.tx.credit, (3600 - f.tx.stats.parityBytes) * 100);
 });

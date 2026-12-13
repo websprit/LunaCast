@@ -140,9 +140,9 @@ def _check_viewer(uid, probe, target):
             "decoded": round(decoded[0] - start, 1), "nextDraw": round(drawn[0] - start, 1)}
 
 
-def verify_repair_fanout(cdp, web_port, access_code, wt_url, *, adaptive=False):
+def verify_repair_fanout(cdp, web_port, access_code, wt_url, *, mode="full"):
     sessions = {}
-    preset = "adaptive-fetch" if adaptive else "adaptive-repair"
+    preset = "adaptive-repair" if mode == "full" else meeting.ADAPTIVE_PRESETS[mode]
     key = secrets.token_hex(12)
     try:
         for uid in ("sender1", *VIEWERS):
@@ -158,6 +158,11 @@ def verify_repair_fanout(cdp, web_port, access_code, wt_url, *, adaptive=False):
             meeting.poll_snapshot(cdp, sessions[uid], lambda snap: snap["stats"]["decodedVideoFrames"] >= 10,
                                   f"{uid} decoding sender1")
         sender = sessions["sender1"]
+        if mode == "idr":
+            # All three distinct viewers must acknowledge the same admitted
+            # IDR. Aggregate ACK counts across several groups cannot prove it.
+            meeting.poll_snapshot(cdp, sender, lambda snap: snap["cameraKey"]["maxAckViewers"] == len(VIEWERS),
+                                  "three authenticated receipts for one IDR")
         meeting.eval_await(cdp, sender, "window.fanout.armed = true")
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
@@ -183,18 +188,25 @@ def verify_repair_fanout(cdp, web_port, access_code, wt_url, *, adaptive=False):
                     or not snap["e2eeEnabled"] or snap["stats"]["e2eeAuthFailures"]
                     or not repair or repair["invalid"] or probe["opens"] != [True]):
                 raise RuntimeError(f"{uid} failed encrypted WT checks, repair stats: {repair}")
+            if mode == "idr":
+                stats = snap["cameraKey"]
+                if stats["invalid"] or stats["ackInvalid"] or (uid != "sender1" and not stats["ackSent"]):
+                    raise RuntimeError(f"{uid} failed IDR feedback checks")
             if uid == "sender1":
                 lookups = [ev for ev in probe["events"] if ev["group"] == target["group"]]
                 if (len(lookups) != 1 or lookups[0]["pts"] != target["pts"] or
                         lookups[0]["bytes"] != target["bytes"] or not repair["served"]):
                     raise RuntimeError(f"Expected one publisher cache hit for {target}, got {lookups}")
             else:
-                if probe["published"] or snap["stats"]["e2eeEncryptedFrames"]:
+                expected = ["events-lc-idr-ack-v1"] if mode == "idr" else []
+                if probe["published"] != expected or snap["stats"]["e2eeEncryptedFrames"]:
                     raise RuntimeError(f"{uid} unexpectedly published media")
                 results[uid] = _check_viewer(uid, probe, target)
         result = dict(group=target["group"], object=5, bytes=target["bytes"], publisherHits=len(lookups),
                       heldMs=round(elapsed, 1), responseDelayMs=round(target["responseDelay"], 1),
                       viewersMs=results, preset=preset)
+        if mode == "idr":
+            result["ackViewers"] = len(VIEWERS)
         print("CHROME_REPAIR_FANOUT", json.dumps(result))
         return result
     finally:

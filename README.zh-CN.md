@@ -142,6 +142,8 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 另有两个基于 `adaptive-repair` 的[实验性会议档位](./docs/meeting-guide.zh-CN.md)。`adaptive-fetch` 根据等待解码的帧数调整补取时机。`adaptive-sliding` 在此基础上为摄像头差分帧增加重叠窗口校验。[十分钟对照](./docs/benchmarks/sliding-recovery-20261213.zh-CN.md)中，完整实验组的最坏停顿缩短，但绘制 P99 没有稳定改善。
 
+在加密 WebTransport 会议中，两端选择 `adaptive-idr` 可试用按帧调整的分片、最多三片关键帧校验和接收回执。MoonQUIC 的下行重传调度由 SFU 单独设置 `LUNACAST_QUIC_MEDIA_POLICY=keyframe`。两项默认关闭。参见[测试方法](./docs/media-recovery.zh-CN.md)和[实测结果](./docs/benchmarks/adaptive-idr-20261213.zh-CN.md)。
+
 测试条件、逐轮数据、适用范围和复测命令见[性能指南](./docs/performance.zh-CN.md)。
 
 

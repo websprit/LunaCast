@@ -4,12 +4,14 @@ import {keyShardLayout} from "../web/camera_send.js";
 import {keyParity, recoverKey} from "../web/key_shards.js";
 import {createRoomE2eeContextFromRawSecret} from "../web/e2ee_crypto.js";
 
-function split(payload) {
-  const {count, size} = keyShardLayout(payload.length);
+function split(payload, profile = 0) {
+  const {count, size} = keyShardLayout(payload.length, profile);
   const parts = Array.from({length: count}, (_, i) => payload.subarray(i * size, (i + 1) * size));
-  const p = keyParity(payload, 0);
-  const q = keyParity(payload, 1);
-  return {parts, p, q, equations: new Map([[1, q], [0, p]])};
+  const p = keyParity(payload, 0, profile);
+  const q = keyParity(payload, 1, profile);
+  const equations = new Map([[1, q], [0, p]]);
+  if (profile) equations.set(2, keyParity(payload, 2, profile));
+  return {parts, p, q, equations};
 }
 
 function lose(parts, ...indices) {
@@ -30,6 +32,24 @@ test("P and Q use XOR and powers of two modulo 0x11d with zero-filled tails", ()
   assert.equal(q[1], 4);
   assert.equal(p.at(-1), 3);
   assert.equal(q.at(-1), 6);
+});
+
+test("v2 adds R with weights 1, 4, 16 without changing the v1 P and Q bytes", () => {
+  const payload = new Uint8Array(1441);
+  payload[0] = 0x33;
+  payload[481] = 0x80;
+  payload[962] = 0x40;
+  payload[963] = 1;
+  payload[961] = 3;
+  const {p, q, equations} = split(payload, 1);
+  assert.deepEqual(p, keyParity(payload, 0));
+  assert.deepEqual(q, keyParity(payload, 1));
+  assert.equal(keyParity(payload, 2), null);
+  const r = equations.get(2);
+  assert.ok(r instanceof Uint8Array);
+  assert.equal(r[0], 0x33 ^ 0x3a ^ 0x74);
+  assert.equal(r[1], 16);
+  assert.equal(r.at(-1), 12);
 });
 
 test("each single erasure works with P or Q, every pair works with both", () => {
@@ -62,6 +82,62 @@ test("each single erasure works with P or Q, every pair works with both", () => 
     assert.deepEqual(p, keyParity(expected, 0));
     assert.deepEqual(q, keyParity(expected, 1));
   }
+});
+
+test("each v2 profile recovers any three erasures and can use any subset of repair rows", () => {
+  for (const profile of [1, 2, 3]) {
+    const payload = Uint8Array.from({length: 3803}, (_, i) => i * 37 + (i >> 8));
+    const {parts, equations} = split(payload, profile);
+    assert.equal(parts.length, [6, 8, 10][profile - 1]);
+    const rows = [...equations].reverse();
+    const singles = rows.map(row => new Map([row]));
+    const pairs = rows.map(skip => new Map(rows.filter(row => row !== skip)));
+    const all = new Map(rows);
+    const check = (lost, eq) => {
+      assert.deepEqual(recoverKey(payload.length, lose(parts, ...lost), eq, profile), payload);
+    };
+    for (let i = 0; i < parts.length; i++) {
+      for (const row of singles) check([i], row);
+      for (let j = i + 1; j < parts.length; j++) {
+        for (const pair of pairs) check([i, j], pair);
+        for (let k = j + 1; k < parts.length; k++) check([i, j, k], all);
+      }
+    }
+    const max = Uint8Array.from({length: 16_384}, (_, i) => i ^ (i >> 8));
+    const wide = split(max, profile);
+    const end = wide.parts.length - 1;
+    assert.deepEqual(recoverKey(max.length, lose(wide.parts, 0, end - 1, end),
+      wide.equations, profile), max);
+  }
+});
+
+test("v2 rejects invalid profiles, extra equations, inconsistent residuals and padded bytes", () => {
+  const source = new Uint8Array(3803).fill(0x1b);
+  const {parts, equations} = split(source, 1);
+  const tail = parts.length - 1;
+  const r = equations.get(2);
+  const decode = (...lost) => recoverKey(source.length, lose(parts, ...lost), equations, 1);
+  for (const profile of [-1, 1.5, 4, null, "1", true]) {
+    assert.equal(keyParity(source, 0, profile), null);
+    assert.equal(recoverKey(source.length, parts, new Map(), profile), null);
+  }
+  for (const index of [-1, "2", 2.5, 3]) {
+    assert.equal(keyParity(source, index, 1), null);
+    assert.equal(recoverKey(source.length, parts, new Map([[index, r]]), 1), null);
+  }
+  assert.equal(recoverKey(source.length, parts, equations), null);
+  assert.equal(recoverKey(source.length, parts, equations, 2), null);
+  assert.equal(recoverKey(source.length, parts, new Map([[2, r.slice(1)]]), 1), null);
+  assert.equal(decode(0, 1, 2, 3), null);
+  assert.deepEqual(decode(0, tail), source);
+  r[0] ^= 1;
+  assert.equal(decode(), null);
+  assert.equal(decode(0), null);
+  assert.equal(decode(0, tail), null);
+  r[0] ^= 1;
+  assert.ok(parts[tail].length < r.length);
+  r[r.length - 1] ^= 1;
+  assert.equal(decode(0, 2, tail), null);
 });
 
 test("partial, oversized, sparse and ambiguous input cannot satisfy an equation", () => {
@@ -101,21 +177,23 @@ test("reject inconsistent extra equations and nonzero decoded tail padding", () 
   assert.equal(recoverKey(source.length, lose(parts, tail), new Map([[1, q]])), null);
 });
 
-test("SFrame rejects a corrupted two-erasure reconstruction, accepts the genuine IDR only once", async () => {
-  const secret = crypto.getRandomValues(new Uint8Array(32));
-  const tx = await createRoomE2eeContextFromRawSecret("netem", secret);
-  const rx = await createRoomE2eeContextFromRawSecret("netem", secret);
-  const plain = crypto.getRandomValues(new Uint8Array(3800));
-  const cipher = await tx.createStreamEncryptor("sender1", "video")(plain, 5n, 0n, true);
-  const decrypt = candidate => rx.decryptFrameWithMeta(candidate, "sender1", "video", 5n, 0n, true);
-  const {parts, p, equations} = split(cipher);
-  const lost = lose(parts, parts.length - 2, parts.length - 1);
-  p[3] ^= 1;
-  const corrupt = recoverKey(cipher.length, lost, equations);
-  assert.ok(corrupt instanceof Uint8Array);
-  await assert.rejects(decrypt(corrupt));
-  p[3] ^= 1;
-  const recovered = recoverKey(cipher.length, lost, equations);
-  assert.deepEqual((await decrypt(recovered)).plaintext, plain);
-  await assert.rejects(decrypt(cipher), /replay/i);
-});
+for (const profile of [0, 3]) {
+  test(`SFrame rejects corruption and replay after profile ${profile} recovery`, async () => {
+    const secret = crypto.getRandomValues(new Uint8Array(32));
+    const tx = await createRoomE2eeContextFromRawSecret("netem", secret);
+    const rx = await createRoomE2eeContextFromRawSecret("netem", secret);
+    const plain = crypto.getRandomValues(new Uint8Array(3800));
+    const cipher = await tx.createStreamEncryptor("sender1", "video")(plain, 5n, 0n, true);
+    const decrypt = candidate => rx.decryptFrameWithMeta(candidate, "sender1", "video", 5n, 0n, true);
+    const {parts, p, equations} = split(cipher, profile);
+    const lost = parts.map((part, i) => i < parts.length - equations.size ? part : null);
+    p[3] ^= 1;
+    const corrupt = recoverKey(cipher.length, lost, equations, profile);
+    assert.ok(corrupt instanceof Uint8Array);
+    await assert.rejects(decrypt(corrupt));
+    p[3] ^= 1;
+    const recovered = recoverKey(cipher.length, lost, equations, profile);
+    assert.deepEqual((await decrypt(recovered)).plaintext, plain);
+    await assert.rejects(decrypt(cipher), /replay/i);
+  });
+}

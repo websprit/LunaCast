@@ -38,9 +38,11 @@ export function recoveryBitrate(layer, bitrate, now, occupancy) {
 
 // Divide the SFrame ciphertext evenly. Only the last source shard may
 // need zero padding. Leave room for Base64, metadata and stream headers.
-export function keyShardLayout(bytes) {
-  if (!Number.isInteger(bytes) || bytes < 1 || bytes > 16 * 1024) return null;
-  const count = Math.ceil(bytes / 720);
+const SHARD_WIDTH = [720, 720, 512, 384]; // v1, followed by the three authenticated v2 profiles
+export function keyShardLayout(bytes, profile = 0) {
+  if (!Number.isInteger(bytes) || bytes < 1 || bytes > 16 * 1024 ||
+      !Number.isInteger(profile) || profile < 0 || profile >= SHARD_WIDTH.length) return null;
+  const count = Math.ceil(bytes / SHARD_WIDTH[profile]);
   return {count, size: Math.ceil(bytes / count)};
 }
 
@@ -49,7 +51,9 @@ export function keyShardLayout(bytes) {
 // to drain at the smaller of the target and recently completed byte rate.
 // This measures local WebTransport write pressure, not a QUIC RTT.
 export class CameraKeyBudget {
-  constructor() {
+  constructor({adaptiveIdr = false} = {}) {
+    this.adaptiveIdr = adaptiveIdr;
+    this.profile = adaptiveIdr ? 1 : 0;
     this.target = 0;
     this.pressure = 0;
     this.lastSample = -Infinity;
@@ -60,6 +64,22 @@ export class CameraKeyBudget {
       keyTargets: 0, keyReduced: 0, keyCritical: 0, keyBytes: 0,
       keyParityZero: 0, keyParityOne: 0, keyParityTwo: 0,
     };
+    if (adaptiveIdr) Object.assign(this.stats, {
+      keyParityThree: 0, keyNarrow: 0, keyOversized: 0, deliveryReduced: 0,
+    });
+  }
+
+  // The receiver acknowledges authenticated media. This elapsed time
+  // includes the return path. Allow 100 ms of slack, ignore stale reports
+  // and apply each observation at most once, only to an IDR.
+  delivery(delayMs, bytes, now = performance.now()) {
+    if (!this.adaptiveIdr || !Number.isFinite(delayMs) || delayMs <= 450 || delayMs > 2000 ||
+        !Number.isSafeInteger(bytes) || bytes <= 0) return;
+    // A fast receipt for a neighboring group can overtake a slow one.
+    // Keep the strongest pending adjustment without renewing its age.
+    const severity = Math.min(1, (delayMs - 450) / 350) * Math.min(1, bytes / 4000);
+    if (this.receipt && now - this.receipt.at <= 2500 && this.receipt.severity >= severity) return;
+    this.receipt = {severity, at: now};
   }
 
   sample(occupancy, writes, now) {
@@ -114,15 +134,48 @@ export class CameraKeyBudget {
         this.stats.keyReduced++;
       }
     }
-    return now < this.reducedUntil ? Math.min(target, this.limit) : target;
+    const rate = now < this.reducedUntil ? Math.min(target, this.limit) : target;
+    if (!keyFrame || !this.receipt) return rate;
+    const {at, severity} = this.receipt;
+    this.receipt = null;
+    if (now - at > 2500) return rate;
+    // A large late IDR and a busy queue justify a stronger cut. Keep
+    // the ordinary post-IDR rate and pressure hysteresis independent.
+    const cut = severity * (this.pressure ? 0.25 : 0.15);
+    const hint = Math.max(64_000, Math.round(Math.max(target * 0.5, rate * (1 - cut))));
+    if (hint < rate) this.stats.deliveryReduced++;
+    return Math.min(rate, hint);
+  }
+
+  // Maximize visible tail coverage, not equation count. The first
+  // complete shard must remain visible on the ordered stream. Reserve
+  // 116 bytes for the encoded equation header, SFrame and JSON wrapper.
+  plan(bytes, occupancy, delay, available) {
+    if (occupancy >= 20 / 32 || delay >= 260 || !(available > 0)) return 0;
+    const limit = this.pressure === 2 || occupancy >= 15 / 32 ? 1 : this.pressure ? 2 : 3;
+    let best = 0, count = 0;
+    for (let profile = 1; profile < SHARD_WIDTH.length; profile++) {
+      const layout = keyShardLayout(bytes, profile);
+      const cost = 4 * Math.ceil(layout.size / 3) + 116;
+      const n = Math.min(limit, layout.count - 1, Math.floor(available / cost));
+      const tail = bytes - (layout.count - n) * layout.size;
+      if (tail > best) {
+        this.profile = profile;
+        best = tail;
+        count = n;
+      }
+    }
+    if (count && this.profile > 1) this.stats.keyNarrow++;
+    return count;
   }
 
   // Check again just before admission. Crypto and encoding can outlast
   // the free slots seen at capture. Never drop the actual IDR for parity.
-  parity(bytes, occupancy, writes, now = performance.now()) {
+  parity(bytes, occupancy, writes, now = performance.now(), creditBytes = Infinity) {
     const layout = keyShardLayout(bytes);
     if (Number.isSafeInteger(bytes) && bytes > 0) {
       this.stats.keyBytes += bytes;
+      if (this.adaptiveIdr && !layout) this.stats.keyOversized++;
       this.lastKeyAt = now;
       this.lastKeyBytes = bytes;
     }
@@ -131,11 +184,14 @@ export class CameraKeyBudget {
       const {delay, drain} = this.sample(occupancy, writes, now);
       const eventBytes = 4 * Math.ceil(layout.size / 3) + 100;
       const available = (420 - delay) * drain - bytes;
-      if (this.pressure < 2 && available >= eventBytes) {
+      if (this.adaptiveIdr) {
+        count = this.plan(bytes, occupancy, delay, Math.min(available, creditBytes));
+      } else if (this.pressure < 2 && available >= eventBytes) {
         count = !this.pressure && layout.count >= 4 && available >= 2 * eventBytes ? 2 : 1;
       }
     }
-    if (count === 2) this.stats.keyParityTwo++;
+    if (count === 3) this.stats.keyParityThree++;
+    else if (count === 2) this.stats.keyParityTwo++;
     else if (count === 1) this.stats.keyParityOne++;
     else this.stats.keyParityZero++;
     return count;

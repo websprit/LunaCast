@@ -10,6 +10,7 @@ Use the native matrix for per-subscriber delivery and the Chrome measurements fo
 
 | Workload | Result | Evidence |
 | --- | --- | --- |
+| Chrome adaptive keyframes, 20% loss | All three five-minute pairs passed playback checks. Early recovery rose from 18.4% to 25.3% and median draw P99 rose from 357.6 to 359.9 ms. Five ten-minute pairs had synchronized publication stalls and one pass per group. | [Keyframe parity, retries and feedback](./benchmarks/adaptive-idr-20261213.md) |
 | Chrome reference recovery, 20% loss, five pairs of ten-minute calls | All five maximum draw gaps shrank. The worst fell from 824.2 to 721.0 ms. Median draw P99 went from 357.3 to 358.4 ms and keyframe count rose 4.0%. | [Adaptive reference recovery](./benchmarks/adaptive-reference-20261213.md) |
 | Chrome uplink, 20% loss, ten pairs of ten-minute calls | The longest publication gap fell from 800.6 to 141.6 ms. Gaps of at least 320 ms fell from six to zero. Median draw P99 moved from 359.0 to 359.5 ms. | [Uplink stalls](./benchmarks/uplink-20261213.md) |
 | Chrome, 20% loss, ten paired ten-minute calls | Selective sliding parity and longer low-rate GOPs raised median match from 97.36% to 97.72%. Draw P99 increased from 356.85 to 357.55 ms. No candidate call kept both directions below 350 ms. | [P0 and P1 trials](./benchmarks/p99-recovery-20261213.md) |

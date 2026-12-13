@@ -56,6 +56,8 @@ def key_recovery_error(mode, hold, *, repair_ms, camera_resolution, fec_pct, tem
             return "Run --key-recovery separately from --camera-fec-pct and --temporal-layers"
     if hold and (mode not in meeting.KEY_FEC_MODES or repair_hold):
         return "--key-hold requires keyframe parity and cannot be combined with --repair-hold"
+    if hold == 3 and mode != "idr":
+        return "Three missing shards require --key-recovery idr"
     if mode == "sliding" and repair_hold:
         return "Use --key-recovery adaptive for --repair-hold to isolate FETCH from sliding parity"
     if repair_hold == "isolated" and mode != "adaptive":
@@ -116,7 +118,10 @@ def finish_group_trace(path, trace, netlog, kubectl, name, media_path=None, medi
     if media:
         paths = {key: 0 for key in ("cache", "upstream", "join", "reply")}
         wire_bytes = 0
+        priority = dict(promote=0, demote=0, retry=0)
         for line in log.splitlines():
+            if stage := re.fullmatch(r"LUNA_IDR_PRIORITY [12] \d+ 0 \d+ (promote|demote|retry)", line):
+                priority[stage[1]] += 1
             if re.fullmatch(r"LUNA_QUIC_CLOSE \d+ \d+ \d+", line):
                 print(line)
             hit = re.fullmatch(r"LUNA_REPAIR \d+ [12] \d+ \d+ (cache|upstream|join|reply) \d+ (\d+)", line)
@@ -125,6 +130,8 @@ def finish_group_trace(path, trace, netlog, kubectl, name, media_path=None, medi
                 paths[stage] += 1
                 if stage == "reply":
                     wire_bytes += int(size)
+        if any(priority.values()):
+            print("CHROME_NETEM_IDR_PRIORITY", json.dumps(priority))
         if any(paths.values()):
             print("CHROME_NETEM_FETCH_PATHS", json.dumps(dict(**paths, wire_bytes=wire_bytes)))
         write_media_trace(media_path, media, log, netlog)
@@ -185,7 +192,7 @@ def parse_args(argv=None):
                         help="Video subscription delivery timeout in milliseconds (0 disables the deadline)")
     parser.add_argument("--measure-quality", action="store_true",
                         help="Measure decoded synthetic video against the captured reference on a 320x180 grid")
-    parser.add_argument("--quic-media-policy", choices=("off", "priority", "expire", "both"), default="off",
+    parser.add_argument("--quic-media-policy", choices=("off", "priority", "expire", "both", "keyframe"), default="off",
                         help="Experimental MoonQUIC SFU scheduling and retirement policy")
     parser.add_argument("--camera-fec-pct", type=int, default=0,
                         help="Encrypted parity budget in percent of video bytes (0-25)")
@@ -200,13 +207,13 @@ def parse_args(argv=None):
     parser.add_argument("--repair-hold", choices=("subscriber", "publisher", "isolated"),
                         help="Delay P5 for 843 ms at receiver or before WT send. Isolated exposes only P6 for 340 ms")
     parser.add_argument("--key-recovery", choices=KEY_RECOVERY_MODES, default="off",
-                        help="Add selective FETCH, keyframe budgeting, shard FEC, adaptive FETCH or sliding parity")
-    parser.add_argument("--key-hold", type=int, choices=(1, 2), default=0,
-                        help="With full, adaptive or sliding, withhold one or two keyframe fragments")
+                        help="Add selective FETCH, keyframe budgeting, shard FEC, adaptive FETCH, sliding parity or adaptive IDR protection")
+    parser.add_argument("--key-hold", type=int, choices=(1, 2, 3), default=0,
+                        help="Withhold 1-2 keyframe shards, or up to 3 with idr")
     parser.add_argument("--temporal-layers", type=int, default=1, choices=(1, 2, 3),
                         help="H.264 temporal layers for the encrypted netem pair")
-    parser.add_argument("--repair-fanout", nargs="?", choices=("full", "adaptive"), const="full",
-                        help="Test shared FETCH with three receivers using fixed (default) or adaptive timing")
+    parser.add_argument("--repair-fanout", nargs="?", choices=("full", "adaptive", "idr"), const="full",
+                        help="Test shared FETCH with three receivers. The idr mode also checks keyframe receipts")
     args = parser.parse_args(argv)
     if args.repair_fanout and any((args.profile, args.trace_quic, args.handshake_batches, args.require_output,
                                    args.uplink_close_ms,

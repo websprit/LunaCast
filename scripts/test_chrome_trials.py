@@ -338,6 +338,39 @@ class ChromeTrialTests(unittest.TestCase):
                 self.assertEqual(row["result"], "invalid")
                 self.assertNotIn("secret", str(row))
 
+    def test_idr_requires_authentication_evidence_and_third_shard_per_peer(self):
+        self.profile.update(camera_resolution="adaptive-ramp", repair_ms=100, key_recovery="idr",
+                            key_hold=3, media_policy="keyframe", server_quic_engine="moonquic")
+        key = key_report(keyParityTwo=1, keyParityThree=1, keyNarrow=1, deliveryReduced=1,
+                         thirdSent=1, recoveredThree=1, ackSent=5, ackReceived=4, ackDelayMs=1800,
+                         ackInvalid=0, ackBytes=600, paritySent=7)
+        fetch = repair_report(adaptiveEarly=2, adaptiveDeferred=0)
+        base = reports("REPAIR", fetch, fetch) + reports("KEY_HOLD", key_hold(3), key_hold(3))
+        row = self.write(extras=base + reports("KEY", key, key))
+        self.assertEqual((row["strict_ok"], row["key_third_sent"], row["key_ack_received"]), (1, 2, 8))
+        for bad in (dict(ackReceived=0), dict(ackInvalid=1), dict(recoveredThree=0),
+                    dict(thirdSent=0), dict(paritySent=13), dict(ackDelayMs=9000)):
+            row = self.write(extras=base + reports("KEY", key, dict(key, **bad)))
+            self.assertEqual(row["result"], "experiment_failed")
+        del key["ackDelayMs"]
+        self.assertEqual(self.write(extras=base + reports("KEY", key, key))["result"], "invalid")
+
+    def test_only_moonquic_keyframe_can_report_promoted_retries(self):
+        self.profile.update(media_policy="keyframe", server_quic_engine="moonquic")
+        evidence = dict(promote=3, demote=1, retry=4, comment="secret")
+        extra = ["CHROME_NETEM_IDR_PRIORITY " + json.dumps(evidence)]
+        row = self.write(extras=extra)
+        self.assertEqual((row["idr_promote"], row["idr_demote"], row["idr_retry"]), (3, 1, 4))
+        self.assertNotIn("secret", str(row))
+        for change in (dict(retry=-1), dict(promote=False), dict(demote="1")):
+            bad = ["CHROME_NETEM_IDR_PRIORITY " + json.dumps(dict(evidence, **change))]
+            self.assertEqual(self.write(extras=bad)["result"], "invalid")
+        self.assertEqual(self.write(extras=extra * 2)["result"], "invalid")
+        self.profile["media_policy"] = "priority"
+        self.assertEqual(self.write(extras=extra)["result"], "invalid")
+        self.profile.update(media_policy="keyframe", server_quic_engine="quiche")
+        self.assertEqual(self.write()["result"], "invalid")
+
     def test_adaptive_gap_counters_are_paired_and_bounded_per_receiver(self):
         self.profile.update(camera_resolution="adaptive-ramp", repair_ms=100, key_recovery="adaptive")
         key = key_report(held=0, heldRecovered=0)

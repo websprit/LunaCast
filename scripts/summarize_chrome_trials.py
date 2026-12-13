@@ -22,7 +22,7 @@ import re
 from bench_chrome_k8s import KEY_RECOVERY_MODES, NETEM_PROFILES, key_recovery_error
 from e2e_chrome_meeting import (
     ADAPTIVE_COUNTERS, ADAPTIVE_PRESETS, KEY_BUDGET_COUNTERS, KEY_FEC_COUNTERS, KEY_FEC_MODES,
-    SLIDING_COUNTERS, key_counters_ok, key_hold_lead, sliding_counters_ok,
+    IDR_COUNTERS, SLIDING_COUNTERS, key_counters_ok, key_hold_lead, sliding_counters_ok,
 )
 
 TABS = ("sender1", "sender2")
@@ -57,8 +57,9 @@ fec_pressure_skipped repair_reports repair_overhead_pct repair_useful_pct
 """.split()
 FIELDS += [column("repair", key) for key in (*REPAIR_KEYS, *SELECTIVE_KEYS, *ADAPTIVE_COUNTERS)]
 FIELDS += ["key_reports", "key_budget_ok", "key_overhead_pct", "key_overhead_max_pct"]
-FIELDS += [column("key", key) for key in KEY_METRICS]
+FIELDS += [column("key", key) for key in KEY_METRICS + IDR_COUNTERS]
 FIELDS += ["key_draw_lead_min_ms", "key_draw_lead_max_ms"]
+FIELDS += ["idr_promote", "idr_demote", "idr_retry", "key_ack_skipped", "key_oversized"]
 FIELDS += ["sliding_reports", "sliding_budget_ok", "sliding_overhead_pct", "sliding_overhead_max_pct"]
 FIELDS += [column("sliding", key) for key in SLIDING_COUNTERS]
 FIELDS += ["temporal_reports", *(column("temporal", key) for key in TEMPORAL_KEYS), "sha256"]
@@ -104,7 +105,7 @@ def profile(row, data):
     for field, options in {
         "server_quic_engine": ("moonquic", "msquic", "quiche", "picoquic"),
         "server_quic_cc": ("newreno", "bbr", "cubic"),
-        "media_policy": ("off", "priority", "expire", "both"),
+        "media_policy": ("off", "priority", "expire", "both", "keyframe"),
         "camera_resolution": ("720p", "540p", "360p", "adaptive", "adaptive-ramp"),
         "fec_hold": (None, "key", "delta", "p5"),
         "repair_hold": (None, "subscriber", "publisher", "isolated"),
@@ -121,7 +122,7 @@ def profile(row, data):
                repair_ms=number(config["repair_ms"], integer=True, high=240),
                refresh_ms=number(config["refresh_ms"], integer=True, high=320),
                temporal_layers=number(config["temporal_layers"], integer=True, low=1, high=3),
-               key_hold=number(config["key_hold"], integer=True, high=2),
+               key_hold=number(config["key_hold"], integer=True, high=3),
                defaults_used="|".join(k for k in DEFAULTS if k not in data))
     if (row["fec_window"] not in (0, 4) or ((row["fec_window"] or row["fec_hold"]) and not row["fec_pct"])
             or (row["fec_hold"] and (row["fec_hold"] == "p5") != bool(row["fec_window"]))):
@@ -134,6 +135,8 @@ def profile(row, data):
                                temporal_layers=row["temporal_layers"], repair_hold=row["repair_hold"])
     if error:
         raise ValueError(error)
+    if row["media_policy"] != "off" and row["server_quic_engine"] != "moonquic":
+        raise ValueError("media scheduling requires MoonQUIC")
     for field in ("loss-pct", "rtt-ms", "jitter-ms", "reorder-pct"):
         row[field.replace("-", "_")] = data[field]
 
@@ -211,7 +214,12 @@ def parity_metrics(row, reports, prefix, counters):
 
 
 def key_experiment(row, reports, holds):
-    parity_metrics(row, reports, "key", KEY_METRICS)
+    extra = IDR_COUNTERS if row["key_recovery"] == "idr" else ()
+    parity_metrics(row, reports, "key", KEY_METRICS + extra)
+    if extra:
+        for key in ("ackSkipped", "keyOversized"):
+            if any(key in r for r in reports):
+                row[column("key", key)] = sum(number(r[key], integer=True) for r in reports)
     if not all(key_counters_ok(r, row["key_recovery"], row["key_hold"]) for r in reports):
         return False
     if row["key_hold"]:
@@ -327,13 +335,18 @@ def parse(row, lines):
             if uid not in TABS or uid in tabs[tag]:
                 raise ValueError("unexpected or duplicate peer")
             tabs[tag][uid] = item
-        elif tag in ("PROFILE", "SFRAME_OK", "SFRAME_FAILED"):
+        elif tag in ("PROFILE", "SFRAME_OK", "SFRAME_FAILED", "IDR_PRIORITY"):
             if tag in records:
                 raise ValueError("duplicate report")
             records[tag] = json.loads(body)
     if "PROFILE" not in records:
         return "missing_profile"
     profile(row, records["PROFILE"])
+    if "IDR_PRIORITY" in records:
+        if row["media_policy"] != "keyframe":
+            raise ValueError("unexpected keyframe scheduling evidence")
+        for stage in ("promote", "demote", "retry"):
+            row["idr_" + stage] = number(records["IDR_PRIORITY"][stage], integer=True)
     hs = list(tabs["HANDSHAKE"].values())
     row.update(handshake_reports=len(hs), ready_max_ms=pair(hs, "ready_ms", max),
                join_max_ms=pair(hs, "join_ms", max), first_ready=sum(
