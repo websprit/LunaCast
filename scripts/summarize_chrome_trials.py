@@ -31,6 +31,7 @@ requests timedOut responses recovered duplicates late invalid served missed
 videoBytes servedBytes receivedBytes receivedVideoBytes targeted merged earlyRefresh fallback
 """.split()
 SELECTIVE_KEYS = ("useful", "cancelled", "lowYieldSkipped", "deadlineSkipped", "pressureSkipped")
+REFRESH_KEYS = ("multiRefresh", "referenceRefresh")
 KEY_METRICS = KEY_BUDGET_COUNTERS + KEY_FEC_COUNTERS + ("held", "heldRecovered")
 TEMPORAL_KEYS = ("encoded", "base", "enhancement", "skipped", "invalid")
 
@@ -61,6 +62,11 @@ FIELDS += ["key_draw_lead_min_ms", "key_draw_lead_max_ms"]
 FIELDS += ["sliding_reports", "sliding_budget_ok", "sliding_overhead_pct", "sliding_overhead_max_pct"]
 FIELDS += [column("sliding", key) for key in SLIDING_COUNTERS]
 FIELDS += ["temporal_reports", *(column("temporal", key) for key in TEMPORAL_KEYS), "sha256"]
+FIELDS += ["video_drawn_before_350ms_pct"]
+FIELDS += ["video_publish_gap_max_ms", "uplink_close_ms", "uplink_held", "uplink_peak", "uplink_probes",
+           "uplink_write_gap_max_ms"]
+FIELDS += [column("repair", key) for key in ("singleSuccessor", *REFRESH_KEYS)]
+FIELDS += ["isolated_draw_max_ms"]
 # Earlier versions of the benchmark had fixed settings before logging these flags.
 DEFAULTS = dict(camera_resolution="720p", camera_pacing=False, video_delivery_ms=500,
                 media_policy="off", measure_quality=False, fec_pct=0, fec_window=0,
@@ -92,13 +98,16 @@ def profile(row, data):
                                          for k, v in NETEM_PROFILES[name].items()):
         raise ValueError("unknown or conflicting profile")
     config = {**DEFAULTS, **data}
+    row["uplink_close_ms"] = number(config.get("uplink_close_ms", 0), integer=True)
+    if row["uplink_close_ms"] not in (0, 660, 980):
+        raise ValueError("unknown uplink hold duration")
     for field, options in {
         "server_quic_engine": ("moonquic", "msquic", "quiche", "picoquic"),
         "server_quic_cc": ("newreno", "bbr", "cubic"),
         "media_policy": ("off", "priority", "expire", "both"),
         "camera_resolution": ("720p", "540p", "360p", "adaptive", "adaptive-ramp"),
         "fec_hold": (None, "key", "delta", "p5"),
-        "repair_hold": (None, "subscriber", "publisher"),
+        "repair_hold": (None, "subscriber", "publisher", "isolated"),
         "key_recovery": KEY_RECOVERY_MODES,
     }.items():
         if config.get(field) not in options:
@@ -152,6 +161,29 @@ def output(row, data):
         row[kind + "_stalls_1s_max"] = pair(streams, event + "_stalls_1s", max, integer=True)
         if gap is None or gap >= 1000 or stalls != 0 or row[f"{kind}_{event}_p99_ms"] is None:
             ok = False
+    row["video_publish_gap_max_ms"] = pair(videos, "publish_gap_max_ms", max)
+    if row["uplink_close_ms"] or any("uplink" in v for v in videos):
+        counters = [v["uplink"] for v in videos]
+        if not row["uplink_close_ms"] or any(
+                number(c["hold_ms"], integer=True) != row["uplink_close_ms"] for c in counters):
+            raise ValueError("inconsistent uplink experiment")
+        for field, combine in (("held", sum), ("peak", max), ("probes", sum)):
+            row["uplink_" + field] = combine(number(c[field], integer=True) for c in counters)
+        write_gap = row["uplink_write_gap_max_ms"] = pair(counters, "write_gap_max_ms", max)
+        if (any(not c["held"] or c["peak"] < 25 or not c["probes"] for c in counters)
+                or write_gap is None or write_gap >= 320
+                or row["video_publish_gap_max_ms"] is None or row["video_publish_gap_max_ms"] >= 320):
+            ok = False
+    # Older reports contain only the latency of matched outputs. Never
+    # infer how many frames arrived on time from their rounded P99.
+    if any("drawn_before_350ms" in stream for stream in draws):
+        coverage = []
+        for video, stream in zip(videos, draws):
+            timely = number(stream["drawn_before_350ms"], integer=True, high=stream["matched_drawn"])
+            if video["published"]:
+                coverage.append(100 * timely / video["published"])
+        if len(coverage) == len(TABS):
+            row["video_drawn_before_350ms_pct"] = round(min(coverage), 3)
     row.update(output_ok=int(ok), video_kbps=pair(videos, "published_payload_kbps", min),
                video_live_fps=round(min(v["draw_callbacks"] for v in draws) * 1000 / row["sample_ms"], 4))
     if all("decoded_resolutions" in v for v in videos):
@@ -190,13 +222,23 @@ def key_experiment(row, reports, holds):
     return True
 
 
-def experiments(row, quality, fec, repair, temporal, keys, holds, sliding):
+def experiments(row, quality, fec, repair, temporal, keys, holds, sliding, isolated):
     row.update(quality_reports=len(quality), fec_reports=len(fec), repair_reports=len(repair),
                temporal_reports=len(temporal), key_reports=len(keys), sliding_reports=len(sliding))
     ok = (len(quality) == 2 * row["measure_quality"] and len(fec) == 2 * bool(row["fec_pct"])
           and len(repair) == 2 * bool(row["repair_ms"]) and len(temporal) == 2 * (row["temporal_layers"] > 1)
           and len(keys) == 2 * (row["key_recovery"] != "off") and len(holds) == 2 * bool(row["key_hold"])
-          and len(sliding) == 2 * (row["key_recovery"] == "sliding"))
+          and len(sliding) == 2 * (row["key_recovery"] == "sliding")
+          and len(isolated) == 2 * (row["repair_hold"] == "isolated"))
+    if row["repair_hold"] == "isolated":
+        for sample in isolated:
+            times = [number(sample[k]) for k in ("successor", "request", "authenticated", "decoded",
+                                                 "nextDraw", "release", "original", "duplicate")]
+            if times != sorted(times) or sample["nextDraw"] >= min(340, sample["release"]):
+                ok = False
+        if any(not r.get("singleSuccessor") for r in repair):
+            ok = False
+        row["isolated_draw_max_ms"] = pair(isolated, "nextDraw", max)
     if len(quality) == 2:
         row.update(quality_samples=pair(quality, "samples", sum, integer=True),
                    quality_references=pair(quality, "references", sum, integer=True),
@@ -235,6 +277,17 @@ def experiments(row, quality, fec, repair, temporal, keys, holds, sliding):
                 row[column("repair", key)] = sum(number(r[key], integer=True) for r in repair)
             if any(sum(r[k] for k in ADAPTIVE_COUNTERS) > r["requests"] for r in repair):
                 ok = False
+            # These overlap the existing timing counters. Earlier reports
+            # have neither, or only the single-successor FETCH observation.
+            if any("singleSuccessor" in r for r in repair):
+                row["repair_single_successor"] = sum(number(r["singleSuccessor"], integer=True) for r in repair)
+                if any(r["singleSuccessor"] > r["requests"] for r in repair):
+                    ok = False
+            if any(k in r for r in repair for k in REFRESH_KEYS):
+                for key in REFRESH_KEYS:
+                    row[column("repair", key)] = sum(number(r[key], integer=True) for r in repair)
+                if any(sum(r[k] for k in REFRESH_KEYS) > min(r["targeted"], r["earlyRefresh"]) for r in repair):
+                    ok = False
         video = row["repair_received_video_bytes"]
         if video:
             row["repair_overhead_pct"] = round(100 * row["repair_received_bytes"] / video, 4)
@@ -258,7 +311,7 @@ def experiments(row, quality, fec, repair, temporal, keys, holds, sliding):
 def parse(row, lines):
     # Never export exception text, snapshots, URLs, unknown JSON or caller-controlled labels.
     records = {}
-    extras = ("QUALITY", "FEC", "REPAIR", "TEMPORAL", "KEY", "KEY_HOLD", "SLIDING")
+    extras = ("QUALITY", "FEC", "REPAIR", "TEMPORAL", "KEY", "KEY_HOLD", "SLIDING", "ISOLATED")
     tabs = {k: {} for k in ("HANDSHAKE", *extras)}
     for line in lines:
         if not line.startswith("CHROME_NETEM_"):

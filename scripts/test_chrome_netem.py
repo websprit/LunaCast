@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 from bench_chrome_k8s import NETEM_PROFILES, main as bench_main, parse_args
 from e2e_chrome_meeting import (
-    KEY_BUDGET_COUNTERS, KEY_FEC_COUNTERS, netem_measurements, report_netem_call, report_netem_handshake,
-    verify_key_recovery, verify_netem_call, verify_netem_handshakes, verify_sliding, write_netem_frame_trace,
+    KEY_BUDGET_COUNTERS, KEY_FEC_COUNTERS, capture_group_trace, netem_measurements, report_netem_call, report_netem_handshake,
+    isolated_repair, verify_key_recovery, verify_netem_call, verify_netem_handshakes, verify_sliding, write_netem_frame_trace,
 )
 
 
@@ -61,6 +61,20 @@ class KeyRecoveryTests(unittest.TestCase):
 
 
 class RepairTests(unittest.TestCase):
+    def test_isolated_repair_needs_a_single_successor_request_and_p6_draw_before_p7_release(self):
+        probe = dict(delayed=5, isolated=dict(next=6, request=1142, duplicate=1844),
+                     heldVideo=[[5, 1843], [7, 1340], [8, 1342]],
+                     wireVideo=[[5, 1000], [6, 1042], [7, 1084], [8, 1126]],
+                     repairs=[[5, 1190]], decoded=dict(video=[[5, 1191]]), output=dict(video=[[6, 1194]]))
+        self.assertEqual(isolated_repair(probe), dict(successor=42, request=142, authenticated=190,
+                                                     decoded=191, nextDraw=194, release=340, original=843, duplicate=844))
+        for change in (dict(isolated=dict(next=6)), dict(heldVideo=[[5, 1843]]), dict(repairs=[[8, 1190]]),
+                       dict(isolated=dict(next=6, request=1142)),
+                       dict(heldVideo=[[5, 1843], [7, 1400]], output=dict(video=[[6, 1340]])),
+                       dict(heldVideo=[[5, 1843], [7, 1194]]), dict(decoded=dict(video=[[5, 1189]]))):
+            with self.subTest(change):
+                self.assertIsNone(isolated_repair(dict(probe, **change)))
+
     def test_new_presets_are_exercised_without_a_key_recovery_override(self):
         for mode, preset, delay in (("adaptive", "adaptive-fetch", 100), ("sliding", "adaptive-sliding", 100),
                                     ("adaptive", None, 80), ("sliding", None, 90)):
@@ -112,6 +126,8 @@ class RepairTests(unittest.TestCase):
             full + " --key-hold 0", full + " --key-hold 3", full + " --temporal-layers 2",
             full + " --camera-fec-pct 25", full + " --key-hold 1 --repair-hold subscriber",
             full + " --repair-fanout",
+            full + " --repair-hold isolated",
+            "--repair-ms 100 --repair-hold isolated",
             "--key-recovery sliding --camera-resolution adaptive-ramp",
             "--key-recovery adaptive --repair-ms 100",
             full.replace("full", "sliding") + " --repair-hold publisher",
@@ -136,6 +152,8 @@ class RepairTests(unittest.TestCase):
                 self.assertEqual((args.key_recovery, args.key_hold), (mode, hold))
         args = parse_args([*base, "--key-recovery", "adaptive", "--repair-hold", "subscriber"])
         self.assertEqual(args.repair_hold, "subscriber")
+        args = parse_args([*base, "--key-recovery", "adaptive", "--repair-hold", "isolated"])
+        self.assertEqual(args.repair_hold, "isolated")
 
     def test_fanout_checks_order_and_identity_before_counting_replies(self):
         from chrome_repair_fanout import verify_repair_log
@@ -161,6 +179,21 @@ class RepairTests(unittest.TestCase):
 
 
 class GroupTraceTests(unittest.TestCase):
+    def test_group_snapshot_uses_sample_window_or_last_warmup_observation(self):
+        pages = [
+            dict(at=1020, events=[[995, "sender2", "request", 1]], writes=[[16, 10]]),
+            dict(at=1030, events=[[985, "sender1", "publish_idr", 2]], writes=[[16, 8]]),
+        ]
+        with patch("e2e_chrome_meeting.eval_await", side_effect=pages * 2):
+            warmup, normal = {}, {}
+            capture_group_trace(None, ["a", "b"], warmup, endpoint="https://test/moq")
+            capture_group_trace(None, ["a", "b"], normal, window=(950, 1000))
+        self.assertEqual((warmup["start_ms"], warmup["end_ms"]), (1030, 1030))
+        self.assertEqual(warmup["snapshots"], [1020, 1030])
+        self.assertEqual(warmup["writes"], [[[16, 10]], [[16, 8]]])
+        self.assertEqual([e[0] for e in warmup["events"]], [985, 995])
+        self.assertEqual(normal, dict(start_ms=950, end_ms=1000, events=warmup["events"]))
+
     def test_quic_needs_group_trace(self):
         argv = ["bench", "--namespace", "test", "--image", "test", "--trace-quic"]
         with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()) as err:
@@ -630,6 +663,34 @@ class NetemMeasurementsTest(unittest.TestCase):
         self.assertEqual(len(rx["output"]["video"]), 50)
         with self.assertRaisesRegex(RuntimeError, "video output"):
             netem_measurements(tx, rx, 0, 5000, require_output=True)
+
+    def test_draw_deadline_is_strict_and_follows_sample_publications_through_drain(self):
+        tx, rx = probes()
+        tx["sent"]["video"].insert(0, (-1, -50))
+        rx["received"]["video"].insert(0, (-1, -10))
+        rx["decoded"]["video"].insert(0, (-1, 0))
+        rx["output"]["video"] = [(-1, 0), (0, 349.999), (1, 400), (2, 451), (99, 5200)]
+        video = netem_measurements(tx, rx, 0, 5000)["video"]
+        self.assertEqual(video["published"], 100)
+        self.assertEqual(video["output"]["matched_drawn"], 4)
+        self.assertEqual(video["output"]["drawn_before_350ms"], 2)
+
+    def test_uplink_injection_must_reach_pressure_and_keep_publishing(self):
+        tx, rx = probes()
+        tx["uplink"] = dict(hold_ms=980, peak=25, held=33, probes=2)
+        tx["trace"] = {"frames": [dict(admitted=True, written=at, fin=True) for _, at in reversed(tx["sent"]["video"])]}
+        video = netem_measurements(tx, rx, 0, 5000)["video"]
+        self.assertEqual(video["uplink"], dict(tx["uplink"], write_gap_max_ms=50))
+        for changes in (dict(peak=24), dict(held=0), dict(probes=0)):
+            with self.assertRaisesRegex(RuntimeError, "pause threshold"):
+                netem_measurements(dict(tx, uplink={**tx["uplink"], **changes}), rx, 0, 5000)
+        with self.assertRaisesRegex(RuntimeError, "publication gap"):
+            netem_measurements(tx, rx, 0, 5270)
+        for changes in (dict(admitted=False), dict(fin=False), dict(error=True)):
+            with self.subTest(changes), self.assertRaisesRegex(RuntimeError, "write gap"):
+                frames = [dict(row, **changes) if row["written"] < 320 else row for row in tx["trace"]["frames"]]
+                netem_measurements(dict(tx, trace={"frames": frames}), rx, 0, 5000)
+        self.assertNotIn("uplink", netem_measurements(*probes(), 0, 5270)["video"])
 
     def test_reference_only_frames_do_not_count_as_draws(self):
         tx, rx = probes()

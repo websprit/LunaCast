@@ -138,7 +138,7 @@ Choose the same preset on both ends under **Video Quality** or set `vmode` in th
 | Video Quality | Meeting link | When to use it |
 | --- | --- | --- |
 | Adaptive + frame repair | `vmode=adaptive-repair` | Start with a 100 ms wait before requesting a missing frame. |
-| Adaptive + timed FETCH | `vmode=adaptive-fetch` | Try an earlier request when several consecutive frames are waiting, or wait longer when local writes back up. Experimental. |
+| Adaptive + timed FETCH | `vmode=adaptive-fetch` | A single immediate successor can trigger a repair. Persistent gaps can trigger an earlier keyframe request based on measured response times. Experimental. |
 | Adaptive + timed FETCH and sliding FEC | `vmode=adaptive-sliding` | Add overlapping four-frame windows to timed FETCH. The receiver can reconstruct one missing camera delta per window. Extra parity can consume up to 8% of the admitted camera ciphertext bytes. Experimental. |
 
 All three presets protect keyframes. The sender briefly lowers the keyframe bitrate target when writes back up and sends parity when capacity permits. A receiver with a contiguous prefix can complete the last one or two shards early. If an earlier gap hides more bytes, the receiver still needs the original or a new keyframe. It also fetches missing deltas on demand and skips requests unlikely to meet the decoder deadline. See the [recovery tests](./media-recovery.md).

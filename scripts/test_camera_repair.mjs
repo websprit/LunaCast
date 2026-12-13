@@ -637,6 +637,138 @@ test("three losing races defer the next request briefly, a successful submit res
 
 const adaptive = {selective: true, adaptive: true};
 
+test("an isolated missing reference gets a FETCH before the second successor arrives", t => {
+  const {frame, tick, order, requests, output, repair, deliveries} =
+    fixture(t, 1, {...adaptive, refreshMs: 0});
+  order.push(frame(0));
+  tick(39);
+  order.push(frame(2));
+  tick(60);
+  assert.deepEqual(requests, []);
+  tick(40);
+  assert.deepEqual(requests, [[frame(0).track.namespace, frame(0).track.name, 1n, 1n]]);
+  assert.equal(repair.stats.singleSuccessor, 1);
+  tick(80);
+  repair.receive({...frame(1), streamId: 0n});
+  const copy = deliveries[0];
+  assert.equal(repair.duplicate(copy), false);
+  repair.authenticated(copy);
+  order.push(copy);
+  assert.deepEqual(output, [0n, 1n, 2n]);
+  tick(54);
+  order.push(frame(3));
+  assert.equal(requests.length, 1);
+});
+
+for (const condition of ["busy", "advanced", "newer", "reset", "fixed", "nonadjacent"]) {
+  test(`a lone successor cannot trigger a speculative repair when ${condition}`, t => {
+    const {frame, tick, order, requests, session} = fixture(t, 1,
+      {selective: true, adaptive: condition !== "fixed", refreshMs: 0});
+    order.push(frame(0));
+    order.push(frame(condition === "nonadjacent" ? 3 : 2));
+    tick(80);
+    if (condition === "busy") session.mediaSendOccupancy = 11 / 32;
+    if (condition === "advanced") order.push(frame(1));
+    if (condition === "newer") order.push(frame(1, 2n));
+    if (condition === "reset") order.reset();
+    tick(110);
+    assert.deepEqual(requests, []);
+  });
+}
+
+test("a throttled early request leaves ordinary refresh armed even with no more arrivals", t => {
+  const {frame, tick, order, repair} = fixture(t, 1, {...adaptive, refreshMs: 0});
+  const attempts = [];
+  order.requestKeyframe = (_, group) => {
+    attempts.push(group);
+    return attempts.length > 1;
+  };
+  for (const n of [0, 4, 5]) order.push(frame(n));
+  tick(100);
+  assert.deepEqual(attempts, [2n]);
+  assert.equal(repair.stats.multiRefresh, 0);
+  tick(220);
+  assert.deepEqual(attempts, [2n, 2n]);
+});
+
+test("an IDR in transit suppresses automatic escalation for an older group", t => {
+  const {frame, tick, order, refreshes} = fixture(t, 1, {...adaptive, refreshMs: 0});
+  for (const n of [0, 4, 5]) order.push(frame(n));
+  tick(50);
+  order.push(frame(1, 2n));
+  tick(220);
+  order.push(frame(0, 2n));
+  tick(400);
+  assert.deepEqual(refreshes, []);
+});
+
+test("P4 and P5 behind a missing P1-P3 request the next group early without discarding P4", t => {
+  const {frame, tick, order, refreshes, output} = fixture(t, 1, {...adaptive, refreshMs: 0});
+  order.push(frame(0));
+  tick(92);
+  order.push(frame(4));
+  tick(42);
+  order.push(frame(5));
+  tick(50);
+  assert.deepEqual(refreshes, []);
+  tick(16);
+  assert.deepEqual(refreshes, [2n]);
+  tick(130);
+  assert.deepEqual(refreshes, [2n]);
+  for (const n of [1, 2, 3]) order.push(frame(n));
+  assert.deepEqual(output, [0n, 1n, 2n, 3n, 4n, 5n]);
+});
+
+test("a short display budget advances feedback without losing the reference chain", t => {
+  const {frame, tick, order, refreshes, output, repair} = fixture(t, 1, {...adaptive, refreshMs: 0});
+  for (const n of [0, 2, 3]) order.push(frame(n, 1n, {schedule: {kind: "RenderAt", presentAtUs: 70000n}}));
+  tick(179);
+  assert.deepEqual(refreshes, []);
+  tick(1);
+  assert.deepEqual(refreshes, [2n]);
+  assert.equal(repair.stats.referenceRefresh, 1);
+  tick(60);
+  order.push(frame(1));
+  assert.deepEqual(output, [0n, 1n, 2n, 3n]);
+});
+
+for (const [rtt, wait] of [[60, 180], [180, 260]]) {
+  test(`a ${rtt} ms FETCH path waits ${wait} ms for a reference before racing the IDR`, t => {
+    const {frame, tick, order, refreshes, output, repair, deliveries} =
+      fixture(t, 1, {...adaptive, refreshMs: 0});
+    repair.request(frame(7, 0n), 5n);
+    tick(rtt);
+    repair.receive({...frame(5, 0n), streamId: 0n});
+    const copy = deliveries[0];
+    assert.equal(repair.duplicate(copy), false);
+    repair.authenticated(copy);
+    repair.submitted(copy);
+    tick(400 - rtt);
+    const scheduled = n => frame(n, 1n, {schedule: {kind: "RenderAt", presentAtUs: 850000n}});
+    for (const n of [0, 2, 3]) order.push(scheduled(n));
+    tick(100);
+    tick(wait - 101);
+    assert.deepEqual(refreshes, []);
+    tick(1);
+    assert.deepEqual(refreshes, [2n]);
+    tick(330 - wait);
+    order.push(scheduled(1));
+    assert.deepEqual(output, [0n, 1n, 2n, 3n]);
+    assert.deepEqual(refreshes, [2n]);
+  });
+}
+
+for (const [later, quiet] of [[[3, 4], 280], [[4, 5], 240]]) {
+  test(`a mid-group hole waits for ${quiet} ms without visible progress`, t => {
+    const {frame, tick, order, refreshes} = fixture(t, 1, {...adaptive, refreshMs: 0});
+    for (const n of [0, 1, ...later]) order.push(frame(n));
+    tick(quiet - 1);
+    assert.deepEqual(refreshes, []);
+    tick(1);
+    assert.deepEqual(refreshes, [2n]);
+  });
+}
+
 test("adaptive timing requires selective admission and keeps the two-successor baseline", t => {
   const {session, repair, tick, block, requests} = fixture(t, 1, adaptive);
   for (const opts of [{adaptive: true}, {selective: true, adaptive: "true"}]) {

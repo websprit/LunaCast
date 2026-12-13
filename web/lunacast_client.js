@@ -18,6 +18,13 @@ const te = new TextEncoder();
 const MAX_UNI_QUEUE_SOFT = 64;
 const MAX_UNI_QUEUE_HARD = 192;
 const MAX_UNI_IN_FLIGHT = 32;
+// At 50 audio objects/s a delayed FIN can occupy a slot for much longer
+// than the write. Cover 800 ms of audio while bounding unresolved streams
+// at 72 and concurrent opens/writes at 32. Large payloads keep their slot.
+const MAX_UNI_FIN_LOANS = 40;
+const MAX_CLOSING_BYTES = 16 * 1024;
+const AUDIO_HEADROOM = 7;
+const MAX_OPEN_FOR_PROBE = 4;
 // WebTransport schedules larger orders first. Keep the small control and
 // request streams ahead of audio (100), keyframes (50) and deltas (10).
 const CONTROL_SEND_ORDER = 200;
@@ -355,6 +362,7 @@ export class LunaCastSession {
     wasmUrl = "./lunacast_wasm.wasm",
     authJwt = "",
     targetBufferMs = 60,
+    liveMedia = false,
     onEvent = () => {},
     onClose = () => {},
   } = {}) {
@@ -384,6 +392,8 @@ export class LunaCastSession {
     this.qmux = null;
     this.actionChain = Promise.resolve();
     this.uniInFlight = 0;
+    this.liveMedia = liveMedia;
+    this.uniClosing = 0;
     this.uniQueue = [];
     this.uniIdleResolvers = [];
     this.pendingTransport = null;
@@ -916,7 +926,20 @@ export class LunaCastSession {
 
   get mediaSendOccupancy() {
     if (this.closed || this.transportKind !== "webtransport") return 0;
-    return this.uniQueue.length ? 1 : this.uniInFlight / MAX_UNI_IN_FLIGHT;
+    // Continue to charge every outstanding FIN to bitrate adaptation and FEC.
+    return this.uniQueue.length ? 1 : Math.min(1, this.uniInFlight / MAX_UNI_IN_FLIGHT);
+  }
+
+  _freeUniSlots() {
+    return MAX_UNI_IN_FLIGHT + Math.min(this.uniClosing, MAX_UNI_FIN_LOANS) - this.uniInFlight;
+  }
+
+  get cameraProbeSlots() {
+    // A control gate, a real write backlog or a full queue must still stop
+    // capture. Reserve seven slots for audio, even when borrowing FIN slots.
+    if (!this.liveMedia || this.closed || this.transportKind !== "webtransport" ||
+        this.uniQueue.length || this.uniInFlight - this.uniClosing > MAX_OPEN_FOR_PROBE) return 0;
+    return Math.max(0, this._freeUniSlots() - AUDIO_HEADROOM);
   }
 
   _queueUniAction(act, control) {
@@ -946,7 +969,7 @@ export class LunaCastSession {
   }
 
   _pumpUniQueue() {
-    while (!this.closed && this.uniInFlight < MAX_UNI_IN_FLIGHT && this.uniQueue.length > 0) {
+    while (!this.closed && this.uniQueue.length > 0 && this._freeUniSlots() > 0) {
       if (this.uniQueue[0].gate?.control) break;
       const act = this.uniQueue.shift();
       this.uniInFlight += 1;
@@ -966,9 +989,8 @@ export class LunaCastSession {
     if (this.transportKind === "webtransport" && this.wt) {
       const opts = typeof act.sendOrder === "number" ? { sendOrder: act.sendOrder } : undefined;
       const meter = act.cameraWrites;
-      const write = meter?.begin(
-        (act.header?.length ?? 0) + (act.payload?.length ?? act.data?.length ?? 0), act.isVital,
-      );
+      const bytes = (act.header?.length ?? 0) + (act.payload?.length ?? act.data?.length ?? 0);
+      const write = meter?.begin(bytes, act.isVital);
       let w;
       let completed = false;
       try {
@@ -976,8 +998,8 @@ export class LunaCastSession {
         w = u.getWriter();
         // A separate tiny header write can put an otherwise single-packet
         // media object on two packets. Bound the copy for larger pictures.
-        if (act.header?.length && act.payload?.length && act.header.length + act.payload.length <= 16 * 1024) {
-          const data = new Uint8Array(act.header.length + act.payload.length);
+        if (act.header?.length && act.payload?.length && bytes <= 16 * 1024) {
+          const data = new Uint8Array(bytes);
           data.set(act.header);
           data.set(act.payload, act.header.length);
           await w.write(data);
@@ -987,7 +1009,18 @@ export class LunaCastSession {
           else if (act.data?.length) await w.write(act.data);
         }
         if (write) write.written = true;
-        if (act.fin) await w.close();
+        if (act.fin) {
+          const closed = w.close();
+          if (this.liveMedia && bytes <= MAX_CLOSING_BYTES) {
+            this.uniClosing++;
+            try {
+              this._pumpUniQueue();
+              await closed;
+            } finally {
+              this.uniClosing--;
+            }
+          } else await closed;
+        }
         completed = true;
       } catch (err) {
         if (!w) throw err;

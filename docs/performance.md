@@ -10,6 +10,9 @@ Use the native matrix for per-subscriber delivery and the Chrome measurements fo
 
 | Workload | Result | Evidence |
 | --- | --- | --- |
+| Chrome reference recovery, 20% loss, five pairs of ten-minute calls | All five maximum draw gaps shrank. The worst fell from 824.2 to 721.0 ms. Median draw P99 went from 357.3 to 358.4 ms and keyframe count rose 4.0%. | [Adaptive reference recovery](./benchmarks/adaptive-reference-20261213.md) |
+| Chrome uplink, 20% loss, ten pairs of ten-minute calls | The longest publication gap fell from 800.6 to 141.6 ms. Gaps of at least 320 ms fell from six to zero. Median draw P99 moved from 359.0 to 359.5 ms. | [Uplink stalls](./benchmarks/uplink-20261213.md) |
+| Chrome, 20% loss, ten paired ten-minute calls | Selective sliding parity and longer low-rate GOPs raised median match from 97.36% to 97.72%. Draw P99 increased from 356.85 to 357.55 ms. No candidate call kept both directions below 350 ms. | [P0 and P1 trials](./benchmarks/p99-recovery-20261213.md) |
 | Chrome, 20% loss, four modes × three ten-minute calls | All 12 passed. From fixed selective FETCH to adaptive FETCH, sliding FEC and revised BBR together, median draw P99 changed from 359.4 to 360.7 ms. The single worst gap fell from 997.6 to 772.5 ms, but two of three seeds had longer gaps. | [Sliding recovery](./benchmarks/sliding-recovery-20261213.md) |
 | MoonQUIC `f9c8184`, 10 and 100 subscribers | All 140,000 objects arrived on the final build. At 20% loss and ten subscribers, median scheduled P99 improved from 616 to 606 ms while the worst subscriber’s median P99 increased from 645.5 to 675.5 ms. | [Native comparison](./benchmarks/sliding-recovery-20261213.md) |
 | Four engines, BBR, SFrame and 10 subscribers | At 5%, 10% and 20% loss, MoonQUIC delivered 15,000/15,000 frames per profile. Median write-to-receipt P99 was 306, 411 and 579 ms. | [Native matrix](./benchmarks/media-quic-20261213.md) |

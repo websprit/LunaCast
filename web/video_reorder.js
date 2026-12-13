@@ -200,9 +200,9 @@ export class VideoFrameOrder {
   requestRefresh(ev) {
     if (this.recovery?.().repair && this.current && sameGroup(ev, this.current) &&
         this.next !== null && this.scheduled(ev) && ev.groupId < 0xffffffffffffffffn) {
-      this.requestKeyframe(ev, ev.groupId + 1n);
+      return this.requestKeyframe(ev, ev.groupId + 1n);
     } else {
-      this.requestKeyframe(ev);
+      return this.requestKeyframe(ev);
     }
   }
 
@@ -232,7 +232,10 @@ export class VideoFrameOrder {
       if (temporal && ev.previous != null && ev.previous === this.references?.[ev.temporalId] &&
           ev.temporalId < temporal.layers - 1 && (!bypass || ev.objectId < bypass.objectId)) bypass = ev;
     }
-    if (!first || (!bypass && (!repair || count < 2))) return;
+    if (!first) return;
+    const single = count === 1 && repair?.adaptive && !temporal && !newer &&
+      first.objectId === this.next + 1n && repair.allowSingle(first.track, now);
+    if (!bypass && (!repair || (count < 2 && !single))) return;
     const gap = this.gap ??= {start: Math.max(since, this.advancedAt), requested: false, refreshed: false};
     clearTimeout(gap.timer);
     const age = now - gap.start;
@@ -253,10 +256,10 @@ export class VideoFrameOrder {
       }
       wait = remaining;
     }
-    if (repair && count >= 2 && !bypass) {
+    if (repair && !bypass) {
       if (!gap.requested) {
         let delay = gap.retryAt ?? repair.delayMs;
-        if (successors && !gap.retryAt && !newer) {
+        if (successors && !single && !gap.retryAt && !newer) {
           // A second hole stops this repair's immediate benefit. Only
           // count scheduled successors from this same authenticated GOP.
           let run = 0, displayUntil = -Infinity;
@@ -269,7 +272,7 @@ export class VideoFrameOrder {
         if (age >= delay) {
           gap.requested = true;
           const retry = repair.request(first, this.next, this.lastTimestampUs,
-            repair.selective ? {age, deadline: expires, newer, triggerMs: delay} : null);
+            repair.selective ? {age, deadline: expires, newer, triggerMs: delay, single} : null);
           if (retry > 0 && !gap.retryAt && age + retry < REPAIR_WAIT_MS) {
             gap.requested = false;
             gap.retryAt = age + retry;
@@ -277,12 +280,33 @@ export class VideoFrameOrder {
           }
         } else wait = Math.min(wait, delay - age);
       }
-      if (repair.refreshMs && !gap.refreshed && this.refreshAfter !== Infinity) {
-        if (age >= repair.refreshMs) {
+      // A single FETCH cannot close a run of missing references. Allow
+      // one reorder interval before racing it with the next IDR. Deltas
+      // from a newer group already signal an IDR on its way.
+      const multiple = first.objectId > this.next + 1n;
+      const automatic = repair.adaptive && !repair.refreshMs && !newer && !temporal && now < this.refreshAfter;
+      if (count >= 2 && (automatic || repair.refreshMs) && !gap.refreshed && this.refreshAfter !== Infinity) {
+        let refreshMs = repair.refreshMs || repair.referenceWait(first.track, now, multiple,
+          (Number(first.schedule.presentAtUs) + DISPLAY_LIMIT_US) / 1000 - gap.start);
+        // A missing first delta blocks the entire GOP. Later holes must
+        // also stall visible progress before asking for a costly refresh.
+        if (automatic && this.next !== 1n) {
+          const lead = multiple ? 80 : 40;
+          refreshMs = Math.max(refreshMs, this.refreshAfter - lead - gap.start);
+        }
+        if (age >= refreshMs) {
           gap.refreshed = true;
           repair.stats.earlyRefresh++;
-          this.requestRefresh(first);
-        } else wait = Math.min(wait, repair.refreshMs - age);
+          // Keep the ordinary deadline if a prior request still owns the
+          // per-track slot. An accepted request consumes this feedback turn.
+          if (this.requestRefresh(first) !== false) {
+            this.refreshAfter = Infinity;
+            if (automatic) {
+              if (multiple) repair.stats.multiRefresh++;
+              else repair.stats.referenceRefresh++;
+            }
+          }
+        } else wait = Math.min(wait, refreshMs - age);
       }
     }
     if (Number.isFinite(wait)) gap.timer = setTimeout(() => this.checkGap(), Math.ceil(wait));

@@ -9,6 +9,7 @@ const PAUSE = 25 / 32;
 const RESUME = 13 / 32;
 const HEALTHY = 9 / 32;
 const MIN_SCALE = 1 / 8;
+const PROBE_INTERVAL_MS = 100;
 
 // Preserve a resume and local requests (rotation, camera restart, failed
 // admission). Only a numbered, redundant peer request may be coalesced.
@@ -256,9 +257,17 @@ export class CameraSendBudget {
 
   // Under persistent pressure leave one capture interval for outstanding
   // writes to drain. A requested IDR bypasses thinning, never a full queue.
-  captureScale(occupancy, now, lastSend, forceKeyframe, renditions) {
+  captureScale(occupancy, now, lastSend, forceKeyframe, renditions, probeSlots = 0) {
     const scale = this.sample(occupancy, now);
-    if (!scale || forceKeyframe || lastSend === null || now - lastSend >= 60) return scale;
+    if (!scale) {
+      // FIN latency alone can keep the pause latch set for several RTTs.
+      // Allow one low-rate capture at a time without releasing the latch.
+      if (!probeSlots || (lastSend !== null && now - lastSend < PROBE_INTERVAL_MS)) return 0;
+      let active = 0;
+      for (const layer of renditions ?? []) if (!layer.dynacastPaused) active++;
+      return active && active <= probeSlots ? MIN_SCALE : 0;
+    }
+    if (forceKeyframe || lastSend === null || now - lastSend >= 60) return scale;
     // The first delta can queue behind a multi-packet IDR before the
     // outstanding stream count rises. Space captures before encoding.
     let space = scale <= 0.25 && occupancy >= RESUME;

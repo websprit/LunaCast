@@ -165,14 +165,173 @@ test("a previous keyframe completing out of order cannot retire the current one"
   assert.equal(writes.bytesPerMs, 0);
 });
 
-function sender(t, open) {
-  const session = new LunaCastSession();
+function sender(t, open, options) {
+  const session = new LunaCastSession(options);
   session.transportKind = "webtransport";
   session.client = {encodeLocFrameHeader: () => new Uint8Array(25), close() {}};
   session.wt = {createUnidirectionalStream: open, close() {}};
   t.after(() => session.close());
   return session;
 }
+
+test("probe headroom distinguishes pending writes from a delayed FIN with an empty queue", async t => {
+  const writing = Promise.withResolvers(), closing = Promise.withResolvers();
+  t.after(() => { writing.resolve(); closing.resolve(); });
+  const session = sender(t, async () => new WritableStream({
+    write: () => writing.promise, close: () => closing.promise,
+  }), {liveMedia: true});
+  const send = () => session.publishLocFrame({isAudio: true, payload: new Uint8Array(80)});
+  for (let i = 0; i < 4; ++i) await send();
+  await nextTurn();
+  assert.equal(session.cameraProbeSlots, 21);
+  await send();
+  await nextTurn();
+  assert.equal(session.uniQueue.length, 0);
+  assert.equal(session.cameraProbeSlots, 0);
+  writing.resolve();
+  for (let i = 5; i < 64; ++i) await send();
+  await nextTurn();
+  assert.equal(session.uniClosing, 64);
+  assert.equal(session.cameraProbeSlots, 1);
+  await send();
+  await nextTurn();
+  assert.equal(session.uniClosing, 65);
+  assert.equal(session.uniQueue.length, 0);
+  assert.equal(session.cameraProbeSlots, 0);
+  closing.resolve();
+  await session._waitForUniDrain();
+});
+
+test("a camera can make bounded progress while audio FINs remain unsettled", async t => {
+  const close = Promise.withResolvers();
+  t.after(() => close.resolve());
+  const session = sender(t, async () => new WritableStream({close: () => close.promise}), {liveMedia: true});
+  const layer = {dynacastPaused: false};
+  const budget = new CameraSendBudget(floor);
+  const frames = [];
+  const publish = isAudio => session.publishLocFrame({payload: new Uint8Array(isAudio ? 80 : 900), isAudio});
+  // 24 fps capture, 50 audio writes/s. All writes complete immediately,
+  // but the FIN completions stay pending for almost a second.
+  for (let time = 0; time < 960; time += 2) {
+    if (time % 20 === 0) await publish(true);
+    if (time % 42 === 0) {
+      const scale = budget.captureScale(session.mediaSendOccupancy, time, frames.at(-1) ?? null,
+        false, [layer], session.cameraProbeSlots);
+      if (scale) {
+        assert.equal(scale, floor);
+        frames.push(time);
+        await publish(false);
+      }
+    }
+    await nextTurn();
+  }
+  const gaps = [...frames, 960].slice(1).map((time, i) => time - frames[i]);
+  assert.equal(frames[0], 0);
+  assert.ok(Math.max(...gaps) <= 160, JSON.stringify(frames));
+  assert.ok(budget.stalled);
+  assert.ok(session.uniInFlight > 32 && session.uniInFlight <= 72);
+  assert.equal(session.uniQueue.length, 0);
+  assert.equal(session.mediaSendOccupancy, 1);
+  let drained = false;
+  const idle = session._waitForUniDrain().then(() => { drained = true; });
+  await nextTurn();
+  assert.equal(drained, false);
+  close.resolve();
+  await idle;
+  assert.equal(session.uniInFlight, 0);
+  assert.equal(session.uniClosing, 0);
+});
+
+test("a recovered write slot permits a sparse probe without releasing the pause latch", () => {
+  const budget = new CameraSendBudget();
+  let last = null;
+  const frames = [];
+  for (let t = 0; t <= 672; t += 42) {
+    const slots = t === 0 ? 23 : t === 42 ? 25 : t === 672 ? 12 : 18;
+    if (budget.captureScale(slots / 32, t, last, false, [{}], 5)) {
+      frames.push(t);
+      last = t;
+    }
+    if (t >= 42 && t < 672) assert.equal(budget.stalled, true);
+  }
+  assert.deepEqual(frames, [0, 126, 252, 378, 504, 630, 672]);
+  assert.equal(budget.stalled, false);
+});
+
+test("a probe needs room for every active rendition, including a requested IDR", () => {
+  const budget = new CameraSendBudget();
+  const layers = [{needsKeyframe: true}, {}, {dynacastPaused: true}];
+  assert.equal(budget.captureScale(1, 1000, 0, true, layers, 0), 0);
+  assert.equal(budget.captureScale(1, 1000, 0, true, layers, 1), 0);
+  assert.equal(budget.captureScale(1, 1000, 0, true, layers, 2), floor);
+  assert.equal(budget.captureScale(1, 1050, 1000, true, layers, 3), 0);
+  assert.equal(budget.captureScale(1, 1200, 1000, true, [{dynacastPaused: true}], 1), 0);
+});
+
+test("FIN loans are bounded, remain charged to drain, and respect a control gate", async t => {
+  const gate = Promise.withResolvers(), closed = Promise.withResolvers();
+  t.after(() => { gate.resolve(); closed.resolve(); });
+  const session = sender(t, async () => new WritableStream({close: () => closed.promise}), {liveMedia: true});
+  session.actionChain = gate.promise;
+  const send = () => session.publishLocFrame({isAudio: true, payload: new Uint8Array(80)});
+  for (let i = 0; i < 80; ++i) await send();
+  assert.equal(session.cameraProbeSlots, 0);
+  assert.equal(session.uniInFlight, 0);
+  gate.resolve();
+  await nextTurn();
+  assert.equal(session.uniClosing, 72);
+  assert.equal(session.uniInFlight, 72);
+  assert.equal(session.uniQueue.length, 8);
+  assert.equal(session.cameraProbeSlots, 0);
+  closed.resolve();
+  await session._waitForUniDrain();
+  assert.equal(session.uniInFlight, 0);
+  assert.equal(session.uniClosing, 0);
+  assert.equal(session.uniQueue.length, 0);
+});
+
+test("large payloads, pending opens and unfinished writes never earn FIN loans", async t => {
+  for (const stage of ["open", "write", "large", "generic"]) {
+    const gate = Promise.withResolvers();
+    t.after(() => gate.resolve());
+    const session = sender(t, async () => {
+      if (stage === "open") await gate.promise;
+      return new WritableStream({
+        write: () => stage === "write" ? gate.promise : undefined,
+        close: () => gate.promise,
+      });
+    }, {liveMedia: stage !== "generic"});
+    const payload = new Uint8Array(stage === "large" ? 16 * 1024 : 100);
+    for (let i = 0; i < 33; i++) await session.publishLocFrame({payload});
+    await nextTurn();
+    assert.equal(session.uniInFlight, 32, stage);
+    assert.equal(session.uniClosing, 0, stage);
+    assert.equal(session.uniQueue.length, 1, stage);
+    assert.equal(session.cameraProbeSlots, 0, stage);
+    gate.resolve();
+    await session._waitForUniDrain();
+    assert.equal(session.uniInFlight, 0);
+  }
+});
+
+test("closing a live session or rejecting a FIN cannot leak capacity or report a successful write", async t => {
+  const closed = Promise.withResolvers();
+  const writes = new CameraWrites();
+  const session = sender(t, async () => ({getWriter: () => ({
+    write: async () => {}, close: () => closed.promise, abort: async () => { throw Error("gone"); },
+  })}), {liveMedia: true});
+  await session.publishLocFrame({payload: new Uint8Array(100), cameraWrites: writes});
+  await nextTurn();
+  assert.equal(session.uniClosing, 1);
+  session.close();
+  assert.equal(session.cameraProbeSlots, 0);
+  closed.reject(Error("reset"));
+  await nextTurn();
+  assert.equal(session.uniInFlight, 0);
+  assert.equal(session.uniClosing, 0);
+  assert.equal(writes.pendingBytes, 0);
+  assert.equal(writes.drainedBytes, 0);
+});
 
 test("meter includes header and ciphertext only while WT open, write or close is pending", async t => {
   const writes = new CameraWrites();

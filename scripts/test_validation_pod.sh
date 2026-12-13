@@ -26,6 +26,7 @@ python3 scripts/test_chrome_media.py
 python3 scripts/test_chrome_trials.py
 python3 scripts/test_summarize_quic_matrix.py
 node --check scripts/chrome_group_trace.js
+node --check scripts/chrome_uplink.js
 ./scripts/test_cli_e2e.sh
 if [[ "${LUNACAST_TEST_QUIC_PLUGINS:-0}" == 1 ]]; then
   cc -I "$HOME/.moon/include" engines/bridge_test.c "$HOME/.moon/lib/runtime/runtime.c" \

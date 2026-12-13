@@ -37,6 +37,10 @@ NETEM_PROFILES = {
     "loss20_rtt60_reord2": {"loss-pct": 20, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2},
     "burst120": {"loss-pct": 5, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2,
                  "cycle-ms": 5000, "burst-ms": 120},
+    "burst250": {"loss-pct": 20, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2,
+                 "cycle-ms": 6000, "burst-ms": 250},
+    "burst420": {"loss-pct": 20, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2,
+                 "cycle-ms": 6000, "burst-ms": 420},
     "dip384": {"loss-pct": 5, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2,
                "cycle-ms": 10000, "dip-ms": 3000, "dip-kbps": 384, "queue-bytes": 12288},
 }
@@ -54,6 +58,8 @@ def key_recovery_error(mode, hold, *, repair_ms, camera_resolution, fec_pct, tem
         return "--key-hold requires keyframe parity and cannot be combined with --repair-hold"
     if mode == "sliding" and repair_hold:
         return "Use --key-recovery adaptive for --repair-hold to isolate FETCH from sliding parity"
+    if repair_hold == "isolated" and mode != "adaptive":
+        return "--repair-hold isolated requires --key-recovery adaptive"
     return None
 
 
@@ -173,6 +179,8 @@ def parse_args(argv=None):
     parser.add_argument("--camera-resolution", choices=("720p", "540p", "360p", "adaptive", "adaptive-ramp"),
                         default="720p", help="adaptive-ramp starts at 360p and one eighth of the target bitrate")
     parser.add_argument("--camera-pacing", action="store_true", help="Space captures using recent camera writes")
+    parser.add_argument("--uplink-close-ms", type=int, choices=(0, 660, 980), default=0,
+                        help="Hold WT media close completions in periodic windows and check publication gaps")
     parser.add_argument("--video-delivery-ms", type=int, default=500,
                         help="Video subscription delivery timeout in milliseconds (0 disables the deadline)")
     parser.add_argument("--measure-quality", action="store_true",
@@ -186,11 +194,11 @@ def parse_args(argv=None):
     parser.add_argument("--camera-fec-hold", choices=("key", "delta", "p5"),
                         help="Test-only erasure injection before authentication, requires --camera-fec-pct")
     parser.add_argument("--repair-ms", type=int, default=0,
-                        help="Fetch an active missing delta after 40-240 ms with two successors (0 disables)")
+                        help="Base FETCH delay of 40-240 ms (0 disables). Adaptive modes can use one immediate successor")
     parser.add_argument("--refresh-ms", type=int, default=0,
-                        help="Escalate unresolved gaps to a targeted keyframe request (0 disables)")
-    parser.add_argument("--repair-hold", choices=("subscriber", "publisher"),
-                        help="Delay P5 for 843 ms at receiver or before WT send to test cache hit/miss")
+                        help="Fixed targeted refresh delay. At 0, adaptive and sliding use automatic timing")
+    parser.add_argument("--repair-hold", choices=("subscriber", "publisher", "isolated"),
+                        help="Delay P5 for 843 ms at receiver or before WT send. Isolated exposes only P6 for 340 ms")
     parser.add_argument("--key-recovery", choices=KEY_RECOVERY_MODES, default="off",
                         help="Add selective FETCH, keyframe budgeting, shard FEC, adaptive FETCH or sliding parity")
     parser.add_argument("--key-hold", type=int, choices=(1, 2), default=0,
@@ -201,6 +209,7 @@ def parse_args(argv=None):
                         help="Test shared FETCH with three receivers using fixed (default) or adaptive timing")
     args = parser.parse_args(argv)
     if args.repair_fanout and any((args.profile, args.trace_quic, args.handshake_batches, args.require_output,
+                                   args.uplink_close_ms,
                                    args.media_trace, args.group_trace, args.frame_trace, args.measure_quality,
                                    args.camera_fec_pct, args.temporal_layers > 1, args.repair_ms, args.camera_pacing,
                                    args.camera_resolution != "720p", args.video_delivery_ms != 500,
@@ -431,6 +440,7 @@ def main() -> int:
             "fec_window": args.camera_fec_window, "repair_ms": args.repair_ms,
             "repair_hold": args.repair_hold, "refresh_ms": args.refresh_ms, "temporal_layers": args.temporal_layers,
             "key_recovery": args.key_recovery, "key_hold": args.key_hold,
+            "uplink_close_ms": args.uplink_close_ms,
             "fec_hold": args.camera_fec_hold, "video_delivery_ms": args.video_delivery_ms, **netem,
         }))
         group_trace = {} if args.group_trace else None
@@ -447,6 +457,7 @@ def main() -> int:
                                 fec_window=args.camera_fec_window, repair_ms=args.repair_ms,
                                 repair_hold=args.repair_hold, refresh_ms=args.refresh_ms,
                                 key_recovery=args.key_recovery, key_hold=args.key_hold,
+                                uplink_close_ms=args.uplink_close_ms,
                                 temporal_layers=args.temporal_layers,
                                 video_delivery_ms=args.video_delivery_ms)
         finally:

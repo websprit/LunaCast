@@ -67,7 +67,8 @@ export class CameraRepair {
       served: 0, missed: 0, videoBytes: 0, servedBytes: 0, receivedBytes: 0, receivedVideoBytes: 0,
       targeted: 0, merged: 0, earlyRefresh: 0, fallback: 0,
       useful: 0, cancelled: 0, lowYieldSkipped: 0, deadlineSkipped: 0, pressureSkipped: 0,
-      adaptiveEarly: 0, adaptiveDeferred: 0,
+      adaptiveEarly: 0, adaptiveDeferred: 0, singleSuccessor: 0,
+      multiRefresh: 0, referenceRefresh: 0,
     };
   }
 
@@ -100,6 +101,28 @@ export class CameraRepair {
     this.stats.servedBytes += frame.payload.length;
     this.stats.served++;
     return frame;
+  }
+
+  // One immediate successor can arrive far ahead of the next one. Give
+  // normal reordering a full interval and don't spend a retry on weak
+  // evidence when this lane is busy or recent repairs haven't helped.
+  allowSingle(track, now) {
+    if (this.session.mediaSendOccupancy >= BUSY) return false;
+    const state = this.lastRequest.get(laneId(track));
+    return !state || now - state.at >= 3000 ||
+      (!state.misses && !state.dry && state.roundTrip <= this.delayMs);
+  }
+
+  // Soft deadline for waiting on the original or FETCH alone. Race an
+  // IDR after that, but leave any still-useful references in the decoder
+  // queue. A new request must not make a stale RTT measurement fresh.
+  referenceWait(track, now, multiple, displayMs) {
+    const state = this.lastRequest.get(laneId(track));
+    const rtt = state && now - state.measuredAt < 3000 ? Math.ceil(state.roundTrip) : 100;
+    if (multiple) return Math.max(80, Math.min(120, rtt));
+    // Budget one FETCH and 20 ms for auth and dispatch. Reserve 10 ms
+    // before the closest successor's display cutoff, subject to the floor.
+    return Math.max(160, Math.min(260, this.delayMs + rtt + 20, Math.floor(displayMs - 10)));
   }
 
   // Return an age measured from the original gap, never a new waiting
@@ -198,6 +221,7 @@ export class CameraRepair {
     this.stats.requests++;
     if (this.adaptive && gap) {
       // Count admitted requests, not timer re-arms or event-loop jitter.
+      if (gap.single) this.stats.singleSuccessor++;
       if (gap.age < this.delayMs) this.stats.adaptiveEarly++;
       else if (gap.triggerMs > this.delayMs) this.stats.adaptiveDeferred++;
     }
@@ -259,9 +283,6 @@ export class CameraRepair {
     this.stats.responses++;
     this.stats.receivedBytes += ev.payload.length;
     if (now >= req.until) { this.stats.late++; return; }
-    const state = req.state;
-    state.roundTrip = state.roundTrip ? (3 * state.roundTrip + now - req.at) / 4 : now - req.at;
-    if (state.at === req.at) state.misses = 0;
     try {
       if (id(ev, req.sframeKid) !== req.key || ev.timestampUs >= req.newest || ev.timestampUs < 0n ||
           ev.payload.length > MAX_FRAME || decodeSFrameHeader(ev.payload).kid !== req.sframeKid) {
@@ -272,6 +293,10 @@ export class CameraRepair {
       this.stats.invalid++;
       return;
     }
+    const state = req.state;
+    state.roundTrip = state.roundTrip ? (3 * state.roundTrip + now - req.at) / 4 : now - req.at;
+    state.measuredAt = now;
+    if (state.at === req.at) state.misses = 0;
     const playout = schedule(this.session, ev.timestampUs, now, ev.clockOffsetUs);
     if (ev.timestampUs <= req.previous || playout.lateByUs > REFERENCE_LIMIT_US) {
       this.retire(ev.streamId);

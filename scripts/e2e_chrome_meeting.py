@@ -469,7 +469,7 @@ def netem_measurements(tx: dict, rx: dict, start_ms: float, end_ms: float,
                         f"minimum {minimum}, longest gap {max(gaps):.2f} ms"
                     )
             count_key = {"draw": "matched_drawn", "queue": "matched_queued", "decode": "matched_decoded"}[name]
-            return {
+            metrics = {
                 f"{name}_callbacks": len(callbacks),
                 count_key: len(matched),
                 f"matched_{name}_pct": round(100 * len(matched) / len(publications), 2) if publications else None,
@@ -482,6 +482,11 @@ def netem_measurements(tx: dict, rx: dict, start_ms: float, end_ms: float,
                 f"{name}_stalls_200ms": sum(gap >= 200 for gap in gaps),
                 f"{name}_stalls_1s": sum(gap >= 1000 for gap in gaps),
             }
+            if name == "draw":
+                # Count before rounding. The denominator for timely coverage
+                # is every publication, including pictures kept only for decode.
+                metrics["drawn_before_350ms"] = sum(delay < 350 for delay in matched.values())
+            return metrics
 
         decoded = rx["decoded"][kind]
         measured = continuity(decoded, received, "decode")
@@ -505,6 +510,21 @@ def netem_measurements(tx: dict, rx: dict, start_ms: float, end_ms: float,
     # when decoding stalls. Older probes lack resolution and keyframe sizes.
     times = [start_ms, *(at for _, at in tx["sent"]["video"] if start_ms <= at <= end_ms), end_ms]
     result["video"]["publish_gap_max_ms"] = round(max(b - a for a, b in zip(times, times[1:])), 2)
+    if "uplink" in tx:
+        # Concurrent streams can finish out of order. A split header write
+        # alone is not progress until the payload completes and FIN starts.
+        written = sorted(f["written"] for f in tx["trace"]["frames"]
+                         if f.get("admitted") and not f.get("error") and f.get("fin")
+                         and "written" in f and start_ms <= f["written"] <= end_ms)
+        gaps = [start_ms, *written, end_ms]
+        stats = dict(tx["uplink"], write_gap_max_ms=round(max(b - a for a, b in zip(gaps, gaps[1:])), 2))
+        result["video"]["uplink"] = stats
+        if not stats["held"] or stats["peak"] < 25 or not stats["probes"]:
+            errors.append("Uplink injection did not exercise the camera pause threshold")
+        if result["video"]["publish_gap_max_ms"] >= 320:
+            errors.append("Video publication gap reached 320 ms during uplink injection")
+        if stats["write_gap_max_ms"] >= 320:
+            errors.append("Video write gap reached 320 ms during uplink injection")
     if "videoResolutions" in rx:
         result["video"]["decoded_resolutions"] = dict(Counter(
             f"{w}x{h}" for w, h, at in rx["videoResolutions"] if start_ms <= at <= end_ms
@@ -696,6 +716,27 @@ def verify_netem_handshakes(cdp, web_port, wt_url, batches, mode="sdk"):
         raise RuntimeError(f"{failures}/{4 * batches} WebTransport handshake probes failed")
 
 
+def isolated_repair(probe):
+    """Require the exact held P5 to unlock P6 while all following deltas are still held."""
+    held = probe.get("heldVideo", [])
+    if len(held) < 2 or any(at is None for _, at in held):
+        return None
+    try:
+        info = probe["isolated"]
+        p5, p6 = probe["delayed"], info["next"]
+        wire = dict(probe["wireVideo"])
+        start = wire[p5]
+        times = dict(successor=wire[p6], request=info["request"], authenticated=dict(probe["repairs"])[p5],
+                     decoded=dict(probe["decoded"]["video"])[p5], nextDraw=dict(probe["output"]["video"])[p6],
+                     release=min(at for _, at in held[1:]), original=held[0][1], duplicate=info["duplicate"])
+    except KeyError:
+        return None
+    points = [start, *times.values()]
+    if points != sorted(points) or times["nextDraw"] >= min(start + 340, times["release"]):
+        return None
+    return {k: round(v - start, 2) for k, v in times.items()}
+
+
 def merge_authenticated_repairs(probe):
     """Retain original arrivals and use the first usable copy for decode causality."""
     wire = probe["received"]["video"]
@@ -870,8 +911,26 @@ def verify_key_recovery(users, probes, reports, mode, hold, failures):
         print("CHROME_NETEM_KEY", uid, json.dumps(report))
 
 
+def capture_group_trace(cdp, sessions, trace, *, endpoint=None, window=None):
+    # Snapshot each page in one JS turn so a new request cannot land
+    # between reading its event list and its stream byte counts.
+    script = ("({events: window.netemGroupEvents, writes: window.netemGroupWrites, "
+              "at: performance.timeOrigin + performance.now()})")
+    pages = [eval_await(cdp, sid, script) for sid in sessions]
+    events = [tuple(event) for page in pages for event in page["events"]]
+    events.sort(key=lambda event: event[0])
+    snapshots = [page["at"] for page in pages]
+    # A failed warmup has no sample. Timestamp it relative to the last
+    # observation so pre-sample events keep their negative offsets.
+    start, end = window if window is not None else (max(snapshots),) * 2
+    trace.update(start_ms=start, end_ms=end, events=events)
+    if endpoint is not None:
+        trace.update(endpoint=endpoint, snapshots=snapshots, writes=[page["writes"] for page in pages])
+
+
 def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, require_output=False,
                       *, frame_trace: Path | None = None, group_trace: dict | None = None,
+                      uplink_close_ms=0,
                       trace_quic: bool = False, media_trace: dict | None = None,
                       camera_resolution="720p", camera_pacing=False, measure_quality=False,
                       fec_pct=0, fec_hold=None, video_delivery_ms=500, fec_window=0, repair_ms=0,
@@ -900,7 +959,7 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                        cameraFecPct=fec_pct, videoDeliveryMs=video_delivery_ms,
                        cameraFecWindow=fec_window, repairMs=repair_ms, refreshMs=refresh_ms,
                        temporalLayers=temporal_layers, keyRecovery=key_recovery, keyHold=key_hold,
-                       traceVideo=bool(frame_trace or media_trace is not None or repair_hold or key_hold))
+                       traceVideo=bool(frame_trace or media_trace is not None or repair_hold or key_hold or uplink_close_ms))
         if camera_resolution == "adaptive-ramp" and repair_ms == 100 and key_recovery in ADAPTIVE_PRESETS:
             # Exercise the lobby's own preset mapping, without a hidden recovery override.
             options["lobbyPreset"] = ADAPTIVE_PRESETS[options.pop("keyRecovery")]
@@ -1032,6 +1091,7 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                         const send = writer[method];
                         writer[method] = function(...data) {
                           if (method === 'write') row.write ??= clock();
+                          if (method === 'close') row.fin = true;
                           // Delay only the last one or two ciphertext shards on the actual
                           // WT stream. The receiver gets the prefix and both real event streams.
                           let result;
@@ -1081,12 +1141,22 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
               const connect = LunaCastSession.prototype.connect;
               LunaCastSession.prototype.connect = function(opts) {
                 const handle = this.onEvent;
+                let latestWitnessGroup = -1n;
                 this.onEvent = ev => {
                   if (ev.type === 'MediaFrame' && /^(audio|video)-/.test(ev.track.name)) {
                     const kind = ev.track.name.startsWith('audio') ? 'audio' : 'video';
                     const at = clock(), pts = Number(ev.timestampUs);
                     probe.received[kind].push([pts, at]);
-                    if (kind === "video" && ev.objectId === 5n && probe.hold === "subscriber") {
+                    // Arm on a fresh P5. A reordered P6 or P7 may already
+                    // have reached this tab by the time P5 arrives.
+                    if (kind === "video" && ev.objectId > 5n && ev.groupId > latestWitnessGroup) {
+                      latestWitnessGroup = ev.groupId;
+                    }
+                    if (kind === "video" && ev.objectId === 5n && (probe.hold === "subscriber" ||
+                        (probe.hold === "isolated" && ev.groupId > latestWitnessGroup))) {
+                      if (probe.hold === "isolated") {
+                        probe.isolated = {group: String(ev.groupId), until: at + 340};
+                      }
                       probe.hold = null;
                       probe.delayed = pts;
                       probe.heldVideo = [[pts, null]];
@@ -1096,6 +1166,20 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                         handle.call(this, ev);
                       }, 843);
                       return;
+                    }
+                    const isolated = probe.isolated;
+                    if (kind === "video" && isolated && String(ev.groupId) === isolated.group) {
+                      if (ev.objectId === 6n) isolated.next = pts;
+                      if (ev.objectId > 6n && at < isolated.until) {
+                        const held = [pts, null];
+                        probe.heldVideo.push(held);
+                        ev.receivedAtMs = performance.now();
+                        setTimeout(() => {
+                          held[1] = clock();
+                          handle.call(this, ev);
+                        }, Math.ceil(isolated.until - at));
+                        return;
+                      }
                     }
                     if (ev.schedule.kind === 'DropLate') {
                       probe.dropLate[kind].push(at);
@@ -1239,9 +1323,20 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                 f"{users[i]} decoding encrypted media over impaired WebTransport", timeout=20,
             )
     except RuntimeError:
+        if group_trace is not None:
+            try:
+                capture_group_trace(cdp, sessions, group_trace, endpoint=wt_url if trace_quic else None)
+            except Exception as err:
+                # Still collect SFU events if the browser is unresponsive.
+                at = time.time() * 1000
+                group_trace.update(start_ms=at, end_ms=at, events=[])
+                print("Incomplete warmup trace", type(err).__name__, file=sys.stderr)
         for uid, sid in zip(users, sessions):
-            probe = eval_await(cdp, sid, "window.netemProbe")
-            print("CHROME_NETEM_KEYFRAMES", uid, netem_diagnostics(probe, 0, math.inf)["keyframes"])
+            try:
+                probe = eval_await(cdp, sid, "window.netemProbe")
+                print("CHROME_NETEM_KEYFRAMES", uid, netem_diagnostics(probe, 0, math.inf)["keyframes"])
+            except Exception as err:
+                print("Missing warmup diagnostics", uid, type(err).__name__, file=sys.stderr)
         raise
     if video_delivery_ms != 500:
         for uid, sid in zip(users, sessions):
@@ -1253,6 +1348,34 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
             initial_extra[uid] = eval_await(cdp, sid, "window.__lunacastMeeting.snapshot()")
         if key_hold:
             eval_await(cdp, sid, "window.netemProbe.keyHold=" + str(key_hold))
+        if repair_hold == "isolated":
+            # Match the admitted FETCH to this gap, even if another group
+            # also generated a single-successor request during the call.
+            eval_await(cdp, sid, """
+                (async () => {
+                  const {CameraRepair} = await import('./camera_repair.js');
+                  const {request, duplicate} = CameraRepair.prototype;
+                  CameraRepair.prototype.request = function(ev, objectId, ...args) {
+                    const before = this.stats.singleSuccessor;
+                    const result = request.call(this, ev, objectId, ...args);
+                    const held = window.netemProbe.isolated;
+                    if (held && String(ev.groupId) === held.group && objectId === 5n &&
+                        ev.objectId === 6n && this.stats.singleSuccessor > before) {
+                      held.request = performance.timeOrigin + performance.now();
+                    }
+                    return result;
+                  };
+                  CameraRepair.prototype.duplicate = function(ev) {
+                    const result = duplicate.call(this, ev);
+                    const {isolated, delayed} = window.netemProbe;
+                    if (result && !ev.fetched && isolated && ev.objectId === 5n &&
+                        String(ev.groupId) === isolated.group && Number(ev.timestampUs) === delayed) {
+                      isolated.duplicate = performance.timeOrigin + performance.now();
+                    }
+                    return result;
+                  };
+                })()
+            """)
         if repair_hold:
             eval_await(cdp, sid, "window.netemProbe.hold=" + json.dumps(repair_hold))
     if fec_pct:
@@ -1282,8 +1405,15 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                       };
                       window.__lunacastMeeting.holdCameraFec(kind);
                     })(""" + json.dumps(fec_hold) + ")")
+    if uplink_close_ms:
+        install = (ROOT_DIR / "scripts/chrome_uplink.js").read_text(encoding="utf-8")
+        for sid in sessions:
+            eval_await(cdp, sid, install + f"({uplink_close_ms}, {sample_seconds * 1000})")
     now = "performance.timeOrigin + performance.now()"
     start_ms = eval_await(cdp, sessions[0], now)
+    if uplink_close_ms:
+        for sid in sessions:
+            eval_await(cdp, sid, f"window.uplinkStart={start_ms}")
     time.sleep(sample_seconds)
     end_ms = eval_await(cdp, sessions[0], now)
     time.sleep(NETEM_TAIL_MS / 1000)
@@ -1294,6 +1424,8 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
         # Capture the lifetime counter and its callback list in one JS turn.
         probe = eval_await(cdp, sid, "({...window.netemProbe, slidingFec: window.__lunacastMeeting.snapshot().slidingFec})"
                            if key_recovery == "sliding" else "window.netemProbe")
+        if uplink_close_ms and probe.get("uplink", {}).get("hold_ms") != uplink_close_ms:
+            failures.append(f"{uid} missing uplink injection counters")
         if "transportClose" in probe or "localCloseCode" in probe:
             closed = probe.get("transportClose", {})
             diag = {k: v for k, v in (("after_ms", closed.get("afterMs")), ("code", closed.get("code")),
@@ -1384,6 +1516,12 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
             pts = probe.get("delayed")
             if pts is None or pts not in dict(rx["repairs"]) or pts not in dict(rx["decoded"]["video"]):
                 failures.append(f"{users[i]} held P5 was not repaired and decoded")
+            if repair_hold == "isolated":
+                evidence = isolated_repair(rx)
+                if evidence is None:
+                    failures.append(f"{users[i]} missing single-successor P5 repair before later frames resumed")
+                else:
+                    print("CHROME_NETEM_ISOLATED", users[i], json.dumps(evidence))
     if media_trace is not None:
         media_trace.update(start_ms=start_ms, end_ms=end_ms, endpoint=wt_url,
                            frames=[p["trace"]["frames"] for p in probes],
@@ -1392,17 +1530,8 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                            recovered=[p.get("repairs", []) for p in probes],
                            draws=[p["output"]["video"] for p in probes])
     if group_trace is not None:
-        # Collect the two small event lists separately from the media probes.
-        # Keep the window boundaries even if the subsequent playback check fails.
-        # Snapshot each page in one JS turn so a new request cannot land
-        # between reading its event list and its stream byte counts.
-        pages = [eval_await(cdp, sid, "({events: window.netemGroupEvents, writes: window.netemGroupWrites, at: performance.timeOrigin + performance.now()})")
-                 for sid in sessions]
-        events = [tuple(event) for page in pages for event in page["events"]]
-        events.sort(key=lambda event: event[0])
-        group_trace.update(start_ms=start_ms, end_ms=end_ms, events=events)
-        if trace_quic:
-            group_trace.update(endpoint=wt_url, snapshots=[page["at"] for page in pages], writes=[page["writes"] for page in pages])
+        capture_group_trace(cdp, sessions, group_trace, endpoint=wt_url if trace_quic else None,
+                            window=(start_ms, end_ms))
     if frame_trace is not None:
         write_netem_frame_trace(frame_trace, probes, start_ms, end_ms)
     report_netem_call(users, probes, start_ms, end_ms, sample_seconds, failures, require_output=require_output)
@@ -1417,7 +1546,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
          media_trace: dict | None = None, camera_resolution="720p", camera_pacing=False,
          measure_quality=False, fec_pct=0, fec_hold=None, video_delivery_ms=500,
          fec_window=0, repair_ms=0, refresh_ms=0, repair_hold=None, temporal_layers=1, repair_fanout=None,
-         key_recovery="off", key_hold=0) -> int:
+         key_recovery="off", key_hold=0, uplink_close_ms=0) -> int:
     signal.signal(signal.SIGTERM, lambda _sig, _frm: sys.exit(143))
 
     chrome_bin = find_chrome_binary()
@@ -1858,6 +1987,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             running_netem = True
             try:
                 verify_netem_call(cdp, web_port, access_code, netem_url, sample_seconds, require_output,
+                                  uplink_close_ms=uplink_close_ms,
                                   frame_trace=frame_trace, group_trace=group_trace, trace_quic=bool(netlog),
                                   media_trace=media_trace, camera_resolution=camera_resolution,
                                   camera_pacing=camera_pacing, measure_quality=measure_quality,

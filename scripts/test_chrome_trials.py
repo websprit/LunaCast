@@ -78,6 +78,40 @@ class ChromeTrialTests(unittest.TestCase):
         self.log.write_text("\n".join(lines))
         return summarize(self.log)
 
+    def test_timely_draws_use_all_publications_and_the_worse_direction(self):
+        self.assertIsNone(self.write().get("video_drawn_before_350ms_pct"))
+        first = self.data["sender1"]["video"]
+        first["published"] = 120
+        first["output"].update(drawn_before_350ms=81, matched_draw_pct=67.5)
+        self.assertEqual(self.write()["result"], "invalid")
+        second = self.data["sender2"]["video"]["output"]
+        second["drawn_before_350ms"] = 77
+        self.assertEqual(self.write()["video_drawn_before_350ms_pct"], 67.5)
+        for bad in (78, -1, True, 76.5):
+            second["drawn_before_350ms"] = bad
+            self.assertEqual(self.write()["result"], "invalid")
+
+    def test_uplink_hold_requires_evidence_in_each_direction_and_limits_publisher_silence(self):
+        self.profile["uplink_close_ms"] = 980
+        a, b = (s["video"] for s in self.data.values())
+        a.update(publish_gap_max_ms=145, uplink=dict(hold_ms=980, held=42, peak=52, probes=4, write_gap_max_ms=146))
+        self.assertEqual(self.write()["result"], "invalid")
+        b.update(publish_gap_max_ms=139, uplink=dict(hold_ms=980, held=34, peak=57, probes=6, write_gap_max_ms=141))
+        row = self.write()
+        self.assertEqual(row["result"], "pass")
+        self.assertEqual((row["video_publish_gap_max_ms"], row["uplink_held"],
+                          row["uplink_peak"], row["uplink_probes"]), (145, 76, 57, 10))
+        self.assertEqual(row["uplink_write_gap_max_ms"], 146)
+        for field, value in (("peak", 24), ("probes", 0), ("write_gap_max_ms", 320)):
+            saved = b["uplink"][field]
+            b["uplink"][field] = value
+            self.assertEqual(self.write()["result"], "output_failed")
+            b["uplink"][field] = saved
+        a["publish_gap_max_ms"] = 320
+        self.assertEqual(self.write()["result"], "output_failed")
+        a["uplink"]["held"] = -1
+        self.assertEqual(self.write()["result"], "invalid")
+
     def test_worst_directions_and_legacy_config(self):
         row = self.write()
         self.assertEqual(row["strict_ok"], 1)
@@ -303,6 +337,37 @@ class ChromeTrialTests(unittest.TestCase):
                 row = self.write()
                 self.assertEqual(row["result"], "invalid")
                 self.assertNotIn("secret", str(row))
+
+    def test_adaptive_gap_counters_are_paired_and_bounded_per_receiver(self):
+        self.profile.update(camera_resolution="adaptive-ramp", repair_ms=100, key_recovery="adaptive")
+        key = key_report(held=0, heldRecovered=0)
+        keys = reports("KEY", key, key)
+        left = repair_report(adaptiveEarly=2, adaptiveDeferred=0, singleSuccessor=2,
+                             multiRefresh=1, referenceRefresh=0)
+        right = dict(left, singleSuccessor=1, multiRefresh=0, referenceRefresh=1)
+        row = self.write(extras=keys + reports("REPAIR", left, right))
+        self.assertEqual(row["strict_ok"], 1)
+        self.assertEqual((row["repair_single_successor"], row["repair_multi_refresh"],
+                          row["repair_reference_refresh"]), (3, 1, 1))
+        for bad in (dict(singleSuccessor=5), dict(multiRefresh=1), dict(targeted=0)):
+            row = self.write(extras=keys + reports("REPAIR", left, dict(right, **bad)))
+            self.assertEqual(row["result"], "experiment_failed")
+        del right["referenceRefresh"]
+        self.assertEqual(self.write(extras=keys + reports("REPAIR", left, right))["result"], "invalid")
+
+    def test_isolated_repair_needs_two_complete_receiving_directions(self):
+        self.profile.update(camera_resolution="adaptive-ramp", repair_ms=100, key_recovery="adaptive",
+                            repair_hold="isolated")
+        key = key_report(held=0, heldRecovered=0)
+        fetch = repair_report(adaptiveEarly=0, adaptiveDeferred=0, singleSuccessor=1)
+        extra = reports("KEY", key, key) + reports("REPAIR", fetch, fetch)
+        held = dict(successor=40, request=140, authenticated=185, decoded=186, nextDraw=190,
+                    release=340, original=843, duplicate=844)
+        row = self.write(extras=extra + reports("ISOLATED", held, dict(held, nextDraw=205)))
+        self.assertEqual((row["strict_ok"], row["isolated_draw_max_ms"]), (1, 205))
+        for bad in ((held,), (held, dict(held, release=190)), (held, dict(held, request=39)),
+                    (held, dict(held, nextDraw=340, release=350)), (held, dict(held, duplicate=842))):
+            self.assertEqual(self.write(extras=extra + reports("ISOLATED", *bad))["result"], "experiment_failed")
 
     def test_adaptive_and_sliding_counters_have_independent_requirements(self):
         self.profile.update(camera_resolution="adaptive-ramp", repair_ms=100, key_recovery="adaptive")

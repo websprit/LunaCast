@@ -73,7 +73,7 @@ python3 scripts/summarize_chrome_media.py --directions "$OUT/media.csv" > "$OUT/
 | 参数 | 定位方法 |
 | --- | --- |
 | `--frame-trace` | 按 LOC 显示时间戳匹配两端。结合提交前的 `queued`、`in_flight` 和准入标志 `admitted`，查看 `written_ms`、`closed_ms`、`input_ms`、`decoded_ms`、`draw_ms`。本地写入和关闭可能早于对端接收完成。保留被拒绝和未绘制的帧。 |
-| `--group-trace` | 沿接收页、SFU、发布页追踪关键帧请求，直至接收页收到新 IDR。`request_ok` 仅表示本地完成，另查 SFU 的 `receive`、`enqueue` 或 `reject`。开启 QUIC 追踪后，按请求末字节识别首次发送、重发和检测到的丢包。 |
+| `--group-trace` | 沿接收页、SFU、发布页追踪关键帧请求，直至接收页收到新 IDR。`request_ok` 仅表示本地完成，另查 SFU 的 `receive`、`enqueue` 或 `reject`。开启 QUIC 追踪后，按请求末字节识别首次发送、重发和检测到的丢包。 加密媒体预热超时时，以最后一次启动快照为零点，尽量保留浏览器和 SFU 事件供排查。该轮不产生性能样本。 |
 | `--media-trace` | 用发布端、组号和对象号关联各连接的流编号及接收时间戳。分别查看 `publish → uplink_first → in_first`、`in_last → out_last`、`out_first → tx_first`、`tx_first → downlink_first`、`out_last → wire` 和 `received → draw`。修复帧查看 `publish_to_recovered`。对照 IDR 与首个差分帧。`delta` 汇总也包含首个差分帧。 |
 
 媒体 CSV 的时间以采样起点为零，单位为毫秒。`wire_ms` 表示接收端 SDK 在解密前拿到原轨完整帧，`recovered_ms` 表示修复帧通过认证，`received_ms` 表示考虑人为暂扣后最早可用的副本。关闭修复时 `wire_ms` 等于 `received_ms`，`recovered_ms` 留空。逐帧 CSV 在修复实验中追加这两列。媒体汇总将旧数据的 `out_last_to_received` 与新数据的 `out_last_to_wire` 分开统计。
@@ -103,6 +103,18 @@ media_trial priority loss10_rtt60_reord2 20261209 --quic-media-policy priority
 - `--measure-quality` 对编码器输入抽样，按时间戳与解码帧配对，在 320×180 亮度网格上比较。两页通过内存中的 BroadcastChannel 交换参考样本。PSNR 基于合并后的均方误差，SSIM 按局部块计算。报告分数时同时给出匹配样本数和参考样本数。缺帧、停顿、原分辨率细节及主观画质需要另行评估。
 - `--quic-media-policy priority` 让 SFU 对新数据和重传数据一起排序。控制流与密钥轮换保持 0 级，依次是音频（−1）、关键帧（−2）、已订阅的房间轨道 `events-lc-idr-v1` 上的对象 0（−3）、请求的摄像头补帧（−4）、基础视频层（−5）、T1（−6）、更高层（−7）和其他辅助事件（−8）。每八次调度中有六次优先按级别选择，一次让新数据轮询，一次推进最早的重传，空闲队列让出机会。流控、发包节奏和探测仍然生效。该策略只改变下行调度。
 
+### 区分关闭通知延迟与真实断流
+
+```sh
+media_trial fin980 loss20_rtt60_reord2 20261220 --camera-resolution adaptive-ramp --repair-ms 100 --key-recovery adaptive --measure-quality --uplink-close-ms 980 --frame-trace "$OUT/fin980.csv"
+media_trial drop250 burst250 20261217 --camera-resolution adaptive-ramp --repair-ms 100 --key-recovery adaptive --measure-quality --frame-trace "$OUT/drop250.csv"
+python3 scripts/summarize_chrome_trials.py "$OUT/fin980.log" "$OUT/drop250.log" --csv "$OUT/uplink.csv"
+```
+
+仅在测试页启用 `--uplink-close-ms 660` 或 `980`。采样开始 1,750 毫秒后，每 5 秒设一个指定长度的窗口。窗口内开始关闭的媒体流，其成功通知最早在窗口末尾交给 SDK。真实写入、发起关闭及错误通知不延迟，逐帧 `closed_ms` 记录浏览器的原始完成时间。另用 `burst250`、`burst420` 在双向 20% 随机丢包、60 毫秒 RTT、8 毫秒抖动和 2% 乱序的基础上，每 6 秒全丢包 250 或 420 毫秒。分开测试两种机制。
+
+`video_publish_gap_max_ms` 是两端调用视频发布接口的最大间隔，含采样两端边界。注入时另查 `uplink_write_gap_max_ms`，按完整视频写入本地 WebTransport 的完成时间排序。两项均须低于 320 毫秒。两端都要实际推迟关闭通知，且在通知待交付期间达到 25 个在途操作、至少获准一次暂停中的摄像头探测。汇总表对 `uplink_held` 和 `uplink_probes` 求和，对 `uplink_peak` 取最大值。获准采集、写入、对端绘制分别统计。见[上行对照实测](./benchmarks/uplink-20261213.zh-CN.md)。
+
 ## 阶段三 · 清理过期差分帧并验证加密修复
 
 ```sh
@@ -130,6 +142,8 @@ media_trial ramp_no_fetch loss20_rtt60_reord2 20261218 --camera-resolution adapt
   --measure-quality --quic-media-policy priority
 media_trial fetch loss20_rtt60_reord2 20261218 --camera-resolution adaptive-ramp \
   --measure-quality --quic-media-policy priority --repair-ms 100 --key-recovery off
+media_trial isolated loss1_rtt30 20261218 --camera-resolution adaptive-ramp --repair-ms 100 \
+  --key-recovery adaptive --repair-hold isolated --frame-trace "$OUT/isolated.csv"
 media_trial cache loss1_rtt30 20261218 --camera-resolution adaptive-ramp --repair-ms 100 \
   --repair-hold subscriber --media-trace "$OUT/cache.csv"
 media_trial origin loss1_rtt30 20261218 --camera-resolution adaptive-ramp --repair-ms 100 \
@@ -138,13 +152,15 @@ python3 scripts/bench_chrome_k8s.py --namespace "$NS" --image "$IMG" \
   --quic-cc bbr --quic-media-policy priority --repair-fanout
 ```
 
-复现会议大厅档位时，使用 `--camera-resolution adaptive-ramp --repair-ms 100`，再设置 `--key-recovery`。`adaptive-repair` 对应 `full`，`adaptive-fetch` 对应 `adaptive`，`adaptive-sliding` 对应 `sliding`。两端都应使用 SFrame 和 WebTransport 并选择相同档位。普通会议默认关闭补帧。基准脚本中，省略 `--repair-ms` 可验证普通自适应恢复，加上 `--repair-ms 100 --key-recovery off` 可复现原先仅用 FETCH 的方案。接收端在同组已有两个已认证的后续帧，且缺口达到触发阈值时，才考虑请求缺失的差分帧。基础等待时间可设为 40–240 毫秒。
+复现会议大厅档位时，使用 `--camera-resolution adaptive-ramp --repair-ms 100`，再设置 `--key-recovery`。`adaptive-repair` 对应 `full`，`adaptive-fetch` 对应 `adaptive`，`adaptive-sliding` 对应 `sliding`。两端都应使用 SFrame 和 WebTransport 并选择相同档位。普通会议默认关闭补帧。基准脚本中，省略 `--repair-ms` 可验证普通自适应恢复，加上 `--repair-ms 100 --key-recovery off` 可复现原先仅用 FETCH 的方案。固定计时需要同组两个已认证的后续帧。两个自适应计时档位等满基础间隔后，一张已认证、有调度时间且紧邻缺口的后续帧也能触发请求。前提是本地压力低、没有更新的组、同轨近期没有慢响应或低收益补帧。基础等待时间可设为 40–240 毫秒。
 
 SFU 在常规 FETCH 鉴权后优先读取缓存。同一发布者、轨道和对象的缓存未命中请求，可在剩余期限至少 400 毫秒时合并，最多 32 个订阅端。发布端保留最多 64 个原始密文，每个不超过 16 KiB，最长 1 秒。发布端补发额度为已接纳视频密文的 10%，积累上限为 32 KiB。这个限制不包括 SFU 缓存命中、协议开销和重传。接收端最多同时保留 8 个请求，每个请求的等待上限为 500 毫秒。单轨最短间隔为 400 毫秒，依据实测响应时间与超时次数延长至最多 1,600 毫秒。SFU 每条接收连接每秒最多接纳 16 个补帧请求，同时最多保留 16 条待确认的响应流。单独停止一条响应流即可释放其排队的载荷，其他订阅端不受影响。
 
 `CHROME_NETEM_REPAIR` 区分收到响应、认证成功、迟到和去重。对照同一时间戳的 `decoded_ms` 与 `draw_ms` 判断是否真正恢复。每个注入方向将 P5 原件延迟 843 毫秒。订阅端在看到原件后暂扣，发布端在交给 WebTransport 前暂扣。带媒体追踪时检查 `CHROME_NETEM_FETCH_PATHS`。单独运行的 `--repair-fanout` 使用直连 WebTransport，一发三收，另将回源数据流延迟 60 毫秒来验证合并。该场景不施加随机丢包。使用 `--repair-fanout adaptive` 可在相同条件下验证自适应 FETCH 时机。
 
-可另测 `--repair-ms 100 --refresh-ms 200`，缺口持续时提前请求下一组。默认保留原有刷新时机。对同一目标组，发布端可合并编码中或刚接纳的重复请求。在 `--key-recovery off` 或 `selective` 下，发送槽位占用达到 17/32 时，可将请求刷新时的编码目标短暂降至 70%，最低 64 kbit/s，持续 250 毫秒。编码器实际输出大小仍可能波动。
+用 `--repair-hold isolated` 验证单后续帧补取。接收端扣住原始 P5 共 843 毫秒。最初 340 毫秒仅允许同组 P6 继续通过，暂存 P7 及更后的差分帧。两端都须在期限和实际放行之前，通过一次单后续帧 FETCH 补回 P5、解码 P5 并绘制 P6，且原始 P5 放行后须被识别为重复帧。`CHROME_NETEM_ISOLATED` 以原始 P5 到达为零点记录各阶段毫秒数。
+
+可另测 `--repair-ms 100 --refresh-ms 200`，缺口持续时提前请求下一组。显式正值会覆盖自动计时。设为零或省略该参数时，仅自适应 FETCH 和滑动校验档位增加自动提前请求。对同一目标组，发布端可合并编码中或刚接纳的重复请求。在 `--key-recovery off` 或 `selective` 下，发送槽位占用达到 17/32 时，可将请求刷新时的编码目标短暂降至 70%，最低 64 kbit/s，持续 250 毫秒。编码器实际输出大小仍可能波动。
 
 用 `python3 scripts/summarize_chrome_media.py --frames "$OUT"/frames*.csv` 分析按发布顺序记录的逐帧追踪。每个文件保存一次通话，或用 `call` 列区分。脚本统计绘制超过 350 毫秒的帧，其中在 350 毫秒内已有可用副本的帧，以及原件到达前已解码的补帧和同组已绘制的后续帧。缺少原件时间戳时不推断提前量。重叠窗口内的后续帧只计一次。
 
@@ -185,6 +201,8 @@ WebTransport 按序交付原件，接收端只能看到缺口之前的连续前�
 ### 解读自适应 FETCH 与滑动窗口 FEC 指标
 
 保持基础等待时间一致，对比 `adaptive` 和 `full`。若要增加等待时间较短的固定对照组，可用 `--repair-ms 80 --key-recovery full`。`CHROME_NETEM_REPAIR` 中的 `adaptiveEarly` 统计早于基础等待时间发出的请求，`adaptiveDeferred` 统计按更晚阈值发出的请求。两者都只计已接纳的请求。用 `adaptive` 配合 `--repair-hold` 单独验证 FETCH，脚本禁止将该注入与 `sliding` 合用。
+
+`singleSuccessor` 统计仅有一张后续帧时已接纳的 FETCH。`multiRefresh` 与 `referenceRefresh` 分别统计连续缺帧和单个缺口下通过单轨限速的自动刷新请求。`earlyRefresh` 包括被限速拦下的尝试。可用 `--group-trace` 核对请求发送与到达。详见[参考帧恢复实测](./benchmarks/adaptive-reference-20261213.zh-CN.md)中的匹配率与绘制延迟。
 
 对比 `sliding` 和 `adaptive`。每个 `events-lc-slide-v1` 校验式覆盖同一组、同一密钥下连续四个摄像头差分帧，每帧密文最多 2,900 字节，首尾时间跨度不超过 320 毫秒。候选窗口每次前进两个对象，例如 P1–P4 和 P3–P6。三个已认证的源帧和校验式可重建缺失的密文。重建帧通过视频认证后才能参与另一窗口的恢复。源帧和校验式的有效期为 600 毫秒，参考帧期限可能更早到期。
 
@@ -235,6 +253,8 @@ python3 scripts/summarize_chrome_trials.py --csv "$OUT/trials.csv" "$OUT"/*.log
 ```
 
 汇总器读取每个指定的 `.log` 和同名 `.exit`。需要记录缺失日志时，显式传入计划中的各个路径。输出文件须为新文件。`strict_ok` 要求端到端检查完整通过、两端首次建连成功、严格输出达标、所选实验检查通过且退出码为 0。`output_ok` 只检查播放。汇总命令成功退出后，仍需逐轮查看 `result`。保留失败行和缺测空值。混用旧日志时检查 `defaults_used`。
+
+将 `video_drawn_before_350ms_pct` 与 P99 一起看。每个方向以采样期内全部发布的视频帧为分母，统计从发布到绘制严格小于 350 毫秒的比例，取两方向中较低值。判定使用未舍入时间，包含采样期结束后一秒排空期内绘制的样本。迟到、缺失和仅解码的帧都保留在分母中。两个方向都缺少该计数的旧报告留空，只有一个方向提供计数的报告判为无效。
 
 每行的匹配率、实时视频帧率、载荷码率和画质取两方向较低值，延迟和最大间隔取较高值，停顿次数和修复计数按两方向求和。P99 仅覆盖成功匹配的发布帧。查看长尾时应同时展示分母和实时进度。独立的原生中继对照可参考[四引擎说明](./quic-engines.zh-CN.md)，用 `python3 scripts/summarize_quic_matrix.py RUN_DIR --csv cells.csv --summary groups.csv` 汇总。该脚本读取 `loss/`、`classic/`、`full-<engine>.json` 和 `sweep-<engine>.json`。仅汇总丢包组时加 `--suite loss`。原生验证交付和 Chrome 画布绘制采用不同的测量终点。
 

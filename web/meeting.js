@@ -501,18 +501,19 @@ function ensureAudioContext(tryResume = false) {
 }
 
 function requestKeyframeForTrackKey(trackKey, requestedGroup = 0n) {
-  if (!session || !trackKey) return;
+  if (!session || !trackKey) return false;
   for (const sub of activeSubs.values()) {
     if (sub.trackKey === trackKey && sub.streamId !== null && sub.streamId !== undefined) {
-      if (!takeKeyframeSlot(lastIdrReqMs, trackKey)) return;
+      if (!takeKeyframeSlot(lastIdrReqMs, trackKey)) return false;
       if (session.cameraRepair) {
         if (requestedGroup) session.cameraRepair.stats.targeted++;
         else session.cameraRepair.stats.fallback++;
       }
       session.updatePause(sub.streamId, false, true, requestedGroup).catch(() => {});
-      break;
+      return true;
     }
   }
+  return false;
 }
 
 function computeRfc6464Dbov(samples) {
@@ -698,7 +699,8 @@ function createVideoDecoderSlot(canvas, ctx, metaEl, label, initialCodec = H264_
     }
   }, (ev, requestedGroup) => {
     const ns = ev.track.namespace?.join("/");
-    if (ns && ev.track.name) requestKeyframeForTrackKey(`${ns}/${ev.track.name}`, requestedGroup);
+    if (ns && ev.track.name) return requestKeyframeForTrackKey(`${ns}/${ev.track.name}`, requestedGroup);
+    return false;
   }, isScreen ? null : () => ({repair: session?.cameraRepair, temporal: session?.cameraTemporal}));
 
   checkSupport(slot.codec);
@@ -1763,7 +1765,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
       const now = performance.now();
       const occupancy = activeSess.mediaSendOccupancy;
       const scale = sendBudget.captureScale(
-        occupancy, now, lastCameraSendMs, forceCameraKeyframe, localVideoEncoders,
+        occupancy, now, lastCameraSendMs, forceCameraKeyframe, localVideoEncoders, activeSess.cameraProbeSlots,
       );
       if (size?.adaptive) {
         const layer = localVideoEncoders[0];
@@ -1778,7 +1780,6 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
       // After a long capture or transport stall the decoder may already have
       // discarded the last GOP. Resume with a single independent picture.
       if (lastCameraSendMs !== null && now - lastCameraSendMs > 320) forceCameraKeyframe = true;
-      lastCameraSendMs = now;
       const { frame, owned } = bakeUprightCameraFrame(rawFrame);
       try {
         const fw = frame.displayWidth || frame.codedWidth || 0;
@@ -1846,6 +1847,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
               cfg.bitrate = bitrate;
             }
             item.enc.encode(frame, {keyFrame});
+            lastCameraSendMs = now;
             if (keyFrame) {
               item.streamState.encodingGroup = item.streamState.groupId + 1n;
               item.streamState.encodingSince = now;
@@ -2648,6 +2650,7 @@ async function joinMeeting(overrides = {}) {
     newSess = new LunaCastSession({
       wasmUrl: "./lunacast_wasm.wasm",
       authJwt: jwt,
+      liveMedia: true,
       // Allow successive QUIC loss recovery rounds relative to the audio
       // driving the shared clock. This is the SDK's scheduling margin.
       // The live decoder still draws available pictures immediately.
