@@ -10,6 +10,8 @@ Use the native matrix for per-subscriber delivery and the Chrome measurements fo
 
 | Workload | Result | Evidence |
 | --- | --- | --- |
+| Chrome, 20% loss, four modes × three ten-minute calls | All 12 passed. From fixed selective FETCH to adaptive FETCH, sliding FEC and revised BBR together, median draw P99 changed from 359.4 to 360.7 ms. The single worst gap fell from 997.6 to 772.5 ms, but two of three seeds had longer gaps. | [Sliding recovery](./benchmarks/sliding-recovery-20261213.md) |
+| MoonQUIC `f9c8184`, 10 and 100 subscribers | All 140,000 objects arrived on the final build. At 20% loss and ten subscribers, median scheduled P99 improved from 616 to 606 ms while the worst subscriber’s median P99 increased from 645.5 to 675.5 ms. | [Native comparison](./benchmarks/sliding-recovery-20261213.md) |
 | Four engines, BBR, SFrame and 10 subscribers | At 5%, 10% and 20% loss, MoonQUIC delivered 15,000/15,000 frames per profile. Median write-to-receipt P99 was 306, 411 and 579 ms. | [Native matrix](./benchmarks/media-quic-20261213.md) |
 | Full matrix and RTT sweep | All frames arrived in 144/144 full cells and 64/64 sweep cells. The full matrix still recorded 24,144 deliveries at least one second after scheduled publication. | [Native matrix](./benchmarks/media-quic-20261213.md) |
 | MoonQUIC `7a7e132`, 20% loss, 10 subscribers | Median receive throughput was 93.78 Mbps. Five of 15,000 frames arrived at least one second after scheduled publication. | [Native matrix](./benchmarks/media-quic-20261213.md) |
@@ -18,7 +20,7 @@ Use the native matrix for per-subscriber delivery and the Chrome measurements fo
 | Chrome, 20% loss, experimental four-frame XOR | In a separate paired test, XOR passed 10/10 with 347.25 ms median draw P99 and a 943.4 ms longest gap. Median PSNR fell by 3.95 dB compared with the paired FETCH group. | [Reference recovery](./benchmarks/reference-recovery-20261213.md) |
 | 2026-12-12 · Clean path, 100 subscribers sharing a host with Chrome and builds | All frames arrived. One worker delivered every frame within a second in 7/10 runs, six workers in 10/10. | [Concurrent fan-out](./benchmarks/quic-tail-20261212.md) |
 
-The 2026-12-13 comparisons ran on local OrbStack Kubernetes (Linux arm64). The four-engine native tests and earlier browser runs shared the host with other jobs. The two latest paired Chrome experiments ran separately from native stress tests. Random loss applied in both directions from setup with 60 ms RTT, 8 ms jitter and 2% reordering. See the [media recovery runbook](./media-recovery.md) for trial flags, failure handling and timing data. The separate concurrent fan-out test dates from 2026-12-12.
+The 2026-12-13 comparisons ran on local OrbStack Kubernetes (Linux arm64). The four-engine native tests and earlier browser runs shared the host with other jobs. The keyframe and sliding recovery long calls ran separately from native stress tests. Random loss applied in both directions from setup with 60 ms RTT, 8 ms jitter and 2% reordering. See the [media recovery runbook](./media-recovery.md) for trial flags, failure handling and timing data. The separate concurrent fan-out test dates from 2026-12-12.
 
 ## Forwarding and memory checks (2026-12-13)
 

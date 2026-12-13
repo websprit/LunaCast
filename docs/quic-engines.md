@@ -6,7 +6,7 @@ The public LunaCast server selects its QUIC implementation at startup. All four 
 
 | `--quic-engine` | Version used | Default CC | `--quic-cc=bbr` | `--quic-cc=newreno` |
 | --- | --- | --- | --- | --- |
-| `moonquic` | websprit fork `7a88fae` | NewReno | Fork BBR | Yes |
+| `moonquic` | websprit fork `f9c8184` | NewReno | Fork BBR | Yes |
 | `msquic` | Microsoft 2.5.14 | Cubic | Preview BBR | Rejected |
 | `quiche` | Cloudflare 0.30.1 | Cubic | BBRv2 gcongestion | Reno |
 | `picoquic` | private-octopus `d99fc523` + [media patch](../engines/picoquic/bbr-media.patch) | NewReno | BBR1L | Yes |
@@ -21,17 +21,23 @@ In a two-way call Chrome may send only acknowledgements for incoming media after
 
 On direct Linux sockets with batch sends, MoonQUIC BBR polls up to two ready packets per established connection per turn. Each packet still checks pacing and congestion credit. Handshakes use bounded probes for missing fragments and repeated requests. See [handshake and fan-out results](./benchmarks/quic-tail-20261212.md).
 
-The LunaCast submodule pins [`7a88fae`](https://github.com/websprit/moonquic/commit/7a88fae53d953cf0b96d1c8f4a7c6ae1dd19a71a). A reset reports the sent offset as its final size. A standalone FIN stays pending until acknowledged or cancelled. [Media recovery experiments](./media-recovery.md) can enable stream scheduling and packet construction tracing. The other engines retain their own schedulers.
+The LunaCast submodule pins [`f9c8184`](https://github.com/websprit/moonquic/commit/f9c81842af529d0b64027c311967de975190497e). A reset reports the sent offset as its final size. A standalone FIN stays pending until acknowledged or cancelled. [Media recovery experiments](./media-recovery.md) can enable stream scheduling and packet construction tracing. The other engines retain their own schedulers.
 
 For sustained FETCH traffic, the server opens bidirectional streams against the peer’s initial credit and later `MAX_STREAMS` updates. Browser replies on these streams do not consume the budget for streams opened by the browser. Under [RFC 9000 §3.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2), `STOP_SENDING` or `MAX_STREAM_DATA` can arrive first on a peer-initiated bidirectional stream within credit. Cancelling a reply before it starts resets the send side and leaves the delayed request readable. Update the server and browser SDK together.
 
 ### BBR recovery and pacing
 
+MoonQUIC BBR accounts for elapsed pacing credit before changing rates. When a short retransmission is known to be next, the sender and its wakeup timer use the same payload reservation with a 64-byte floor. New data, probes and unresolved priority ties keep their existing rules.
+
+A lost STREAM retry still needs a later ACK for time-based detection. It uses the base time threshold (normally 9/8 of the larger of latest and smoothed RTT) while first transmissions retain the learned reordering margin. The packet threshold stays adaptive. At most 128 outstanding retries receive this treatment per flight.
+
+Only ten consecutive loaded, lossy ProbeBW samples below 75% of the peak can reduce a stale bandwidth estimate. The reduction is capped at one eighth per step, with room to probe 25% above the best recent rate. Idle periods, path changes and prolonged RTT break the sequence.
+
 Rebuild the optional plugins and server together to use these settings. Engine defaults are unchanged. We use MoonQUIC BBR as the reference under loss and MsQuic BBR as the high-concurrency reference.
 
 - **quiche** enables relaxed loss detection after a confirmed spurious loss. BBRv2 waits five rounds instead of three before declaring a bandwidth plateau in startup. The initial window, pacing gains and loss exit stay unchanged. The configuration uses the pinned crate's `internal` feature, so rerun the reordering test when upgrading.
 - **picoquic** maps explicit BBR to BBR1L. The build patches an export of the pinned source. Pacing credit targets 8 ms within MTU and 64 KiB bounds. Confirmed reordering can raise the 1-RTT loss threshold from 3 to at most 32 packets. Time-based detection remains active. The loss filter smooths over 32 packets and retains the 20% threshold and repeated-timeout response. The UDP adapter does not signal ECN.
-- Only public picoquic BBR peers get a 32 KiB stream write watermark, allowing a 25,000-byte frame to finish before the first ACK. Other peers keep the configured watermark (20 KiB by default). Queue budgets and deadlines are unchanged. The picoquic pump also checks other due connections after an empty wakeup and retries a locally blocked UDP datagram once on the next poll.
+- Public picoquic BBR peers and public MoonQUIC BBR peers with both `--server-mode=relay` and `--high-throughput` get a 32 KiB stream write watermark, allowing a 25,000-byte frame to finish before the first ACK. Other peers keep the configured watermark (20 KiB by default). Queue budgets and deadlines are unchanged. The picoquic pump also checks other due connections after an empty wakeup and retries a locally blocked UDP datagram once on the next poll.
 
 ## Build and select
 

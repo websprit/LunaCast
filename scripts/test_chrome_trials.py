@@ -295,12 +295,53 @@ class ChromeTrialTests(unittest.TestCase):
         for changes in (dict(key_recovery="=secret"), dict(key_hold=False), dict(key_hold=3), dict(key_hold=-1),
                         dict(key_recovery="off", key_hold=1), dict(key_recovery="budget", key_hold=2),
                         dict(repair_ms=0), dict(camera_resolution="adaptive"), dict(temporal_layers=2),
-                        dict(fec_pct=25), dict(repair_hold="subscriber", key_hold=1)):
+                        dict(fec_pct=25), dict(repair_hold="subscriber", key_hold=1),
+                        dict(key_recovery="sliding", repair_hold="publisher"),
+                        dict(key_recovery="adaptive", camera_resolution="720p")):
             with self.subTest(changes=changes):
                 self.profile = dict(base, **changes)
                 row = self.write()
                 self.assertEqual(row["result"], "invalid")
                 self.assertNotIn("secret", str(row))
+
+    def test_adaptive_and_sliding_counters_have_independent_requirements(self):
+        self.profile.update(camera_resolution="adaptive-ramp", repair_ms=100, key_recovery="adaptive")
+        key = key_report(held=0, heldRecovered=0)
+        keys = reports("KEY", key, key)
+        fetch = repair_report(adaptiveEarly=2, adaptiveDeferred=0)
+        repair = reports("REPAIR", fetch, dict(fetch, requests=8, adaptiveEarly=3, adaptiveDeferred=5))
+        self.assertEqual(self.write(extras=keys + repair)["strict_ok"], 1)
+        excessive = reports("REPAIR", fetch, dict(fetch, adaptiveDeferred=3))
+        self.assertEqual(self.write(extras=keys + excessive)["result"], "experiment_failed")
+        for bad in (repair_report(), dict(fetch, adaptiveEarly=False), dict(fetch, adaptiveDeferred=-1)):
+            self.assertEqual(self.write(extras=keys + reports("REPAIR", bad, fetch))["result"], "invalid")
+        slide = dict(videoBytes=10000, parityBytes=800, paritySent=3, parityReceived=3, overlappingSent=0,
+                     recovered=2, duplicates=1, invalid=0, pressureSkipped=1, budgetSkipped=0, expired=0,
+                     decodedBeforeWire=2, drawnBeforeWire=1)
+        other = dict(slide, videoBytes=20000, parityBytes=700, overlappingSent=1, diagnostic="secret")
+        payload = keys + repair + reports("SLIDING", slide, other)
+        self.assertEqual(self.write(extras=payload)["result"], "experiment_failed")
+        self.profile["key_recovery"] = "sliding"
+        row = self.write(extras=payload)
+        self.assertEqual((row["strict_ok"], row["sliding_reports"], row["key_budget_ok"]), (1, 2, 1))
+        self.assertEqual((row["repair_adaptive_early"], row["repair_adaptive_deferred"]), (5, 5))
+        self.assertEqual((row["sliding_budget_ok"], row["sliding_overhead_pct"], row["sliding_overhead_max_pct"]),
+                         (1, 5, 8))
+        self.assertEqual((row["sliding_overlapping_sent"], row["sliding_decoded_before_wire"],
+                          row["sliding_drawn_before_wire"]), (1, 4, 2))
+        self.assertLessEqual(set(row), set(FIELDS))
+        self.assertNotIn("secret", str(row))
+        for reports_seen in ((), (slide,)):
+            bad = self.write(extras=keys + repair + reports("SLIDING", *reports_seen))
+            self.assertEqual(bad["result"], "experiment_failed")
+            self.assertNotIn("sliding_recovered", bad)
+        for changes in (dict(parityBytes=801), dict(videoBytes=0), dict(paritySent=0), dict(overlappingSent=2),
+                        dict(parityReceived=0), dict(invalid=1), dict(decodedBeforeWire=3), dict(drawnBeforeWire=3)):
+            with self.subTest(changes=changes):
+                bad = self.write(extras=keys + repair + reports("SLIDING", dict(slide, **changes), other))
+                self.assertEqual(bad["result"], "experiment_failed")
+        for bad in (dict(slide, expired=False), dict(slide, parityBytes=-1), dict(slide, recovered=1.5)):
+            self.assertEqual(self.write(extras=keys + repair + reports("SLIDING", bad, other))["result"], "invalid")
 
     def test_temporal_layers_require_valid_enhancement_and_base_on_both_tabs(self):
         temporal = dict(encoded=100, base=26, enhancement=74, skipped=10, invalid=0)

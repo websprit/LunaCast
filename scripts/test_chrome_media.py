@@ -1,17 +1,94 @@
 """Do not let adjacent frames, parallel sessions or missing events bias a timeline."""
 
 import csv
+import gzip
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from chrome_media_trace import write_media_trace
 from bench_chrome_k8s import main
-from summarize_chrome_media import durations, frame_counts, summarize
+from summarize_chrome_media import direction_counts, durations, frame_counts, main as report, summarize
+
+
+class DirectionTests(unittest.TestCase):
+    def row(self, oid, sender="sender1", **times):
+        data = dict(publish=0, in_last=210, out_last=230, wire=400, recovered="",
+                    received=400, draw=410)
+        return dict(publisher=sender, group_id="3", object_id=str(oid),
+                    **{k + "_ms": str(v) for k, v in {**data, **times}.items()})
+
+    def test_slow_categories_partition_draws_on_one_original_only(self):
+        rows = [
+            self.row(1),  # up
+            self.row(1, "sender2", in_last=60, out_last=70),  # down, same group/object
+            self.row(2, in_last=60, out_last=300),  # SFU
+            self.row(3, in_last=190, out_last=210),  # equal up and down
+            self.row(4, recovered=350, received=350),  # waited after repair
+            self.row(5, recovered=361, received=361),  # late repair
+            self.row(6, in_last="", wire="", recovered=375, received=375),
+            self.row(7, out_last=""),  # missing SFU egress
+            self.row(8, wire=330, received=330, draw=350),  # exact boundary
+            self.row(9, draw=""),  # no draw
+        ]
+        d = direction_counts(rows)
+        self.assertEqual([d[k] for k in ("published", "drawn", "wire", "complete", "recovered_first")],
+                         [10, 9, 9, 8, 3])
+        keys = ("up", "sfu", "down", "tied", "early", "repair", "unknown")
+        self.assertEqual(d["slow"], 8)
+        self.assertEqual([d["slow_" + k] for k in keys], [1, 1, 1, 1, 1, 2, 1])
+        self.assertEqual(d["out_last_to_wire_n"], 8)
+        self.assertEqual(d["out_last_to_wire_p99_ms"], 330)
+        self.assertIsNone(d["tx_repeat_span_p99_ms"])
+        self.assertEqual(d["tx_observed"], 0)
+
+    def test_transmission_may_repeat_after_original_receipt(self):
+        up = dict(self.row(1, uplink_first=1, uplink_last=224), uplink_repeat_bytes="42")
+        down = dict(self.row(2, in_last=90, out_last=95, tx_first=99, tx_last=470),
+                    tx_repeats="3", tx_repeat_bytes="201", uplink_repeat_bytes="0")
+        unused = dict(self.row(3, draw=""), tx_repeat_bytes="0", tx_repeats="0")
+        d = direction_counts([up, down, unused])
+        self.assertEqual((d["up_observed"], d["tx_observed"]), (2, 2))
+        self.assertEqual((d["slow_up_repeated"], d["slow_down_repeated"]), (1, 1))
+        self.assertEqual((d["up_repeat_span_p99_ms"], d["tx_repeat_span_p99_ms"]), (223, 371))
+        self.assertEqual((d["down_repeat_to_wire_p99_ms"], d["down_repeats"]), (305, 3))
+        self.assertEqual((d["up_repeat_bytes"], d["down_repeat_bytes"]), (42, 201))
+
+    def test_fail_closed_on_bad_identity_counters_and_clocks(self):
+        a = self.row(1)
+        self.assertEqual(direction_counts([self.row(2, in_last=-5)])["publish_to_in_last_p99_ms"], 0)
+        for bad in ([], [a, a], [a, dict(self.row(3), call="other")],
+                    [dict(a, tx_repeats="-1")], [dict(a, uplink_repeat_bytes="-23")],
+                    [self.row(1, in_last=-6)], [self.row(2, tx_last="nan")],
+                    [self.row(1, out_last=405, wire=390)]):
+            with self.subTest(rows=bad), self.assertRaises(ValueError):
+                direction_counts(bad)
+
+    def test_direction_csv_one_line_per_file_without_untrusted_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "routeA0.media.csv"
+            q = Path(tmp) / "routeB0.media.csv.gz"
+            for path, op, seat in [(p, open, 0), (q, gzip.open, 1)]:
+                with op(path, "wt", newline="") as f:
+                    row = dict(self.row(0), not_for_export="secret")
+                    writer = csv.DictWriter(f, fieldnames=row.keys())
+                    writer.writeheader()
+                    writer.writerow(row)
+                    if seat:
+                        writer.writerow(self.row(1))
+            with redirect_stdout(io.StringIO()) as output:
+                report(["--directions", str(p), str(q)])
+            self.assertNotIn("secret", output.getvalue())
+            rows = list(csv.DictReader(io.StringIO(output.getvalue())))
+            self.assertEqual([(r["trial"], r["published"]) for r in rows],
+                             [("routeA0", "1"), ("routeB0", "2")])
+            self.assertEqual(rows[0]["up_repeat_span_p99_ms"], "")
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                report(["--directions", str(p), str(p)])
 
 
 class FrameCountTests(unittest.TestCase):

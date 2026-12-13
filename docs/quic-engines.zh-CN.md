@@ -6,7 +6,7 @@ LunaCast 公网服务端在启动时选择 QUIC 实现。四种引擎均支持�
 
 | `--quic-engine` | 实测版本 | 默认拥塞控制 | `--quic-cc=bbr` | `--quic-cc=newreno` |
 | --- | --- | --- | --- | --- |
-| `moonquic` | websprit 分支 `7a88fae` | NewReno | 分支的 BBR 实现 | 支持 |
+| `moonquic` | websprit 分支 `f9c8184` | NewReno | 分支的 BBR 实现 | 支持 |
 | `msquic` | Microsoft 2.5.14 | Cubic | 预览版 BBR | 拒绝启动 |
 | `quiche` | Cloudflare 0.30.1 | Cubic | BBRv2 gcongestion | Reno |
 | `picoquic` | private-octopus `d99fc523` + [媒体补丁](../engines/picoquic/bbr-media.patch) | NewReno | BBR1L | 支持 |
@@ -21,17 +21,23 @@ LunaCast 公网服务端在启动时选择 QUIC 实现。四种引擎均支持�
 
 Linux 直发且启用批量发送时，MoonQUIC BBR 对已确认的连接每轮最多取两个就绪包。每包独立检查发送时间和拥塞窗口。握手时可对缺片和重复请求发出有限探测。详见[握手与百端对照](./benchmarks/quic-tail-20261212.zh-CN.md)。
 
-LunaCast 通过子模块固定到 [`7a88fae`](https://github.com/websprit/moonquic/commit/7a88fae53d953cf0b96d1c8f4a7c6ae1dd19a71a)。重置流时按已发送偏移量报告最终长度，单独的 FIN 在确认前保持有效。可通过 [媒体恢复实验](./media-recovery.zh-CN.md) 启用流调度与包构造追踪。其他引擎保持各自的调度逻辑。
+LunaCast 通过子模块固定到 [`f9c8184`](https://github.com/websprit/moonquic/commit/f9c81842af529d0b64027c311967de975190497e)。重置流时按已发送偏移量报告最终长度，单独的 FIN 在确认前保持有效。可通过 [媒体恢复实验](./media-recovery.zh-CN.md) 启用流调度与包构造追踪。其他引擎保持各自的调度逻辑。
 
 持续 FETCH 时，服务端按对端初始额度和后续 `MAX_STREAMS` 更新开启双向流。浏览器在这些流上的回复不占用浏览器主动开启双向流的额度。遵循 [RFC 9000 §3.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2)，对端发起的双向流可以在额度内先收到 `STOP_SENDING` 或 `MAX_STREAM_DATA`。取消未开始的回复时只重置发送方向，迟到的请求仍可读取。部署时请同时更新服务端和浏览器 SDK。
 
 ### BBR 丢包恢复与发送节奏
 
+MoonQUIC BBR 在切换速率前按旧速率结算发送额度。如果已确定下一个发送的是短重传，发送器和唤醒定时器按载荷长度预留额度，最低 64 字节。新数据、探测包和优先级未定的候选包沿用原有规则。
+
+按时间判定 STREAM 重传再次丢失仍需后续包的 ACK。重传用基础时间阈值，通常取最新 RTT 和平滑 RTT 中较大值的 9/8。首次发送保留学到的乱序宽限，包数阈值仍然自适应。每组在途包最多跟踪 128 个这样的重传。
+
+只有连续十个负载充足且有丢包的 ProbeBW 采样均低于峰值的 75%，才会下调过时的带宽估计。每次最多下调八分之一，同时为近期最高速率保留 25% 的探测余量。空闲、路径变更和 RTT 明显升高会中断计数。
+
 请同时重新构建可选插件和服务端以启用这些设置。各引擎的默认拥塞控制保持不变。弱网以 MoonQUIC BBR 为基准，高并发以 MsQuic BBR 为基准。
 
 - **quiche** 在确认误判丢包后放宽丢包判定。BBRv2 启动阶段判定带宽停止增长的等待时间从 3 轮延长到 5 轮，初始窗口、发送增益和丢包退出条件保持不变。配置依赖锁定版本的 `internal` 特性，升级时需重跑乱序测试。
 - **picoquic** 显式选择 BBR 时采用 BBR1L。构建时对锁定源码的导出副本打补丁。发送额度以 8 ms 为目标，受 MTU 和 64 KiB 限制。确认乱序后，1-RTT 丢包判定门限可从 3 个包提高到最多 32 个包，时间判定仍然生效。丢包率按 32 个包平滑，保留 20% 门限和连续超时响应。UDP 适配器尚未传递 ECN 信号。
-- 仅公网 picoquic BBR 连接采用 32 KiB 流写入水位，让 25,000 字节的帧能在首个 ACK 前写完。其他连接沿用配置的水位（默认 20 KiB）。队列预算和截止时间不变。picoquic 发送循环在一次唤醒没有产出数据时继续检查其他到期连接，遇到本地 UDP 发送受阻时在下一轮重试原数据报一次。
+- 公网 picoquic BBR 连接和同时使用 `--server-mode=relay`、`--high-throughput` 的公网 MoonQUIC BBR 连接采用 32 KiB 流写入水位，让 25,000 字节的帧能在首个 ACK 前写完。其他连接沿用配置的水位（默认 20 KiB）。队列预算和截止时间不变。picoquic 发送循环在一次唤醒没有产出数据时继续检查其他到期连接，遇到本地 UDP 发送受阻时在下一轮重试原数据报一次。
 
 ## 构建与切换
 

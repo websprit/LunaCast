@@ -182,6 +182,25 @@ test "domain-separated KDF derives distinct CID, proxy, public-cert, and mesh-ce
 }
 
 ///|
+test "only high-throughput MoonQUIC BBR relays expand the stream write watermark" {
+  let relay = LunaCastConfig::default().with_overrides(server_mode=Relay)
+  let bulk = relay.with_overrides(high_throughput=true)
+  assert_eq(bulk.public_stream_watermark(), None)
+  let bbr = bulk.with_overrides(quic_cc=Bbr)
+  assert_eq(bbr.public_stream_watermark(), Some(32_768))
+  assert_eq(bbr.with_overrides(server_mode=Sfu).public_stream_watermark(), None)
+  assert_eq(relay.with_overrides(quic_cc=Bbr).public_stream_watermark(), None)
+  assert_eq(
+    bbr.with_overrides(quic_engine=MsQuic).public_stream_watermark(),
+    None,
+  )
+  assert_eq(
+    bbr.with_overrides(quic_engine=Quiche).public_stream_watermark(),
+    None,
+  )
+}
+
+///|
 test "public QUIC engine selection preserves engine defaults and explicit BBR" {
   let base = LunaCastConfig::default()
   assert_eq(base.quic_engine(), MoonQuic)

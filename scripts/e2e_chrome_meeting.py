@@ -763,11 +763,52 @@ KEY_BUDGET_COUNTERS = ("keyTargets", "keyReduced", "keyCritical", "keyBytes",
                        "keyParityZero", "keyParityOne", "keyParityTwo")
 KEY_FEC_COUNTERS = ("videoBytes", "parityBytes", "paritySent", "parityReceived", "budgetSkipped",
                     "pressureSkipped", "protected", "partial", "recovered", "duplicates", "invalid", "expired")
+ADAPTIVE_PRESETS = {"adaptive": "adaptive-fetch", "sliding": "adaptive-sliding"}
+KEY_FEC_MODES = ("full", *ADAPTIVE_PRESETS)
+ADAPTIVE_COUNTERS = ("adaptiveEarly", "adaptiveDeferred")
+SLIDING_COUNTERS = ("videoBytes", "parityBytes", "paritySent", "parityReceived", "overlappingSent",
+                    "recovered", "duplicates", "invalid", "pressureSkipped", "budgetSkipped", "expired",
+                    "decodedBeforeWire", "drawnBeforeWire")
+
+
+def sliding_counters_ok(report):
+    """Cumulative per-sender payload credit, independent of keyframe credit."""
+    # Only the second equation of an admitted pair overlaps its predecessor.
+    return (all(type(report.get(k)) is int and report[k] >= 0 for k in SLIDING_COUNTERS)
+            and 0 < report["parityBytes"] * 100 <= 8 * report["videoBytes"]
+            and 2 * report["overlappingSent"] <= report["paritySent"] > 0
+            and report["parityReceived"] > 0 and not report["invalid"]
+            and report["drawnBeforeWire"] <= report["decodedBeforeWire"] <= report["recovered"]
+            <= report["parityReceived"])
+
+
+def verify_sliding(uid, probe, failures):
+    stats = probe.get("slidingFec")
+    if not isinstance(stats, dict):
+        failures.append(f"{uid} missing sliding parity instrumentation")
+        return
+    # Use the complete original stream, never the earlier merged receive timestamp.
+    wire = dict(probe["received"]["video"])
+    decoded = dict(probe["decoded"]["video"])
+    drawn = dict(probe["output"]["video"])
+    repairs = probe.get("slidingRepairs", [])
+    if len(dict(repairs)) != len(repairs) or len(repairs) != stats.get("recovered"):
+        failures.append(f"{uid} inconsistent sliding recovery timestamps")
+    report = dict(stats, decodedBeforeWire=0, drawnBeforeWire=0)
+    for pts, at in repairs:
+        if pts in decoded and pts in wire and at <= decoded[pts] < wire[pts]:
+            report["decodedBeforeWire"] += 1
+            if pts in drawn and decoded[pts] <= drawn[pts] < wire[pts]:
+                report["drawnBeforeWire"] += 1
+    if not sliding_counters_ok(report):
+        failures.append(f"{uid} missing or invalid sliding parity evidence or exceeded byte budget")
+    if all(type(report.get(k)) is int for k in SLIDING_COUNTERS):
+        print("CHROME_NETEM_SLIDING", uid, json.dumps({k: report[k] for k in SLIDING_COUNTERS}))
 
 
 def key_counters_ok(report, mode, hold):
     """Check each publisher independently, before rounding or summing across tabs."""
-    if mode in ("budget", "full"):
+    if mode == "budget" or mode in KEY_FEC_MODES:
         if not report["keyTargets"] or not report["keyBytes"] or (
                 max(report["keyReduced"], report["keyCritical"]) > report["keyTargets"]):
             return False
@@ -775,7 +816,7 @@ def key_counters_ok(report, mode, hold):
         return False
     if report["held"] != int(bool(hold)) or report["heldRecovered"] != report["held"]:
         return False
-    if mode != "full":
+    if mode not in KEY_FEC_MODES:
         return not any(report[k] for k in KEY_FEC_COUNTERS)
     return (0 < report["parityBytes"] * 100 <= 8 * report["videoBytes"]
             and 0 < report["protected"] <= report["paritySent"] <= 2 * report["protected"]
@@ -803,7 +844,7 @@ def verify_key_recovery(users, probes, reports, mode, hold, failures):
         failures.append("Incomplete keyframe peer pair")
         return
     counters = KEY_BUDGET_COUNTERS + KEY_FEC_COUNTERS
-    required = counters if mode == "full" else KEY_BUDGET_COUNTERS if mode == "budget" else ()
+    required = counters if mode in KEY_FEC_MODES else KEY_BUDGET_COUNTERS if mode == "budget" else ()
     for i, (uid, stats) in enumerate(zip(users, reports)):
         # Lifetime totals for byte credit, including any credit earned before the sample.
         report = {k: stats.get(k, 0) for k in counters}
@@ -860,6 +901,9 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                        cameraFecWindow=fec_window, repairMs=repair_ms, refreshMs=refresh_ms,
                        temporalLayers=temporal_layers, keyRecovery=key_recovery, keyHold=key_hold,
                        traceVideo=bool(frame_trace or media_trace is not None or repair_hold or key_hold))
+        if camera_resolution == "adaptive-ramp" and repair_ms == 100 and key_recovery in ADAPTIVE_PRESETS:
+            # Exercise the lobby's own preset mapping, without a hidden recovery override.
+            options["lobbyPreset"] = ADAPTIVE_PRESETS[options.pop("keyRecovery")]
         join_script = """
             (async (opts) => {
               const {LunaCastSession} = await import('./lunacast_client.js');
@@ -886,7 +930,11 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
               };
               if (opts.cameraFecPct || opts.repairMs) {
                 probe.repairs = [];
-                window.__lunacastMeeting.onCameraFecRecovered = ({pts, at}) => probe.repairs.push([pts, at]);
+                probe.slidingRepairs = [];
+                window.__lunacastMeeting.onCameraFecRecovered = ({pts, at, sliding}) => {
+                  probe.repairs.push([pts, at]);
+                  if (sliding) probe.slidingRepairs.push([pts, at]);
+                };
               }
               const keyframePts = new Set();
               window.WebTransport = class extends WebTransport {
@@ -1148,10 +1196,11 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
               // Exercise the actual lobby preset for the adaptive slow start.
               if (opts.cameraResolution === 'adaptive-ramp') {
                 const menu = document.getElementById('videoModeSelect');
-                const preset = opts.repairMs === 100 ? 'adaptive-repair' : opts.cameraResolution;
+                const preset = opts.lobbyPreset ?? (opts.repairMs === 100 ? 'adaptive-repair' : opts.cameraResolution);
                 menu.value = preset;
                 if (menu.value !== preset) throw Error('Missing adaptive preset');
-                if (preset === 'adaptive-repair') delete opts.repairMs;
+                if (opts.repairMs === 100) delete opts.repairMs;
+                delete opts.lobbyPreset;
                 delete opts.videoMode;
                 delete opts.cameraResolution;
               }
@@ -1242,7 +1291,9 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
     key_reports = []
     for uid, sid in zip(users, sessions):
         snap = eval_await(cdp, sid, "window.__lunacastMeeting.snapshot()")
-        probe = eval_await(cdp, sid, "window.netemProbe")
+        # Capture the lifetime counter and its callback list in one JS turn.
+        probe = eval_await(cdp, sid, "({...window.netemProbe, slidingFec: window.__lunacastMeeting.snapshot().slidingFec})"
+                           if key_recovery == "sliding" else "window.netemProbe")
         if "transportClose" in probe or "localCloseCode" in probe:
             closed = probe.get("transportClose", {})
             diag = {k: v for k, v in (("after_ms", closed.get("afterMs")), ("code", closed.get("code")),
@@ -1254,6 +1305,10 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
             if report is None:
                 failures.append(f"{uid} missing keyframe instrumentation")
             key_reports.append(report or {})
+        if key_recovery == "sliding":
+            verify_sliding(uid, probe, failures)
+        elif snap.get("slidingFec") is not None:
+            failures.append(f"{uid} unexpected sliding parity in the control call")
         for active, key, label in [(repair_ms, "cameraRepair", "REPAIR"),
                                    (temporal_layers > 1, "cameraTemporal", "TEMPORAL")]:
             if not active:
@@ -1264,7 +1319,17 @@ def verify_netem_call(cdp, web_port, access_code, wt_url, sample_seconds=5, requ
                 if key == "cameraRepair":
                     merge_authenticated_repairs(probe)
                 continue
-            totals = {k: v - initial_extra[uid][key][k] for k, v in stats.items()}
+            baseline = initial_extra[uid][key]
+            if key == "cameraRepair" and key_recovery in ADAPTIVE_PRESETS and not all(
+                    type(stats.get(k)) is int and type(baseline.get(k)) is int
+                    and stats[k] >= baseline[k] >= 0 for k in ADAPTIVE_COUNTERS):
+                failures.append(f"{uid} missing or invalid adaptive FETCH counters")
+                merge_authenticated_repairs(probe)
+                continue
+            totals = {k: v - baseline[k] for k, v in stats.items()}
+            if key == "cameraRepair" and key_recovery in ADAPTIVE_PRESETS and (
+                    sum(totals[k] for k in ADAPTIVE_COUNTERS) > totals["requests"]):
+                failures.append(f"{uid} adaptive FETCH counters exceed issued requests")
             print("CHROME_NETEM_" + label, uid, json.dumps(totals))
             if totals["invalid"]:
                 failures.append(f"{uid} invalid {label} observations")
@@ -1501,7 +1566,8 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         if repair_fanout is not None:
             from chrome_repair_fanout import verify_repair_fanout
             running_netem = True
-            repair_fanout.update(verify_repair_fanout(cdp, web_port, access_code, f"https://{sfu_host}:{quic_port}/moq"))
+            repair_fanout.update(verify_repair_fanout(
+                cdp, web_port, access_code, f"https://{sfu_host}:{quic_port}/moq", adaptive=key_recovery == "adaptive"))
             return 0
 
         alice_url = f"https://{alice_host}:{web_port}/meeting.html?room=standup&uid=alice"

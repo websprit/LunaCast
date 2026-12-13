@@ -634,3 +634,209 @@ test("three losing races defer the next request briefly, a successful submit res
   tick(100);
   assert.equal(requests.length, 5);
 });
+
+const adaptive = {selective: true, adaptive: true};
+
+test("adaptive timing requires selective admission and keeps the two-successor baseline", t => {
+  const {session, repair, tick, block, requests} = fixture(t, 1, adaptive);
+  for (const opts of [{adaptive: true}, {selective: true, adaptive: "true"}]) {
+    assert.throws(() => new CameraRepair({session, delayMs: 100, ...opts}), RangeError);
+  }
+  block();
+  tick(99);
+  assert.equal(requests.length, 0);
+  tick(3); // Scheduling jitter alone is not an intentional deferral.
+  assert.equal(requests.length, 1);
+  assert.equal(repair.stats.adaptiveEarly, 0);
+  assert.equal(repair.stats.adaptiveDeferred, 0);
+});
+
+test("an expanding contiguous backlog pulls the original gap timer forward only once", t => {
+  const {frame, tick, block, repair, order, requests, refreshes} = fixture(t, 1, adaptive);
+  block();
+  tick(50);
+  order.push(frame(9)); // Still a second hole after P7.
+  order.push(frame(7)); // Duplicate.
+  tick(19);
+  order.push(frame(8));
+  assert.equal(requests.length, 0);
+  tick(1);
+  assert.deepEqual(requests, [[frame(0).track.namespace, frame(0).track.name, 1n, 5n]]);
+  assert.equal(repair.stats.adaptiveEarly, 1);
+  order.push(frame(10));
+  tick(129);
+  assert.deepEqual(refreshes, []);
+  tick(1);
+  assert.deepEqual(refreshes, [2n]);
+  assert.equal(repair.stats.requests, 1);
+  assert.equal(repair.stats.adaptiveDeferred, 0);
+});
+
+test("multiple holes wait longer and only the earliest missing P frame is requested", t => {
+  const {frame, tick, repair, order, requests} = fixture(t, 1, adaptive);
+  for (const n of [0, 1, 4, 5, 6, 7]) order.push(frame(n));
+  tick(124);
+  assert.equal(requests.length, 0);
+  tick(1);
+  assert.deepEqual(requests, [[frame(0).track.namespace, frame(0).track.name, 1n, 2n]]);
+  assert.equal(repair.stats.adaptiveDeferred, 1);
+  assert.equal(repair.stats.adaptiveEarly, 0);
+});
+
+test("moderate local pressure defers an early wakeup and critical pressure blocks admission", t => {
+  const {frame, tick, block, repair, session, order, requests} = fixture(t, 1, adaptive);
+  block();
+  order.push(frame(8));
+  session.mediaSendOccupancy = 11 / 32;
+  tick(75);
+  tick(49);
+  assert.equal(requests.length, 0);
+  session.mediaSendOccupancy = 17 / 32;
+  tick(1);
+  assert.equal(requests.length, 0);
+  assert.equal(repair.stats.pressureSkipped, 1);
+  assert.equal(repair.stats.adaptiveEarly + repair.stats.adaptiveDeferred, 0);
+});
+
+test("a recent useful repair advances a pair by the measured lane RTT", t => {
+  const {frame, tick, repair, order, requests, deliveries} = fixture(t, 1, adaptive);
+  repair.request(frame(7, 0n), 5n);
+  tick(120);
+  repair.receive({...frame(5, 0n), streamId: 0n});
+  const copy = deliveries[0];
+  assert.equal(repair.duplicate(copy), false);
+  repair.authenticated(copy);
+  repair.submitted(copy);
+  tick(280);
+  for (const n of [0, 2, 3]) {
+    order.push(frame(n, 1n, {schedule: {kind: "RenderAt", presentAtUs: 800000n}}));
+  }
+  tick(74);
+  assert.equal(requests.length, 1);
+  tick(1);
+  assert.equal(requests.length, 2);
+  assert.equal(repair.stats.adaptiveEarly, 1);
+  assert.equal(repair.stats.useful, 1);
+});
+
+test("two scheduled successors near the display cutoff leave time for a FETCH response", t => {
+  const {frame, tick, repair, order, requests} = fixture(t, 1, adaptive);
+  order.push(frame(0));
+  for (const n of [2, 3]) {
+    order.push(frame(n, 1n, {schedule: {kind: "RenderAt", presentAtUs: 70000n}}));
+  }
+  tick(79); // 70 ms presentation + 120 ms lateness - 100 ms RTT - 10 ms reserve.
+  assert.equal(requests.length, 0);
+  tick(1);
+  assert.equal(requests.length, 1);
+  assert.equal(repair.stats.adaptiveEarly, 1);
+});
+
+test("adaptive repair never cuts through a dry lane's backoff or extends feedback", t => {
+  const {frame, tick, repair, order, requests, refreshes} = fixture(t, 1, adaptive);
+  for (let n = 1; n <= 3; n++) {
+    repair.request(frame(7, BigInt(n)), 5n);
+    repair.authenticated(frame(5, BigInt(n)));
+    tick(400);
+  }
+  for (const n of [0, 2, 3, 4, 5, 6, 7]) {
+    order.push(frame(n, 4n, {schedule: {kind: "RenderAt", presentAtUs: 1450000n}}));
+  }
+  tick(100);
+  assert.equal(repair.stats.lowYieldSkipped, 1);
+  tick(29);
+  assert.equal(requests.length, 3);
+  tick(1);
+  assert.equal(repair.stats.adaptiveDeferred, 1);
+  assert.equal(requests.length, 4);
+  tick(70);
+  assert.deepEqual(refreshes, [5n]);
+});
+
+test("a verified sliding FEC repair cancels pending and queued FETCH work", t => {
+  const {frame, tick, block, repair, order, requests, cancelled, deliveries, output} = fixture(t, 1, adaptive);
+  block();
+  order.push(frame(8));
+  tick(75);
+  assert.equal(requests.length, 1);
+  repair.receive({...frame(5), streamId: 0n});
+  const recovered = frame(5, 1n, {slidingRecovered: true});
+  assert.equal(repair.duplicate(recovered), false);
+  repair.authenticated(recovered);
+  order.push(recovered);
+  assert.deepEqual(cancelled, [0n]);
+  assert.equal(repair.duplicate(deliveries[0]), true);
+  assert.deepEqual(output, [0n,1n,2n,3n,4n,5n,6n,7n,8n]);
+  assert.equal(repair.stats.useful, 0);
+  assert.equal(repair.stats.recovered, 0);
+  tick(600);
+  assert.equal(repair.stats.timedOut, 0);
+});
+
+test("an early sliding repair clears the adaptive timer without reporting a request", t => {
+  const {frame, tick, block, repair, order, requests} = fixture(t, 1, adaptive);
+  block();
+  order.push(frame(8));
+  tick(74);
+  const recovered = frame(5, 1n, {slidingRecovered: true});
+  repair.authenticated(recovered);
+  order.push(recovered);
+  tick(700);
+  assert.equal(requests.length, 0);
+  assert.equal(repair.stats.adaptiveEarly + repair.stats.adaptiveDeferred, 0);
+});
+
+test("adaptive decisions respect per-lane pacing and the earliest successor deadline", t => {
+  const {frame, tick, repair, order, requests} = fixture(t, 1, adaptive);
+  repair.request(frame(7, 0n), 5n);
+  tick(185);
+  repair.receive({...frame(5, 0n), streamId: 0n});
+  repair.retire(0n);
+  tick(215);
+  const late = n => frame(n, 1n, {schedule: {kind: "RenderAt", presentAtUs: 800000n}});
+  order.push(late(0));
+  order.push(late(2));
+  tick(415);
+  order.push(late(3));
+  order.push(late(4));
+  assert.equal(repair.stats.deadlineSkipped, 1);
+  assert.equal(requests.length, 1);
+  assert.equal(repair.stats.adaptiveEarly + repair.stats.adaptiveDeferred, 0);
+});
+
+test("an adaptive timer cannot evade lane pacing and counts only an admitted stream", t => {
+  const {frame, tick, block, repair, order, requests} = fixture(t, 1, adaptive);
+  repair.request(frame(7, 0n), 5n);
+  repair.authenticated(frame(5, 0n));
+  tick(250);
+  block();
+  order.push(frame(8));
+  tick(75);
+  assert.equal(repair.stats.adaptiveEarly, 0);
+  tick(74);
+  assert.equal(requests.length, 1);
+  tick(1);
+  assert.equal(requests.length, 2);
+  assert.equal(repair.stats.adaptiveDeferred, 1);
+});
+
+test("a long adaptive backlog keeps the 40 ms lower bound for a short base delay", t => {
+  const {frame, tick, block, repair, order, requests} = fixture(t, 1, {...adaptive, delayMs: 50});
+  block();
+  for (const n of [8,9,10,11,12]) order.push(frame(n));
+  tick(39);
+  assert.equal(requests.length, 0);
+  tick(1);
+  assert.equal(repair.stats.adaptiveEarly, 1);
+});
+
+test("an ordinary selective profile never advances the fixed trigger on a long backlog", t => {
+  const {frame, tick, block, repair, order, requests} = fixture(t, 1, {selective: true});
+  block();
+  for (const n of [8,9,10,11,12]) order.push(frame(n));
+  tick(99);
+  assert.equal(requests.length, 0);
+  tick(1);
+  assert.equal(requests.length, 1);
+  assert.equal(repair.stats.adaptiveEarly + repair.stats.adaptiveDeferred, 0);
+});

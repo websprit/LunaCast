@@ -113,7 +113,7 @@ The two password fields on the lobby form serve completely different roles and m
 | `room` | `standup` | Room ID (`[A-Za-z0-9_-]{1,32}`) |
 | `uid` | `alice` | Participant UID / display name (`[A-Za-z0-9_-]{1,32}`, must be distinct per window/device in the same room) |
 | `mode` | `auto` \| `wt` \| `ws` | Transport mode (`auto` prefers WebTransport then falls back to WS QMUX-v1) |
-| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` \| `adaptive-ramp` \| `adaptive-repair` | Camera Simulcast / single-layer preset. Choose Adaptive Single Layer under Video Quality to start at 360p with a low bitrate and change resolution at keyframes based on send pressure. With WebSocket fallback the camera still ramps up, but WebTransport backlog feedback is unavailable. `adaptive-repair` adds the recovery options in §3.6. |
+| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` \| `adaptive-ramp` \| `adaptive-repair` \| `adaptive-fetch` \| `adaptive-sliding` | Camera Simulcast / single-layer preset. Choose Adaptive Single Layer under Video Quality to start at 360p with a low bitrate and change resolution at keyframes based on send pressure. With WebSocket fallback the camera still ramps up, but WebTransport backlog feedback is unavailable. See §3.6 for the three repair presets. |
 | `codec` | `h264` \| `h265` | Video codec preference (`h265` probes HW support and falls back to H.264) |
 | `rate` | `0` (or `500000`) | Optional receiver bitrate cap in bps (`0` = uncapped) |
 | `wt` | `https://host:4433/moq` | Dev override for WebTransport URL (auto-minted same-origin JWTs are blocked from being sent to untrusted external hosts) |
@@ -133,9 +133,15 @@ The two password fields on the lobby form serve completely different roles and m
 
 ### 3.6 Weak-network audio and video
 
-Choose **Adaptive + frame repair (encrypted WebTransport)** under Video Quality or use `vmode=adaptive-repair` in the meeting link. Select this preset on both ends and enable SFrame and WebTransport. Without encryption or on WebSocket the camera uses ordinary adaptive recovery. To disable repair, rejoin with `adaptive-ramp`. Ordinary meeting defaults are unchanged.
+Choose the same preset on both ends under **Video Quality** or set `vmode` in the meeting link. Enable SFrame and WebTransport for repair. Without encryption or on WebSocket the camera uses ordinary adaptive recovery. To disable repair, rejoin with `adaptive-ramp`. Ordinary meeting defaults are unchanged.
 
-The sender briefly lowers the keyframe bitrate target when writes back up and sends parity when capacity permits. A receiver with a contiguous prefix can complete the last one or two shards early. If an earlier gap hides more bytes, the receiver still needs the original or a new keyframe. It also fetches missing deltas on demand and skips requests unlikely to meet the decoder deadline. See the [recovery tests](./media-recovery.md).
+| Video Quality | Meeting link | When to use it |
+| --- | --- | --- |
+| Adaptive + frame repair | `vmode=adaptive-repair` | Start with a 100 ms wait before requesting a missing frame. |
+| Adaptive + timed FETCH | `vmode=adaptive-fetch` | Try an earlier request when several consecutive frames are waiting, or wait longer when local writes back up. Experimental. |
+| Adaptive + timed FETCH and sliding FEC | `vmode=adaptive-sliding` | Add overlapping four-frame windows to timed FETCH. The receiver can reconstruct one missing camera delta per window. Extra parity can consume up to 8% of the admitted camera ciphertext bytes. Experimental. |
+
+All three presets protect keyframes. The sender briefly lowers the keyframe bitrate target when writes back up and sends parity when capacity permits. A receiver with a contiguous prefix can complete the last one or two shards early. If an earlier gap hides more bytes, the receiver still needs the original or a new keyframe. It also fetches missing deltas on demand and skips requests unlikely to meet the decoder deadline. See the [recovery tests](./media-recovery.md).
 
 The camera normally requests a keyframe every 12 encoded frames or 625 ms. At low bitrates the interval can extend to 48 frames or 2 s. Reordering is bounded per track. A late authenticated video frame can repair dependencies without reaching the canvas. Audio output starts after the previous meeting finishes releasing its resources.
 

@@ -25,7 +25,7 @@ const sameBytes = (a, b) => a.length === b.length && a.every((v, i) => v === b[i
 
 // Keep the v1 layout. v2 adds the source group and first object to the
 // authenticated equation because several events may cover the same GOP.
-function equation(frames, width) {
+export function equation(frames, width) {
   const n = frames.length;
   const header = 10 * n + 8 + (width ? 16 : 0);
   const bytes = new Uint8Array(header + Math.max(...frames.map(f => f.payload.length)));
@@ -44,7 +44,7 @@ function equation(frames, width) {
   return bytes;
 }
 
-function parseEquation(bytes, width, eventGroup) {
+export function parseEquation(bytes, width, eventGroup, minFirst = 2n) {
   const n = width || 2;
   const header = 10 * n + 8 + (width ? 16 : 0);
   if (bytes.length < header) throw new Error("Short repair equation");
@@ -53,7 +53,7 @@ function parseEquation(bytes, width, eventGroup) {
   const pts = Array.from({length: n}, (_, i) => view.getBigUint64(2 * n + 8 * i));
   const groupId = width ? view.getBigUint64(10 * n + 8) : eventGroup;
   const first = width ? view.getBigUint64(10 * n + 16) : 0n;
-  if ((width && (first < 2n || first + BigInt(n - 1) > MAX_ID)) ||
+  if ((width && (first < minFirst || first + BigInt(n - 1) > MAX_ID)) ||
       lengths.some(size => size < 1 || size > MAX_SOURCE) ||
       Math.max(...lengths) !== bytes.length - header ||
       pts.some((ts, i) => i && ts <= pts[i - 1]) ||
@@ -61,6 +61,20 @@ function parseEquation(bytes, width, eventGroup) {
     throw new Error("Invalid repair equation");
   }
   return {groupId, first, lengths, pts, kid: view.getBigUint64(10 * n), parity: bytes.subarray(header)};
+}
+
+// Callers check that exactly one source is missing and the other authenticated
+// sources match their declared lengths, timestamps and KID. The result must
+// still pass the original video SFrame authenticator and replay checks.
+export function restoreEquation(eq, originals, missing) {
+  const restored = eq.parity.slice();
+  for (const bytes of originals) {
+    for (let i = 0; i < bytes.length; i++) restored[i] ^= bytes[i];
+  }
+  const payload = restored.subarray(0, eq.lengths[missing]);
+  if (restored.subarray(payload.length).some(byte => byte !== 0) ||
+      decodeSFrameHeader(payload).kid !== eq.kid) throw new Error("Invalid recovered SFrame");
+  return payload;
 }
 
 // Use the existing two-party playhead without advancing the media clock on
@@ -409,17 +423,9 @@ export class CameraFec {
     }
     slot.equations.delete(eq.first);
     if (missing === -1) { this.stats.late++; return; }
-    const restored = eq.parity.slice();
-    for (const bytes of originals) {
-      for (let i = 0; i < bytes.length; i++) restored[i] ^= bytes[i];
-    }
-    const payload = restored.subarray(0, eq.lengths[missing]);
-    if (restored.subarray(payload.length).some(byte => byte !== 0)) {
-      this.stats.invalid++;
-      return;
-    }
+    let payload;
     try {
-      if (decodeSFrameHeader(payload).kid !== eq.kid) { this.stats.invalid++; return; }
+      payload = restoreEquation(eq, originals, missing);
     } catch {
       this.stats.invalid++;
       return;

@@ -140,15 +140,16 @@ def _check_viewer(uid, probe, target):
             "decoded": round(decoded[0] - start, 1), "nextDraw": round(drawn[0] - start, 1)}
 
 
-def verify_repair_fanout(cdp, web_port, access_code, wt_url):
+def verify_repair_fanout(cdp, web_port, access_code, wt_url, *, adaptive=False):
     sessions = {}
+    preset = "adaptive-fetch" if adaptive else "adaptive-repair"
     key = secrets.token_hex(12)
     try:
         for uid in ("sender1", *VIEWERS):
             url = f"https://127.0.0.1:{web_port}/meeting.html?room=netem&uid={uid}"
             sid = sessions[uid] = meeting.create_page_session(cdp, url)
             meeting.wait_meeting_ready(cdp, sid)
-            opts = dict(room="netem", uid=uid, mode="wt", videoMode="adaptive-repair",
+            opts = dict(room="netem", uid=uid, mode="wt", videoMode=preset,
                         accessCode=access_code, e2eeKey=key)
             args = ", ".join(map(json.dumps, [opts, wt_url, HOLD_MS, RESPONSE_MS]))
             if not meeting.eval_await(cdp, sid, f"{_JOIN}({args})"):
@@ -193,7 +194,7 @@ def verify_repair_fanout(cdp, web_port, access_code, wt_url):
                 results[uid] = _check_viewer(uid, probe, target)
         result = dict(group=target["group"], object=5, bytes=target["bytes"], publisherHits=len(lookups),
                       heldMs=round(elapsed, 1), responseDelayMs=round(target["responseDelay"], 1),
-                      viewersMs=results)
+                      viewersMs=results, preset=preset)
         print("CHROME_REPAIR_FANOUT", json.dumps(result))
         return result
     finally:

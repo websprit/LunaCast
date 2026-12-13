@@ -710,6 +710,9 @@ export class LunaCastSession {
           audioLevelDbov: meta.audioLevelDbov,
           timestampUs: meta.timestampUs,
           schedule: meta.schedule,
+          // scheduleLocMeta just selected this publisher's playhead. Capture
+          // its offset before another participant can change that selection.
+          clockOffsetUs: this.slidingFec ? this.clockOffsetUs() : undefined,
           payload: payloadView,
         });
       }
@@ -1125,6 +1128,7 @@ export class LunaCastSession {
     if (al !== undefined) {
       const track = this.streamIdToTrack.get(streamId);
       if (track) this.cameraRepair?.releaseTrack(track);
+      if (track) this.slidingFec?.releaseTrack(track);
       this.streamIdToAlias.delete(streamId);
       this.aliasToTrack.delete(al);
       this.mediaTrackAliases.delete(al);
@@ -1320,6 +1324,7 @@ export class LunaCastSession {
     this.closed = true;
     this.rejectConnect?.(new Error(reason || "Session closed during connect"));
     this.keyFec?.close();
+    this.slidingFec?.close();
     this.cameraRepair?.close();
     if (this.pendingTransport) {
       try { this.pendingTransport.close(); } catch {}

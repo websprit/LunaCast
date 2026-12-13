@@ -40,7 +40,7 @@ NETEM_PROFILES = {
     "dip384": {"loss-pct": 5, "rtt-ms": 60, "jitter-ms": 8, "reorder-pct": 2,
                "cycle-ms": 10000, "dip-ms": 3000, "dip-kbps": 384, "queue-bytes": 12288},
 }
-KEY_RECOVERY_MODES = ("off", "selective", "budget", "full")
+KEY_RECOVERY_MODES = ("off", "selective", "budget", *meeting.KEY_FEC_MODES)
 
 
 def key_recovery_error(mode, hold, *, repair_ms, camera_resolution, fec_pct, temporal_layers, repair_hold):
@@ -50,8 +50,10 @@ def key_recovery_error(mode, hold, *, repair_ms, camera_resolution, fec_pct, tem
             return "--key-recovery requires --repair-ms and --camera-resolution adaptive-ramp"
         if fec_pct or temporal_layers > 1:
             return "Run --key-recovery separately from --camera-fec-pct and --temporal-layers"
-    if hold and (mode != "full" or repair_hold):
-        return "--key-hold requires --key-recovery full and cannot be combined with --repair-hold"
+    if hold and (mode not in meeting.KEY_FEC_MODES or repair_hold):
+        return "--key-hold requires keyframe parity and cannot be combined with --repair-hold"
+    if mode == "sliding" and repair_hold:
+        return "Use --key-recovery adaptive for --repair-hold to isolate FETCH from sliding parity"
     return None
 
 
@@ -190,13 +192,13 @@ def parse_args(argv=None):
     parser.add_argument("--repair-hold", choices=("subscriber", "publisher"),
                         help="Delay P5 for 843 ms at receiver or before WT send to test cache hit/miss")
     parser.add_argument("--key-recovery", choices=KEY_RECOVERY_MODES, default="off",
-                        help="Enable selective FETCH, add a keyframe budget, or add fragment FEC (default off)")
+                        help="Add selective FETCH, keyframe budgeting, shard FEC, adaptive FETCH or sliding parity")
     parser.add_argument("--key-hold", type=int, choices=(1, 2), default=0,
-                        help="With --key-recovery full, withhold one or two keyframe fragments before recovery")
+                        help="With full, adaptive or sliding, withhold one or two keyframe fragments")
     parser.add_argument("--temporal-layers", type=int, default=1, choices=(1, 2, 3),
                         help="H.264 temporal layers for the encrypted netem pair")
-    parser.add_argument("--repair-fanout", action="store_true",
-                        help="Run the direct one-publisher, three-subscriber shared FETCH test")
+    parser.add_argument("--repair-fanout", nargs="?", choices=("full", "adaptive"), const="full",
+                        help="Test shared FETCH with three receivers using fixed (default) or adaptive timing")
     args = parser.parse_args(argv)
     if args.repair_fanout and any((args.profile, args.trace_quic, args.handshake_batches, args.require_output,
                                    args.media_trace, args.group_trace, args.frame_trace, args.measure_quality,
@@ -385,7 +387,7 @@ def main() -> int:
             os.environ.update(LUNACAST_E2E_SFU_IP=ip, LUNACAST_E2E_WEB_PORT=str(port),
                               LUNACAST_E2E_WSS_PORT="8443", CHROME_BIN=chrome)
             result = {}
-            status = meeting.main(signing_seed=seed, repair_fanout=result)
+            status = meeting.main(signing_seed=seed, repair_fanout=result, key_recovery=args.repair_fanout)
             if status == 0:
                 verify_repair_log(result, subprocess.check_output(
                     [*kubectl, "logs", f"pod/{name}", "-c", "chrome-sfu"], text=True, timeout=10))

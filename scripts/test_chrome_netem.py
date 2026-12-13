@@ -13,7 +13,7 @@ from unittest.mock import patch
 from bench_chrome_k8s import NETEM_PROFILES, main as bench_main, parse_args
 from e2e_chrome_meeting import (
     KEY_BUDGET_COUNTERS, KEY_FEC_COUNTERS, netem_measurements, report_netem_call, report_netem_handshake,
-    verify_key_recovery, verify_netem_call, verify_netem_handshakes, write_netem_frame_trace,
+    verify_key_recovery, verify_netem_call, verify_netem_handshakes, verify_sliding, write_netem_frame_trace,
 )
 
 
@@ -61,6 +61,40 @@ class KeyRecoveryTests(unittest.TestCase):
 
 
 class RepairTests(unittest.TestCase):
+    def test_new_presets_are_exercised_without_a_key_recovery_override(self):
+        for mode, preset, delay in (("adaptive", "adaptive-fetch", 100), ("sliding", "adaptive-sliding", 100),
+                                    ("adaptive", None, 80), ("sliding", None, 90)):
+            with self.subTest(mode=mode, delay=delay), patch("e2e_chrome_meeting.create_page_session"), \
+                    patch("e2e_chrome_meeting.wait_meeting_ready"), contextlib.redirect_stdout(io.StringIO()), \
+                    patch("e2e_chrome_meeting.eval_await", side_effect=[RuntimeError("stop"), None]) as run:
+                with self.assertRaisesRegex(RuntimeError, "stop"):
+                    verify_netem_call(None, 1234, "code", "url", camera_resolution="adaptive-ramp",
+                                      repair_ms=delay, key_recovery=mode)
+                script = run.call_args_list[0].args[2]
+                opts = json.loads(script.rsplit("})(", 1)[1][:-1])
+                self.assertEqual(opts.get("lobbyPreset"), preset)
+                self.assertEqual(opts.get("keyRecovery"), None if preset else mode)
+
+    def test_sliding_repairs_require_the_same_pts_and_a_known_later_original(self):
+        stats = dict(videoBytes=10000, parityBytes=800, paritySent=2, parityReceived=5, recovered=5,
+                     overlappingSent=0, invalid=0, duplicates=0, pressureSkipped=0, budgetSkipped=0, expired=0)
+        probe = dict(slidingFec=stats, slidingRepairs=[[n, 10] for n in range(5)],
+                     received=dict(video=[[0, 40], [1, 40], [2, 40], [3, 40], [99, 40]]),
+                     decoded=dict(video=[[0, 15], [1, 15], [2, 40], [3, 8], [4, 15]]),
+                     output=dict(video=[[0, 20], [1, 45], [2, 42], [3, 12], [4, 16]]))
+        errors = []
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            verify_sliding("sender1", probe, errors)
+        self.assertFalse(errors)
+        record = json.loads(out.getvalue().split(" ", 2)[2])
+        self.assertEqual((record["decodedBeforeWire"], record["drawnBeforeWire"]), (2, 1))
+        for bad in (dict(slidingFec=None), dict(slidingRepairs=[[1, 10]] * 5),
+                    dict(slidingFec=dict(stats, parityBytes=801)), dict(slidingFec=dict(stats, invalid=True))):
+            with self.subTest(bad=bad), contextlib.redirect_stdout(io.StringIO()):
+                errors = []
+                verify_sliding("sender1", dict(probe, **bad), errors)
+                self.assertTrue(errors)
+
     def test_reject_conflicting_experiments_before_setup(self):
         full = "--repair-ms 100 --camera-resolution adaptive-ramp --key-recovery full"
         for options in [
@@ -71,12 +105,17 @@ class RepairTests(unittest.TestCase):
             "--camera-fec-window 4 --camera-fec-pct 25 --camera-fec-hold key",
             "--repair-fanout --profile loss1_rtt30", "--repair-fanout --sample-seconds 60",
             "--repair-fanout --temporal-layers 2", "--repair-fanout --netem-seed 123",
+            "--repair-fanout sliding", "--repair-fanout adaptive --profile loss1_rtt30",
             "--key-recovery other", "--key-recovery selective --camera-resolution adaptive-ramp",
             "--key-recovery budget --repair-ms 100", "--key-hold 1",
             "--repair-ms 100 --camera-resolution adaptive-ramp --key-recovery budget --key-hold 2",
             full + " --key-hold 0", full + " --key-hold 3", full + " --temporal-layers 2",
             full + " --camera-fec-pct 25", full + " --key-hold 1 --repair-hold subscriber",
             full + " --repair-fanout",
+            "--key-recovery sliding --camera-resolution adaptive-ramp",
+            "--key-recovery adaptive --repair-ms 100",
+            full.replace("full", "sliding") + " --repair-hold publisher",
+            full.replace("full", "sliding") + " --repair-hold subscriber",
         ]:
             argv = ["--namespace", "test", "--image", "test", *options.split()]
             with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()), \
@@ -89,11 +128,14 @@ class RepairTests(unittest.TestCase):
         defaults = parse_args(base)
         self.assertEqual((defaults.key_recovery, defaults.key_hold), ("off", 0))
         base += ["--camera-resolution", "adaptive-ramp", "--repair-ms", "100"]
-        for mode, hold in (("off", 0), ("selective", 0), ("budget", 0), ("full", 0), ("full", 1), ("full", 2)):
+        for mode, hold in (("off", 0), ("selective", 0), ("budget", 0), ("full", 0), ("full", 1), ("full", 2),
+                           ("adaptive", 0), ("adaptive", 2), ("sliding", 0), ("sliding", 1)):
             with self.subTest(mode=mode, hold=hold):
                 extra = ["--key-hold", str(hold)] if hold else []
                 args = parse_args([*base, "--key-recovery", mode, *extra])
                 self.assertEqual((args.key_recovery, args.key_hold), (mode, hold))
+        args = parse_args([*base, "--key-recovery", "adaptive", "--repair-hold", "subscriber"])
+        self.assertEqual(args.repair_hold, "subscriber")
 
     def test_fanout_checks_order_and_identity_before_counting_replies(self):
         from chrome_repair_fanout import verify_repair_log

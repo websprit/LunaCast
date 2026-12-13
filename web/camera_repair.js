@@ -7,6 +7,7 @@ const MAX_FRAME = 16 * 1024;
 const MAX_PENDING = 8;
 const RETAIN_MS = 1000;
 const TIMEOUT_MS = 500;
+const BUSY = 11 / 32;
 const CRITICAL = 17 / 32;
 const camera = /^video-(180|360|720|1080)p(-h265)?-sframe$/;
 const laneId = track => JSON.stringify([track.namespace, track.name]);
@@ -38,9 +39,10 @@ function schedule(session, pts, now, offset) {
 
 export class CameraRepair {
   constructor({session, room, uid, deliver, onRecovered, delayMs, refreshMs = 0,
-    selective = false, keyframeBusy = () => false}) {
+    selective = false, adaptive = false, keyframeBusy = () => false}) {
     if (session.transportKind !== "webtransport" || !Number.isInteger(delayMs) ||
-        typeof selective !== "boolean" || typeof keyframeBusy !== "function" ||
+        typeof selective !== "boolean" || typeof adaptive !== "boolean" ||
+        (adaptive && !selective) || typeof keyframeBusy !== "function" ||
         delayMs < 40 || delayMs > 240 || !Number.isInteger(refreshMs) ||
         (refreshMs && (refreshMs <= delayMs || refreshMs > 320))) {
       throw new RangeError("Invalid camera repair configuration");
@@ -52,6 +54,7 @@ export class CameraRepair {
     this.delayMs = delayMs;
     this.refreshMs = refreshMs;
     this.selective = selective;
+    this.adaptive = adaptive;
     this.keyframeBusy = keyframeBusy;
     this.cache = new Map();
     this.pending = new Map();
@@ -64,6 +67,7 @@ export class CameraRepair {
       served: 0, missed: 0, videoBytes: 0, servedBytes: 0, receivedBytes: 0, receivedVideoBytes: 0,
       targeted: 0, merged: 0, earlyRefresh: 0, fallback: 0,
       useful: 0, cancelled: 0, lowYieldSkipped: 0, deadlineSkipped: 0, pressureSkipped: 0,
+      adaptiveEarly: 0, adaptiveDeferred: 0,
     };
   }
 
@@ -96,6 +100,31 @@ export class CameraRepair {
     this.stats.servedBytes += frame.payload.length;
     this.stats.served++;
     return frame;
+  }
+
+  // Return an age measured from the original gap, never a new waiting
+  // interval. A single FETCH can unlock only the contiguous successors.
+  gapDelay(track, start, run, displayUntil, expires, now) {
+    const base = this.delayMs;
+    const state = this.lastRequest.get(laneId(track));
+    const recent = state && now - state.at < 3000;
+    // Leave low-yield lanes to the existing backoff and single retry.
+    if (recent && state.dry >= 3) return base;
+    const rtt = Math.min(300, Math.max(40, (recent && state.roundTrip) || 100));
+    const margin = Math.round(rtt / 4);
+    // Reserve the same 10 ms for authentication and submission as request().
+    const last = Math.floor(expires - start - rtt - 10) - 1;
+    if (this.session.mediaSendOccupancy >= BUSY || run < 2 || (recent && state.misses)) {
+      // Don't compete with outgoing media or rush a chain with a second hole.
+      return Math.max(base, Math.min(240, base + Math.min(40, margin), last));
+    }
+    const visible = Math.min(last, Math.floor(displayUntil - start - rtt - 10));
+    const earliest = Math.max(40, base - 40);
+    if (visible < earliest) return base; // Still potentially useful as a reference.
+    // Two successors alone do not prove a large stall. Advance their
+    // request only under deadline pressure or after a useful repair.
+    if (run === 2 && !(recent && state.dry === 0)) return Math.min(base, visible);
+    return Math.max(earliest, Math.min(visible, base - margin - 5 * (run - 3)));
   }
 
   request(ev, objectId, previous = -1n, gap = null) {
@@ -167,6 +196,11 @@ export class CameraRepair {
     this.pending.set(sid, {key, lane, groupId, sframeKid, previous, newest: ev.timestampUs,
       timer, state, at: now, until: now + timeout});
     this.stats.requests++;
+    if (this.adaptive && gap) {
+      // Count admitted requests, not timer re-arms or event-loop jitter.
+      if (gap.age < this.delayMs) this.stats.adaptiveEarly++;
+      else if (gap.triggerMs > this.delayMs) this.stats.adaptiveDeferred++;
+    }
     this.session.flushActions().catch(() => {});
   }
 

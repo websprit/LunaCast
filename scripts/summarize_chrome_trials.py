@@ -8,8 +8,8 @@ repair and temporal events sum both tabs. Missing pairs leave metrics blank.
 FEC counters span the two snapshots (including the drain). Budget enforcement
 uses each publisher's lifetime parity/video byte ratio, before rounding.
 Repair overhead uses total received repair bytes / total received video bytes.
-KEY reports use cumulative parity and video bytes. Enforce the 8% limit
-per sender, and export both the combined and worst sender overhead.
+KEY and SLIDING reports use cumulative parity and video bytes. Enforce
+each 8% limit per sender, and export combined and worst sender overhead.
 """
 import argparse
 import csv
@@ -20,7 +20,10 @@ from pathlib import Path
 import re
 
 from bench_chrome_k8s import KEY_RECOVERY_MODES, NETEM_PROFILES, key_recovery_error
-from e2e_chrome_meeting import KEY_BUDGET_COUNTERS, KEY_FEC_COUNTERS, key_counters_ok, key_hold_lead
+from e2e_chrome_meeting import (
+    ADAPTIVE_COUNTERS, ADAPTIVE_PRESETS, KEY_BUDGET_COUNTERS, KEY_FEC_COUNTERS, KEY_FEC_MODES,
+    SLIDING_COUNTERS, key_counters_ok, key_hold_lead, sliding_counters_ok,
+)
 
 TABS = ("sender1", "sender2")
 REPAIR_KEYS = """
@@ -51,10 +54,12 @@ fec_video_bytes fec_parity_bytes fec_payload_bytes fec_parity_sent fec_parity_re
 fec_recovered_key fec_recovered_delta fec_recovered_p5 fec_duplicates fec_late fec_invalid fec_held fec_held_recovered fec_held_expired
 fec_pressure_skipped repair_reports repair_overhead_pct repair_useful_pct
 """.split()
-FIELDS += [column("repair", key) for key in (*REPAIR_KEYS, *SELECTIVE_KEYS)]
+FIELDS += [column("repair", key) for key in (*REPAIR_KEYS, *SELECTIVE_KEYS, *ADAPTIVE_COUNTERS)]
 FIELDS += ["key_reports", "key_budget_ok", "key_overhead_pct", "key_overhead_max_pct"]
 FIELDS += [column("key", key) for key in KEY_METRICS]
 FIELDS += ["key_draw_lead_min_ms", "key_draw_lead_max_ms"]
+FIELDS += ["sliding_reports", "sliding_budget_ok", "sliding_overhead_pct", "sliding_overhead_max_pct"]
+FIELDS += [column("sliding", key) for key in SLIDING_COUNTERS]
 FIELDS += ["temporal_reports", *(column("temporal", key) for key in TEMPORAL_KEYS), "sha256"]
 # Earlier versions of the benchmark had fixed settings before logging these flags.
 DEFAULTS = dict(camera_resolution="720p", camera_pacing=False, video_delivery_ms=500,
@@ -162,15 +167,19 @@ def output(row, data):
         row["decoded_other"] = total
 
 
-def key_experiment(row, reports, holds):
-    for key in KEY_METRICS:
-        row[column("key", key)] = sum(number(r[key], integer=True) for r in reports)
+def parity_metrics(row, reports, prefix, counters):
+    for key in counters:
+        row[column(prefix, key)] = sum(number(r[key], integer=True) for r in reports)
     totals = [(r["parityBytes"], r["videoBytes"]) for r in reports]
     if all(v for _, v in totals):
-        row["key_overhead_pct"] = round(100 * row["key_parity_bytes"] / row["key_video_bytes"], 4)
-        row["key_overhead_max_pct"] = round(max(100 * p / v for p, v in totals), 4)
-    if row["key_recovery"] == "full":
-        row["key_budget_ok"] = int(all(v and 100 * p <= 8 * v for p, v in totals))
+        row[prefix + "_overhead_pct"] = round(100 * row[prefix + "_parity_bytes"] / row[prefix + "_video_bytes"], 4)
+        row[prefix + "_overhead_max_pct"] = round(max(100 * p / v for p, v in totals), 4)
+    if row["key_recovery"] in KEY_FEC_MODES:
+        row[prefix + "_budget_ok"] = int(all(v and 100 * p <= 8 * v for p, v in totals))
+
+
+def key_experiment(row, reports, holds):
+    parity_metrics(row, reports, "key", KEY_METRICS)
     if not all(key_counters_ok(r, row["key_recovery"], row["key_hold"]) for r in reports):
         return False
     if row["key_hold"]:
@@ -181,12 +190,13 @@ def key_experiment(row, reports, holds):
     return True
 
 
-def experiments(row, quality, fec, repair, temporal, keys, holds):
+def experiments(row, quality, fec, repair, temporal, keys, holds, sliding):
     row.update(quality_reports=len(quality), fec_reports=len(fec), repair_reports=len(repair),
-               temporal_reports=len(temporal), key_reports=len(keys))
+               temporal_reports=len(temporal), key_reports=len(keys), sliding_reports=len(sliding))
     ok = (len(quality) == 2 * row["measure_quality"] and len(fec) == 2 * bool(row["fec_pct"])
           and len(repair) == 2 * bool(row["repair_ms"]) and len(temporal) == 2 * (row["temporal_layers"] > 1)
-          and len(keys) == 2 * (row["key_recovery"] != "off") and len(holds) == 2 * bool(row["key_hold"]))
+          and len(keys) == 2 * (row["key_recovery"] != "off") and len(holds) == 2 * bool(row["key_hold"])
+          and len(sliding) == 2 * (row["key_recovery"] == "sliding"))
     if len(quality) == 2:
         row.update(quality_samples=pair(quality, "samples", sum, integer=True),
                    quality_references=pair(quality, "references", sum, integer=True),
@@ -220,6 +230,11 @@ def experiments(row, quality, fec, repair, temporal, keys, holds):
                 row[column("repair", key)] = sum(number(r[key], integer=True) for r in repair)
             if row["repair_requests"]:
                 row["repair_useful_pct"] = round(100 * row["repair_useful"] / row["repair_requests"], 4)
+        if row["key_recovery"] in ADAPTIVE_PRESETS:
+            for key in ADAPTIVE_COUNTERS:
+                row[column("repair", key)] = sum(number(r[key], integer=True) for r in repair)
+            if any(sum(r[k] for k in ADAPTIVE_COUNTERS) > r["requests"] for r in repair):
+                ok = False
         video = row["repair_received_video_bytes"]
         if video:
             row["repair_overhead_pct"] = round(100 * row["repair_received_bytes"] / video, 4)
@@ -228,6 +243,10 @@ def experiments(row, quality, fec, repair, temporal, keys, holds):
             ok = False
     if len(keys) == 2 and not key_experiment(row, keys, holds):
         ok = False
+    if len(sliding) == 2:
+        parity_metrics(row, sliding, "sliding", SLIDING_COUNTERS)
+        if not all(sliding_counters_ok(r) for r in sliding):
+            ok = False
     if len(temporal) == 2:
         for key in TEMPORAL_KEYS:
             row[column("temporal", key)] = sum(number(t[key], integer=True) for t in temporal)
@@ -239,7 +258,7 @@ def experiments(row, quality, fec, repair, temporal, keys, holds):
 def parse(row, lines):
     # Never export exception text, snapshots, URLs, unknown JSON or caller-controlled labels.
     records = {}
-    extras = ("QUALITY", "FEC", "REPAIR", "TEMPORAL", "KEY", "KEY_HOLD")
+    extras = ("QUALITY", "FEC", "REPAIR", "TEMPORAL", "KEY", "KEY_HOLD", "SLIDING")
     tabs = {k: {} for k in ("HANDSHAKE", *extras)}
     for line in lines:
         if not line.startswith("CHROME_NETEM_"):

@@ -1,8 +1,13 @@
 ///|
-/// picoquic counts queued bytes and unacknowledged stream ranges. Leave
-/// room for a complete large media object while retaining per-peer bounds.
+/// picoquic counts queued bytes and unacknowledged stream ranges. In
+/// high-throughput MoonQUIC relays, a fragmented 25 KB object can also
+/// stall at 20 KiB until an ACK. Allow its tail to leave the relay queue
+/// without raising the per-peer byte cap or changing SFU defaults.
 fn LunaCastConfig::public_stream_watermark(self : LunaCastConfig) -> Int32? {
-  if self.quic_engine == PicoQuic && self.quic_cc == Some(Bbr) {
+  let bulk_relay = self.quic_engine == MoonQuic &&
+    self.high_throughput &&
+    self.server_mode == Relay
+  if (self.quic_engine == PicoQuic || bulk_relay) && self.quic_cc == Some(Bbr) {
     Some(32 * 1024)
   } else {
     None

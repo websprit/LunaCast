@@ -215,6 +215,7 @@ export class VideoFrameOrder {
     const now = performance.now();
     let first = null, count = 0, since = now, bypass = null;
     let expires = Infinity, newer = false;
+    const successors = repair?.adaptive ? [] : null;
     for (const {ev, since: at, deadline} of this.pending) {
       if (repair?.selective && deadline > now && sameStream(ev, this.current) &&
           ev.groupId > this.current.groupId) newer = true;
@@ -223,6 +224,10 @@ export class VideoFrameOrder {
       if (!first || ev.objectId < first.objectId) first = ev;
       since = Math.min(since, at);
       expires = Math.min(expires, deadline);
+      if (successors) {
+        const distance = Number(ev.objectId - this.next);
+        if (distance <= SCHEDULED_FRAMES) successors[distance - 1] = ev;
+      }
       count++;
       if (temporal && ev.previous != null && ev.previous === this.references?.[ev.temporalId] &&
           ev.temporalId < temporal.layers - 1 && (!bypass || ev.objectId < bypass.objectId)) bypass = ev;
@@ -250,11 +255,21 @@ export class VideoFrameOrder {
     }
     if (repair && count >= 2 && !bypass) {
       if (!gap.requested) {
-        const delay = gap.retryAt ?? repair.delayMs;
+        let delay = gap.retryAt ?? repair.delayMs;
+        if (successors && !gap.retryAt && !newer) {
+          // A second hole stops this repair's immediate benefit. Only
+          // count scheduled successors from this same authenticated GOP.
+          let run = 0, displayUntil = -Infinity;
+          while (successors[run]) {
+            const pts = Number(successors[run++].schedule.presentAtUs);
+            displayUntil = Math.max(displayUntil, (pts + DISPLAY_LIMIT_US) / 1000);
+          }
+          delay = repair.gapDelay(first.track, gap.start, run, displayUntil, expires, now);
+        }
         if (age >= delay) {
           gap.requested = true;
           const retry = repair.request(first, this.next, this.lastTimestampUs,
-            repair.selective ? {age, deadline: expires, newer} : null);
+            repair.selective ? {age, deadline: expires, newer, triggerMs: delay} : null);
           if (retry > 0 && !gap.retryAt && age + retry < REPAIR_WAIT_MS) {
             gap.requested = false;
             gap.retryAt = age + retry;

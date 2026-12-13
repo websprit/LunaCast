@@ -750,7 +750,7 @@ pub async fn MoqtClient::pump_once(
 
   let sender = self.quic.sender
   let next_tx = if sender.congestion is Bbr && sender.recovery.can_send(1L) {
-    sender.paced_at(self.clock.now_us())
+    sender.send_wakeup_at(self.clock.now_us())
   } else {
     None
   }
