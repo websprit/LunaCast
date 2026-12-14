@@ -209,6 +209,10 @@ E2EE_PASS="shared-secret" "$CLI" subscribe \
 
 ---
 
+## Browser and TypeScript SDK
+
+Run `./scripts/build_web_wasm.sh` to build the browser files and stage the same runtime for `sdk/ts`. In `sdk/ts`, run `npm pack` to rebuild and package the SDK. When lifecycle scripts are disabled, run the build before `npm pack --ignore-scripts`. The archive includes `@lunacast/client`, `/timeline`, `/e2ee` and the `@lunacast/client/lunacast_wasm.wasm` asset. Serve that asset beside the page or pass its URL or bytes as `wasmUrl` to `LunaCastSession`.
+
 ## Verification & Toolchain
 
 LunaCast targets **MoonBit `v1.0.0-rc1` or later** (`moon` CLI) on Linux (`x86_64` / `arm64`) and macOS (`Apple Silicon`). Install `moon` via the [MoonBit Download Guide](https://www.moonbitlang.com/download/).

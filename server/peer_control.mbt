@@ -589,12 +589,15 @@ fn ActivePeerConn::dispatch_moqt_events(
                   )
                   break
                 }
-                let upstream_auth_ok = if is_system_reserved_namespace(
+                let denied = (
+                  @wire.req_err_unauthorized, b"upstream publisher not authorized for track",
+                )
+                let upstream_error = if is_system_reserved_namespace(
                     pull.track.track_ns,
                   ) {
-                  false
+                  Some(denied)
                 } else if self.is_mesh || !self.auth.is_enabled() {
-                  true
+                  None
                 } else {
                   let up_dec = self.auth.authorize(
                     PublishTrack,
@@ -605,20 +608,26 @@ fn ActivePeerConn::dispatch_moqt_events(
                     track_name=pull.track.name,
                   )
                   match up_dec {
-                    Allowed(c) => {
-                      record_grant_in_list(self.stream_grants, stream_id, c)
-                      true
-                    }
-                    OpenMode => true
-                    _ => false
+                    Allowed(c) =>
+                      if record_grant_in_list(self.stream_grants, stream_id, c) {
+                        None
+                      } else {
+                        Some(
+                          (
+                            @wire.req_err_excessive_load, b"request stream limit reached",
+                          ),
+                        )
+                      }
+                    OpenMode => None
+                    _ => Some(denied)
                   }
                 }
-                if !upstream_auth_ok {
+                if upstream_error is Some((code, reason)) {
                   ignore(self.moqt.cancel_request(stream_id))
                   fail_upstream_pull(
                     pull,
-                    @wire.req_err_unauthorized,
-                    b"upstream publisher not authorized for track",
+                    code,
+                    reason,
                     relay,
                     now_us,
                     find_conn_by_peer,
@@ -911,6 +920,7 @@ fn ActivePeerConn::dispatch_moqt_events(
         }
       }
       @session.SubgroupFinished(
+        stream_id~,
         track_alias~,
         group_id~,
         subgroup_id~,
@@ -923,18 +933,26 @@ fn ActivePeerConn::dispatch_moqt_events(
           group_id,
           end_of_group,
           subgroup_id~,
+          stream_id~,
           now_ms~,
         )
         if self.moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
           on_subgroup_finished(tr_name, group_id, subgroup_id, end_of_group)
         }
       }
-      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, code~, ..) => {
+      @session.SubgroupReset(
+        stream_id~,
+        track_alias~,
+        group_id~,
+        subgroup_id~,
+        code~,
+      ) => {
         relay.on_upstream_stream_reset(
           self.peer_id,
           track_alias,
           group_id,
           subgroup_id,
+          stream_id~,
           code~,
         )
         if self.moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
@@ -942,57 +960,6 @@ fn ActivePeerConn::dispatch_moqt_events(
         }
       }
       _ => ()
-    }
-  }
-}
-
-///|
-/// Defer `sess.release(sid)` briefly (and until send buffer drains) so late in-flight
-/// peer `MAX_STREAM_DATA` / `STOP_SENDING` frames on just-closed bidi/uni streams do not
-/// trigger `STREAM_STATE_ERROR ("a frame for a stream that does not exist")` in `moonquic`,
-/// while keeping held slots strictly below `QuicServerConfig::default().streams_uni` (`32`)
-/// so per-frame unidirectional media publishers never stall on `MAX_STREAMS_UNI` credit!
-fn ActivePeerConn::queue_release(
-  self : ActivePeerConn,
-  sess : @driver.QuicPeer,
-  sid : UInt64,
-  now_us : Int64,
-) -> Unit {
-  let is_client_uni = (sid & 0x3UL) == 0x2UL
-  let hold_us = if is_client_uni { 150_000L } else { 1_000_000L }
-  self.pending_releases.push((sid, now_us + hold_us))
-  if self.pending_releases.length() > 12 {
-    let mut k = 0
-    while k < self.pending_releases.length() &&
-          self.pending_releases.length() > 12 {
-      let (old_sid, _) = self.pending_releases[k]
-      if sess.buffered(old_sid) == 0 {
-        ignore(self.pending_releases.remove(k))
-        sess.release(old_sid)
-      } else {
-        k += 1
-      }
-    }
-  }
-}
-
-///|
-fn ActivePeerConn::flush_deferred_releases(
-  self : ActivePeerConn,
-  sess : @driver.QuicPeer,
-  now_us : Int64,
-) -> Unit {
-  if self.pending_releases.is_empty() {
-    return
-  }
-  let mut i = 0
-  while i < self.pending_releases.length() {
-    let (sid, due_us) = self.pending_releases[i]
-    if now_us >= due_us && sess.buffered(sid) == 0 {
-      sess.release(sid)
-      ignore(self.pending_releases.remove(i))
-    } else {
-      i += 1
     }
   }
 }

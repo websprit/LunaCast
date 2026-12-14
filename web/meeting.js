@@ -1124,6 +1124,20 @@ function enqueueCatalogReconcile(activeSess, tracks) {
   })();
 }
 
+function scheduleTrackRetry(activeSess, trackKey) {
+  const attempts = subRetryCounts.get(trackKey) || 0;
+  if (attempts >= 3 || activeSess !== session || !latestCatalogTracks.length) return;
+  subRetryCounts.set(trackKey, attempts + 1);
+  if (subRetryTimer) return;
+  const epoch = sessionEpoch;
+  subRetryTimer = setTimeout(() => {
+    subRetryTimer = null;
+    if (activeSess === session && epoch === sessionEpoch && latestCatalogTracks.length) {
+      enqueueCatalogReconcile(activeSess, latestCatalogTracks);
+    }
+  }, 600);
+}
+
 async function reconcileCatalogTracks(activeSess, tracks) {
   if (activeSess !== session) return;
   const desired = new Map();
@@ -1311,14 +1325,18 @@ async function reconcileCatalogTracks(activeSess, tracks) {
           });
       if (activeSess !== session) return;
       if (activeSubs.get(subKey) === entry) {
+        if (sid == null || !activeSess.streamIdToTrack.has(sid)) {
+          throw new Error("Request closed before subscription completed");
+        }
         entry.streamId = sid;
-        subRetryCounts.delete(d.trackKey);
+        if (activeSess.streamIdToAlias.has(sid)) subRetryCounts.delete(d.trackKey);
       } else if (sid !== null && sid !== undefined) {
         activeSess.unsubscribeTrack(sid).catch(() => {});
       }
     } catch (e) {
       if (activeSubs.get(subKey) === entry) {
         activeSubs.delete(subKey);
+        scheduleTrackRetry(activeSess, d.trackKey);
       }
       if (activeSess !== session) return;
       log(`Subscribe ${d.uid}/${d.name} failed: ${e.message}`);
@@ -2684,6 +2702,10 @@ async function joinMeeting(overrides = {}) {
         if (session !== newSess) return;
         if (ev.type === "Connected") {
           log("MOQT draft-23 handshake established");
+        } else if (ev.type === "SubscribeAccepted") {
+          for (const sub of activeSubs.values()) {
+            if (sub.streamId === ev.streamId) subRetryCounts.delete(sub.trackKey);
+          }
         } else if (ev.type === "PublishAccepted" && (newSess.cameraFec || newSess.keyFec)) {
           const pub = localPublishedStreams.find(p => p.streamId === ev.streamId);
           if (pub) newSess.cameraFec?.accepted(pub.kind);
@@ -2825,26 +2847,10 @@ async function joinMeeting(overrides = {}) {
               }
             }
             if (!matchedLocalPub) {
-              let shouldRetrySub = false;
-              for (const [subKey, sub] of Array.from(activeSubs.entries())) {
-                if (sub.streamId === ev.streamId) {
-                  activeSubs.delete(subKey);
-                  if (!isNonRetryableMoqtError(ev.code)) {
-                    const prevTries = subRetryCounts.get(sub.trackKey) || 0;
-                    if (prevTries < 3) {
-                      subRetryCounts.set(sub.trackKey, prevTries + 1);
-                      shouldRetrySub = true;
-                    }
-                  }
-                }
-              }
-              if (shouldRetrySub && latestCatalogTracks.length > 0 && !subRetryTimer) {
-                subRetryTimer = setTimeout(() => {
-                  subRetryTimer = null;
-                  if (session === newSess && sessionEpoch === myEpoch && latestCatalogTracks.length > 0) {
-                    enqueueCatalogReconcile(newSess, latestCatalogTracks);
-                  }
-                }, 600);
+              for (const [subKey, sub] of activeSubs) {
+                if (sub.streamId !== ev.streamId) continue;
+                activeSubs.delete(subKey);
+                if (!isNonRetryableMoqtError(ev.code)) scheduleTrackRetry(newSess, sub.trackKey);
               }
             }
           }

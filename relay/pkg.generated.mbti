@@ -269,13 +269,13 @@ pub fn RelayEngine::list_announced_namespaces(Self, prefix? : @wire.TrackNamespa
 pub fn RelayEngine::list_published_tracks_in_namespace(Self, @wire.TrackNamespace) -> Array[@wire.FullTrackName]
 pub fn RelayEngine::new(config? : RelayConfig) -> Self
 pub fn RelayEngine::on_fast_object(Self, FastObjectRef, UInt64) -> Int32
-pub fn RelayEngine::on_object_chunk(Self, PeerId, @wire.ObjectChunk, UInt64, on_ingested? : (@wire.FullTrackName, FastObjectRef) -> Unit) -> Int32
+pub fn RelayEngine::on_object_chunk(Self, PeerId, @wire.ObjectChunk, UInt64, stream_id? : UInt64, on_ingested? : (@wire.FullTrackName, FastObjectRef) -> Unit) -> Int32
 pub fn RelayEngine::on_peer_stream_acked(Self, PeerId, UInt64, Int32) -> Unit
 pub fn RelayEngine::on_peer_stream_evicted(Self, PeerId, UInt64) -> Unit
-pub fn RelayEngine::on_subgroup_finished(Self, PeerId, UInt64, UInt64, Bool, subgroup_id? : UInt64, now_ms? : UInt64) -> Unit
-pub fn RelayEngine::on_subgroup_header(Self, PeerId, @wire.SubgroupHeader) -> Unit
+pub fn RelayEngine::on_subgroup_finished(Self, PeerId, UInt64, UInt64, Bool, subgroup_id? : UInt64, stream_id? : UInt64, now_ms? : UInt64) -> Unit
+pub fn RelayEngine::on_subgroup_header(Self, PeerId, @wire.SubgroupHeader, stream_id? : UInt64) -> Unit
 pub fn RelayEngine::on_upstream_publish_state_notify(Self, @wire.FullTrackName, Array[@wire.MessageParam], (DownstreamControl) -> Unit) -> Unit
-pub fn RelayEngine::on_upstream_stream_reset(Self, PeerId, UInt64, UInt64, UInt64, code? : UInt64) -> Unit
+pub fn RelayEngine::on_upstream_stream_reset(Self, PeerId, UInt64, UInt64, UInt64, stream_id? : UInt64, code? : UInt64) -> Unit
 pub fn RelayEngine::peer_delivery_revision(Self, PeerId) -> UInt64
 pub fn RelayEngine::peer_stats(Self, PeerId) -> PacerStats?
 pub fn RelayEngine::peer_stream_info(Self, PeerId, UInt64) -> PeerStreamInfo

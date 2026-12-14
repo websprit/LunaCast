@@ -195,6 +195,101 @@ async function subscriber(t, mode = "wt") {
   return {session, peer, sid};
 }
 
+test("initial WT open failure retires the local request and allows the next catalog", async t => {
+  const {session, peer, connect, written, events} = fixture(t, "wt");
+  const setup = await written;
+  peer.send(setup);
+  await connect;
+  const ns = ["live", "obs"];
+  t.mock.method(session.wt, "createBidirectionalStream", async () => {
+    throw new Error("no stream credit");
+  }, {times: 1});
+  await assert.rejects(session.subscribeTrack(ns, "catalog"), /no stream credit/);
+  assert.equal(session.streamIdToTrack.size, 0);
+  assert.equal(session.catalogStreamIds.size, 0);
+  assert.equal(session.wtBidiWriters.size, 0);
+  const sid = await session.subscribeTrack(ns, "catalog");
+  assert.equal(peer.subscriptions, 1);
+  session.client.onBidiData(sid, Uint8Array.of(4, 2, 7, 0));
+  session.drainEvents();
+  assert.equal(events.at(-1), "SubscribeAccepted");
+  assert.equal(session.streamIdToAlias.get(sid), 7n);
+  assert.equal(session.catalogStreamIds.has(sid), true);
+  assert.equal(session.mediaTrackAliases.has(7n), false);
+});
+
+test("ordinary catalogs reach Wasm and both receive paths expose decoder configuration", async t => {
+  const {session, peer, connect, written} = fixture(t, "wt");
+  const setup = await written;
+  peer.send(setup);
+  await connect;
+  const received = [];
+  session.onEvent = ev => received.push(ev);
+  const ns = ["live", "obs"];
+  const catalog = await session.subscribeTrack(ns, "catalog");
+  session.client.onBidiData(catalog, Uint8Array.of(4, 2, 7, 0));
+  session.drainEvents();
+  const track = {name: "audio", namespace: "live/obs", packaging: "loc", isLive: true,
+    role: "audio", codec: "opus", samplerate: 48000, channelConfig: "2", bitrate: 48000};
+  const body = new TextEncoder().encode(JSON.stringify({version: "draft-02", tracks: [track]}));
+  session._handleUniChunk(7n, Uint8Array.of(0x58, 7, 1, 128, 0,
+    0x80 | (body.length >> 8), body.length & 255, ...body), true);
+  assert.equal(received.at(-1).type, "CatalogUpdated");
+  assert.equal(received.at(-1).tracks[0].codec, "opus");
+  const audio = await session.subscribeTrack(ns, "audio");
+  session.client.onBidiData(audio, Uint8Array.of(4, 2, 8, 0));
+  session.drainEvents();
+  assert.equal(session.mediaTrackAliases.has(8n), true);
+  const frame = group => Uint8Array.of(0x59, 8, group, 128, 0,
+    4, 0x0f, 2, 0x11, 0x90, 2, 42, 43);
+  session._handleUniChunk(11n, frame(1), true);
+  session.client.onUniData(15n, frame(2), true, 123n);
+  session.drainEvents();
+  const frames = received.filter(ev => ev.type === "MediaFrame");
+  assert.deepEqual(frames.map(ev => ev.groupId), [1n, 2n]);
+  for (const ev of frames) {
+    assert.deepEqual(ev.audioConfig, Uint8Array.of(0x11, 0x90));
+    assert.deepEqual(ev.payload, Uint8Array.of(42, 43));
+  }
+});
+
+test("a failed initial write releases both WT directions for publish and subscribe", async t => {
+  const {session, peer, connect, written} = fixture(t, "wt");
+  const setup = await written;
+  peer.send(setup);
+  await connect;
+  const ns = ["room", "demo", "alice"];
+  t.mock.method(session.wt, "createBidirectionalStream", async () => ({
+    readable: new ReadableStream(),
+    writable: new WritableStream({write() { throw new Error("write failed"); }}),
+  }), {times: 2});
+  await assert.rejects(session.publishTrack(ns, "video", 7n), /write failed/);
+  await assert.rejects(session.subscribeEventTimeline(ns, "chat"), /write failed/);
+  assert.equal(session.wtBidiReaders.size, 0);
+  assert.equal(session.wtBidiWriters.size, 0);
+  assert.equal(session.streamIdToTrack.size, 0);
+  assert.equal(session.catalogStreamIds.size, 0);
+  const sid = await session.publishTrack(ns, "video", 7n);
+  assert.equal(peer.subscriptions, 1);
+  assert.equal(session.wtBidiWriters.has(sid), true);
+});
+
+test("WS refuses a local short write while a peer REQUEST_ERROR remains an event", async t => {
+  const {session, peer, connect, written, events} = fixture(t, "ws");
+  const setup = await written;
+  peer.send(setup);
+  await connect;
+  t.mock.method(session.qmux, "sendStreamData", () => false, {times: 1});
+  await assert.rejects(session.subscribeRoomCatalog("demo"), /not written/);
+  assert.equal(session.catalogStreamIds.size, 0);
+  const sid = await session.subscribeTrack(["room", "demo", "bob"], "video");
+  session.client.onBidiData(sid, Uint8Array.of(5, 3, 0, 0, 0), true);
+  session.drainEvents();
+  assert.equal(events.at(-1), "RequestRejected");
+  assert.equal(session.streamIdToTrack.has(sid), false);
+  assert.equal(session.streamIdToAlias.has(sid), false);
+});
+
 test("WebTransport control streams take priority over audio and video", async t => {
   const {peer} = await subscriber(t);
   assert.equal(peer.setupOrder, 200);

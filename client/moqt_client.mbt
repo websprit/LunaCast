@@ -123,9 +123,11 @@ pub struct MoqtClient {
   priv mut last_track_props : Array[@wire.KeyValuePair]
   priv mut pub_done_count : Int32
   priv mut fetch_finished_count : Int32
-  priv mut fetch_responder : ((@wire.FullTrackName, UInt64) -> Array[
-    (UInt64, UInt64, Bytes),
-  ])?
+  priv mut fetch_responder : ((
+    @wire.FullTrackName,
+    UInt64,
+    Array[@wire.MessageParam],
+  ) -> Array[FetchObject])?
   priv ns_announced : Array[@wire.TrackNamespace]
   priv ns_done : Array[@wire.TrackNamespace]
   priv mut goaway_uri : String?
@@ -408,7 +410,15 @@ pub fn MoqtClient::set_fetch_responder(
   self : MoqtClient,
   f : (@wire.FullTrackName, UInt64) -> Array[(UInt64, UInt64, Bytes)],
 ) -> Unit {
-  self.fetch_responder = Some(f)
+  self.set_fetch_object_responder((track, request_id, _) => {
+    f(track, request_id).map(o => {
+      group_id: o.0,
+      subgroup_id: 0UL,
+      object_id: o.1,
+      properties: b"",
+      payload: o.2,
+    })
+  })
 }
 
 ///|
@@ -550,6 +560,7 @@ pub fn MoqtClient::send_fetch(
   params : Array[@wire.MessageParam],
 ) -> UInt64? {
   guard self.alloc_bidi_sid() is Some(bsid) else { return None }
+  self.last_req_error = None
   let req_id = self.moqt.next_request_id()
   let ok = self.moqt.send_request(
     bsid,
@@ -671,11 +682,12 @@ pub fn MoqtClient::send_subgroup_object(
   object_id : UInt64,
   props : BytesView,
   payload : BytesView,
+  subgroup_id~ : UInt64 = object_id,
 ) -> Unit {
   let sid = self.quic.open_uni()
   let hdr : @wire.SubgroupHeader = {
     has_properties: props.length() > 0,
-    subgroup_id_mode: if object_id == 0UL {
+    subgroup_id_mode: if subgroup_id == 0UL {
       @wire.Zero
     } else {
       @wire.Explicit
@@ -685,7 +697,7 @@ pub fn MoqtClient::send_subgroup_object(
     first_object: true,
     track_alias,
     group_id,
-    subgroup_id: object_id,
+    subgroup_id,
     priority: b'\x80',
   }
   let buf = Buffer(capacity=32 + props.length() + payload.length())
@@ -815,42 +827,23 @@ pub async fn MoqtClient::pump_once(
         }
       }
       @session.RequestReceived(stream_id~, msg~) =>
-        if msg is @wire.ControlMsg::Fetch(request_id~, track~, ..) &&
+        if msg is @wire.ControlMsg::Fetch(request_id~, track~, params~) &&
           self.fetch_responder is Some(resp_fn) {
-          let objs = resp_fn(track, request_id)
-          if objs.is_empty() {
-            ignore(
-              self.moqt.respond_error(
-                stream_id,
-                @wire.req_err_invalid_range,
-                reason=b"no upstream objects",
-              ),
-            )
-          } else {
-            ignore(self.moqt.respond_ok(stream_id, fin=true))
-            let usid = self.quic.open_uni()
-            let fbuf = Buffer(capacity=256)
-            @wire.encode_fetch_header(fbuf, request_id)
-            let fw = @wire.FetchWriter::new()
-            for item in objs {
-              let (g, o, pay) = item
-              ignore(
-                Some(
-                  fw.write_object(
-                    fbuf,
-                    g,
-                    Some(0UL),
-                    o,
-                    b'\x80',
-                    b""[:],
-                    pay[:],
-                  ),
-                ) catch {
-                  _ => None
-                },
-              )
+          let rows = resp_fn(track, request_id, params)
+          let data = encode_fetch_response(request_id, params, rows) catch {
+            e => {
+              let code = if e.code() == @wire.req_err_invalid_filter ||
+                e.code() == @wire.req_err_invalid_range {
+                e.code()
+              } else {
+                @wire.req_err_internal_error
+              }
+              ignore(self.moqt.respond_error(stream_id, code))
+              continue
             }
-            self.quic.write(usid, fbuf.to_bytes(), fin=true)
+          }
+          if self.moqt.respond_ok(stream_id, fin=true) {
+            self.quic.write(self.quic.open_uni(), data, fin=true)
           }
         }
       @session.ResponseReceived(stream_id~, msg~) => {

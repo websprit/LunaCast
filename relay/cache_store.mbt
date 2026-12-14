@@ -60,6 +60,7 @@ priv struct StreamingCacheSlot {
 priv struct GroupBucket {
   group_id : UInt64
   objects : Array[CachedObject]
+  mut newest_arrival_ms : UInt64
   mut total_bytes : Int64
   mut has_keyframe : Bool
   mut complete : Bool
@@ -73,6 +74,7 @@ fn GroupBucket::new(group_id : UInt64) -> GroupBucket {
   {
     group_id,
     objects: [],
+    newest_arrival_ms: 0UL,
     total_bytes: 0L,
     has_keyframe: false,
     complete: false,
@@ -493,12 +495,8 @@ pub fn TrackCache::purge_expired_groups(
   let mut purged = 0
   while !self.groups.is_empty() {
     let front = self.groups.get(0)
-    let all_exp = if front.objects.is_empty() {
-      true
-    } else {
-      let newest = front.objects[front.objects.length() - 1]
-      self.is_object_expired(newest.arrival_ms, now_ms)
-    }
+    let all_exp = front.objects.is_empty() ||
+      self.is_object_expired(front.newest_arrival_ms, now_ms)
     if all_exp {
       if !self.evict_oldest_group() {
         break
@@ -526,6 +524,23 @@ pub fn TrackCache::has_evicted_in_range(
   }
   let req_start = if range.has_start { range.start_group } else { 0UL }
   req_start <= self.max_evicted_group
+}
+
+///|
+/// A replay may start in the middle of a recording. Earlier groups that
+/// never reached this cache can still be fetched from its publisher.
+fn TrackCache::starts_before_window(
+  self : TrackCache,
+  range : ResolvedRange,
+  now_ms : UInt64,
+) -> Bool {
+  if self.mode != Windowed || !range.has_start || self.groups.is_empty() {
+    return false
+  }
+  let first = self.groups.get(0)
+  range.start_group < first.group_id &&
+  !self.has_evicted_in_range(range) &&
+  !self.is_object_expired(first.newest_arrival_ms, now_ms)
 }
 
 ///|
@@ -731,40 +746,90 @@ pub fn TrackCache::is_group_complete(
 }
 
 ///|
-fn TrackCache::find_or_insert_group(
-  self : TrackCache,
-  group_id : UInt64,
-) -> GroupBucket {
-  let n = self.groups.length()
+fn GroupRing::lower_bound(self : GroupRing, group_id : UInt64) -> Int32 {
+  let n = self.length()
   if n == 0 {
-    let g = GroupBucket::new(group_id)
-    ignore(self.groups.push_back(g))
-    return g
+    return 0
   }
-  let last = self.groups.get(n - 1)
-  if last.group_id == group_id {
-    return last
+  let last = self.get(n - 1).group_id
+  if last == group_id {
+    return n - 1
   }
-  if group_id > last.group_id {
-    let g = GroupBucket::new(group_id)
-    ignore(self.groups.push_back(g))
-    return g
+  if last < group_id {
+    return n
   }
   let mut lo = 0
-  let mut hi = n
+  let mut hi = n - 1
   while lo < hi {
     let mid = lo + ((hi - lo) >> 1)
-    if self.groups.get(mid).group_id < group_id {
+    if self.get(mid).group_id < group_id {
       lo = mid + 1
     } else {
       hi = mid
     }
   }
-  if lo < n && self.groups.get(lo).group_id == group_id {
-    return self.groups.get(lo)
+  lo
+}
+
+///|
+/// Check the object before reserving any bytes. Even a failed reservation
+/// can evict an unrelated track from the shared LRU. Return -1 to reject.
+fn TrackCache::insertion_slot(
+  self : TrackCache,
+  gid : UInt64,
+  oid : UInt64,
+) -> Int32 {
+  let gi = self.groups.lower_bound(gid)
+  if gi == self.groups.length() {
+    return 0
+  }
+  let bucket = self.groups.get(gi)
+  if bucket.group_id != gid {
+    return 0
+  }
+  let objects = bucket.objects
+  let n = objects.length()
+  if n >= self.max_objects_per_group {
+    self.budget.oversize_skipped += 1UL
+    return -1
+  }
+  if n == 0 || objects[n - 1].object_id < oid {
+    return n
+  }
+  let mut lo = 0
+  let mut hi = n - 1
+  while lo < hi {
+    let mid = lo + ((hi - lo) >> 1)
+    if objects[mid].object_id < oid {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if objects[lo].object_id == oid {
+    -1
+  } else {
+    lo
+  }
+}
+
+///|
+fn TrackCache::find_or_insert_group(
+  self : TrackCache,
+  group_id : UInt64,
+) -> GroupBucket {
+  let idx = self.groups.lower_bound(group_id)
+  if idx == self.groups.length() {
+    let g = GroupBucket::new(group_id)
+    ignore(self.groups.push_back(g))
+    return g
+  }
+  let existing = self.groups.get(idx)
+  if existing.group_id == group_id {
+    return existing
   }
   let g = GroupBucket::new(group_id)
-  self.groups.insert_at(lo, g)
+  self.groups.insert_at(idx, g)
   g
 }
 
@@ -823,41 +888,16 @@ fn TrackCache::commit_object(
   self : TrackCache,
   entry : CachedObject,
   already_accounted : Int64,
-) -> Bool {
+  insert_at : Int32,
+) -> Unit {
   let extra = entry.accounted_bytes - already_accounted
-  if extra > 0L && !self.reserve_room(entry.group_id, extra) {
-    return false
-  }
   let bucket = self.find_or_insert_group(entry.group_id)
-  if bucket.objects.length() >= self.max_objects_per_group {
-    self.budget.oversize_skipped += 1UL
-    return false
+  // Reservation may have removed the entire old bucket, never individual
+  // objects from it. A recreated bucket starts at index zero.
+  if entry.arrival_ms > bucket.newest_arrival_ms {
+    bucket.newest_arrival_ms = entry.arrival_ms
   }
-  let m = bucket.objects.length()
-  let mut insert_at = m
-  if m > 0 {
-    let last_oid = bucket.objects[m - 1].object_id
-    if entry.object_id == last_oid {
-      return false
-    }
-    if entry.object_id < last_oid {
-      let mut lo = 0
-      let mut hi = m
-      while lo < hi {
-        let mid = lo + ((hi - lo) >> 1)
-        if bucket.objects[mid].object_id < entry.object_id {
-          lo = mid + 1
-        } else {
-          hi = mid
-        }
-      }
-      if lo < m && bucket.objects[lo].object_id == entry.object_id {
-        return false
-      }
-      insert_at = lo
-    }
-  }
-  if insert_at == m {
+  if bucket.objects.is_empty() || insert_at == bucket.objects.length() {
     bucket.objects.push(entry)
   } else {
     bucket.objects.insert(insert_at, entry)
@@ -877,5 +917,4 @@ fn TrackCache::commit_object(
   self.bytes_used += extra
   self.budget.total_bytes += extra
   self.sync_lru_membership()
-  true
 }

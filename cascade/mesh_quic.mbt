@@ -462,11 +462,17 @@ pub fn MeshQuicClient::step(
             fin,
             ch => {
               ignore(
-                relay.on_object_chunk(mesh_pub_peer, ch, media_ms, on_ingested~),
+                relay.on_object_chunk(
+                  mesh_pub_peer,
+                  ch,
+                  media_ms,
+                  stream_id=sid,
+                  on_ingested~,
+                ),
               )
             },
             on_subgroup_header=hdr => {
-              relay.on_subgroup_header(mesh_pub_peer, hdr)
+              relay.on_subgroup_header(mesh_pub_peer, hdr, stream_id=sid)
             },
           )
         } else {
@@ -635,6 +641,7 @@ pub fn MeshQuicClient::step(
         }
       }
       @session.SubgroupFinished(
+        stream_id~,
         track_alias~,
         group_id~,
         subgroup_id~,
@@ -647,12 +654,28 @@ pub fn MeshQuicClient::step(
           group_id,
           end_of_group,
           subgroup_id~,
+          stream_id~,
           now_ms=media_ms,
         )
         if self.moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
           on_subgroup_finished(tr_name, group_id, subgroup_id, end_of_group)
         }
       }
+      @session.SubgroupReset(
+        stream_id~,
+        track_alias~,
+        group_id~,
+        subgroup_id~,
+        code~,
+      ) =>
+        relay.on_upstream_stream_reset(
+          mesh_pub_peer,
+          track_alias,
+          group_id,
+          subgroup_id,
+          stream_id~,
+          code~,
+        )
       _ => ()
     }
   }

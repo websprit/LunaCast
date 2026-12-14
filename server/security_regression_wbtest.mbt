@@ -224,32 +224,26 @@ test "Security P0: per-stream StreamAuthGrant prevents single-slot last_claims o
     exp_sec: Some(9999L),
   }
 
-  // Stream 0 authorized as `alice`, then stream 4 overwrites `last_claims` with `decoy`.
-  record_grant_in_list(grants, 0UL, alice_claims)
-  record_grant_in_list(grants, 4UL, decoy_claims)
-  let last_claims : AuthClaims? = Some(decoy_claims)
+  // Stream 0 is authorized as `alice`, then stream 4 as `decoy`.
+  assert_true(record_grant_in_list(grants, 0UL, alice_claims))
+  assert_true(record_grant_in_list(grants, 4UL, decoy_claims))
+  assert_eq(latest_grant_claims(grants).unwrap().subject, "decoy")
 
   // `/kick alice` (revoke_below_gen = 2) MUST still match stream 0 despite `last_claims == decoy`!
-  assert_true(list_matches_revoked_subject(grants, last_claims, "alice", 2L))
-  assert_eq(list_max_gen_for_subject(grants, last_claims, "alice"), 1L)
+  assert_true(list_matches_revoked_subject(grants, "alice", 2L))
+  assert_eq(list_max_gen_for_subject(grants, "alice"), 1L)
 
   // Expiry sweep at `now_sec = 1050` MUST detect expired stream 0 (`exp=1000`, default leeway=5).
-  assert_true(
-    list_has_expired_or_revoked_grant(grants, last_claims, auth, 1050L),
-  )
+  assert_true(list_has_expired_or_revoked_grant(grants, auth, 1050L))
 
   // Revoking `jti-alice-1` MUST trigger immediate match even before `exp`.
   auth.revoke_jti("jti-alice-1")
-  assert_true(
-    list_has_expired_or_revoked_grant(grants, last_claims, auth, 500L),
-  )
+  assert_true(list_has_expired_or_revoked_grant(grants, auth, 500L))
 
   // Once stream 0 closes and is removed, only `decoy` remains healthy at t=500.
   remove_grant_from_list(grants, 0UL)
-  assert_false(list_matches_revoked_subject(grants, last_claims, "alice", 2L))
-  assert_false(
-    list_has_expired_or_revoked_grant(grants, last_claims, auth, 500L),
-  )
+  assert_false(list_matches_revoked_subject(grants, "alice", 2L))
+  assert_false(list_has_expired_or_revoked_grant(grants, auth, 500L))
 }
 
 ///|
@@ -568,18 +562,12 @@ test "Security P1: room-scoped kick revocation isolates same-named uid across ro
     jti: "jti-b-1",
     root: "room/room_b",
   }
-  record_grant_in_list(grants_a, 0UL, claims_a)
-  record_grant_in_list(grants_b, 0UL, claims_b)
-  assert_true(list_matches_revoked_subject(grants_a, Some(claims_a), rev_a, 2L))
-  assert_false(
-    list_matches_revoked_subject(grants_b, Some(claims_b), rev_a, 2L),
-  )
-  assert_true(
-    list_has_expired_or_revoked_grant(grants_a, Some(claims_a), auth, now_sec),
-  )
-  assert_false(
-    list_has_expired_or_revoked_grant(grants_b, Some(claims_b), auth, now_sec),
-  )
+  assert_true(record_grant_in_list(grants_a, 0UL, claims_a))
+  assert_true(record_grant_in_list(grants_b, 0UL, claims_b))
+  assert_true(list_matches_revoked_subject(grants_a, rev_a, 2L))
+  assert_false(list_matches_revoked_subject(grants_b, rev_a, 2L))
+  assert_true(list_has_expired_or_revoked_grant(grants_a, auth, now_sec))
+  assert_false(list_has_expired_or_revoked_grant(grants_b, auth, now_sec))
   // Canonical catalog root `lunacast/v1/room/room_b` MUST NOT be disconnected by a `room_a` kick,
   // while `lunacast/v1/room/room_a` and broad `room` roots MUST match, and unrelated `live/ch1` MUST NOT.
   let grants_cat_a : Array[StreamAuthGrant] = []
@@ -606,63 +594,22 @@ test "Security P1: room-scoped kick revocation isolates same-named uid across ro
     jti: "jti-live-1",
     root: "live/ch1",
   }
-  record_grant_in_list(grants_cat_a, 0UL, claims_cat_a)
-  record_grant_in_list(grants_cat_b, 0UL, claims_cat_b)
-  record_grant_in_list(grants_broad, 0UL, claims_broad)
-  record_grant_in_list(grants_non_room, 0UL, claims_non_room)
-  assert_true(
-    list_matches_revoked_subject(grants_cat_a, Some(claims_cat_a), rev_a, 2L),
-  )
+  assert_true(record_grant_in_list(grants_cat_a, 0UL, claims_cat_a))
+  assert_true(record_grant_in_list(grants_cat_b, 0UL, claims_cat_b))
+  assert_true(record_grant_in_list(grants_broad, 0UL, claims_broad))
+  assert_true(record_grant_in_list(grants_non_room, 0UL, claims_non_room))
+  assert_true(list_matches_revoked_subject(grants_cat_a, rev_a, 2L))
+  assert_false(list_matches_revoked_subject(grants_cat_b, rev_a, 2L))
+  assert_true(list_matches_revoked_subject(grants_broad, rev_a, 2L))
+  assert_false(list_matches_revoked_subject(grants_non_room, rev_a, 2L))
+  assert_true(list_has_expired_or_revoked_grant(grants_cat_a, auth, now_sec))
+  assert_false(list_has_expired_or_revoked_grant(grants_cat_b, auth, now_sec))
   assert_false(
-    list_matches_revoked_subject(grants_cat_b, Some(claims_cat_b), rev_a, 2L),
-  )
-  assert_true(
-    list_matches_revoked_subject(grants_broad, Some(claims_broad), rev_a, 2L),
-  )
-  assert_false(
-    list_matches_revoked_subject(
-      grants_non_room,
-      Some(claims_non_room),
-      rev_a,
-      2L,
-    ),
-  )
-  assert_true(
-    list_has_expired_or_revoked_grant(
-      grants_cat_a,
-      Some(claims_cat_a),
-      auth,
-      now_sec,
-    ),
-  )
-  assert_false(
-    list_has_expired_or_revoked_grant(
-      grants_cat_b,
-      Some(claims_cat_b),
-      auth,
-      now_sec,
-    ),
-  )
-  assert_false(
-    list_has_expired_or_revoked_grant(
-      grants_non_room,
-      Some(claims_non_room),
-      auth,
-      now_sec,
-    ),
+    list_has_expired_or_revoked_grant(grants_non_room, auth, now_sec),
   )
   // Legacy global bare-subject revocation still matches both rooms and unrelated roots.
-  assert_true(
-    list_matches_revoked_subject(grants_b, Some(claims_b), "alice", 2L),
-  )
-  assert_true(
-    list_matches_revoked_subject(
-      grants_non_room,
-      Some(claims_non_room),
-      "alice",
-      2L,
-    ),
-  )
+  assert_true(list_matches_revoked_subject(grants_b, "alice", 2L))
+  assert_true(list_matches_revoked_subject(grants_non_room, "alice", 2L))
 }
 
 ///|

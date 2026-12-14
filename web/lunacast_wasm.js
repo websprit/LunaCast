@@ -202,6 +202,13 @@ function decodeEventsTLV(u8) {
       const payLen = readU32LE(u8, off); off += 4;
       if (off + payLen > u8.length) break;
       const payload = u8.subarray(off, off + payLen); off += payLen;
+      let audioConfig = null;
+      if (flags & 8) {
+        if (off + 4 > u8.length) break;
+        const length = readU32LE(u8, off); off += 4;
+        if (off + length > u8.length) break;
+        audioConfig = u8.subarray(off, off + length); off += length;
+      }
       const isKeyframe = (flags & 1) !== 0;
       const audioLevelDbov = (flags & 2) !== 0 ? audioDbovRaw : null;
       const schedule =
@@ -216,6 +223,7 @@ function decodeEventsTLV(u8) {
         objectId,
         isKeyframe,
         audioLevelDbov,
+        audioConfig,
         timestampUs,
         schedule,
         payload,
@@ -616,6 +624,7 @@ export class WasmLunaClient {
       track: trParsed.track,
       isKeyframe: (flags & 1) !== 0,
       audioLevelDbov: (flags & 2) !== 0 ? audioDbovRaw : null,
+      audioConfig: (flags & 8) !== 0 ? u8.subarray(trParsed.nextOff) : null,
       timestampUs,
       schedule:
         schedKind === 2

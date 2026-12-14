@@ -6,6 +6,85 @@
 /// - Runs water-filling BWE & IDR-gated `SimulcastSwitcher` for WebSocket `QMUX-v1` subscribers
 
 ///|
+/// Resolve the grant for the published track. A later subscription on the
+/// same connection can carry different capabilities.
+fn WorkerRuntime::published_track_caps(
+  self : WorkerRuntime,
+  pid : @relay.PeerId,
+  track : @wire.FullTrackName,
+) -> (@sfu.ParticipantCapabilities, Int64) {
+  let find = fn(
+    streams : Array[(UInt64, SubStreamKind)],
+    grants : Array[StreamAuthGrant],
+  ) -> AuthClaims? {
+    for (sid, kind) in streams {
+      if kind is PubTrack(t, _) && t == track {
+        for g in grants {
+          if g.stream_id == sid {
+            return Some(g.claims)
+          }
+        }
+        return None
+      }
+    }
+    self.peer_auth_claims(pid)
+  }
+  let claims = if self.peer_to_cid.get(pid) is Some(cid) &&
+    self.conns.get(cid) is Some(pc) {
+    find(pc.req_streams, pc.stream_grants)
+  } else if self.ws_peers.get(pid) is Some(wp) {
+    find(wp.req_streams, wp.stream_grants)
+  } else {
+    None
+  }
+  match claims {
+    Some(cl) =>
+      (
+        {
+          can_publish_sources: cl.can_publish_sources,
+          hidden: cl.hidden,
+          recorder: cl.recorder,
+          is_admin: cl.is_admin,
+        },
+        cl.generation,
+      )
+    None => (@sfu.ParticipantCapabilities::standard(), 1L)
+  }
+}
+
+///|
+fn room_publish_sync(
+  room_id : String,
+  uid : String,
+  tname : String,
+  caps : @sfu.ParticipantCapabilities,
+  gen : Int64,
+) -> Json {
+  {
+    "op": Json::string("pub"),
+    "room": Json::string(room_id),
+    "uid": Json::string(uid),
+    "track": Json::string(tname),
+    "gen": Json::number(gen.to_double()),
+    "sources": Json::array(caps.can_publish_sources.map(s => Json::string(s))),
+    "hidden": Json::boolean(caps.hidden),
+    "recorder": Json::boolean(caps.recorder),
+    "is_admin": Json::boolean(caps.is_admin),
+  }
+}
+
+///|
+fn recorder_join_sync(room_id : String, uid : String, gen : Int64) -> Json {
+  {
+    "op": Json::string("rec_join"),
+    "room": Json::string(room_id),
+    "uid": Json::string(uid),
+    "track": Json::string(""),
+    "gen": Json::number(gen.to_double()),
+  }
+}
+
+///|
 fn WorkerRuntime::snapshot_local_room_syncs(
   self : WorkerRuntime,
 ) -> Array[Bytes] {
@@ -25,35 +104,14 @@ fn WorkerRuntime::snapshot_local_room_syncs(
       is Some(tname) else {
       return
     }
-    let (caps, gen) : (@sfu.ParticipantCapabilities, Int64) = match
-      self.peer_auth_claims(peer_id) {
-      Some(cl) =>
-        (
-          {
-            can_publish_sources: cl.can_publish_sources,
-            hidden: cl.hidden,
-            recorder: cl.recorder,
-            is_admin: cl.is_admin,
-          },
-          cl.generation,
-        )
-      None => (@sfu.ParticipantCapabilities::standard(), 1L)
-    }
-    let src_json : Array[Json] = []
-    for s in caps.can_publish_sources {
-      src_json.push(Json::string(s))
-    }
-    let obj : Json = {
-      "op": Json::string("pub"),
-      "room": Json::string(room_id),
-      "uid": Json::string(uid),
-      "track": Json::string(tname),
-      "gen": Json::number(gen.to_double()),
-      "sources": Json::array(src_json),
-      "hidden": Json::boolean(caps.hidden),
-      "recorder": Json::boolean(caps.recorder),
-      "is_admin": Json::boolean(caps.is_admin),
-    }
+    let (caps, gen) = self.published_track_caps(peer_id, tr)
+    let obj = room_publish_sync(room_id, uid, tname, caps, gen)
+    out.push(@cluster.string_to_utf8_bytes(obj.stringify()))
+  }
+  // Include subscription-only recorders even if the owner reconnects
+  // before the next controller tick.
+  for (pid, room, subject), gen in self.live_recorders() {
+    let obj = recorder_join_sync(room, self.recorder_uid(pid, subject), gen)
     out.push(@cluster.string_to_utf8_bytes(obj.stringify()))
   }
   for _, pc in self.conns {
@@ -334,25 +392,60 @@ fn extract_recorder_room_id(root : String) -> String? {
 }
 
 ///|
-/// Synchronize compliance `recorder: true` JWT sessions into `RoomManager::has_active_recorder`
-/// across both standalone and multi-worker eBPF topologies.
+/// Multiple subscriptions under one grant count as one recorder. Unrelated
+/// requests can use other grants on the same connection, including another room.
+fn WorkerRuntime::live_recorders(
+  self : WorkerRuntime,
+) -> Map[(@relay.PeerId, String, String), Int64] {
+  let live : Map[(@relay.PeerId, String, String), Int64] = Map([])
+  let collect = fn(pid : @relay.PeerId, grants : Array[StreamAuthGrant]) {
+    for g in grants {
+      let cl = g.claims
+      guard cl.recorder && extract_recorder_room_id(cl.root) is Some(room) else {
+        continue
+      }
+      let key = (pid, room, cl.subject)
+      if live.get(key) is Some(gen) && gen >= cl.generation {
+        continue
+      }
+      live[key] = cl.generation
+    }
+  }
+  for _, pc in self.conns {
+    if !pc.closed {
+      collect(pc.peer_id, pc.stream_grants)
+    }
+  }
+  for pid, wp in self.ws_peers {
+    collect(pid, wp.stream_grants)
+  }
+  live
+}
+
+///|
+fn WorkerRuntime::recorder_uid(
+  self : WorkerRuntime,
+  peer : @relay.PeerId,
+  subject : String,
+) -> String {
+  let base = if subject.is_empty() { "recorder" } else { subject }
+  "__rec_\{self.cfg.worker_slot.to_int()}_\{peer.key.idx}_\{peer.key.gen}_\{base}"
+}
+
+///|
+/// Keep the owner and sibling workers in sync with live recorder grants.
 fn WorkerRuntime::tick_sfu_recorders(
   self : WorkerRuntime,
   now_ms : UInt64,
 ) -> Unit {
-  let live_peers : Map[@relay.PeerId, Bool] = Map([])
-  let observe = fn(peer_id : @relay.PeerId, claims_opt : AuthClaims?) -> Unit {
-    guard claims_opt is Some(cl) && cl.recorder else { return }
-    guard extract_recorder_room_id(cl.root) is Some(room_id) else { return }
-    live_peers[peer_id] = true
-    if self.active_recorder_peers.contains(peer_id) {
-      return
+  let live = self.live_recorders()
+  for key, generation in live {
+    if self.active_recorder_peers.get(key) == Some(generation) {
+      continue
     }
-    let base_uid = if cl.subject.is_empty() { "recorder" } else { cl.subject }
-    // Namespace recorder identity per `(worker_slot, peer_idx, peer_gen)` so concurrent recorders
-    // sharing the same JWT subject never prematurely clear each other's `has_active_recorder`!
-    let uid = "__rec_\{self.cfg.worker_slot.to_int()}_\{peer_id.key.idx}_\{peer_id.key.gen}_\{base_uid}"
-    self.active_recorder_peers[peer_id] = (room_id, uid)
+    let (pid, room_id, subject) = key
+    let uid = self.recorder_uid(pid, subject)
+    self.active_recorder_peers[key] = generation
     if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
       let rec_caps : @sfu.ParticipantCapabilities = {
         can_publish_sources: [],
@@ -365,7 +458,7 @@ fn WorkerRuntime::tick_sfu_recorders(
           room_id,
           uid,
           caps=rec_caps,
-          token_generation=cl.generation,
+          token_generation=generation,
           now_ms~,
         ),
       )
@@ -374,32 +467,19 @@ fn WorkerRuntime::tick_sfu_recorders(
       }
       self.enqueue_pending_room_webhooks()
     } else {
-      self.enqueue_room_sync_json({
-        "op": Json::string("rec_join"),
-        "room": Json::string(room_id),
-        "uid": Json::string(uid),
-        "track": Json::string(""),
-        "gen": Json::number(cl.generation.to_double()),
-      })
+      self.enqueue_room_sync_json(recorder_join_sync(room_id, uid, generation))
     }
-  }
-  for _, pc in self.conns {
-    if !pc.closed {
-      observe(pc.peer_id, pc.last_claims)
-    }
-  }
-  for pid, wp in self.ws_peers {
-    observe(pid, wp.last_claims)
   }
   let gone : Array[(@relay.PeerId, String, String)] = []
-  for entry in self.active_recorder_peers {
-    if !live_peers.contains(entry.0) {
-      gone.push((entry.0, entry.1.0, entry.1.1))
+  for key, _ in self.active_recorder_peers {
+    if !live.contains(key) {
+      gone.push(key)
     }
   }
-  for item in gone {
-    let (pid, room_id, uid) = item
-    self.active_recorder_peers.remove(pid)
+  for key in gone {
+    let (pid, room_id, subject) = key
+    let uid = self.recorder_uid(pid, subject)
+    self.active_recorder_peers.remove(key)
     if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
       ignore(self.rooms.remove_participant(room_id, uid, now_ms))
       if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {

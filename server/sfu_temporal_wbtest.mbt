@@ -166,7 +166,7 @@ test "temporal estimates require sustained traffic, expire and respect track gen
   assert_eq(prices(id), [150_000L, 176_000L])
   let newer : @relay.TrackId = { key: { ..id.key, gen: id.key.gen + 1U, }, }
   assert_eq(prices(newer), fallback)
-  rt.tick_sfu_controllers(new_mirror_ctx(), 4_000_000L)
+  rt.tick_worker_controllers(new_mirror_ctx(), 4_000_000L)
   assert_true(rt.temporal_rates.is_empty())
   assert_eq(prices(id), fallback)
   rt.observe_temporal_rate(id, b'\x01', 700, 4100UL)

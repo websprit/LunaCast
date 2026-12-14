@@ -1,0 +1,16 @@
+----
+import {
+  "moonbitlang/async/fs",
+}
+----
+
+// Use the same browser runtime and Wasm artifact for the web and npm builds.
+// Keep every exported path inside the package, even when installed offline.
+async fn main {
+  @fs.mkdir("sdk/ts/runtime", allow_exist=true)
+  for name in [
+    "lunacast_client.js", "lunacast_wasm.js", "lunacast_wasm.wasm", "e2ee_crypto.js",
+  ] {
+    @fs.write_file("sdk/ts/runtime/\{name}", @fs.read_file("web/\{name}"))
+  }
+}

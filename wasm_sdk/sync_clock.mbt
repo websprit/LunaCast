@@ -221,7 +221,8 @@ pub fn SharedSyncPlayhead::schedule_frame(
     if late > self.max_late_us && !is_keyframe {
       DropLate(late_by_us=late)
     } else {
-      RenderAt(present_at_us=now_local_us, delay_us=0L)
+      // Keep the original deadline so decoder/reorder time adds to arrival lateness.
+      RenderAt(present_at_us=present_at, delay_us=0L)
     }
   }
 }

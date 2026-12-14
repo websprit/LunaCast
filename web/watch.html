@@ -39,7 +39,7 @@
     </div>
   </div>
   <script type="module">
-    import { LunaCastSession } from "./lunacast_client.js";
+    import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
 
     const q = new URLSearchParams(location.search);
     const elWs = document.getElementById("wsUrl");
@@ -72,6 +72,7 @@
     let decA = 0;
 
     function configureVideo(codec) {
+      if (videoDec?.state === "configured" && codec === vCodec) return;
       vCodec = codec || "avc1.42e01e";
       stVideo.textContent = vCodec;
       if (videoDec && videoDec.state !== "closed") try { videoDec.close(); } catch {}
@@ -93,10 +94,18 @@
     }
 
     function configureAudio(codec, sampleRate, channels, description = null) {
-      aCodec = (codec && codec.toLowerCase().startsWith("mp4a")) ? codec : (codec === "opus" ? "opus" : "mp4a.40.2");
-      aSampleRate = Number(sampleRate) > 0 ? Number(sampleRate) : 48000;
-      aChannels = channels === 1 ? 1 : 2;
-      if (description && description.byteLength > 0) aDesc = new Uint8Array(description);
+      const nextCodec = codec === "opus" || codec?.toLowerCase().startsWith("mp4a") ? codec : "mp4a.40.2";
+      const nextRate = Number(sampleRate) > 0 ? Number(sampleRate) : 48000;
+      const nextChannels = channels === 1 ? 1 : 2;
+      const changed = nextCodec !== aCodec || nextRate !== aSampleRate || nextChannels !== aChannels;
+      const newDescription = description?.byteLength && (description.byteLength !== aDesc?.length ||
+        description.some((b, i) => b !== aDesc[i]));
+      if (!changed && !newDescription && audioDec?.state === "configured") return;
+      if (changed) aDesc = null;
+      if (description?.byteLength) aDesc = new Uint8Array(description);
+      aCodec = nextCodec;
+      aSampleRate = nextRate;
+      aChannels = nextChannels;
       stAudio.textContent = `${aCodec} ${aSampleRate}Hz ${aChannels}ch`;
       if (audioDec && audioDec.state !== "closed") try { audioDec.close(); } catch {}
       audioDec = new AudioDecoder({
@@ -138,6 +147,8 @@
       audioDec = null;
       if (audioCtx) { try { audioCtx.close(); } catch {} audioCtx = null; }
       aDesc = null;
+      vCodec = "avc1.42e01e";
+      aCodec = "mp4a.40.2"; aSampleRate = 48000; aChannels = 2;
       stStatus.textContent = "Stopped";
     }
 
@@ -154,6 +165,7 @@
         authJwt: elJwt.value.trim(),
         targetBufferMs: 40,
         onEvent: (ev) => {
+          if (session !== s) return;
           if (ev.type === "CatalogUpdated") {
             for (const tr of ev.tracks || []) {
               if (tr.role === "video" && tr.codec) configureVideo(tr.codec);
@@ -177,7 +189,7 @@
                 awaitingKf = true;
               }
             } else if (ev.track.name === "audio") {
-              if (ev.audioConfig && ev.audioConfig.byteLength > 0 && !aDesc) {
+              if (ev.audioConfig?.byteLength) {
                 configureAudio(aCodec, aSampleRate, aChannels, ev.audioConfig);
               }
               if (!audioDec || audioDec.state !== "configured") configureAudio(aCodec, aSampleRate, aChannels);
@@ -197,11 +209,21 @@
       session = s;
       const target = elWs.value.trim();
       const mode = target.startsWith("https://") ? "wt" : "ws";
-      await s.connect({ mode, wtUrl: target, wsUrl: target, certSha256: elCertHash || undefined });
-      stStatus.textContent = `Live (${s.transportKind})`;
-      await s.subscribeTrack(nsParts, "catalog", { rendezvousMs: 5000 });
-      await s.subscribeTrack(nsParts, "video", { rendezvousMs: 5000 });
-      await s.subscribeTrack(nsParts, "audio", { rendezvousMs: 5000 });
+      try {
+        const serverCertHashBytes = mode === "wt" && elCertHash ? hexToCertBytes(elCertHash) : null;
+        await s.connect({ mode, wtUrl: target, wsUrl: target, serverCertHashBytes });
+        if (session !== s) return;
+        for (const name of ["catalog", "video", "audio"]) {
+          const sid = await s.subscribeTrack(nsParts, name, { rendezvousMs: 5000 });
+          if (sid == null) throw new Error(`Could not subscribe to ${name}`);
+        }
+        stStatus.textContent = `Live (${s.transportKind})`;
+      } catch (err) {
+        if (session === s) {
+          stopAll();
+          stStatus.textContent = `Connection failed (${err.message})`;
+        }
+      }
     });
   </script>
 </body>

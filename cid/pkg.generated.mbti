@@ -33,7 +33,6 @@ pub(all) suberror CidError {
 pub struct CidGenerator {
   node_id : UInt16
   worker_slot : Byte
-  mut secret : CidSecret
   // private fields
 }
 pub fn CidGenerator::generate(Self, (Int32) -> Bytes) -> Bytes

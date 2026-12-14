@@ -464,20 +464,7 @@ fn WorkerRuntime::on_sfu_track_published(
     if self.cfg.auto_room_catalog {
       if (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
         is Some(tname) {
-        let (caps, gen) : (@sfu.ParticipantCapabilities, Int64) = match
-          self.peer_auth_claims(peer_id) {
-          Some(cl) =>
-            (
-              {
-                can_publish_sources: cl.can_publish_sources,
-                hidden: cl.hidden,
-                recorder: cl.recorder,
-                is_admin: cl.is_admin,
-              },
-              cl.generation,
-            )
-          None => (@sfu.ParticipantCapabilities::standard(), 1L)
-        }
+        let (caps, gen) = self.published_track_caps(peer_id, track)
         if self.rooms.auto_register_published_track(
             room_id,
             uid,
@@ -503,20 +490,9 @@ fn WorkerRuntime::on_sfu_track_published(
             }
           }
           if self.cfg.workers > 1 {
-            let src_json : Array[Json] = []
-            for s in caps.can_publish_sources {
-              src_json.push(Json::string(s))
-            }
-            self.enqueue_room_sync_json({
-              "op": Json::string("pub"),
-              "room": Json::string(room_id),
-              "uid": Json::string(uid),
-              "track": Json::string(tname),
-              "gen": Json::number(gen.to_double()),
-              "sources": Json::array(src_json),
-              "hidden": Json::boolean(caps.hidden),
-              "recorder": Json::boolean(caps.recorder),
-            })
+            self.enqueue_room_sync_json(
+              room_publish_sync(room_id, uid, tname, caps, gen),
+            )
           }
         }
       }
@@ -812,20 +788,23 @@ fn WorkerRuntime::on_sfu_media_ingested(
 }
 
 ///|
-/// Execute the 100ms SFU control plane tick across rooms, publishers, and downstream subscribers.
-fn WorkerRuntime::tick_sfu_controllers(
+/// Both relay and SFU enforce session expiration, even on otherwise idle links.
+fn WorkerRuntime::tick_worker_controllers(
   self : WorkerRuntime,
   ctx : WorkerRunCtx,
   now_us : Int64,
 ) -> Unit {
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-  if now_ms < self.next_sfu_tick_ms {
+  if now_ms < self.next_control_tick_ms {
     return
   }
-  self.next_sfu_tick_ms = now_ms + sfu_tick_interval_ms
+  self.next_control_tick_ms = now_ms + sfu_tick_interval_ms
+  self.sweep_expired_auth_sessions(now_us)
+  if self.cfg.server_mode != Sfu {
+    return
+  }
   let start_us = ctx.clock.now_us()
   defer self.observe_sfu_tick_us(ctx.clock.now_us() - start_us)
-  self.sweep_expired_auth_sessions(now_us)
   if !self.temporal_rates.is_empty() {
     self.temporal_rates.retain((_, rate) => rate.active(now_ms))
   }

@@ -6,12 +6,12 @@ export {
   LunaCastSession,
   WsQmuxTransport,
   fetchServerCertHash,
-} from "../../../web/lunacast_client.js";
+} from "../runtime/lunacast_client.js";
 
 export {
   WasmLunaModule,
   loadLunaCastWasm,
-} from "../../../web/lunacast_wasm.js";
+} from "../runtime/lunacast_wasm.js";
 
 export {
   SFRAME_CIPHER_SUITES,
@@ -44,7 +44,7 @@ export {
   E2EE_MAX_EPOCH_JUMP,
   validateE2eeEpochControlRecord,
   E2eeEpochCoordinator,
-} from "../../../web/e2ee_crypto.js";
+} from "../runtime/e2ee_crypto.js";
 
 export {
   EventTimelineClient,

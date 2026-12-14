@@ -3,23 +3,8 @@
 /// SFU / Upstream / Empty-Room GC Helpers (`server/ws_qmux_ctrl.mbt`).
 
 ///|
-fn ws_remove_req_stream(
-  wp : ActiveWsPeer,
-  stream_id : UInt64,
-) -> SubStreamKind? {
-  remove_grant_from_list(wp.stream_grants, stream_id)
-  for i = 0; i < wp.req_streams.length(); i = i + 1 {
-    if wp.req_streams[i].0 == stream_id {
-      return Some(wp.req_streams.remove(i).1)
-    }
-  }
-  None
-}
-
-///|
 priv struct ActiveWsPeer {
   peer_id : @relay.PeerId
-  mut last_claims : AuthClaims?
   stream_grants : Array[StreamAuthGrant]
   mut max_bitrate_bps : Int64
   mut est_bitrate_bps : Int64
@@ -671,8 +656,9 @@ async fn dispatch_ws_moqt_events(
               )
             }
             if !auth_ok {
-              ignore(ws_remove_req_stream(wp, stream_id))
-              remove_grant_from_list(wp.stream_grants, stream_id)
+              ignore(
+                retire_request(wp.req_streams, wp.stream_grants, stream_id),
+              )
               ignore(
                 rt.relay.unsubscribe(
                   wp.peer_id,
@@ -696,8 +682,9 @@ async fn dispatch_ws_moqt_events(
               ) {
               ignore(moqt.respond_ok(stream_id))
             } else {
-              ignore(ws_remove_req_stream(wp, stream_id))
-              remove_grant_from_list(wp.stream_grants, stream_id)
+              ignore(
+                retire_request(wp.req_streams, wp.stream_grants, stream_id),
+              )
               ignore(
                 moqt.respond_error(stream_id, @wire.req_err_invalid_filter),
               )
@@ -730,7 +717,7 @@ async fn dispatch_ws_moqt_events(
         while i < wp.req_streams.length() {
           if wp.req_streams[i].0 == stream_id &&
             wp.req_streams[i].1 is PubTrack(tr, alias_id) {
-            ignore(wp.req_streams.remove(i))
+            ignore(retire_request(wp.req_streams, wp.stream_grants, stream_id))
             remove_ws_track_once(wp.published_tracks, tr)
             rt.relay.unregister_publisher(
               wp.peer_id,
@@ -771,51 +758,46 @@ async fn dispatch_ws_moqt_events(
           }
           rvi += 1
         }
-        let mut i = 0
-        while i < wp.req_streams.length() {
-          if wp.req_streams[i].0 == stream_id {
-            match wp.req_streams.remove(i).1 {
-              SubSubscribe(rid) =>
-                ignore(
-                  rt.relay.unsubscribe(
-                    wp.peer_id,
-                    rid,
-                    on_upstream=handle_upstream,
-                  ),
-                )
-              SubNamespace(rid, pfx) =>
-                ignore(rt.relay.unsubscribe_namespace(wp.peer_id, rid, pfx))
-              PubTrack(tr, alias_id) => {
-                remove_ws_track_once(wp.published_tracks, tr)
-                rt.relay.unregister_publisher(
+        if retire_request(wp.req_streams, wp.stream_grants, stream_id)
+          is Some(kind) {
+          match kind {
+            SubSubscribe(rid) =>
+              ignore(
+                rt.relay.unsubscribe(
                   wp.peer_id,
-                  alias_id,
-                  on_downstream=deliver_dc,
+                  rid,
+                  on_upstream=handle_upstream,
+                ),
+              )
+            SubNamespace(rid, pfx) =>
+              ignore(rt.relay.unsubscribe_namespace(wp.peer_id, rid, pfx))
+            PubTrack(tr, alias_id) => {
+              remove_ws_track_once(wp.published_tracks, tr)
+              rt.relay.unregister_publisher(
+                wp.peer_id,
+                alias_id,
+                on_downstream=deliver_dc,
+              )
+              if !rt.relay.is_publisher_bound(tr) {
+                rt.on_sfu_track_unpublished(tr, cur_ms)
+                rt.close_sibling_sinks_for_track(tr)
+                rt.remove_local_ns_if_unused(
+                  tr.track_ns,
+                  ctx.pending_ns_withdraws,
                 )
-                if !rt.relay.is_publisher_bound(tr) {
-                  rt.on_sfu_track_unpublished(tr, cur_ms)
-                  rt.close_sibling_sinks_for_track(tr)
-                  rt.remove_local_ns_if_unused(
-                    tr.track_ns,
-                    ctx.pending_ns_withdraws,
-                  )
-                }
               }
-              PubNamespace(pfx) => {
-                remove_ws_ns_once(wp.published_prefixes, pfx)
-                ignore(
-                  rt.relay.unpublish_namespace(wp.peer_id, pfx, deliver_ns),
-                )
-                rt.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
-              }
-              _ => ()
             }
-            break
+            PubNamespace(pfx) => {
+              remove_ws_ns_once(wp.published_prefixes, pfx)
+              ignore(rt.relay.unpublish_namespace(wp.peer_id, pfx, deliver_ns))
+              rt.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
+            }
+            _ => ()
           }
-          i += 1
         }
       }
       @session.SubgroupFinished(
+        stream_id~,
         track_alias~,
         group_id~,
         subgroup_id~,
@@ -828,6 +810,7 @@ async fn dispatch_ws_moqt_events(
           group_id,
           end_of_group,
           subgroup_id~,
+          stream_id~,
           now_ms=cur_ms,
         )
         if moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
@@ -836,12 +819,19 @@ async fn dispatch_ws_moqt_events(
           )
         }
       }
-      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, code~, ..) => {
+      @session.SubgroupReset(
+        stream_id~,
+        track_alias~,
+        group_id~,
+        subgroup_id~,
+        code~,
+      ) => {
         rt.relay.on_upstream_stream_reset(
           wp.peer_id,
           track_alias,
           group_id,
           subgroup_id,
+          stream_id~,
           code~,
         )
         if moqt.rx_track_for_alias(track_alias) is Some(tr_name) {

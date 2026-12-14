@@ -187,9 +187,8 @@ pub struct MoqaFileWriter {
   priv timeline_json_path : String
   priv moqa_file : @fs.File
   priv ndjson_file : @fs.File
-  priv last_indexed_group : Map[String, UInt64]
-  priv mut first_pts_ms : Int64?
-  priv mut last_media_pts_ms : Int64
+  priv mut index_track : String?
+  priv mut index_clock : TrackTimelineClock?
   priv mut records_written : UInt64
   priv mut timeline_entries : UInt64
   priv mut closed : Bool
@@ -221,9 +220,8 @@ pub async fn MoqaFileWriter::create(moqa_path : String) -> MoqaFileWriter {
     timeline_json_path,
     moqa_file,
     ndjson_file,
-    last_indexed_group: Map([]),
-    first_pts_ms: None,
-    last_media_pts_ms: 0L,
+    index_track: None,
+    index_clock: None,
     records_written: 0UL,
     timeline_entries: 0UL,
     closed: false,
@@ -252,7 +250,8 @@ pub fn MoqaFileWriter::timeline_json_path(self : MoqaFileWriter) -> String {
 
 ///|
 /// Append one MOQT object verbatim to `.moqa` and incrementally append a `mediatimeline` index line
-/// on each new Group boundary (constant O(1) memory regardless of recording duration).
+/// for the first track only. Standard timeline entries contain no track ID.
+/// Replay derives the other timelines from the lossless object records.
 pub async fn MoqaFileWriter::append_record(
   self : MoqaFileWriter,
   rec : MoqaRecord,
@@ -264,39 +263,14 @@ pub async fn MoqaFileWriter::append_record(
   self.moqa_file.write(encoded)
   self.records_written += 1UL
 
-  let prev_g = self.last_indexed_group.get(rec.track_key)
-  let is_new_group = match prev_g {
-    None => true
-    Some(pg) => rec.group_id > pg
+  if self.index_track is None {
+    self.index_track = Some(rec.track_key)
+    self.index_clock = Some(TrackTimelineClock::new(rec.arrival_ms))
   }
-  if is_new_group {
-    self.last_indexed_group[rec.track_key] = rec.group_id
-    let raw_pts_ms : Int64 = if !rec.properties.is_empty() {
-      match
-        (Some(@loc.parse_loc_properties(rec.properties[:])) catch { _ => None }) {
-        Some(meta) =>
-          match meta.timestamp_us() {
-            Some(us) => (us / 1000UL).reinterpret_as_int64()
-            None => rec.arrival_ms.reinterpret_as_int64()
-          }
-        None => rec.arrival_ms.reinterpret_as_int64()
-      }
-    } else {
-      rec.arrival_ms.reinterpret_as_int64()
-    }
-    let base = match self.first_pts_ms {
-      Some(b) => b
-      None => {
-        self.first_pts_ms = Some(raw_pts_ms)
-        raw_pts_ms
-      }
-    }
-    let mut rel_pts = if raw_pts_ms >= base { raw_pts_ms - base } else { 0L }
-    if self.timeline_entries > 0UL && rel_pts < self.last_media_pts_ms {
-      rel_pts = self.last_media_pts_ms
-    }
-    self.last_media_pts_ms = rel_pts
-    let line = "[\{rel_pts},[\{rec.group_id},\{rec.object_id}],\{rec.arrival_ms}]\n"
+  if self.index_track == Some(rec.track_key) &&
+    self.index_clock is Some(clock) &&
+    clock.observe(rec) is Some(e) {
+    let line = "[\{e.media_pts_ms},[\{e.group_id},\{e.object_id}],\{e.wallclock_ms}]\n"
     self.ndjson_file.write(@utf8.encode(line[:]))
     self.timeline_entries += 1UL
   }
@@ -384,7 +358,7 @@ pub async fn read_media_timeline_file(path : String) -> @msf.MediaTimeline {
 }
 
 ///|
-/// Extract a track's unique sorted list of `MoqaRecord`s starting at or after `start_group`.
+/// Filter groups in input order. Group bounds are local to a track.
 pub fn filter_moqa_records_from_group(
   records : Array[MoqaRecord],
   track_key_filter~ : String = "",

@@ -148,12 +148,7 @@ fn WorkerRuntime::enforce_local_subject_revocation(
   let mut kicked_conns = 0
   for cid, pc in self.conns {
     if !pc.closed &&
-      list_matches_revoked_subject(
-        pc.stream_grants,
-        pc.last_claims,
-        uid,
-        revoke_below_gen,
-      ) {
+      list_matches_revoked_subject(pc.stream_grants, uid, revoke_below_gen) {
       if self.sess_refs.get(cid) is Some(sess) {
         sess.close(
           @wire.err_unauthorized,
@@ -168,12 +163,7 @@ fn WorkerRuntime::enforce_local_subject_revocation(
   }
   let dead_ws : Array[@relay.PeerId] = []
   for pid, wp in self.ws_peers {
-    if list_matches_revoked_subject(
-        wp.stream_grants,
-        wp.last_claims,
-        uid,
-        revoke_below_gen,
-      ) {
+    if list_matches_revoked_subject(wp.stream_grants, uid, revoke_below_gen) {
       (wp.kick_fn)(@wire.err_unauthorized)
       dead_ws.push(pid)
       kicked_conns += 1
@@ -205,26 +195,21 @@ fn WorkerRuntime::has_local_session_for_subject(
     Some((r, u)) => (r, u)
     None => ("", revocation_key)
   }
-  self.max_live_generation_for(revocation_key) > 0L ||
-  (for _, pc in self.conns {
-    if !pc.closed &&
-      pc.last_claims is Some(c) &&
-      c.subject == uid &&
-      room_matches_scope(classify_root_room_scope(c.root), target_room) {
-      break true
+  let matches = fn(grant : StreamAuthGrant) {
+    grant.claims.subject == uid &&
+    room_matches_scope(grant.room_scope, target_room)
+  }
+  for _, pc in self.conns {
+    if !pc.closed && pc.stream_grants.any(matches) {
+      return true
     }
-  } nobreak {
-    false
-  }) ||
-  (for _, wp in self.ws_peers {
-    if wp.last_claims is Some(c) &&
-      c.subject == uid &&
-      room_matches_scope(classify_root_room_scope(c.root), target_room) {
-      break true
+  }
+  for _, wp in self.ws_peers {
+    if wp.stream_grants.any(matches) {
+      return true
     }
-  } nobreak {
-    false
-  })
+  }
+  false
 }
 
 ///|

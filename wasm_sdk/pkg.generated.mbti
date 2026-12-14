@@ -118,6 +118,7 @@ pub(all) struct DecodedMediaFrame {
   is_keyframe : Bool
   timestamp_us : Int64
   audio_level_dbov : Byte?
+  audio_config : Bytes
   schedule : RenderSchedule
   payload : Bytes
 }

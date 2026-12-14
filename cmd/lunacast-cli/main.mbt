@@ -35,9 +35,9 @@ fn cli_help() -> String {
   "  --timeout-ms <N>                Receive idle timeout in ms (default: 5000)\n" +
   "  --hold-ms <N>                   Hold publisher session open after EOF (default: 400)\n" +
   "  --start-group <N>               FETCH start group (default: 0)\n" +
-  "  --end-group <N>                 FETCH end group inclusive (default: 0)\n" +
+  "  --end-group <N>                 FETCH inclusive end group (default: start group, open with --from-ms)\n" +
   "  --from-ms <pts>                 Resolve FETCH start group via MSF mediatimeline seek\n" +
-  "  --timeline-track <name>         Timeline track name for --from-ms (default: mediatimeline)\n" +
+  "  --timeline-track <name>         Override the catalog's timeline for --from-ms\n" +
   "  --json                          JSON output for probe\n"
 }
 
@@ -83,7 +83,11 @@ fn parse_u64_flag(s : StringView) -> UInt64? {
     if c < 48 || c > 57 {
       return None
     }
-    acc = acc * 10UL + (c - 48).to_uint64()
+    let digit = (c - 48).to_uint64()
+    if acc > (0xFFFF_FFFF_FFFF_FFFFUL - digit) / 10UL {
+      return None
+    }
+    acc = acc * 10UL + digit
   }
   Some(acc)
 }
@@ -137,7 +141,7 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
     end_group: 0UL,
     has_end_group: false,
     from_ms: None,
-    timeline_track: "mediatimeline",
+    timeline_track: "",
     json_out: false,
   }
   let mut i = 0
@@ -236,8 +240,9 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
         }
       "from-ms" =>
         match parse_u64_flag(val[:]) {
-          Some(v) => opts.from_ms = Some(v.reinterpret_as_int64())
-          None => return Err("invalid --from-ms: \{val}")
+          Some(v) if v <= 0x7FFF_FFFF_FFFF_FFFFUL =>
+            opts.from_ms = Some(v.reinterpret_as_int64())
+          _ => return Err("invalid --from-ms: \{val}")
         }
       "timeline-track" => opts.timeline_track = val
       _ => return Err("unknown option --\{key}")
@@ -246,6 +251,11 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
   }
   if opts.addr.is_empty() {
     return Err("--addr <ip:port> is required")
+  }
+  if opts.has_end_group &&
+    opts.from_ms is None &&
+    opts.end_group < opts.start_group {
+    return Err("--end-group must be at least --start-group")
   }
   Ok(opts)
 }
@@ -581,6 +591,27 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
 }
 
 ///|
+fn fetch_groups(
+  start : UInt64,
+  inclusive_end : UInt64?,
+) -> @wire.LocationFilter raise {
+  if inclusive_end is Some(last) && last < start {
+    raise Failure::Failure("--end-group precedes the resolved start group")
+  }
+  {
+    filter_type: if inclusive_end is Some(_) {
+      @wire.loc_filter_absolute_group_end
+    } else {
+      @wire.loc_filter_absolute_start
+    },
+    start_group: start,
+    start_object: 0UL,
+    end_group_delta: inclusive_end.unwrap_or(start) - start,
+    end_object: 0UL,
+  }
+}
+
+///|
 async fn run_fetch(opts : CliOpts) -> Unit {
   let track = require_track(opts)
   let sframe_opt = build_sframe_adapter(opts)
@@ -590,84 +621,21 @@ async fn run_fetch(opts : CliOpts) -> Unit {
   if !cli.wait_established(max_steps=200) {
     raise Failure::Failure("MOQT handshake failed")
   }
-  let mut eff_start_group = opts.start_group
-  if opts.from_ms is Some(target_pts_ms) {
-    let tl_track : @wire.FullTrackName = {
-      track_ns: track.track_ns,
-      name: @utf8.encode(opts.timeline_track[:]),
-    }
-    let tl_params : Array[@wire.MessageParam] = [
-      {
-        ptype: @wire.param_location_filter,
-        value: @wire.LocFilter({
-          filter_type: @wire.loc_filter_absolute_range,
-          start_group: 0UL,
-          start_object: 0UL,
-          end_group_delta: 4UL,
-          end_object: 0UL,
-        }),
-      },
-    ]
-    let before_fin = cli.fetch_finished_count()
-    if cli.send_fetch(tl_track, tl_params) is Some(_) {
-      let mut tl_payload : Bytes? = None
-      let mut tl_comp = @msf.msf_compression_none
-      for _t = 0
-          _t < 100 && cli.fetch_finished_count() == before_fin
-          _t = _t + 1 {
-        cli.pump_once(wait_ms=10)
-        for o in cli.take_received_objects() {
-          tl_payload = Some(o.payload)
-          tl_comp = @msf.compression_from_properties(o.properties[:]) catch {
-            _ => @msf.msf_compression_none
-          }
-        }
-      }
-      for o in cli.take_received_objects() {
-        tl_payload = Some(o.payload)
-        tl_comp = @msf.compression_from_properties(o.properties[:]) catch {
-          _ => @msf.msf_compression_none
-        }
-      }
-      if tl_payload is Some(raw_tl) {
-        if (Some(
-            @msf.decode_media_timeline_bytes(raw_tl[:], compression=tl_comp),
-          ) catch {
-            _ => None
-          })
-          is Some(mt) {
-          if mt.seek_by_media_time_ms(target_pts_ms) is Some(entry) {
-            eff_start_group = entry.group_id
-          }
-        }
-      }
-    }
+  let eff_start_group = match opts.from_ms {
+    Some(ms) => seek_media_group(cli, track, opts, ms)
+    None => opts.start_group
   }
-  let end_delta = if opts.has_end_group && opts.end_group >= eff_start_group {
-    opts.end_group - eff_start_group + 1UL
-  } else if !opts.has_end_group && opts.from_ms is Some(_) {
-    // Open-ended seek when --end-group was omitted alongside --from-ms.
-    0UL
-  } else if opts.end_group >= eff_start_group {
-    opts.end_group - eff_start_group + 1UL
+  let end_group = if opts.has_end_group {
+    Some(opts.end_group)
+  } else if opts.from_ms is Some(_) {
+    None
   } else {
-    1UL
-  }
-  let flt_type = if end_delta == 0UL {
-    @wire.loc_filter_absolute_start
-  } else {
-    @wire.loc_filter_absolute_range
+    Some(eff_start_group)
   }
   let params : Array[@wire.MessageParam] = [
     {
       ptype: @wire.param_location_filter,
-      value: @wire.LocFilter({
-        filter_type: flt_type,
-        start_group: eff_start_group,
-        start_object: 0UL,
-        end_group_delta: end_delta,
-        end_object: 0UL,
-      }),
+      value: @wire.LocFilter(fetch_groups(eff_start_group, end_group)),
     },
   ]
   let fetch_fin_base = cli.fetch_finished_count()

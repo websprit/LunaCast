@@ -25,6 +25,8 @@ pub fn is_forbidden_s3_host(String) -> Bool
 
 pub let moqa_magic : Bytes
 
+pub fn moqa_track_timelines(Array[MoqaRecord]) -> Map[String, @msf.MediaTimeline]
+
 pub fn parse_bmff_top_boxes(BytesView) -> Array[(String, Int32)] raise ArchiveError
 
 pub async fn read_media_timeline_file(String) -> @msf.MediaTimeline

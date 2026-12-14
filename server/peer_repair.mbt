@@ -254,18 +254,13 @@ fn ActivePeerConn::repair_grant_live(
   }
   for g in self.stream_grants {
     guard g.stream_id == sid else { continue }
-    if list_has_expired_or_revoked_grant(
-        [g],
-        None,
-        self.auth,
-        @async.now() / 1000L,
-      ) {
+    if list_has_expired_or_revoked_grant([g], self.auth, @async.now() / 1000L) {
       return false
     }
     return !(g.room_scope is BroadRoom &&
       self.auth.is_subject_revoked(
-        g.subject,
-        g.generation,
+        g.claims.subject,
+        g.claims.generation,
         room_id=extract_room_id_from_ns(track.track_ns).unwrap_or(""),
       ))
   }

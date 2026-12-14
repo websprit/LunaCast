@@ -5,7 +5,7 @@
 /// - Handles:
 ///   * MOQT `SETUP` (with optional JWT `AUTHORIZATION_TOKEN` & compliant §8.8 alias state machine)
 ///   * Publishing LOC-framed video/audio objects with RFC 9626 Frame Marking + RFC 6464 Audio Level
-///   * Subscribing to tracks and auto-decoding `lunacast/v1/room/<id>/catalog` MSF snapshots & deltas
+///   * Subscribing to tracks and auto-decoding MSF snapshots & deltas on `catalog` tracks
 ///   * `SlewClock` (500 ppm) + `SharedSyncPlayhead` AV scheduling on every decoded media frame
 ///   * Bounded `rx_partial` + `early_uni` stream reset / stop-sending lifecycle management
 
@@ -49,6 +49,7 @@ pub(all) struct DecodedMediaFrame {
   is_keyframe : Bool
   timestamp_us : Int64
   audio_level_dbov : Byte?
+  audio_config : Bytes
   schedule : RenderSchedule
   payload : Bytes
 }
@@ -476,9 +477,6 @@ pub fn LunaClient::subscribe_room_catalog(
   room_id : Bytes,
 ) -> UInt64? {
   let ctr = @msf.room_catalog_track(room_id) catch { _ => return None }
-  self.catalog_track = Some(ctr)
-  self.current_catalog = None
-  self.last_catalog_loc = None
   self.subscribe_track(ctr, rendezvous_timeout_ms=30_000UL)
 }
 
@@ -786,6 +784,26 @@ pub fn LunaClient::schedule_loc_meta(
   if self.catalog_track is Some(cat_tr) && cat_tr == tr {
     return None
   }
+  Some(
+    self.schedule_media(
+      tr, group_id, subgroup_id, object_id, props, b"", now_local_us,
+    ),
+  )
+}
+
+///|
+/// Share clock selection and decoder metadata between the JS fast path
+/// and full Wasm object delivery. Only the latter carries the media bytes.
+fn LunaClient::schedule_media(
+  self : LunaClient,
+  tr : @wire.FullTrackName,
+  group_id : UInt64,
+  subgroup_id : UInt64,
+  object_id : UInt64,
+  props : BytesView,
+  payload : Bytes,
+  now_local_us : Int64,
+) -> DecodedMediaFrame {
   let meta = @loc.parse_loc_properties(props) catch {
     _ => @loc.LocFastMeta::empty()
   }
@@ -832,7 +850,14 @@ pub fn LunaClient::schedule_loc_meta(
     is_audio~,
     is_keyframe~,
   )
-  Some({
+  let audio_config = if !props.is_empty() && !meta.has_video_marking() {
+    @loc.extract_loc_configs(props).audio_config.to_owned() catch {
+      _ => b""
+    }
+  } else {
+    b""
+  }
+  {
     track: tr,
     group_id,
     subgroup_id,
@@ -840,9 +865,10 @@ pub fn LunaClient::schedule_loc_meta(
     is_keyframe,
     timestamp_us: media_ts_us,
     audio_level_dbov: loc_audio_level_byte(meta),
+    audio_config,
     schedule,
-    payload: b"",
-  })
+    payload,
+  }
 }
 
 ///|
@@ -901,64 +927,11 @@ fn LunaClient::handle_complete_object(
     ) {
     return
   }
-  let meta = @loc.parse_loc_properties(props) catch {
-    _ => @loc.LocFastMeta::empty()
-  }
-  let is_audio = meta.has_audio_level() ||
-    (!meta.has_video_marking() && self.is_known_audio_track(track))
-  let ts_us = match meta.timestamp_us() {
-    Some(t) =>
-      if t > 0x7FFF_FFFF_FFFF_FFFFUL {
-        0x7FFF_FFFF_FFFF_FFFFL
-      } else {
-        t.reinterpret_as_int64()
-      }
-    None => now_local_us
-  }
-  let is_kf = if meta.has_video_marking() {
-    meta.is_independent()
-  } else {
-    group_id > 0UL && object_id == 0UL
-  }
-  let ns_key = format_track_ns_string(track.track_ns)
-  let ph = if ns_key == "" {
-    self.default_playhead
-  } else {
-    self.last_playhead_key = ns_key
-    match self.playheads.get(ns_key) {
-      Some(existing) => existing
-      None => {
-        if self.playhead_order.length() >= 128 {
-          let old_key = self.playhead_order.remove(0)
-          self.playheads.remove(old_key)
-        }
-        let created = SharedSyncPlayhead::new(
-          target_buffer_ms=self.target_buffer_ms,
-        )
-        self.playheads[ns_key] = created
-        self.playhead_order.push(ns_key)
-        created
-      }
-    }
-  }
-  let sched = ph.schedule_frame(
-    ts_us,
-    now_local_us,
-    is_audio~,
-    is_keyframe=is_kf,
-  )
-  let dbov_opt = loc_audio_level_byte(meta)
   self.pending_events.push(
-    MediaFrame({
-      track,
-      group_id,
-      subgroup_id,
-      object_id,
-      is_keyframe: is_kf,
-      timestamp_us: ts_us,
-      audio_level_dbov: dbov_opt,
-      schedule: sched,
-      payload,
-    }),
+    MediaFrame(
+      self.schedule_media(
+        track, group_id, subgroup_id, object_id, props, payload, now_local_us,
+      ),
+    ),
   )
 }

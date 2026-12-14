@@ -209,6 +209,10 @@ E2EE_PASS="shared-secret" "$CLI" subscribe \
 
 ---
 
+## 浏览器和 TypeScript SDK
+
+运行 `./scripts/build_web_wasm.sh` 构建浏览器文件，并为 `sdk/ts` 准备同一份运行时。在 `sdk/ts` 下执行 `npm pack` 会重新构建并打包 SDK。如果禁用了生命周期脚本，请先构建，再执行 `npm pack --ignore-scripts`。包内包含 `@lunacast/client`、`/timeline`、`/e2ee` 和 `@lunacast/client/lunacast_wasm.wasm`。将该 Wasm 文件部署到网页同级目录，或通过 `LunaCastSession` 的 `wasmUrl` 传入文件地址或字节。
+
 ## 全量验证与工具链要求
 
 本项目面向 **MoonBit `v1.0.0-rc1` 及以上版本**（`moon` 工具链，支持 Linux `x86_64` / `arm64` 与 macOS `Apple Silicon`）。安装方式见 [MoonBit 官方下载指南](https://www.moonbitlang.com/download/)。

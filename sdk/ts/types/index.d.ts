@@ -26,6 +26,7 @@ export type LunaClientEvent =
       objectId: bigint;
       isKeyframe: boolean;
       audioLevelDbov: number | null;
+      audioConfig: Uint8Array | null;
       timestampUs: bigint;
       schedule: RenderSchedule;
       payload: Uint8Array;
@@ -59,26 +60,70 @@ export interface LunaCastSessionOptions {
   wasmUrl?: string | ArrayBuffer | Uint8Array;
   authJwt?: string;
   targetBufferMs?: number;
+  liveMedia?: boolean;
   onEvent?: (ev: LunaClientEvent) => void;
   onClose?: (reason: string) => void;
+}
+
+export interface LocFrame {
+  trackAlias?: bigint;
+  groupId: bigint;
+  objectId: bigint;
+  timestampUs?: bigint;
+  payload: Uint8Array;
+  isKeyframe?: boolean;
+  endOfGroup?: boolean;
+  priority?: number;
+  audioLevelDbov?: number | null;
+  omitVideoMarking?: boolean;
+}
+
+export interface SubscribeTrackOptions {
+  paused?: boolean;
+  rendezvousMs?: number;
+  deliveryTimeoutMs?: number;
+}
+
+export declare function fetchServerCertHash(
+  adminBaseUrl: string, timeoutMs?: number,
+): Promise<{ hex: string; bytes: Uint8Array }>;
+
+export declare class WsQmuxTransport {
+  constructor(wsUrl: string);
+  connect(timeoutMs?: number): Promise<void>;
+  sendStreamData(streamId: bigint, data: Uint8Array, fin?: boolean): boolean;
+  sendReset(streamId: bigint, code: bigint): void;
+  sendStopSending(streamId: bigint, code: bigint): void;
+  sendUni(data: Uint8Array, fin?: boolean): void;
+  sendUniParts(header: Uint8Array, payload: Uint8Array | null, fin?: boolean): void;
+  sendClose(code?: bigint, reason?: string): void;
+  close(): void;
 }
 
 export declare class LunaCastSession {
   constructor(opts?: LunaCastSessionOptions);
   onEvent: (ev: LunaClientEvent) => void;
   onClose: (reason: string) => void;
-  connect(opts: {
+  connect(opts?: {
     mode?: "auto" | "wt" | "ws";
     wtUrl?: string;
     adminUrl?: string;
     wsUrl?: string;
     serverCertHashBytes?: Uint8Array | null;
-  }): Promise<void>;
+  }): Promise<{ transport: "ws" | "webtransport"; protocol: string }>;
   publishTrack(nsParts: string[], trackName: string, trackAlias?: bigint): Promise<bigint>;
+  canSendMedia(isAudio: boolean, isKeyframe: boolean): boolean;
+  publishLocFrame(frame: LocFrame & {
+    isAudio?: boolean;
+    omitAudioLevel?: boolean;
+    temporalId?: number;
+    referenceFrame?: boolean;
+  }): Promise<{ sent: true } | { sent: false; backpressure?: "hard" | "soft" }>;
+  clockOffsetUs(): bigint;
   subscribeTrack(
     nsParts: string[],
     trackName: string,
-    opts?: { paused?: boolean; rendezvousMs?: number },
+    opts?: SubscribeTrackOptions,
   ): Promise<bigint>;
   subscribeRoomCatalog(roomId: string): Promise<bigint>;
   subscribeEventTimeline(
@@ -147,48 +192,82 @@ export declare function validateEventTimelineRecords<T = unknown>(
 export declare function encodeEventTimelineJson(records: EventTimelineRecord[]): string;
 export declare function decodeEventTimelineJson(jsonText: string): EventTimelineRecord[];
 
-export interface SecureObjectsContext {
-  readonly kid: bigint;
-  readonly suiteId: number;
-  sealObject(
-    groupId: bigint | number,
-    objectId: bigint | number,
-    immutableProps: Uint8Array,
-    plaintext: Uint8Array,
-  ): Promise<Uint8Array>;
-  openObject(
-    groupId: bigint | number,
-    objectId: bigint | number,
-    immutableProps: Uint8Array,
-    ciphertext: Uint8Array,
-  ): Promise<Uint8Array>;
-}
-
-export declare function createSecureObjectsContext(
-  suiteOrName: "aes-128-gcm-sha256" | "aes-256-gcm-sha512" | "aes-128-ctr-hmac-sha256-80" | number,
-  trackBaseKey: Uint8Array,
-  trackNsWire: Uint8Array,
-  trackName: Uint8Array,
-  kid: bigint | number,
-): Promise<SecureObjectsContext>;
-
-export declare function encodePrivateLocPayload(
-  privatePropsKvp: Uint8Array,
-  mediaPayload: Uint8Array,
-): Uint8Array;
-
-export declare function decodePrivateLocPayload(plaintext: Uint8Array): {
-  privatePropsRaw: Uint8Array;
-  mediaPayload: Uint8Array;
-};
+export {
+  SFRAME_CIPHER_SUITES,
+  SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_80,
+  SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_64,
+  SFRAME_SUITE_AES_128_CTR_HMAC_SHA256_32,
+  SFRAME_SUITE_AES_128_GCM_SHA256_128,
+  SFRAME_SUITE_AES_256_GCM_SHA512_128,
+  SFRAME_SUITE_AES_256_CTR_HMAC_SHA512_80,
+  SFRAME_SUITE_AES_256_CTR_HMAC_SHA512_64,
+  SFRAME_SUITE_AES_256_CTR_HMAC_SHA512_32,
+  MOQ_SECURE_OBJECTS_SUITES,
+  LOC_PROP_PRIVATE_PROPERTIES,
+  SFrameContext,
+  encodeSFrameHeader,
+  decodeSFrameHeader,
+  formSFrameNonce,
+  deriveSFrameKeySalt,
+  ratchetSFrameBaseKey,
+  createRoomE2eeContext,
+  createRoomE2eeContextFromRawSecret,
+  createSecureObjectsContext,
+  deriveSecureObjectKeys,
+  formSecureObjectNonce,
+  buildSecureObjectAad,
+  encodePrivateLocPayload,
+  decodePrivateLocPayload,
+  isSFrameTrack,
+  E2EE_EPOCH_EVENT_TYPE,
+  E2EE_MAX_EPOCH_JUMP,
+  validateE2eeEpochControlRecord,
+  E2eeEpochCoordinator,
+  type SecureObjectsContext,
+  type E2eeEpochControlRecord,
+  type SFrameCipherSuite,
+  type RoomE2eeContext,
+  type RoomE2eeOptions,
+  type StreamEncryptor,
+} from "./e2ee.js";
 
 export interface WasmLunaClient {
+  rotateJwt(newJwt: string): boolean;
   startHandshake(): Uint8Array;
   publishTrack(nsParts: string[], trackName: string, trackAlias?: bigint): bigint;
+  publishLocFrame(frame: LocFrame & { returnWire?: true }): Uint8Array;
+  publishLocFrame(frame: LocFrame & { returnWire: false }): null;
+  publishLocFrame(frame: LocFrame & { returnWire: boolean }): Uint8Array | null;
+  encodeLocFrameHeader(frame: Omit<LocFrame, "payload"> & {
+    trackAlias: bigint;
+    timestampUs: bigint;
+    payloadLen: number;
+    prevObjectId?: bigint | null;
+    includeSubgroupHeader?: boolean;
+    temporalId?: number;
+    referenceFrame?: boolean;
+  }): Uint8Array;
+  scheduleLocMeta(input: {
+    trackAlias: bigint;
+    groupId: bigint;
+    subgroupId: bigint;
+    objectId: bigint;
+    props: Uint8Array;
+    nowLocalUs?: bigint;
+  }): Pick<Extract<LunaClientEvent, { type: "MediaFrame" }>,
+    "track" | "isKeyframe" | "audioLevelDbov" | "audioConfig" | "timestampUs" | "schedule"> | null;
+  onBidiData(streamId: bigint, bytes: Uint8Array, fin?: boolean): void;
+  onUniData(streamId: bigint, bytes: Uint8Array, fin?: boolean, nowLocalUs?: bigint): void;
+  onDatagram(bytes: Uint8Array, nowLocalUs?: bigint): void;
+  onStreamReset(streamId: bigint, code?: bigint): void;
+  onStopSending(streamId: bigint, code?: bigint): void;
+  unpublishTrack(streamId: bigint): boolean;
+  unsubscribeTrack(streamId: bigint): boolean;
+  subscribeRoomCatalog(roomId: string): bigint;
   subscribeTrack(
     nsParts: string[],
     trackName: string,
-    opts?: { paused?: boolean; rendezvousMs?: number },
+    opts?: SubscribeTrackOptions,
   ): bigint;
   subscribeEventTimeline(
     nsParts: string[],
@@ -227,7 +306,10 @@ export interface WasmLunaClient {
   close(): void;
 }
 
-export interface WasmLunaModule {
+export declare class WasmLunaModule {
+  constructor(exports: Readonly<Record<string, unknown>>);
+  stageIn(bytes: string | Uint8Array): void;
+  readOut(): Uint8Array;
   createClient(opts?: {
     transport?: "webtransport" | "native";
     authJwt?: string;
@@ -238,35 +320,3 @@ export interface WasmLunaModule {
 export declare function loadLunaCastWasm(
   wasmUrl?: string | ArrayBuffer | Uint8Array,
 ): Promise<WasmLunaModule>;
-
-export declare const E2EE_EPOCH_EVENT_TYPE: "lunacast.e2ee.epoch.v1";
-export declare const E2EE_MAX_EPOCH_JUMP: 64;
-
-export interface E2eeEpochControlRecord {
-  epoch: number;
-  scheme: "sframe" | "moq-secure-objects";
-  keyDelivery: "ratchet" | "external-kms" | "mls";
-  graceMs: number;
-  fingerprint: string;
-}
-
-export declare function validateE2eeEpochControlRecord(
-  data: Record<string, unknown>,
-): E2eeEpochControlRecord;
-
-export declare class E2eeEpochCoordinator {
-  constructor(
-    roomE2eeCtx: unknown,
-    opts?: {
-      onExternalKeyRequest?: (
-        rec: E2eeEpochControlRecord & { curEpoch: number },
-      ) => Promise<Uint8Array>;
-      onRotated?: (res: Record<string, unknown>) => void;
-      maxJump?: number;
-    },
-  );
-  handleControlRecord(
-    rawData: Record<string, unknown>,
-    opts?: { nowMs?: number },
-  ): Promise<Record<string, unknown>>;
-}

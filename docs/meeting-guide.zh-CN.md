@@ -320,7 +320,7 @@ sudo systemctl enable --now lunacast
 ### 5.5 生产前后端分离接入（替代 `meeting_dev_server.py`）
 
 `examples/meeting_dev_server.py` 仅用于本机与局域网开发联调。上线生产时：
-1. 将 `web/` 目录下的静态文件（`meeting.html`、`meeting.js`、`e2ee_crypto.js`、`audio_ring_worklet.js`、`lunacast_client.js`、`lunacast_wasm.js`、`lunacast_wasm.wasm`）部署到 CDN 或 Nginx/Caddy HTTPS 站点（如 `https://meet.example.com`）。
+1. 运行 `./scripts/build_web_wasm.sh`，将构建后的完整 `web/` 目录部署到 CDN 或 Nginx/Caddy HTTPS 站点（如 `https://meet.example.com`）。保留所有 `.html`、`.js` 和 `.wasm` 文件的相对路径，包括动态导入的模块和音频工作线程脚本。将 `.wasm` 的 MIME 类型设置为 `application/wasm`。
 2. 将该前端源加入 `lunacast` 的 `--allowed-origins`。
 3. 在业务后端实现 `POST /api/token`，完成用户鉴权后签发作用域限定在房间内的 HS256 或 EdDSA JWT（格式与 `lunacast token --sub=<uid> --room=<room> --sources=camera,microphone,screen --ttl-sec=3600` 一致）。
 4. `/api/config` 直接下发 `wtUrl: "https://media.example.com:4433/moq"` 与 `adminUrl: "https://media.example.com:8443"`（指向 `lunacast` 原生 `--ws-listen` TLS 端口）。
@@ -328,7 +328,7 @@ sudo systemctl enable --now lunacast
 ### 5.6 v0.2 企业级扩展能力（Helm、合规录制、OBS RTMP 推流、AI Agent 与自动 E2EE 轮换）
 
 - **Helm 与全链路可观测**：使用标准 Chart [`deploy/helm/lunacast/`](../deploy/helm/lunacast/) 一键部署（通过 `helm lint`/`helm template` 校验，支持 `DaemonSet`/`StatefulSet`、`--server-mode=sfu|relay`、三级 `--cascade-reannounce` 及可选 `recorder`/`rtmpIngest`），导入 [`deploy/grafana/lunacast-overview.json`](../deploy/grafana/lunacast-overview.json)（覆盖 26 组 Prometheus 指标）并启用 [`deploy/k8s/monitoring/`](../deploy/k8s/monitoring/) 告警规则。
-- **合规录制与 DVR 点播回放**：签发录制器票据（`lunacast token --room=<id> --sub=rec1 --hidden=true --recorder=true --can-publish=false`）并运行 `lunacast-recorder record --room <id> --format both`（输出 `0600` `.moqa` + CMAF fMP4 + 可选 S3 SigV4 分片上传）。`web/meeting.html` 所有参会者自动收到房间 MSF Catalog 标记 `com.lunacast.recording.active.v1` 并点亮 **`● REC`** 指示徽章；使用 `lunacast-recorder replay` 回放并配合 `lunacast-cli fetch --from-ms <pts_ms>` 精准定位。
+- **合规录制与 DVR 点播回放**：签发录制器票据（`lunacast token --room=<id> --sub=rec1 --hidden=true --recorder=true --can-publish=false`）并运行 `lunacast-recorder record --room <id> --format both`（输出 `0600` `.moqa` + CMAF fMP4 + 可选 S3 SigV4 分片上传）。`web/meeting.html` 所有参会者自动收到房间 MSF Catalog 标记 `com.lunacast.recording.active.v1` 并点亮 **`● REC`** 指示徽章。`cmaf_outputs` 按轨道报告片段数和解密失败次数。请求录制的媒体轨道缺少 CMAF 片段时，录制器以非零状态退出。使用 `lunacast-recorder replay` 回放并配合 `lunacast-cli fetch --from-ms <pts_ms>` 定位。混合归档会从 `.moqa` 记录重建各轨时间线。CLI 通过目录中的 `depends` 字段选择对应时间线，也可以用 `--timeline-track` 手动指定。
 - 使用 **OBS 直播推流**时，运行 `lunacast-rtmp-ingest --rtmp-listen=0.0.0.0:1935 --tls-cert-file=... --tls-key-file=... --relay-addr=...`，打开 `web/watch.html` 播放 OBS 经 RTMP/RTMPS 推送的 H.264/H.265 视频和 AAC-LC（`mp4a.40.2`）或 Opus 音频，无需转码。
 - **实时 AI 语音 Agent 与自动 E2EE 纪元轮换**：配置 `--agent-dispatch-webhook=<https-url>` 实现首人入会自动调度与 `RESET_STREAM(CANCELLED=0x0)` 语音打断（见 `examples/05_ai_voice_agent_demo.sh`）；签发管理员票据（`lunacast token --room=<id> --sub=mod --admin=true`）向 `e2ee-ctrl` 发布 `lunacast.e2ee.epoch.v1` 事件驱动全员自动有界轮换（`cur < next <= cur + 64`）及可插拔 KMS/MLS PCS 密钥注入，踢人 Webhook 自动携带 `"recommended_e2ee_rotation": true`。
 

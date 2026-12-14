@@ -16,5 +16,6 @@ if [[ ! -f "$SRC_WASM" ]]; then
 fi
 
 cp "$SRC_WASM" "$DST_WASM"
+moon run --target native --deny-warn scripts/stage_sdk.mbtx
 SIZE_BYTES=$(wc -c < "$DST_WASM" | tr -d ' ')
 echo "Built $DST_WASM (${SIZE_BYTES} bytes)"

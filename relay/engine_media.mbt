@@ -10,11 +10,14 @@ fn scan_loc_fast_meta(props : BytesView) -> @loc.LocFastMeta {
 
 ///|
 /// Register upstream `SubgroupHeader` metadata so `FIRST_OBJECT` and `END_OF_GROUP` bits
-/// transfer verbatim even when the first object in a Subgroup has `object_id > 0` (`LOC-05` §4.3).
+/// transfer verbatim even when the first object has a nonzero ID.
+/// Supply the same unidirectional stream ID on chunks, FIN and reset. Zero
+/// denotes ordered, untagged input (it cannot be a QUIC unidirectional ID).
 pub fn RelayEngine::on_subgroup_header(
   self : RelayEngine,
   pub_peer : PeerId,
   hdr : @wire.SubgroupHeader,
+  stream_id~ : UInt64 = 0UL,
 ) -> Unit {
   guard self.peers.get(pub_peer.key) is Some(peer_state) else { return }
   let tid = peer_state.lookup_rx_track(hdr.track_alias)
@@ -40,6 +43,7 @@ pub fn RelayEngine::on_subgroup_header(
       !hdr.first_object
     )
   peer_state.upsert_rx_subgroup({
+    stream_id,
     track_alias: hdr.track_alias,
     group_id: hdr.group_id,
     subgroup_id: hdr.subgroup_id,
@@ -233,6 +237,7 @@ pub fn RelayEngine::on_object_chunk(
   pub_peer : PeerId,
   chunk : @wire.ObjectChunk,
   now_ms : UInt64,
+  stream_id~ : UInt64 = 0UL,
   on_ingested~ : (@wire.FullTrackName, FastObjectRef) -> Unit = (_, _) => (),
 ) -> Int32 {
   guard self.peers.get(pub_peer.key) is Some(peer_state) else { return 0 }
@@ -258,7 +263,9 @@ pub fn RelayEngine::on_object_chunk(
     )
     if is_first {
       meta = scan_loc_fast_meta(chunk.properties)
-      if cidx >= 0 && !peer_state.rx_subgroups[cidx].has_seen_obj {
+      if cidx >= 0 &&
+        !peer_state.rx_subgroups[cidx].has_seen_obj &&
+        peer_state.rx_subgroups[cidx].stream_id == stream_id {
         let prev = peer_state.rx_subgroups[cidx]
         sg_first_obj = prev.first_object_flag
         sg_eog = prev.end_of_group_flag
@@ -272,6 +279,7 @@ pub fn RelayEngine::on_object_chunk(
         // Check if this first object resolves a pending `FirstObjectId`-mode `SubgroupHeader`
         // whose `subgroup_id` was still 0 at header arrival time (e.g. first `object_id = K > 0`).
         let pidx = peer_state.find_pending_first_obj_subgroup_idx(
+          stream_id,
           chunk.track_alias,
           chunk.group_id,
         )
@@ -306,6 +314,7 @@ pub fn RelayEngine::on_object_chunk(
             group_id: chunk.group_id,
             subgroup_id: chunk.subgroup_id,
             is_first_obj_mode: false,
+            stream_id,
             first_object_flag: pending.first_object_flag,
             end_of_group_flag: pending.end_of_group_flag,
             has_seen_obj: true,
@@ -330,6 +339,7 @@ pub fn RelayEngine::on_object_chunk(
             group_id: chunk.group_id,
             subgroup_id: chunk.subgroup_id,
             is_first_obj_mode: false,
+            stream_id,
             first_object_flag: true,
             end_of_group_flag: chunk.end_of_group,
             has_seen_obj: true,
@@ -373,6 +383,33 @@ pub fn RelayEngine::on_object_chunk(
 }
 
 ///|
+/// An unresolved FirstObjectId header owns no downstream subgroup yet.
+/// In particular its reset must not abort an unrelated active subgroup zero.
+fn PeerState::retire_rx_subgroup(
+  self : PeerState,
+  stream_id : UInt64,
+  track_alias : UInt64,
+  group_id : UInt64,
+  subgroup_id : UInt64,
+) -> Bool {
+  let idx = self.find_rx_subgroup_idx(track_alias, group_id, subgroup_id)
+  if idx >= 0 &&
+    (stream_id == 0UL || self.rx_subgroups[idx].stream_id == stream_id) {
+    ignore(self.rx_subgroups.remove(idx))
+    return true
+  }
+  let pending = self.find_pending_first_obj_subgroup_idx(
+    stream_id, track_alias, group_id,
+  )
+  if pending >= 0 && (stream_id != 0UL || subgroup_id == 0UL) {
+    ignore(self.rx_subgroups.remove(pending))
+    return false
+  }
+  // An older stream can finish after its replacement has taken over.
+  idx < 0
+}
+
+///|
 /// Propagate upstream Subgroup `FIN` (`MoqtSession::SubgroupFinished`) to `TrackCache` AND
 /// every subscribed `PeerPacer` so downstream Subgroup streams receive FIN and free stream slots!
 pub fn RelayEngine::on_subgroup_finished(
@@ -382,19 +419,14 @@ pub fn RelayEngine::on_subgroup_finished(
   group_id : UInt64,
   end_of_group : Bool,
   subgroup_id~ : UInt64 = 0UL,
+  stream_id~ : UInt64 = 0UL,
   now_ms~ : UInt64 = 0UL,
 ) -> Unit {
   guard self.peers.get(pub_peer.key) is Some(peer_state) else { return }
-  let cidx = peer_state.find_rx_subgroup_idx(track_alias, group_id, subgroup_id)
-  if cidx >= 0 {
-    ignore(peer_state.rx_subgroups.remove(cidx))
-  } else if subgroup_id == 0UL {
-    let pidx = peer_state.find_pending_first_obj_subgroup_idx(
-      track_alias, group_id,
-    )
-    if pidx >= 0 {
-      ignore(peer_state.rx_subgroups.remove(pidx))
-    }
+  guard peer_state.retire_rx_subgroup(
+    stream_id, track_alias, group_id, subgroup_id,
+  ) else {
+    return
   }
   let tid = peer_state.lookup_rx_track(track_alias)
   if !tid.is_valid() {
@@ -429,19 +461,14 @@ pub fn RelayEngine::on_upstream_stream_reset(
   track_alias : UInt64,
   group_id : UInt64,
   subgroup_id : UInt64,
+  stream_id~ : UInt64 = 0UL,
   code~ : UInt64 = @wire.reset_delivery_timeout,
 ) -> Unit {
   guard self.peers.get(pub_peer.key) is Some(peer_state) else { return }
-  let cidx = peer_state.find_rx_subgroup_idx(track_alias, group_id, subgroup_id)
-  if cidx >= 0 {
-    ignore(peer_state.rx_subgroups.remove(cidx))
-  } else if subgroup_id == 0UL {
-    let pidx = peer_state.find_pending_first_obj_subgroup_idx(
-      track_alias, group_id,
-    )
-    if pidx >= 0 {
-      ignore(peer_state.rx_subgroups.remove(pidx))
-    }
+  guard peer_state.retire_rx_subgroup(
+    stream_id, track_alias, group_id, subgroup_id,
+  ) else {
+    return
   }
   let tid = peer_state.lookup_rx_track(track_alias)
   if !tid.is_valid() {
@@ -758,6 +785,12 @@ pub fn RelayEngine::handle_fetch(
       code=@wire.req_err_invalid_range,
       reason="FETCH Start Location exceeds Largest Object",
     )
+  }
+  // A cached suffix alone cannot satisfy an explicit earlier start. Proxy
+  // the whole request so response order and bounds are applied exactly once.
+  if has_upstream && hub.cache.starts_before_window(resolved_range, now_ms) {
+    self.telemetry.cache_misses += 1UL
+    return CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)
   }
   let predicate = fn(o : CachedObject) -> Bool {
     match fetch_rf {

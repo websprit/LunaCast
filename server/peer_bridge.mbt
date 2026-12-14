@@ -77,7 +77,6 @@ priv struct ActivePeerConn {
   ws_peers : Map[@relay.PeerId, ActiveWsPeer]
   is_mesh : Bool
   auth : AuthVerifier
-  mut last_claims : AuthClaims?
   stream_grants : Array[StreamAuthGrant]
   mut max_bitrate_bps : Int64
   media_rate : MediaRateLimiter
@@ -136,7 +135,6 @@ fn ActivePeerConn::new(
     ws_peers,
     is_mesh,
     auth,
-    last_claims: None,
     stream_grants: [],
     max_bitrate_bps: 0L,
     media_rate: MediaRateLimiter::new(),
@@ -344,8 +342,11 @@ fn ActivePeerConn::flush_moqt(
         sess.stop(sid, wire_code)
       }
       @session.ReleaseStream(sid) => {
-        if (sid & 2UL) == 0UL && self.wt is Some(wt_srv) {
-          ignore(wt_srv.release_bidi_stream(sid))
+        if (sid & 2UL) == 0UL {
+          remove_grant_from_list(self.stream_grants, sid)
+          if self.wt is Some(wt_srv) {
+            ignore(wt_srv.release_bidi_stream(sid))
+          }
         }
         self.queue_release(sess, sid, now_us)
       }
@@ -628,17 +629,7 @@ fn ActivePeerConn::remove_req_stream(
   self : ActivePeerConn,
   stream_id : UInt64,
 ) -> SubStreamKind? {
-  remove_grant_from_list(self.stream_grants, stream_id)
-  let mut i = 0
-  while i < self.req_streams.length() {
-    let (sid, kind) = self.req_streams[i]
-    if sid == stream_id {
-      ignore(self.req_streams.remove(i))
-      return Some(kind)
-    }
-    i += 1
-  }
-  None
+  retire_request(self.req_streams, self.stream_grants, stream_id)
 }
 
 ///|
@@ -794,6 +785,7 @@ fn ActivePeerConn::on_quic_session_wake(
     self.observe_media(sess)
   }
 
+  let mut input_sid = 0UL
   let ingest_chunk = fn(ch : @wire.ObjectChunk) -> Unit {
     if ch.delivery == @wire.Fetch {
       self.forward_upstream_fetch_chunk(ch, find_conn_by_peer)
@@ -812,6 +804,7 @@ fn ActivePeerConn::on_quic_session_wake(
           self.peer_id,
           ch,
           now_ms,
+          stream_id=input_sid,
           on_ingested=on_object_ingested,
         ),
       )
@@ -819,7 +812,7 @@ fn ActivePeerConn::on_quic_session_wake(
   }
 
   let on_sg_hdr = fn(hdr : @wire.SubgroupHeader) -> Unit {
-    relay.on_subgroup_header(self.peer_id, hdr)
+    relay.on_subgroup_header(self.peer_id, hdr, stream_id=input_sid)
   }
 
   // 2. Drain QUIC events -> feed unidirectional streams (`SETUP`!) BEFORE bidirectional streams.
@@ -838,6 +831,7 @@ fn ActivePeerConn::on_quic_session_wake(
         } else {
           let is_uni = (sid & 0x2UL) != 0UL
           if is_uni {
+            input_sid = sid
             self.moqt.on_uni_stream_data(
               sid,
               data[:],
@@ -918,6 +912,7 @@ fn ActivePeerConn::on_quic_session_wake(
             if self.media_trace is Some(trace) {
               trace.input_sid = sid
             }
+            input_sid = sid
             self.moqt.on_uni_stream_data(
               sid,
               view,

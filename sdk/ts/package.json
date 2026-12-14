@@ -11,17 +11,25 @@
       "import": "./src/index.js"
     },
     "./timeline": {
+      "types": "./types/timeline.d.ts",
       "import": "./src/event_timeline.js"
     },
     "./e2ee": {
-      "import": "../../web/e2ee_crypto.js"
-    }
+      "types": "./types/e2ee.d.ts",
+      "import": "./runtime/e2ee_crypto.js"
+    },
+    "./lunacast_wasm.wasm": "./runtime/lunacast_wasm.wasm"
   },
   "files": [
     "src/",
+    "runtime/lunacast_client.js",
+    "runtime/lunacast_wasm.js",
+    "runtime/lunacast_wasm.wasm",
+    "runtime/e2ee_crypto.js",
     "types/"
   ],
   "scripts": {
+    "prepack": "../../scripts/build_web_wasm.sh",
     "test": "node --test test/*.test.mjs"
   },
   "license": "Apache-2.0"

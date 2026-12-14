@@ -205,14 +205,14 @@ pub struct WorkerRuntime {
     (@sfu.ActiveSpeakerObserver, String)?,
   ]
   priv parsed_room_catalogs : Map[String, (UInt64, @msf.MsfCatalog)]
-  priv mut next_sfu_tick_ms : UInt64
+  priv mut next_control_tick_ms : UInt64
   priv room_catalog_aliases : Map[String, UInt64]
   priv room_catalog_empty_since : Map[String, UInt64]
   priv muted_participant_roles : Map[String, Bool]
   priv pending_room_syncs : @async.Queue[Bytes]
   priv webhook_queue : @async.Queue[(String, @sfu.WebhookEvent)]
   priv agent_dispatched_rooms : Map[String, UInt64]
-  priv active_recorder_peers : Map[@relay.PeerId, (String, String)]
+  priv active_recorder_peers : Map[(@relay.PeerId, String, String), Int64]
   priv conns : Map[Bytes, ActivePeerConn]
   priv sess_refs : Map[Bytes, @driver.QuicPeer]
   priv peer_to_cid : Map[@relay.PeerId, Bytes]
@@ -329,7 +329,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     temporal_rates: Map([]),
     audio_speaker_tid_cache: Map([]),
     parsed_room_catalogs: Map([]),
-    next_sfu_tick_ms: 0UL,
+    next_control_tick_ms: 0UL,
     room_catalog_aliases: Map([]),
     room_catalog_empty_since: Map([]),
     muted_participant_roles: Map([]),
@@ -419,10 +419,10 @@ pub fn WorkerRuntime::peer_auth_claims(
 ) -> AuthClaims? {
   if self.peer_to_cid.get(peer_id) is Some(cid) &&
     self.conns.get(cid) is Some(pc) {
-    return pc.last_claims
+    return latest_grant_claims(pc.stream_grants)
   }
   if self.ws_peers.get(peer_id) is Some(wp) {
-    return wp.last_claims
+    return latest_grant_claims(wp.stream_grants)
   }
   None
 }

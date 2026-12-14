@@ -477,7 +477,9 @@ pub async fn WorkerRuntime::run(
               ws_peers=self.ws_peers,
             )
           }
-          self.tick_sfu_controllers(ctx, now_us)
+        }
+        self.tick_worker_controllers(ctx, now_us)
+        if self.cfg.server_mode == Sfu {
           self.reap_empty_room_catalogs(ctx, now_us)
         }
         self.reap_idle_cascade_pulls(now_ms)

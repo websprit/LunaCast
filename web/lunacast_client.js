@@ -723,6 +723,7 @@ export class LunaCastSession {
           objectId: oid,
           isKeyframe: meta.isKeyframe,
           audioLevelDbov: meta.audioLevelDbov,
+          audioConfig: meta.audioConfig ?? null,
           timestampUs: meta.timestampUs,
           schedule: meta.schedule,
           // scheduleLocMeta just selected this publisher's playhead. Capture
@@ -800,6 +801,7 @@ export class LunaCastSession {
       try {
         while (!this.closed) {
           const { value, done } = await r.read();
+          if (this.wtBidiReaders.get(streamId) !== r) break;
           if (done) {
             if (!this.closed && this.client) {
               this.client.onBidiData(streamId, new Uint8Array(0), true);
@@ -815,6 +817,7 @@ export class LunaCastSession {
           }
         }
       } catch (err) {
+        if (this.wtBidiReaders.get(streamId) !== r) return;
         this.wtBidiWriters.delete(streamId);
         if (!this.closed && this.client) {
           const resetCode = err && typeof err.streamErrorCode === "number" ? BigInt(err.streamErrorCode >>> 0) : 0n;
@@ -1089,7 +1092,7 @@ export class LunaCastSession {
     }
   }
 
-  flushActions(media = null, update = null) {
+  flushActions(media = null, update = null, request = null) {
     if (this.closed || !this.client) return Promise.resolve();
     const actions = this.client.pollActions();
     if (actions.length === 0) return this.actionChain;
@@ -1118,14 +1121,18 @@ export class LunaCastSession {
         for (const act of ctrlActions) {
           if (this.closed) break;
           try {
-            await this._execAction(act);
+            const sent = await this._execAction(act);
+            if (request && act.type === "WriteStream" && act.streamId === request.streamId && act.data.length) {
+              request.written = sent === true;
+            }
           } catch (err) {
-            if (act.type === "OpenControlStream") throw err;
+            if (act.type === "OpenControlStream" ||
+                (request && act.type === "WriteStream" && act.streamId === request.streamId)) throw err;
           }
         }
       });
-      // Re-ground `this.actionChain` so an `OpenControlStream` rejection surfaces to its
-      // direct caller without permanently poisoning subsequent control actions!
+      // Only the direct caller observes the failed write. Later independent
+      // requests still run in order.
       this.actionChain = runPromise.catch(() => {});
     }
     // The legacy Wasm encoder appends the LOC frame to the polled actions.
@@ -1149,6 +1156,11 @@ export class LunaCastSession {
           // waited. REQUEST_UPDATE cannot start a new request stream.
           if (act.update || (act.streamId & 3n) === 1n) return;
           const bidi = await this.wt.createBidirectionalStream({sendOrder: CONTROL_SEND_ORDER});
+          if (this.closed) {
+            bidi.writable.abort().catch(() => {});
+            bidi.readable.cancel().catch(() => {});
+            return false;
+          }
           writer = bidi.writable.getWriter();
           this.wtBidiWriters.set(act.streamId, writer);
           this._pumpWtBidiReadable(act.streamId, bidi.readable);
@@ -1160,6 +1172,7 @@ export class LunaCastSession {
           // stream can race. Never serialize the media queue on its FIN ACK.
           if (act.fin && act.repair) writer.close().catch(() => {});
           else if (act.fin) await writer.close();
+          return true;
         } finally {
           if (act.fin) this.wtBidiWriters.delete(act.streamId);
         }
@@ -1195,6 +1208,7 @@ export class LunaCastSession {
         if (act.update && !this.qmux.pendingUpdates.delete(act.update)) return;
         const written = this.qmux.sendStreamData(act.streamId, act.data, act.fin);
         if (act.update) act.update.written = written;
+        return written;
       } else if (act.type === "OpenUniDataStream") {
         this.qmux.sendUni(act.data, act.fin);
       } else if (act.type === "ResetStream") {
@@ -1260,19 +1274,46 @@ export class LunaCastSession {
     }
   }
 
+  // A stream ID is allocated by Wasm before the transport opens the stream.
+  // Resolve only after its first write. Remote acceptance/rejection still
+  // arrives separately as an event.
+  async _sendRequest(streamId) {
+    const request = { streamId, written: false };
+    try {
+      await this.flushActions(null, null, request);
+      if (!request.written || this.closed) throw new Error("Request stream was not written");
+      return streamId;
+    } catch (err) {
+      this._cleanupSubStream(streamId);
+      const reader = this.wtBidiReaders.get(streamId);
+      const writer = this.wtBidiWriters.get(streamId);
+      this.wtBidiReaders.delete(streamId);
+      this.wtBidiWriters.delete(streamId);
+      if (reader) reader.cancel().catch(() => {});
+      if (writer) writer.abort().catch(() => {});
+      // Release the pending request, publication and any in-flight token
+      // registration. A reset cannot open a replacement request stream.
+      if (!this.closed && this.client?.onStreamReset) {
+        this.client.onStreamReset(streamId, 0n);
+        this.drainEvents();
+        this.flushActions().catch(() => {});
+      }
+      throw err;
+    }
+  }
+
   async publishTrack(nsParts, trackName, trackAlias = 0n) {
     const sid = this.client.publishTrack(nsParts, trackName, trackAlias);
-    await this.flushActions();
-    return sid;
+    return this._sendRequest(sid);
   }
 
   async subscribeTrack(nsParts, trackName, opts = {}) {
     const sid = this.client.subscribeTrack(nsParts, trackName, opts);
     if (sid !== null && sid !== undefined) {
+      if (trackName === "catalog") this.catalogStreamIds.add(sid);
       this.streamIdToTrack.set(sid, { namespace: [...nsParts], name: trackName });
     }
-    await this.flushActions();
-    return sid;
+    return this._sendRequest(sid);
   }
 
   async subscribeEventTimeline(nsParts, trackName, opts = {}) {
@@ -1281,8 +1322,7 @@ export class LunaCastSession {
       this.catalogStreamIds.add(sid);
       this.streamIdToTrack.set(sid, { namespace: [...nsParts], name: trackName });
     }
-    await this.flushActions();
-    return sid;
+    return this._sendRequest(sid);
   }
 
   async publishEventTimeline(opts, scheduling = null) {
@@ -1299,8 +1339,7 @@ export class LunaCastSession {
     if (sid !== null && sid !== undefined) {
       this.catalogStreamIds.add(sid);
     }
-    await this.flushActions();
-    return sid;
+    return this._sendRequest(sid);
   }
 
   async unpublishTrack(streamId) {

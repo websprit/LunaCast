@@ -154,6 +154,15 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
             }
             ignore(self.remove_pending_sub_sid(stream_id))
             self.sub_sid_alias[stream_id] = track_alias
+            // The same catalog protocol is used for room and ordinary
+            // publisher namespaces. Only an accepted request changes state.
+            if self.moqt.rx_track_for_alias(track_alias) is Some(track) &&
+              track.name == b"catalog" {
+              self.catalog_track = Some(track)
+              self.current_catalog = None
+              self.last_catalog_loc = None
+              self.audio_track_keys.clear()
+            }
             self.pending_events.push(
               SubscribeAccepted(stream_id~, track_alias~),
             )

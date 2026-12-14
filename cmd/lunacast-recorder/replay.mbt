@@ -30,47 +30,27 @@ async fn run_replay(o : RecOpts) -> Unit {
     raise Failure::Failure("MOQA archive contains 0 records")
   }
 
-  // Load `.mediatimeline.json` if present alongside `.moqa`, otherwise synthesize one from records.
-  let tl_path = "\{o.input_path}.mediatimeline.json"
-  let timeline : @msf.MediaTimeline = @archive.read_media_timeline_file(tl_path) catch {
-    _ => {
-      let entries : Array[@msf.MediaTimelineEntry] = []
-      let mut prev_g = 0UL
-      let mut has_prev = false
-      let base_ms = all_records[0].arrival_ms
-      for r in all_records {
-        if !has_prev || r.group_id > prev_g {
-          has_prev = true
-          prev_g = r.group_id
-          let pts = if r.arrival_ms >= base_ms {
-            (r.arrival_ms - base_ms).reinterpret_as_int64()
-          } else {
-            0L
-          }
-          entries.push({
-            media_pts_ms: pts,
-            group_id: r.group_id,
-            object_id: r.object_id,
-            wallclock_ms: r.arrival_ms.reinterpret_as_int64(),
-          })
-        }
-      }
-      @msf.Explicit(entries)
+  // A mixed v1 sidecar contains no track IDs. Use its object records to
+  // reconstruct each track's index, with one shared recording time origin.
+  let timelines = @archive.moqa_track_timelines(all_records)
+  if timelines.length() == 1 {
+    let path = "\{o.input_path}.mediatimeline.json"
+    if (Some(@archive.read_media_timeline_file(path)) catch { _ => None })
+      is Some(tl) {
+      timelines[all_records[0].track_key] = tl
     }
   }
-
-  let start_group : UInt64 = if o.from_ms > 0L {
-    match timeline.seek_by_media_time_ms(o.from_ms) {
-      Some(e) => e.group_id
-      None => 0UL
+  let starts : Map[String, UInt64] = Map([])
+  for key, timeline in timelines {
+    starts[key] = if o.from_ms > 0L &&
+      timeline.seek_by_media_time_ms(o.from_ms) is Some(e) {
+      e.group_id
+    } else {
+      0UL
     }
-  } else {
-    0UL
   }
-  let replay_records = @archive.filter_moqa_records_from_group(
-    all_records,
-    start_group~,
-  )
+  let replay_records = all_records.filter(r => r.group_id >= starts[r.track_key])
+  let start_group = starts[all_records[0].track_key]
 
   let cfg = build_rec_client_config(o)
   let cli = @client.MoqtClient::connect(cfg)
@@ -110,143 +90,154 @@ async fn run_replay(o : RecOpts) -> Unit {
           })
       }
       // Disambiguate colliding track names when `--ns` collapses multiple publisher namespaces.
-      let base_key = "\{format_track_key_str({ track_ns: wns, name: @utf8.encode(orig_name[:]) })}"
-      let dup_cnt = used_wire_names.get(base_key).unwrap_or(0)
-      used_wire_names[base_key] = dup_cnt + 1
-      let final_name = if dup_cnt == 0 {
+      let base = if orig_name == "catalog" ||
+        orig_name == "mediatimeline" ||
+        orig_name.has_prefix("mediatimeline-") {
+        "media-\{orig_name}"
+      } else {
         orig_name
-      } else {
-        "\{orig_name}_\{dup_cnt + 1}"
       }
-      let wtr : @wire.FullTrackName = {
+      let mut suffix = 1
+      let mut candidate : @wire.FullTrackName = {
         track_ns: wns,
-        name: @utf8.encode(final_name[:]),
+        name: @utf8.encode(base[:]),
       }
-      wire_tracks[r.track_key] = wtr
+      while used_wire_names.contains(format_track_key_str(candidate)) {
+        suffix += 1
+        candidate = { ..candidate, name: @utf8.encode("\{base}_\{suffix}"[:]), }
+      }
+      used_wire_names[format_track_key_str(candidate)] = suffix
+      wire_tracks[r.track_key] = candidate
     }
   }
 
-  let root_ns : @wire.TrackNamespace = match replay_ns_override {
-    Some(ns) => ns
-    None =>
-      if !track_order.is_empty() {
-        wire_tracks.get(track_order[0]).unwrap().track_ns
-      } else {
-        { parts: [b"vod"], }
-      }
-  }
-  let root_ns_str = {
-    let sb = StringBuilder(capacity=32)
-    for i = 0; i < root_ns.parts.length(); i = i + 1 {
-      if i > 0 {
-        sb.write_char('/')
-      }
-      sb.write_string(@utf8.decode(root_ns.parts[i][:]) catch { _ => "vod" })
-    }
-    sb.to_string()
-  }
-
-  // Publish VOD `catalog` (alias 1) and `mediatimeline` (alias 2).
-  let cat_tr : @wire.FullTrackName = { track_ns: root_ns, name: b"catalog", }
-  let mtl_tr : @wire.FullTrackName = {
-    track_ns: root_ns,
-    name: b"mediatimeline",
-  }
+  let groups : Map[String, Array[String]] = Map([])
+  let sources : Map[String, Array[@client.FetchObject]] = Map([])
   let dvr_props : Array[@wire.KeyValuePair] = [
-    @wire.KeyValuePair::IntPair(@wire.prop_max_cache_duration, 600_000UL),
+    @wire.IntPair(@wire.prop_max_cache_duration, 600_000UL),
   ]
   let pub_sids : Array[UInt64] = []
-  if cli.publish_track_with_props(cat_tr, 1UL, dvr_props) is Some(sid) {
+  let publish = fn(track : @wire.FullTrackName, track_alias : UInt64) raise {
+    guard cli.publish_track_with_props(track, track_alias, dvr_props)
+      is Some(sid) else {
+      raise Failure::Failure("cannot publish \{format_track_key_str(track)}")
+    }
     pub_sids.push(sid)
   }
-  if cli.publish_track_with_props(mtl_tr, 2UL, dvr_props) is Some(sid) {
-    pub_sids.push(sid)
-  }
-
-  let msf_tracks : Array[@msf.MsfTrack] = []
-  let dep_names : Array[Json] = []
   for tk in track_order {
-    let wtr = wire_tracks.get(tk).unwrap()
-    let al = track_aliases.get(tk).unwrap()
-    if cli.publish_track_with_props(wtr, al, dvr_props) is Some(sid) {
-      pub_sids.push(sid)
-    }
-    let tr_name = @utf8.decode(wtr.name[:]) catch { _ => "track" }
-    dep_names.push(Json::string(tr_name))
-    let low = tr_name.to_lower()
-    let is_aud = low.contains("audio") || low.contains("mic")
-    let fields : Map[String, Json] = Map([
-      ("name", Json::string(tr_name)),
-      ("namespace", Json::string(root_ns_str)),
-      ("packaging", Json::string("loc")),
-      ("isLive", Json::boolean(false)),
-      ("role", Json::string(if is_aud { "audio" } else { "video" })),
-      ("codec", Json::string(if is_aud { "opus" } else { "avc1.42e01e" })),
-      ("bitrate", Json::number(if is_aud { 48000.0 } else { 1200000.0 })),
-    ])
-    if is_aud {
-      fields["samplerate"] = Json::number(48000.0)
-      fields["channelConfig"] = Json::string("1")
-    } else {
-      fields["framerate"] = Json::number(30.0)
-    }
-    if (Some(@msf.MsfTrack::from_fields(fields)) catch { _ => None })
-      is Some(mt) {
-      msf_tracks.push(mt)
-    }
+    let tr = wire_tracks[tk]
+    let (ns, _) = split_track_key(format_track_key_str(tr))
+    let keys = groups.get(ns).unwrap_or([])
+    keys.push(tk)
+    groups[ns] = keys
+    sources[format_track_key_str(tr)] = []
+    publish(tr, track_aliases[tk])
   }
-  if (Some(
-      @msf.MsfTrack::from_fields(
-        Map([
-          ("name", Json::string("mediatimeline")),
-          ("namespace", Json::string(root_ns_str)),
-          ("packaging", Json::string("mediatimeline")),
-          ("isLive", Json::boolean(false)),
-          ("role", Json::string("mediatimeline")),
-          ("depends", Json::array(dep_names)),
-        ]),
-      ),
-    ) catch {
-      _ => None
+  // Index historical objects once. FETCH can reach earlier groups even when
+  // the live replay was started in the middle of the recording.
+  let by_key : Map[String, Array[@client.FetchObject]] = Map([])
+  for key, tr in wire_tracks {
+    by_key[key] = sources[format_track_key_str(tr)]
+  }
+  for r in all_records {
+    by_key[r.track_key].push({
+      group_id: r.group_id,
+      subgroup_id: r.subgroup_id,
+      object_id: r.object_id,
+      properties: r.properties,
+      payload: r.payload,
     })
-    is Some(mtl_meta) {
-    msf_tracks.push(mtl_meta)
   }
-
-  let vod_cat = @msf.MsfCatalog::new(msf_tracks, is_complete=true)
-  let cat_bytes = @msf.encode_catalog_bytes(Independent(vod_cat))
-  let mtl_bytes = @msf.encode_media_timeline_bytes(timeline)
-
-  // Register FETCH responder so subscribers can FETCH catalog, mediatimeline, or any media track!
-  cli.set_fetch_responder(fn(req_tr, _rid) {
-    if req_tr == cat_tr {
-      return [(1UL, 0UL, cat_bytes)]
-    }
-    if req_tr == mtl_tr {
-      return [(1UL, 0UL, mtl_bytes)]
-    }
-    let out : Array[(UInt64, UInt64, Bytes)] = []
-    for r in all_records {
-      if wire_tracks.get(r.track_key) == Some(req_tr) {
-        out.push((r.group_id, r.object_id, r.payload))
+  let metadata : Array[(UInt64, Bytes)] = []
+  let register_metadata = fn(tr : @wire.FullTrackName, bytes : Bytes) raise {
+    let track_alias = next_alias
+    next_alias += 1UL
+    publish(tr, track_alias)
+    metadata.push((track_alias, bytes))
+    sources[format_track_key_str(tr)] = [
+      {
+        group_id: 1UL,
+        subgroup_id: 0UL,
+        object_id: 0UL,
+        properties: b"",
+        payload: bytes,
+      },
+    ]
+  }
+  for ns, keys in groups {
+    let root_ns = wire_tracks[keys[0]].track_ns
+    let tracks : Array[@msf.MsfTrack] = []
+    for index, key in keys {
+      let tr = wire_tracks[key]
+      let name = @utf8.decode(tr.name[:])
+      let low = name.to_lower()
+      let is_audio = low.contains("audio") || low.contains("mic")
+      let media = if is_audio {
+        @msf.MsfTrack::audio(
+          name,
+          codec="opus",
+          bitrate=48000L,
+          samplerate=48000L,
+          channel_config="1",
+          track_ns=ns,
+          is_live=false,
+        )
+      } else {
+        @msf.MsfTrack::video(
+          name,
+          codec="avc1.42e01e",
+          bitrate=1200000L,
+          framerate=30.0,
+          track_ns=ns,
+          is_live=false,
+        )
       }
+      tracks.push(media)
+      // Leave the default name available to legacy single-track clients.
+      let tl_name = if index == 0 {
+        "mediatimeline"
+      } else {
+        "mediatimeline-\{index+1}"
+      }
+      tracks.push(
+        @msf.MsfTrack::from_fields({
+          "name": Json::string(tl_name),
+          "namespace": Json::string(ns),
+          "packaging": Json::string("mediatimeline"),
+          "isLive": Json::boolean(false),
+          "role": Json::string("mediatimeline"),
+          "depends": Json::array([Json::string(name)]),
+        }),
+      )
+      register_metadata(
+        { track_ns: root_ns, name: @utf8.encode(tl_name[:]), },
+        @msf.encode_media_timeline_bytes(timelines[key]),
+      )
     }
-    out
+    let catalog = @msf.MsfCatalog::new(tracks, is_complete=true)
+    register_metadata(
+      { track_ns: root_ns, name: b"catalog", },
+      @msf.encode_catalog_bytes(Independent(catalog)),
+    )
+  }
+  cli.set_fetch_object_responder((tr, _, _) => {
+    sources.get(format_track_key_str(tr)).unwrap_or([])
   })
 
-  // Wait for PUBLISH REQUEST_OKs before publishing objects.
   for _i = 0; _i < 100 && cli.pub_ok_count() < pub_sids.length(); _i = _i + 1 {
     cli.pump_once(wait_ms=10)
   }
-
-  // Publish VOD catalog + mediatimeline objects (so Relay caches them for direct FETCH too!).
-  cli.send_subgroup_object(1UL, 1UL, 0UL, b""[:], cat_bytes[:])
-  cli.send_subgroup_object(2UL, 1UL, 0UL, b""[:], mtl_bytes[:])
+  if cli.pub_ok_count() != pub_sids.length() {
+    raise Failure::Failure("replay publications were not accepted")
+  }
+  for (track_alias, data) in metadata {
+    cli.send_subgroup_object(track_alias, 1UL, 0UL, b""[:], data[:])
+  }
   for _p = 0; _p < 8; _p = _p + 1 {
     cli.pump_once(wait_ms=5)
   }
 
-  // Stream all archived objects from `start_group` onward.
+  // Each track starts at its own group for this media time.
   for r in replay_records {
     if track_aliases.get(r.track_key) is Some(al) {
       guard cli.wait_publish_slot(r.payload.length()) else {
@@ -260,6 +251,7 @@ async fn run_replay(o : RecOpts) -> Unit {
         r.object_id,
         r.properties[:],
         r.payload[:],
+        subgroup_id=r.subgroup_id,
       )
       cli.pump_once(wait_ms=3)
     }

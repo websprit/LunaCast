@@ -77,9 +77,7 @@ priv struct WsTxItem {
   wire : Bytes
   ack_psid : UInt64
   ack_bytes : Int32
-  is_ws_close : Bool
-  close_code : @websocket.CloseCode
-  close_reason : String
+  terminal : Bool
 }
 
 ///|

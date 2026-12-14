@@ -566,6 +566,9 @@ pub fn lunacast_client_schedule_loc_meta(
   if f.audio_level_dbov is Some(_) {
     flags = flags | 2
   }
+  if !f.audio_config.is_empty() {
+    flags = flags | 8
+  }
   buf.write_byte(flags.to_byte())
   buf.write_byte(f.audio_level_dbov.unwrap_or(b'\x7F'))
   write_u64_le(buf, f.timestamp_us.reinterpret_as_uint64())
@@ -582,6 +585,7 @@ pub fn lunacast_client_schedule_loc_meta(
     }
   }
   encode_track_name_le(buf, f.track)
+  buf.write_bytesview(f.audio_config[:])
   wasm_host.out_buf = buf.to_bytes()
   1
 }
@@ -863,6 +867,9 @@ pub fn lunacast_client_poll_events(handle : Int32) -> Int32 {
             (late_by_us.reinterpret_as_uint64(), 0UL)
           }
         }
+        if !f.audio_config.is_empty() {
+          fl = fl | 8
+        }
         buf.write_byte(fl.to_byte())
         buf.write_byte(dbov)
         write_u64_le(buf, f.timestamp_us.reinterpret_as_uint64())
@@ -870,6 +877,10 @@ pub fn lunacast_client_poll_events(handle : Int32) -> Int32 {
         write_u64_le(buf, s2)
         write_u32_le(buf, f.payload.length())
         buf.write_bytesview(f.payload[:])
+        if !f.audio_config.is_empty() {
+          write_u32_le(buf, f.audio_config.length())
+          buf.write_bytesview(f.audio_config[:])
+        }
       }
       Goaway(new_session_uri~, timeout_ms~) => {
         buf.write_byte(b'\x07')

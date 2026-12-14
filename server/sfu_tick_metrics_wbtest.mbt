@@ -8,7 +8,7 @@ test "SFU tick metrics skip repeated driver wakes inside the interval" {
   )
   let ctx = new_mirror_ctx()
   for now_us in [0L, 0L, 555L, 99_999L, 100_000L, 100_000L, 199_999L] {
-    rt.tick_sfu_controllers(ctx, now_us)
+    rt.tick_worker_controllers(ctx, now_us)
   }
   assert_eq(rt.sfu_tick_hist.count, 2UL)
 }

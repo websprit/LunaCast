@@ -204,7 +204,7 @@ flowchart TD
 ```
 
 - **协议边界声明**：`moonquic::Endpoint` 固定 `cid_size = 8`，无法承载 `draft-ietf-quic-load-balancers-22` 所需的 16 字节 AES-ECB 分组。LunaCast 因此采用参考 QUIC-LB 3-bit `Config Rotation` 前缀（`Rot`）的**私有两级 8B 路由格式**，首字节不保留常量版本指纹，由外层 L4 网关与 `cid_router` 直接解码。
-- `NodeId`（16-bit，最高 65,535 节点）与 `WorkerSlotId`（8-bit，单机最高 256 核）将每条 QUIC 连接固定到所属主机与 Worker，在 Wi-Fi/5G 迁移及相邻进程重启时保持 **0 重路由、0 断流**；QUIC v1 与 v2 的 `Initial` 及 `0-RTT` 长头包均走 Initial 路由路径，不误丢 `0-RTT`。
+- `NodeId`（16-bit，最高 65,535 节点）与 `WorkerSlotId`（8-bit，单机最高 256 核）将每条 QUIC 连接固定到所属主机与 Worker，在 Wi-Fi/5G 迁移及相邻进程重启时保留路由绑定。所属 Worker 退出时，受影响的连接需要重建。QUIC v1 与 v2 的 `Initial` 及 `0-RTT` 长头包均走 Initial 路由路径，不误丢 `0-RTT`。
 - `obfuscated_route = (NodeId || WorkerSlotId) ^ splitmix64_24(cluster_secret, nonce32)` 使用完整 **32-bit OS CSPRNG Nonce** 并附带 4,096 槽本地防重环（`CidGenerator` 遇 CSPRNG 故障直接报错，绝不静默退回计数器或硬编码默认密钥）。5-bit `Chk5` 仅作快速噪声过滤（$1/32$ 误包过滤），不承担密码学认证；eBPF 可在 $O(1)$ 无循环指令内解码。
 
 <a id="platform-support"></a>

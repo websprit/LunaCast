@@ -1,7 +1,7 @@
 ///|
 /// Per-stream authorization grant binding, periodic expiry sweeping, and role-level mute tracking.
-/// Prevents single-slot `last_claims` overwrite from escaping `/kick`, enforces JWT `exp` on
-/// long-lived subscriptions/publications, and blocks track-name rotation bypasses of `/mute`.
+/// Enforces `/kick` and JWT `exp` on every live request, including
+/// long-lived subscriptions and publications.
 
 ///|
 priv enum GrantRoomScope {
@@ -13,11 +13,8 @@ priv enum GrantRoomScope {
 ///|
 priv struct StreamAuthGrant {
   stream_id : UInt64
-  subject : String
+  claims : AuthClaims
   room_scope : GrantRoomScope
-  jti : String
-  generation : Int64
-  exp_sec : Int64?
 }
 
 ///|
@@ -37,32 +34,70 @@ fn grant_scope_room_id(scope : GrantRoomScope) -> String {
 }
 
 ///|
-let max_stream_grants_per_conn : Int32 = 256
-
-///|
 fn record_grant_in_list(
   list : Array[StreamAuthGrant],
   stream_id : UInt64,
   claims : AuthClaims,
-) -> Unit {
+) -> Bool {
   let g : StreamAuthGrant = {
     stream_id,
-    subject: claims.subject,
+    claims,
     room_scope: classify_root_room_scope(claims.root),
-    jti: claims.jti,
-    generation: claims.generation,
-    exp_sec: claims.exp_sec,
   }
-  for i = 0; i < list.length(); i = i + 1 {
-    if list[i].stream_id == stream_id {
-      list[i] = g
-      return
-    }
-  }
-  if list.length() >= max_stream_grants_per_conn {
-    ignore(list.remove(0))
+  // Preserve authorization order so retiring the newest request restores
+  // the claims of the most recently authorized live stream.
+  remove_grant_from_list(list, stream_id)
+  // Authorization precedes request admission. An over-limit request must
+  // never evict a live grant, even when the request is rejected later.
+  if list.length() >= max_req_streams_per_conn {
+    return false
   }
   list.push(g)
+  true
+}
+
+///|
+fn bind_request_grant(
+  session : @session.MoqtSession,
+  grants : Array[StreamAuthGrant],
+  stream_id : UInt64,
+  claims : AuthClaims,
+) -> Bool {
+  guard record_grant_in_list(grants, stream_id, claims) else {
+    ignore(
+      session.respond_error(
+        stream_id,
+        @wire.req_err_excessive_load,
+        reason=b"request stream limit reached",
+      ),
+    )
+    return false
+  }
+  true
+}
+
+///|
+fn retire_request(
+  req_streams : Array[(UInt64, SubStreamKind)],
+  stream_grants : Array[StreamAuthGrant],
+  stream_id : UInt64,
+) -> SubStreamKind? {
+  remove_grant_from_list(stream_grants, stream_id)
+  for i = 0; i < req_streams.length(); i = i + 1 {
+    if req_streams[i].0 == stream_id {
+      return Some(req_streams.remove(i).1)
+    }
+  }
+  None
+}
+
+///|
+fn latest_grant_claims(list : Array[StreamAuthGrant]) -> AuthClaims? {
+  if list.is_empty() {
+    None
+  } else {
+    Some(list[list.length() - 1].claims)
+  }
 }
 
 ///|
@@ -96,7 +131,6 @@ fn room_matches_scope(
 ///|
 fn list_matches_revoked_subject(
   list : Array[StreamAuthGrant],
-  last_claims : AuthClaims?,
   revocation_key : String,
   revoke_below_gen : Int64,
 ) -> Bool {
@@ -104,15 +138,9 @@ fn list_matches_revoked_subject(
     Some((r, u)) => (r, u)
     None => ("", revocation_key)
   }
-  if last_claims is Some(c) &&
-    c.subject == uid &&
-    c.generation < revoke_below_gen &&
-    room_matches_scope(classify_root_room_scope(c.root), target_room) {
-    return true
-  }
   for g in list {
-    if g.subject == uid &&
-      g.generation < revoke_below_gen &&
+    if g.claims.subject == uid &&
+      g.claims.generation < revoke_below_gen &&
       room_matches_scope(g.room_scope, target_room) {
       return true
     }
@@ -123,7 +151,6 @@ fn list_matches_revoked_subject(
 ///|
 fn list_max_gen_for_subject(
   list : Array[StreamAuthGrant],
-  last_claims : AuthClaims?,
   revocation_key : String,
 ) -> Int64 {
   let (target_room, uid) = match parse_room_revocation_key(revocation_key) {
@@ -131,17 +158,11 @@ fn list_max_gen_for_subject(
     None => ("", revocation_key)
   }
   let mut best = 0L
-  if last_claims is Some(c) &&
-    c.subject == uid &&
-    room_matches_scope(classify_root_room_scope(c.root), target_room) &&
-    c.generation > best {
-    best = c.generation
-  }
   for g in list {
-    if g.subject == uid &&
+    if g.claims.subject == uid &&
       room_matches_scope(g.room_scope, target_room) &&
-      g.generation > best {
-      best = g.generation
+      g.claims.generation > best {
+      best = g.claims.generation
     }
   }
   best
@@ -150,37 +171,23 @@ fn list_max_gen_for_subject(
 ///|
 fn list_has_expired_or_revoked_grant(
   list : Array[StreamAuthGrant],
-  last_claims : AuthClaims?,
   auth : AuthVerifier,
   now_sec : Int64,
 ) -> Bool {
   let leeway_sec = auth.leeway_sec
   for g in list {
-    if !g.jti.is_empty() && auth.revoked_jti.contains(g.jti) {
+    if !g.claims.jti.is_empty() && auth.revoked_jti.contains(g.claims.jti) {
       return true
     }
     if auth.is_subject_revoked(
-        g.subject,
-        g.generation,
+        g.claims.subject,
+        g.claims.generation,
         room_id=grant_scope_room_id(g.room_scope),
       ) {
       return true
     }
-    if now_sec > 0L && g.exp_sec is Some(exp) && now_sec > exp + leeway_sec {
-      return true
-    }
-  }
-  if last_claims is Some(c) {
-    if !c.jti.is_empty() && auth.revoked_jti.contains(c.jti) {
-      return true
-    }
-    let c_room = extract_room_id_from_root(c.root).unwrap_or("")
-    if auth.is_subject_revoked(c.subject, c.generation, room_id=c_room) {
-      return true
-    }
-    if list.is_empty() &&
-      now_sec > 0L &&
-      c.exp_sec is Some(exp) &&
+    if now_sec > 0L &&
+      g.claims.exp_sec is Some(exp) &&
       now_sec > exp + leeway_sec {
       return true
     }
@@ -196,14 +203,14 @@ fn WorkerRuntime::max_live_generation_for(
   let mut best = 0L
   for _, pc in self.conns {
     if !pc.closed {
-      let g = list_max_gen_for_subject(pc.stream_grants, pc.last_claims, uid)
+      let g = list_max_gen_for_subject(pc.stream_grants, uid)
       if g > best {
         best = g
       }
     }
   }
   for _, wp in self.ws_peers {
-    let g = list_max_gen_for_subject(wp.stream_grants, wp.last_claims, uid)
+    let g = list_max_gen_for_subject(wp.stream_grants, uid)
     if g > best {
       best = g
     }
@@ -220,16 +227,12 @@ fn WorkerRuntime::sweep_expired_auth_sessions(
   if !self.auth.is_enabled() {
     return
   }
-  let now_sec = now_us / 1_000_000L
+  // JWT exp is in Unix seconds. QUIC close deadlines use driver-relative us.
+  let now_sec = @async.now() / 1000L
   for cid, pc in self.conns {
     if !pc.closed &&
       !pc.is_mesh &&
-      list_has_expired_or_revoked_grant(
-        pc.stream_grants,
-        pc.last_claims,
-        self.auth,
-        now_sec,
-      ) {
+      list_has_expired_or_revoked_grant(pc.stream_grants, self.auth, now_sec) {
       if self.sess_refs.get(cid) is Some(sess) {
         sess.close(
           @wire.err_unauthorized,
@@ -243,12 +246,7 @@ fn WorkerRuntime::sweep_expired_auth_sessions(
   }
   let dead_ws : Array[@relay.PeerId] = []
   for pid, wp in self.ws_peers {
-    if list_has_expired_or_revoked_grant(
-        wp.stream_grants,
-        wp.last_claims,
-        self.auth,
-        now_sec,
-      ) {
+    if list_has_expired_or_revoked_grant(wp.stream_grants, self.auth, now_sec) {
       (wp.kick_fn)(@wire.err_unauthorized)
       dead_ws.push(pid)
     }

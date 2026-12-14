@@ -311,7 +311,7 @@ pub fn route_udp_packet(
 pub struct CidGenerator {
   node_id : UInt16
   worker_slot : Byte
-  mut secret : CidSecret
+  priv mut secret : CidSecret
   priv ring : FixedArray[UInt32]
   priv mut ring_len : Int32
   priv mut ring_pos : Int32

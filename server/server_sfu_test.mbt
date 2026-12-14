@@ -441,7 +441,7 @@ async test "Phase 7: Auto MSF Room Catalog + True Multi-Track altGroup Simulcast
     assert_eq(init_objs.length(), 1)
     assert_eq(init_objs[0].2, b"FRAME_720P_INIT")
 
-    // 3. Advance >120ms so `tick_sfu_controllers` runs Water-Fill BWE (`350 kbps` -> selects `video-180p`)
+    // 3. Advance >120ms so `tick_worker_controllers` runs Water-Fill BWE (`350 kbps` -> selects `video-180p`)
     //    and enters `SimulcastSwitcher` overlap mode awaiting a clean 180p IDR keyframe!
     @async.sleep(130)
     sub_cli.pump_once(wait_ms=5)

@@ -291,6 +291,8 @@ pub let prop_prior_object_id_gap : UInt64
 
 pub let prop_subgroup_delivery_timeout : UInt64
 
+pub fn property_in_ranges(BytesView, UInt64, Array[FilterRange]) -> Bool
+
 pub let pub_done_excessive_load : UInt64
 
 pub let pub_done_expired : UInt64
@@ -312,6 +314,8 @@ pub let pub_done_unauthorized : UInt64
 pub let pub_done_update_failed : UInt64
 
 pub fn put_varint_into(FixedArray[Byte], Int32, UInt64) -> Int32
+
+pub fn ranges_contain(Array[FilterRange], UInt64) -> Bool
 
 pub let req_err_conflicting_filters : UInt64
 

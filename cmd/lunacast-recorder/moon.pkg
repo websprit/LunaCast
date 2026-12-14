@@ -9,6 +9,7 @@ import {
   "websprit/lunacast/client",
   "websprit/lunacast/moqt/wire",
   "websprit/lunacast/msf",
+  "websprit/lunacast/loc",
 }
 
 pkgtype(kind: "executable")

@@ -204,7 +204,7 @@ flowchart TD
 ```
 
 - **Protocol Boundary**: `moonquic::Endpoint` fixes `cid_size = 8`, which cannot carry the 16-byte AES-ECB block of `draft-ietf-quic-load-balancers-22`. LunaCast therefore defines a **private two-level 8B routing format** referencing QUIC-LB's 3-bit `Config Rotation` prefix (`Rot`), with no static version fingerprint in byte 0; external L4 gateways and `cid_router` decode it directly.
-- `NodeId` (16-bit, up to 65,535 nodes) and `WorkerSlotId` (8-bit, up to 256 cores/node) pin each QUIC connection to its owning host and Worker across Wi-Fi/5G migration and sibling restarts. Both QUIC v1 and v2 `Initial` and `0-RTT` long-header packets route through the Initial path without dropping `0-RTT`.
+- `NodeId` (16-bit, up to 65,535 nodes) and `WorkerSlotId` (8-bit, up to 256 cores/node) pin each QUIC connection to its owning host and Worker across Wi-Fi/5G migration and sibling restarts. Connections need to be reestablished if their owning Worker exits. Both QUIC v1 and v2 `Initial` and `0-RTT` long-header packets route through the Initial path without dropping `0-RTT`.
 - `obfuscated_route = (NodeId || WorkerSlotId) ^ splitmix64_24(cluster_secret, nonce32)` uses a full **32-bit OS CSPRNG nonce** guarded by a 4,096-slot local anti-replay ring (`CidGenerator` fails closed on CSPRNG error without falling back to counters or hardcoded secrets). The 5-bit `Chk5` field acts strictly as a fast noise filter ($1/32$ mismatch rejection), not cryptographic authentication; eBPF decodes the 8-byte CID in $O(1)$ loop-free instructions.
 
 <a id="platform-support"></a>

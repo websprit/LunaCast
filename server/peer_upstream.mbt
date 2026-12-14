@@ -533,7 +533,8 @@ fn dispatch_upstream_action(
         let mut j = 0
         while j < up_conn.req_streams.length() {
           if up_conn.req_streams[j].1 is UpstreamSub(utid, _, _) && utid == tid {
-            let (bsid, _) = up_conn.req_streams.remove(j)
+            let bsid = up_conn.req_streams[j].0
+            ignore(up_conn.remove_req_stream(bsid))
             ignore(up_conn.moqt.cancel_request(bsid))
             up_conn.flush_moqt(up_sess, now_us)
             return

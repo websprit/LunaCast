@@ -22,6 +22,14 @@ pub fn parse_trusted_certs(BytesView) -> Array[Bytes] raise
 // Errors
 
 // Types and methods
+pub(all) struct FetchObject {
+  group_id : UInt64
+  subgroup_id : UInt64
+  object_id : UInt64
+  properties : Bytes
+  payload : Bytes
+}
+
 pub struct FrameSplitter {
   // private fields
 }
@@ -84,8 +92,9 @@ pub fn MoqtClient::req_ok_count(Self) -> Int32
 pub fn MoqtClient::send_fetch(Self, @wire.FullTrackName, Array[@wire.MessageParam]) -> UInt64?
 pub fn MoqtClient::send_publish_done(Self, UInt64, status_code? : UInt64) -> Bool
 pub fn MoqtClient::send_request_update(Self, UInt64, Array[@wire.MessageParam]) -> Bool
-pub fn MoqtClient::send_subgroup_object(Self, UInt64, UInt64, UInt64, BytesView, BytesView) -> Unit
+pub fn MoqtClient::send_subgroup_object(Self, UInt64, UInt64, UInt64, BytesView, BytesView, subgroup_id? : UInt64) -> Unit
 pub fn MoqtClient::send_track_status(Self, @wire.FullTrackName) -> Bool
+pub fn MoqtClient::set_fetch_object_responder(Self, (@wire.FullTrackName, UInt64, Array[@wire.MessageParam]) -> Array[FetchObject]) -> Unit
 pub fn MoqtClient::set_fetch_responder(Self, (@wire.FullTrackName, UInt64) -> Array[(UInt64, UInt64, Bytes)]) -> Unit
 pub fn MoqtClient::sub_ok_count(Self) -> Int32
 pub fn MoqtClient::subscribe_namespace(Self, @wire.TrackNamespace) -> UInt64?

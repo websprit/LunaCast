@@ -57,6 +57,13 @@ pub fn TrackCache::insert(self : TrackCache, obj : FastObjectRef) -> Bool {
     return false
   }
 
+  // Recheck continuation pieces too. A different stream may already have
+  // completed this object or filled the group since this partial started.
+  let slot_idx = self.insertion_slot(obj.group_id, obj.object_id)
+  if slot_idx < 0 && obj.is_first_piece() {
+    return false
+  }
+
   // Fast path: complete single-chunk object.
   if obj.is_first_piece() && obj.is_last_piece() {
     let need = checked_accounted_bytes(
@@ -80,7 +87,8 @@ pub fn TrackCache::insert(self : TrackCache, obj : FastObjectRef) -> Bool {
       arrival_ms: obj.arrival_ms,
       accounted_bytes: need,
     }
-    return self.commit_object(entry, 0L)
+    self.commit_object(entry, 0L, slot_idx)
+    return true
   }
 
   // Multi-chunk streaming path: strictly account only arrived bytes at each step!
@@ -158,6 +166,10 @@ pub fn TrackCache::insert(self : TrackCache, obj : FastObjectRef) -> Bool {
     return false
   }
   let slot = self.inflight[idx]
+  if slot_idx < 0 {
+    self.drop_inflight_at(idx)
+    return false
+  }
   if obj.offset != slot.received ||
     slot.received.to_int64() + obj.payload.length().to_int64() >
     slot.payload_len.to_int64() {
@@ -194,13 +206,8 @@ pub fn TrackCache::insert(self : TrackCache, obj : FastObjectRef) -> Bool {
     arrival_ms: done.arrival_ms,
     accounted_bytes: done.accounted_bytes,
   }
-  let ok = self.commit_object(entry, done.accounted_bytes)
-  if !ok {
-    self.bytes_used -= done.accounted_bytes
-    self.budget.total_bytes -= done.accounted_bytes
-    self.sync_lru_membership()
-  }
-  ok
+  self.commit_object(entry, done.accounted_bytes, slot_idx)
+  true
 }
 
 ///|

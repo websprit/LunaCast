@@ -91,6 +91,7 @@ async fn handle_ws_qmux_session_core(
 
   let rx_q : @async.Queue[WsRxEvent] = @async.Queue(kind=Blocking(16))
   let tx_q : @async.Queue[WsTxItem] = @async.Queue(kind=Blocking(128))
+  let tx_done : @async.Queue[Unit] = @async.Queue(kind=Blocking(1))
 
   let moqt = @session.MoqtSession::new(
     Server,
@@ -111,13 +112,13 @@ async fn handle_ws_qmux_session_core(
   let mut kick_close_code : UInt64? = None
 
   let req_streams : Array[(UInt64, SubStreamKind)] = []
+  let stream_grants : Array[StreamAuthGrant] = []
   let ws_pub_tracks : Array[@wire.FullTrackName] = []
   let ws_pub_prefixes : Array[@wire.TrackNamespace] = []
 
   let wp : ActiveWsPeer = {
     peer_id,
-    last_claims: None,
-    stream_grants: [],
+    stream_grants,
     max_bitrate_bps: 0L,
     est_bitrate_bps: 6_000_000L,
     tx_in_flight_bytes: 0L,
@@ -138,7 +139,8 @@ async fn handle_ws_qmux_session_core(
           let mut i = 0
           while i < req_streams.length() {
             if req_streams[i].1 is SubSubscribe(rid) && rid == req_id {
-              let sid = req_streams.remove(i).0
+              let sid = req_streams[i].0
+              ignore(retire_request(req_streams, stream_grants, sid))
               ignore(
                 moqt.send_publish_done(sid, status_code, stream_count, reason~),
               )
@@ -224,14 +226,7 @@ async fn handle_ws_qmux_session_core(
       )
     },
     pull_waiter_err_fn: (sid, code, reason, details) => {
-      let mut i = 0
-      while i < req_streams.length() {
-        if req_streams[i].0 == sid {
-          ignore(req_streams.remove(i))
-          break
-        }
-        i += 1
-      }
+      ignore(retire_request(req_streams, stream_grants, sid))
       ignore(moqt.respond_error(sid, code, reason~, details~))
     },
   }
@@ -284,14 +279,7 @@ async fn handle_ws_qmux_session_core(
     if closed {
       return false
     }
-    let item : WsTxItem = {
-      wire,
-      ack_psid,
-      ack_bytes,
-      is_ws_close: false,
-      close_code: Normal,
-      close_reason: "",
-    }
+    let item : WsTxItem = { wire, ack_psid, ack_bytes, terminal: false, }
     if (tx_q.try_put(item) catch { _ => false }) {
       wp.tx_in_flight_bytes += wire.length().to_int64()
       true
@@ -305,19 +293,26 @@ async fn handle_ws_qmux_session_core(
       return false
     }
     let wire = encode_qmux_frame(fr)
+    if fr is Close(..) {
+      // The TX coroutine owns the socket. Let it send the terminal frame
+      // in order before the task group cancels the reader and writer.
+      let queued = @async.with_timeout_opt(2000, () => {
+        tx_q.put({ wire, ack_psid: 0UL, ack_bytes: 0, terminal: true, })
+      }) catch {
+        _ => None
+      }
+      if queued is Some(_) {
+        ignore(queue_get_timeout(tx_done, 3000))
+      }
+      closed = true
+      return queued is Some(_)
+    }
     if enqueue_tx(wire, 0UL, 0) {
       true
     } else {
       // Control frame fallback: briefly await queue space so control frames never drop silently.
       let ok = @async.with_timeout_opt(2000, () => {
-        tx_q.put({
-          wire,
-          ack_psid: 0UL,
-          ack_bytes: 0,
-          is_ws_close: false,
-          close_code: Normal,
-          close_reason: "",
-        })
+        tx_q.put({ wire, ack_psid: 0UL, ack_bytes: 0, terminal: false, })
       }) catch {
         _ => None
       }
@@ -394,7 +389,10 @@ async fn handle_ws_qmux_session_core(
           )
           closed = true
         }
-        @session.ReleaseStream(_) => ()
+        @session.ReleaseStream(sid) =>
+          if (sid & 2UL) == 0UL {
+            remove_grant_from_list(stream_grants, sid)
+          }
       }
     }
   }
@@ -482,9 +480,7 @@ async fn handle_ws_qmux_session_core(
                   wire,
                   ack_psid: psid,
                   ack_bytes: total,
-                  is_ws_close: false,
-                  close_code: Normal,
-                  close_reason: "",
+                  terminal: false,
                 })
               }) catch {
                 _ => None
@@ -521,9 +517,7 @@ async fn handle_ws_qmux_session_core(
                     wire,
                     ack_psid: psid,
                     ack_bytes: chunk_len,
-                    is_ws_close: false,
-                    close_code: Normal,
-                    close_reason: "",
+                    terminal: false,
                   })
                 }) catch {
                   _ => None
@@ -563,6 +557,9 @@ async fn handle_ws_qmux_session_core(
     match dec {
       OpenMode => true
       Allowed(claims) => {
+        guard bind_request_grant(moqt, wp.stream_grants, stream_id, claims) else {
+          return false
+        }
         if claims.max_bitrate_bps > 0L &&
           (
             wp.max_bitrate_bps <= 0L ||
@@ -570,8 +567,6 @@ async fn handle_ws_qmux_session_core(
           ) {
           wp.max_bitrate_bps = claims.max_bitrate_bps
         }
-        wp.last_claims = Some(claims)
-        record_grant_in_list(wp.stream_grants, stream_id, claims)
         true
       }
       _ => {
@@ -597,14 +592,10 @@ async fn handle_ws_qmux_session_core(
     // Dedicated non-blocking TX coroutine: decouples socket backpressure from RX/control loop,
     // feeds real socket drain completion into `PeerPacer::on_stream_acked`, and estimates WS BWE!
     ws_grp.spawn_bg(no_wait=true, () => {
+      defer ignore(tx_done.try_put(()) catch { _ => false })
       while !closed && !rt.stop_flag && !@async.is_being_cancelled() {
         let item_opt = queue_get_timeout(tx_q, 50)
         guard item_opt is Some(item) else { continue }
-        if item.is_ws_close {
-          (ws.send_close)(item.close_code, item.close_reason)
-          closed = true
-          break
-        }
         let t0 = clock.now_us()
         let ok = (ws.send_binary)(item.wire[:])
         let dt_us = clock.now_us() - t0
@@ -617,6 +608,9 @@ async fn handle_ws_qmux_session_core(
         if !ok {
           closed = true
           ignore(rx_q.try_put(WsRxEvent::Closed) catch { _ => false })
+          break
+        }
+        if item.terminal {
           break
         }
         if item.ack_bytes > 0 {
@@ -791,6 +785,10 @@ async fn handle_ws_qmux_session_core(
         if decode_qmux_frame(raw[:]) is Some(fr) {
           let cur_us = clock.now_us()
           let cur_ms = (cur_us / 1000L).reinterpret_as_uint64()
+          let input_sid = match fr {
+            StreamData(stream_id~, ..) => stream_id
+            _ => 0UL
+          }
           let on_chunk = fn(ch : @wire.ObjectChunk) -> Unit {
             if rt.cfg.max_publish_ops_per_track > 0 &&
               ch.is_first() &&
@@ -798,18 +796,21 @@ async fn handle_ws_qmux_session_core(
               !rt.track_rate_limiter.allow(@relay.encode_track_key(rtr), cur_ms) {
               return
             }
-            if rt.relay.on_object_chunk(peer_id, ch, cur_ms, on_ingested=(
-                tr,
-                fobj,
-              ) => {
-                rt.note_first_frame_for_metrics(
-                  tr,
-                  fobj.is_first_piece(),
-                  cur_us,
-                )
-                rt.on_sfu_media_ingested(tr, fobj, cur_us)
-                rt.push_to_sibling_sinks(tr, fobj)
-              }) >
+            if rt.relay.on_object_chunk(
+                peer_id,
+                ch,
+                cur_ms,
+                stream_id=input_sid,
+                on_ingested=(tr, fobj) => {
+                  rt.note_first_frame_for_metrics(
+                    tr,
+                    fobj.is_first_piece(),
+                    cur_us,
+                  )
+                  rt.on_sfu_media_ingested(tr, fobj, cur_us)
+                  rt.push_to_sibling_sinks(tr, fobj)
+                },
+              ) >
               0 {
               (ctx.kick_quic_tx)()
             }
@@ -819,7 +820,7 @@ async fn handle_ws_qmux_session_core(
               if (stream_id & 0x2UL) != 0UL {
                 if data.length() <= ws_qmux_rx_slice_bytes {
                   moqt.on_uni_stream_data(stream_id, data[:], fin, on_chunk, on_subgroup_header=hdr => {
-                    rt.relay.on_subgroup_header(peer_id, hdr)
+                    rt.relay.on_subgroup_header(peer_id, hdr, stream_id~)
                   })
                 } else {
                   let mut off = 0
@@ -836,7 +837,7 @@ async fn handle_ws_qmux_session_core(
                       slice_fin,
                       on_chunk,
                       on_subgroup_header=hdr => {
-                        rt.relay.on_subgroup_header(peer_id, hdr)
+                        rt.relay.on_subgroup_header(peer_id, hdr, stream_id~)
                       },
                     )
                     off = end
@@ -851,13 +852,14 @@ async fn handle_ws_qmux_session_core(
             Datagram(data~) => moqt.on_datagram(data[:], on_chunk)
             Close(..) => closed = true
           }
-          if !dispatch_ws_moqt_events(
-              rt, ctx, wp, moqt, pending_rv, cur_us, cur_ms, check_ws_auth, alloc_srv_uni,
-              send_stream_sliced,
-            ) {
+          let active = dispatch_ws_moqt_events(
+            rt, ctx, wp, moqt, pending_rv, cur_us, cur_ms, check_ws_auth, alloc_srv_uni,
+            send_stream_sliced,
+          )
+          flush_moqt_ws()
+          if !active {
             closed = true
           }
-          flush_moqt_ws()
           pump_media_ws(cur_ms)
         } else {
           (ws.send_close)(ProtocolError, "malformed qmux-v1 frame")

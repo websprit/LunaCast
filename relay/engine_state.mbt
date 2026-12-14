@@ -204,6 +204,7 @@ priv struct PeerSubRef {
 /// and non-zero first objects preserve exact `FIRST_OBJECT`, `END_OF_GROUP`, and `LocFastMeta`.
 #valtype
 priv struct RxSubgroupCtx {
+  stream_id : UInt64
   track_alias : UInt64
   group_id : UInt64
   subgroup_id : UInt64
@@ -407,7 +408,11 @@ fn PeerState::upsert_rx_subgroup(self : PeerState, ctx : RxSubgroupCtx) -> Unit 
     if c.track_alias == ctx.track_alias &&
       c.group_id == ctx.group_id &&
       c.subgroup_id == ctx.subgroup_id &&
-      c.is_first_obj_mode == ctx.is_first_obj_mode {
+      c.is_first_obj_mode == ctx.is_first_obj_mode &&
+      (
+        !ctx.is_first_obj_mode ||
+        (ctx.stream_id != 0UL && c.stream_id == ctx.stream_id)
+      ) {
       self.rx_subgroups[i] = ctx
       return
     }
@@ -447,12 +452,14 @@ fn PeerState::find_rx_subgroup_idx(
 ///|
 fn PeerState::find_pending_first_obj_subgroup_idx(
   self : PeerState,
+  stream_id : UInt64,
   track_alias : UInt64,
   group_id : UInt64,
 ) -> Int32 {
   for i = 0; i < self.rx_subgroups.length(); i = i + 1 {
     let c = self.rx_subgroups[i]
     if c.is_first_obj_mode &&
+      c.stream_id == stream_id &&
       !c.has_seen_obj &&
       c.track_alias == track_alias &&
       c.group_id == group_id {

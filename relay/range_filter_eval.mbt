@@ -130,20 +130,6 @@ fn CompiledFilterSet::clone_sets(
 }
 
 ///|
-fn ranges_contain(ranges : Array[@wire.FilterRange], value : UInt64) -> Bool {
-  for i = 0; i < ranges.length(); i = i + 1 {
-    let r = ranges[i]
-    if value >= r.start && value <= r.end_inclusive {
-      return true
-    }
-    if value < r.start {
-      return false
-    }
-  }
-  false
-}
-
-///|
 fn find_or_add_set(
   sets : Array[FilterSetGroup],
   set_id : Byte,
@@ -365,40 +351,6 @@ fn validate_fill_range_filters(
 }
 
 ///|
-/// Zero-allocation check whether `raw_props` carries even property `target_prop` (either in
-/// top-level mutable properties or inside `IMMUTABLE_PROPERTIES 0x0B` per `draft-23` §10.7)
-/// whose integer value lies inside `ranges`.
-fn raw_props_match_one(
-  raw_props : BytesView,
-  target_prop : UInt64,
-  ranges : Array[@wire.FilterRange],
-) -> Bool {
-  if raw_props.length() == 0 {
-    return false
-  }
-  let mut matched = false
-  let mut ok = true
-  @wire.each_kvp(raw_props, @wire.err_malformed_message, fn(
-    k,
-    v,
-    bv,
-  ) raise @wire.WireError {
-    if k == target_prop && ranges_contain(ranges, v) {
-      matched = true
-    } else if k == @wire.prop_immutable_properties {
-      @wire.each_kvp(bv, @wire.err_malformed_message, fn(ik, iv, _) {
-        if ik == target_prop && ranges_contain(ranges, iv) {
-          matched = true
-        }
-      })
-    }
-  }) catch {
-    _ => ok = false
-  }
-  ok && matched
-}
-
-///|
 /// Evaluate compiled Range Filters (`0x25..0x28`) against an object (`OR` across sets, `AND` inside set).
 fn CompiledFilterSet::matches_object(
   self : CompiledFilterSet,
@@ -417,19 +369,19 @@ fn CompiledFilterSet::matches_object(
       // An active set with zero object predicates imposes no object constraints -> TRUE.
       return true
     }
-    if g.subgroup is Some(sr) && !ranges_contain(sr, subgroup_id) {
+    if g.subgroup is Some(sr) && !@wire.ranges_contain(sr, subgroup_id) {
       continue
     }
-    if g.object_id is Some(or) && !ranges_contain(or, object_id) {
+    if g.object_id is Some(or) && !@wire.ranges_contain(or, object_id) {
       continue
     }
-    if g.priority is Some(pr) && !ranges_contain(pr, prio_u64) {
+    if g.priority is Some(pr) && !@wire.ranges_contain(pr, prio_u64) {
       continue
     }
     let mut props_ok = true
     for j = 0; j < g.object_props.length(); j = j + 1 {
       let pf = g.object_props[j]
-      if !raw_props_match_one(raw_props, pf.property_type, pf.ranges) {
+      if !@wire.property_in_ranges(raw_props, pf.property_type, pf.ranges) {
         props_ok = false
         break
       }
@@ -449,13 +401,13 @@ fn track_props_match_one(
 ) -> Bool {
   for k = 0; k < track_props.length(); k = k + 1 {
     match track_props[k] {
-      IntPair(pk, pv) if pk == target_prop && ranges_contain(ranges, pv) =>
+      IntPair(pk, pv) if pk == target_prop && @wire.ranges_contain(ranges, pv) =>
         return true
       BytesPair(pk, raw) if pk == @wire.prop_immutable_properties => {
         let mut hit = false
         let mut ok = true
         @wire.each_kvp(raw[:], @wire.err_malformed_message, fn(ik, iv, _) {
-          if ik == target_prop && ranges_contain(ranges, iv) {
+          if ik == target_prop && @wire.ranges_contain(ranges, iv) {
             hit = true
           }
         }) catch {

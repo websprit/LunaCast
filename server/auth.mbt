@@ -834,8 +834,9 @@ fn ActivePeerConn::check_request_auth(
   match dec {
     OpenMode => true
     Allowed(claims) => {
-      self.last_claims = Some(claims)
-      record_grant_in_list(self.stream_grants, stream_id, claims)
+      guard bind_request_grant(self.moqt, self.stream_grants, stream_id, claims) else {
+        return false
+      }
       if claims.max_bitrate_bps > 0L &&
         (
           self.max_bitrate_bps <= 0L ||
