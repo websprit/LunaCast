@@ -63,20 +63,38 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
   let cert_seed = Bytes::make(32, b'\x77')
   let cid_secret = @server.cid_secret_from_cluster_secret(cluster_secret[:])
 
-  // Pre-bind return port for `PureCidRouter` and keep it reserved until all 4 workers bind `:0`
-  // so no worker accidentally claims `ret_port` before `router.run` binds it.
-  let ret_probe = @socket.UdpServer(@socket.Addr::parse("127.0.0.1:0"))
-  let ret_port = ret_probe.addr.port()
-  let mut ret_probe_closed = false
-  defer (if !ret_probe_closed { ret_probe.close() })
-
+  // Match the supervisor startup order. The router owns both sockets from
+  // the start, so an ephemeral ingress bind cannot reuse a probed return port.
+  let router = @cascade.PureCidRouter::new(
+    local_node=1,
+    secret=cid_secret,
+    worker_addrs=Array::make(4, @socket.Addr::parse("127.0.0.1:0")),
+    proxy_auth_key=@server.proxy_auth_key_from_cluster_secret(cluster_secret[:]),
+  )
+  for w in 0..<4 {
+    router.set_worker_alive(w.to_byte(), false)
+  }
   let mut stop_router = false
   let workers : Array[@server.WorkerRuntime] = Array(capacity=4)
-  let worker_quic_addrs : Array[@socket.Addr] = []
   let worker_loop_addrs : Array[(Byte, String)] = []
   let mut cert_der = b""
 
   @async.with_task_group(group => {
+    let mut router_addrs : (@socket.Addr, @socket.Addr)? = None
+    group.spawn_bg(no_wait=true, () => {
+      router.run(
+        public_bind_addr="127.0.0.1:0",
+        return_bind_addr="127.0.0.1:0",
+        on_ready=(ingress, ret) => router_addrs = Some((ingress, ret)),
+        should_stop=() => stop_router,
+      )
+    })
+    while router_addrs is None {
+      @async.sleep(2)
+    }
+    let (public_addr, return_addr) = router_addrs.unwrap()
+    let ingress = public_addr.to_string()
+    assert_true(public_addr.port() != return_addr.port())
     for w = 0; w < 4; w = w + 1 {
       let base = @server.LunaCastConfig::default()
       let wcfg = base.with_overrides(
@@ -87,7 +105,7 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
         worker_slot=w.to_byte(),
         listen_udp="127.0.0.1:0",
         loop_listen_tcp="127.0.0.1:0",
-        proxy_return_udp="127.0.0.1:\{ret_port}",
+        proxy_return_udp=return_addr.to_string(),
         allow_unauthenticated=true,
         cluster_secret~,
         cert_seed~,
@@ -103,7 +121,7 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
         @async.sleep(2)
       }
       let rinfo = ready_opt.unwrap()
-      worker_quic_addrs.push(rinfo.quic_addr)
+      router.update_worker_addr(w.to_byte(), rinfo.quic_addr)
       worker_loop_addrs.push((w.to_byte(), rinfo.loop_addr.to_string()))
     }
 
@@ -113,31 +131,6 @@ async test "4-Worker --dispatch=pure cluster cascades over 32B Loopback TCP, sur
         workers[w].register_sibling_loop(entry.0, entry.1)
       }
     }
-
-    let proxy_auth_key = @server.proxy_auth_key_from_cluster_secret(
-      cluster_secret[:],
-    )
-    let router = @cascade.PureCidRouter::new(
-      local_node=1,
-      secret=cid_secret,
-      worker_addrs=worker_quic_addrs,
-      proxy_auth_key~,
-    )
-    let mut ingress_opt : @socket.Addr? = None
-    ret_probe.close()
-    ret_probe_closed = true
-    group.spawn_bg(no_wait=true, () => {
-      router.run(
-        public_bind_addr="127.0.0.1:0",
-        return_bind_addr="127.0.0.1:\{ret_port}",
-        on_ready=(paddr, _) => ingress_opt = Some(paddr),
-        should_stop=() => stop_router,
-      )
-    })
-    while ingress_opt is None {
-      @async.sleep(2)
-    }
-    let ingress = ingress_opt.unwrap().to_string()
 
     // Connect Publisher (lands on Worker 0) and Subscriber (lands on Worker 1 via RR)!
     let pub_cli = @testkit.MoqtNetClient::connect(ingress, cert_der)
