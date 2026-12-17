@@ -77,6 +77,9 @@ jobs:
           moon test --target native -j 2
           moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
           node scripts/test_sframe_webcrypto.mjs
+          node --test scripts/test_meeting_security.mjs
+          moon build --target native --release cmd/lunacast
+          python3 scripts/test_meeting_issuer.py -v
           node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs scripts/test_camera_adapt.mjs scripts/test_camera_fec.mjs scripts/test_chrome_quality.mjs
           node --test scripts/test_camera_repair.mjs scripts/test_camera_budget.mjs scripts/test_key_shards.mjs scripts/test_key_fec.mjs scripts/test_key_delivery.mjs scripts/test_sliding_fec.mjs
           node --test scripts/test_camera_open.mjs scripts/test_camera_rate_guard.mjs
@@ -102,7 +105,9 @@ jobs:
         run: moon test --target native server/route_redis_test.mbt
 
       - name: Run Headless Chrome WebTransport + MOQT draft-23 E2E
-        run: ./scripts/interop_phase2_chrome.sh
+        run: |
+          ./scripts/interop_phase2_chrome.sh
+          python3 scripts/e2e_chrome_invites.py
 
       - name: Run Phase 4 Relay latency, RSS, and wall-clock zero-leak soak
         env:

@@ -99,6 +99,52 @@ fn split_host_port(endpoint : String) -> (String, Int32) raise ClusterError {
 }
 
 ///|
+/// Parse once for both deployment policy and the actual dialer. Authentication
+/// belongs in the password setting, never in a URI or diagnostic message.
+pub fn parse_redis_endpoint(
+  endpoint : String,
+) -> (Bool, String, Int32) raise ClusterError {
+  let tls = endpoint.has_prefix("rediss://")
+  let addr = if tls {
+    endpoint[9:].to_owned()
+  } else if endpoint.has_prefix("redis://") {
+    endpoint[8:].to_owned()
+  } else {
+    endpoint
+  }
+  for ch in addr {
+    if ch.to_int() <= 32 ||
+      ch.to_int() >= 127 ||
+      ch == '@' ||
+      ch == '/' ||
+      ch == '\\' ||
+      ch == '?' ||
+      ch == '#' ||
+      ch == '%' {
+      raise InvalidConfig(
+        "expected Redis host:port without credentials or path",
+      )
+    }
+  }
+  let (host, port) = split_host_port(addr)
+  if host.is_empty() ||
+    host.contains("[") ||
+    host.contains("]") ||
+    host.contains(":") != addr.has_prefix("[") {
+    raise InvalidConfig("invalid Redis host")
+  }
+  let authority = if addr.has_prefix("[") {
+    "[\{host}]:\{port}"
+  } else {
+    "\{host}:\{port}"
+  }
+  if authority != addr {
+    raise InvalidConfig("noncanonical Redis host:port")
+  }
+  (tls, host, port)
+}
+
+///|
 fn encode_resp_command(args : ArrayView[Bytes]) -> Bytes {
   let buf = Buffer(capacity=128)
   buf.write_byte(b'*')
@@ -245,14 +291,12 @@ pub fn RedisDirectory::new(
   password~ : String = "",
   auth_secret~ : Bytes = b"",
 ) -> RedisDirectory raise ClusterError {
-  let (use_tls, clean_ep) = if endpoint.has_prefix("rediss://") {
-    (true, endpoint[9:].to_owned())
-  } else if endpoint.has_prefix("redis://") {
-    (false, endpoint[8:].to_owned())
+  let (use_tls, host, port) = parse_redis_endpoint(endpoint)
+  let clean_ep = if host.contains(":") {
+    "[\{host}]:\{port}"
   } else {
-    (false, endpoint)
+    "\{host}:\{port}"
   }
-  let (host, port) = split_host_port(clean_ep)
   let resolved_addr = Some(@socket.Addr::parse(clean_ep[:])) catch { _ => None }
   {
     host,
@@ -596,6 +640,13 @@ pub impl ClusterDirectory for RedisDirectory with fn publish_track_mute(
 }
 
 ///|
+pub impl ClusterDirectory for RedisDirectory with fn policy_snapshot_complete(
+  self,
+) {
+  !self.needs_full_reconcile
+}
+
+///|
 pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
   let match_pat = string_to_utf8_bytes("\{self.prefix}:*")
   let keys : Array[Bytes] = []
@@ -621,9 +672,10 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
       raise WireMalformed("malformed Redis SCAN reply")
     }
     for i = 0; i < found.length(); i = i + 1 {
-      if found[i] is Bulk(Some(kb)) && keys.length() < max_keys {
-        keys.push(kb)
+      guard found[i] is Bulk(Some(kb)) && keys.length() < max_keys else {
+        raise WireMalformed("invalid or oversized Redis SCAN result")
       }
+      keys.push(kb)
     }
     if next_cur == b"0" {
       scan_complete = true
@@ -665,12 +717,8 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
       mget_args.push(keys[k])
     }
     let vals_reply = self.exec(mget_args[:])
-    if vals_reply is Arr(vals) {
-      let take = if vals.length() < batch_end - idx {
-        vals.length()
-      } else {
-        batch_end - idx
-      }
+    if vals_reply is Arr(vals) && vals.length() == batch_end - idx {
+      let take = vals.length()
       for j = 0; j < take; j = j + 1 {
         if vals[j] is Bulk(Some(vraw)) {
           let kstr_opt = Some(decode_utf8_strict(keys[idx + j][:])) catch {
@@ -738,6 +786,8 @@ pub impl ClusterDirectory for RedisDirectory with fn sync(self, now_ms~) {
           }
         }
       }
+    } else {
+      raise WireMalformed("incomplete Redis MGET reply")
     }
     idx = batch_end
   }

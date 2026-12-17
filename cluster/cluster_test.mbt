@@ -792,6 +792,7 @@ async test "RedisDirectory preserves live cache entries when SCAN hits safety ca
     assert_true(r.get_node(11, now_ms=200UL) is Some(_))
     ignore(r.sync(now_ms=200UL))
     // Because SCAN did not terminate with cursor "0", node 11 must NOT be evicted!
+    assert_false(r.policy_snapshot_complete())
     assert_true(r.get_node(11, now_ms=200UL) is Some(_))
     r_raw.close()
     tcp_srv.close()
@@ -1614,6 +1615,7 @@ async test "Phase 2.2: RedisDirectory tracks incomplete SCAN recovery and bumps 
     // Second sync recovers and performs full reconcile -> increments `full_resync_count`.
     ignore(r.sync(now_ms=2000UL))
     assert_eq(r.full_resync_count(), 1UL)
+    assert_true(r.policy_snapshot_complete())
     r_raw.close()
     tcp_srv.close()
   })

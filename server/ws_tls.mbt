@@ -637,8 +637,8 @@ async fn handle_tls_ws_conn(
     return
   }
 
-  // Only `/ws` and `/` are upgraded to WebSocket `QMUX-v1`; all admin routes return 404.
-  if (clean_path != "/ws" && clean_path != "/") || meth != "GET" {
+  // Keep the browser listener independent of all management routes.
+  if raw_path != "/ws" || meth != "GET" {
     ignore(
       tls_conn.write(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"[:]) catch {
         _ => ()
@@ -654,7 +654,9 @@ async fn handle_tls_ws_conn(
     )
     return
   }
-  if rt.draining || rt.active_ws_conns >= max_ws_concurrent_conns {
+  if rt.draining ||
+    rt.active_ws_conns >= max_ws_concurrent_conns ||
+    rt.at_client_limit() {
     ignore(
       tls_conn.write(
         b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"[:],

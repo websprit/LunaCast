@@ -61,7 +61,12 @@ fn media_stream_priority(
       // delta repair. A rebound subscription may still have old streams.
       guard object_id == 0UL &&
         relay.subscription_track(peer, sub.req_id) is Some(track) &&
-        (track.name == b"events-lc-idr-v1" || track.name == b"events-lc-idr-v2") &&
+        (
+          track.name == b"events-lc-idr-v1" ||
+          track.name == b"events-lc-idr-v2" ||
+          track.name == b"events-lc-idr-v1-sframe" ||
+          track.name == b"events-lc-idr-v2-sframe"
+        ) &&
         track.track_ns.parts.length() == 3 &&
         track.track_ns.parts[0] == b"room" &&
         !track.track_ns.parts[1].is_empty() &&

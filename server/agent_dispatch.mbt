@@ -7,6 +7,19 @@
 /// - Serves authenticated `POST /rooms/<id>/agents/dispatch` for explicit on-demand agent dispatch
 
 ///|
+fn LunaCastConfig::webhook_key_permitted(
+  self : LunaCastConfig,
+  url : String,
+) -> Bool {
+  if self.webhook_secret.length() >= 32 {
+    return true
+  }
+  self.allow_private_webhooks &&
+  parse_webhook_url(url) is Some((_, host, _, _, _)) &&
+  is_loopback_destination(host)
+}
+
+///|
 fn validate_agent_dispatch_webhook_syntax(
   url : String,
   allow_private_webhooks : Bool,
@@ -14,10 +27,13 @@ fn validate_agent_dispatch_webhook_syntax(
   if url.is_empty() {
     return Ok(())
   }
-  guard parse_webhook_url(url) is Some((_, host_only, _, _, _)) else {
+  guard parse_webhook_url(url) is Some((tls, host_only, _, _, _)) else {
     return Err(
       "agent_dispatch_webhook must be a valid http:// or https:// URL without userinfo, query, or fragment",
     )
+  }
+  if !tls && !(allow_private_webhooks && is_loopback_destination(host_only)) {
+    return Err("agent dispatch requires HTTPS outside explicit loopback tests")
   }
   if !allow_private_webhooks && is_forbidden_webhook_host_or_ip(host_only) {
     return Err(
@@ -194,6 +210,12 @@ async fn handle_room_agent_dispatch_http(
         "no agent dispatch webhook configured (pass webhook_url or set --agent-dispatch-webhook)",
       ),
     )
+    conn.end_response()
+    return
+  }
+  if !rt.cfg.webhook_key_permitted(target_url) {
+    conn.send_response(403, "Forbidden", extra_headers=hdrs)
+    conn.write(json_err("configure a dedicated webhook signing key first"))
     conn.end_response()
     return
   }

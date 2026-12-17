@@ -54,6 +54,8 @@ test "only the subscribed room IDR parity object outranks delta repair" {
     (parts, name, expected) in [
       (room, parity, -3),
       (room, b"events-lc-idr-v2", -3),
+      (room, b"events-lc-idr-v1-sframe", -3),
+      (room, b"events-lc-idr-v2-sframe", -3),
       (room, b"events-lc-idr-ack-v1", -8),
       (room, b"events-other", -8),
       ([b"other", b"test", b"publisher"], parity, -8),

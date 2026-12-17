@@ -6,7 +6,7 @@ resources:
   - serviceaccount.yaml
   - configmap.yaml
   - service-headless.yaml
-  - daemonset.yaml
+  - statefulset.yaml
   - pdb.yaml
-# Provision `lunacast-secrets` out-of-band (see secret.example.yaml) before applying.
-# To deploy as an anti-affinity StatefulSet instead of DaemonSet, swap daemonset.yaml with statefulset.yaml.
+# Supply the two Secrets and pre-initialized lunacast-state PVC before applying.
+# DaemonSet is an alternative on a single explicitly labelled meeting node.

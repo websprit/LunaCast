@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/name: lunacast
 spec:
   serviceName: lunacast-headless
-  replicas: 3
+  replicas: 1
   podManagementPolicy: Parallel
   updateStrategy:
     type: RollingUpdate
@@ -20,12 +20,9 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: lunacast
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
-        prometheus.io/path: "/metrics"
     spec:
       serviceAccountName: lunacast
+      automountServiceAccountToken: false
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       terminationGracePeriodSeconds: 90
@@ -57,8 +54,12 @@ spec:
             # Derives node_id = (ordinal + 1) automatically from StatefulSet POD_NAME (e.g. lunacast-0 -> 1).
             - --node-id-from-hostname
             - --listen=0.0.0.0:4433
-            - --mesh-listen=0.0.0.0:4434
-            - --mesh-advertise=$(POD_IP):4434
+            - --revocation-file=/var/lib/lunacast/revocations.log
+            - --max-rooms-per-node=32
+            - --max-participants-per-room=32
+            - --max-client-connections=256
+            - --max-ingress-bps=12000000
+            - --max-publish-ops-per-track=120
             # Bind admin/metrics & unencrypted WS strictly to loopback by default; switch --ws-listen to 0.0.0.0:8443 once TLS certs are mounted.
             - --admin-http=127.0.0.1:8080
             - --enable-debug-http=false
@@ -73,6 +74,8 @@ spec:
             - --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret
             - --cert-seed-file=/var/run/lunacast/secrets/cert-seed
             - --admin-token-file=/var/run/lunacast/secrets/admin-token
+            - --auth-jwt-ed25519-pub-file=/var/run/lunacast/secrets/auth-jwt-ed25519-pub
+            - --metrics-token-file=/var/run/lunacast/monitoring/metrics-token
           envFrom:
             - configMapRef:
                 name: lunacast-config
@@ -85,33 +88,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
-            # Authentication is fail-closed by default: pod refuses to start unless at least one
-            # of `auth-jwt-secret` (HS256 >= 16B) or `auth-jwt-ed25519-pub` (32B) is populated.
-            - name: LUNACAST_AUTH_JWT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: lunacast-secrets
-                  key: auth-jwt-secret
-                  optional: true
-            - name: LUNACAST_AUTH_JWT_ED25519_PUB
-              valueFrom:
-                secretKeyRef:
-                  name: lunacast-secrets
-                  key: auth-jwt-ed25519-pub
-                  optional: true
           ports:
             - name: quic-wt
               containerPort: 4433
               hostPort: 4433
               protocol: UDP
-            - name: mesh-quic
-              containerPort: 4434
-              hostPort: 4434
-              protocol: UDP
-            - name: ws-qmux
-              containerPort: 8443
-              hostPort: 8443
-              protocol: TCP
             - name: admin-http
               containerPort: 8080
               protocol: TCP
@@ -145,11 +126,23 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 2
           volumeMounts:
+            - name: state
+              mountPath: /var/lib/lunacast
+            - name: monitoring
+              mountPath: /var/run/lunacast/monitoring
+              readOnly: true
             - name: secrets
               mountPath: /var/run/lunacast/secrets
               readOnly: true
       volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: lunacast-state
+        - name: monitoring
+          secret:
+            secretName: lunacast-metrics
+            defaultMode: 0440
         - name: secrets
           secret:
             secretName: lunacast-secrets
-            defaultMode: 0400
+            defaultMode: 0440

@@ -29,7 +29,7 @@ async function setup(t, name = video, adaptiveIdr = false) {
   const session = {
     transportKind: "webtransport", mediaSendOccupancy: 0, aliasToTrack: new Map([[alias, camera]]),
     async publishEventTimeline({trackAlias, groupId, records}, priority) {
-      events.push({track: track("events-" + kind), groupId, objectId: 0n, records: JSON.parse(records),
+      events.push({track: track("events-" + kind + "-sframe"), groupId, objectId: 0n, records: JSON.parse(records),
         length: records.length, trackAlias, priority});
       return true;
     },
@@ -418,7 +418,7 @@ test("v2 validates the authenticated profile and equation before allocating a sl
     data[34] = profile * 2;
     data[35] = index;
     const wire = await f.encryptor.fn(data, ++groupId, 0n, false);
-    await f.rx.repair({track: track("events-lc-idr-v2"), groupId, objectId: 0n,
+    await f.rx.repair({track: track("events-lc-idr-v2-sframe"), groupId, objectId: 0n,
       records: [{T: 0, data: Buffer.from(wire).toString("base64")}]});
   }
   assert.equal(f.rx.stats.invalid, 4);

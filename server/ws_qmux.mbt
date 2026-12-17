@@ -106,6 +106,7 @@ async fn handle_ws_qmux_session_core(
   let pacer_uni_order : Array[UInt64] = []
   let pending_rv : Array[PendingRendezvous] = []
   let media_rate = MediaRateLimiter::new()
+  let ingress = IngressBudget::new(rt.cfg.public_ingress_bps())
   let mut last_rx_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
   let mut goaway_sent = false
   let mut closed = false
@@ -234,6 +235,7 @@ async fn handle_ws_qmux_session_core(
 
   defer {
     rt.ws_peers.remove(peer_id)
+    rt.admission.release(peer_id)
     let end_us = clock.now_us()
     let end_ms = (end_us / 1000L).reinterpret_as_uint64()
     for sact in wp.switcher.clear(rt.dynacast, end_ms) {
@@ -557,6 +559,9 @@ async fn handle_ws_qmux_session_core(
     match dec {
       OpenMode => true
       Allowed(claims) => {
+        if !rt.admission.admit(peer_id, target_ns, moqt, stream_id) {
+          return false
+        }
         guard bind_request_grant(moqt, wp.stream_grants, stream_id, claims) else {
           return false
         }
@@ -782,6 +787,11 @@ async fn handle_ws_qmux_session_core(
         None => None
       }
       if raw_opt is Some(raw) {
+        if !ingress.allow(raw.length(), now_ms) {
+          (ws.send_close)(MessageTooBig, "ingress rate exceeded")
+          closed = true
+          break
+        }
         if decode_qmux_frame(raw[:]) is Some(fr) {
           let cur_us = clock.now_us()
           let cur_ms = (cur_us / 1000L).reinterpret_as_uint64()
@@ -790,7 +800,7 @@ async fn handle_ws_qmux_session_core(
             _ => 0UL
           }
           let on_chunk = fn(ch : @wire.ObjectChunk) -> Unit {
-            if rt.cfg.max_publish_ops_per_track > 0 &&
+            if rt.track_rate_limiter.max_ops_per_sec > 0 &&
               ch.is_first() &&
               moqt.rx_track_for_alias(ch.track_alias) is Some(rtr) &&
               !rt.track_rate_limiter.allow(@relay.encode_track_key(rtr), cur_ms) {

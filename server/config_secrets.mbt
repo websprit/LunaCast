@@ -21,6 +21,7 @@ pub async fn LunaCastConfig::resolve_secret_files(
   let mut etcd_token = self.etcd_token
   let mut cert_seed = self.cert_seed
   let mut admin_token = self.admin_token
+  let mut metrics_token = self.metrics_token
   let mut redis_password = self.redis_password
   let mut auth_jwt_secret = self.auth_jwt_secret
   let mut auth_jwt_ed25519_pub = self.auth_jwt_ed25519_pub
@@ -105,6 +106,14 @@ pub async fn LunaCastConfig::resolve_secret_files(
               }
             None => return Err("invalid stdin ADMIN_TOKEN_HEX")
           }
+        "METRICS_TOKEN_HEX" => {
+          guard decode_hex_bytes(v) is Some(b) else {
+            return Err("invalid stdin METRICS_TOKEN_HEX")
+          }
+          metrics_token = @cluster.decode_utf8_strict(b[:]) catch {
+            _ => return Err("invalid stdin METRICS_TOKEN_HEX")
+          }
+        }
         "REDIS_PASSWORD_HEX" =>
           if decode_hex_bytes(v) is Some(b) {
             if (Some(@cluster.decode_utf8_strict(b[:])) catch { _ => None })
@@ -124,8 +133,10 @@ pub async fn LunaCastConfig::resolve_secret_files(
             webhook_secret = b
           }
         "AUTH_JWT_SECRET_HEX" =>
-          if decode_hex_bytes(v) is Some(b) {
+          if decode_hex_bytes(v) is Some(b) && b.length() >= 32 {
             auth_jwt_secret = b
+          } else {
+            return Err("invalid stdin AUTH_JWT_SECRET_HEX")
           }
         _ => ()
       }
@@ -163,6 +174,12 @@ pub async fn LunaCastConfig::resolve_secret_files(
       Err(msg) => return Err(msg)
     }
   }
+  if !self.metrics_token_file.is_empty() {
+    match read_trimmed_secret_file(self.metrics_token_file) {
+      Ok(tok) => metrics_token = tok
+      Err(msg) => return Err(msg)
+    }
+  }
   if !self.admin_token_file.is_empty() {
     match read_trimmed_secret_file(self.admin_token_file) {
       Ok(tok) => {
@@ -186,9 +203,9 @@ pub async fn LunaCastConfig::resolve_secret_files(
     match read_trimmed_secret_file(self.auth_jwt_secret_file) {
       Ok(js) => {
         let jb = @cluster.string_to_utf8_bytes(js)
-        if jb.length() < 16 {
+        if jb.length() < 32 {
           return Err(
-            "auth_jwt_secret_file (\{self.auth_jwt_secret_file}) must be >= 16 bytes",
+            "auth_jwt_secret_file (\{self.auth_jwt_secret_file}) must be >= 32 bytes",
           )
         }
         auth_jwt_secret = jb
@@ -230,6 +247,7 @@ pub async fn LunaCastConfig::resolve_secret_files(
     etcd_token,
     cert_seed,
     admin_token,
+    metrics_token,
     redis_password,
     auth_jwt_secret,
     auth_jwt_ed25519_pub,
@@ -287,6 +305,10 @@ pub fn cli_usage_text() -> String {
   "  --public-uri=<uri>                Advertised public URI for GOAWAY migration\n" +
   "  --mesh-listen=<ip:port>           Inter-node mTLS Raw QUIC UDP bind address\n" +
   "  --admin-http=<ip:port>            Authenticated HTTP admin/metrics bind address\n" +
+  "  --metrics-token-file=<path>       Dedicated read-only /metrics credential (>= 32 chars)\n" +
+  "  --revocation-file=<path>          Private initialized revocation journal\n" +
+  "  --auth-issuer=<id>                Required JWT issuer (default: lunacast)\n" +
+  "  --auth-audience=<id>              Required JWT audience (default: lunacast-moq)\n" +
   "  --ws-listen=<ip:port>             Dedicated WebSocket QMUX-v1 bind address\n" +
   "  --enable-debug-http=true|false    Toggle DX /announced & /fetch endpoints (default: false)\n" +
   "  --allow-unauthenticated=true|false Allow startup without JWT keys (dev only, default: false)\n" +
@@ -298,8 +320,10 @@ pub fn cli_usage_text() -> String {
   "  --cascade-reannounce=true|false   Enable Mid-Tier Edge->Mid->Origin tree re-announcement\n" +
   "  --cascade-reannounce-holddown-ms=<100..60000> Withdrawal holddown hysteresis ms (default: 2000)\n" +
   "  --max-rooms-per-node=<1..65535>   Max active rooms per worker (default: 256)\n" +
+  "  --max-client-connections=<N>      Public peers per worker (meeting default: 256)\n" +
+  "  --max-ingress-bps=<N>             Input bits/s per peer (meeting default: 12000000)\n" +
   "  --max-participants-per-room=<N>   Max active participants per room (default: 256)\n" +
-  "  --max-publish-ops-per-track=<N>   Per-track publish rate cap in obj/s (0 = unlimited)\n" +
+  "  --max-publish-ops-per-track=<N>   Per-track object rate cap (meeting default: 120/s)\n" +
   "  --max-catalog-bytes=<bytes>       Max serialized room MSF catalog size (default: 262144)\n" +
   "  --admin-rate-limit-rpm=<N>        Admin HTTP write rate limit req/min (default: 120)\n" +
   "  --allowed-origins=<o1,o2,...>     WebTransport/HTTP Origin allowlist\n" +

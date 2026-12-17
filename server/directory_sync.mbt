@@ -205,6 +205,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
     if ctx.bound_quic_addr is Some(qaddr) &&
       (last_sync_ms == 0UL || now_ms - last_sync_ms >= 200UL) {
       last_sync_ms = now_ms
+      let mut sync_ok = true
       self.expire_sibling_owners(ctx, now_ms)
       if self.cfg.worker_slot == b'\x00' {
         let pub_uri = if self.cfg.public_uri.is_empty() {
@@ -243,9 +244,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
         ) catch {
           _ => None
         }
-        if reg_ok is Some(_) {
-          self.dir_synced_once = true
-        }
+        sync_ok = reg_ok is Some(_)
         if gossip_opt is Some(g) &&
           (last_gossip_pull_ms == 0UL || now_ms - last_gossip_pull_ms >= 2000UL) {
           last_gossip_pull_ms = now_ms
@@ -254,7 +253,19 @@ async fn WorkerRuntime::run_directory_sync_loop(
           }
         }
       }
-      let deltas = ctx.dir.sync(now_ms~) catch { _ => [] }
+      let deltas = ctx.dir.sync(now_ms~) catch {
+        _ => {
+          sync_ok = false
+          []
+        }
+      }
+      if self.cfg.cluster_kind is (EtcdDir | RedisDir) &&
+        !ctx.dir.policy_snapshot_complete() {
+        sync_ok = false
+      }
+      if !sync_ok {
+        self.set_directory_ready(false)
+      }
       if self.cfg.worker_slot == b'\x00' {
         self.directory_full_resyncs_cached = ctx.dir.full_resync_count()
       } else if last_metrics_push_ms == 0UL ||
@@ -302,6 +313,7 @@ async fn WorkerRuntime::run_directory_sync_loop(
               )
             }
           SubjectRevoked(rv) => {
+            self.remember_remote_revocation(rv)
             ignore(
               self.enforce_local_subject_revocation(
                 rv.subject,
@@ -354,6 +366,10 @@ async fn WorkerRuntime::run_directory_sync_loop(
           self.broadcast_dir_delta_to_siblings(d)
         }
       }
+      self.flush_pending_revocations() catch {
+        _ => sync_ok = false
+      }
+      self.set_directory_ready(sync_ok)
       if wake {
         self.wake_all_rendezvous(ctx, sync_now_us)
       }

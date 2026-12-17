@@ -1,5 +1,7 @@
 # LunaCast Production Deployment Manifests (`deploy/`)
 
+For an invitation-only meeting on a Linux VM, start with the [English](./meeting/README.md) or [Chinese](./meeting/README.zh-CN.md) runbook. It uses native systemd services and Nginx. The sample issuer is a separate process with a private membership database. The SFU holds the Ed25519 public key.
+
 Production deployment templates enforcing the non-negotiable runtime rules from [`docs/architecture.md`](../docs/architecture.md):
 
 1. **Zero-Conntrack UDP Path**: Kubernetes manifests default to `hostNetwork: true` and `dnsPolicy: ClusterFirstWithHostNet` so high-rate QUIC/WebTransport UDP traffic bypasses `iptables`/`IPVS` conntrack bottlenecks.
@@ -12,7 +14,8 @@ Production deployment templates enforcing the non-negotiable runtime rules from 
 | Port | Protocol | Flag | Purpose |
 | --- | --- | --- | --- |
 | `4433` (or `443`) | UDP | `--listen` | Public client ingress (Raw QUIC `moqt-23` + WebTransport HTTP/3 `h3`) |
-| `8443` (or `443`) | TCP | `--ws-listen` | Public `QMUX-v1` (`/ws`) + read-only `/certificate.sha256` (native TLS WSS/HTTPS when `--tls-cert-file` & `--tls-key-file` are provided; plaintext HTTP/WS for an external TLS proxy otherwise — K8s manifests leave TLS flags commented by default; `systemd`/`windows` templates omit `--ws-listen` until added) |
+| `443` | TCP | Nginx | HTTPS meeting, exact API routes and WSS |
+| `8443` | TCP | `--ws-listen` | Loopback browser upstream for `/ws` and `/certificate.sha256` only |
 | `4434` | UDP | `--mesh-listen` | Private inter-node L3 Raw QUIC mTLS 1.3 cascade |
 | `8080` | TCP | `--admin-http` | Loopback/private `/healthz`, `/readyz`, `/livez`, `/metrics`, `POST /drain`, `/rooms/*`, `/certificate.sha256` (pass `--enable-debug-http=false` in production to disable `/announced` & `/fetch`) |
 | `7946` | UDP | `--gossip-listen` | Optional authenticated UDP gossip (`--cluster=gossip`) |
@@ -28,6 +31,8 @@ Production deployment templates enforcing the non-negotiable runtime rules from 
 - [`windows/`](./windows/) — Post-MVP extension slot for Windows Server (`--dispatch=pure`).
 
 ## Validation & Helm Usage
+
+The optional cluster templates default to a single StatefulSet replica and no mesh. Prepare the existing `lunacast-state` claim with a nonempty, initialized `revocations.log` writable by UID 10001. Supply the separate `lunacast-metrics` Secret. Only enable ServiceMonitor with a private read-only HTTPS collector. The DaemonSet requires one explicitly labelled node. A multi-node deployment needs coordinated authorization, distinct per-node journal volumes and private mesh addresses. The single-node issuer is deployed separately.
 
 Run the machine-checked manifest, Helm template, Grafana metric & PrometheusRule verifier before deploying:
 

@@ -19,6 +19,11 @@ pub(all) enum AuthAction {
 }
 
 ///|
+/// Bound a ticket's entire acceptance window, including future-dated tickets,
+/// well below the 24-hour cluster revocation lease.
+let max_jwt_lifetime_sec : Int64 = 43_200L
+
+///|
 /// Verified claims extracted from a MOQT Authorization Token JWT.
 #derive(Eq, Debug)
 pub(all) struct AuthClaims {
@@ -122,6 +127,9 @@ pub fn segments_has_prefix(
 ///|
 /// Build a canonical claims JSON map for signing HS256 / Ed25519 MOQT prefix JWTs.
 pub fn build_jwt_claims(
+  issuer~ : String = "lunacast",
+  audience~ : String = "lunacast-moq",
+  require_e2ee~ : Bool = false,
   subject~ : String = "",
   jti~ : String = "",
   root~ : String = "",
@@ -137,6 +145,11 @@ pub fn build_jwt_claims(
   nbf_sec? : Int64,
 ) -> Map[String, Json] {
   let m : Map[String, Json] = Map([])
+  m["iss"] = Json::string(issuer)
+  m["aud"] = Json::string(audience)
+  if require_e2ee {
+    m["require_e2ee"] = Json::boolean(true)
+  }
   if !subject.is_empty() {
     m["uid"] = Json::string(subject)
   }
@@ -174,6 +187,8 @@ pub fn build_jwt_claims(
   }
   if exp_sec is Some(e) {
     m["exp"] = Json::number(e.to_double())
+    // A caller supplying only expiry grants at most the last twelve hours.
+    m["nbf"] = Json::number((e - max_jwt_lifetime_sec).max(0L).to_double())
   }
   if nbf_sec is Some(n) {
     m["nbf"] = Json::number(n.to_double())
@@ -183,7 +198,13 @@ pub fn build_jwt_claims(
 
 ///|
 /// Sign a compact HS256 JWT using `secret`.
-pub fn sign_hs256_jwt(claims : Map[String, Json], secret : BytesView) -> String {
+pub fn sign_hs256_jwt(
+  claims : Map[String, Json],
+  secret : BytesView,
+) -> String raise {
+  if secret.length() < 32 {
+    raise Failure::Failure("HS256 requires at least 32 bytes")
+  }
   let sec = secret.to_owned()
   let signer = @jwt.mac(() => {
     @hmac.Hmac::new(sec[:], () => @sha2.Hasher::new(kind=@sha2.Sha256))
@@ -218,7 +239,9 @@ fn json_str_field(m : Map[String, Json], key : String) -> String {
 ///|
 fn json_i64_field(m : Map[String, Json], key : String) -> Int64? {
   match m.get(key) {
-    Some(Number(n, ..)) => Some(n.to_int64())
+    Some(Number(n, ..)) if n >= 0.0 &&
+      n <= 9007199254740991.0 &&
+      n.to_int64().to_double() == n => Some(n.to_int64())
     _ => None
   }
 }
@@ -251,6 +274,8 @@ fn json_str_list_field(m : Map[String, Json], key : String) -> Array[String] {
 /// Stateful MOQT Authorization Token verifier supporting HS256, EdDSA (Ed25519 / JWK),
 /// Scoped Key root confinement, and instant subject/JTI revocation generations.
 pub struct AuthVerifier {
+  priv issuer : String
+  priv audience : String
   priv hs256_secret : Bytes
   priv ed25519_pub : Bytes
   priv required_root : String
@@ -258,20 +283,26 @@ pub struct AuthVerifier {
   priv leeway_sec : Int64
   priv revoked_jti : Map[String, Bool]
   priv min_gen_by_subject : Map[String, Int64]
+  priv mut policy_unavailable : Bool
 }
 
 ///|
 pub fn AuthVerifier::new(
+  issuer~ : String = "lunacast",
+  audience~ : String = "lunacast-moq",
   hs256_secret~ : Bytes = b"",
   ed25519_pub~ : Bytes = b"",
   required_root~ : String = "",
   leeway_sec~ : Int64 = 30L,
 ) -> AuthVerifier {
   {
+    issuer,
+    audience,
     hs256_secret,
     ed25519_pub,
     required_root,
     required_root_segs: split_prefix_segments(required_root),
+    policy_unavailable: false,
     leeway_sec,
     revoked_jti: Map([]),
     min_gen_by_subject: Map([]),
@@ -282,6 +313,8 @@ pub fn AuthVerifier::new(
 /// Construct an `AuthVerifier` from a JWK JSON document (`oct` -> HS256 or `OKP Ed25519` -> EdDSA).
 pub fn AuthVerifier::from_jwk(
   jwk_json : StringView,
+  issuer~ : String = "lunacast",
+  audience~ : String = "lunacast-moq",
   required_root~ : String = "",
   leeway_sec~ : Int64 = 30L,
 ) -> Result[AuthVerifier, String] {
@@ -289,19 +322,35 @@ pub fn AuthVerifier::from_jwk(
     _ => return Err("invalid JWK JSON")
   }
   match key.material() {
-    @jwk.Oct(key=sec) if sec.length() >= 16 =>
-      Ok(AuthVerifier::new(hs256_secret=sec, required_root~, leeway_sec~))
+    @jwk.Oct(key=sec) if sec.length() >= 32 =>
+      Ok(
+        AuthVerifier::new(
+          hs256_secret=sec,
+          required_root~,
+          leeway_sec~,
+          issuer~,
+          audience~,
+        ),
+      )
     @jwk.Okp(curve~, x~, ..) if curve == "Ed25519" && x.length() == 32 =>
-      Ok(AuthVerifier::new(ed25519_pub=x, required_root~, leeway_sec~))
-    _ => Err("unsupported JWK material (expected oct >= 16B or OKP Ed25519)")
+      Ok(
+        AuthVerifier::new(
+          ed25519_pub=x,
+          required_root~,
+          leeway_sec~,
+          issuer~,
+          audience~,
+        ),
+      )
+    _ => Err("unsupported JWK material (expected oct >= 32B or OKP Ed25519)")
   }
 }
 
 ///|
 /// Returns `false` when no cryptographic key is configured (open development mode).
 pub fn AuthVerifier::is_enabled(self : AuthVerifier) -> Bool {
-  // Require minimum 16-byte HS256 secret or exact 32-byte Ed25519 public key when enabled.
-  self.hs256_secret.length() >= 16 || self.ed25519_pub.length() == 32
+  // Malformed key material must fail verification, never enable OpenMode.
+  !self.hs256_secret.is_empty() || !self.ed25519_pub.is_empty()
 }
 
 ///|
@@ -418,16 +467,6 @@ fn extract_room_id_from_ns(target_ns : @wire.TrackNamespace) -> String? {
 }
 
 ///|
-/// Return the next strictly higher generation floor for a room-scoped `(room_id, subject)`.
-fn AuthVerifier::next_room_revocation_gen(
-  self : AuthVerifier,
-  room_id : String,
-  subject : String,
-) -> Int64 {
-  self.next_revocation_gen(encode_room_revocation_key(room_id, subject))
-}
-
-///|
 /// Check whether `(subject, generation)` is revoked globally or inside `room_id`.
 fn AuthVerifier::is_subject_revoked(
   self : AuthVerifier,
@@ -487,6 +526,8 @@ fn AuthVerifier::verify_single_jwt(
   self : AuthVerifier,
   raw_token : BytesView,
   now_sec : Int64,
+  action : AuthAction,
+  track_name : Bytes,
 ) -> AuthDecision {
   let tok_str = @cluster.decode_utf8_strict(raw_token) catch {
     _ => return MalformedToken("auth token is not valid UTF-8")
@@ -500,7 +541,7 @@ fn AuthVerifier::verify_single_jwt(
   }
   let clock = @jwt.At(now_sec)
   let claims_map : Map[String, Json] = if alg_name == "HS256" &&
-    self.hs256_secret.length() >= 16 {
+    self.hs256_secret.length() >= 32 {
     let sec = self.hs256_secret
     let verifier = @jwt.mac(() => {
       @hmac.Hmac::new(sec[:], () => @sha2.Hasher::new(kind=@sha2.Sha256))
@@ -509,6 +550,8 @@ fn AuthVerifier::verify_single_jwt(
       tok_str[:],
       @jwt.HS256,
       verifier,
+      issuer=self.issuer,
+      audience=[self.audience],
       now=clock,
       leeway=self.leeway_sec,
       expiry=true,
@@ -526,6 +569,8 @@ fn AuthVerifier::verify_single_jwt(
       tok_str[:],
       @jwt.EdDSA,
       pk,
+      issuer=self.issuer,
+      audience=[self.audience],
       now=clock,
       leeway=self.leeway_sec,
       expiry=true,
@@ -540,8 +585,29 @@ fn AuthVerifier::verify_single_jwt(
   }
 
   let exp_opt = json_i64_field(claims_map, "exp")
-  if exp_opt is None {
-    return MalformedToken("JWT missing mandatory numeric exp claim")
+  guard exp_opt is Some(exp) &&
+    json_i64_field(claims_map, "nbf") is Some(nbf) &&
+    nbf >= 0L &&
+    exp > nbf &&
+    exp - nbf <= max_jwt_lifetime_sec else {
+    return MalformedToken("JWT requires nbf and exp within a 12-hour window")
+  }
+  if claims_map.contains("gen") &&
+    !(json_i64_field(claims_map, "gen") is Some(1L..<=9007199254740990L)) {
+    return MalformedToken("invalid JWT generation")
+  }
+  if claims_map.contains("rate") && json_i64_field(claims_map, "rate") is None {
+    return MalformedToken("invalid JWT bitrate")
+  }
+  if claims_map.contains("require_e2ee") &&
+    !(claims_map.get("require_e2ee") is Some(True | False)) {
+    return MalformedToken("invalid JWT encryption policy")
+  }
+  if action is PublishTrack && json_bool_field(claims_map, "require_e2ee") {
+    let name = @cluster.decode_utf8_strict(track_name[:]) catch { _ => "" }
+    if !@sfu.is_sframe_track_name(name) {
+      return Unauthorized("this meeting requires SFrame media tracks")
+    }
   }
   let subject = json_str_field(claims_map, "uid")
   let jti = json_str_field(claims_map, "jti")
@@ -693,6 +759,9 @@ pub fn AuthVerifier::authorize(
   now_sec~ : Int64 = 0L,
   track_name~ : Bytes = b"",
 ) -> AuthDecision {
+  if self.policy_unavailable {
+    return Unauthorized("meeting authorization temporarily unavailable")
+  }
   if action is (PublishTrack | PublishNamespace) &&
     (target_ns.parts.is_empty() || is_system_reserved_namespace(target_ns)) {
     return Unauthorized(
@@ -721,7 +790,7 @@ pub fn AuthVerifier::authorize(
         last_err = "unsupported authorization token type"
         continue
       }
-      match self.verify_single_jwt(item.1[:], now_sec) {
+      match self.verify_single_jwt(item.1[:], now_sec, action, track_name) {
         Allowed(claims) => {
           if extract_room_id_from_ns(target_ns) is Some(target_room) &&
             self.is_subject_revoked(
@@ -834,6 +903,9 @@ fn ActivePeerConn::check_request_auth(
   match dec {
     OpenMode => true
     Allowed(claims) => {
+      if !self.admission.admit(self.peer_id, target_ns, self.moqt, stream_id) {
+        return false
+      }
       guard bind_request_grant(self.moqt, self.stream_grants, stream_id, claims) else {
         return false
       }

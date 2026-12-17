@@ -35,8 +35,8 @@ ALICE_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
   --alg=EdDSA --sub=alice --room=demo --sources=camera,microphone --ttl-sec=600)"
 BOB_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
   --alg=EdDSA --sub=bob --room=demo --can-publish=false --max-bitrate-bps=350000 --ttl-sec=600)"
-echo "  Alice JWT (publisher):  ${ALICE_JWT:0:44}..."
-echo "  Bob JWT   (350kbps RX): ${BOB_JWT:0:44}..."
+test -n "$ALICE_JWT" && test -n "$BOB_JWT"
+echo "  Issued scoped tickets for Alice (publisher) and Bob (350kbps RX)."
 
 echo "=== 2. Starting LunaCast Single-Node Authenticated SFU (Ed25519 Public Key Only) ==="
 LUNACAST_CLUSTER_SECRET="$CLUSTER_SECRET" \
@@ -71,7 +71,7 @@ echo "  Admin HTTP  : http://127.0.0.1:${ADMIN_PORT} (/livez & /readyz = 200 OK)
 
 echo "=== 3. Registering Simulcast Participant & Reading Synthesized MSF Catalog ==="
 curl -fsS -X POST "http://127.0.0.1:${ADMIN_PORT}/rooms/demo/participants" \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+  -H @- <<<"Authorization: Bearer ${ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "uid": "alice",
@@ -86,26 +86,26 @@ curl -fsS -X POST "http://127.0.0.1:${ADMIN_PORT}/rooms/demo/participants" \
 UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${ADMIN_PORT}/fetch/lunacast/v1/room/demo/catalog")"
 test "$UNAUTH_CODE" = "401"
 CATALOG_JSON="$(curl -fsS "http://127.0.0.1:${ADMIN_PORT}/fetch/lunacast/v1/room/demo/catalog" \
-  -H "Authorization: Bearer ${BOB_JWT}")"
+  -H @- <<<"Authorization: Bearer ${BOB_JWT}")"
 echo "  Catalog fetched with Bob's room JWT: ${CATALOG_JSON}"
 
 echo "=== 4. Verifying One-Way Mute Privacy Redline & Instant Kick ==="
 MUTE_RESP="$(curl -fsS -X POST "http://127.0.0.1:${ADMIN_PORT}/rooms/demo/participants/alice/mute" \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+  -H @- <<<"Authorization: Bearer ${ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"track":"video-720p","muted":true}')"
 echo "  Remote Mute   (200 OK): ${MUTE_RESP}"
 
 UNMUTE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
   "http://127.0.0.1:${ADMIN_PORT}/rooms/demo/participants/alice/mute" \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+  -H @- <<<"Authorization: Bearer ${ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"track":"video-720p","muted":false}')"
 test "$UNMUTE_CODE" = "403"
 echo "  Remote Unmute (403 Forbidden — privacy redline enforced)"
 
 KICK_RESP="$(curl -fsS -X POST "http://127.0.0.1:${ADMIN_PORT}/rooms/demo/participants/alice/kick" \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+  -H @- <<<"Authorization: Bearer ${ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{}')"
 echo "  Admin Kick    (200 OK): ${KICK_RESP}"

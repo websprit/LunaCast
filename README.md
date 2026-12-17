@@ -60,7 +60,7 @@ MoonQUIC and picoquic default to NewReno. MsQuic and quiche default to Cubic. Se
 # 3) Live Browser WebTransport + WebCodecs Simulcast Room Demo (Alice 180p+360p, Bob 300kbps, Carol uncapped)
 ./examples/03_browser_simulcast_demo.sh
 
-# 4) Multi-Party LAN/HTTPS Conference Room (H.264/H.265 + Opus, Screen Share, Active Speaker, Admin Kick/Mute)
+# 4) Loopback browser meeting with camera, microphone, and screen sharing
 ./examples/04_browser_meeting_demo.sh
 
 # 5) Real-Time AI Voice Agent (HMAC agent.dispatch, MSF eventtimeline, RESET_STREAM Barge-In)
@@ -70,7 +70,7 @@ MoonQUIC and picoquic default to NewReno. MsQuic and quiche default to Cubic. Se
 ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
 ```
 
-> See [docs/meeting-guide.md](./docs/meeting-guide.md) for the complete video meeting usage, mobile + PC LAN testing, native WSS TLS, Docker, Kubernetes, and `systemd` deployment guide.
+> Use [the meeting guide](./docs/meeting-guide.md) for local testing and [the VM runbook](./deploy/meeting/README.md) for invitation-only meetings. Never expose the development issuer.
 
 ### 2. Mint Room JWTs & Launch Manually
 
@@ -95,14 +95,14 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
   --role=standalone \
   --dispatch=pure \
   --workers=4 \
-  --listen=0.0.0.0:4433 \
+  --listen=127.0.0.1:4433 \
   --admin-http=127.0.0.1:8080 \
   --auto-room-catalog=true
 ```
 
 > **Secure-by-Default Runtime Policy**:
-> - **Fail-Closed Auth & Key Isolation**: `lunacast` refuses to start without a valid JWT verification key (`LUNACAST_AUTH_JWT_ED25519_PUB` 32-byte hex or `LUNACAST_AUTH_JWT_SECRET` >= 16 bytes; opt in with `--allow-unauthenticated=true` for local dev only). Multi-worker supervisor passes secrets over a one-shot anonymous `stdin` pipe (`inherit_env=false`, zero secrets in `/proc/<pid>/environ`) and isolates non-0 workers to one-way KDF subkeys.
-> - **Transport & Debug HTTP Hardening**: Non-loopback plaintext `--admin-http`, TLS-less non-loopback `--ws-listen`, and non-loopback `http://` etcd or `redis://` endpoints are rejected by default unless `--allow-insecure-transport=true` is explicitly set. `--enable-debug-http` defaults to `false`.
+> - Issue new tickets with matching `iss` and `aud` (defaults `lunacast` and `lunacast-moq`), `nbf` and `exp`. Maximum validity is 12 hours. The production issuer uses 10-minute Ed25519 tickets. HS256 requires at least 32 bytes of random key material.
+> - The example binds to loopback. Public browser meetings require authentication, exact HTTPS origins, a persistent revocation journal and a trusted TLS frontend. Keep admin and telemetry on loopback. Use TLS for remote etcd, Redis and webhooks.
 
 ---
 

@@ -2,7 +2,7 @@
 # Example 4: Minimal Closed-Loop Local & LAN Multi-Machine Browser Video Meeting
 # Builds `web/lunacast_wasm.wasm` and `cmd/lunacast`, starts:
 #   1) Authenticated `--auto-room-catalog=true --high-throughput` LunaCast SFU:
-#      - QUIC / WebTransport bound to `BIND_HOST` (default `0.0.0.0` so LAN machines can join!)
+#      - QUIC / WebTransport bound to BIND_HOST (default 127.0.0.1)
 #      - Admin / internal WS bound strictly to `127.0.0.1` (never exposed to LAN)
 #   2) `examples/meeting_dev_server.py`:
 #      - Supports external Let's Encrypt domain / `shortlived` IP certs (`TLS_CERT` + `TLS_KEY` or
@@ -11,7 +11,8 @@
 #      - Serves same-origin `/certificate.sha256`, `/api/config`, `/api/token`, and `/ws` QMUX proxy.
 #
 # Modes & Environment Overrides:
-#   ./examples/04_browser_meeting_demo.sh                  # Default: 0.0.0.0 HTTPS LAN + localhost ready
+#   ./examples/04_browser_meeting_demo.sh                  # Loopback only, development use
+#   BIND_HOST=0.0.0.0 requires HTTPS and LUNACAST_MEETING_ACCESS_CODE (16+ characters).
 #   BIND_HOST=127.0.0.1 ./examples/04_browser_meeting_demo.sh  # Pure loopback HTTP mode
 #   PUBLIC_HOST=meet.lan.example.com TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem ./examples/04_browser_meeting_demo.sh
 #   ./examples/04_browser_meeting_demo.sh --smoke-check    # Fast non-interactive HTTP + HTTPS LAN smoke test
@@ -22,7 +23,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 MODE="interactive"
-BIND_HOST="${BIND_HOST:-0.0.0.0}"
+BIND_HOST="${BIND_HOST:-127.0.0.1}"
 PUBLIC_HOST="${PUBLIC_HOST:-}"
 TLS_MODE="${TLS_MODE:-auto}"
 TLS_CERT="${TLS_CERT:-}"
@@ -39,7 +40,6 @@ for arg in "$@"; do
     --tls-mode=*) TLS_MODE="${arg#*=}" ;;
     --tls-cert=*) TLS_CERT="${arg#*=}" ;;
     --tls-key=*) TLS_KEY="${arg#*=}" ;;
-    --access-code=*) ACCESS_CODE="${arg#*=}" ;;
     *)
       echo "Unknown option: $arg" >&2
       exit 2
@@ -72,7 +72,7 @@ cleanup() {
   if [[ -n "$SRV_PID" ]]; then kill "$SRV_PID" >/dev/null 2>&1 || true; fi
   if [[ -n "$WEB_PID" ]]; then wait "$WEB_PID" >/dev/null 2>&1 || true; fi
   if [[ -n "$SRV_PID" ]]; then wait "$SRV_PID" >/dev/null 2>&1 || true; fi
-  rm -f "$SRV_LOG" "$WEB_LOG"
+  rm -f "$SRV_LOG" "$WEB_LOG" "${STATE_FILE:-}" "${REVOCATIONS:-}"
 }
 trap cleanup EXIT INT TERM
 
@@ -85,7 +85,8 @@ t2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM); t2.bind(("0.0.0.0", 0))
 print(u.getsockname()[1], t1.getsockname()[1], t2.getsockname()[1])
 u.close(); t1.close(); t2.close()
 ')
-  BIND_HOST="0.0.0.0"
+  BIND_HOST="127.0.0.1"
+  ACCESS_CODE="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   TLS_MODE="https"
 else
   QUIC_PORT="${QUIC_PORT:-4433}"
@@ -162,10 +163,13 @@ CERT_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 ED25519_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 ED25519_PUB="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token --print-ed25519-pub)"
-if [[ -z "$ACCESS_CODE" && "$IS_LOOPBACK" -eq 0 ]]; then
-  ACCESS_CODE="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+if [[ "$IS_LOOPBACK" -eq 0 && ( "${#ACCESS_CODE}" -lt 16 || "$SCHEME" != "https" ) ]]; then
+  echo "LAN development requires HTTPS and LUNACAST_MEETING_ACCESS_CODE (at least 16 characters)." >&2
+  exit 2
 fi
 STATE_FILE="$(mktemp "${TMPDIR:-/tmp}/lunacast_meeting_state.XXXXXX")"
+REVOCATIONS="$(mktemp "${TMPDIR:-/tmp}/lunacast_revocations.XXXXXX")"
+printf 'lunacast-revocations-v1\n' > "$REVOCATIONS"
 chmod 600 "$STATE_FILE"
 
 LUNACAST_CLUSTER_SECRET="$CLUSTER_SECRET" \
@@ -178,12 +182,14 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
   --workers=1 \
   --high-throughput \
   --listen="$QUIC_LISTEN_ADDR" \
+  --revocation-file="$REVOCATIONS" \
   --admin-http="127.0.0.1:${ADMIN_PORT}" \
   --allowed-origins="$ORIGINS" \
   --auto-room-catalog=true >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 
 DEV_ARGS=(
+  "--development-only"
   "--host=${BIND_HOST}"
   "--port=${WEB_PORT}"
   "--web-dir=${ROOT_DIR}/web"
@@ -231,7 +237,7 @@ if [[ "$READY" -ne 1 ]]; then
 fi
 
 if [[ "$MODE" == "smoke" ]]; then
-  PROBE_HOST="${LAN_IP:-127.0.0.1}"
+  PROBE_HOST="127.0.0.1"
   # 1. Verify LAN/HTTPS same-origin EdDSA token minting + access code gate + anti-impersonation (409).
   if [[ -n "$ACCESS_CODE" ]]; then
     NO_CODE_STATUS="$(curl -sS "${CURL_BASE[@]}" -o /dev/null -w "%{http_code}" -X POST "https://${PROBE_HOST}:${WEB_PORT}/api/token" \
@@ -243,26 +249,27 @@ if [[ "$MODE" == "smoke" ]]; then
       exit 1
     fi
   fi
+  SMOKE_BODY="{\"room\":\"standup\",\"uid\":\"alice\",\"maxBitrateBps\":0,\"accessCode\":\"${ACCESS_CODE}\"}"
   TOKEN_JSON="$(curl -fsS "${CURL_BASE[@]}" -X POST "https://${PROBE_HOST}:${WEB_PORT}/api/token" \
     -H "Content-Type: application/json" \
     -H "Origin: https://${PROBE_HOST}:${WEB_PORT}" \
-    -d "{\"room\":\"standup\",\"uid\":\"alice\",\"maxBitrateBps\":0,\"accessCode\":\"${ACCESS_CODE}\"}")"
+    --data-binary @- <<<"$SMOKE_BODY")"
   python3 -c '
 import json, sys
-d = json.loads(sys.argv[1])
-host = sys.argv[2]
+d = json.load(sys.stdin)
+host = sys.argv[1]
 tok = d.get("token", "")
-assert len(tok.split(".")) == 3 and len(tok) > 40, f"invalid token: {d}"
-assert d.get("identityToken"), f"missing identityToken: {d}"
-assert int(d.get("gen", 0)) >= 1, f"invalid gen: {d}"
-assert len(d.get("certSha256", "")) == 64, f"missing certSha256: {d}"
-assert d.get("wtUrl", "").startswith(f"https://{host}:"), f"unexpected wtUrl: {d}"
-assert d.get("wsUrl", "").startswith(f"wss://{host}:"), f"unexpected wsUrl: {d}"
-' "$TOKEN_JSON" "$PROBE_HOST"
+assert len(tok.split(".")) == 3 and len(tok) > 40, "invalid token"
+assert d.get("identityToken"), "missing identityToken"
+assert int(d.get("gen", 0)) >= 1, "invalid generation"
+assert len(d.get("certSha256", "")) == 64, "missing certSha256"
+assert d.get("wtUrl", "").startswith(f"https://{host}:"), "unexpected wtUrl"
+assert d.get("wsUrl", "").startswith(f"wss://{host}:"), "unexpected wsUrl"
+' "$PROBE_HOST" <<<"$TOKEN_JSON"
   IMPERSONATE_CODE="$(curl -sS "${CURL_BASE[@]}" -o /dev/null -w "%{http_code}" -X POST "https://${PROBE_HOST}:${WEB_PORT}/api/token" \
     -H "Content-Type: application/json" \
     -H "Origin: https://${PROBE_HOST}:${WEB_PORT}" \
-    -d "{\"room\":\"standup\",\"uid\":\"alice\",\"maxBitrateBps\":0,\"accessCode\":\"${ACCESS_CODE}\"}")"
+    --data-binary @- <<<"$SMOKE_BODY")"
   if [[ "$IMPERSONATE_CODE" != "409" ]]; then
     echo "ERROR: expected 409 on UID impersonation without alice identityToken, got ${IMPERSONATE_CODE}" >&2
     exit 1
@@ -295,13 +302,14 @@ assert d.get("wsUrl", "").startswith(f"wss://{host}:"), f"unexpected wsUrl: {d}"
 fi
 
 PRIMARY_HOST=""
-if [[ "${#SANITIZED_PUBLIC_HOSTS[@]}" -gt 0 ]]; then
+if [[ "$IS_LOOPBACK" -eq 1 ]]; then
+  PRIMARY_HOST="$(fmt_url_host "$BIND_HOST")"
+elif [[ "${#SANITIZED_PUBLIC_HOSTS[@]}" -gt 0 ]]; then
   PRIMARY_HOST="$(fmt_url_host "${SANITIZED_PUBLIC_HOSTS[0]}")"
 else
   PRIMARY_HOST="$(fmt_url_host "${LAN_IP:-127.0.0.1}")"
 fi
 
-CODE_FRAG="${ACCESS_CODE:+#code=${ACCESS_CODE}}"
 cat <<EOF
 
 ================================================================================
@@ -309,21 +317,19 @@ LunaCast Multi-Machine Browser Video Meeting Ready!
   QUIC / WebTransport : https://${PRIMARY_HOST}:${QUIC_PORT}/moq (pinned via same-origin certSha256)
   Same-Origin WS QMUX : $( [[ "$SCHEME" == "https" ]] && echo "wss" || echo "ws" )://${PRIMARY_HOST}:${WEB_PORT}/ws (proxied to 127.0.0.1:${ADMIN_PORT})
   Internal Admin HTTP : http://127.0.0.1:${ADMIN_PORT} (loopback only, Ed25519 public-key auth)
-  Meeting Access Code : ${ACCESS_CODE:-<none: loopback-only mode>}
 
-Open on THIS computer or ANY computer on the same LAN:
-  LAN / Multi-PC URL  : ${SCHEME}://${PRIMARY_HOST}:${WEB_PORT}/meeting.html${CODE_FRAG}
-  Localhost Tab A     : ${SCHEME}://127.0.0.1:${WEB_PORT}/meeting.html?room=standup&uid=alice${CODE_FRAG}
-  Localhost Tab B     : ${SCHEME}://127.0.0.1:${WEB_PORT}/meeting.html?room=standup&uid=bob${CODE_FRAG}
+Development only. Supply the access code separately when configured.
+  Meeting URL         : ${SCHEME}://${PRIMARY_HOST}:${WEB_PORT}/meeting.html
+  Localhost Tab A     : ${SCHEME}://127.0.0.1:${WEB_PORT}/meeting.html?room=standup&uid=alice
+  Localhost Tab B     : ${SCHEME}://127.0.0.1:${WEB_PORT}/meeting.html?room=standup&uid=bob
 
 TLS / Certificate Notes:
   - External Let's Encrypt domain cert (`dns-01` -> LAN IP) or public `shortlived` IP cert:
     PUBLIC_HOST=meet.lan.example.com TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem ./examples/04_browser_meeting_demo.sh
     (Certificates are hot-reloaded automatically when renewed on disk.)
   - Without external certs, mkcert (if installed) or an auto-generated SAN self-signed cert is used;
-    click "Advanced -> Proceed" once per LAN browser to unlock SecureContext (Camera/Screen/WebCodecs).
-  - Security: POST /api/token is open to same-origin LAN browsers unless --access-code=<secret>
-    (or --loopback-only) is set. Always pass --access-code on shared/untrusted Wi-Fi!
+    use a trusted development CA on each test device before granting media permissions.
+  - Never reverse-proxy this demo. Public meetings use deploy/meeting.
 ================================================================================
 EOF
 

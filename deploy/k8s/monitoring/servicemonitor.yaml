@@ -8,18 +8,18 @@ metadata:
 spec:
   selector:
     matchLabels:
-      app.kubernetes.io/name: lunacast
+      app.kubernetes.io/name: lunacast-metrics
   namespaceSelector:
     matchNames:
       - lunacast
   endpoints:
-    - port: admin-http
+    - port: metrics-https
       path: /metrics
       interval: 15s
       scrapeTimeout: 10s
-      scheme: http
+      scheme: https
       authorization:
         type: Bearer
         credentials:
-          name: lunacast-secrets
-          key: admin-token
+          name: lunacast-metrics
+          key: metrics-token

@@ -482,7 +482,7 @@ test "a cancelled repair waiter cannot receive a copy or cancel its peer" {
 test "coalesced repairs check each FETCH grant at admission and after a mid-flight revocation" {
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
   let relay = @relay.RelayEngine::new()
-  let secret = b"test-only-repair-signing-key"
+  let secret = b"test-only-repair-signing-key-32bytes"
   let auth = AuthVerifier::new(hs256_secret=secret)
   let up = RepairTestPeer::new(relay, cert)
   let a = RepairTestPeer::new(relay, cert, auth~)
@@ -572,7 +572,7 @@ test "repair cache hit still requires permission and does not consume upstream s
   let b = RepairTestPeer::new(
     relay,
     cert,
-    auth=AuthVerifier::new(hs256_secret=b"test-secret-16bytes"),
+    auth=AuthVerifier::new(hs256_secret=b"test-only-repair-signing-key-32bytes"),
   )
   let c = RepairTestPeer::new(relay, cert)
   let peers = [up, a, b, c]

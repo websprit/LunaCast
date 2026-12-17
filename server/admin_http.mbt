@@ -223,7 +223,7 @@ async fn handle_ws_upgrade_checked(
     conn.end_response()
     return
   }
-  if rt.active_ws_conns >= max_ws_concurrent_conns {
+  if rt.active_ws_conns >= max_ws_concurrent_conns || rt.at_client_limit() {
     drain_bounded_body(body_reader)
     conn.send_response(503, "Service Unavailable", extra_headers=hdrs)
     conn.write(json_err("websocket connection cap reached"))
@@ -500,8 +500,8 @@ async fn handle_admin_request(
     drain_bounded_body(body_reader)
     let dir_not_ready = rt.cfg.worker_slot == b'\x00' &&
       rt.cfg.cluster_kind != StandaloneDir &&
-      !rt.dir_synced_once
-    if rt.draining || dir_not_ready {
+      !rt.directory_ready
+    if rt.draining || dir_not_ready || rt.auth.policy_unavailable {
       conn.send_response(503, "Service Unavailable", extra_headers=hdrs)
       if req.meth == Get {
         let st = if rt.draining { "draining" } else { "directory_syncing" }
@@ -561,12 +561,18 @@ async fn handle_admin_request(
       conn.end_response()
       return
     }
-    let require_metrics_auth = rt.auth.is_enabled() ||
+    let separate = !rt.cfg.metrics_token.is_empty()
+    let require_metrics_auth = separate ||
+      rt.auth.is_enabled() ||
       !is_loopback_bind_addr(rt.cfg.admin_http)
-    if require_metrics_auth &&
-      !verify_admin_token(req.headers, rt.cfg.admin_token) {
+    let expected = if separate {
+      rt.cfg.metrics_token
+    } else {
+      rt.cfg.admin_token
+    }
+    if require_metrics_auth && !verify_admin_token(req.headers, expected) {
       conn.send_response(401, "Unauthorized", extra_headers=err_close_headers())
-      conn.write(json_err("missing or invalid admin bearer token"))
+      conn.write(json_err("missing or invalid metrics credential"))
       conn.end_response()
       return
     }

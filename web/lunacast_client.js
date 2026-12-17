@@ -148,7 +148,7 @@ export async function fetchServerCertHash(adminBaseUrl, timeoutMs = 3000) {
       ? ctl.signal
       : undefined;
   try {
-    const resp = await fetch(url, signal ? { signal } : undefined);
+    const resp = await fetch(url, { signal, redirect: "error", cache: "no-store" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching /certificate.sha256`);
     const hex = (await resp.text()).trim();
     return { hex, bytes: hexToCertBytes(hex) };

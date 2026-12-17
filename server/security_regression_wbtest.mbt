@@ -21,16 +21,16 @@ test "Security P0: fail-closed default config rejects unauthenticated startup an
   let open_cfg = def.with_overrides(allow_unauthenticated=true)
   assert_true(open_cfg.validate_runtime_security() is Ok(_))
 
-  // Short HS256 secret (<16B) fails closed even if non-empty.
+  // Short HS256 secret (<32B) fails closed even if non-empty.
   let short_jwt_ok = (Some(def.with_overrides(auth_jwt_secret=b"too-short")) catch {
       _ => None
     })
     is Some(_)
   assert_false(short_jwt_ok)
 
-  // Valid >=16B HS256 secret passes.
+  // Valid >=32B HS256 secret passes.
   let good_jwt = def.with_overrides(
-    auth_jwt_secret=b"0123456789abcdef-valid-hs256",
+    auth_jwt_secret=b"0123456789abcdef-valid-hs256-32bytes",
   )
   assert_true(good_jwt.validate_runtime_security() is Ok(_))
 
@@ -376,6 +376,7 @@ test "Security P1: non-loopback plaintext admin/WS/etcd/redis rejected by defaul
   let tls_ws = try! bad_ws.with_overrides(
     tls_cert_file="/etc/lunacast/cert.pem",
     tls_key_file="/etc/lunacast/key.pem",
+    allowed_origins=["https://meet.example.com"],
   )
   assert_true(tls_ws.validate_runtime_security() is Ok(_))
 

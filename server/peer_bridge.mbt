@@ -80,6 +80,8 @@ priv struct ActivePeerConn {
   stream_grants : Array[StreamAuthGrant]
   mut max_bitrate_bps : Int64
   media_rate : MediaRateLimiter
+  admission : RoomAdmission
+  ingress : IngressBudget
   mut last_keepalive_ms : UInt64
   allowed_origins : Array[String]
   require_origin : Bool
@@ -126,6 +128,8 @@ fn ActivePeerConn::new(
   policy~ : MediaPolicy = media_policy,
   is_mesh~ : Bool = false,
   auth~ : AuthVerifier = AuthVerifier::new(),
+  admission~ : RoomAdmission = RoomAdmission::new(),
+  ingress~ : IngressBudget = IngressBudget::new(0),
   allowed_origins~ : Array[String] = [],
   require_origin~ : Bool = false,
   wt_max_sessions~ : UInt64 = 1UL,
@@ -135,6 +139,8 @@ fn ActivePeerConn::new(
     ws_peers,
     is_mesh,
     auth,
+    admission,
+    ingress,
     stream_grants: [],
     max_bitrate_bps: 0L,
     media_rate: MediaRateLimiter::new(),
@@ -625,27 +631,6 @@ fn ActivePeerConn::send_graceful_drain(
 }
 
 ///|
-fn ActivePeerConn::remove_req_stream(
-  self : ActivePeerConn,
-  stream_id : UInt64,
-) -> SubStreamKind? {
-  retire_request(self.req_streams, self.stream_grants, stream_id)
-}
-
-///|
-fn ActivePeerConn::find_req_stream(
-  self : ActivePeerConn,
-  stream_id : UInt64,
-) -> SubStreamKind? {
-  for entry in self.req_streams {
-    if entry.0 == stream_id {
-      return Some(entry.1)
-    }
-  }
-  None
-}
-
-///|
 fn ActivePeerConn::remove_published_track(
   self : ActivePeerConn,
   track : @wire.FullTrackName,
@@ -818,6 +803,16 @@ fn ActivePeerConn::on_quic_session_wake(
   // 2. Drain QUIC events -> feed unidirectional streams (`SETUP`!) BEFORE bidirectional streams.
   self.deferred_bidi.clear()
   for qev in sess.take_events() {
+    if !self.ingress.allow_event(qev, now_ms) {
+      sess.close(
+        @wire.err_internal_error,
+        b"ingress rate exceeded",
+        now_us,
+        application=true,
+      )
+      self.closed = true
+      return
+    }
     match qev {
       @driver.PeerEvent::Connected => ()
       @driver.PeerEvent::Readable(sid, data, fin) => {

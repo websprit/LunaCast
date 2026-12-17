@@ -7,9 +7,9 @@ import {keyShardLayout} from "./camera_send.js";
 import {keyParity, recoverKey} from "./key_shards.js";
 
 export const KEY_KIND = "lc-idr-v1";
-export const KEY_TRACK = "events-" + KEY_KIND;
+export const KEY_TRACK = "events-" + KEY_KIND + "-sframe";
 export const KEY_KIND_V2 = "lc-idr-v2";
-export const KEY_TRACK_V2 = "events-" + KEY_KIND_V2;
+export const KEY_TRACK_V2 = "events-" + KEY_KIND_V2 + "-sframe";
 const CAMERA = /^video-720p(-h265)?-sframe$/;
 const HEADER = 36;
 const MAX_RECORD = 1200;

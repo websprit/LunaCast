@@ -13,4 +13,6 @@ data:
   LUNACAST_PUBLIC_URI: {{ .Values.server.publicUri | quote }}
   LUNACAST_DRAIN_GRACE_MS: {{ .Values.server.drainGraceMs | quote }}
   LUNACAST_AUTH_REQUIRED_ROOT: {{ .Values.server.authRequiredRoot | quote }}
+  LUNACAST_AUTH_ISSUER: {{ .Values.server.authIssuer | quote }}
+  LUNACAST_AUTH_AUDIENCE: {{ .Values.server.authAudience | quote }}
   LUNACAST_AUTO_ROOM_CATALOG: {{ .Values.server.autoRoomCatalog | quote }}

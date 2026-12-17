@@ -169,14 +169,24 @@ pub fn is_strict_loopback_origin(raw_origin : StringView) -> Bool {
 ///|
 /// Return `true` iff a configured bind string (`ip:port`) targets a loopback interface.
 fn is_loopback_bind_addr(addr : String) -> Bool {
-  match parse_host_port_strict(addr[:]) {
-    Some((host, _)) =>
-      host == "localhost" || host == "[::1]" || host.has_prefix("127.")
-    None =>
-      addr.has_prefix("127.") ||
-      addr.has_prefix("localhost") ||
-      addr.has_prefix("[::1]")
+  // Allow ephemeral port zero for local listeners only.
+  let raw = if addr.has_suffix(":0") {
+    addr[:addr.length() - 2]
+  } else {
+    addr[:]
   }
+  match parse_host_port_strict(raw) {
+    Some((host, port)) =>
+      (!addr.has_suffix(":0") || port is None) && is_loopback_destination(host)
+    None => false
+  }
+}
+
+///|
+fn is_loopback_destination(host : String) -> Bool {
+  is_loopback_host_name(host) ||
+  host == "::1" ||
+  (parse_strict_ipv4(host[:]) is Some(ip) && ip[0] == b'\x7f')
 }
 
 ///|

@@ -198,7 +198,7 @@ def verify_repair_fanout(cdp, web_port, access_code, wt_url, *, mode="full"):
                         lookups[0]["bytes"] != target["bytes"] or not repair["served"]):
                     raise RuntimeError(f"Expected one publisher cache hit for {target}, got {lookups}")
             else:
-                expected = ["events-lc-idr-ack-v1"] if mode == "idr" else []
+                expected = ["events-lc-idr-ack-v1-sframe"] if mode == "idr" else []
                 if probe["published"] != expected or snap["stats"]["e2eeEncryptedFrames"]:
                     raise RuntimeError(f"{uid} unexpectedly published media")
                 results[uid] = _check_viewer(uid, probe, target)

@@ -5,8 +5,8 @@
 # - Non-root UID 10001 + `readOnlyRootFilesystem: true`
 # - Dynamic `--node-id-from-hostname`, loopback `--admin-http=127.0.0.1:8080`
 
-workloadKind: DaemonSet # DaemonSet | StatefulSet
-replicaCount: 3 # Used only when workloadKind == StatefulSet
+workloadKind: StatefulSet # DaemonSet requires one explicitly labelled meeting node
+replicaCount: 1
 
 image:
   repository: ghcr.io/websprit/lunacast
@@ -18,11 +18,13 @@ serviceAccount:
   name: ""
 
 existingSecret: lunacast-secrets
+metricsSecret: lunacast-metrics
+stateClaim: lunacast-state # Existing PVC containing an initialized revocations.log
 
 server:
   serverMode: sfu # sfu | relay
-  workers: 4
-  dispatch: ebpf # ebpf | pure
+  workers: 1
+  dispatch: pure # ebpf | pure
   ebpfFallback: true
   quicEngine: moonquic # msquic | quiche | picoquic require plugins, workers=1, dispatch=pure
   quicCC: "" # Leave unset for the engine default, or choose newreno or bbr
@@ -30,7 +32,9 @@ server:
   meshPort: 4434
   wsPort: 8443
   adminPort: 8080
-  publicUri: "https://edge.example.com:4433/moq"
+  publicUri: "https://meet.example.com:4433/moq"
+  authIssuer: "https://meet.example.com"
+  authAudience: "https://meet.example.com:4433/moq"
   allowedOrigins: "https://meet.example.com"
   requireOrigin: true
   autoRoomCatalog: true
@@ -40,14 +44,17 @@ server:
   wtMaxSessions: 1
   cluster:
     kind: standalone # standalone | etcd | redis | gossip
+    meshBindIp: "" # Explicit private node address for a configured cluster
     endpoints: ""
     cascadeLinkCost: 100
     cascadeReannounce: false
     cascadeReannounceHolddownMs: 2000
   quotas:
-    maxRoomsPerNode: 256
-    maxParticipantsPerRoom: 256
-    maxPublishOpsPerTrack: 0
+    maxRoomsPerNode: 32
+    maxParticipantsPerRoom: 32
+    maxPublishOpsPerTrack: 120
+    maxClientConnections: 256
+    maxIngressBps: 12000000
     maxCatalogBytes: 262144
     adminRateLimitRpm: 120
   agentDispatchWebhook: ""
@@ -68,11 +75,11 @@ pdb:
 
 monitoring:
   serviceMonitor:
-    enabled: true
+    enabled: false # Requires a private read-only HTTPS collector service
     interval: 15s
     scrapeTimeout: 10s
   prometheusRule:
-    enabled: true
+    enabled: false # Enable with the Prometheus Operator and a configured collector
 
 recorder:
   enabled: false

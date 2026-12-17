@@ -17,10 +17,6 @@ spec:
     metadata:
       labels:
         {{- include "lunacast.selectorLabels" . | nindent 8 }}
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: {{ .Values.server.adminPort | quote }}
-        prometheus.io/path: "/metrics"
     spec:
       {{- include "lunacast.podSpec" . | nindent 6 }}
 {{- end }}

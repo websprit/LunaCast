@@ -172,6 +172,9 @@ pub fn parse_cli_args(
   let mut enable_debug_http = base.enable_debug_http
   let mut admin_token = base.admin_token
   let mut admin_token_file = base.admin_token_file
+  let mut metrics_token_file = @env.get_env_var("LUNACAST_METRICS_TOKEN_FILE").unwrap_or(
+    "",
+  )
   let mut drain_grace_ms = base.drain_grace_ms
   let mut cluster_kind = base.cluster_kind
   let mut cluster_endpoints = base.cluster_endpoints
@@ -198,6 +201,15 @@ pub fn parse_cli_args(
   let mut auth_jwt_ed25519_pub = base.auth_jwt_ed25519_pub
   let mut auth_jwt_ed25519_pub_file = base.auth_jwt_ed25519_pub_file
   let mut auth_required_root = base.auth_required_root
+  let mut auth_issuer = @env.get_env_var("LUNACAST_AUTH_ISSUER").unwrap_or(
+    base.auth_issuer,
+  )
+  let mut auth_audience = @env.get_env_var("LUNACAST_AUTH_AUDIENCE").unwrap_or(
+    base.auth_audience,
+  )
+  let mut revocation_file = @env.get_env_var("LUNACAST_REVOCATION_FILE").unwrap_or(
+    "",
+  )
   let mut allow_unauthenticated = base.allow_unauthenticated
   let mut webhook_secret = base.webhook_secret
   let mut webhook_secret_file = base.webhook_secret_file
@@ -213,6 +225,8 @@ pub fn parse_cli_args(
   let mut cascade_reannounce = base.cascade_reannounce
   let mut cascade_reannounce_holddown_ms = base.cascade_reannounce_holddown_ms
   let mut max_rooms_per_node = base.max_rooms_per_node
+  let mut max_client_connections = base.max_client_connections
+  let mut max_ingress_bps = base.max_ingress_bps
   let mut max_participants_per_room = base.max_participants_per_room
   let mut max_publish_ops_per_track = base.max_publish_ops_per_track
   let mut max_catalog_bytes = base.max_catalog_bytes
@@ -308,17 +322,17 @@ pub fn parse_cli_args(
   if @env.get_env_var("LUNACAST_AUTH_JWT_SECRET") is Some(env_jwt) &&
     !env_jwt.is_empty() {
     let jb = @cluster.string_to_utf8_bytes(env_jwt)
-    if jb.length() < 16 {
-      return Err("LUNACAST_AUTH_JWT_SECRET must be >= 16 bytes")
+    if jb.length() < 32 {
+      return Err("LUNACAST_AUTH_JWT_SECRET must be >= 32 bytes")
     }
     auth_jwt_secret = jb
   }
   if @env.get_env_var("LUNACAST_AUTH_JWT_SECRET_HEX") is Some(env_jh) &&
     !env_jh.is_empty() {
     match decode_hex_bytes(env_jh[:]) {
-      Some(b) if b.length() >= 16 => auth_jwt_secret = b
+      Some(b) if b.length() >= 32 => auth_jwt_secret = b
       _ =>
-        return Err("LUNACAST_AUTH_JWT_SECRET_HEX must be valid hex >= 16 bytes")
+        return Err("LUNACAST_AUTH_JWT_SECRET_HEX must be valid hex >= 32 bytes")
     }
   }
   if @env.get_env_var("LUNACAST_AUTH_JWT_ED25519_PUB") is Some(env_ed) &&
@@ -586,6 +600,12 @@ pub fn parse_cli_args(
       "allow-private-webhooks" =>
         allow_private_webhooks = val == "true" || val == "1"
       "enable-debug-http" => enable_debug_http = val == "true" || val == "1"
+      "metrics-token-file" =>
+        if val.is_empty() {
+          return Err("--metrics-token-file must not be empty")
+        } else {
+          metrics_token_file = val.to_owned()
+        }
       "admin-token-file" =>
         if !val.is_empty() {
           admin_token_file = val.to_owned()
@@ -680,6 +700,14 @@ pub fn parse_cli_args(
       "allow-insecure-transport" =>
         allow_insecure_transport = val == "true" || val == "1"
       "auth-required-root" => auth_required_root = val.to_owned()
+      "auth-issuer" => auth_issuer = val.to_owned()
+      "auth-audience" => auth_audience = val.to_owned()
+      "revocation-file" =>
+        if val.is_empty() {
+          return Err("--revocation-file requires a path")
+        } else {
+          revocation_file = val.to_owned()
+        }
       "cascade-link-cost" =>
         match parse_u32_simple(val) {
           Some(n) if n >= 1 && n <= 100_000 =>
@@ -693,6 +721,16 @@ pub fn parse_cli_args(
             cascade_reannounce_holddown_ms = n
           _ =>
             return Err("--cascade-reannounce-holddown-ms must be in 100..60000")
+        }
+      "max-client-connections" =>
+        match parse_u32_simple(val) {
+          Some(n) if n <= 65_535 => max_client_connections = n
+          _ => return Err("--max-client-connections must be in 0..65535")
+        }
+      "max-ingress-bps" =>
+        match parse_u32_simple(val) {
+          Some(n) => max_ingress_bps = n
+          _ => return Err("--max-ingress-bps must be in 0..2147483647")
         }
       "max-rooms-per-node" =>
         match parse_u32_simple(val) {
@@ -805,6 +843,8 @@ pub fn parse_cli_args(
     enable_debug_http,
     admin_token,
     admin_token_file,
+    metrics_token: "",
+    metrics_token_file,
     drain_grace_ms,
     cluster_kind,
     cluster_endpoints,
@@ -831,6 +871,9 @@ pub fn parse_cli_args(
     auth_jwt_ed25519_pub,
     auth_jwt_ed25519_pub_file,
     auth_required_root,
+    auth_issuer,
+    auth_audience,
+    revocation_file,
     allow_unauthenticated,
     webhook_secret,
     webhook_secret_file,
@@ -848,6 +891,8 @@ pub fn parse_cli_args(
     cascade_reannounce,
     cascade_reannounce_holddown_ms,
     max_rooms_per_node,
+    max_client_connections,
+    max_ingress_bps,
     max_participants_per_room,
     max_publish_ops_per_track,
     max_catalog_bytes,

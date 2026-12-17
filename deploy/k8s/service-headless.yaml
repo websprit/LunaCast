@@ -7,7 +7,7 @@ metadata:
     app.kubernetes.io/name: lunacast
 spec:
   clusterIP: None
-  publishNotReadyAddresses: true
+  publishNotReadyAddresses: false
   selector:
     app.kubernetes.io/name: lunacast
   ports:
@@ -15,11 +15,3 @@ spec:
       port: 4433
       targetPort: 4433
       protocol: UDP
-    - name: mesh-quic
-      port: 4434
-      targetPort: 4434
-      protocol: UDP
-    - name: ws-qmux
-      port: 8443
-      targetPort: 8443
-      protocol: TCP

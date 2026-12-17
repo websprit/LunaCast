@@ -4,7 +4,7 @@
 import {decodeSFrameHeader} from "./e2ee_crypto.js";
 
 export const ACK_KIND = "lc-idr-ack-v1";
-export const ACK_TRACK = "events-" + ACK_KIND;
+export const ACK_TRACK = "events-" + ACK_KIND + "-sframe";
 const CAMERA = /^video-(180|360|720|1080)p(-h265)?-sframe$/;
 const MAX_RECORD = 512;
 const MAX_AGE_MS = 2000;

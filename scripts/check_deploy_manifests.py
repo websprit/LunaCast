@@ -41,6 +41,7 @@ DEPLOY_DIR = ROOT / "deploy"
 
 FORBIDDEN_CLI_FLAGS = {
     "admin-token",
+    "metrics-token",
     "redis-password",
     "cluster-secret",
     "etcd-token",
@@ -231,6 +232,59 @@ def check_k8s_workload(path: pathlib.Path, valid_envs: set[str], failures: list[
             failures.append(f"{rel}: unknown pod env var {var} (not in server/config*.mbt)")
 
 
+def check_meeting_defaults(name: str, text: str, failures: list[str]) -> None:
+    """Check compiled-in defaults and Helm output without inspecting any secrets."""
+    live = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    required = (
+        "--admin-http=127.0.0.1:", "--ws-listen=127.0.0.1:", "--enable-debug-http=false",
+        "--auto-room-catalog=true", "--require-origin=true", "--allowed-origins=",
+        "--admin-token-file=", "--metrics-token-file=", "--auth-jwt-ed25519-pub-file=",
+        "--revocation-file=/var/lib/lunacast/revocations.log",
+    )
+    for snippet in required:
+        if snippet not in live:
+            failures.append(f"{name}: missing meeting protection {snippet}")
+    for flag in ("max-rooms-per-node", "max-participants-per-room", "max-client-connections",
+                 "max-ingress-bps", "max-publish-ops-per-track"):
+        if not re.search(rf"--{flag}=[1-9][0-9]*(?=\s|$)", live):
+            failures.append(f"{name}: missing positive integer --{flag}")
+    for flag in ("--allow-insecure-transport", "--allow-unauthenticated", "--mesh-listen=",
+                 "--auth-jwt-secret-file=", "--allowed-origins=*"):
+        if flag in live:
+            failures.append(f"{name}: unsafe public default {flag}")
+
+
+def check_meeting_boundary(failures: list[str]) -> None:
+    for name in ("systemd/lunacast.service", "k8s/daemonset.yaml", "k8s/statefulset.yaml"):
+        path = DEPLOY_DIR / name
+        if path.is_file():
+            check_meeting_defaults(name, path.read_text(encoding="utf-8"), failures)
+    for name in ("k8s/monitoring/servicemonitor.yaml", "helm/lunacast/templates/servicemonitor.yaml"):
+        text = (DEPLOY_DIR / name).read_text(encoding="utf-8")
+        if "key: metrics-token" not in text or "scheme: https" not in text or "admin-token" in text:
+            failures.append(f"{name}: use the dedicated read-only metrics credential over HTTPS")
+    for name in ("k8s/configmap.yaml", "helm/lunacast/templates/configmap.yaml"):
+        text = (DEPLOY_DIR / name).read_text(encoding="utf-8")
+        for key in ("LUNACAST_AUTH_ISSUER", "LUNACAST_AUTH_AUDIENCE", "LUNACAST_ALLOWED_ORIGINS"):
+            if key not in text:
+                failures.append(f"{name}: missing {key}")
+    site = (DEPLOY_DIR / "meeting/nginx.conf").read_text(encoding="utf-8")
+    targets = re.findall(r"^\s*proxy_pass\s+([^;]+);", site, re.MULTILINE)
+    expected = {"http://luna_issuer/api/config", "http://luna_issuer/api/token",
+                "http://luna_browser/ws", "http://luna_browser/certificate.sha256"}
+    if set(targets) != expected or len(targets) != len(expected) or ":8080" in site:
+        failures.append("meeting/nginx.conf: public proxy endpoints must be explicitly allowlisted")
+    for snippet in ("access_log off;", "location = /api/token", "location = /ws",
+                    "limit_req zone=luna_tokens", "limit_conn luna_clients", "location / { return 404; }"):
+        if snippet not in site:
+            failures.append(f"meeting/nginx.conf: missing {snippet}")
+    service = (DEPLOY_DIR / "meeting/lunacast-issuer.service").read_text(encoding="utf-8")
+    if "admin-token" in service or any(line not in service.splitlines() for line in (
+            "RestrictAddressFamilies=AF_UNIX AF_INET", "PrivateNetwork=true",
+            "IPAddressDeny=any", "SocketBindDeny=any")):
+        failures.append("meeting issuer must use a local socket and have no admin credential")
+
+
 def check_yaml_syntax(yaml_files: list[pathlib.Path], failures: list[str]) -> str:
     try:
         import yaml  # type: ignore
@@ -244,9 +298,9 @@ def check_yaml_syntax(yaml_files: list[pathlib.Path], failures: list[str]) -> st
     for yf in yaml_files:
         try:
             docs = list(yaml.safe_load_all(yf.read_text(encoding="utf-8")))
-            if not docs or not isinstance(docs[0], dict):
+            if not docs or any(not isinstance(doc, dict) for doc in docs):
                 failures.append(f"{yf.relative_to(ROOT)}: empty or non-mapping YAML document")
-            elif "apiVersion" not in docs[0] or "kind" not in docs[0]:
+            elif any("apiVersion" not in doc or "kind" not in doc for doc in docs):
                 failures.append(f"{yf.relative_to(ROOT)}: missing apiVersion/kind")
         except Exception as exc:
             failures.append(f"{yf.relative_to(ROOT)}: YAML parse error: {exc}")
@@ -414,6 +468,8 @@ def check_helm_chart(
                 failures.append(f"helm template {' '.join(extra)} failed: {proc.stderr.strip()}")
             elif re.search(r"limits:\n\s+cpu:", proc.stdout):
                 failures.append(f"helm template {' '.join(extra)} rendered FORBIDDEN limits.cpu")
+            else:
+                check_meeting_defaults("helm " + " ".join(extra), proc.stdout, failures)
         return "helm-template"
     return "structural"
 
@@ -423,6 +479,7 @@ def main() -> int:
     exported_metrics = extract_exported_metrics()
     failures: list[str] = []
     check_release_versions(failures)
+    check_meeting_boundary(failures)
 
     yaml_files = sorted((DEPLOY_DIR / "k8s").glob("*.yaml"))
     mon_yaml_files = sorted((DEPLOY_DIR / "k8s/monitoring").glob("*.yaml"))

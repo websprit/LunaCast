@@ -512,6 +512,13 @@ pub impl ClusterDirectory for EtcdDirectory with fn publish_track_mute(
 }
 
 ///|
+pub impl ClusterDirectory for EtcdDirectory with fn policy_snapshot_complete(
+  self,
+) {
+  !self.force_full_resync && self.consecutive_sync_errors == 0
+}
+
+///|
 pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
   let mut cursor_key = string_to_utf8_bytes(self.prefix)
   let end_key = prefix_range_end_bytes(cursor_key)
@@ -655,6 +662,8 @@ pub impl ClusterDirectory for EtcdDirectory with fn sync(self, now_ms~) {
           }
         }
       }
+    } else {
+      raise WireMalformed("invalid etcd range response")
     }
     if !has_more {
       complete = true

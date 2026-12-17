@@ -382,3 +382,72 @@ const rKms = await bobCoord.handleControlRecord({ epoch: 6, scheme: "sframe", ke
 assert.equal(rKms.applied, true);
 assert.equal(coordBob.epoch, 6);
 console.log("[PASS] Stage 8.2: E2eeEpochCoordinator (ratchet, +64 jump guard, zero plaintext key, KMS PCS raw_secret)");
+
+// Never publish or install a candidate with an incorrect fingerprint. A
+// corrected notice for the very same epoch must still be usable.
+for (const delivery of ["ratchet", "external-kms"]) {
+  const sender = await createRoomE2eeContext("atomic", "before");
+  const receiver = await createRoomE2eeContext("atomic", "before");
+  const old = receiver.fingerprintHex;
+  const key = new Uint8Array(32).fill(37);
+  if (delivery === "ratchet") await sender.rotateRatchet();
+  else await sender.rotateRawSecret(key);
+  const updated = [];
+  const coordinator = new E2eeEpochCoordinator(receiver, {
+    onExternalKeyRequest: async () => key,
+    onRotated: state => updated.push(state.epoch),
+  });
+  const notice = {epoch: 1, key_delivery: delivery, grace_ms: 0};
+  const mismatch = await coordinator.handleControlRecord({...notice, fingerprint: old});
+  assert.equal(mismatch.applied, false);
+  assert.equal(mismatch.reason, "fingerprint_mismatch");
+  assert.equal(receiver.epoch, 0);
+  assert.equal(receiver.fingerprintHex, old);
+  assert.equal(receiver.hasPreviousEpoch, false);
+  assert.deepEqual(updated, []);
+  const full = sender.fullFingerprintHex;
+  assert.equal(full.length, 64);
+  const badTail = full.slice(0, -1) + (full.endsWith("a") ? "b" : "a");
+  const bad = await coordinator.handleControlRecord({...notice, fingerprint: badTail});
+  assert.equal(bad.reason, "fingerprint_mismatch");
+  assert.equal(receiver.epoch, 0);
+  const ok = await coordinator.handleControlRecord({...notice, fingerprint: full});
+  assert.equal(ok.applied, true);
+  assert.deepEqual(updated, [1]);
+  const ciphertext = await sender.createStreamEncryptor("alice", "audio")(Buffer.from("after"), 1n, 0n, true);
+  assert.equal(Buffer.from(await receiver.decryptFrame(ciphertext, "alice", "audio", 1n, 0n, true)).toString(), "after");
+}
+console.log("[PASS] SFrame rotation rejects mismatches before installing candidate keys and permits retry");
+
+const protectedCtx = await createRoomE2eeContext("test", "room-key");
+const observer = new E2eeEpochCoordinator(protectedCtx, {
+  onRotated: async () => { throw new Error("refresh failed"); },
+});
+await assert.rejects(observer.handleControlRecord({epoch: 1, fingerprint: 1234}), /fingerprint/);
+const missing = await observer.handleControlRecord({epoch: 1, key_delivery: "mls"});
+assert.equal(missing.reason, "missing_external_kms_provider");
+assert.equal(protectedCtx.epoch, 0);
+await assert.rejects(observer.handleControlRecord({epoch: 1}), /refresh failed/);
+const oldStream = protectedCtx.createStreamEncryptor("alice", "audio");
+await protectedCtx.rotateRatchet();
+await assert.rejects(oldStream(Buffer.from("stale"), 1n, 0n, true), /retired/);
+
+const manual = await createRoomE2eeContext("manual", "old-key");
+const nextManual = await createRoomE2eeContext("manual", "old-key");
+await nextManual.rotatePassphrase("fresh-key");
+assert.equal(await manual.rotatePassphrase("wrong-key", {
+  expectedFingerprint: nextManual.fullFingerprintHex,
+}), null);
+assert.equal(manual.epoch, 0);
+await assert.rejects(manual.rotateRatchet({expectedFingerprint: "f"}), /fingerprint/);
+assert.equal(manual.epoch, 0);
+const delayed = new E2eeEpochCoordinator(manual, {
+  onExternalKeyRequest: async () => {
+    await manual.rotatePassphrase("fresh-key", {expectedFingerprint: nextManual.fullFingerprintHex});
+    return new Uint8Array(32).fill(19);
+  },
+});
+await assert.rejects(delayed.handleControlRecord({epoch: 2, key_delivery: "mls"}), /Concurrent/);
+assert.equal(manual.epoch, 1);
+assert.equal(manual.fullFingerprintHex, nextManual.fullFingerprintHex);
+console.log("[PASS] SFrame checks all supplied fingerprint bytes and rejects stale KMS completions");

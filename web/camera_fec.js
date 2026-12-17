@@ -102,7 +102,7 @@ export class CameraFec {
     this.advertise = advertise;
     this.txAudio = this.txVideo = this.rxAudio = this.rxVideo = false;
     this.kind = repairKind(windowSize);
-    this.name = "events-" + this.kind + "-" + pct;
+    this.name = "events-" + this.kind + "-" + pct + "-sframe";
     this.windowSize = windowSize;
     this.window = [];
     this.eventGroup = 0n;

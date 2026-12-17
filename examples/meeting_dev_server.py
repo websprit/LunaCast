@@ -873,7 +873,9 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         if os.environ.get("LUNACAST_DEV_SERVER_VERBOSE") == "1":
-            super().log_message(format, *args)
+            # Never log a raw request target (including query-string secrets).
+            super().log_message("%s %s", getattr(self, "command", "-"),
+                                getattr(self, "path", "").split("?", 1)[0])
 
     def list_directory(self, path: str | os.PathLike[str]) -> BinaryIO | None:  # noqa: ARG002
         self._send_json(403, {"error": "directory listing disabled"})
@@ -1105,6 +1107,7 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(
                 200,
                 {
+                    "development": True,
                     "wtUrl": wt_url,
                     "adminUrl": same_origin_admin,
                     "wsUrl": ws_url,
@@ -1206,6 +1209,7 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
         if max_bps < 0 or max_bps > 20_000_000:
             self._send_json(400, {"error": "maxBitrateBps out of range (0..20000000)"})
             return
+        max_bps = min(max_bps or 4_000_000, 4_000_000)
 
         raw_id_tok = str(data.get("identityToken") or "").strip()
         resolved = _IDENTITY_LEDGER.resolve_or_bind(room, uid, raw_id_tok)
@@ -1250,9 +1254,11 @@ class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):
                 self._send_json(500, {"error": "EdDSA token minting command failed"})
                 return
             token = proc.stdout.strip()
-        elif len(secret.encode("utf-8")) >= 16:
+        elif len(secret.encode("utf-8")) >= 32:
             now_sec = int(time.time())
             claims: dict[str, object] = {
+                "iss": "lunacast",
+                "aud": "lunacast-moq",
                 "uid": uid,
                 "root": f"room/{room}",
                 "pub": [uid],
@@ -1444,16 +1450,8 @@ def main() -> int:
     )
     parser.add_argument("--tls-cert", default="", help="External PEM cert (Let's Encrypt domain/IP or CA)")
     parser.add_argument("--tls-key", default="", help="External PEM private key")
-    parser.add_argument(
-        "--access-code",
-        default=os.environ.get("LUNACAST_MEETING_ACCESS_CODE", ""),
-        help="Shared access code required by POST /api/token (auto-generated on non-loopback unless --allow-open-lan)",
-    )
-    parser.add_argument(
-        "--allow-open-lan",
-        action="store_true",
-        help="Explicitly allow unauthenticated LAN POST /api/token without an access code (dev only)",
-    )
+    parser.add_argument("--development-only", action="store_true",
+                        help="Enable the local demo issuer. Never publish it through a reverse proxy.")
     parser.add_argument(
         "--identity-state-file",
         default=os.environ.get("LUNACAST_MEETING_STATE_FILE", ""),
@@ -1477,6 +1475,9 @@ def main() -> int:
             if eh:
                 print(eh)
         return 0
+    if not args.development_only:
+        parser.error("This shared-code demo requires --development-only. Use deploy/meeting for public meetings.")
+    args.access_code = os.environ.get("LUNACAST_MEETING_ACCESS_CODE", "")
     if not args.web_dir or not args.lunacast_bin or not args.admin_url:
         print("ERROR: --web-dir, --lunacast-bin, and --admin-url are required", file=sys.stderr)
         return 2
@@ -1493,6 +1494,8 @@ def main() -> int:
     else:
         use_https = not bind_loopback
 
+    if not bind_loopback and (not use_https or len(args.access_code) < 16):
+        parser.error("LAN development requires HTTPS and LUNACAST_MEETING_ACCESS_CODE (at least 16 characters)")
     scheme = "https" if use_https else "http"
     web_root = pathlib.Path(args.web_dir).resolve()
     if not web_root.is_dir():
@@ -1538,20 +1541,6 @@ def main() -> int:
     state_file = pathlib.Path(args.identity_state_file).resolve() if args.identity_state_file else None
     _IDENTITY_LEDGER = ParticipantIdentityLedger(state_file)
 
-    if not bind_loopback and not args.access_code:
-        if args.allow_open_lan:
-            print(
-                "[LunaCast][SECURITY WARNING] meeting_dev_server is running with --allow-open-lan on "
-                f"{args.host}:{args.port}; any LAN browser can mint room JWTs without an access code.",
-                file=sys.stderr,
-            )
-        else:
-            args.access_code = secrets.token_hex(4)
-            print(
-                f"[LunaCast] Non-loopback bind ({args.host}:{args.port}): auto-generated Meeting Access Code: {args.access_code}",
-                file=sys.stderr,
-            )
-
     # Build strict CSP `connect-src` restricted to same-origin + configured SFU / loopback dev targets.
     csp_sources: list[str] = ["'self'"]
     for h in host_candidates:
@@ -1571,10 +1560,6 @@ def main() -> int:
             csp_sources.append(f"{pws.scheme}://{pws.netloc}")
             http_eq = "https" if pws.scheme == "wss" else "http"
             csp_sources.append(f"{http_eq}://{pws.netloc}")
-    if bind_loopback:
-        # Preserve dev-mode `?wt=` / `?admin=` loopback port flexibility while blocking external hosts.
-        for lh in ("127.0.0.1", "localhost", "[::1]"):
-            csp_sources.extend([f"https://{lh}:*", f"http://{lh}:*", f"wss://{lh}:*", f"ws://{lh}:*"])
     csp_connect_src = " ".join(dict.fromkeys(csp_sources))
 
     tmp_tls_dir: str | None = None

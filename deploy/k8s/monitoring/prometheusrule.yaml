@@ -63,13 +63,13 @@ spec:
             description: "Cascade or keyframe seeding first-frame latency exceeded 500ms P99."
 
         - alert: LunaCastWorkerMetricsMissing
-          expr: count by (node_id) (lunacast_active_peers) < 2
+          expr: absent(lunacast_active_peers)
           for: 2m
           labels:
             severity: warning
           annotations:
             summary: "LunaCast worker slot metrics missing on node {{ $labels.node_id }}"
-            description: "Fewer than 2 worker_slot time series reported on Worker 0 /metrics; check L2 loopback metrics snapshots."
+            description: "No worker metrics received. Check the private collector and its read-only credential."
 
         - alert: LunaCastDrainingStuck
           expr: max by (node_id) (lunacast_node_draining) == 1

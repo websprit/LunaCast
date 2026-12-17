@@ -6,7 +6,7 @@ metadata:
   labels:
     app.kubernetes.io/name: lunacast
 data:
-  LUNACAST_WORKERS: "4"
+  LUNACAST_WORKERS: "1"
   LUNACAST_QUIC_ENGINE: "moonquic"
   LUNACAST_DISPATCH: "pure"
   # Default to `standalone` so single-node deployments boot without external etcd.
@@ -14,7 +14,9 @@ data:
   LUNACAST_CLUSTER_KIND: "standalone"
   LUNACAST_CLUSTER_ENDPOINTS: ""
   LUNACAST_ALLOWED_ORIGINS: "https://meet.example.com"
-  LUNACAST_PUBLIC_URI: "https://edge.example.com:4433/moq"
+  LUNACAST_PUBLIC_URI: "https://meet.example.com:4433/moq"
+  LUNACAST_AUTH_ISSUER: "https://meet.example.com"
+  LUNACAST_AUTH_AUDIENCE: "https://meet.example.com:4433/moq"
   LUNACAST_DRAIN_GRACE_MS: "30000"
   LUNACAST_AUTH_REQUIRED_ROOT: "room"
   LUNACAST_AUTO_ROOM_CATALOG: "true"

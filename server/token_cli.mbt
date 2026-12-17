@@ -19,20 +19,23 @@ pub fn token_cli_usage_text() -> String {
   "  --can-subscribe=true|false    Grant subscribe permission in --room mode (default: true)\n" +
   "  --sources=<camera,mic,screen> Restrict allowed publish sources (default: unrestricted)\n" +
   "  --max-bitrate-bps=<bps>       Per-subscriber/publisher rate cap in bps (0 = uncapped)\n" +
-  "  --ttl-sec=<seconds>           Token validity lifetime in seconds (default: 3600, max: 2592000)\n" +
+  "  --issuer=<id>                 Expected JWT issuer (default: lunacast)\n" +
+  "  --audience=<id>               JWT audience (default: lunacast-moq)\n" +
+  "  --require-e2ee=true|false     Allow only SFrame-labelled media publications\n" +
+  "  --ttl-sec=<seconds>           Token validity lifetime in seconds (default: 3600, max: 43200)\n" +
   "  --gen=<generation>            Monotonic revocation generation >= 1 (default: 1)\n" +
   "  --jti=<id>                    Optional unique token ID\n" +
   "  --hidden=true|false           Hidden observer flag (cannot publish; omitted from roster)\n" +
   "  --recorder=true|false         Active compliance recorder flag\n" +
   "  --admin=true|false            Room administrator flag (permits e2ee-ctrl epoch publish)\n" +
   "  --alg=HS256|EdDSA             Signing algorithm (default: HS256)\n" +
-  "  --secret-file=<path>          Read HS256 secret (>=16B) or EdDSA 32B hex seed from file\n" +
+  "  --secret-file=<path>          Read HS256 secret (>=32B) or EdDSA 32B hex seed from file\n" +
   "  --print-ed25519-pub           Print 64-char hex Ed25519 public key derived from seed and exit\n" +
   "  --json                        Emit JSON envelope (with derived Ed25519 public key hex if EdDSA)\n" +
   "  -h, --help                    Print this help message\n\n" +
   "Environment secrets (plaintext CLI secret flags are strictly forbidden):\n" +
-  "  LUNACAST_AUTH_JWT_SECRET          Raw UTF-8 HS256 secret (>= 16 bytes)\n" +
-  "  LUNACAST_AUTH_JWT_SECRET_HEX      Hex-encoded HS256 secret (>= 16 bytes)\n" +
+  "  LUNACAST_AUTH_JWT_SECRET          Raw UTF-8 HS256 secret (>= 32 bytes)\n" +
+  "  LUNACAST_AUTH_JWT_SECRET_HEX      Hex-encoded HS256 secret (>= 32 bytes)\n" +
   "  LUNACAST_AUTH_ED25519_SEED_HEX    64-char hex Ed25519 private seed (32 bytes)"
 }
 
@@ -88,6 +91,9 @@ pub fn mint_room_jwt_from_args(
   ed25519_seed~ : Bytes = b"",
 ) -> Result[(String, Json, Bool), String] {
   let mut subject = ""
+  let mut issuer = "lunacast"
+  let mut audience = "lunacast-moq"
+  let mut require_e2ee = false
   let mut room_id = ""
   let mut custom_root = ""
   let mut has_custom_pub = false
@@ -140,6 +146,14 @@ pub fn mint_room_jwt_from_args(
     }
     match key {
       "sub" | "uid" => subject = val.to_owned()
+      "issuer" => issuer = val.to_owned()
+      "audience" => audience = val.to_owned()
+      "require-e2ee" =>
+        match val.to_owned() {
+          "true" | "1" => require_e2ee = true
+          "false" | "0" => require_e2ee = false
+          _ => return Err("--require-e2ee must be true or false")
+        }
       "room" => room_id = val.to_owned()
       "root" => custom_root = val.to_owned()
       "pub" => {
@@ -158,21 +172,22 @@ pub fn mint_room_jwt_from_args(
       "sources" => sources = split_csv_nonempty(val)
       "max-bitrate-bps" =>
         match parse_u64_decimal(val) {
-          Some(v) if v <= 0x7FFF_FFFF_FFFF_FFFFUL =>
+          Some(v) if v <= 9_007_199_254_740_991UL =>
             max_bitrate_bps = v.reinterpret_as_int64()
           _ => return Err("invalid --max-bitrate-bps=\{val}")
         }
       "ttl-sec" =>
         match parse_u64_decimal(val) {
-          Some(v) if v >= 1UL && v <= 2_592_000UL =>
+          Some(v) if v >= 1UL &&
+            v <= max_jwt_lifetime_sec.reinterpret_as_uint64() =>
             ttl_sec = v.reinterpret_as_int64()
-          _ => return Err("--ttl-sec must be in 1..2592000")
+          _ => return Err("--ttl-sec must be in 1..43200")
         }
       "gen" =>
         match parse_u64_decimal(val) {
-          Some(v) if v >= 1UL && v <= 0x7FFF_FFFF_FFFF_FFFFUL =>
+          Some(v) if v >= 1UL && v <= 9_007_199_254_740_990UL =>
             generation = v.reinterpret_as_int64()
-          _ => return Err("--gen must be >= 1")
+          _ => return Err("--gen must be in 1..9007199254740990")
         }
       "jti" => jti = val.to_owned()
       "hidden" => hidden = val == "true" || val == "1"
@@ -191,6 +206,9 @@ pub fn mint_room_jwt_from_args(
     }
   }
 
+  if issuer.is_empty() || audience.is_empty() {
+    return Err("JWT issuer and audience are required")
+  }
   if subject.is_empty() {
     return Err("--sub=<uid> is required")
   }
@@ -251,6 +269,9 @@ pub fn mint_room_jwt_from_args(
   }
   let exp_sec = now_sec + ttl_sec
   let claims = build_jwt_claims(
+    issuer~,
+    audience~,
+    require_e2ee~,
     subject~,
     jti~,
     root~,
@@ -266,12 +287,13 @@ pub fn mint_room_jwt_from_args(
     nbf_sec=now_sec,
   )
   let (token_str, pub_hex) = if alg == "HS256" {
-    if hs256_secret.length() < 16 {
-      return Err(
-        "HS256 signing requires LUNACAST_AUTH_JWT_SECRET (>= 16 bytes) or --secret-file",
-      )
+    let signed = sign_hs256_jwt(claims, hs256_secret[:]) catch {
+      _ =>
+        return Err(
+          "HS256 signing requires LUNACAST_AUTH_JWT_SECRET (>= 32 bytes) or --secret-file",
+        )
     }
-    (sign_hs256_jwt(claims, hs256_secret[:]), "")
+    (signed, "")
   } else {
     if ed25519_seed.length() != 32 {
       return Err(

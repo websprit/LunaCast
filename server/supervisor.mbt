@@ -37,6 +37,8 @@ fn build_child_non_secret_env(cfg : LunaCastConfig) -> Map[String, String] {
     "SYSTEMROOT", "WINDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
   ]
   let env : Map[String, String] = Map([])
+  env["LUNACAST_AUTH_ISSUER"] = cfg.auth_issuer
+  env["LUNACAST_AUTH_AUDIENCE"] = cfg.auth_audience
   for k in safe_os_vars {
     if @env.get_env_var(k) is Some(v) && !v.is_empty() {
       env[k] = v
@@ -49,6 +51,9 @@ fn build_child_non_secret_env(cfg : LunaCastConfig) -> Map[String, String] {
   }
   if !cfg.auth_required_root.is_empty() {
     env["LUNACAST_AUTH_REQUIRED_ROOT"] = cfg.auth_required_root
+  }
+  if !cfg.revocation_file.is_empty() {
+    env["LUNACAST_REVOCATION_FILE"] = cfg.revocation_file
   }
   if cfg.auto_room_catalog {
     env["LUNACAST_AUTO_ROOM_CATALOG"] = "true"
@@ -86,6 +91,11 @@ fn build_child_stdin_secrets(
     sb.write_string(
       "ADMIN_TOKEN_HEX=\{encode_hex_bytes(@cluster.string_to_utf8_bytes(cfg.admin_token)[:])}\n",
     )
+    if !cfg.metrics_token.is_empty() {
+      sb.write_string(
+        "METRICS_TOKEN_HEX=\{encode_hex_bytes(@cluster.string_to_utf8_bytes(cfg.metrics_token)[:])}\n",
+      )
+    }
     if !cfg.redis_password.is_empty() {
       sb.write_string(
         "REDIS_PASSWORD_HEX=\{encode_hex_bytes(@cluster.string_to_utf8_bytes(cfg.redis_password)[:])}\n",
@@ -185,6 +195,8 @@ fn append_worker_tail_args(
     "--cascade-reannounce-holddown-ms=\{cfg.cascade_reannounce_holddown_ms}",
   )
   child_args.push("--max-rooms-per-node=\{cfg.max_rooms_per_node}")
+  child_args.push("--max-client-connections=\{cfg.max_client_connections}")
+  child_args.push("--max-ingress-bps=\{cfg.max_ingress_bps}")
   child_args.push(
     "--max-participants-per-room=\{cfg.max_participants_per_room}",
   )

@@ -45,5 +45,5 @@ COPY --from=builder /src/_build/native/release/build/websprit/lunacast/cmd/lunac
 RUN chmod 0755 /usr/local/bin/lunacast
 
 USER 10001:10001
-EXPOSE 4433/udp 4434/udp 8443/tcp
+EXPOSE 4433/udp
 ENTRYPOINT ["/usr/local/bin/lunacast"]

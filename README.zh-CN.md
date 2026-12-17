@@ -60,7 +60,7 @@ MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubi
 # 3) 浏览器 WebTransport + WebCodecs 双流 Simulcast 实时会议室 (打印 Alice/Bob/Carol 预填链接)
 ./examples/03_browser_simulcast_demo.sh
 
-# 4) 局域网 HTTPS 多方互动视频会议室 (H.264/H.265 + Opus、屏幕共享、主讲人高亮、闭麦/踢人)
+# 4) 本机浏览器会议，支持摄像头、麦克风及屏幕共享
 ./examples/04_browser_meeting_demo.sh
 
 # 5) 实时多模态 AI 语音 Agent (HMAC agent.dispatch、MSF eventtimeline、RESET_STREAM 语音打断)
@@ -70,7 +70,7 @@ MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubi
 ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
 ```
 
-> 完整的视频会议使用、电脑 + 手机局域网联调、原生 WSS TLS、Docker / Kubernetes / `systemd` 生产部署手册见 [docs/meeting-guide.zh-CN.md](./docs/meeting-guide.zh-CN.md)。
+> 本机调试见[会议指南](./docs/meeting-guide.zh-CN.md)，邀请制会议见[虚拟机部署手册](./deploy/meeting/README.zh-CN.md)。请勿公开开发签票服务。
 
 ### 2. 手动签发房间 JWT 并启动服务
 
@@ -95,14 +95,14 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
   --role=standalone \
   --dispatch=pure \
   --workers=4 \
-  --listen=0.0.0.0:4433 \
+  --listen=127.0.0.1:4433 \
   --admin-http=127.0.0.1:8080 \
   --auto-room-catalog=true
 ```
 
 > **安全默认策略（Fail-Closed）**：
-> - **默认强制鉴权与子进程密钥隔离**：未配置有效 JWT 验签密钥（32 字节 Hex `LUNACAST_AUTH_JWT_ED25519_PUB` 或 ≥ 16 字节 `LUNACAST_AUTH_JWT_SECRET`）时直接拒绝启动（仅本地开发可显式传 `--allow-unauthenticated=true`）。多进程 Supervisor 采用 `inherit_env=false` + 一次性匿名 `stdin` 管道注入密钥（`/proc/<pid>/environ` 零密钥暴露），非 0 媒体 Worker 仅接收单向 KDF 子密钥。
-> - **明文传输拦截与默认关闭调试 HTTP**：非回环明文 `--admin-http`、未配 TLS 证书的非回环 `--ws-listen` 以及非回环明文 `http://` etcd / `redis://` 默认拒绝启动（需显式 `--allow-insecure-transport=true` 豁免）；`--enable-debug-http` 默认为 `false`。
+> - 升级时请重签令牌，携带匹配的 `iss`、`aud`（默认 `lunacast`、`lunacast-moq`）和 `nbf`、`exp`。有效期最多 12 小时，生产签票服务发放 10 分钟的 Ed25519 票据。HS256 至少使用 32 字节随机密钥。
+> - 示例绑定回环地址。公网浏览器会议需要鉴权、明确的 HTTPS 来源、持久化撤销日志和可信 TLS 前端。管理与指标接口仅监听回环地址，远程 etcd、Redis 与 Webhook 使用 TLS。
 
 ---
 

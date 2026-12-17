@@ -9,7 +9,7 @@ fn session_test_worker(
       worker_slot=slot,
       server_mode=mode,
       auto_room_catalog=true,
-      auth_jwt_secret=b"session-local-test-fixture",
+      auth_jwt_secret=b"session-local-test-fixture-32bytes",
     ),
   )
 }
@@ -204,7 +204,7 @@ async fn run_ws_retirement() -> (Int32, UInt64?) {
     exp_sec=@async.now() / 1000L + 60L,
   )
   let token = @cluster.string_to_utf8_bytes(
-    sign_hs256_jwt(claims, b"session-local-test-fixture"[:]),
+    sign_hs256_jwt(claims, b"session-local-test-fixture-32bytes"[:]),
   )
   let auth = @wire.encode_auth_token(
     UseValue(token_type=0UL, token_value=token),

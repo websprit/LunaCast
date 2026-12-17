@@ -8,16 +8,16 @@ metadata:
 spec:
   selector:
     matchLabels:
-      {{- include "lunacast.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/name: lunacast-metrics
   endpoints:
-    - port: admin-http
+    - port: metrics-https
       path: /metrics
       interval: {{ .Values.monitoring.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
-      scheme: http
+      scheme: https
       authorization:
         type: Bearer
         credentials:
-          name: {{ .Values.existingSecret }}
-          key: admin-token
+          name: {{ .Values.metricsSecret }}
+          key: metrics-token
 {{- end }}

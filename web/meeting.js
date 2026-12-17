@@ -7,6 +7,8 @@
 
 import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
 import { createMeetingCleanup } from "./meeting_lifecycle.js";
+import { cleanMeetingUrl, meetingConfig, meetingRequest, checkTicket,
+  validateTicketTargets, renewalDelay } from "./meeting_security.js";
 import { AudioFrameOrder } from "./audio_reorder.js";
 import { MAX_VIDEO_DECODE_QUEUE, VideoFrameOrder, takeKeyframeSlot } from "./video_reorder.js";
 import { CameraResolution, CameraSendBudget, CameraWrites, CameraKeyBudget,
@@ -124,8 +126,8 @@ function syncE2eeBadgeAndControls() {
       badge.title = `RFC 9605 SFrame (${activeE2eeCtx.cipherSuiteName}) · Epoch ${activeE2eeCtx.epoch} · Key ID ${activeE2eeCtx.fingerprintHex}`;
       badge.className = "pill ok";
     }
-    if (btnRatchet) btnRatchet.hidden = false;
-    if (btnPass) btnPass.hidden = false;
+    if (btnRatchet) btnRatchet.hidden = activePolicy?.requireE2ee;
+    if (btnPass) btnPass.hidden = activePolicy?.requireE2ee;
   } else {
     if (badge) {
       badge.hidden = true;
@@ -137,6 +139,7 @@ function syncE2eeBadgeAndControls() {
 }
 
 async function rotateE2eeRatchet({ steps = 1, graceMs = 10_000 } = {}) {
+  if (activePolicy?.requireE2ee) throw new Error("Start a new protected meeting to change the key.");
   if (!activeE2eeCtx) throw new Error("E2EE is not active in this session");
   const nextEpoch = await activeE2eeCtx.rotateRatchet({ steps, graceMs });
   refreshManagedEncryptors();
@@ -148,6 +151,7 @@ async function rotateE2eeRatchet({ steps = 1, graceMs = 10_000 } = {}) {
 }
 
 async function rotateE2eePassphrase(newPassphrase, { graceMs = 10_000 } = {}) {
+  if (activePolicy?.requireE2ee) throw new Error("Start a new protected meeting to change the key.");
   if (!activeE2eeCtx) throw new Error("E2EE is not active in this session");
   const nextEpoch = await activeE2eeCtx.rotatePassphrase(newPassphrase, { graceMs });
   refreshManagedEncryptors();
@@ -158,48 +162,9 @@ async function rotateE2eePassphrase(newPassphrase, { graceMs = 10_000 } = {}) {
   return { epoch: nextEpoch, fingerprintHex: activeE2eeCtx.fingerprintHex };
 }
 
-// Server-discovered defaults & dirty tracking so manual Advanced URL edits are never clobbered.
-let wtInputDirty = false;
-let adminInputDirty = false;
-let serverWsUrl = "";
-let serverCertSha256 = "";
-const serverTrustedOrigins = new Set();
-const serverTrustedHosts = new Set();
-
-function isLoopbackHostname(hostname) {
-  const h = (hostname || "").toLowerCase();
-  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
-}
-
-function recordTrustedEndpoint(rawUrl) {
-  if (!rawUrl) return;
-  try {
-    const u = new URL(rawUrl, location.href);
-    if (u.origin && u.origin !== "null") serverTrustedOrigins.add(u.origin.toLowerCase());
-    if (u.hostname) serverTrustedHosts.add(u.hostname.toLowerCase());
-  } catch {}
-}
-
-function isTrustedAutoJwtEndpoint(rawUrl) {
-  if (!rawUrl) return true;
-  let u;
-  try {
-    u = new URL(rawUrl, location.href);
-  } catch {
-    return false;
-  }
-  if (!["https:", "http:", "wss:", "ws:"].includes(u.protocol)) return false;
-  const pageOrigin = (location.origin || "").toLowerCase();
-  const targetOrigin = (u.origin || "").toLowerCase();
-  if (targetOrigin && (targetOrigin === pageOrigin || serverTrustedOrigins.has(targetOrigin))) {
-    return true;
-  }
-  const targetHost = (u.hostname || "").toLowerCase();
-  if (isLoopbackHostname(location.hostname) && isLoopbackHostname(targetHost)) {
-    return true;
-  }
-  return serverTrustedHosts.has(targetHost);
-}
+let portalConfig = null;
+let activePolicy = null;
+let renewalTimer = null;
 
 let localMediaStream = null;
 let synthVideoTimer = null;
@@ -214,7 +179,7 @@ const REPAIR_PRESETS = new Map([
   ["adaptive-sliding", "sliding"],
   ["adaptive-idr", "idr"],
 ]);
-const SLIDING_TIMELINE = "events-lc-slide-v1";
+const SLIDING_TIMELINE = "events-lc-slide-v1-sframe";
 let forceCameraKeyframe = false;
 
 let micEnabled = true;
@@ -328,73 +293,38 @@ function fetchTimeoutSignal(timeoutMs) {
 }
 
 async function initLobbyDefaults() {
+  const clean = cleanMeetingUrl(location.href);
+  if (clean.href !== location.href) history.replaceState(null, "", clean.href);
   if (!window.isSecureContext) {
-    showLobbyError(
-      "Insecure origin detected: browsers disable Camera, Screen Share, WebCodecs, and WebTransport over plain HTTP on LAN IPs. Open this page via https://<LAN-IP>:<port>/meeting.html instead.",
-    );
+    showLobbyError("Open the meeting using HTTPS.");
+    return;
   }
-  recordTrustedEndpoint(location.href);
-  const q = new URLSearchParams(location.search);
+  $("btnJoin").disabled = true;
   try {
-    const resp = await fetch("/api/config", {
-      cache: "no-store",
-      signal: fetchTimeoutSignal(4000),
+    const response = await fetch("/api/config", {
+      cache: "no-store", mode: "same-origin", redirect: "error", signal: fetchTimeoutSignal(4000),
     });
-    if (resp.ok) {
-      const cfg = await resp.json();
-      if (cfg.wtUrl) recordTrustedEndpoint(cfg.wtUrl);
-      if (cfg.adminUrl) recordTrustedEndpoint(cfg.adminUrl);
-      if (cfg.wsUrl) recordTrustedEndpoint(cfg.wsUrl);
-      if (cfg.wtUrl && !q.get("wt") && !wtInputDirty) $("wtUrlInput").value = cfg.wtUrl;
-      if (cfg.adminUrl && !q.get("admin") && !adminInputDirty) $("adminUrlInput").value = cfg.adminUrl;
-      if (cfg.wsUrl) serverWsUrl = cfg.wsUrl;
-      if (cfg.certSha256) serverCertSha256 = cfg.certSha256;
-      if (cfg.defaultRoom && !q.get("room")) $("roomInput").value = cfg.defaultRoom;
-      if (cfg.requiresAccessCode && $("accessCodeField")) {
-        $("accessCodeField").hidden = false;
-      }
+    if (!response.ok) throw new Error("Meeting configuration unavailable.");
+    const cfg = meetingConfig(await response.json(), location.origin);
+    const q = clean.searchParams;
+    $("roomInput").value = q.get("room") || cfg.defaultRoom || "";
+    $("uidInput").value = q.get("uid") || (cfg.development ? defaultUid() : "");
+    $("accessCodeField").hidden = !cfg.requiresAccessCode;
+    $("accessCodeInput").required = cfg.requiresAccessCode;
+    $("maxBitrateField").hidden = !cfg.development;
+    if (cfg.development) {
+      $("lobbyIntro").textContent = "Development meeting only. Enter a room ID and a name.";
+      $("accessCodeHint").textContent = "Use the shared code supplied by the developer.";
+      $("e2eeKeyHint").textContent = "Optional shared passphrase for SFrame test calls.";
+      if (q.get("mode")) $("transportSelect").value = q.get("mode");
+      if (q.get("vmode")) $("videoModeSelect").value = q.get("vmode");
+      if (q.get("codec")) $("codecSelect").value = q.get("codec");
+      window.__lunacastMeeting = developmentControls;
     }
+    portalConfig = cfg;
+    $("btnJoin").disabled = false;
   } catch {
-    // Static hosting without dev server: keep form defaults.
-  }
-  if (q.get("room")) $("roomInput").value = q.get("room");
-  $("uidInput").value = q.get("uid") || defaultUid();
-  if (q.get("mode")) $("transportSelect").value = q.get("mode");
-  if (q.get("wt")) {
-    $("wtUrlInput").value = q.get("wt");
-    wtInputDirty = true;
-  }
-  if (q.get("admin")) {
-    $("adminUrlInput").value = q.get("admin");
-    adminInputDirty = true;
-  }
-  if (q.get("rate")) $("maxBitrateInput").value = q.get("rate");
-  if (q.get("vmode")) $("videoModeSelect").value = q.get("vmode");
-  if (q.get("codec") && $("codecSelect")) $("codecSelect").value = q.get("codec");
-  const h = new URLSearchParams(location.hash.replace(/^#/, ""));
-  const incomingCode = h.get("code") || q.get("code") || "";
-  const incomingE2ee = h.get("e2ee") || "";
-  if (incomingCode && $("accessCodeInput")) {
-    $("accessCodeInput").value = incomingCode;
-    if ($("accessCodeField")) $("accessCodeField").hidden = false;
-  }
-  if (incomingE2ee && $("e2eeKeyInput")) {
-    $("e2eeKeyInput").value = incomingE2ee;
-  }
-  if (incomingCode || incomingE2ee || q.has("e2ee")) {
-    try {
-      const cleanUrl = new URL(location.href);
-      cleanUrl.searchParams.delete("code");
-      cleanUrl.searchParams.delete("e2ee");
-      h.delete("code");
-      h.delete("e2ee");
-      const nextHash = h.toString();
-      history.replaceState(
-        null,
-        "",
-        cleanUrl.pathname + cleanUrl.search + (nextHash ? `#${nextHash}` : ""),
-      );
-    } catch {}
+    showLobbyError("Unable to verify meeting endpoints. Reload the page to retry.");
   }
 }
 
@@ -436,27 +366,23 @@ async function resolveEncoderCodec(requestedChoice, width, height, bitrate, fram
   return H264_CODEC;
 }
 
-async function mintDevToken(room, uid, maxBitrateBps, accessCode = "") {
-  const payload = { room, uid, maxBitrateBps };
-  if (accessCode) payload.accessCode = accessCode;
-  try {
-    const savedIdTok = sessionStorage.getItem("lunacast_identity_token");
-    if (savedIdTok) payload.identityToken = savedIdTok;
-  } catch {}
+async function mintMeetingTicket(config, member, maxBitrateBps) {
+  let identityToken;
+  if (config.development) {
+    try { identityToken = sessionStorage.getItem("lunacast_identity_token"); } catch {}
+  }
+  const payload = meetingRequest(config, member, maxBitrateBps, identityToken);
   const resp = await fetch("/api/token", {
-    method: "POST",
+    method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: fetchTimeoutSignal(8000),
+    body: JSON.stringify(payload), signal: fetchTimeoutSignal(8000),
   });
   const body = await resp.json().catch(() => ({}));
   if (!resp.ok || !body.token) {
     throw new Error(body.error || `Token endpoint returned HTTP ${resp.status}`);
   }
-  if (body.identityToken) {
-    try {
-      sessionStorage.setItem("lunacast_identity_token", body.identityToken);
-    } catch {}
+  if (config.development && body.identityToken) {
+    try { sessionStorage.setItem("lunacast_identity_token", body.identityToken); } catch {}
   }
   return body;
 }
@@ -1633,6 +1559,9 @@ function createLinearResamplerTo48k(channels) {
 async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMode, codecChoice, {
   cameraResolution = "720p", cameraPacing = false,
 } = {}) {
+  if (!activePolicy?.canPublish || (activePolicy.requireE2ee && !activeE2eeCtx)) {
+    throw new Error("Media publishing is not authorized.");
+  }
   const profile = VIDEO_PROFILES[videoMode] || VIDEO_PROFILES["720p"];
   const size = videoMode === "single720" ? new CameraResolution(cameraResolution) : null;
   const cameraWrites = size && cameraPacing === true && activeSess.transportKind === "webtransport"
@@ -2175,7 +2104,8 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
 // =============================================================================
 
 async function startScreenShare(forceSynthetic = false) {
-  if (!session || screenActive || screenBusy) return;
+  if (!session || !activePolicy?.canPublish || screenActive || screenBusy) return;
+  if (activePolicy.requireE2ee && !activeE2eeCtx) throw new Error("Media key required.");
   if (typeof VideoEncoder === "undefined") {
     log("VideoEncoder unavailable; cannot share screen");
     return;
@@ -2473,6 +2403,8 @@ function scheduleCatalogResubscribe(targetSess, targetEpoch, roomId, delayMs = 6
 }
 
 async function cleanupCurrentSessionResources() {
+  if (renewalTimer !== null) { clearTimeout(renewalTimer); renewalTimer = null; }
+  activePolicy = null;
   if (pendingSession && pendingSession !== session) {
     const inflight = pendingSession;
     pendingSession = null;
@@ -2564,6 +2496,8 @@ const runSerializedCleanup = createMeetingCleanup({
 
 async function leaveMeeting({ preserveError = false } = {}) {
   sessionEpoch += 1;
+  $("accessCodeInput").value = "";
+  $("e2eeKeyInput").value = "";
   screenBusy = false;
   $("btnToggleScreen").disabled = false;
   $("btnJoin").disabled = false;
@@ -2571,12 +2505,13 @@ async function leaveMeeting({ preserveError = false } = {}) {
   await runSerializedCleanup();
 }
 
-async function joinMeeting(overrides = {}) {
+async function joinMeeting(overrides = {}, resume = null) {
+  if (!portalConfig) return;
   const myEpoch = ++sessionEpoch;
   showLobbyError("");
 
-    const room = (overrides.room || $("roomInput").value || "").trim();
-    let uid = (overrides.uid || $("uidInput").value || "").trim();
+  const room = (overrides.room || $("roomInput").value || "").trim();
+  const uid = (overrides.uid || $("uidInput").value || "").trim();
   const mode = overrides.mode || $("transportSelect").value || "auto";
   const preset = overrides.videoMode || $("videoModeSelect").value || "720p";
   const adaptive = preset === "adaptive-ramp" || REPAIR_PRESETS.has(preset);
@@ -2603,57 +2538,20 @@ async function joinMeeting(overrides = {}) {
     await runSerializedCleanup({joining: true});
     if (sessionEpoch !== myEpoch) return;
 
-    const customWtTarget = Boolean(overrides.wtUrl) || wtInputDirty;
-    let jwt = overrides.jwt || "";
-    let wtUrl = overrides.wtUrl || $("wtUrlInput").value.trim();
-    let adminUrl = overrides.adminUrl || $("adminUrlInput").value.trim();
-    let wsUrl = overrides.wsUrl || (adminInputDirty ? "" : serverWsUrl);
-    // Never pin local dev-server `certSha256` against a custom/WebPKI-CA `wtUrl` unless explicitly requested!
-    let certHex = overrides.certSha256 || (customWtTarget ? "" : serverCertSha256);
-
-    if (!jwt) {
-      // Prevent credential exfiltration via malicious `?wt=` / `?admin=` links: never auto-send
-      // a same-origin `/api/token` JWT to an untrusted external host!
-      if (mode !== "ws" && wtUrl && !isTrustedAutoJwtEndpoint(wtUrl)) {
-        throw new Error(
-          `Blocked untrusted WebTransport target (${wtUrl}): refusing to send a same-origin /api/token JWT to an external host.`,
-        );
-      }
-      if (mode !== "wt" && adminUrl && !isTrustedAutoJwtEndpoint(adminUrl)) {
-        throw new Error(
-          `Blocked untrusted Admin/WS target (${adminUrl}): refusing to send a same-origin /api/token JWT to an external host.`,
-        );
-      }
-      if (mode !== "wt" && wsUrl && !isTrustedAutoJwtEndpoint(wsUrl)) {
-        throw new Error(
-          `Blocked untrusted WebSocket target (${wsUrl}): refusing to send a same-origin /api/token JWT to an external host.`,
-        );
-      }
-      const minted = await mintDevToken(room, uid, maxBitrateBps, accessCode);
-      if (sessionEpoch !== myEpoch) return;
-      jwt = minted.token;
-      if (minted.uid) {
-        uid = minted.uid;
-        if ($("uidInput")) $("uidInput").value = uid;
-      }
-      if (minted.wtUrl) recordTrustedEndpoint(minted.wtUrl);
-      if (minted.adminUrl) recordTrustedEndpoint(minted.adminUrl);
-      if (minted.wsUrl) recordTrustedEndpoint(minted.wsUrl);
-      if (minted.certSha256) serverCertSha256 = minted.certSha256;
-      if (!overrides.wtUrl && !wtInputDirty && minted.wtUrl) wtUrl = minted.wtUrl;
-      if (!overrides.adminUrl && !adminInputDirty && minted.adminUrl) adminUrl = minted.adminUrl;
-      if (!overrides.wsUrl && !adminInputDirty && minted.wsUrl) wsUrl = minted.wsUrl;
-      if (!overrides.certSha256 && !customWtTarget) certHex = minted.certSha256 || "";
-    }
-
-    let serverCertHashBytes = null;
-    if (certHex) {
-      try {
-        serverCertHashBytes = hexToCertBytes(certHex);
-      } catch {
-        serverCertHashBytes = null;
-      }
-    }
+    const cfg = portalConfig;
+    if (!cfg) throw new Error("Meeting configuration unavailable. Reload the page to retry.");
+    validateTicketTargets(cfg, overrides);
+    const {wtUrl, wsUrl, adminUrl, certSha256} = cfg;
+    const serverCertHashBytes = certSha256 ? hexToCertBytes(certSha256) : null;
+    const member = {room, uid, accessCode};
+    const requestedAt = performance.now();
+    const ticket = await mintMeetingTicket(cfg, member, maxBitrateBps);
+    if (sessionEpoch !== myEpoch) return;
+    const policy = await checkTicket(cfg, ticket, member, e2eeKey, resume?.policy);
+    if (sessionEpoch !== myEpoch) return;
+    const jwt = ticket.token;
+    activePolicy = policy;
+    if (policy.requireE2ee) e2eeHideAudioLevel = true;
 
     currentRoom = room;
     currentUid = uid;
@@ -2661,16 +2559,17 @@ async function joinMeeting(overrides = {}) {
     sessionClockOriginMs = performance.now();
     activeCodecChoice = codecChoice;
     activeVideoCodec = H264_CODEC;
-    micEnabled = true;
-    camEnabled = true;
+    micEnabled = policy.canPublish && (resume?.mic ?? true);
+    camEnabled = policy.canPublish && (resume?.cam ?? true);
     forceCameraKeyframe = true;
     resetStats();
     const nextE2eeCtx = e2eeKey ? await createRoomE2eeContext(room, e2eeKey) : null;
     if (sessionEpoch !== myEpoch) return;
     activeE2eeCtx = nextE2eeCtx;
-    activeE2eeCoordinator = nextE2eeCtx
+    activeE2eeCoordinator = nextE2eeCtx && !policy.requireE2ee
       ? new E2eeEpochCoordinator(nextE2eeCtx, {
           onRotated: (res) => {
+            if (sessionEpoch !== myEpoch || activeE2eeCtx !== nextE2eeCtx) return;
             refreshManagedEncryptors();
             forceCameraKeyframe = true;
             screenForceKeyframe = true;
@@ -2768,9 +2667,14 @@ async function joinMeeting(overrides = {}) {
             const isE2eeCtrl = ev.track.name === "e2ee-ctrl";
             for (const rec of ev.records) {
               if (!rec || !rec.data || typeof rec.data !== "object") continue;
-              if (isE2eeCtrl && activeE2eeCoordinator && typeof rec.data.epoch === "number") {
-                activeE2eeCoordinator.handleControlRecord(rec.data).catch((err) => {
-                  log(`Ignored invalid e2ee-ctrl record from ${uid}: ${err.message}`);
+              if (isE2eeCtrl && activeE2eeCoordinator) {
+                activeE2eeCoordinator.handleControlRecord(rec.data).then(result => {
+                  if (!result.applied && result.reason !== "stale_epoch") throw new Error(result.reason);
+                }).catch(() => {
+                  if (sessionEpoch !== myEpoch || session !== newSess) return;
+                  newSess.close({notify: false});
+                  showLobbyError("Media key update failed. Sending stopped. Verify the meeting key before rejoining.");
+                  void leaveMeeting({preserveError: true});
                 });
               } else if (rec.data.text) {
                 log(`[${uid}] ${rec.data.text}`);
@@ -3035,7 +2939,7 @@ async function joinMeeting(overrides = {}) {
         return item.needsKeyframe || (st.encodingGroup != null && performance.now() - st.encodingSince < 200) ||
           Boolean((st.keyWrites ?? st.cameraWrites)?.idr);
       });
-      const onRecovered = detail => window.__lunacastMeeting.onCameraFecRecovered?.(detail);
+      const onRecovered = detail => window.__lunacastMeeting?.onCameraFecRecovered?.(detail);
       if (mode === "budget" || mode === "full" || timed) newSess.keyBudget = new CameraKeyBudget({adaptiveIdr});
       if (mode === "full" || timed) {
         const {CameraKeyFec, KEY_KIND, KEY_KIND_V2} = await import("./key_fec.js");
@@ -3087,7 +2991,7 @@ async function joinMeeting(overrides = {}) {
         uid, room, videoMode, pct: overrides.cameraFecPct, session: newSess, context: activeE2eeCtx,
         windowSize: overrides.cameraFecWindow ?? 0,
         encryptor: createManagedEncryptorRef(uid, repairKind(overrides.cameraFecWindow)), deliver,
-        onRecovered: detail => window.__lunacastMeeting.onCameraFecRecovered?.(detail),
+        onRecovered: detail => window.__lunacastMeeting?.onCameraFecRecovered?.(detail),
         advertise: async () => {
           if (sessionEpoch !== myEpoch || session !== newSess) return;
           const sid = await newSess.publishTrack(["room", room, uid], fec.name, fec.alias);
@@ -3112,7 +3016,10 @@ async function joinMeeting(overrides = {}) {
     updateParticipantCount();
     syncControlButtons();
 
-    await startLocalMediaPublish(myEpoch, newSess, room, uid, videoMode, codecChoice, cameraOptions);
+    $("localTile").hidden = !policy.canPublish;
+    if (policy.canPublish) {
+      await startLocalMediaPublish(myEpoch, newSess, room, uid, videoMode, codecChoice, cameraOptions);
+    }
     if (sessionEpoch !== myEpoch || session !== newSess) return;
     // Submit the optional timelines after media without waiting for their ACKs.
     const advertiseTimeline = (name, alias) => {
@@ -3126,7 +3033,7 @@ async function joinMeeting(overrides = {}) {
       advertiseTimeline(newSess.keyFec.name, newSess.keyFec.alias);
       if (newSess.slidingFec) advertiseTimeline(SLIDING_TIMELINE, newSess.slidingFec.alias);
     }
-    if (newSess.keyDelivery) advertiseTimeline(newSess.keyDelivery.name, newSess.keyDelivery.alias);
+    if (policy.canPublish && newSess.keyDelivery) advertiseTimeline(newSess.keyDelivery.name, newSess.keyDelivery.alias);
 
     try {
       catalogStreamId = await newSess.subscribeRoomCatalog(room);
@@ -3137,6 +3044,17 @@ async function joinMeeting(overrides = {}) {
     }
     if (sessionEpoch !== myEpoch || session !== newSess) return;
 
+    if (!cfg.development) {
+      $("accessCodeInput").value = "";
+      $("e2eeKeyInput").value = "";
+      // SETUP credentials are immutable. Tear down the old session, then
+      // reauthorize the member before opening any new capture devices.
+      renewalTimer = setTimeout(() => {
+        if (sessionEpoch !== myEpoch || session !== newSess) return;
+        void joinMeeting({...member, e2eeKey, mode, videoMode: preset, codec: codecChoice},
+          {policy, mic: micEnabled, cam: camEnabled});
+      }, renewalDelay(policy.expiresIn, performance.now() - requestedAt));
+    }
     log(
       `Joined room "${room}" as "${uid}" via ${transportLabel} (${activeVideoCodec}${
         activeE2eeCtx ? `, E2EE=${activeE2eeCtx.fingerprintHex}` : ""
@@ -3159,6 +3077,9 @@ async function joinMeeting(overrides = {}) {
 }
 
 function syncControlButtons() {
+  for (const id of ["btnToggleMic", "btnToggleCam", "btnToggleScreen"]) {
+    $(id).hidden = !activePolicy?.canPublish;
+  }
   $("btnToggleMic").textContent = micEnabled ? "Mic: On" : "Mic: Muted";
   $("btnToggleMic").className = micEnabled ? "active" : "off";
   $("btnToggleMic").setAttribute("aria-pressed", String(micEnabled));
@@ -3180,9 +3101,6 @@ function syncControlButtons() {
 // =============================================================================
 // UI Event Bindings & E2E Inspection Hook
 // =============================================================================
-
-$("wtUrlInput").addEventListener("input", () => { wtInputDirty = true; });
-$("adminUrlInput").addEventListener("input", () => { adminInputDirty = true; });
 
 if ($("btnToggleAccessCode") && $("accessCodeInput")) {
   $("btnToggleAccessCode").addEventListener("click", () => {
@@ -3290,7 +3208,7 @@ if ($("btnRotateE2eePass")) {
 
 if ($("e2eeHideAudioLevel")) {
   $("e2eeHideAudioLevel").addEventListener("change", (ev) => {
-    e2eeHideAudioLevel = Boolean(ev.target && ev.target.checked);
+    e2eeHideAudioLevel = Boolean(activePolicy?.requireE2ee || (ev.target && ev.target.checked));
   });
 }
 
@@ -3298,7 +3216,7 @@ window.addEventListener("beforeunload", () => {
   if (session) session.close({ notify: false });
 });
 
-window.__lunacastMeeting = {
+const developmentControls = {
   join: (opts) => joinMeeting(opts),
   holdCameraFec: (kind) => session?.cameraFec?.holdForTest(kind),
   leave: () => leaveMeeting(),

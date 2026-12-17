@@ -291,7 +291,7 @@ test("the four-delta profile requires matching track names, budgets and SFrame d
   const {rx, tx, tracks} = await setup(t, 25, true, 4);
   assert.equal(repairKind(), REPAIR_KIND);
   assert.notEqual(tx.kind, REPAIR_KIND);
-  assert.equal(tx.name, "events-lc-fec-v2-w4-25");
+  assert.equal(tx.name, "events-lc-fec-v2-w4-25-sframe");
   for (const size of [-1, 2, 2.5, 5, "4", null]) assert.throws(() => repairKind(size), RangeError);
   for (const target of ["key", "delta", "p6"]) assert.throws(() => rx.holdForTest(target));
   const legacy = await setup(t, 25);

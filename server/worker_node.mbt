@@ -183,6 +183,7 @@ pub fn derive_mesh_ca_cert_der(cfg : LunaCastConfig) -> Bytes raise {
 pub struct WorkerRuntime {
   priv cfg : LunaCastConfig
   priv auth : AuthVerifier
+  priv admission : RoomAdmission
   priv mut cert : @driver.ServerCert
   priv public_tls_server : @driver.RotatingTlsServer
   priv mut cert_last_rotate_ms : UInt64
@@ -244,7 +245,8 @@ pub struct WorkerRuntime {
   priv mut loop_sub_req_seq : UInt64
   priv mut last_cascade_reap_ms : UInt64
   priv mut draining : Bool
-  priv mut dir_synced_once : Bool
+  priv mut directory_ready : Bool
+  priv pending_revocations : Map[String, Int64]
   priv mut drain_target_uri : String
   priv mut stop_flag : Bool
   priv mut active_ws_conns : Int32
@@ -298,6 +300,8 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     hs256_secret=cfg.auth_jwt_secret,
     ed25519_pub=cfg.auth_jwt_ed25519_pub,
     required_root=cfg.auth_required_root,
+    issuer=cfg.auth_issuer,
+    audience=cfg.auth_audience,
   )
   let rand2 = @driver.crypto_rand(2)
   let rand_lo = (rand2.unsafe_get(0).to_uint64() << 8) |
@@ -310,6 +314,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
   {
     cfg,
     auth,
+    admission: RoomAdmission::new(cfg~),
     cert,
     public_tls_server,
     cert_last_rotate_ms: 0UL,
@@ -366,7 +371,8 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     loop_sub_req_seq: 1UL,
     last_cascade_reap_ms: 0UL,
     draining: false,
-    dir_synced_once: false,
+    directory_ready: false,
+    pending_revocations: Map([]),
     drain_target_uri: "",
     stop_flag: false,
     active_ws_conns: 0,
@@ -374,7 +380,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     node_epoch,
     l3_origin_penalty_until_ms: Map([]),
     admin_limiter: AdminRateLimiter::new(cfg.admin_rate_limit_rpm),
-    track_rate_limiter: TrackRateLimiter::new(cfg.max_publish_ops_per_track),
+    track_rate_limiter: TrackRateLimiter::new(cfg.publication_limit()),
     cascade_upstream_pulls_total: 0UL,
     cascade_bytes_total: 0UL,
     directory_full_resyncs_cached: 0UL,

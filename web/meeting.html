@@ -445,35 +445,32 @@
   <main>
     <section id="lobbyPanel" class="lobby">
       <h1>Join Video Meeting</h1>
-      <p>
-        Peer-to-peer-feel multi-party SFU meeting over LunaCast MOQT <code>draft-23</code>.
-        Enter any room ID and display name — a scoped room JWT is minted automatically by the local dev server.
-      </p>
-      <form id="joinForm">
+      <p id="lobbyIntro">Enter the room ID, participant ID and personal invitation supplied by the organizer.</p>
+      <form id="joinForm" method="post">
         <div class="field-grid">
           <div class="field">
             <label for="roomInput">Room ID</label>
-            <input id="roomInput" name="room" value="standup" required pattern="[A-Za-z0-9_-]{1,32}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" />
+            <input id="roomInput" name="room" required pattern="[A-Za-z0-9_\-]{1,32}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" />
           </div>
           <div class="field">
-            <label for="uidInput">Your UID / Name</label>
-            <input id="uidInput" name="uid" value="" required pattern="[A-Za-z0-9_-]{1,32}" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" />
+            <label for="uidInput">Participant ID</label>
+            <input id="uidInput" name="uid" value="" required pattern="[A-Za-z0-9_\-]{1,32}" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" />
           </div>
           <div id="accessCodeField" class="field" hidden>
-            <label for="accessCodeInput">Server Access Code</label>
+            <label for="accessCodeInput">Invitation code</label>
             <div class="password-wrap">
-              <input id="accessCodeInput" name="accessCode" type="password" autocomplete="current-password" placeholder="Set by portal server" aria-describedby="accessCodeHint" enterkeyhint="done" />
+              <input id="accessCodeInput" type="password" autocomplete="off" placeholder="Enter invitation code" aria-describedby="accessCodeHint" enterkeyhint="next" />
               <button id="btnToggleAccessCode" type="button" class="password-toggle" aria-pressed="false" aria-label="Show server access code">Show</button>
             </div>
-            <small id="accessCodeHint" class="field-hint">Set by portal server (not user-chosen; see startup log or <code>LUNACAST_MEETING_ACCESS_CODE</code>).</small>
+            <small id="accessCodeHint" class="field-hint">Keep this personal invitation private. It is valid only for your meeting and participant ID.</small>
           </div>
           <div class="field">
-            <label for="e2eeKeyInput">E2EE Media Key (Optional)</label>
+            <label for="e2eeKeyInput">Media key for protected meetings</label>
             <div class="password-wrap">
-              <input id="e2eeKeyInput" name="e2eeKey" type="password" autocomplete="off" placeholder="Off (SFU sees cleartext)" aria-describedby="e2eeKeyHint" enterkeyhint="done" />
+              <input id="e2eeKeyInput" type="password" autocomplete="off" placeholder="Enter the separate media key" aria-describedby="e2eeKeyHint" enterkeyhint="done" />
               <button id="btnToggleE2eeKey" type="button" class="password-toggle" aria-pressed="false" aria-label="Show E2EE media key">Show</button>
             </div>
-            <small id="e2eeKeyHint" class="field-hint">User-chosen shared passphrase (RFC 9605 SFrame E2EE; same key decrypts AV, never sent to server).</small>
+            <small id="e2eeKeyHint" class="field-hint">Protected meetings require the organizer’s separate key. Your browser verifies it locally before opening the camera or microphone.</small>
             <label for="e2eeHideAudioLevel" style="display:flex;align-items:center;gap:8px;margin-top:6px;font-size:12px;font-weight:500;cursor:pointer;">
               <input id="e2eeHideAudioLevel" type="checkbox" checked style="width:auto;min-block-size:auto;" />
               Privacy mode: hide cleartext LOC audio level when E2EE is enabled (recommended)
@@ -514,30 +511,21 @@
                 <option value="h265">H.265 / HEVC (HW probe + H.264 fallback)</option>
               </select>
             </div>
-            <div class="field">
-              <label for="maxBitrateInput">Bitrate Cap (bps, 0 = uncapped)</label>
+            <div class="field" id="maxBitrateField" hidden>
+              <label for="maxBitrateInput">Development bitrate (bps, 0 uses server limit)</label>
               <input id="maxBitrateInput" name="maxBitrate" type="number" inputmode="numeric" min="0" max="20000000" step="50000" value="0" />
-            </div>
-            <div class="field">
-              <label for="wtUrlInput">WebTransport URL</label>
-              <input id="wtUrlInput" name="wtUrl" type="url" value="https://127.0.0.1:4433/moq" autocorrect="off" autocapitalize="none" spellcheck="false" />
-            </div>
-            <div class="field">
-              <label for="adminUrlInput">Admin / WS URL</label>
-              <input id="adminUrlInput" name="adminUrl" type="url" value="http://127.0.0.1:8080" autocorrect="off" autocapitalize="none" spellcheck="false" />
             </div>
           </div>
         </details>
 
         <div class="hint">
-          Tips: Open two or more tabs to test a multi-party call. Use headphones (or click <b>Mute Speaker</b>)
-          when testing on the same machine to prevent acoustic feedback. Missing camera/mic falls back to
-          synthetic test media automatically.
+          Viewers join without opening their camera or microphone. During longer meetings
+          the browser reconnects to renew access. Restart screen sharing after reconnection.
         </div>
         <div id="lobbyError" class="err-banner" role="alert" hidden></div>
 
         <div class="join-actions">
-          <button id="btnJoin" type="submit" class="primary">Join Meeting</button>
+          <button id="btnJoin" type="submit" class="primary" disabled>Join Meeting</button>
         </div>
       </form>
     </section>

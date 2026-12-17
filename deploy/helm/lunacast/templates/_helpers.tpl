@@ -36,12 +36,22 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{- define "lunacast.podSpec" -}}
+{{- if and (eq .Values.server.cluster.kind "standalone") (or .Values.server.cluster.meshBindIp (gt (int .Values.replicaCount) 1)) -}}
+{{- fail "Standalone meetings require one SFU instance with no mesh listener" -}}
+{{- end -}}
+{{- if or (eq .Values.server.cluster.meshBindIp "0.0.0.0") (eq .Values.server.cluster.meshBindIp "::") -}}
+{{- fail "Set an explicit private mesh address" -}}
+{{- end -}}
 serviceAccountName: {{ include "lunacast.serviceAccountName" . }}
+automountServiceAccountToken: false
 hostNetwork: true
 dnsPolicy: ClusterFirstWithHostNet
 terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
 nodeSelector:
   kubernetes.io/os: linux
+  {{- if eq .Values.workloadKind "DaemonSet" }}
+  lunacast.example.com/meeting-node: "true"
+  {{- end }}
 securityContext:
   runAsNonRoot: true
   runAsUser: 10001
@@ -67,8 +77,10 @@ containers:
       {{- end }}
       - --node-id-from-hostname
       - --listen=0.0.0.0:{{ .Values.server.quicPort }}
-      - --mesh-listen=0.0.0.0:{{ .Values.server.meshPort }}
-      - --mesh-advertise=$(POD_IP):{{ .Values.server.meshPort }}
+      {{- if .Values.server.cluster.meshBindIp }}
+      - --mesh-listen={{ .Values.server.cluster.meshBindIp }}:{{ .Values.server.meshPort }}
+      - --mesh-advertise={{ .Values.server.cluster.meshBindIp }}:{{ .Values.server.meshPort }}
+      {{- end }}
       - --admin-http=127.0.0.1:{{ .Values.server.adminPort }}
       - --enable-debug-http=false
       - --ws-listen=127.0.0.1:{{ .Values.server.wsPort }}
@@ -85,16 +97,22 @@ containers:
       - --cascade-reannounce={{ .Values.server.cluster.cascadeReannounce }}
       - --cascade-reannounce-holddown-ms={{ .Values.server.cluster.cascadeReannounceHolddownMs }}
       - --max-rooms-per-node={{ .Values.server.quotas.maxRoomsPerNode }}
+      - --max-client-connections={{ .Values.server.quotas.maxClientConnections }}
+      - --max-ingress-bps={{ .Values.server.quotas.maxIngressBps | int }}
       - --max-participants-per-room={{ .Values.server.quotas.maxParticipantsPerRoom }}
       - --max-publish-ops-per-track={{ .Values.server.quotas.maxPublishOpsPerTrack }}
       - --max-catalog-bytes={{ .Values.server.quotas.maxCatalogBytes }}
       - --admin-rate-limit-rpm={{ .Values.server.quotas.adminRateLimitRpm }}
       {{- if .Values.server.agentDispatchWebhook }}
       - --agent-dispatch-webhook={{ .Values.server.agentDispatchWebhook }}
+      - --webhook-secret-file=/var/run/lunacast/secrets/webhook-secret
       {{- end }}
       - --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret
       - --cert-seed-file=/var/run/lunacast/secrets/cert-seed
       - --admin-token-file=/var/run/lunacast/secrets/admin-token
+      - --auth-jwt-ed25519-pub-file=/var/run/lunacast/secrets/auth-jwt-ed25519-pub
+      - --metrics-token-file=/var/run/lunacast/monitoring/metrics-token
+      - --revocation-file=/var/lib/lunacast/revocations.log
     envFrom:
       - configMapRef:
           name: {{ include "lunacast.fullname" . }}-config
@@ -107,31 +125,11 @@ containers:
         valueFrom:
           fieldRef:
             fieldPath: status.podIP
-      - name: LUNACAST_AUTH_JWT_SECRET
-        valueFrom:
-          secretKeyRef:
-            name: {{ .Values.existingSecret }}
-            key: auth-jwt-secret
-            optional: true
-      - name: LUNACAST_AUTH_JWT_ED25519_PUB
-        valueFrom:
-          secretKeyRef:
-            name: {{ .Values.existingSecret }}
-            key: auth-jwt-ed25519-pub
-            optional: true
     ports:
       - name: quic-wt
         containerPort: {{ .Values.server.quicPort }}
         hostPort: {{ .Values.server.quicPort }}
         protocol: UDP
-      - name: mesh-quic
-        containerPort: {{ .Values.server.meshPort }}
-        hostPort: {{ .Values.server.meshPort }}
-        protocol: UDP
-      - name: ws-qmux
-        containerPort: {{ .Values.server.wsPort }}
-        hostPort: {{ .Values.server.wsPort }}
-        protocol: TCP
       - name: admin-http
         containerPort: {{ .Values.server.adminPort }}
         protocol: TCP
@@ -162,16 +160,28 @@ containers:
       initialDelaySeconds: 3
       periodSeconds: 5
     volumeMounts:
+      - name: state
+        mountPath: /var/lib/lunacast
+      - name: monitoring
+        mountPath: /var/run/lunacast/monitoring
+        readOnly: true
       - name: secrets
         mountPath: /var/run/lunacast/secrets
         readOnly: true
       - name: tmp
         mountPath: /tmp
 volumes:
+  - name: state
+    persistentVolumeClaim:
+      claimName: {{ required "stateClaim is required for durable revocations" .Values.stateClaim }}
+  - name: monitoring
+    secret:
+      secretName: {{ .Values.metricsSecret }}
+      defaultMode: 0440
   - name: secrets
     secret:
       secretName: {{ .Values.existingSecret }}
-      defaultMode: 0400
+      defaultMode: 0440
   - name: tmp
     emptyDir:
       sizeLimit: 64Mi

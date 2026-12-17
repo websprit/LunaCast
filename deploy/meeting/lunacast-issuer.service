@@ -1,0 +1,43 @@
+[Unit]
+Description=LunaCast meeting invitation issuer
+After=local-fs.target
+
+[Service]
+Type=simple
+User=lunacast-issuer
+Group=www-data
+SupplementaryGroups=lunacast-issuer
+WorkingDirectory=/opt/lunacast-issuer
+StateDirectory=lunacast-issuer
+StateDirectoryMode=0700
+RuntimeDirectory=lunacast-issuer
+RuntimeDirectoryMode=0750
+UMask=0077
+Environment=MEETING_DB=/var/lib/lunacast-issuer/members.db
+Environment=MEETING_ORIGIN=https://meet.example.com
+Environment=MEETING_ED25519_SEED_FILE=/etc/lunacast-issuer/seed
+Environment=LUNACAST_BIN=/usr/local/bin/lunacast
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/lunacast-issuer/venv/bin/gunicorn --bind unix:/run/lunacast-issuer/api.sock --umask 0o007 --workers 2 --timeout 15 --limit-request-line 2048 --limit-request-fields 32 'issuer:create_app()'
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+InaccessiblePaths=-/etc/lunacast -/var/lib/lunacast
+# MoonBit initializes a Linux IPv4 interface lookup socket even in token mode.
+# The isolated network namespace has no external interface or host loopback.
+PrivateNetwork=true
+IPAddressDeny=any
+SocketBindDeny=any
+RestrictAddressFamilies=AF_UNIX AF_INET
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

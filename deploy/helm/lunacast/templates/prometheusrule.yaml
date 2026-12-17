@@ -57,7 +57,7 @@ spec:
           annotations:
             summary: "LunaCast P99 first-frame latency > 500ms on node {{`{{ $labels.node_id }}`}}"
         - alert: LunaCastWorkerMetricsMissing
-          expr: count by (node_id) (lunacast_active_peers) < 2
+          expr: count by (node_id) (lunacast_active_peers) < {{ .Values.server.workers }} or absent(lunacast_active_peers)
           for: 2m
           labels:
             severity: warning

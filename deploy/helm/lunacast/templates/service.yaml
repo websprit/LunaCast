@@ -14,15 +14,3 @@ spec:
       port: {{ .Values.server.quicPort }}
       targetPort: quic-wt
       protocol: UDP
-    - name: mesh-quic
-      port: {{ .Values.server.meshPort }}
-      targetPort: mesh-quic
-      protocol: UDP
-    - name: ws-qmux
-      port: {{ .Values.server.wsPort }}
-      targetPort: ws-qmux
-      protocol: TCP
-    - name: admin-http
-      port: {{ .Values.server.adminPort }}
-      targetPort: admin-http
-      protocol: TCP

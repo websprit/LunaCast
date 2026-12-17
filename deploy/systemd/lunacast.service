@@ -8,6 +8,9 @@ Wants=network-online.target
 Type=simple
 User=lunacast
 Group=lunacast
+StateDirectory=lunacast
+StateDirectoryMode=0700
+UMask=0077
 
 # Root-owned 0600 environment file holding non-CLI secrets (`LUNACAST_*` variables).
 EnvironmentFile=/etc/lunacast/lunacast.env
@@ -17,20 +20,30 @@ ExecStart=/usr/local/bin/lunacast \
   --role=standalone \
   --dispatch=pure \
   --node-id=1 \
-  --workers=4 \
+  --workers=1 \
   --listen=0.0.0.0:4433 \
-  --mesh-listen=0.0.0.0:4434 \
+  --ws-listen=127.0.0.1:8443 \
   --admin-http=127.0.0.1:8080 \
   --enable-debug-http=false \
   --auto-room-catalog=true \
-  --public-uri=https://edge1.example.com:4433/moq \
-  --cluster=etcd \
-  --cluster-endpoints=https://10.0.0.10:2379,https://10.0.0.11:2379,https://10.0.0.12:2379 \
+  --public-uri=https://meet.example.com:4433/moq \
+  --cluster=standalone \
+  --revocation-file=/var/lib/lunacast/revocations.log \
+  --max-client-connections=256 \
+  --max-ingress-bps=12000000 \
+  --max-rooms-per-node=32 \
+  --max-participants-per-room=32 \
+  --max-publish-ops-per-track=120 \
   --allowed-origins=https://meet.example.com \
   --require-origin=true \
+  --auth-issuer=https://meet.example.com \
+  --auth-audience=https://meet.example.com:4433/moq \
+  --auth-required-root=room \
   --drain-grace-ms=30000 \
   --cluster-secret-file=/etc/lunacast/secrets/cluster-secret \
   --cert-seed-file=/etc/lunacast/secrets/cert-seed \
+  --auth-jwt-ed25519-pub-file=/etc/lunacast/secrets/auth-jwt-ed25519-pub \
+  --metrics-token-file=/etc/lunacast/secrets/metrics-token \
   --admin-token-file=/etc/lunacast/secrets/admin-token
 
 # Make-before-break graceful drain: SIGTERM marks node Draining and emits MOQT GOAWAY + WT DRAIN.
@@ -48,6 +61,11 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+LimitCORE=0
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
 ReadOnlyPaths=/etc/lunacast
 
 [Install]

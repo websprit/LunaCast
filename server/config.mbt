@@ -67,6 +67,8 @@ pub struct LunaCastConfig {
   priv enable_debug_http : Bool
   priv admin_token : String
   priv admin_token_file : String
+  priv metrics_token : String
+  priv metrics_token_file : String
   priv drain_grace_ms : Int32
   priv cluster_kind : DirectoryKind
   priv cluster_endpoints : Array[String]
@@ -95,6 +97,9 @@ pub struct LunaCastConfig {
   priv auth_jwt_ed25519_pub : Bytes
   priv auth_jwt_ed25519_pub_file : String
   priv auth_required_root : String
+  priv auth_issuer : String
+  priv auth_audience : String
+  priv revocation_file : String
   priv allow_unauthenticated : Bool
   priv webhook_secret : Bytes
   priv webhook_secret_file : String
@@ -112,6 +117,8 @@ pub struct LunaCastConfig {
   priv cascade_reannounce : Bool
   priv cascade_reannounce_holddown_ms : Int32
   priv max_rooms_per_node : Int32
+  priv max_client_connections : Int32
+  priv max_ingress_bps : Int32
   priv max_participants_per_room : Int32
   priv max_publish_ops_per_track : Int32
   priv max_catalog_bytes : Int32
@@ -239,37 +246,40 @@ pub fn LunaCastConfig::enable_debug_http(self : LunaCastConfig) -> Bool {
 }
 
 ///|
-/// Enforce fail-closed runtime authentication invariants before starting any server worker.
-
-///|
-fn is_loopback_endpoint_url(ep : String, plain_prefix : String) -> Bool {
-  if !ep.has_prefix(plain_prefix) {
-    return true
-  }
-  let rest = ep[plain_prefix.length():]
-  let mut slash = rest.length()
-  for i = 0; i < rest.length(); i = i + 1 {
-    let c = rest.code_unit_at(i).to_int()
-    if c == 47 || c == 63 || c == 35 {
-      slash = i
-      break
+fn LunaCastConfig::validate_meeting_entry(
+  self : LunaCastConfig,
+) -> Result[Unit, String] {
+  let external_ws = !self.ws_listen_tcp.is_empty() &&
+    !is_loopback_bind_addr(self.ws_listen_tcp)
+  let external_room = self.server_mode == Sfu &&
+    self.auto_room_catalog &&
+    (external_ws || !is_loopback_bind_addr(self.listen_udp))
+  if external_room || external_ws {
+    if !self.require_origin || self.allowed_origins.is_empty() {
+      return Err(
+        "public browser listeners require --allowed-origins and --require-origin=true",
+      )
+    }
+    for origin in self.allowed_origins {
+      if origin.contains("*") ||
+        !(parse_origin_strict(origin[:]) is Some(("https", _, _))) {
+        return Err("public browser listeners require explicit HTTPS origins")
+      }
     }
   }
-  let mut auth = rest[0:slash]
-  // Strip optional `user:pass@` userinfo in `redis://` URLs before checking host!
-  let mut at_pos = -1
-  for i = 0; i < auth.length(); i = i + 1 {
-    if auth.code_unit_at(i).to_int() == 64 {
-      at_pos = i
+  if external_room {
+    if self.auth_jwt_secret.is_empty() && self.auth_jwt_ed25519_pub.is_empty() {
+      return Err("public SFU meetings require authentication")
+    }
+    if self.revocation_file.is_empty() {
+      return Err("public meetings require a persistent --revocation-file")
     }
   }
-  if at_pos >= 0 {
-    auth = auth[at_pos + 1:]
-  }
-  is_loopback_bind_addr(auth.to_owned())
+  Ok(())
 }
 
 ///|
+/// Enforce fail-closed runtime authentication invariants before starting any worker.
 pub fn LunaCastConfig::validate_runtime_security(
   self : LunaCastConfig,
 ) -> Result[Unit, String] {
@@ -279,8 +289,17 @@ pub fn LunaCastConfig::validate_runtime_security(
   if !non_zero_worker_no_admin && self.admin_token.length() < 16 {
     return Err("admin_token must be >= 16 bytes")
   }
-  if !self.auth_jwt_secret.is_empty() && self.auth_jwt_secret.length() < 16 {
-    return Err("auth_jwt_secret must be >= 16 bytes when enabled")
+  if (!self.metrics_token_file.is_empty() || !self.metrics_token.is_empty()) &&
+    (self.metrics_token.length() < 32 || self.metrics_token == self.admin_token) {
+    return Err(
+      "metrics token must be at least 32 characters and distinct from the admin token",
+    )
+  }
+  if self.auth_issuer.is_empty() || self.auth_audience.is_empty() {
+    return Err("JWT issuer and audience are required")
+  }
+  if !self.auth_jwt_secret.is_empty() && self.auth_jwt_secret.length() < 32 {
+    return Err("auth_jwt_secret must be >= 32 bytes when enabled")
   }
   if !self.auth_jwt_ed25519_pub.is_empty() &&
     self.auth_jwt_ed25519_pub.length() != 32 {
@@ -299,28 +318,44 @@ pub fn LunaCastConfig::validate_runtime_security(
         "--ws-listen (\{self.ws_listen_tcp}) on a non-loopback address requires --tls-cert-file and --tls-key-file for WSS TLS (or --allow-insecure-transport=true for local testing)",
       )
     }
-    if self.cluster_kind == EtcdDir {
-      for ep in self.cluster_endpoints {
-        if ep.has_prefix("http://") && !is_loopback_endpoint_url(ep, "http://") {
+    if self.role != Router && self.validate_meeting_entry() is Err(message) {
+      return Err(message)
+    }
+    for ep in self.cluster_endpoints {
+      if self.cluster_kind == EtcdDir {
+        let tls = ep.has_prefix("https://")
+        if !tls && !ep.has_prefix("http://") {
           return Err(
-            "non-loopback etcd endpoint (\{ep}) must use https:// (or pass --allow-insecure-transport=true)",
+            "etcd endpoints require an explicit https:// or loopback http:// scheme",
           )
         }
-      }
-    }
-    if self.cluster_kind == RedisDir {
-      for ep in self.cluster_endpoints {
-        if ep.has_prefix("redis://") &&
-          !is_loopback_endpoint_url(ep, "redis://") {
-          return Err(
-            "non-loopback Redis endpoint (\{ep}) must use rediss:// TLS (or pass --allow-insecure-transport=true)",
-          )
+        let authority = if tls { ep[8:] } else { ep[7:] }
+        guard parse_host_port_strict(authority) is Some((host, _)) else {
+          return Err("invalid etcd endpoint authority")
+        }
+        if !tls && !is_loopback_destination(host) {
+          return Err("non-loopback etcd endpoints require https://")
+        }
+      } else if self.cluster_kind == RedisDir {
+        let parsed = Some(@cluster.parse_redis_endpoint(ep)) catch { _ => None }
+        guard parsed is Some((tls, host, _)) else {
+          return Err("invalid Redis host:port")
+        }
+        if !tls && !is_loopback_destination(host) {
+          return Err("non-loopback Redis endpoints require rediss://")
         }
       }
     }
   }
   if self.role == Router {
     return Ok(())
+  }
+  if !self.agent_dispatch_webhook.is_empty() &&
+    self.worker_slot == b'\x00' &&
+    !self.webhook_key_permitted(self.agent_dispatch_webhook) {
+    return Err(
+      "agent dispatch requires a dedicated webhook signing key of at least 32 bytes",
+    )
   }
   if validate_agent_dispatch_webhook_syntax(
       self.agent_dispatch_webhook,
@@ -329,7 +364,7 @@ pub fn LunaCastConfig::validate_runtime_security(
     is Err(ad_err) {
     return Err(ad_err)
   }
-  let has_auth_key = self.auth_jwt_secret.length() >= 16 ||
+  let has_auth_key = self.auth_jwt_secret.length() >= 32 ||
     self.auth_jwt_ed25519_pub.length() == 32
   if !has_auth_key {
     if !self.auth_required_root.is_empty() {
@@ -425,6 +460,8 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     enable_debug_http: false,
     admin_token: admin_tok,
     admin_token_file: "",
+    metrics_token: "",
+    metrics_token_file: "",
     drain_grace_ms: 3000,
     cluster_kind: StandaloneDir,
     cluster_endpoints: [],
@@ -451,6 +488,9 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     auth_jwt_ed25519_pub: b"",
     auth_jwt_ed25519_pub_file: "",
     auth_required_root: "",
+    auth_issuer: "lunacast",
+    auth_audience: "lunacast-moq",
+    revocation_file: "",
     allow_unauthenticated: false,
     webhook_secret: b"",
     webhook_secret_file: "",
@@ -468,6 +508,8 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     cascade_reannounce: false,
     cascade_reannounce_holddown_ms: 2_000,
     max_rooms_per_node: 256,
+    max_client_connections: 0,
+    max_ingress_bps: 0,
     max_participants_per_room: 256,
     max_publish_ops_per_track: 0,
     max_catalog_bytes: 262_144,
@@ -482,7 +524,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
 ///|
 /// Construct a modified `LunaCastConfig` while enforcing all domain invariants (`node_id >= 1`,
 /// `workers` in `1..256`, `drain_grace_ms` in `0..300_000`, `cluster_secret >= 16 B`,
-/// `cert_seed == 32 B`, `auth_jwt_secret` empty or `>= 16 B`, and defensive array copies).
+/// `cert_seed == 32 B`, `auth_jwt_secret` empty or `>= 32 B`, and defensive array copies).
 pub fn LunaCastConfig::with_overrides(
   self : LunaCastConfig,
   role? : ServerRole,
@@ -525,6 +567,9 @@ pub fn LunaCastConfig::with_overrides(
   auth_jwt_secret? : Bytes,
   auth_jwt_ed25519_pub? : Bytes,
   auth_required_root? : String,
+  auth_issuer? : String,
+  auth_audience? : String,
+  revocation_file? : String,
   allow_unauthenticated? : Bool,
   webhook_secret? : Bytes,
   allow_private_webhooks? : Bool,
@@ -534,6 +579,8 @@ pub fn LunaCastConfig::with_overrides(
   cascade_reannounce? : Bool,
   cascade_reannounce_holddown_ms? : Int32,
   max_rooms_per_node? : Int32,
+  max_client_connections? : Int32,
+  max_ingress_bps? : Int32,
   max_participants_per_room? : Int32,
   max_publish_ops_per_track? : Int32,
   max_catalog_bytes? : Int32,
@@ -569,6 +616,11 @@ pub fn LunaCastConfig::with_overrides(
     )
   }
   let mr = max_rooms_per_node.unwrap_or(self.max_rooms_per_node)
+  let clients = max_client_connections.unwrap_or(self.max_client_connections)
+  let ingress = max_ingress_bps.unwrap_or(self.max_ingress_bps)
+  if clients < 0 || clients > 65_535 || ingress < 0 {
+    raise Failure::Failure("invalid client or ingress limit")
+  }
   if mr < 1 || mr > 65_535 {
     raise Failure::Failure("max_rooms_per_node must be in 1..65535")
   }
@@ -601,8 +653,8 @@ pub fn LunaCastConfig::with_overrides(
     raise Failure::Failure("cert_seed must be 32 bytes")
   }
   let jwt_sec = auth_jwt_secret.unwrap_or(self.auth_jwt_secret)
-  if !jwt_sec.is_empty() && jwt_sec.length() < 16 {
-    raise Failure::Failure("auth_jwt_secret must be >= 16 bytes when enabled")
+  if !jwt_sec.is_empty() && jwt_sec.length() < 32 {
+    raise Failure::Failure("auth_jwt_secret must be >= 32 bytes when enabled")
   }
   let jwt_ed = auth_jwt_ed25519_pub.unwrap_or(self.auth_jwt_ed25519_pub)
   if !jwt_ed.is_empty() && jwt_ed.length() != 32 {
@@ -655,6 +707,8 @@ pub fn LunaCastConfig::with_overrides(
     enable_debug_http: enable_debug_http.unwrap_or(self.enable_debug_http),
     admin_token: adm_tok,
     admin_token_file: self.admin_token_file,
+    metrics_token: self.metrics_token,
+    metrics_token_file: self.metrics_token_file,
     drain_grace_ms: dg,
     cluster_kind: cluster_kind.unwrap_or(self.cluster_kind),
     cluster_endpoints: match cluster_endpoints {
@@ -694,6 +748,9 @@ pub fn LunaCastConfig::with_overrides(
     auth_jwt_ed25519_pub: jwt_ed,
     auth_jwt_ed25519_pub_file: self.auth_jwt_ed25519_pub_file,
     auth_required_root: auth_required_root.unwrap_or(self.auth_required_root),
+    auth_issuer: auth_issuer.unwrap_or(self.auth_issuer),
+    auth_audience: auth_audience.unwrap_or(self.auth_audience),
+    revocation_file: revocation_file.unwrap_or(self.revocation_file),
     allow_unauthenticated: allow_unauthenticated.unwrap_or(
       self.allow_unauthenticated,
     ),
@@ -717,6 +774,8 @@ pub fn LunaCastConfig::with_overrides(
     cascade_reannounce: cr,
     cascade_reannounce_holddown_ms: ch,
     max_rooms_per_node: mr,
+    max_client_connections: clients,
+    max_ingress_bps: ingress,
     max_participants_per_room: mp,
     max_publish_ops_per_track: mpo,
     max_catalog_bytes: mcb,

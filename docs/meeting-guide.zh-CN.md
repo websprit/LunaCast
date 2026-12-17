@@ -2,32 +2,29 @@
 
 [English](./meeting-guide.md) | 简体中文
 
-本手册覆盖 **LunaCast MOQT `draft-23` 浏览器多方视频会议**（`web/meeting.html`）的端到端使用、本机与局域网多设备（电脑 + 手机）联调、TLS 证书方案以及生产级部署（Docker、Kubernetes、`systemd`）。
+公网邀请制会议请使用[虚拟机部署手册](../deploy/meeting/README.zh-CN.md)。本地开发请从第 3 节开始。
 
----
+## 1. 参加和组织保密会议
 
-## 1. 架构与核心特性
+1. 从组织者处获取会议链接、指定 UID 和个人邀请码。通过另一个经过身份验证的渠道接收媒体密钥。两项秘密都不要放进链接。
+2. 打开 HTTPS 链接，输入指定 UID、个人邀请码和 64 个字符的媒体密钥。传输方式选择 **Auto**，上行有限时先用 360p。发言者按提示允许摄像头和麦克风。
+3. 分享前确认加密标记。旁听者入会不采集，不能发布。发言者可发布自己的摄像头、麦克风和屏幕。点击 **Leave** 断开。
+4. 浏览器会在票据到期前重新验证成员资格并重连，期间会短暂中断。麦克风和摄像头开关保持原状。重连后请重新发起屏幕共享。
+5. 组织者需要在首次签票前邀请齐所有人。移除成员会结束保密会议，剩余成员收到新房间的个人邀请码及独立新媒体密钥。
 
-LunaCast 会议系统由纯 MoonBit 多进程 SFU 服务端（`cmd/lunacast`）与零打包浏览器客户端（`web/lunacast_wasm.wasm`，`wasm-gc`）组成：
+### 生产访问路径
 
-```text
-浏览器端（电脑 / 手机）                               LunaCast 服务端 / 门户
-┌───────────────────────────────────────┐          ┌──────────────────────────────────────────┐
-│ web/meeting.html + meeting.js         │  HTTPS   │ 开发门户 (examples/meeting_dev_server)   │
-│  • WebCodecs H.264 / H.265 + Opus 48k │ ───────▶ │  • 托管 web/、/api/config、/api/token    │
-│  • AudioWorklet 环形抖动缓冲           │  (8090)  │  • 同源 /ws 代理与 /certificate.sha256    │
-│  • 移动端竖屏方向烘焙与横竖屏自适应    │          └────────────────────┬─────────────────────┘
-│  • Wasm-GC 控制面 / JS 零拷贝数据面    │                               │ (仅回环 admin/ws)
-│                                       │  QUIC/H3 (4433/udp)           ▼
-│  WebTransport（优先）─────────────────┼──────────────────▶ ┌────────────────────────────────┐
-│  WSS QMUX-v1（自动降级）──────────────┼── (8443/tcp TLS) ─▶│ lunacast (--role=standalone)   │
-└───────────────────────────────────────┘                    │  • 多 Worker CID 单端口路由    │
-                                                             │  • 原生 WSS + /cert.sha256     │
-                                                             │  • 管理面 HTTP (仅 127.0.0.1)  │
-                                                             └────────────────────────────────┘
-```
+| 公网路径 | 目标 | 用途 |
+| --- | --- | --- |
+| HTTPS `/meeting.html` 和本站 JS/Wasm | Nginx | 可信客户端代码 |
+| HTTPS `/api/config`、`/api/token` | Gunicorn Unix 套接字 | 固定端点与签发短期权限票据 |
+| HTTPS `/certificate.sha256`、WSS `/ws` | SFU 回环浏览器监听 | QUIC 证书摘要和媒体回退 |
+| UDP 4433，WebTransport `/moq` | SFU | 浏览器媒体传输 |
+| 无公网路由 | `127.0.0.1:8080` | 运维、指标和房间管理 |
 
-核心能力：
+组织者在本机管理成员。签票端将邀请码与媒体密钥的摘要保存于 SQLite。个人邀请码的持有者可以该身份申请票据。如需设备绑定或个人实名登录，请接入带账户认证的业务后端。
+
+### 媒体能力
 - **双传输自动降级**：优先使用 **WebTransport over HTTP/3**（`moqt-23`），自动拉取 `/certificate.sha256` 完成自签名指纹校验；在不支持 WebTransport 或封禁 UDP 的环境（如 iOS Safari、企业防火墙）自动无缝降级到 **WSS `QMUX-v1`**（`/ws`）。
 - **Wasm-GC 控制/数据面分离**：`lunacast_wasm.wasm` 负责 MOQT `draft-23` 会话状态机、约 20 字节 LOC 帧头、MSF 目录增量解码与 `SlewClock`；媒体载荷在 JS 侧零拷贝直传，避免 Wasm 线性内存拷贝开销。
 - **会议音视频能力**：
@@ -35,7 +32,7 @@ LunaCast 会议系统由纯 MoonBit 多进程 SFU 服务端（`cmd/lunacast`）�
   - Opus 48 kHz 音频采用常驻 `AudioWorkletNode` 环形抖动缓冲（`web/audio_ring_worklet.js`）+ `DynamicsCompressorNode` 混音防爆音 + RFC 6464 主讲人发光环。
   - 动态 `1080p` 屏幕共享（无摄像头/麦克风时自动回退合成测试音视频源）。
   - 移动端竖屏摄像头自动方向烘焙与横竖屏动态编码切换（通话中旋转手机不拉伸、不横躺）。
-  - 可选**标准 IETF `RFC 9605 (SFrame)` 媒体端到端加密（E2EE）**（`web/e2ee_crypto.js`，与纯 MoonBit `sframe/` 核心包 100% 比特级同构）：基于 WebCrypto `PBKDF2-HMAC-SHA256`（`100,000` 次迭代）派生房间主密钥，经 `HKDF` 为每条流派生独立 SFrame `base_key`（默认 `AES_128_GCM_SHA256_128`，完整支持 RFC 9605 + RFC 10079 全部 8 套密码套件），采用标准紧凑可变长 SFrame 帧头、64-bit `KID`、128 帧滑动防重放窗口及带长度前缀的 `(room, uid, kind, groupId, objectId, isKeyframe)` 上下文 `metadata` AAD；`*-sframe` 轨道在 MSF 目录中声明 `"encryptionScheme": "sframe"` 并使用独立 `altGroup` 隔离明文降级，口令永不离开浏览器，公开 `LOC (0x0B)` 属性头继续驱动 SFU 零解密主讲人提权、Dynacast 与跨轨切层。
+  - 保密会议强制使用 RFC 9605 SFrame。发送方在采集设备前校验媒体密钥。SFU 检查轨道标记，媒体保密还依赖可信客户端和安全的密钥分发。
 
 ---
 
@@ -46,7 +43,7 @@ LunaCast 会议系统由纯 MoonBit 多进程 SFU 服务端（`cmd/lunacast`）�
 - **MoonBit 工具链**（`moon`）：用于编译 `cmd/lunacast`（Native）和 `wasm_sdk`（`wasm-gc`）。
 - **Python 3.10+**（仅标准库）：运行开发门户 `examples/meeting_dev_server.py`。
 - **OpenSSL**（macOS / Linux 自带）：自动生成局域网 IP SAN 自签名 HTTPS 证书；可选安装 **`mkcert`** 获得本机受信任证书。
-- 生产部署可选：**Docker**、**Kubernetes（`kubectl`）** 或 **Linux `systemd`**。
+- Linux 虚拟机部署采用 systemd、Nginx 及运行 Gunicorn 的独立 Python 虚拟环境。
 
 ### 浏览器支持矩阵
 
@@ -59,67 +56,41 @@ LunaCast 会议系统由纯 MoonBit 多进程 SFU 服务端（`cmd/lunacast`）�
 
 ---
 
-## 3. 快速上手：本机与局域网多设备测试
+## 3. 本机与局域网开发
 
-### 3.1 一键启动
+### 3.1 本机回环
 
-在仓库根目录执行：
-
-```bash
+```sh
 ./examples/04_browser_meeting_demo.sh
 ```
 
-脚本会自动完成：
-1. 构建 `web/lunacast_wasm.wasm` 与 Native Release 二进制 `_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe`。
-2. 在内存中生成临时密钥（绝不通过 CLI 明文传参），启动 `lunacast` 监听 `0.0.0.0:4433/udp`（QUIC/WebTransport），并将 `admin-http` 严格绑定在 `127.0.0.1:8080`。
-3. 启动 `examples/meeting_dev_server.py` 监听 `0.0.0.0:8090`（HTTPS），自动选用 `mkcert` 或自动生成覆盖 `127.0.0.1`、`localhost` 与所有本机局域网 IP 的 SAN 自签名证书。
+在两个窗口打开输出的回环地址，使用相同房间和不同 UID。明文 HTTP 仅限本地测试。启动脚本通过显式的 `--development-only` 参数运行开发门户。请勿将此服务反代至公网。
 
-如果本机 `127.0.0.1:8080` 已被其他服务占用，可通过环境变量覆盖端口：
+### 3.2 私有局域网
 
-```bash
-ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo.sh
+```sh
+export LUNACAST_MEETING_ACCESS_CODE="$(openssl rand -hex 24)"
+BIND_HOST=0.0.0.0 PUBLIC_HOST=meet.lan.example.com \
+TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem \
+./examples/04_browser_meeting_demo.sh
 ```
 
-### 3.2 电脑 + 手机局域网联调步骤
+请使用私有测试网络，配置所有设备都信任的证书，启动前设置至少 16 个字符的共享码并单独分发。将测试端口限制在局域网内，管理监听保持回环绑定。启动脚本也支持本地开发 CA。
 
-1. 确保电脑与手机连接在**同一个 Wi-Fi / 局域网**下。
-2. 打开终端输出的局域网 HTTPS 链接（例如 `https://192.168.8.153:8090/meeting.html`）：
-   - 电脑端：`https://<LAN-IP>:8090/meeting.html?room=standup&uid=pc`
-   - 手机端：`https://<LAN-IP>:8090/meeting.html?room=standup&uid=phone`
-3. **首次信任自签名证书**：每台设备首次打开会提示“连接不安全”，点击 **高级 → 继续前往**（iOS Safari 点击 **显示详细信息 → 访问此网站**）即可解锁 `SecureContext`（摄像头、麦克风、屏幕共享、WebCodecs 与 WebTransport 在局域网 IP 下必须运行在 HTTPS 环境中）。
-4. **填写 `Server Access Code`（非回环模式必填）与可选 `E2EE Media Key`**：
-   - 在启动终端日志中找到 `auto-generated Meeting Access Code: <8位十六进制码>`（或管理员配置的 `LUNACAST_MEETING_ACCESS_CODE`），填入页面的 **`Server Access Code`** 框。
-   - 如需端到端媒体加密，同房间所有参会者在 **`E2EE Media Key`** 框中填入私下约定的相同口令（不需要加密则留空）。
-5. 点击 **Join Meeting** 并允许摄像头与麦克风权限即可互通（注意：每个浏览器窗口/设备必须使用**不同的 `UID`**）。
+### 3.3 邀请与媒体凭据
 
-### 3.3 `Server Access Code` 与 `E2EE Media Key` 的区别及使用方法
+| 字段 | 邀请制服务 | 开发门户 |
+| --- | --- | --- |
+| 房间和 UID | 必须与有效邀请一致 | 由测试人员选取 |
+| 访问码 | 个人专属，可撤销，绑定房间、UID 和角色 | 局域网共享码，本机回环可选 |
+| 媒体密钥 | 保密会议必须使用，独立分发 | 可选相同口令测试 SFrame |
+| 码率 | 由签票服务固定 | 即使请求为零也受服务端上限约束 |
 
-入会界面上的两个密码框职责完全独立，请勿混淆：
+### 3.4 会议链接
 
-| 对比维度 | `Server Access Code`（门户签票访问码） | `E2EE Media Key`（端到端媒体加密密钥） |
-| :--- | :--- | :--- |
-| **由谁决定** | **服务端部署者统一设定**（`LUNACAST_MEETING_ACCESS_CODE` / `--access-code`；非 `127.0.0.1` 绑定未指定时启动自动生成 8 位随机码打印在终端日志）<br><sub>注：它不是参会者建房时自定义的“房间密码”，不能随意填写。</sub> | **参会者自己私下约定**（任意字符串，可随意自定义）<br><sub>注：创建会议的人可与同伴约定任意口令，同房成员填一致即可。</sub> |
-| **是否必填** | 非回环（局域网 / K8s）默认**必填**（输入框自动显示）；纯本机 `--loopback-only` 默认免填隐藏 | **完全可选**（留空即关闭 E2EE，走常规 SFU 转发） |
-| **是否发往服务端** | **是**（仅发往门户 `POST /api/token`，用于防陌生人刷取 JWT 入会票） | **否，绝不离开浏览器**（仅在本地通过 WebCrypto `PBKDF2-HMAC-SHA256` + `HKDF-SHA256` 派生 RFC 9605 `SFrame` 流密钥） |
-| **填错或漏填的表现** | 无法入会，弹窗直接报错 `401 invalid or missing meeting access code` | 可以进入房间，但**无法解出任何远端画面与声音**（顶栏显示的 `E2EE: SFrame` 指纹不一致，明文降级轨在信令与帧层双重拦截，`e2eeAuthFailures` 递增，零明文泄露） |
+生产页面只接受 `room` 和 `uid` 预填。复制按钮只包含 `room`。两个标识符均由 1 至 32 个英文字母、数字、下划线或连字符组成。生产页面忽略链接中的传输和编解码配置。调试服务器地址、凭据及码率不能从 URL 导入。
 
-> **参会者身份防冒充（`ParticipantIdentityLedger`）与远端 K8s 对接**
-> `POST /api/token` 会为每个浏览器会话签发 HMAC 绑定的 `identityToken`：其他窗口试图抢注同一房间内已被占用的 `UID` 会返回 `409 Conflict`；被管理员 `/kick` 吊销后，同一会话即使尝试改名重领票也会被强制锁回原 `(uid, gen)`。管理接口 `POST /rooms/<id>/participants/<uid>/kick` 的吊销严格按 `(room_id, uid)` 房间隔离（不会误断开其他房间中的同名 `UID`），若跨节点集群目录写入失败则会显式返回 `503`（`cluster_synced: false`）。当门户对接远端独立 K8s SFU Pod 时，还可通过 `--ws-url=wss://<k8s-node>:8443/ws` 与 `--upstream-tls-ca=<tls.crt>` 直连 SFU 原生 TLS 端口。
-
-### 3.4 页面 URL 查询参数速查（`meeting.html`）
-
-| 参数名 | 示例值 | 作用说明 |
-| :--- | :--- | :--- |
-| `room` | `standup` | 房间 ID（`[A-Za-z0-9_-]{1,32}`） |
-| `uid` | `alice` | 参会者 UID / 昵称（`[A-Za-z0-9_-]{1,32}`，同房间不同窗口须使用不同 UID） |
-| `mode` | `auto` \| `wt` \| `ws` | 传输模式（`auto` 优先 WebTransport，失败自动降级 WSS QMUX-v1） |
-| `vmode` | `720p` \| `1080p` \| `360p` \| `single720` \| `single1080` \| `adaptive-ramp` \| `adaptive-repair` \| `adaptive-fetch` \| `adaptive-sliding` \| `adaptive-idr` | 视频清晰度与 Simulcast 档位。在 Video Quality 中选择 Adaptive Single Layer，可从 360p 低码率起步，并在关键帧处按发送压力调整分辨率。WebSocket 回退后仍会逐步升档，无法根据 WebTransport 的写入积压降档。四种补帧档位见 3.6 节。 |
-| `codec` | `h264` \| `h265` | 视频编码器偏好（`h265` 探测硬件支持失败时自动回退 H.264） |
-| `rate` | `0`（或 `500000`） | 可选接收带宽上限（bps，`0` 表示不限） |
-| `wt` | `https://host:4433/moq` | 开发调试覆盖 WebTransport 地址（禁止将同源 `/api/token` 自动签发的 JWT 发往非可信外部主机） |
-| `admin` | `https://host:8443` | 开发调试覆盖 `/certificate.sha256` 与 `/ws` 基础地址（同样受非可信主机 JWT 防外泄保护） |
-| `code`（或 `#code=`） | `my-portal-code` | 预填服务端设定的 `Server Access Code`（页面读取后立即通过 `history.replaceState` 从地址栏剥离） |
-| `#e2ee`（仅限锚点） | `my-e2ee-passphrase` | 通过 URL `#` 锚点预填参会者约定的 `E2EE Media Key`（读取后即刻从地址栏抹除，绝不发往 HTTP 门户或 SFU） |
+开发门户还接受 `mode`（`auto`、`wt`、`ws`）、`codec`（`h264`、`h265`）及 `vmode`（摄像头档位）。请勿在片段或查询字符串中放入秘密。
 
 ### 3.5 内置自检与无头 Chrome 端到端测试
 
@@ -133,9 +104,9 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 
 ### 3.6 弱网下的音视频
 
-发布端和订阅端在 **Video Quality** 中选择同一档位，也可在会议链接中设置 `vmode`。补帧需要启用 SFrame 和 WebTransport。未启用加密或回退到 WebSocket 时沿用普通自适应恢复。要停用补帧，重新入会时选择 `adaptive-ramp`。默认会议档位不变。
+发布端和订阅端在 **Video Quality** 选择相同档位。补帧需要 SFrame 和 WebTransport。通过 WSS 或未启用媒体加密时，摄像头使用普通恢复机制。
 
-| Video Quality | 会议链接 | 适用场景 |
+| Video Quality | 仅开发链接可用 | 适用场景 |
 | --- | --- | --- |
 | Adaptive + frame repair | `vmode=adaptive-repair` | 以 100 毫秒为初始等待时间，按需请求缺帧。 |
 | Adaptive + timed FETCH | `vmode=adaptive-fetch` | 一张紧邻缺口的后续帧也能触发补帧。持续缺帧时可依据实测响应时间提前请求关键帧。实验功能。 |
@@ -154,189 +125,52 @@ ADMIN_PORT=18080 WEB_PORT=8090 QUIC_PORT=4433 ./examples/04_browser_meeting_demo
 
 ---
 
-## 4. TLS 与证书部署方案
+## 4. 传输和凭据边界
 
-### 4.1 `lunacast` 原生 WSS TLS（生产推荐）
+虚拟机上由 Nginx 终止 HTTPS，SFU 浏览器端口绑定到 `127.0.0.1:8443`，浏览器路由仅限 `/ws` 和 `/certificate.sha256`。禁止将 `--admin-http` 用作通用上游。WebTransport 使用独立证书，摘要从同一个可信来源获取。签票服务、来源白名单、受众、Nginx 主机名和 CSP 需要匹配。直接对外监听 WSS 必须配置 TLS 和明确的 HTTPS 来源策略。
 
-为 `lunacast` 同时传入 `--ws-listen`、`--tls-cert-file` 和 `--tls-key-file`，即可在独立端口原生终止 TLS：
+SFU 用 `--auth-issuer` 和 `--auth-audience` 固定签发者与受众。手动签票时对应 `--issuer` 和 `--audience`，默认值为 `lunacast` 和 `lunacast-moq`。同时提供 `nbf` 和 `exp`，时间窗口最长 43,200 秒。HS256 密钥至少使用 32 字节随机数据。推荐每个部署独立使用一对 Ed25519 密钥。
 
-```bash
-lunacast \
-  --role=standalone \
-  --workers=4 \
-  --dispatch=pure \
-  --high-throughput \
-  --listen=0.0.0.0:4433 \
-  --ws-listen=0.0.0.0:8443 \
-  --tls-cert-file=/var/run/lunacast/tls/tls.crt \
-  --tls-key-file=/var/run/lunacast/tls/tls.key \
-  --admin-http=127.0.0.1:8080 \
-  --allowed-origins=https://meet.example.com \
-  --auto-room-catalog=true \
-  --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret \
-  --cert-seed-file=/var/run/lunacast/secrets/cert-seed \
-  --admin-token-file=/var/run/lunacast/secrets/admin-token \
-  --auth-jwt-secret-file=/var/run/lunacast/secrets/auth-jwt-secret
+## 5. 生产部署
+
+按照 [systemd 安装、安全邀请与恢复手册](../deploy/meeting/README.zh-CN.md) 操作。生产签票入口只允许同源 HTTPS JSON POST 提交 `room`、`uid` 和 `accessCode`。速率、角色、命名空间、加密策略和有效期由签票服务决定。会议链接不接收凭据。组织者通过 SSH 管理成员。
+
+| 配置 | 模板示例 | 范围 |
+| --- | --- | --- |
+| JWT | 600 秒，下行媒体上限 4 Mbit/s | 单房单成员，重新验证后续签 |
+| 入口 | 12 Mbit/s，可突发 1 秒 | 每连接的 QUIC 和 QMUX 应用层字节数 |
+| 发布 | 每秒 120 个对象 | 每轨道 |
+| 准入 | 32 房，每房 32 个连接，最多 256 个客户端 | 单 worker，包含旁听者。资源有限的虚拟机应调低。 |
+| 撤销 | 预先初始化 `--revocation-file`，含校验和，上限 64 MiB | 持久存储并监控增长 |
+
+### 其他部署与集成
+
+- 使用 Docker 时请构建当前源码，为 UID 10001 挂载必要的凭据和私有持久状态，通过经核对的网络路径开放 UDP 4433。容器镜像提供 SFU，可信门户需单独部署。
+- [可选编排模板](../deploy/README.md) 需要预先准备持久状态和密钥。应部署测试过的相同构建，旧镜像可能无法识别新的安全参数。
+- 远程 Redis 使用 `rediss://`，etcd 使用 HTTPS。配置远端目录的 SFU 在放行客户端前读取目录。扫描不完整或目录故障会暂停该 worker 的新授权。集群异步传播，本机踢人成功不能证明所有远端均已断开。保密会议使用集群前必须逐节点确认。
+- 不需要 Webhook 和智能体时保持关闭。启用时使用 HTTPS 及至少 32 字节独立高熵签名密钥，接收方校验签名并去重。访问控制依赖持久化的成员和撤销记录。
+- 录制器、AI 智能体或 RTMP 来源需要单独授权，明确密钥分发和留存策略。由旧秘密派生的棘轮无法排除曾持有旧秘密的成员。
+
+### 本地回归测试
+
+```sh
+moon build --target native --release cmd/lunacast
+./scripts/build_web_wasm.sh
+moon test --target native server cluster
+node scripts/test_sframe_webcrypto.mjs
+node --test scripts/test_meeting_security.mjs
+python3 scripts/test_meeting_issuer.py -v
+python3 scripts/e2e_chrome_invites.py
+python3 scripts/e2e_chrome_invites.py --realtime-renewal
 ```
 
-**管理面物理隔离与安全默认策略**：
-- **默认 Fail-Closed 与关闭调试 HTTP**：服务端默认要求提供有效 JWT 验签密钥（`--auth-jwt-secret-file` / `LUNACAST_AUTH_JWT_SECRET` / `LUNACAST_AUTH_JWT_ED25519_PUB`），未配置时拒绝启动（仅本地开发可显式传 `--allow-unauthenticated=true`）；`--enable-debug-http` 默认为 `false`（关闭 `/announced` 与 `/fetch/*`）。
-- 对外 `--ws-listen`（`8443/tcp`）**仅开放** `GET /ws`（RFC 6455 `QMUX-v1`）与公开只读 `GET/HEAD/OPTIONS /certificate.sha256`（含 CORS 响应头）。
-- `/metrics`、`/drain`、`/rooms/*`、`/healthz`、`/readyz`、`/livez` 在 `--ws-listen` 上统一返回 **`404`**，严格隔离在回环 `--admin-http`（`127.0.0.1:8080`）。
-
-### 4.2 外部 Let's Encrypt 证书与热重载（开发门户）
-
-在局域网或公网使用 Let's Encrypt 域名证书（`dns-01` 解析至局域网 IP）或短期公网 IP 证书运行 `04_browser_meeting_demo.sh`（磁盘证书更新时按 `mtime` 自动热重载，无需重启进程）：
-
-```bash
-PUBLIC_HOST=meet.lan.example.com \
-TLS_CERT=/etc/letsencrypt/live/meet.lan.example.com/fullchain.pem \
-TLS_KEY=/etc/letsencrypt/live/meet.lan.example.com/privkey.pem \
-./examples/04_browser_meeting_demo.sh
-```
-
----
-
-## 5. 生产环境部署指南
-
-### 5.1 端口矩阵
-
-| 端口 | 协议 | 参数 | 暴露范围 | 用途 |
-| :--- | :--- | :--- | :--- | :--- |
-| `4433`（或 `443`） | UDP | `--listen` | 公网 / 局域网 | QUIC `moqt-23` + WebTransport HTTP/3（`h3`） |
-| `8443`（或 `443`） | TCP | `--ws-listen` | 公网 / 局域网 | 原生 TLS WSS `QMUX-v1`（`/ws`）+ 只读 `/certificate.sha256` |
-| `8080` | TCP | `--admin-http` | 仅回环 / 内网 | `/healthz`、`/readyz`、`/livez`、`/metrics`、`POST /drain`、`/rooms/*` |
-| `4434` | UDP | `--mesh-listen` | 集群内网 | 节点间 L3 Raw QUIC mTLS 1.3 级联 |
-| `7946` | UDP | `--gossip-listen` | 集群内网 | 可选鉴权 UDP Gossip（`--cluster=gossip`） |
-
-### 5.2 Docker 多阶段构建与运行
-
-仓库自带生产多阶段 [`Dockerfile`](../Dockerfile)（非 root `10001:10001` 运行，配合 `.dockerignore` 剔除构建产物）：
-
-```bash
-# 构建生产镜像
-docker build -t lunacast:latest -f Dockerfile .
-
-# 在宿主机准备密钥与 TLS 证书（建议权限 0440，属主 10001:10001）
-mkdir -p /srv/lunacast/secrets /srv/lunacast/tls
-openssl rand -hex 32 > /srv/lunacast/secrets/cluster-secret
-openssl rand -hex 32 > /srv/lunacast/secrets/cert-seed
-openssl rand -hex 16 > /srv/lunacast/secrets/admin-token
-openssl rand -hex 24 > /srv/lunacast/secrets/auth-jwt-secret
-# 将正式证书放到 /srv/lunacast/tls/tls.crt 与 tls.key
-
-# 使用 host 网络启动（避免 Docker 用户态 NAT 带来的 UDP 转发损耗）
-docker run -d --name lunacast --restart unless-stopped \
-  --network host \
-  --read-only \
-  -v /srv/lunacast/secrets:/var/run/lunacast/secrets:ro \
-  -v /srv/lunacast/tls:/var/run/lunacast/tls:ro \
-  -e LUNACAST_AUTH_REQUIRED_ROOT=room \
-  -e LUNACAST_AUTH_JWT_SECRET="$(cat /srv/lunacast/secrets/auth-jwt-secret)" \
-  lunacast:latest \
-    --role=standalone \
-    --workers=4 \
-    --dispatch=pure \
-    --high-throughput \
-    --listen=0.0.0.0:4433 \
-    --ws-listen=0.0.0.0:8443 \
-    --tls-cert-file=/var/run/lunacast/tls/tls.crt \
-    --tls-key-file=/var/run/lunacast/tls/tls.key \
-    --admin-http=127.0.0.1:8080 \
-    --allowed-origins=https://meet.example.com \
-    --auto-room-catalog=true \
-    --drain-grace-ms=30000 \
-    --cluster-secret-file=/var/run/lunacast/secrets/cluster-secret \
-    --cert-seed-file=/var/run/lunacast/secrets/cert-seed \
-    --admin-token-file=/var/run/lunacast/secrets/admin-token
-```
-
-### 5.3 Kubernetes 部署
-
-生产清单位于 [`deploy/k8s/`](../deploy/k8s/)，严格遵循 LunaCast 实时媒体部署红线：
-- `hostNetwork: true` + `dnsPolicy: ClusterFirstWithHostNet`（绕过 `iptables`/`IPVS` conntrack 瓶颈；`Namespace` 配置 `pod-security.kubernetes.io/enforce: privileged` + `warn: baseline`）。
-- 仅配置 `requests.cpu`，**严禁设置 `limits.cpu`**（避免 Linux CFS 配额节流引发实时媒体发包抖动）。
-- 严禁命令行明文密钥（全部通过 Kubernetes `Secret` 文件挂载或环境变量注入）。
-- 优雅无损排空：`preStop` + `--drain-grace-ms=30000` + `terminationGracePeriodSeconds: 90`。
-
-部署步骤：
-
-```bash
-# 1. 部署前校验清单与服务端 CLI/环境变量契约一致性
-python3 scripts/check_deploy_manifests.py
-
-# 2. 创建命名空间、密钥与 TLS Secret（替换为真实随机密钥与证书）
-kubectl apply -f deploy/k8s/namespace.yaml
-kubectl -n lunacast create secret generic lunacast-secrets \
-  --from-literal=cluster-secret="$(openssl rand -hex 32)" \
-  --from-literal=cert-seed="$(openssl rand -hex 32)" \
-  --from-literal=admin-token="$(openssl rand -hex 16)" \
-  --from-literal=auth-jwt-secret="$(openssl rand -hex 24)"
-kubectl -n lunacast create secret tls lunacast-tls \
-  --cert=/path/to/fullchain.pem \
-  --key=/path/to/privkey.pem
-
-# 3. 按实际域名修改 deploy/k8s/configmap.yaml（LUNACAST_ALLOWED_ORIGINS、LUNACAST_PUBLIC_URI 等），
-#    若使用自建镜像仓库，同步替换 daemonset.yaml（或 statefulset.yaml）中的 image 字段。
-#    daemonset.yaml / statefulset.yaml 默认将 `--ws-listen=127.0.0.1:8443` 绑定到回环地址。
-#    由同机 sidecar 或反向代理终止 TLS，避免公网暴露明文 WS。
-#    如需在 8443 对外原生终止 WSS/HTTPS，请改为 `--ws-listen=0.0.0.0:8443`，将 `lunacast-tls` 挂载至 `/var/run/lunacast/tls`，
-#    并添加 `--tls-cert-file=/var/run/lunacast/tls/tls.crt` 与 `--tls-key-file=/var/run/lunacast/tls/tls.key`。
-#    因服务端默认启用 fail-closed 鉴权，请务必在 `lunacast-secrets` 中配置有效的 `auth-jwt-secret`（或 Ed25519 公钥）。
-kubectl apply -k deploy/k8s/
-
-# 4. 验证 Pod 就绪状态与（启用原生 TLS 后）WSS 管理面隔离
-kubectl -n lunacast get pods -o wide
-curl -sS https://<NODE-IP>:8443/certificate.sha256
-# 对外 WSS 端口访问 /metrics 必须返回 404：
-curl -sS -o /dev/null -w "%{http_code}\n" https://<NODE-IP>:8443/metrics
-```
-
-### 5.4 Linux 裸机 / 虚拟机（`systemd`）
-
-模板位于 [`deploy/systemd/`](../deploy/systemd/)：
-
-```bash
-# 1. 应用内核 UDP 缓冲区调优
-sudo cp deploy/systemd/99-lunacast-udp.conf /etc/sysctl.d/
-sudo sysctl --system
-
-# 2. 创建系统用户并安装二进制、环境变量文件与 systemd 服务单元
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin lunacast
-sudo install -m 0755 _build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe /usr/local/bin/lunacast
-sudo install -d -m 0750 -o root -g lunacast /etc/lunacast /etc/lunacast/secrets
-sudo cp deploy/systemd/lunacast.env.example /etc/lunacast/lunacast.env
-sudo chmod 0600 /etc/lunacast/lunacast.env   # 填入 LUNACAST_* 密钥路径/变量
-sudo cp deploy/systemd/lunacast.service /etc/systemd/system/
-# 按实际拓扑调整 /etc/systemd/system/lunacast.service 中的 ExecStart：
-#   - 单机设为 --cluster=standalone，多机填写真实 https:// --cluster-endpoints（etcd）
-#   - 模板已默认开启 `--auto-room-catalog=true` 与 `--enable-debug-http=false`，请按需配置 `--allowed-origins=https://meet.example.com`
-#   - 请确保在 /etc/lunacast/lunacast.env 中配置有效 JWT 验签密钥（默认 fail-closed，未配置且未传 --allow-unauthenticated=true 将拒绝启动）
-#   - 如需原生 WSS 降级，追加 --ws-listen=0.0.0.0:8443 --tls-cert-file=... --tls-key-file=...
-sudo systemctl daemon-reload
-sudo systemctl enable --now lunacast
-```
-
-### 5.5 生产前后端分离接入（替代 `meeting_dev_server.py`）
-
-`examples/meeting_dev_server.py` 仅用于本机与局域网开发联调。上线生产时：
-1. 运行 `./scripts/build_web_wasm.sh`，将构建后的完整 `web/` 目录部署到 CDN 或 Nginx/Caddy HTTPS 站点（如 `https://meet.example.com`）。保留所有 `.html`、`.js` 和 `.wasm` 文件的相对路径，包括动态导入的模块和音频工作线程脚本。将 `.wasm` 的 MIME 类型设置为 `application/wasm`。
-2. 将该前端源加入 `lunacast` 的 `--allowed-origins`。
-3. 在业务后端实现 `POST /api/token`，完成用户鉴权后签发作用域限定在房间内的 HS256 或 EdDSA JWT（格式与 `lunacast token --sub=<uid> --room=<room> --sources=camera,microphone,screen --ttl-sec=3600` 一致）。
-4. `/api/config` 直接下发 `wtUrl: "https://media.example.com:4433/moq"` 与 `adminUrl: "https://media.example.com:8443"`（指向 `lunacast` 原生 `--ws-listen` TLS 端口）。
-
-### 5.6 v0.2 企业级扩展能力（Helm、合规录制、OBS RTMP 推流、AI Agent 与自动 E2EE 轮换）
-
-- **Helm 与全链路可观测**：使用标准 Chart [`deploy/helm/lunacast/`](../deploy/helm/lunacast/) 一键部署（通过 `helm lint`/`helm template` 校验，支持 `DaemonSet`/`StatefulSet`、`--server-mode=sfu|relay`、三级 `--cascade-reannounce` 及可选 `recorder`/`rtmpIngest`），导入 [`deploy/grafana/lunacast-overview.json`](../deploy/grafana/lunacast-overview.json)（覆盖 26 组 Prometheus 指标）并启用 [`deploy/k8s/monitoring/`](../deploy/k8s/monitoring/) 告警规则。
-- **合规录制与 DVR 点播回放**：签发录制器票据（`lunacast token --room=<id> --sub=rec1 --hidden=true --recorder=true --can-publish=false`）并运行 `lunacast-recorder record --room <id> --format both`（输出 `0600` `.moqa` + CMAF fMP4 + 可选 S3 SigV4 分片上传）。`web/meeting.html` 所有参会者自动收到房间 MSF Catalog 标记 `com.lunacast.recording.active.v1` 并点亮 **`● REC`** 指示徽章。`cmaf_outputs` 按轨道报告片段数和解密失败次数。请求录制的媒体轨道缺少 CMAF 片段时，录制器以非零状态退出。使用 `lunacast-recorder replay` 回放并配合 `lunacast-cli fetch --from-ms <pts_ms>` 定位。混合归档会从 `.moqa` 记录重建各轨时间线。CLI 通过目录中的 `depends` 字段选择对应时间线，也可以用 `--timeline-track` 手动指定。
-- 使用 **OBS 直播推流**时，运行 `lunacast-rtmp-ingest --rtmp-listen=0.0.0.0:1935 --tls-cert-file=... --tls-key-file=... --relay-addr=...`，打开 `web/watch.html` 播放 OBS 经 RTMP/RTMPS 推送的 H.264/H.265 视频和 AAC-LC（`mp4a.40.2`）或 Opus 音频，无需转码。
-- **实时 AI 语音 Agent 与自动 E2EE 纪元轮换**：配置 `--agent-dispatch-webhook=<https-url>` 实现首人入会自动调度与 `RESET_STREAM(CANCELLED=0x0)` 语音打断（见 `examples/05_ai_voice_agent_demo.sh`）；签发管理员票据（`lunacast token --room=<id> --sub=mod --admin=true`）向 `e2ee-ctrl` 发布 `lunacast.e2ee.epoch.v1` 事件驱动全员自动有界轮换（`cur < next <= cur + 64`）及可插拔 KMS/MLS PCS 密钥注入，踢人 Webhook 自动携带 `"recommended_e2ee_rotation": true`。
+最后一条命令等待两个客户端的实际续签定时器触发。短测试直接调用同一回调。两种测试都无需公网站点。
 
 ---
 
 ## 6. 监控指标与常见问题排查
 
-### Prometheus 关键指标（`http://127.0.0.1:8080/metrics`，需携带 `Authorization: Bearer <admin-token>`）
+### Prometheus 通过独立只读凭据访问 `http://127.0.0.1:8080/metrics`
 
 | 指标名 | 正常预期 |
 | :--- | :--- |
@@ -352,13 +186,9 @@ sudo systemctl enable --now lunacast
 
 ### 常见问题排查
 
-- **报错 `Failed to join meeting: invalid or missing meeting access code`（`401`）**：门户启用了签票口令保护，不能留空或随意填写。请查看门户启动日志输出的 `auto-generated Meeting Access Code: <口令>`（或部署时配置的 `LUNACAST_MEETING_ACCESS_CODE` / `--access-code`），填入页面的 **`Server Access Code`** 输入框。
-- **报错 `participant uid '...' is already claimed by another active session`（`409`）**：门户的 `ParticipantIdentityLedger` 已将该房间内的这个 `UID` 绑定给另一个浏览器窗口/设备以防止身份冒充；在新标签页、无痕窗口或另一台设备入会时请填写不同的 `UID`（例如 `alice`、`bob`）。
-- **开启 E2EE 后已进房但看不到对方画面 / 听不到声音**：请核对同房间所有参会者填写的 **`E2EE Media Key`** 是否完全一致（对比页面顶栏显示的 `E2EE: SFrame` 密钥指纹，一致才会解密；只要有一方漏填或填错就会被 RFC 9605 SFrame AEAD 认证直接拦截丢弃）。
-- **端口 `8080` 被占用**：启动时改用 `ADMIN_PORT=18080 ./examples/04_browser_meeting_demo.sh`。
-- **局域网打开后无法调用摄像头 / 麦克风 / WebCodecs**：误用了明文 `http://`，请改用 `https://<LAN-IP>:8090/meeting.html` 并在浏览器中放行一次自签名证书。
-- **手机打不开局域网链接**：确认电脑与手机在同一 Wi-Fi（开启 AP 隔离的访客 Wi-Fi 会拦截设备间通信），并确认宿主机防火墙已放行 `8090/tcp`、`4433/udp`（生产原生 WSS 模式需放行 `8443/tcp`）。
-- **iOS Safari 加入后没有声音**：iOS 策略要求用户点击手势才能恢复 `AudioContext`，点击 **Join Meeting** 或入房后轻点一次 **Speaker** 按钮即可出声。
-- **自动降级到了 WS `QMUX-v1`**：
-  - **iOS / iPadOS Safari**：Safari 本身不支持 WebTransport，会自动回落到 `WSS QMUX-v1`（属正常预期；也可在链接中附加 `&mode=ws` 跳过 3.5 秒 WebTransport 探测直接秒连）。
-  - **Android Chrome / 局域网其他 PC Chrome**：如果手机端或局域网设备未能连上 WebTransport 而回落到了 `WS QMUX-v1`，请依次排查：（1）macOS / Linux 宿主机防火墙是否拦截了局域网入站的 QUIC UDP 端口（默认 `4433/udp`，或自定义 `QUIC_PORT` 如 `14433/udp`）；（2）当前 Wi-Fi 路由器是否开启了 AP 隔离 / 客户端隔离；（3）确认 `/api/config` 下发的 `wtUrl`（`--wt-url`）指向宿主机真实局域网 IP，而非仅本机可见的容器/虚拟机私有网段 IP；（4）企业网络封禁 UDP 或 WebTransport 证书指纹校验未通过时，检查 `/certificate.sha256` 是否返回 `200` 及 64 位十六进制指纹。
+- **签票返回 403**。核对 HTTPS 来源、邀请码、UID 和房间。用 `sudo lunacast-meeting status ROOM` 查询关闭或撤销状态。密钥遗失时新建房间。
+- **503 或就绪检查失败**。核对私有数据库、撤销日志、签名程序自检、目录健康及权限。切勿重置状态或关闭鉴权来恢复服务。
+- **踢人待确认**。恢复服务后执行 `sudo lunacast-meeting sync`。确认前旧票可能仍然有效，应暂停分享敏感内容。
+- **摄像头或麦克风不可用**。检查发言者角色、浏览器权限和证书信任。移动端必要时点击音频控件恢复播放。
+- **WebTransport 回退**。检查 UDP 4433、精确来源和同源证书摘要接口。允许 WebSocket 升级的网络仍可通过 HTTPS 使用 WSS。
+- **本地开发**。局域网需要 HTTPS 和开发访问码。重复使用已占用 UID 可能返回 409，各设备使用不同 UID。

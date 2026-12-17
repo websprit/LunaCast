@@ -65,6 +65,11 @@ pub async fn WorkerRuntime::run(
     None => build_directory(self.cfg)
   }
   defer (if gossip_opt is Some(g) { g.close() })
+  let clock = @driver.MonotonicClock::start()
+  self.restore_security_state(
+    dir,
+    (clock.now_us() / 1000L).reinterpret_as_uint64(),
+  )
 
   let proxy_auth_key = effective_proxy_auth_key(self.cfg)
   let proxy_ret_opt : @socket.Addr? = if self.cfg.proxy_return_udp.is_empty() {
@@ -92,6 +97,7 @@ pub async fn WorkerRuntime::run(
     (!self.cfg.ebpf_sock_name.is_empty() || single_ebpf_opt is Some(_))
   let quic_cfg : @driver.QuicServerConfig = {
     ..base_qcfg,
+    max_connections: self.cfg.public_connection_limit(),
     alpn: ["moqt-23", "h3"],
     reuse_port_lb: use_ebpf_reuseport,
     initial_max_data_bytes: if base_qcfg.initial_max_data_bytes < 4_194_304UL {
@@ -174,7 +180,7 @@ pub async fn WorkerRuntime::run(
 
   let ctx : WorkerRunCtx = {
     dir,
-    clock: @driver.MonotonicClock::start(),
+    clock,
     pending_ns_announces: @async.Queue(kind=Blocking(internal_queue_cap)),
     pending_ns_withdraws: @async.Queue(kind=Blocking(internal_queue_cap)),
     bound_quic_addr: None,
@@ -312,7 +318,7 @@ pub async fn WorkerRuntime::run(
                 conn.send_response(405, "Method Not Allowed")
               }
               conn.end_response()
-            } else if clean == "/ws" || clean == "/" {
+            } else if req.path == "/ws" {
               handle_ws_upgrade_checked(self, ctx, req, body_reader, conn)
             } else {
               drain_bounded_body(body_reader)
@@ -460,6 +466,7 @@ pub async fn WorkerRuntime::run(
             s.close(0UL, b"", now_us, application=true)
           }
           if self.conns.get(cid) is Some(pc) {
+            self.admission.release(pc.peer_id)
             self.peer_to_cid.remove(pc.peer_id)
             self.cleanup_dead_peer(ctx, pc, now_us)
           }
@@ -505,7 +512,7 @@ pub async fn WorkerRuntime::run(
             if !sess.is_active() {
               return
             }
-            if self.draining {
+            if self.draining || self.at_client_limit() {
               sess.close(
                 @wire.err_goaway_timeout,
                 b"",
@@ -530,6 +537,8 @@ pub async fn WorkerRuntime::run(
               pid,
               ws_peers=self.ws_peers,
               is_mesh=false,
+              admission=self.admission,
+              ingress=IngressBudget::new(self.cfg.public_ingress_bps()),
               auth=self.auth,
               allowed_origins=self.cfg.allowed_origins,
               require_origin=self.cfg.require_origin,
@@ -600,7 +609,7 @@ pub async fn WorkerRuntime::run(
           on_ws_pull_err=(peer, sid, code, reason, details) => {
             self.deliver_pull_err_any(peer, sid, code, reason, details)
           },
-          track_rate_limiter=if self.cfg.max_publish_ops_per_track > 0 {
+          track_rate_limiter=if self.track_rate_limiter.max_ops_per_sec > 0 {
             Some(self.track_rate_limiter)
           } else {
             None

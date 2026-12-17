@@ -75,7 +75,10 @@ def pick_wildcard_free_ports() -> tuple[int, int, int]:
 class HttpsAwareCdpSession:
     """CDP `--remote-debugging-pipe` session allowing self-signed HTTPS & multi-origin QUIC."""
 
-    def __init__(self, chrome_bin: str, quic_origins: list[str], netlog: Path | None = None) -> None:
+    def __init__(self, chrome_bin: str, quic_origins: list[str], netlog: Path | None = None,
+                 *, trusted_https: bool = False) -> None:
+        if trusted_https and (netlog or quic_origins):
+            raise ValueError("Deployed calls use Chrome's default trust and transport settings")
         self.netlog = netlog
         self.profile_dir = tempfile.mkdtemp(prefix="lunacast_chrome_meet_")
         self.stderr_path = os.path.join(self.profile_dir, "chrome_stderr.log")
@@ -108,14 +111,15 @@ class HttpsAwareCdpSession:
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
             "--use-fake-device-for-media-stream",
-            "--disable-setuid-sandbox",
+            *(["--use-fake-ui-for-media-stream"] if trusted_https else []),
+            *([] if trusted_https else ["--disable-setuid-sandbox"]),
             "--password-store=basic",
             "--use-mock-keychain",
-            "--ignore-certificate-errors",
+            *([] if trusted_https else ["--ignore-certificate-errors"]),
             "--autoplay-policy=no-user-gesture-required",
-            "--no-sandbox",
+            *([] if trusted_https else ["--no-sandbox"]),
             f"--user-data-dir={self.profile_dir}",
-            f"--origin-to-force-quic-on={','.join(quic_origins)}",
+            *([f"--origin-to-force-quic-on={','.join(quic_origins)}"] if quic_origins else []),
             "--remote-debugging-pipe",
             "about:blank",
         ]
@@ -1632,7 +1636,10 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         check=True,
     )
     ed_pub_hex = pub_proc.stdout.strip()
-    access_code = secrets.token_hex(4)
+    access_code = secrets.token_hex(16)
+    revocations = tls_dir / "revocations.log"
+    revocations.write_bytes(b"lunacast-revocations-v1\n")
+    revocations.chmod(0o600)
     srv_env = os.environ.copy()
     srv_env.update(
         {
@@ -1654,6 +1661,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             "--workers=1",
             "--high-throughput",
             f"--listen=0.0.0.0:{quic_port}",
+            f"--revocation-file={revocations}",
             f"--admin-http=127.0.0.1:{admin_port}",
             f"--allowed-origins={','.join(allowed_origins)}",
             "--auto-room-catalog=true",
@@ -1674,6 +1682,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             [
                 sys.executable,
                 str(ROOT_DIR / "examples/meeting_dev_server.py"),
+                "--development-only",
                 "--host=127.0.0.1" if remote else "--host=0.0.0.0",
                 f"--port={web_port}",
                 f"--web-dir={ROOT_DIR / 'web'}",

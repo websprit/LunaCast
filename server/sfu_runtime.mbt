@@ -268,6 +268,15 @@ async fn WorkerRuntime::kick_and_disconnect_cluster_subject(
   self.broadcast_to_siblings(@cascade.loop_op_auth_revoke, buf.to_bytes()[:])
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   let mut dir_err : String? = None
+  if !self.cfg.revocation_file.is_empty() {
+    persist_revocation(
+      self.cfg.revocation_file,
+      revocation_key,
+      revoke_below_gen,
+    ) catch {
+      _ => dir_err = Some("failed to persist local revocation, retry required")
+    }
+  }
   ignore(
     dir.publish_revocation(
       {
@@ -495,6 +504,12 @@ async fn handle_room_admin_request(
   if segs.length() == 3 && segs[0] == "rooms" && segs[2] == "webhook" {
     let url = json_str_field(body_obj, "url")
     if !url.is_empty() {
+      if !rt.cfg.webhook_key_permitted(url) {
+        conn.send_response(403, "Forbidden", extra_headers=hdrs)
+        conn.write(json_err("configure a dedicated webhook signing key first"))
+        conn.end_response()
+        return
+      }
       match
         resolve_verified_webhook_target(url, rt.cfg.allow_private_webhooks) {
         Ok(_) => ()
@@ -611,16 +626,25 @@ async fn handle_room_admin_request(
     let room_id = segs[1]
     let uid = segs[3]
     let rev_key = encode_room_revocation_key(room_id, uid)
+    let requested = json_i64_field(body_obj, "revoke_below_gen")
+    if body_obj.contains("revoke_below_gen") &&
+      !(requested is Some(1L..<=9007199254740991L)) {
+      conn.send_response(400, "Bad Request", extra_headers=hdrs)
+      conn.write(json_err("invalid revocation generation"))
+      conn.end_response()
+      return
+    }
     let kick_tracks = rt.rooms.resolve_participant_tracks(room_id, uid, "")
     match rt.rooms.kick_participant(room_id, uid, now_ms) {
       Ok(k) => {
         rt.on_sfu_participant_removed(room_id, uid, kick_tracks, now_ms)
-        let dir_floor = ctx.dir.lookup_revocation(rev_key, now_ms~)
-        let eff_gen = if k.revoke_below_gen > dir_floor {
-          k.revoke_below_gen
-        } else {
-          dir_floor + 1L
-        }
+        let eff_gen = rt.kick_floor(
+          ctx.dir,
+          rev_key,
+          k.revoke_below_gen,
+          now_ms,
+          requested~,
+        )
         let (kicked_sessions, dir_err) = rt.kick_and_disconnect_cluster_subject(
           ctx.dir,
           rev_key,
@@ -699,17 +723,12 @@ async fn handle_room_admin_request(
           rt.cfg.cluster_kind != StandaloneDir ||
           rt.has_local_session_for_subject(rev_key) ||
           body_obj.contains("revoke_below_gen") {
-          let revoke_gen = json_i64_field(body_obj, "revoke_below_gen").unwrap_or_else(() => {
-              let next_g = rt.auth.next_room_revocation_gen(room_id, uid)
-              let live_g = rt.max_live_generation_for(rev_key) + 1L
-              let dir_g = ctx.dir.lookup_revocation(rev_key, now_ms~) + 1L
-              let m1 = if live_g > next_g { live_g } else { next_g }
-              if dir_g > m1 {
-                dir_g
-              } else {
-                m1
-              }
-            },
+          let revoke_gen = rt.kick_floor(
+            ctx.dir,
+            rev_key,
+            2L,
+            now_ms,
+            requested~,
           )
           let (kicked_sessions, dir_err) = rt.kick_and_disconnect_cluster_subject(
             ctx.dir,

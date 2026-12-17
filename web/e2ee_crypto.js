@@ -792,11 +792,12 @@ async function deriveEpochPrkKeyFromRawSecret(subtle, suite, rawSecret) {
 
 async function createEpochSlot(subtle, suite, epoch, prkKey) {
   const fpInfo = epoch === 0 ? LABEL_ROOM_FP : concatBytes(LABEL_ROOM_FP, u32be(epoch));
-  const fpBytes = await hkdfExpandFromPrkKey(subtle, prkKey, suite.nh, fpInfo, 4);
+  const fpBytes = await hkdfExpandFromPrkKey(subtle, prkKey, suite.nh, fpInfo, 32);
   return {
     epoch,
     prkKey,
-    fingerprintHex: toHex(fpBytes),
+    fingerprintHex: toHex(fpBytes.subarray(0, 4)),
+    fullFingerprintHex: toHex(fpBytes),
     // Map<publisherUid, Map<"kind#kid", { keyMat, salt, replay }>>
     publisherRecvBuckets: new Map(),
   };
@@ -834,7 +835,15 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
     return new Uint8Array(await hkdfExpandFromPrkKey(subtle, slot.prkKey, suite.nh, info, suite.nk));
   }
 
-  function installNextSlot(nextSlot, nowMs, graceMs) {
+  function installNextSlot(previous, nextSlot, nowMs, graceMs, expectedFingerprint = "") {
+    // Derivation yields to WebCrypto. Refuse to overwrite a newer manual or
+    // automatic rotation, even when both originally targeted the same epoch.
+    if (previous !== activeSlot) throw new Error("Concurrent SFrame rotation");
+    if (typeof expectedFingerprint !== "string" ||
+        (expectedFingerprint !== "" && !/^[0-9a-f]{8,64}$/.test(expectedFingerprint))) {
+      throw new TypeError("Invalid SFrame fingerprint");
+    }
+    if (expectedFingerprint && !nextSlot.fullFingerprintHex.startsWith(expectedFingerprint)) return null;
     const prior = activeSlot;
     activeSlot = nextSlot;
     if (!Number.isFinite(graceMs) || graceMs <= 0) {
@@ -1019,6 +1028,9 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
     get fingerprintHex() {
       return activeSlot.fingerprintHex;
     },
+    get fullFingerprintHex() {
+      return activeSlot.fullFingerprintHex;
+    },
     get hasPreviousEpoch() {
       return prevSlotEntry !== null;
     },
@@ -1026,7 +1038,8 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
     /**
      * Path A: One-way forward-secrecy epoch ratchet (`1 <= steps <= 64`).
      */
-    async rotateRatchet({ steps = 1, nowMs = Date.now(), graceMs = 10_000 } = {}) {
+    async rotateRatchet({ steps = 1, nowMs = Date.now(), graceMs = 10_000, expectedFingerprint } = {}) {
+      const previous = activeSlot;
       if (!Number.isInteger(steps) || steps < 1 || steps > MAX_RATCHET_STEPS) {
         throw new RangeError(`ratchet steps must be in 1..${MAX_RATCHET_STEPS}, got ${steps}`);
       }
@@ -1046,13 +1059,14 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
         curEpoch = nextEpoch;
       }
       const nextSlot = await createEpochSlot(subtle, suite, curEpoch, curPrkKey);
-      return installNextSlot(nextSlot, nowMs, graceMs);
+      return installNextSlot(previous, nextSlot, nowMs, graceMs, expectedFingerprint);
     },
 
     /**
      * Path B (Passphrase): Post-compromise rotation injecting a new passphrase at `epoch + 1`.
      */
-    async rotatePassphrase(newPassphrase, { nowMs = Date.now(), graceMs = 10_000 } = {}) {
+    async rotatePassphrase(newPassphrase, { nowMs = Date.now(), graceMs = 10_000, expectedFingerprint } = {}) {
+      const previous = activeSlot;
       const clean = typeof newPassphrase === "string" ? newPassphrase : "";
       if (!clean) {
         throw new TypeError("newPassphrase must be a non-empty string");
@@ -1063,14 +1077,15 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
       const nextEpoch = activeSlot.epoch + 1;
       const nextPrkKey = await deriveEpochPrkKeyFromPassphrase(subtle, suite, roomId, clean, nextEpoch);
       const nextSlot = await createEpochSlot(subtle, suite, nextEpoch, nextPrkKey);
-      return installNextSlot(nextSlot, nowMs, graceMs);
+      return installNextSlot(previous, nextSlot, nowMs, graceMs, expectedFingerprint);
     },
 
     /**
      * Path B (Raw Secret): Post-compromise rotation injecting a 32-byte external secret at
      * `epoch + 1` (or caller-specified bounded `targetEpoch` for external KMS/MLS alignment).
      */
-    async rotateRawSecret(rawSecret, { nowMs = Date.now(), graceMs = 10_000, targetEpoch = undefined } = {}) {
+    async rotateRawSecret(rawSecret, { nowMs = Date.now(), graceMs = 10_000, targetEpoch = undefined, expectedFingerprint } = {}) {
+      const previous = activeSlot;
       if (activeSlot.epoch === 0xffff_ffff) {
         throw new RangeError("SFrame epoch overflow");
       }
@@ -1085,7 +1100,7 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
       }
       const nextPrkKey = await deriveEpochPrkKeyFromRawSecret(subtle, suite, rawSecret);
       const nextSlot = await createEpochSlot(subtle, suite, nextEpoch, nextPrkKey);
-      return installNextSlot(nextSlot, nowMs, graceMs);
+      return installNextSlot(previous, nextSlot, nowMs, graceMs, expectedFingerprint);
     },
 
     dropPreviousEpoch() {
@@ -1127,6 +1142,7 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
       })();
 
       const encryptFrame = async function encryptFrame(plainBytes, groupId, objectId, isKeyframe) {
+        if (activeSlot !== boundSlot) throw new Error("SFrame sender epoch retired");
         if (exhausted) throw new Error("SFrame stream counter exhausted");
         const ctr = nextCtr;
         if (ctr === MAX_U64) exhausted = true;
@@ -1138,6 +1154,7 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
         const meta = buildFrameMetadata(roomId, publisherUid, kind, groupId, objectId, isKeyframe);
         const aad = concatBytes(header, meta);
         const ct = await aeadSealWithPrepared(subtle, suite, keyMat, nonce, aad, asUint8View(plainBytes));
+        if (activeSlot !== boundSlot) throw new Error("SFrame sender epoch retired");
         return concatBytes(header, ct);
       };
       encryptFrame.kid = kidBig;
@@ -1567,8 +1584,8 @@ export function validateE2eeEpochControlRecord(data) {
   if (!Number.isFinite(graceRaw) || graceRaw < 0 || graceRaw > 300_000) {
     throw new Error("e2ee-ctrl grace_ms must be in 0..300000");
   }
-  const fingerprint = typeof data.fingerprint === "string" ? data.fingerprint.trim().toLowerCase() : "";
-  if (fingerprint && !/^[0-9a-f]{8,64}$/.test(fingerprint)) {
+  const fingerprint = data.fingerprint === undefined ? "" : String(data.fingerprint).trim().toLowerCase();
+  if (data.fingerprint !== undefined && (typeof data.fingerprint !== "string" || !/^[0-9a-f]{8,64}$/.test(fingerprint))) {
     throw new Error("e2ee-ctrl fingerprint must be lowercase hex (8..64 chars)");
   }
   return {
@@ -1592,7 +1609,7 @@ export class E2eeEpochCoordinator {
     this._chain = Promise.resolve();
   }
 
-  handleControlRecord(rawData, { nowMs = Date.now() } = {}) {
+  async handleControlRecord(rawData, { nowMs = Date.now() } = {}) {
     const parsed = validateE2eeEpochControlRecord(rawData);
     const run = async () => {
       const curEpoch = Number(this.ctx.epoch);
@@ -1603,16 +1620,10 @@ export class E2eeEpochCoordinator {
       if (delta > this.maxJump) {
         return { applied: false, reason: "epoch_jump_exceeds_guard", curEpoch, targetEpoch: parsed.epoch };
       }
+      const options = {nowMs, graceMs: parsed.graceMs, expectedFingerprint: parsed.fingerprint};
+      let installed;
       if (parsed.keyDelivery === "ratchet") {
-        await this.ctx.rotateRatchet({ steps: delta, nowMs, graceMs: parsed.graceMs });
-        if (parsed.fingerprint && !this.ctx.fingerprintHex.startsWith(parsed.fingerprint)) {
-          return {
-            applied: true,
-            warning: "fingerprint_mismatch",
-            epoch: Number(this.ctx.epoch),
-            fingerprintHex: this.ctx.fingerprintHex,
-          };
-        }
+        installed = await this.ctx.rotateRatchet({...options, steps: delta});
       } else {
         if (typeof this.onExternalKeyRequest !== "function") {
           return { applied: false, reason: "missing_external_kms_provider", curEpoch, targetEpoch: parsed.epoch };
@@ -1622,19 +1633,11 @@ export class E2eeEpochCoordinator {
         if (bytes.byteLength !== 32) {
           throw new Error("External KMS/MLS provider must return exactly 32 bytes raw_secret");
         }
-        await this.ctx.rotateRawSecret(bytes, {
-          nowMs,
-          graceMs: parsed.graceMs,
-          targetEpoch: parsed.epoch,
-        });
-        if (parsed.fingerprint && !this.ctx.fingerprintHex.startsWith(parsed.fingerprint)) {
-          return {
-            applied: true,
-            warning: "fingerprint_mismatch",
-            epoch: Number(this.ctx.epoch),
-            fingerprintHex: this.ctx.fingerprintHex,
-          };
-        }
+        if (this.ctx.epoch !== curEpoch) throw new Error("Concurrent SFrame rotation");
+        installed = await this.ctx.rotateRawSecret(bytes, {...options, targetEpoch: parsed.epoch});
+      }
+      if (installed === null) {
+        return {applied: false, reason: "fingerprint_mismatch", curEpoch, targetEpoch: parsed.epoch};
       }
       const out = {
         applied: true,
@@ -1642,9 +1645,10 @@ export class E2eeEpochCoordinator {
         keyDelivery: parsed.keyDelivery,
         graceMs: parsed.graceMs,
         fingerprintHex: this.ctx.fingerprintHex,
+        fullFingerprintHex: this.ctx.fullFingerprintHex,
       };
       if (typeof this.onRotated === "function") {
-        try { this.onRotated(out); } catch {}
+        await this.onRotated(out);
       }
       return out;
     };

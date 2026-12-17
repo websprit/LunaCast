@@ -399,6 +399,10 @@ pub fn ClusterStateStore::merge_remote_policies(
   complete : Bool,
   now_ms : UInt64,
 ) -> Unit raise ClusterError {
+  if remote_revocations.length() > self.max_policies ||
+    remote_mutes.length() > self.max_policies {
+    raise WireMalformed("security policy snapshot exceeds directory capacity")
+  }
   if complete {
     let seen_rev : Map[String, Bool] = Map(
       [],

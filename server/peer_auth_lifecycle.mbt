@@ -77,6 +77,27 @@ fn bind_request_grant(
 }
 
 ///|
+fn ActivePeerConn::remove_req_stream(
+  self : ActivePeerConn,
+  stream_id : UInt64,
+) -> SubStreamKind? {
+  retire_request(self.req_streams, self.stream_grants, stream_id)
+}
+
+///|
+fn ActivePeerConn::find_req_stream(
+  self : ActivePeerConn,
+  stream_id : UInt64,
+) -> SubStreamKind? {
+  for entry in self.req_streams {
+    if entry.0 == stream_id {
+      return Some(entry.1)
+    }
+  }
+  None
+}
+
+///|
 fn retire_request(
   req_streams : Array[(UInt64, SubStreamKind)],
   stream_grants : Array[StreamAuthGrant],

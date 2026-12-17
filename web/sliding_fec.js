@@ -6,7 +6,7 @@ import {decodeSFrameHeader} from "./e2ee_crypto.js";
 import {REFERENCE_LIMIT_US} from "./video_reorder.js";
 
 export const SLIDE_KIND = "lc-slide-v1";
-export const SLIDE_TRACK = "events-" + SLIDE_KIND;
+export const SLIDE_TRACK = "events-" + SLIDE_KIND + "-sframe";
 const CAMERA = /^video-720p(-h265)?-sframe$/;
 const WIDTH = 4;
 const MAX_RECORD = 4096;

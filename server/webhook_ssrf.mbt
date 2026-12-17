@@ -27,7 +27,7 @@ fn parse_webhook_url(url : String) -> (Bool, String, Int32, String, String)? {
   let mut slash = rest.length()
   for i = 0; i < rest.length(); i = i + 1 {
     let c = rest.code_unit_at(i).to_int()
-    if c <= 0x20 || c >= 0x7F || c == 35 || c == 92 {
+    if c <= 0x20 || c >= 0x7F || c == 35 || c == 92 || c == 63 {
       // Reject control chars, spaces, `#fragment`, and backslashes.
       return None
     }
@@ -472,6 +472,9 @@ async fn resolve_verified_webhook_target(
     is Some((is_tls, host_only, port, host_hdr, path)) else {
     return Err("malformed webhook URL (expected http:// or https://)")
   }
+  if !is_tls && !(allow_private && is_loopback_destination(host_only)) {
+    return Err("webhooks require HTTPS outside explicit loopback tests")
+  }
   if !allow_private && is_forbidden_webhook_host_or_ip(host_only) {
     return Err("webhook host/IP is forbidden by SSRF protection policy")
   }
@@ -502,6 +505,9 @@ async fn resolve_verified_webhook_target(
   }
   guard chosen is Some(resolved_addr) else {
     return Err("failed resolving webhook target host")
+  }
+  if !is_tls && !is_loopback_bind_addr(resolved_addr.to_string()) {
+    return Err("plaintext webhook resolved outside loopback")
   }
   Ok((is_tls, resolved_addr, host_only, host_hdr, path))
 }

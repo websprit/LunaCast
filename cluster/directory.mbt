@@ -27,6 +27,7 @@ pub(open) trait ClusterDirectory {
     now_ms~ : UInt64,
   ) -> Bool
   async fn sync(Self, now_ms~ : UInt64) -> Array[ClusterDelta]
+  fn policy_snapshot_complete(Self) -> Bool = _
   fn healthy_nodes(Self, now_ms~ : UInt64) -> Array[NodeRecord]
   fn healthy_routes(Self, exclude_node~ : UInt16, now_ms~ : UInt64) -> Array[
     RouteOrigin,
@@ -56,6 +57,12 @@ pub(open) trait ClusterDirectory {
 }
 
 ///|
+/// Remote adapters explicitly attest that their last security scan completed.
+impl ClusterDirectory with fn policy_snapshot_complete(_self) {
+  false
+}
+
+///|
 /// Bounded local state mirror shared by all four `ClusterDirectory` adapters.
 /// Enforces `max_nodes` and `max_routes`, tracks monotonic revisions & per-node startup epochs
 /// (fencing zombie processes), and computes exact `ClusterDelta` diffs across snapshots or gossip.
@@ -73,6 +80,7 @@ pub struct ClusterStateStore {
   priv known_node_epochs : Map[UInt16, UInt64]
   priv pending_deltas : Array[ClusterDelta]
   priv mut deltas_dropped : UInt64
+  priv mut replay_policies : Bool
   priv mut next_local_rev : UInt64
 }
 
@@ -115,6 +123,7 @@ pub fn ClusterStateStore::new(
     known_node_epochs: Map([]),
     pending_deltas: [],
     deltas_dropped: 0UL,
+    replay_policies: false,
     next_local_rev: 1UL,
   }
 }
@@ -174,6 +183,9 @@ fn ClusterStateStore::push_delta(
 ) -> Unit {
   if self.pending_deltas.length() >= self.max_pending_deltas {
     self.deltas_dropped += 1UL
+    if d is (SubjectRevoked(_) | TrackMuteChanged(_)) {
+      self.replay_policies = true
+    }
     return
   }
   self.pending_deltas.push(d)
@@ -481,6 +493,17 @@ pub fn ClusterStateStore::take_deltas(
     out.push(self.pending_deltas[i])
   }
   self.pending_deltas.clear()
+  // Routes can fill the shared queue before the policy merge starts. Recover
+  // from the bounded policy mirror, independently of the route delta budget.
+  if self.replay_policies {
+    self.replay_policies = false
+    for rv in self.revocations {
+      out.push(SubjectRevoked(rv))
+    }
+    for mt in self.mutes {
+      out.push(TrackMuteChanged(mt))
+    }
+  }
   out
 }
 
