@@ -115,7 +115,7 @@ curl -fsS "https://$HOST/api/config"
 curl -fsS "https://$HOST/certificate.sha256"
 ```
 
-## 验收、恢复与升级
+## 部署验证、恢复与升级
 
 - 核对 `development=false` 和 `requiresAccessCode=true`。用两张临时邀请进行通话，结束后关闭测试会议。仅代理 `/api/config`、`/api/token`、`/certificate.sha256` 和 `/ws`。公网地址不能访问管理接口。只在本机用独立指标凭据读取 `/metrics`。凭据不要出现在命令行中，不要启用请求体日志。
 

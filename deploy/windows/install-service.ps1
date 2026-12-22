@@ -1,4 +1,4 @@
-# Post-MVP Extension Slot: Windows Server Service Registration Template for LunaCast
+# Experimental Windows Server service registration template for LunaCast
 # Verified primary production targets are Linux and macOS; adapt once MSVC native CI is enabled.
 #Requires -RunAsAdministrator
 
@@ -63,7 +63,7 @@ $argsList = @(
     "--admin-token-file=$adminTokenFile"
 ) -join " "
 
-Write-Host "Registering LunaCast Windows Service (Post-MVP pure-MoonBit mode)..."
+Write-Host "Registering the LunaCast Windows service with --dispatch=pure..."
 sc.exe create LunaCast binPath= "`"$BinaryPath`" $argsList" start= auto DisplayName= "LunaCast MOQT Relay & SFU"
 sc.exe description LunaCast "LunaCast MOQT draft-23 Relay & SFU (pure-MoonBit --dispatch=pure)"
 Write-Host "Service registered. Start via: Start-Service LunaCast"

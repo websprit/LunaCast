@@ -23,13 +23,13 @@
 
 | 适用场景 | 核心匹配点与工程优势 |
 | --- | --- |
-| **多人互动视频会议与协作** | 内置闭环多人会议室 MVP，支持 `altGroup` Simulcast 跨轨切层、LOC 主讲人提权、Dynacast、`1080p` 屏幕共享与 E2EE 零解密兼容路由。 |
-| **直播与连麦** | 赛事、电商、在线课堂与互动直播：1 推 N 零拷贝扇出、`TrackCache` 关键帧秒开与 L3 跨区域 mTLS 级联，用统一 MoQ 协议替代 RTMP/HLS + WebRTC 割裂链路。 |
+| **多人互动视频会议与协作** | 会议示例支持 `altGroup` Simulcast 跨轨切层、基于 LOC 的主讲人提权、Dynacast、`1080p` 屏幕共享和端到端加密媒体转发。 |
+| **直播与连麦** | 在公开课、电商直播和互动直播中，中继让多个订阅者共享同一份载荷，通过 `TrackCache` 为中途加入的观众提供缓存的关键帧，并通过 L3 mTLS 级联连接不同区域。 |
 | **云游戏与远程桌面** | 拥塞时中继可用 `RESET_STREAM` 跳至较新的关键帧，浏览器通过 WebTransport 和 WebCodecs 播放。 |
 | **机器人遥操作、无人机图传与车路协同** | 8 字节路由 CID 支持 4G/5G/Wi-Fi 频繁切换下的 QUIC 连接迁移不断流；单连接内复用多路摄像头视频轨与高优先级控制指令/遥测数据轨。 |
 | **实时多模态 AI 语音/视频代理（AI Agents）** | 端侧与云端多模态大模型间的低延迟双工 Opus 音频、视频帧与结构化事件流；支持随时打断时通过 `RESET_STREAM` 秒级截断旧 TTS 播报流，音频绝对优先。 |
 | **边缘安防监控与物联网视频回传** | 边缘网关通过 Dynacast 暂停无人订阅的上行流，通过 `FETCH` 支持短时回溯。 |
-| **高频实时数据分发与状态同步** | MOQT 原生支持命名空间树（`NamespaceTrie`）与通用二进制数据轨，除音视频外同样适用于实时行情/赛事遥测、多人白板协作与大规模低延迟发布/订阅。 |
+| **高频实时数据分发与状态同步** | MOQT 命名空间树（`NamespaceTrie`）与二进制数据轨可传递实时行情、设备遥测数据和多人白板的更新。 |
 
 ---
 
@@ -44,11 +44,17 @@ python3 scripts/check_package_boundaries.py
 
 在仓库根目录执行 MoonBit 命令，由 `moon.work` 选择修复版。该版本包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。其他工作区仅依赖已发布的模块时，不会继承此覆盖配置。
 
+### 在本机发布和订阅数据
+
+准备好 Bash、Python 3 和 `shasum` 后，在仓库根目录运行 [`./scripts/test_cli_e2e.sh`](./scripts/test_cli_e2e.sh)。脚本会启动本地中继，在 `cli/plain/test` 命名空间的 `data` 轨道上发送 3 个对象，并比较订阅端输出与原始输入的 SHA-256。脚本还会检查加密传输和缓存回取。全部通过时，最后一行显示 `ALL_CLI_E2E_PASSED`。
+
+### 选择 QUIC 引擎
+
 公网监听器支持 `--quic-engine=moonquic|msquic|quiche|picoquic`，默认内置 MoonQUIC。其余三种引擎需使用 [Linux 插件镜像](./docs/quic-engines.zh-CN.md)，设置 `--workers=1` 和 `--dispatch=pure`。重启后在就绪日志中核对 `quic_engine` 和 `quic_cc`。详见 [Kubernetes 和 Chrome 对比实测](./docs/performance.zh-CN.md#quic-engines)。
 
 MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubic。可为 `lunacast`、`lunacast-cli`、`lunacast-recorder` 或 `lunacast-rtmp-ingest` 分别指定 `--quic-cc=bbr`。服务端选项作用于公网监听器。原生客户端和内部 mTLS Mesh 使用 MoonQUIC，浏览器自行选择上行拥塞控制。`lunacast-cli probe --json` 中的 `quic_cc` 表示客户端配置。
 
-### 1. 一键运行端到端示例套件
+### 运行示例
 
 ```sh
 # 1) 单核鉴权 SFU + 内置 'lunacast token' 签发房间 JWT + MSF 目录拉取 + 单向闭麦/踢人验证
@@ -72,7 +78,7 @@ MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubi
 
 > 本机调试见[会议指南](./docs/meeting-guide.zh-CN.md)，邀请制会议见[虚拟机部署手册](./deploy/meeting/README.zh-CN.md)。请勿公开开发签票服务。
 
-### 2. 手动签发房间 JWT 并启动服务
+### 手动签发房间令牌并启动服务
 
 全仓严禁通过命令行明文参数传递密钥，所有密钥均通过环境变量或 `--*-file` 挂载文件注入：
 

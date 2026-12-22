@@ -10,7 +10,7 @@
 > 1. **协议标准**：锁定 IETF **`draft-ietf-moq-transport-23`** + **MSF Catalog** + **LOC（Low Overhead Container）**；
 > 2. **冷热路径物理分离**：控制面保持清晰抽象与强类型校验；媒体转发热路径**零动态 Trait 虚派发、零中间事件数组分配、原字节切片直通**，单对象转发压缩至 **$\le 4$ 次直接调用**；
 > 3. **极致内存预算**：单连接常驻内存目标 **`< 64 KiB`**，音频轨道 `0 B` 缓存，单连接队列硬顶 `128 KiB`，全 Worker 级全局内存硬水位防 OOM；
-> 4. **分布式与跨平台原生**：从首日面向 **多实体机、多 VM、Kubernetes** 设计，MVP 优先保障 **Linux / macOS** 原生构建（同时为 **Windows** 预留清晰跨平台扩展槽位），单二进制部署，消除多余进程与多余网络跳数。
+> 4. **原生部署**。LunaCast 以单个二进制文件交付，支持在物理服务器、虚拟机和 Kubernetes 中运行，主要面向 **Linux 和 macOS**。**Windows** 支持仍处于实验阶段。
 
 ---
 
@@ -211,7 +211,7 @@ flowchart TD
 
 ### 5.2 Linux / macOS 主力目标与 Windows 扩展槽位
 
-| 维度 | Linux（主力生产：实体机 / VM / K8s） | macOS（主力开发 / 边缘轻节点） | Windows（MVP 后扩展槽位） |
+| 维度 | Linux（主力生产：实体机 / VM / K8s） | macOS（主力开发 / 边缘轻节点） | Windows（实验性支持） |
 | --- | --- | --- | --- |
 | **构建链 / I/O 引擎** | `moonc native` + GCC/Clang / `epoll` | `moonc native` + Apple Clang / `kqueue` | `moonc native` + **MSVC** / `IOCP` |
 | **单端口多核 UDP 分流** | **双模式显式切换**：<br>1. `--dispatch=pure`（**纯 MoonBit 模式**，默认，零 C 依赖、无需特权，走纯 MoonBit `cid_router`，内置 4,096 槽 8 路 15s-TTL 握手亲和表与零分配 `sockaddr` 哈希）；<br>2. `--dispatch=ebpf`（已通过 `driver/ebpf_reuseport.c` 原始 `bpf()` 系统调用与抽象 Unix 套接字 `SCM_RIGHTS` 直接集成进 `cmd/lunacast` 主进程，零 `-lbpf` 动态库依赖实现 `SO_ATTACH_REUSEPORT_EBPF` 内核零跳直通；附加 `--ebpf-fallback=true` 可在无 `CAP_BPF` 环境自动回退 `pure`） | `--dispatch=pure`（纯 MoonBit 用户态前置 `cid_router`，同构 CID 解码） | `--dispatch=pure`（复用同一套纯 MoonBit `cid_router`） |
@@ -334,7 +334,7 @@ LunaCast/
 │   ├── grafana/                      # 开箱即用 Grafana Dashboard（lunacast-overview.json，覆盖 26 组 Prometheus 指标）
 │   ├── k8s/                          # hostNetwork + PDB + Graceful Drain 清单与 monitoring/{servicemonitor,prometheusrule}.yaml
 │   ├── systemd/                      # Linux 实体机 / VM 模板与内核 UDP 调优脚本
-│   └── windows/                      # MVP 后扩展槽位：Windows Server 服务模板
+│   └── windows/                      # 实验性的 Windows Server 服务模板
 ├── cid/                              # 已完成：私有两级 8B 路由 CID 编解码（32-bit Nonce、v1/v2 0-RTT、Native + Wasm）
 ├── webtransport_h3/                  # 已完成：L2b WebTransport over HTTP/3（draft-17 + 动态流控信用、Native + Wasm）
 ├── moqt/                             # 已完成：L3 draft-23 Sans-I/O 核（vi64、Range Filters 0x25-0x29、预 SETUP 缓冲、Native + Wasm）
@@ -377,7 +377,7 @@ LunaCast/
 │   ├── build_ffi.sh                  # 构建静态与动态 `liblunacast_core` 并执行 C ABI 冒烟测试
 │   ├── e2e_chrome_webtransport.py    # 零第三方依赖 CDP 管道无头 Chrome WebTransport + MOQT-23 E2E 驱动
 │   ├── e2e_chrome_meeting.py         # 局域网 HTTPS 多方 Chrome 会议 E2E（WT <-> WSS、屏幕共享、TLS 热重载）
-│   ├── interop_phase2_chrome.sh      # 可复现无头 Chrome WebTransport + MOQT-23 + DRAIN/GOAWAY 验收脚本
+│   ├── interop_phase2_chrome.sh      # 无头 Chrome 互通测试，覆盖 WebTransport、MOQT-23 和 DRAIN/GOAWAY
 │   ├── bench_phase2_udp.sh           # 可复现多轮 Phase 2 UDP 吞吐压测脚本
 │   ├── bench_phase4_relay.sh         # 可复现 Phase 4 1 推 100 延迟、OS RSS 与零泄漏长稳压测脚本
 │   ├── bench_phase5_cluster.sh       # 可复现 Phase 5 4-Worker 强杀 + 端口迁移 + 百连接真实 QUIC RSS 压测脚本
@@ -391,7 +391,7 @@ LunaCast/
 
 ## 9. 验证方法与性能门槛
 
-下表列出测试负载和验收条件。按环境和负载划分的实测数据见[性能报告](./performance.zh-CN.md)。
+下表列出各项测试负载及对应的检查项。按环境和负载划分的实测数据见[性能报告](./performance.zh-CN.md)。
 
 | 阶段 | 范围 | 验证方法 |
 | --- | --- | --- |

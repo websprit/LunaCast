@@ -66,7 +66,7 @@ python3 scripts/summarize_chrome_media.py --directions "$OUT/media.csv" > "$OUT/
 
 `--sample-seconds` defaults to 5 and must be at least 5. Sampling starts after both tabs decode audio and video. A 1 s tail lets publications from the live window finish. `--require-output` checks both directions for at least 25 audio queue admissions and 10 canvas draws per second on average, in both live and matched counts. A gap of at least 1 s fails, including at the sample edges. Audio queue entry and canvas drawing exclude device and display buffering.
 
-For setup problems, inspect `CHROME_NETEM_HANDSHAKE` before judging playback. With an explicit profile, `--handshake-batches N` adds N batches of four parallel openings after the call. `--handshake-mode sdk` uses the SDK. `direct` tries one native WebTransport opening per probe within 8 s. These probes stop before MOQT traffic.
+For setup problems, inspect `CHROME_NETEM_HANDSHAKE` before evaluating playback quality. With an explicit profile, `--handshake-batches N` adds N batches of four parallel openings after the call. `--handshake-mode sdk` uses the SDK. `direct` tries one native WebTransport opening per probe within 8 s. These probes stop before MOQT traffic.
 
 ### Read the traces together
 

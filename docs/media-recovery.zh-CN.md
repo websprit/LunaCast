@@ -66,7 +66,7 @@ python3 scripts/summarize_chrome_media.py --directions "$OUT/media.csv" > "$OUT/
 
 `--sample-seconds` 默认且最少为 5 秒。两个标签页均解码音视频后开始采样，额外保留 1 秒供窗口内发布的帧完成。`--require-output` 要求双向音频平均每秒至少入队 25 次、视频平均每秒至少绘制 10 次，实时回调数和匹配数都要达标。停顿达到 1 秒即失败，包括窗口首尾。音频入队和画布绘制不涵盖音频设备与显示器缓冲。
 
-若建连异常，先查看 `CHROME_NETEM_HANDSHAKE`，再评估播放。显式指定场景后，`--handshake-batches N` 可在通话后追加 N 批建连探测，每批并发 4 个。`--handshake-mode sdk` 使用 SDK，`direct` 每次探测只尝试一次原生 WebTransport 建连，限时 8 秒。探测不发送 MOQT 数据。
+若建连异常，先查看 `CHROME_NETEM_HANDSHAKE`，再评估播放质量。显式指定场景后，`--handshake-batches N` 可在通话后追加 N 批建连探测，每批并发 4 个。`--handshake-mode sdk` 使用 SDK，`direct` 每次探测只尝试一次原生 WebTransport 建连，限时 8 秒。探测不发送 MOQT 数据。
 
 ### 联合阅读三份追踪
 

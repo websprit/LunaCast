@@ -1,7 +1,7 @@
-# Windows Server Deployment Templates (`deploy/windows/` — Post-MVP Extension Slot)
+# Windows Server deployment templates
 
 > [!NOTE]
-> Per [`docs/architecture.md`](../../docs/architecture.md#platform-support), **Linux and macOS are the primary deployment targets**. Windows Server (`moonc native` + MSVC / IOCP) is preserved as a clean post-MVP extension slot.
+> [Linux and macOS](../../docs/architecture.md#platform-support) are the primary deployment targets. The Windows Server templates for MoonBit Native with MSVC and IOCP are experimental.
 
 ## Architectural Notes for Windows
 

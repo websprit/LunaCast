@@ -28,7 +28,7 @@ Production deployment templates enforcing the non-negotiable runtime rules from 
 - [`grafana/`](./grafana/) — Ready-to-import Grafana Dashboard (`lunacast-overview.json`) covering all 26 Prometheus metrics from `server/metrics.mbt` (node health, throughput & P50/P95/P99 latency histograms, PeerPacer drops & cache hit ratio, L2/L3 cascade traffic, route leases, directory write failures and SFU tick duration and overruns).
 - [`k8s/`](./k8s/) — Raw Kustomize manifests (`Namespace`, headless `Service`, `DaemonSet`, anti-affinity `StatefulSet`, `PodDisruptionBudget`, `ServiceAccount`, `ConfigMap`, `Secret` template, `kustomization.yaml`) plus [`k8s/monitoring/`](./k8s/monitoring/) (`ServiceMonitor` with Bearer Secret auth + `PrometheusRule` alerts).
 - [`systemd/`](./systemd/) — Bare-metal / VM systemd unit (`lunacast.service`), environment file template (`lunacast.env.example`), and Linux kernel UDP tuning (`99-lunacast-udp.conf`).
-- [`windows/`](./windows/) — Post-MVP extension slot for Windows Server (`--dispatch=pure`).
+- [`windows/`](./windows/) — Experimental Windows Server deployment templates (`--dispatch=pure`).
 
 ## Validation & Helm Usage
 

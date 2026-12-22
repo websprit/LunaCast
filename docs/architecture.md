@@ -10,7 +10,7 @@ English | [简体中文](./architecture.zh-CN.md)
 > 1. **Protocol Standards**: Align directly with IETF **`draft-ietf-moq-transport-23`** + **MSF Catalog** + **LOC (Low Overhead Container)**;
 > 2. **Physical Hot/Cold Path Separation**: Keep clean abstractions and strict validation on the control plane; enforce **zero dynamic trait dispatch, zero per-packet intermediate event array allocations, and raw byte-slice pass-through** on the media forwarding hot path, compressing per-object forwarding to **$\le 4$ direct calls**;
 > 3. **Strict Memory Budgets**: Target **`< 64 KiB` resident memory per active connection**, `0 B` cache for audio tracks, a hard `128 KiB` per-connection send queue ceiling, and a worker-wide global memory watermark to prevent OOM;
-> 4. **Distributed & Cross-Platform Native**: Design from day one for **bare-metal clusters, multi-VM deployments, and Kubernetes** targeting **Linux and macOS first** (with clean **Windows** seam slots reserved for post-MVP expansion), shipping as a single binary without redundant helper processes or extra network hops.
+> 4. **Native deployment**. LunaCast ships as a single binary for **Linux and macOS** on physical servers, virtual machines and Kubernetes. **Windows** support is experimental.
 
 ---
 
@@ -211,7 +211,7 @@ flowchart TD
 
 ### 5.2 Linux / macOS Primary Targets & Windows Extension Slot
 
-| Dimension | Linux (Primary Production: Bare Metal / VM / K8s) | macOS (Primary Dev / Edge Node) | Windows (Post-MVP Extension Slot) |
+| Dimension | Linux (Primary Production: Bare Metal / VM / K8s) | macOS (Primary Dev / Edge Node) | Windows (Experimental) |
 | --- | --- | --- | --- |
 | **Toolchain / I/O Engine** | `moonc native` + GCC/Clang / `epoll` | `moonc native` + Apple Clang / `kqueue` | `moonc native` + **MSVC** / `IOCP` |
 | **Single-Port Multi-Core UDP Dispatch** | **Explicit Dual Modes**:<br>1. `--dispatch=pure` (**Pure MoonBit mode**, default, zero C dependencies, unprivileged, uses pure MoonBit `cid_router` with 4,096-slot 8-way 15s-TTL Initial/0-RTT affinity + zero-alloc `sockaddr` hashing);<br>2. `--dispatch=ebpf` (zero-hop Linux kernel `SO_ATTACH_REUSEPORT_EBPF` steering wired directly into `cmd/lunacast` via `driver/ebpf_reuseport.c` raw `bpf()` syscall + abstract Unix `SCM_RIGHTS` socket registration, zero `-lbpf` runtime dependency; supports `--ebpf-fallback=true` to fall back to `pure` on unprivileged hosts) | `--dispatch=pure` (pure MoonBit user-space `cid_router` with isomorphic CID decoding) | `--dispatch=pure` (shares the exact same pure MoonBit `cid_router`) |
@@ -334,7 +334,7 @@ LunaCast/
 │   ├── grafana/                      # Ready-to-import Grafana Dashboard (lunacast-overview.json, 26 Prometheus metrics)
 │   ├── k8s/                          # hostNetwork + PDB + Graceful Drain manifests + monitoring/{servicemonitor,prometheusrule}.yaml
 │   ├── systemd/                      # Linux bare-metal / VM units and sysctl UDP tuning
-│   └── windows/                      # Post-MVP extension slot: Windows Server service templates
+│   └── windows/                      # Experimental Windows Server service templates
 ├── cid/                              # Done: Private two-level 8B routing CID codec (32-bit Nonce, v1/v2 0-RTT, Native + Wasm)
 ├── webtransport_h3/                  # Done: L2b WebTransport over HTTP/3 (draft-17 + dynamic flow-control credits, Native + Wasm)
 ├── moqt/                             # Done: L3 draft-23 Sans-I/O core (vi64, Range Filters 0x25-0x29, pre-SETUP buffer, Native + Wasm)
@@ -391,7 +391,7 @@ LunaCast/
 
 ## 9. Verification and performance limits
 
-The table lists test workloads and acceptance criteria. The [performance report](./performance.md) records results by environment and workload.
+The table lists test workloads and the checks for each one. The [performance report](./performance.md) records results by environment and workload.
 
 | Phase | Scope | How to verify |
 | --- | --- | --- |

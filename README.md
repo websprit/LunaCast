@@ -23,13 +23,13 @@ English | [简体中文](./README.zh-CN.md)
 
 | Use Case | Why LunaCast Fits |
 | --- | --- |
-| **Interactive Video Conferencing & Collaboration** | Built-in multi-party meeting MVP with `altGroup` Simulcast switching, LOC active-speaker boost, Dynacast, `1080p` screen share, and E2EE-compatible zero-decryption routing. |
-| **Live Streaming & Co-Hosting** | Sports, live commerce, online classrooms, and interactive broadcasts: 1-to-N zero-copy fan-out, `TrackCache` instant keyframe late-join, and L3 cross-region mTLS cascade under one MoQ protocol. |
+| **Interactive Video Conferencing & Collaboration** | The meeting example supports `altGroup` Simulcast switching, LOC active-speaker prioritization, Dynacast, `1080p` screen sharing and routing of end-to-end encrypted media. |
+| **Live Streaming & Co-Hosting** | For online classes, live commerce and interactive broadcasts, the relay shares each payload across subscribers, serves cached keyframes to late joiners via `TrackCache` and connects regions over an L3 mTLS cascade. |
 | **Cloud Gaming & Remote Desktop** | Under congestion the relay can use `RESET_STREAM` to skip to a recent keyframe. Browsers play media via WebTransport and WebCodecs. |
 | **Robotics Teleoperation, Drones & V2X** | 8-byte routing CID keeps QUIC sessions alive across 4G/5G/Wi-Fi handovers; multiplexes multiple camera feeds alongside high-priority control commands and telemetry over a single connection. |
 | **Real-Time Multimodal AI Agents** | Low-latency duplex Opus audio, video frames, and structured event tracks between clients and cloud AI models; instant barge-in cancellation via `RESET_STREAM` with strict audio priority. |
 | **Edge Surveillance & IoT Video Backhaul** | Dynacast pauses idle uplinks and `FETCH` supports short-window replay on edge gateways. |
-| **High-Frequency Real-Time Data & Telemetry Pub/Sub** | Native MOQT `NamespaceTrie` and generic binary data tracks power sub-second market/sports telemetry, collaborative whiteboards, and large-scale real-time state sync beyond audio/video. |
+| **High-Frequency Real-Time Data & Telemetry Pub/Sub** | MOQT namespaces (`NamespaceTrie`) and binary data tracks carry market updates, device telemetry and shared whiteboard changes. |
 
 ---
 
@@ -44,11 +44,17 @@ python3 scripts/check_package_boundaries.py
 
 Run MoonBit commands from the repository root so `moon.work` selects the fork. The fork includes the PTO and BBR fixes and keeps NewReno as the default. A dependency on the published module in a different workspace does not inherit this override.
 
+### Publish and subscribe locally
+
+Run [`./scripts/test_cli_e2e.sh`](./scripts/test_cli_e2e.sh) from the repository root with Bash, Python 3 and `shasum` available. The script starts a local relay, sends three objects on the `data` track in the `cli/plain/test` namespace and compares the subscriber’s output with the original input using SHA-256. It also checks encrypted delivery and cached retrieval. A successful run ends with `ALL_CLI_E2E_PASSED`.
+
+### Choose a QUIC engine
+
 The public listener accepts `--quic-engine=moonquic|msquic|quiche|picoquic`. MoonQUIC remains the built-in default. The other three require the [Linux plugin image](./docs/quic-engines.md), `--workers=1` and `--dispatch=pure`. Check `quic_engine` and `quic_cc` in the ready line after a restart. See the [Kubernetes and Chrome comparison](./docs/performance.md#quic-engines).
 
 MoonQUIC and picoquic default to NewReno. MsQuic and quiche default to Cubic. Select `--quic-cc=bbr` independently for `lunacast`, `lunacast-cli`, `lunacast-recorder` or `lunacast-rtmp-ingest`. The server setting applies to its public listener. Native clients and the internal mTLS mesh use MoonQUIC. Browser uplinks choose their own controller. The `quic_cc` value in `lunacast-cli probe --json` describes the client.
 
-### 1. Run Runnable End-to-End Examples
+### Run the examples
 
 ```sh
 # 1) Single-node authenticated SFU + built-in 'lunacast token' JWT minting + MSF Catalog + Mute/Kick
@@ -72,7 +78,7 @@ MoonQUIC and picoquic default to NewReno. MsQuic and quiche default to Cubic. Se
 
 > Use [the meeting guide](./docs/meeting-guide.md) for local testing and [the VM runbook](./deploy/meeting/README.md) for invitation-only meetings. Never expose the development issuer.
 
-### 2. Mint Room JWTs & Launch Manually
+### Issue room tokens and start the server manually
 
 Secrets are passed strictly via environment variables or `--*-file` mounts (plaintext secret CLI flags are forbidden):
 
