@@ -1,4 +1,4 @@
-# LunaCast High-Performance Distributed Architecture Blueprint (v0.2.0)
+# LunaCast High-Performance Distributed Architecture Blueprint (v0.2.1)
 
 English | [简体中文](./architecture.zh-CN.md)
 

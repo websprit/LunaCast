@@ -21,7 +21,7 @@ from lunacast import AgentSession, AsyncMoqtClient, CoreFfi, RESET_CANCELLED  # 
 class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
     def test_core_ffi_ctypes_primitives(self) -> None:
         ffi = CoreFfi()
-        self.assertEqual(ffi.version, "lunacast-core/0.2.0")
+        self.assertEqual(ffi.version, "lunacast-core/0.2.1")
 
         enc_v = ffi.encode_varint(15293)
         self.assertEqual(len(enc_v), 2)

@@ -4,7 +4,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a pure [MoonBit](https://www.moonbitlang.com/) **MoQ (Media over QUIC) Relay & SFU** engineered around a strict **Sans-I/O** core, targeting sub-second real-time media & data distribution — from multi-party conferencing and ultra-low-latency live streaming to cloud gaming, robotics teleoperation, and multimodal AI agents — across Native multi-process clusters and WebAssembly (`wasm-gc`) browser clients.
 
-> **Project Status: `v0.2.0` — Phases 0–7 & Evolution Stages 1–8 Complete**
+> **Project Status: `v0.2.1` — Phases 0–7 & Evolution Stages 1–8 Complete**
 >
 > All **30 packages** (11 cross-target Sans-I/O packages + 19 Native runtime, SDK, archive, RTMP, cluster & benchmark packages), cross-stack interop against `meetecho/imquic` and headless Google Chrome, MOQT `draft-23` Range Filters (`0x25–0x29`), live SFU controllers + single-track SVC (`LID+TID`), **RFC 9605 (`SFrame`) + RFC 10079 + `moq-secure-objects` + LOC `0x0A`** E2EE with `e2ee-ctrl` automatic PCS epoch coordination, pure sync C ABI (`ffi/`), Python `asyncio` & `@lunacast/client` TS SDKs (Barge-In `RESET_STREAM`), compliance recorder & CMAF/S3/DVR (`cmd/lunacast-recorder`), zero-transcode OBS RTMP/RTMPS ingest (`cmd/lunacast-rtmp-ingest` + `web/watch.html`), 3-tier `Edge->Mid->Origin` tree cascading, zero-import `wasm-gc` browser SDK (`web/lunacast_wasm.wasm`), and statically verified Helm / Grafana / Prometheus / Kubernetes / systemd manifests are implemented and verified.
 
@@ -63,6 +63,8 @@ Run MoonBit commands from the repository root so `moon.work` selects the pinned 
 ### Publish and subscribe locally
 
 Run [`./scripts/test_cli_e2e.sh`](./scripts/test_cli_e2e.sh) from the repository root with Bash, Python 3 and `shasum` available. The script starts a local relay, sends three objects on the `data` track in the `cli/plain/test` namespace and compares the subscriber’s output with the original input using SHA-256. It also checks encrypted delivery and cached retrieval. A successful run ends with `ALL_CLI_E2E_PASSED`.
+
+For a finite file capture, use `lunacast-cli subscribe --output <path> --max-objects <N>` with a positive count. The CLI orders objects by group and object ID across QUIC streams. It buffers up to 32 objects and 8 MiB of payloads and properties. If a late object belongs before data already written, the command fails and the file is incomplete. Standard output and open-ended subscriptions emit each receive batch immediately.
 
 ### Choose a QUIC engine
 
@@ -130,7 +132,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 ## Architecture Overview
 
-See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.0` engineering blueprint.
+See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.1` engineering blueprint.
 
 ![LunaCast v0.2 Panoramic Architecture](./docs/architecture-overview.svg)
 

@@ -32,6 +32,7 @@ fn cli_help() -> String {
   "  --input <-|path>                Input path for publish (default: - stdin)\n" +
   "  --output <-|path>               Output path for subscribe/fetch (default: - stdout)\n" +
   "  --max-objects <N>               Stop subscribe after N objects (0 = until EOF/timeout)\n" +
+  "                                  Finite file captures reorder up to 32 objects / 8 MiB\n" +
   "  --timeout-ms <N>                Receive idle timeout in ms (default: 5000)\n" +
   "  --hold-ms <N>                   Hold publisher session open after EOF (default: 400)\n" +
   "  --start-group <N>               FETCH start group (default: 0)\n" +
@@ -288,7 +289,7 @@ async fn build_client_config(opts : CliOpts) -> @client.MoqtClientConfig {
     insecure_dev_cert=opts.insecure_dev_cert,
     auth_jwt=jwt_bytes,
     high_throughput=true,
-    implementation=b"lunacast-cli/0.2.0",
+    implementation=b"lunacast-cli/0.2.1",
   )
 }
 
@@ -517,54 +518,24 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
     )
   }
   defer (if out_file is Some(f) { f.close() })
+  let order = SubscriptionOrder::new()
+  let finite_file = out_file is Some(_) && opts.max_objects > 0
   let mut rx_count = 0
   let mut idle_ms = 0
-  while !cli.is_closed() {
-    cli.pump_once(wait_ms=10)
-    let objs = cli.take_received_objects()
-    if objs.is_empty() {
-      idle_ms += 10
-      if cli.publish_done_count() > 0 ||
-        (opts.timeout_ms > 0 && idle_ms >= opts.timeout_ms) {
-        break
-      }
-      continue
+  while true {
+    if !cli.is_closed() {
+      cli.pump_once(wait_ms=10)
     }
-    idle_ms = 0
-    // A finite file capture can span several independent QUIC streams.
-    // Give an earlier, fragmented object one short receive window to join
-    // this sort batch. Keep stdout and open-ended streaming immediate.
-    if out_file is Some(_) && opts.max_objects > 0 {
-      let until = @async.now() + 10L
-      for _ in 0..<8 {
-        if rx_count + objs.length() >= opts.max_objects ||
-          objs.length() >= 32 ||
-          cli.is_closed() ||
-          @async.now() >= until {
-          break
-        }
-        cli.pump_once(wait_ms=1)
-        for obj in cli.take_received_objects() {
-          objs.push(obj)
-        }
-      }
-    }
-    for i = 1; i < objs.length(); i = i + 1 {
-      let cur = objs[i]
-      let mut j = i - 1
-      while j >= 0 &&
-            (
-              objs[j].group_id > cur.group_id ||
-              (
-                objs[j].group_id == cur.group_id &&
-                objs[j].object_id > cur.object_id
-              )
-            ) {
-        objs[j + 1] = objs[j]
-        j -= 1
-      }
-      objs[j + 1] = cur
-    }
+    let batch = cli.take_received_objects()
+    idle_ms = if batch.is_empty() { idle_ms + 10 } else { 0 }
+    let finished = cli.is_closed() ||
+      (batch.is_empty() && cli.publish_done_count() > 0) ||
+      (opts.timeout_ms > 0 && idle_ms >= opts.timeout_ms)
+    let objs = order.take(
+      batch,
+      remaining=if finite_file { opts.max_objects - rx_count } else { 0 },
+      finished~,
+    )
     for obj in objs {
       let plain = match sframe_opt {
         Some(sf) =>
@@ -584,7 +555,7 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
         break
       }
     }
-    if opts.max_objects > 0 && rx_count >= opts.max_objects {
+    if finished || (opts.max_objects > 0 && rx_count >= opts.max_objects) {
       break
     }
   }

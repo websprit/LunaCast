@@ -1,4 +1,4 @@
-# LunaCast Enterprise Helm Chart Values (v0.2.0)
+# LunaCast Enterprise Helm Chart Values (v0.2.1)
 # Production Redlines enforced by default:
 # - Zero-conntrack UDP via `hostNetwork: true` + `dnsPolicy: ClusterFirstWithHostNet`
 # - Zero Linux CFS throttling: ONLY `resources.requests.cpu` (NEVER `limits.cpu`)
@@ -10,7 +10,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/websprit/lunacast
-  tag: "v0.2.0"
+  tag: "v0.2.1"
   pullPolicy: IfNotPresent
 
 serviceAccount:
@@ -86,7 +86,7 @@ recorder:
   replicas: 1
   image:
     repository: ghcr.io/websprit/lunacast-recorder
-    tag: "v0.2.0"
+    tag: "v0.2.1"
     pullPolicy: IfNotPresent
   relayAddr: "127.0.0.1:4433"
   room: "default"
@@ -100,7 +100,7 @@ rtmpIngest:
   replicas: 1
   image:
     repository: ghcr.io/websprit/lunacast-rtmp-ingest
-    tag: "v0.2.0"
+    tag: "v0.2.1"
     pullPolicy: IfNotPresent
   listenAddr: "0.0.0.0:1935"
   relayAddr: "127.0.0.1:4433"

@@ -4,7 +4,7 @@
 
 **LunaCast** 是一个采用纯 [MoonBit](https://www.moonbitlang.com/) 编写、围绕严格 **Sans-I/O** 协议内核构建的高性能 **MoQ（Media over QUIC）Relay 与 SFU**，面向亚秒级实时音视频与数据分发场景——覆盖多人互动视频会议、超低延迟直播、云游戏/远程桌面、机器人遥操作、实时多模态 AI 代理与边缘物联回传——一套核心协议栈同时驱动 Native 多进程集群与 WebAssembly（`wasm-gc`）浏览器客户端。
 
-> **项目状态：`v0.2.0` — Phase 0–7 与演进阶段 1–8 全部完成**
+> **项目状态：`v0.2.1` — Phase 0–7 与演进阶段 1–8 全部完成**
 >
 > 全仓 **30 个模块包**（11 个跨目标 Sans-I/O 核心包 + 19 个 Native 运行时/SDK/归档/RTMP/集群/压测包）、与 `meetecho/imquic` 及无头 Chrome 的双跨栈互操作、MOQT `draft-23` Range Filters（`0x25–0x29`）、SFU 智能调度与单轨 SVC（`LID+TID`）、**RFC 9605 (`SFrame`) + RFC 10079 + `moq-secure-objects` + LOC `0x0A`** 端到端加密与 `e2ee-ctrl` 自动 PCS 纪元协调、纯同步 C ABI（`ffi/`）、Python `asyncio` 与 `@lunacast/client` TS SDK（`RESET_STREAM` 语音打断）、合规录制与 CMAF/S3/DVR（`cmd/lunacast-recorder`）、零转码 OBS RTMP/RTMPS 推流网关（`cmd/lunacast-rtmp-ingest` + `web/watch.html`）、三级 `Edge->Mid->Origin` 树状级联、零宿主导入 `wasm-gc` 浏览器 SDK（`web/lunacast_wasm.wasm`）以及经静态契约核验的 Helm / Grafana / Prometheus / Kubernetes / systemd 部署套件均已交付并完成实测验证。
 
@@ -63,6 +63,8 @@ python3 scripts/check_package_boundaries.py
 ### 在本机发布和订阅数据
 
 准备好 Bash、Python 3 和 `shasum` 后，在仓库根目录运行 [`./scripts/test_cli_e2e.sh`](./scripts/test_cli_e2e.sh)。脚本会启动本地中继，在 `cli/plain/test` 命名空间的 `data` 轨道上发送 3 个对象，并比较订阅端输出与原始输入的 SHA-256。脚本还会检查加密传输和缓存回取。全部通过时，最后一行显示 `ALL_CLI_E2E_PASSED`。
+
+要将指定数量的对象写入文件，请使用 `lunacast-cli subscribe --output <path> --max-objects <N>`，其中 N 为正整数。CLI 按组 ID 和对象 ID 对不同 QUIC 流收到的对象排序，最多缓冲 32 个对象，载荷与属性合计不超过 8 MiB。如果迟到的对象应排在已写入的数据之前，命令会报错，文件也不完整。标准输出及未指定接收数量的订阅仍会立即输出每批数据。
 
 ### 选择 QUIC 引擎
 
@@ -130,7 +132,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 ## 架构总览
 
-完整 `v0.2.0` 工程架构蓝图见 [docs/architecture.zh-CN.md](./docs/architecture.zh-CN.md)。
+完整 `v0.2.1` 工程架构蓝图见 [docs/architecture.zh-CN.md](./docs/architecture.zh-CN.md)。
 
 ![LunaCast v0.2 全景架构图](./docs/architecture-overview.svg)
 

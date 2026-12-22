@@ -229,7 +229,7 @@ fn build_ingest_client_config(
     insecure_dev_cert=o.insecure_dev_cert,
     auth_jwt=if eff_jwt.is_empty() { b"" } else { @utf8.encode(eff_jwt[:]) },
     high_throughput=true,
-    implementation=b"lunacast-rtmp-ingest/0.2.0",
+    implementation=b"lunacast-rtmp-ingest/0.2.1",
   )
 }
 
