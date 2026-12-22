@@ -35,14 +35,30 @@
 
 ## 快速上手（Quick Start）
 
-源码构建默认使用 Git 子模块 `vendor/moonquic` 固定的 [websprit MoonQUIC 分支](https://github.com/websprit/moonquic)。首次克隆使用 `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`。已有仓库拉取更新后，请在构建前运行以下命令，Docker 构建也需要这一步。
+### 在项目中使用 LunaCast
+
+在自己的 MoonBit 模块中运行 `moon add websprit/lunacast`。[Mooncakes 上的 LunaCast](https://mooncakes.io/docs/websprit/lunacast) 会自动引入 [`websprit/moonquic`](https://mooncakes.io/docs/websprit/moonquic)，使用协议库或原生服务端时无需克隆仓库或设置本地工作区覆盖。
+
+将 `"websprit/lunacast/moqt/wire"` 加入包的 `moon.pkg` 导入列表。下面的测试读取一个 MOQT 变长整数，并检查读取的字节数。
+
+```moonbit
+test "decode a MOQT integer" {
+  assert_eq(@wire.decode_varint(b"\x01"[:]), Some((1UL, 1)))
+}
+```
+
+协议包可以运行 `moon test --target native` 或 `moon test --target wasm-gc`。传输驱动和服务端需要 Native 目标。
+
+### 从源码构建
+
+源码构建使用 Git 子模块 `vendor/moonquic` 固定 [MoonQUIC 的 LunaCast 分支](https://github.com/websprit/moonquic/tree/lunacast-mooncakes)。首次克隆使用 `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`。已有仓库拉取更新后，请在构建前运行以下命令，Docker 构建也需要这一步。
 
 ```sh
 git submodule update --init --recursive
 python3 scripts/check_package_boundaries.py
 ```
 
-在仓库根目录执行 MoonBit 命令，由 `moon.work` 选择修复版。该版本包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。其他工作区仅依赖已发布的模块时，不会继承此覆盖配置。
+在仓库根目录执行 MoonBit 命令，由 `moon.work` 选择固定的源码版本。该版本包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。发布前请暂存待发布的文件，准备好 Git 和 `unzip`，运行 `moon run scripts/check_mooncakes.mbtx`。该命令会对照 Git 暂存区检查 ZIP 内容，并通过外部项目测试注册表中的依赖。
 
 ### 在本机发布和订阅数据
 

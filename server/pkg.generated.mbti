@@ -5,13 +5,13 @@ import {
   "moonbitlang/async/socket",
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
-  "moonbitstack/moonquic/conn",
   "websprit/lunacast/cid",
   "websprit/lunacast/cluster",
   "websprit/lunacast/driver",
   "websprit/lunacast/moqt/wire",
   "websprit/lunacast/relay",
   "websprit/lunacast/sfu",
+  "websprit/moonquic/conn",
 }
 
 // Values

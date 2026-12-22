@@ -66,6 +66,9 @@ jobs:
           moon info --target native
           git diff --exit-code -- '*.mbti'
 
+      - name: Verify the Mooncakes ZIP and build an external consumer
+        run: moon run scripts/check_mooncakes.mbtx
+
       - name: Build and verify eBPF CID router
         run: |
           make -C bpf selftest

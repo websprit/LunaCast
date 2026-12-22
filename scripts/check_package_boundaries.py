@@ -31,6 +31,7 @@ import sys
 
 MODULE_NAME = "websprit/lunacast"
 MOONQUIC_DIR = pathlib.Path("vendor/moonquic")
+MOONQUIC_MODULE = "websprit/moonquic"
 
 SANS_IO_PACKAGES = {
     "",
@@ -48,6 +49,7 @@ SANS_IO_PACKAGES = {
 
 FORBIDDEN_SANS_IO_EXT_MODULES = {
     "moonbitlang/async",
+    MOONQUIC_MODULE,
     "moonbitstack/moonquic",
     "moonbitstack/moontls",
     "moonbitstack/mooncred",
@@ -255,15 +257,15 @@ def main() -> int:
     }
     failures: list[str] = []
 
-    # The registry release has the same module name and version as our fork.
-    # Validate the resolved compiler input even in containers without .git.
-    quic = [node for node in nodes if node["module"] == "moonbitstack/moonquic"]
+    # Source builds use the pinned checkout. The ZIP consumer check separately
+    # exercises registry resolution without this workspace or the submodule.
+    quic = [node for node in nodes if node["module"] == MOONQUIC_MODULE]
     if not quic or any(
         node["source"]["kind"] != "local"
         or pathlib.Path(node["source"]["path"]).resolve() != quic_dir.resolve()
         for node in quic
     ):
-        failures.append("MoonQUIC must resolve to vendor/moonquic through moon.work")
+        failures.append(f"{MOONQUIC_MODULE} must resolve to vendor/moonquic through moon.work")
 
     # 1. Every local package must be classified.
     for nid in sorted(local_ids, key=lambda i: nodes[i]["rel"]):

@@ -18,3 +18,9 @@ node_modules
 .env.*
 .moonagent
 .repos
+/*.md
+!/README.md
+!/README.zh-CN.md
+docs/*
+!docs/protocol-matrix.json
+**/_build/

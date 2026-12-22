@@ -4,12 +4,12 @@ package "websprit/lunacast/cascade"
 import {
   "moonbitlang/async/socket",
   "moonbitlang/core/debug",
-  "moonbitstack/moonquic/conn",
   "websprit/lunacast/cid",
   "websprit/lunacast/driver",
   "websprit/lunacast/loc",
   "websprit/lunacast/moqt/wire",
   "websprit/lunacast/relay",
+  "websprit/moonquic/conn",
 }
 
 // Values

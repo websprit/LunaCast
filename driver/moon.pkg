@@ -13,9 +13,9 @@ import {
   "moonbitstack/moonseed/system",
   "moonbitstack/moontls/record",
   "moonbitstack/moontls/tls",
-  "moonbitstack/moonquic/conn",
-  "moonbitstack/moonquic/crypto",
-  "moonbitstack/moonquic/frame",
+  "websprit/moonquic/conn",
+  "websprit/moonquic/crypto",
+  "websprit/moonquic/frame",
   "websprit/lunacast/cid",
 }
 

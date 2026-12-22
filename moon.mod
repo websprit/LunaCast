@@ -21,7 +21,7 @@ import {
   "moonbitstack/moonseed@0.2.2",
   "moonbitstack/moonvar@0.3.2",
   "moonbitstack/moontls@0.10.5",
-  "moonbitstack/moonquic@0.4.2",
+  "websprit/moonquic@0.4.2",
   "moonbitstack/moonhttp@0.16.1",
   "moonbitstack/moonzip@0.4.2",
 }

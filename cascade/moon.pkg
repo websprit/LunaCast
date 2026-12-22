@@ -1,7 +1,7 @@
 import {
   "moonbitlang/async",
   "moonbitlang/async/socket",
-  "moonbitstack/moonquic/conn",
+  "websprit/moonquic/conn",
   "websprit/lunacast/cid",
   "websprit/lunacast/cluster",
   "websprit/lunacast/driver",

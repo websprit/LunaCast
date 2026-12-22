@@ -310,7 +310,7 @@ The plugin ABI uses listener-local connection keys and QUIC stream IDs. Callback
 
 ## 8. Compact Repository Layout
 
-The Git submodule fixes the revision of [websprit/moonquic](https://github.com/websprit/moonquic). Both the fork and upstream use the name `moonbitstack/moonquic` and version 0.4.2. The package boundary check verifies that MoonBit resolves the local source. Run `git submodule update --init --recursive` after a revision change and `git submodule status vendor/moonquic` to inspect the checkout. The fork includes [PTO acknowledgment handling](https://github.com/moonbitstack/moonquic/pull/1) and [BBR timing fixes](https://github.com/moonbitstack/moonquic/pull/2).
+LunaCast imports [`websprit/moonquic`](https://mooncakes.io/docs/websprit/moonquic). Source builds pin the [fork](https://github.com/websprit/moonquic/tree/lunacast-mooncakes) in Git and select it via `moon.work`. After pulling updates, run `git submodule update --init --recursive`. The package boundary check verifies the local source. The Mooncakes archive excludes the workspace and submodule. CI tests this archive with the registry version of the same fork, including its [PTO acknowledgment handling](https://github.com/moonbitstack/moonquic/pull/1) and [BBR timing fixes](https://github.com/moonbitstack/moonquic/pull/2).
 
 ```text
 LunaCast/

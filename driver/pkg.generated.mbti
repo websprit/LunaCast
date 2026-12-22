@@ -4,9 +4,9 @@ package "websprit/lunacast/driver"
 import {
   "moonbitlang/async/socket",
   "moonbitlang/core/debug",
-  "moonbitstack/moonquic/conn",
   "moonbitstack/moontls/tls",
   "websprit/lunacast/cid",
+  "websprit/moonquic/conn",
 }
 
 // Values

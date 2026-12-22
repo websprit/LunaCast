@@ -35,14 +35,30 @@ English | [简体中文](./README.zh-CN.md)
 
 ## Quick Start
 
-Source builds use the [websprit MoonQUIC fork](https://github.com/websprit/moonquic) pinned by the `vendor/moonquic` Git submodule. Clone with `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`. In an existing checkout, run the following after pulling changes, including before a Docker build.
+### Use LunaCast as a library
+
+Run `moon add websprit/lunacast` in your MoonBit module. [LunaCast on Mooncakes](https://mooncakes.io/docs/websprit/lunacast) depends on [`websprit/moonquic`](https://mooncakes.io/docs/websprit/moonquic), so library users can build without a Git checkout or a local workspace override.
+
+For a small example, add `"websprit/lunacast/moqt/wire"` to the imports in your package's `moon.pkg`. This test reads a MOQT variable-length integer and checks the number of bytes consumed.
+
+```moonbit
+test "decode a MOQT integer" {
+  assert_eq(@wire.decode_varint(b"\x01"[:]), Some((1UL, 1)))
+}
+```
+
+Run `moon test --target native` or `moon test --target wasm-gc` for the protocol packages. The transport driver and server require Native.
+
+### Build from source
+
+Source builds use the [LunaCast branch of MoonQUIC](https://github.com/websprit/moonquic/tree/lunacast-mooncakes) pinned by the `vendor/moonquic` Git submodule. Clone with `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`. In an existing checkout, run the following after pulling changes, including before a Docker build.
 
 ```sh
 git submodule update --init --recursive
 python3 scripts/check_package_boundaries.py
 ```
 
-Run MoonBit commands from the repository root so `moon.work` selects the fork. The fork includes the PTO and BBR fixes and keeps NewReno as the default. A dependency on the published module in a different workspace does not inherit this override.
+Run MoonBit commands from the repository root so `moon.work` selects the pinned source. The fork includes the PTO and BBR fixes and keeps NewReno as the default. To check the package before a release, stage the intended files and run `moon run scripts/check_mooncakes.mbtx` with Git and `unzip` available. It checks the ZIP against the Git index and tests an external consumer against the registry dependency.
 
 ### Publish and subscribe locally
 

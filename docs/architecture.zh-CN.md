@@ -310,7 +310,7 @@ flowchart TD
 
 ## 8. 精简仓库目录结构
 
-Git 子模块固定 [websprit/moonquic](https://github.com/websprit/moonquic) 的提交。修复版和上游共用模块名 `moonbitstack/moonquic` 及版本号 0.4.2。包边界检查会确认 MoonBit 实际解析到本地源码。版本更新后执行 `git submodule update --init --recursive`，通过 `git submodule status vendor/moonquic` 核对提交。该分支包含 [PTO 确认处理修复](https://github.com/moonbitstack/moonquic/pull/1) 和 [BBR 计时修复](https://github.com/moonbitstack/moonquic/pull/2)。
+LunaCast 导入 [`websprit/moonquic`](https://mooncakes.io/docs/websprit/moonquic)。源码构建通过 Git 子模块固定[分支](https://github.com/websprit/moonquic/tree/lunacast-mooncakes)的提交，由 `moon.work` 选择本地源码。拉取更新后运行 `git submodule update --init --recursive`。包边界检查会核对本地源码路径。Mooncakes 归档排除工作区和子模块。CI 使用注册表中同一分支的发布版本测试归档，该版本包含 [PTO 确认处理修复](https://github.com/moonbitstack/moonquic/pull/1) 和 [BBR 计时修复](https://github.com/moonbitstack/moonquic/pull/2)。
 
 ```text
 LunaCast/

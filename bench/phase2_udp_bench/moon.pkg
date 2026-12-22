@@ -5,7 +5,7 @@ import {
   "moonbitstack/mooncred/x509",
   "moonbitstack/moontls/record",
   "moonbitstack/moontls/tls",
-  "moonbitstack/moonquic/conn",
+  "websprit/moonquic/conn",
   "websprit/lunacast/driver",
 }
 

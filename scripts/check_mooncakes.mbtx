@@ -1,0 +1,144 @@
+----
+import {
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+}
+----
+
+// Exercise the files selected by moon itself, not a second implementation of
+// gitignore. Export the index so no untracked user data enters the test ZIP.
+
+///|
+async fn capture(dir : String, cmd : String, args : Array[String]) -> String {
+  let output = @shell.Cmd(cmd, args, cwd=dir).output()
+  if output.exit_code() != 0 {
+    eprintln(output.stderr())
+    output.check()
+  }
+  output.stdout()
+}
+
+///|
+async fn export_sources(src : String, dest : String) -> Unit {
+  @shell.Cmd("git", ["checkout-index", "--all", "--prefix=\{dest}/"], cwd=src).run()
+}
+
+///|
+fn publish_file(path : String) -> Bool {
+  match path {
+    "moon.mod"
+    | "moon.pkg"
+    | "LICENSE"
+    | "README.md"
+    | "README.zh-CN.md"
+    | "ffi/include/lunacast.h"
+    | "ffi/c_bridge.c"
+    | "engines/lc_quic.h" => true
+    _ =>
+      path.has_suffix(".mbt") ||
+      path.has_suffix(".mbti") ||
+      path.has_suffix("/moon.pkg") ||
+      (path.has_prefix("driver/") && path.has_suffix(".c"))
+  }
+}
+
+// Only LunaCast is a workspace member alongside the consumer. The published
+// dependency graph must resolve without the source checkout's MoonQUIC.
+
+///|
+async fn check_consumer(tmp : String, zip : String) -> Unit {
+  let consumer = "\{tmp}/consumer"
+  @fs.mkdir(consumer)
+  @shell.Cmd("unzip", ["-q", zip, "-d", "\{consumer}/lunacast"]).run()
+  let workspace =
+    #|members = [".", "./lunacast"]
+  let manifest =
+    #|name = "local/consumer"
+    #|version = "0.0.1"
+    #|import { "websprit/lunacast@0.0.0", }
+  @fs.write_file("\{consumer}/moon.work", workspace)
+  @fs.write_file("\{consumer}/moon.mod", manifest)
+  @fs.mkdir("\{consumer}/core")
+  let core_pkg =
+    #|import { "websprit/lunacast/cid", "websprit/lunacast/moqt/wire", } for "test"
+    #|supported_targets = "all"
+  let core_test =
+    #|test "read a MOQT integer" {
+    #|  assert_eq(@cid.cid_len, 8)
+    #|  assert_eq(@wire.decode_varint(b"\x01"[:]), Some((1UL, 1)))
+    #|}
+  @fs.write_file("\{consumer}/core/moon.pkg", core_pkg)
+  @fs.write_file("\{consumer}/core/core_test.mbt", core_test)
+  @fs.mkdir("\{consumer}/transport")
+  let transport_pkg =
+    #|import { "websprit/lunacast/driver", "websprit/lunacast/server", } for "test"
+    #|supported_targets = "native"
+  let transport_test =
+    #|test "use the QUIC driver with the server" {
+    #|  let cc = @driver.QuicCongestion::parse("bbr")
+    #|  assert_eq(cc.name(), "bbr")
+    #|  ignore(cc.to_moonquic())
+    #|  ignore(@server.LunaCastConfig::default())
+    #|}
+  @fs.write_file("\{consumer}/transport/moon.pkg", transport_pkg)
+  @fs.write_file("\{consumer}/transport/transport_test.mbt", transport_test)
+  @shell.Cmd("moon", ["test", "--target", "wasm-gc", "core"], cwd=consumer).run()
+  @shell.Cmd(
+    "moon",
+    ["test", "--target", "native", "core", "transport"],
+    cwd=consumer,
+  ).run()
+}
+
+///|
+async fn main {
+  let tmp = @fs.tmpdir(prefix="lunacast-package-")
+  defer @fs.rmdir(tmp, recursive=true)
+  let src = "\{tmp}/source"
+  export_sources(".", src)
+  guard @fs.exists("vendor/moonquic/moon.mod") else {
+    fail("Run git submodule update --init --recursive first")
+  }
+  export_sources("vendor/moonquic", "\{src}/vendor/moonquic")
+  // Simulate local notes, a private guide and generated artifacts.
+  @fs.mkdir("\{src}/docs/local-only", recursive=true)
+  @fs.mkdir("\{src}/scripts/_build", recursive=true)
+  let probes = [
+    "LOCAL_NOTES.md", "docs/local-only/guide.md", "scripts/_build/demo.o", "driver/local.key",
+  ]
+  for path in probes {
+    @fs.write_file("\{src}/\{path}", "synthetic")
+  }
+  ignore(capture(src, "moon", ["package", "--list"]))
+  let output = "\{src}/_build/publish"
+  guard @fs.readdir(output) is [archive] && archive.has_suffix(".zip") else {
+    fail("Expected one Mooncakes ZIP")
+  }
+  let zip = "\{output}/\{archive}"
+  let expected : Set[String] = Set([])
+  for f in capture(".", "git", ["ls-files", "-z"]).split("\u0000") {
+    let path = f.to_owned()
+    if publish_file(path) {
+      expected.insert(path)
+    }
+  }
+  let mut count = 0
+  let listing = capture(tmp, "unzip", ["-Z1", zip])
+  for path in probes {
+    guard !listing.contains(path) else { fail("Local file in ZIP: \{path}") }
+  }
+  for line in listing.split("\n") {
+    let path = line.to_owned()
+    if path.is_empty() {
+      continue
+    }
+    guard expected.contains(path) else { fail("Unexpected ZIP entry: \{path}") }
+    expected.remove(path)
+    count += 1
+  }
+  guard expected.is_empty() else {
+    fail("Missing ZIP entries: \{expected.to_array().join(", ")}")
+  }
+  println("Verified \{count} tracked files in \{archive}")
+  check_consumer(tmp, zip)
+}
