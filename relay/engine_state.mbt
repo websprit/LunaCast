@@ -916,25 +916,7 @@ fn RelayEngine::get_or_create_track(
   let track_key = encode_track_key(track)
   match self.track_index.get(track_key) {
     Some(existing) =>
-      if self.tracks.get(existing.key) is Some(hub) {
-        if !hub.publisher_bound {
-          hub.kind = kind
-          hub.default_priority = default_priority
-          hub.default_group_order = default_group_order
-          let (m, cap) = self.default_cache_spec(
-            kind, cache_mode, cache_cap_bytes,
-          )
-          if hub.cache.mode() != m {
-            hub.cache.clear_and_unregister()
-            hub.cache = TrackCache::new(
-              existing,
-              m,
-              cap,
-              self.config.max_objects_per_group,
-              self.budget,
-            )
-          }
-        }
+      if self.tracks.contains(existing.key) {
         return Some(existing)
       }
     None => ()

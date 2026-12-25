@@ -277,7 +277,7 @@ async test "a live subscription replenishes QUIC credit across multiple stream w
       track_ns: @client.parse_track_namespace("cli/long").unwrap(),
       name: b"audio",
     }
-    assert_true(publisher.publish_track(track, 0UL))
+    let pub_sid = publisher.publish_track_with_props(track, 0UL, []).unwrap()
     for i = 0; i < 50 && publisher.pub_ok_count() == 0; i = i + 1 {
       publisher.pump_once(wait_ms=5)
     }
@@ -315,6 +315,20 @@ async test "a live subscription replenishes QUIC credit across multiple stream w
       }
       assert_eq(seen.length(), expected)
     }
+    // Join the live-only audio track late on a separate capture connection.
+    let capture = @client.MoqtClient::connect(config)
+    defer capture.close()
+    assert_true(capture.wait_established())
+    assert_true(capture.subscribe_capture(track))
+    assert_false(capture.subscribe_track(track))
+    for _ in 0..<100 {
+      capture.pump_once(wait_ms=5)
+      if capture.sub_ok_count() == 1 {
+        break
+      }
+    }
+    assert_eq(capture.sub_ok_count(), 1)
+    assert_false(capture.capture_drained())
     // The hold interval measures elapsed time, independently of ACK bursts.
     publisher.send_subgroup_object(0UL, 321UL, 0UL, b""[:], b"last"[:])
     let start = @async.now()
@@ -331,6 +345,20 @@ async test "a live subscription replenishes QUIC credit across multiple stream w
     assert_true(after.pacing_bytes_per_us > 0.0)
     assert_true(after.cwnd_bytes > 0L)
     assert_eq(after.pto_count, 0)
+    assert_true(publisher.send_publish_done(pub_sid))
+    for _ in 0..<100 {
+      publisher.pump_once(wait_ms=2)
+      capture.pump_once(wait_ms=5)
+      if capture.capture_drained() {
+        break
+      }
+    }
+    assert_true(capture.capture_drained())
+    assert_false(capture.capture_interrupted())
+    assert_eq(capture.close_code(), None)
+    let objects = capture.take_received_objects()
+    assert_eq(objects.length(), 1)
+    assert_eq(objects[0].payload, b"last")
     // Previously sampled results stay independent of subsequent ACKs.
     assert_false(initial.rtt_sampled)
     group.return_immediately(())

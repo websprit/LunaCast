@@ -370,27 +370,45 @@ async fn check_alias_revocation(server_mode : @server.ServerMode) -> Unit {
     }
     assert_eq(cli.last_req_error(), Some(@wire.req_err_unauthorized))
 
-    // 5. A relay must return EXPIRED_AUTH_TOKEN. In SFU mode the
-    // periodic grant sweep can close the session before that reply.
+    // 5. REGISTER persists even if the application rejects the request.
+    // This client holds an alias but no active grant for the sweep to close.
+    let probe = @testkit.MoqtNetClient::connect(ep, info.cert_der)
+    defer probe.close()
+    assert_true(probe.wait_established())
+    assert_true(
+      probe.publish_track_with_props(forbidden_track, 1UL, [], params=[
+        reg_param,
+      ])
+      is Some(_),
+    )
+    let denied_by = @async.now() + 1500L
+    while probe.last_req_error() is None && @async.now() < denied_by {
+      probe.pump_once(wait_ms=5)
+    }
+    assert_eq(probe.last_req_error(), Some(@wire.req_err_unauthorized))
     rt.auth_verifier().revoke_subject_below("alice", 2L)
     assert_true(
-      cli.subscribe_track_with_params(forbidden_track, [use_param]) is Some(_),
+      probe.subscribe_track_with_params(allowed_track, [use_param]) is Some(_),
     )
     let deadline = @async.now() + 1500L
+    while probe.last_req_error() != Some(@wire.req_err_expired_auth_token) &&
+          probe.is_established() &&
+          @async.now() < deadline {
+      probe.pump_once(wait_ms=5)
+    }
+    assert_eq(probe.last_req_error(), Some(@wire.req_err_expired_auth_token))
+    assert_eq(probe.sub_ok_count(), 0)
+    assert_eq(probe.pub_ok_count(), 0)
+
+    // 6. The original client has live grants. Both Relay and SFU must
+    // disconnect it for authorization loss, independently of step 5.
     while cli.is_established() && @async.now() < deadline {
       cli.pump_once(wait_ms=5)
-      if server_mode is Relay &&
-        cli.last_req_error() == Some(@wire.req_err_expired_auth_token) {
-        break
-      }
     }
     assert_eq(cli.sub_ok_count(), 1)
     assert_eq(cli.pub_ok_count(), 1)
-    match server_mode {
-      Relay =>
-        assert_eq(cli.last_req_error(), Some(@wire.req_err_expired_auth_token))
-      Sfu => assert_false(cli.is_established())
-    }
+    assert_false(cli.is_established())
+    assert_eq(cli.close_code(), Some(@wire.err_unauthorized))
 
     cli.close()
     rt.stop()

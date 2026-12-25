@@ -355,6 +355,15 @@ pub let prop_object_delivery_timeout : UInt64 = 0x02UL
 pub let prop_max_cache_duration : UInt64 = 0x04UL
 
 ///|
+/// Optional LunaCast audio hint in the draft-23 application-specific range
+/// (0x3800..0x3FFF). Match both type and value to avoid other applications'
+/// uses of the same key. Carry MAX_CACHE_DURATION=0 independently for peers
+/// that do not understand the hint.
+pub let lunacast_audio_track : KeyValuePair = BytesPair(
+  0x3C01UL, b"lunacast/audio",
+)
+
+///|
 pub let prop_subgroup_delivery_timeout : UInt64 = 0x06UL
 
 ///|

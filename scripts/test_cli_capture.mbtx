@@ -1,0 +1,265 @@
+----
+import {
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/process",
+  "moonbitlang/async/shell",
+  "moonbitlang/core/env",
+}
+----
+
+// Run from the project root with the release binaries used by test_cli_e2e.sh.
+
+///|
+async fn endpoint(log : String) -> String {
+  for _ in 0..<150 {
+    @async.sleep(40)
+    if @fs.exists(log) {
+      for field in @fs.read_file(log).text().split(" ") {
+        if field.has_prefix("listen=127.0.0.1:") {
+          return field[7:].to_owned()
+        }
+      }
+    }
+  }
+  fail("Loopback listener did not become ready")
+}
+
+///|
+async fn check_cache(
+  tmp : String,
+  cli : String,
+  addr : String,
+  kind : String,
+) -> Unit {
+  let input = tmp + "/frame"
+  let live = tmp + "/live"
+  let fetched = tmp + "/cached"
+  let common = [
+    "--addr",
+    addr,
+    "--insecure-dev-cert",
+    "--ns",
+    "cli/" + kind,
+    "--track",
+    "speech",
+    "--media-kind",
+    kind,
+    "--framing",
+    "line",
+  ]
+  @fs.write_file(input, "live frame\n")
+  @async.with_task_group(group => {
+    let pub_task = group.spawn(() => {
+      @async.sleep(250)
+      @shell.Cmd(
+        cli,
+        ["publish", "--input", input, "--hold-ms", "2500"] + common,
+      ).run(timeout_ms=10000)
+    })
+    @shell.Cmd(
+      cli,
+      [
+        "subscribe", "--output", live, "--max-objects", "1", "--timeout-ms", "3500",
+      ] +
+      common,
+    ).run(timeout_ms=8000)
+    guard @fs.read_file(live).text() == "live frame\n" else {
+      fail("Missing live " + kind + " frame")
+    }
+    let r = @shell.Cmd(
+      cli,
+      [
+        "fetch", "--start-group", "1", "--end-group", "1", "--timeout-ms", "1000",
+        "--output", fetched,
+      ] +
+      common,
+    ).output(timeout_ms=5000)
+    let bytes = @fs.read_file(fetched).text()
+    pub_task.wait()
+    if kind == "audio" {
+      guard bytes.is_empty() &&
+        r.exit_code() != 0 &&
+        (r.stdout() + r.stderr()).contains(
+          "FETCH rejected with MOQT error code 3\n",
+        ) else {
+        fail("Unexpected audio FETCH result: " + r.stdout() + r.stderr())
+      }
+    } else if bytes != "live frame\n" || r.exit_code() != 0 {
+      fail("Missing cached control frame: " + r.stdout() + r.stderr())
+    }
+  })
+}
+
+///|
+async fn check_cluster(server : String, cli : String, tmp : String) -> Unit {
+  @async.with_task_group(group => {
+    let log = tmp + "/cluster"
+    let srv = @process.spawn(
+      group,
+      server,
+      [
+        "--workers=4", "--dispatch=pure", "--server-mode=relay", "--listen=127.0.0.1:0",
+        "--admin-http=127.0.0.1:0", "--allow-unauthenticated=true",
+      ],
+      stdout=@process.redirect_to_file(log),
+    )
+    defer srv.cancel()
+    let addr = endpoint(log)
+    let common = [
+      "--insecure-dev-cert", "--addr", addr, "--ns", "cli/cluster", "--track", "speech",
+      "--media-kind", "audio", "--framing", "line",
+    ]
+    let (input, writer) = @process.write_to_process()
+    defer writer.close()
+    let publisher = @process.spawn(
+      group,
+      cli,
+      ["publish", "--input", "-", "--hold-ms", "1200"] + common,
+      stdin=input,
+    )
+    defer publisher.cancel()
+    @async.sleep(300)
+    let viewers : Array[@process.Process] = []
+    for i in 0..<4 {
+      let out = tmp + "/viewer-\{i}"
+      viewers.push(
+        @process.spawn(
+          group,
+          cli,
+          [
+            "subscribe", "--output", out, "--max-objects", "2", "--timeout-ms", "5000",
+          ] +
+          common,
+        ),
+      )
+    }
+    // The subscriber opens its file only after receiving SUBSCRIBE_OK.
+    for i in 0..<4 {
+      for _ in 0..<100 {
+        if @fs.exists(tmp + "/viewer-\{i}") {
+          break
+        }
+        @async.sleep(35)
+      }
+      guard @fs.exists(tmp + "/viewer-\{i}") else {
+        fail("Viewer \{i} was not ready")
+      }
+    }
+    let frames = "first frame\nsecond frame\n"
+    writer.write(frames)
+    writer.close()
+    for i in 0..<4 {
+      guard viewers[i].wait() == 0 &&
+        @fs.read_file(tmp + "/viewer-\{i}").text() == frames else {
+        fail("Cluster delivery failed for viewer \{i}")
+      }
+    }
+    guard publisher.wait() == 0 else { fail("Cluster publisher failed") }
+  })
+  println("CLI_CLUSTER_OK workers=4 viewers=4")
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  let pure = args.contains("--pure")
+  let root = "_build/native/release/build/websprit/lunacast/"
+  let cli = if pure {
+    "_build/pure/bin/lunacast-cli"
+  } else {
+    root + "cmd/lunacast-cli/lunacast-cli.exe"
+  }
+  let server = if pure {
+    "_build/pure/bin/lunacast"
+  } else {
+    root + "cmd/lunacast/lunacast.exe"
+  }
+  let tmp = @fs.tmpdir(prefix="lunacast-capture-")
+  defer @fs.rmdir(tmp, recursive=true)
+  if args.contains("--cluster") {
+    @async.with_timeout(30000, () => check_cluster(server, cli, tmp))
+    return
+  }
+  @async.with_task_group(group => {
+    let srv = @process.spawn(
+      group,
+      server,
+      [
+        "--workers=1", "--server-mode=relay", "--listen=127.0.0.1:0", "--admin-http=127.0.0.1:0",
+        "--allow-unauthenticated=true",
+      ],
+      stdout=@process.redirect_to_file(tmp + "/relay"),
+    )
+    defer srv.cancel()
+    let addr = endpoint(tmp + "/relay")
+    let common = [
+      "--insecure-dev-cert", "--addr", addr, "--ns", "cli/capture", "--track", "data",
+      "--media-kind", "data", "--framing", "line",
+    ]
+    let input = tmp + "/input.txt"
+    let output = tmp + "/output.txt"
+    @fs.write_file(input, "first\nsecond\n")
+    let pub_task = group.spawn(() => {
+      // Disabling the live idle timeout must preserve the rendezvous window.
+      @async.sleep(450)
+      @shell.Cmd(cli, ["publish", "--input", input] + common).run(
+        timeout_ms=10000,
+      )
+    })
+    let r = @shell.Cmd(
+      cli,
+      [
+        "subscribe", "--output", output, "--max-objects", "3", "--timeout-ms", "0",
+      ] +
+      common,
+    ).output(timeout_ms=8000)
+    pub_task.wait()
+    guard r.exit_code() != 0 &&
+      (r.stdout() + r.stderr()).contains(
+        "incomplete file capture: received 2 of 3 objects (end of publication)",
+      ) else {
+      fail(
+        "Expected an explicit failure after receiving only two of three objects",
+      )
+    }
+    guard @fs.read_file(output).text() == "first\nsecond\n" else {
+      fail("Partial output must remain ordered and available for diagnosis")
+    }
+    // Keep a second publication alive longer than the receiver's idle
+    // timer. A timeout must flush the ordered tail and report the short file.
+    let idle = [
+      "--insecure-dev-cert", "--addr", addr, "--ns", "cli/idle", "--track", "other",
+      "--media-kind", "data", "--framing", "line",
+    ]
+    let holder = group.spawn(() => {
+      @async.sleep(250)
+      @shell.Cmd(cli, ["publish", "--input", input, "--hold-ms", "2500"] + idle).run(
+        timeout_ms=10000,
+      )
+    })
+    let partial = tmp + "/idle.txt"
+    let timed = @shell.Cmd(
+      cli,
+      [
+        "subscribe", "--output", partial, "--max-objects", "3", "--timeout-ms", "1200",
+      ] +
+      idle,
+    ).output(timeout_ms=6000)
+    holder.wait()
+    guard timed.exit_code() != 0 &&
+      (timed.stdout() + timed.stderr()).contains(
+        "incomplete file capture: received 2 of 3 objects (idle timeout or disconnect)",
+      ) &&
+      @fs.read_file(partial).text() == "first\nsecond\n" else {
+      fail(
+        "Expected a short capture on idle timeout: " +
+        timed.stdout() +
+        timed.stderr(),
+      )
+    }
+    check_cache(tmp, cli, addr, "data")
+    check_cache(tmp, cli, addr, "audio")
+  })
+  println("CLI_CAPTURE_OK")
+}

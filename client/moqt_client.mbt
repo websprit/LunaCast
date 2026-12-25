@@ -106,6 +106,7 @@ pub struct MoqtClient {
   priv mut partial_rx_bytes : Int32
   priv received_objects : Array[ReceivedObject]
   priv tx_subgroups : Map[UInt64, OpenTxSubgroup]
+  priv publications : Map[UInt64, PublicationStreams]
   priv subgroup_resets : Array[ReceivedSubgroupReset]
   priv mut next_bidi_sid : UInt64
   priv mut ctrl_sid : UInt64?
@@ -122,6 +123,8 @@ pub struct MoqtClient {
   priv mut last_ok_largest : @wire.Location?
   priv mut last_track_props : Array[@wire.KeyValuePair]
   priv mut pub_done_count : Int32
+  priv mut capture : Capture?
+  priv mut peer_control : UInt64?
   priv mut fetch_finished_count : Int32
   priv mut fetch_responder : ((
     @wire.FullTrackName,
@@ -132,6 +135,7 @@ pub struct MoqtClient {
   priv ns_done : Array[@wire.TrackNamespace]
   priv mut goaway_uri : String?
   priv mut closed : Bool
+  priv mut close_code : UInt64?
 }
 
 ///|
@@ -247,6 +251,7 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
     partial_rx_bytes: 0,
     received_objects: [],
     tx_subgroups: Map([]),
+    publications: Map([]),
     subgroup_resets: [],
     next_bidi_sid: 0UL,
     ctrl_sid: None,
@@ -263,12 +268,15 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
     last_ok_largest: None,
     last_track_props: [],
     pub_done_count: 0,
+    capture: None,
+    peer_control: None,
     fetch_finished_count: 0,
     fetch_responder: None,
     ns_announced: [],
     ns_done: [],
     goaway_uri: None,
     closed: false,
+    close_code: None,
   }
 }
 
@@ -315,6 +323,7 @@ pub fn MoqtClient::close(self : MoqtClient) -> Unit {
   }
   // Peer shutdown closes the protocol before we release the socket.
   self.tx_subgroups.clear()
+  self.publications.clear()
   self.clear_partial_rx()
   self.udp.close()
 }
@@ -344,6 +353,12 @@ pub fn MoqtClient::is_established(self : MoqtClient) -> Bool {
 ///|
 pub fn MoqtClient::is_closed(self : MoqtClient) -> Bool {
   self.closed
+}
+
+///|
+/// The connection error reported by QUIC or MOQT, if available.
+pub fn MoqtClient::close_code(self : MoqtClient) -> UInt64? {
+  self.close_code
 }
 
 ///|
@@ -460,6 +475,7 @@ fn MoqtClient::flush_moqt(self : MoqtClient) -> Unit {
       @session.ReleaseStream(sid) =>
         @driver.release_client_stream(self.quic, sid)
       @session.CloseSession(code, _) => {
+        self.close_code = Some(code)
         self.clear_partial_rx()
         self.quic.close(code, b"", self.clock.now_us(), application=true)
         self.closed = true
@@ -470,6 +486,9 @@ fn MoqtClient::flush_moqt(self : MoqtClient) -> Unit {
 
 ///|
 fn MoqtClient::alloc_bidi_sid(self : MoqtClient) -> UInt64? {
+  if self.capture is Some(_) {
+    return None
+  }
   let sid = self.next_bidi_sid
   if !self.quic.open_stream(sid) {
     return None
@@ -500,6 +519,7 @@ pub fn MoqtClient::publish_track_with_props(
   )
   self.flush_moqt()
   if ok {
+    self.publications[track_alias] = { request_sid: bsid, opened: 0UL, }
     self.watch_control(bsid, self.clock.now_us())
     Some(bsid)
   } else {
@@ -592,7 +612,14 @@ pub fn MoqtClient::send_publish_done(
   bsid : UInt64,
   status_code~ : UInt64 = @wire.pub_done_track_ended,
 ) -> Bool {
-  let ok = self.moqt.send_publish_done(bsid, status_code, 0UL)
+  let ok = self.moqt.send_publish_done(
+    bsid,
+    status_code,
+    self.publication_stream_count(bsid),
+  )
+  if ok {
+    self.forget_publication(bsid)
+  }
   self.flush_moqt()
   ok
 }
@@ -657,6 +684,9 @@ pub fn MoqtClient::close_request_stream(
   bsid : UInt64,
 ) -> Bool {
   let ok = self.moqt.finish_stream(bsid)
+  if ok {
+    self.forget_publication(bsid)
+  }
   self.flush_moqt()
   ok
 }
@@ -667,6 +697,9 @@ pub fn MoqtClient::cancel_request_stream(
   bsid : UInt64,
 ) -> Bool {
   let ok = self.moqt.cancel_request(bsid)
+  if ok {
+    self.forget_publication(bsid)
+  }
   self.flush_moqt()
   ok
 }
@@ -684,7 +717,7 @@ pub fn MoqtClient::send_subgroup_object(
   payload : BytesView,
   subgroup_id~ : UInt64 = object_id,
 ) -> Unit {
-  let sid = self.quic.open_uni()
+  let sid = self.open_publication_stream(track_alias)
   let hdr : @wire.SubgroupHeader = {
     has_properties: props.length() > 0,
     subgroup_id_mode: if subgroup_id == 0UL {
@@ -781,22 +814,19 @@ pub async fn MoqtClient::pump_once(
 
   for qev in self.quic.take_events() {
     match qev {
-      @conn.Event::Readable(sid) => {
-        let d = self.quic.read(sid)
-        let fin = self.quic.finished(sid)
-        if d.length() > 0 || fin {
-          if (sid & 0x2UL) != 0UL {
-            self.receive_uni(sid, d[:], fin)
-          } else {
-            self.moqt.on_bidi_stream_data(sid, d[:], fin)
-          }
-        }
-      }
+      @conn.Event::Readable(sid) => self.on_readable(sid)
       @conn.Event::Datagram =>
         for dg in self.quic.take_datagrams() {
           self.moqt.on_datagram(dg[:], ch => ignore(self.ingest_chunk(0UL, ch)))
         }
       @conn.Event::Reset(sid, code) => {
+        if self.capture is Some(c) {
+          // A data stream can reset before its header has been parsed.
+          if sid == c.sid || (sid & 3UL) == 3UL {
+            c.interrupted = true
+          }
+          c.early.remove(sid)
+        }
         self.finish_control(sid)
         self.release_partial_rx(sid)
         self.moqt.on_stream_reset(sid, code~)
@@ -805,7 +835,8 @@ pub async fn MoqtClient::pump_once(
         self.tx_subgroups.remove(sid)
         self.moqt.on_stop_sending(sid)
       }
-      @conn.Event::Closed(_) => {
+      @conn.Event::Closed(code) => {
+        self.close_code = Some(code)
         self.clear_partial_rx()
         self.closed = true
       }
@@ -813,6 +844,17 @@ pub async fn MoqtClient::pump_once(
     }
   }
 
+  self.consume_session_events()
+  self.flush_moqt()
+  for pkt in self.quic.poll_out(self.clock.now_us()) {
+    self.udp.send(pkt) catch {
+      _ => ()
+    }
+  }
+}
+
+///|
+fn MoqtClient::consume_session_batch(self : MoqtClient) -> Unit {
   for mev in self.moqt.take_events() {
     match mev {
       @session.SetupComplete(peer_opts) => {
@@ -827,29 +869,16 @@ pub async fn MoqtClient::pump_once(
         }
       }
       @session.RequestReceived(stream_id~, msg~) =>
-        if msg is @wire.ControlMsg::Fetch(request_id~, track~, params~) &&
-          self.fetch_responder is Some(resp_fn) {
-          let rows = resp_fn(track, request_id, params)
-          let data = encode_fetch_response(request_id, params, rows) catch {
-            e => {
-              let code = if e.code() == @wire.req_err_invalid_filter ||
-                e.code() == @wire.req_err_invalid_range {
-                e.code()
-              } else {
-                @wire.req_err_internal_error
-              }
-              ignore(self.moqt.respond_error(stream_id, code))
-              continue
-            }
-          }
-          if self.moqt.respond_ok(stream_id, fin=true) {
-            self.quic.write(self.quic.open_uni(), data, fin=true)
-          }
+        if msg is @wire.ControlMsg::Fetch(request_id~, track~, params~) {
+          self.answer_fetch(stream_id, request_id, track, params)
         }
       @session.ResponseReceived(stream_id~, msg~) => {
         self.finish_control(stream_id)
         match msg {
-          @wire.ControlMsg::SubscribeOk(track_properties~, ..) => {
+          @wire.ControlMsg::SubscribeOk(track_alias~, track_properties~, ..) => {
+            if self.capture is Some(c) && stream_id == c.sid {
+              c.track_alias = Some(track_alias)
+            }
             self.sub_ok_count += 1
             self.last_track_props = track_properties
           }
@@ -864,21 +893,42 @@ pub async fn MoqtClient::pump_once(
               }
             }
           }
-          @wire.ControlMsg::RequestError(error_code~, ..) =>
+          @wire.ControlMsg::RequestError(error_code~, ..) => {
+            self.forget_publication(stream_id)
             self.last_req_error = Some(error_code)
+          }
           _ => ()
         }
       }
-      @session.StreamMessage(msg~, ..) =>
+      @session.StreamMessage(stream_id~, msg~) =>
         match msg {
           @wire.ControlMsg::Namespace(suffix~, ..) =>
             self.ns_announced.push(suffix)
           @wire.ControlMsg::NamespaceDone(suffix~) => self.ns_done.push(suffix)
-          @wire.ControlMsg::PublishDone(..) => self.pub_done_count += 1
+          @wire.ControlMsg::PublishDone(stream_count~, ..) => {
+            self.pub_done_count += 1
+            if self.capture is Some(c) && stream_id == c.sid {
+              c.expected = Some(stream_count)
+            }
+          }
           _ => ()
         }
+      @session.RequestClosed(stream_id~, complete~) => {
+        self.forget_publication(stream_id)
+        if !complete && self.capture is Some(c) && c.sid == stream_id {
+          c.interrupted = true
+        }
+      }
       @session.FetchFinished(..) => self.fetch_finished_count += 1
-      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, code~, ..) =>
+      @session.SubgroupFinished(track_alias~, ..) =>
+        if self.capture is Some(c) && c.track_alias == Some(track_alias) {
+          c.ended += 1UL
+        }
+      @session.SubgroupReset(track_alias~, group_id~, subgroup_id~, code~, ..) => {
+        if self.capture is Some(c) && c.track_alias == Some(track_alias) {
+          c.ended += 1UL
+          c.interrupted = true
+        }
         if self.subgroup_resets.length() < 4_096 {
           self.subgroup_resets.push({
             track: self.moqt.rx_track_for_alias(track_alias),
@@ -888,17 +938,11 @@ pub async fn MoqtClient::pump_once(
             code,
           })
         }
+      }
       @session.GoawayReceived(new_session_uri~, ..) => {
         let uri = @utf8.decode(new_session_uri[:]) catch { _ => "" }
         self.goaway_uri = Some(uri)
       }
-      _ => ()
-    }
-  }
-
-  self.flush_moqt()
-  for pkt in self.quic.poll_out(self.clock.now_us()) {
-    self.udp.send(pkt) catch {
       _ => ()
     }
   }

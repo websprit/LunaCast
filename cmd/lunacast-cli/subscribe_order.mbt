@@ -10,13 +10,13 @@ fn SubscriptionOrder::new() -> SubscriptionOrder {
 }
 
 ///|
-/// A positive remaining count selects a finite file capture. Independent QUIC
+/// None selects immediate output. Independent QUIC
 /// streams can finish in different receive batches, so keep the newest objects
 /// until the capture completes or the reorder window needs to advance.
 fn SubscriptionOrder::take(
   self : SubscriptionOrder,
   batch : Array[@client.ReceivedObject],
-  remaining~ : Int32,
+  remaining~ : Int32?,
   finished~ : Bool = false,
 ) -> Array[@client.ReceivedObject] raise {
   if batch.is_empty() && !finished {
@@ -27,7 +27,11 @@ fn SubscriptionOrder::take(
     self.pending.clear()
   }
   batch.sort_by_key(obj => (obj.group_id, obj.object_id))
-  if remaining <= 0 || batch.is_empty() {
+  guard remaining is Some(limit) else { return batch }
+  if limit <= 0 {
+    return []
+  }
+  if batch.is_empty() {
     return batch
   }
   if self.last_emitted is Some(last) &&
@@ -36,8 +40,8 @@ fn SubscriptionOrder::take(
       "file capture received an object older than the reorder window",
     )
   }
-  if batch.length() >= remaining {
-    batch.truncate(remaining)
+  if batch.length() >= limit {
+    batch.truncate(limit)
   } else if !finished {
     // Bound retained payloads and metadata independently of --max-objects.
     let mut free = 8 * 1024 * 1024

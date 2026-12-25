@@ -1,0 +1,89 @@
+----
+import {
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/process",
+  "moonbitlang/core/env",
+}
+----
+
+// One epoch of bench_chaos_k8s.sh's encrypted weak-network test. Keep the
+// publication open without sending media until the subscriber has joined.
+
+///|
+async fn main {
+  guard @env.args() is [_, cli, addr, epoch, output] else {
+    fail("Expected CLI, loopback relay, epoch and receive file")
+  }
+  guard addr.has_prefix("127.0.0.1:") && !@fs.exists(output) else {
+    fail("Expected loopback and a fresh capture file")
+  }
+  let common = [
+    "--addr",
+    addr,
+    "--insecure-dev-cert",
+    "--token-env",
+    "SOAK_JWT",
+    "--ns",
+    "soak/e2ee",
+    "--track",
+    "ep" + epoch,
+    "--framing",
+    "line",
+    "--media-kind",
+    "data",
+    "--sframe-room",
+    "chaos-soak",
+    "--sframe-passphrase-env",
+    "SOAK_PASS",
+    "--sframe-publisher",
+    "pub1",
+    "--sframe-epoch",
+    epoch,
+  ]
+  @async.with_timeout(20000, () => {
+    @async.with_task_group(group => {
+      let (input, writer) = @process.write_to_process()
+      defer writer.close()
+      let publisher = @process.spawn(
+        group,
+        cli,
+        ["publish", "--input", "-", "--hold-ms", "1200"] + common,
+        stdin=input,
+      )
+      defer publisher.cancel()
+      let viewer = @process.spawn(
+        group,
+        cli,
+        [
+          "subscribe", "--max-objects", "4", "--timeout-ms", "5000", "--output",
+          output,
+        ] +
+        common,
+      )
+      defer viewer.cancel()
+      // run_subscribe creates the file only after receiving SUBSCRIBE_OK.
+      while !@fs.exists(output) {
+        if viewer.try_wait() is Some(_) || publisher.try_wait() is Some(_) {
+          fail("Epoch " + epoch + " ended before SUBSCRIBE_OK")
+        }
+        @async.sleep(20)
+      }
+      let mut expected = ""
+      for letter in ["a", "b", "c", "d"] {
+        let line = "e2ee-epoch-" + epoch + "-" + letter + "\n"
+        writer.write(line)
+        expected += line
+        @async.sleep(180)
+      }
+      writer.close()
+      guard viewer.wait() == 0 && publisher.wait() == 0 else {
+        fail("Encrypted delivery failed in epoch " + epoch)
+      }
+      guard @fs.read_file(output).text() == expected else {
+        fail("Encrypted frame mismatch in epoch " + epoch)
+      }
+    })
+  })
+  println("SFRAME_EPOCH_OK epoch=\{epoch} frames=4")
+}

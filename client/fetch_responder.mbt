@@ -183,3 +183,35 @@ fn encode_fetch_response(
   }
   buf.to_bytes()
 }
+
+///|
+fn MoqtClient::answer_fetch(
+  self : MoqtClient,
+  stream_id : UInt64,
+  request_id : UInt64,
+  track : @wire.FullTrackName,
+  params : Array[@wire.MessageParam],
+) -> Unit {
+  // A cache miss can be forwarded to a live-only publisher. Close the
+  // request promptly so the requester need not infer a miss from a timeout.
+  guard self.fetch_responder is Some(respond) else {
+    ignore(self.moqt.respond_error(stream_id, @wire.req_err_not_supported))
+    return
+  }
+  let rows = respond(track, request_id, params)
+  let data = encode_fetch_response(request_id, params, rows) catch {
+    e => {
+      let code = if e.code() == @wire.req_err_invalid_filter ||
+        e.code() == @wire.req_err_invalid_range {
+        e.code()
+      } else {
+        @wire.req_err_internal_error
+      }
+      ignore(self.moqt.respond_error(stream_id, code))
+      return
+    }
+  }
+  if self.moqt.respond_ok(stream_id, fin=true) {
+    self.quic.write(self.quic.open_uni(), data, fin=true)
+  }
+}

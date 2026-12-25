@@ -47,6 +47,11 @@ pub fn MoqtNetClient::is_established(self : MoqtNetClient) -> Bool {
 }
 
 ///|
+pub fn MoqtNetClient::close_code(self : MoqtNetClient) -> UInt64? {
+  self.inner.close_code()
+}
+
+///|
 pub fn MoqtNetClient::sub_ok_count(self : MoqtNetClient) -> Int32 {
   self.inner.sub_ok_count()
 }

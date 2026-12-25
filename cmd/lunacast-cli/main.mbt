@@ -32,8 +32,8 @@ fn cli_help() -> String {
   "  --input <-|path>                Input path for publish (default: - stdin)\n" +
   "  --output <-|path>               Output path for subscribe/fetch (default: - stdout)\n" +
   "  --max-objects <N>               Stop subscribe after N objects (0 = until EOF/timeout)\n" +
-  "                                  Finite file captures reorder up to 32 objects / 8 MiB\n" +
-  "  --timeout-ms <N>                Receive idle timeout in ms (default: 5000)\n" +
+  "                                  A file requires N objects (reorder up to 32 / 8 MiB)\n" +
+  "  --timeout-ms <N>                Idle timeout in ms (default: 5000, 0 disables live idle timeout)\n" +
   "  --hold-ms <N>                   Hold publisher session open after EOF (default: 400)\n" +
   "  --start-group <N>               FETCH start group (default: 0)\n" +
   "  --end-group <N>                 FETCH inclusive end group (default: start group, open with --from-ms)\n" +
@@ -213,18 +213,18 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
       "output" => opts.output_path = val
       "max-objects" =>
         match parse_u64_flag(val[:]) {
-          Some(v) => opts.max_objects = v.to_int()
-          None => return Err("invalid --max-objects: \{val}")
+          Some(v) if v <= 0x7FFF_FFFFUL => opts.max_objects = v.to_int()
+          _ => return Err("invalid --max-objects: \{val}")
         }
       "timeout-ms" =>
         match parse_u64_flag(val[:]) {
-          Some(v) => opts.timeout_ms = v.to_int()
-          None => return Err("invalid --timeout-ms: \{val}")
+          Some(v) if v <= 0x7FFF_FFFFUL => opts.timeout_ms = v.to_int()
+          _ => return Err("invalid --timeout-ms: \{val}")
         }
       "hold-ms" =>
         match parse_u64_flag(val[:]) {
-          Some(v) => opts.hold_ms = v.to_int()
-          None => return Err("invalid --hold-ms: \{val}")
+          Some(v) if v <= 0x7FFF_FFFFUL => opts.hold_ms = v.to_int()
+          _ => return Err("invalid --hold-ms: \{val}")
         }
       "start-group" =>
         match parse_u64_flag(val[:]) {
@@ -379,7 +379,12 @@ async fn run_publish(opts : CliOpts) -> Unit {
   if !cli.wait_established(max_steps=200) {
     raise Failure::Failure("MOQT handshake failed")
   }
-  guard cli.publish_track_with_props(track, 0UL, []) is Some(pub_sid) else {
+  let track_props : Array[@wire.KeyValuePair] = match opts.media_kind {
+    Audio =>
+      [IntPair(@wire.prop_max_cache_duration, 0UL), @wire.lunacast_audio_track]
+    Video | Data => []
+  }
+  guard cli.publish_track_with_props(track, 0UL, track_props) is Some(pub_sid) else {
     raise Failure::Failure("failed sending PUBLISH request")
   }
   for _i = 0; _i < 100 && cli.pub_ok_count() == 0; _i = _i + 1 {
@@ -491,22 +496,31 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
   if !cli.wait_established(max_steps=200) {
     raise Failure::Failure("MOQT handshake failed")
   }
-  let rdv_ms = if opts.timeout_ms > 0 {
-    opts.timeout_ms.to_uint64()
+  let wait_ms = if opts.timeout_ms > 0 { opts.timeout_ms } else { 5000 }
+  let rdv_ms = wait_ms.to_uint64()
+  let finite_file = opts.output_path != "-" && opts.max_objects > 0
+  let sent = if finite_file {
+    cli.subscribe_capture(track, rendezvous_timeout_ms=rdv_ms)
   } else {
-    5000UL
+    cli.subscribe_track(track, rendezvous_timeout_ms=rdv_ms)
   }
-  if !cli.subscribe_track(track, rendezvous_timeout_ms=rdv_ms) {
+  if !sent {
     raise Failure::Failure("failed sending SUBSCRIBE request")
   }
-  let sub_steps = opts.timeout_ms / 10 + 20
-  for _i = 0; _i < sub_steps && cli.sub_ok_count() == 0; _i = _i + 1 {
+  let started = @async.now()
+  while cli.sub_ok_count() == 0 &&
+        !cli.is_closed() &&
+        !cli.capture_interrupted() &&
+        @async.now() - started < wait_ms.to_int64() + 200L {
     cli.pump_once(wait_ms=10)
     if cli.last_req_error() is Some(code) {
       raise Failure::Failure("SUBSCRIBE rejected with MOQT error code \{code}")
     }
   }
   if cli.sub_ok_count() == 0 {
+    if cli.is_closed() || cli.capture_interrupted() {
+      raise Failure::Failure("SUBSCRIBE interrupted before SUBSCRIBE_OK")
+    }
     raise Failure::Failure("SUBSCRIBE timed out awaiting SUBSCRIBE_OK")
   }
 
@@ -519,21 +533,49 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
   }
   defer (if out_file is Some(f) { f.close() })
   let order = SubscriptionOrder::new()
-  let finite_file = out_file is Some(_) && opts.max_objects > 0
   let mut rx_count = 0
-  let mut idle_ms = 0
+  let mut last_object_ms = @async.now()
+  let mut saw_done = false
   while true {
     if !cli.is_closed() {
       cli.pump_once(wait_ms=10)
     }
     let batch = cli.take_received_objects()
-    idle_ms = if batch.is_empty() { idle_ms + 10 } else { 0 }
+    let now = @async.now()
+    if !batch.is_empty() {
+      last_object_ms = now
+    }
+    let interrupted = finite_file && cli.capture_interrupted()
+    // The receive pump may return immediately on unrelated UDP packets.
+    // Bound the final wait even if the caller disabled the live idle timer.
+    let done = cli.publish_done_count() > 0
+    if finite_file && done && !saw_done && opts.timeout_ms == 0 {
+      last_object_ms = now
+      saw_done = true
+    }
+    let timeout = if opts.timeout_ms > 0 {
+      opts.timeout_ms
+    } else if finite_file && done {
+      wait_ms
+    } else {
+      0
+    }
+    let eof = if finite_file {
+      cli.capture_drained()
+    } else {
+      batch.is_empty() && done
+    }
     let finished = cli.is_closed() ||
-      (batch.is_empty() && cli.publish_done_count() > 0) ||
-      (opts.timeout_ms > 0 && idle_ms >= opts.timeout_ms)
+      interrupted ||
+      eof ||
+      (timeout > 0 && now - last_object_ms >= timeout.to_int64())
     let objs = order.take(
       batch,
-      remaining=if finite_file { opts.max_objects - rx_count } else { 0 },
+      remaining=if finite_file {
+        Some(opts.max_objects - rx_count)
+      } else {
+        None
+      },
       finished~,
     )
     for obj in objs {
@@ -556,6 +598,17 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
       }
     }
     if finished || (opts.max_objects > 0 && rx_count >= opts.max_objects) {
+      if finite_file && (rx_count < opts.max_objects || interrupted) {
+        let cause = match cli.close_code() {
+          Some(code) => "connection closed with code \{code}"
+          None if interrupted => "subscription interrupted or subgroup reset"
+          None if eof => "end of publication"
+          None => "idle timeout or disconnect"
+        }
+        raise Failure::Failure(
+          "incomplete file capture: received \{rx_count} of \{opts.max_objects} objects (\{cause})",
+        )
+      }
       break
     }
   }

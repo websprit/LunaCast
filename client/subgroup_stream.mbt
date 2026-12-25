@@ -48,7 +48,7 @@ pub fn MoqtClient::open_subgroup_stream(
       self.quic.sender.abandon(evict, @wire.reset_cancelled)
     }
   }
-  let sid = self.quic.open_uni()
+  let sid = self.open_publication_stream(track_alias)
   let sg_mode : @wire.SubgroupIdMode = if subgroup_id == 0UL {
     @wire.Zero
   } else {
@@ -160,4 +160,48 @@ pub fn MoqtClient::pending_uni_span(self : MoqtClient) -> UInt64 {
     self.first_pending_uni += 1UL
   }
   self.quic.next_uni - self.first_pending_uni
+}
+
+///|
+priv struct PublicationStreams {
+  request_sid : UInt64
+  mut opened : UInt64
+}
+
+///|
+/// Count streams, including empty and aborted subgroups. Multiple objects
+/// on an existing stream never increment the subscription's stream count.
+fn MoqtClient::open_publication_stream(
+  self : MoqtClient,
+  track_alias : UInt64,
+) -> UInt64 {
+  let sid = self.quic.open_uni()
+  if self.publications.get(track_alias) is Some(p) {
+    p.opened += 1UL
+  }
+  sid
+}
+
+///|
+fn MoqtClient::publication_stream_count(
+  self : MoqtClient,
+  sid : UInt64,
+) -> UInt64 {
+  for _, p in self.publications {
+    if p.request_sid == sid {
+      return p.opened
+    }
+  }
+  // draft-23 §9.9 reserves this value for an unknown stream count.
+  0xFFFF_FFFF_FFFF_FFFFUL
+}
+
+///|
+fn MoqtClient::forget_publication(self : MoqtClient, sid : UInt64) -> Unit {
+  for track_alias, p in self.publications {
+    if p.request_sid == sid {
+      self.publications.remove(track_alias)
+      return
+    }
+  }
 }

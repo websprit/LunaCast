@@ -337,17 +337,11 @@ pub fn RelayEngine::register_publisher(
   if !pub_state.is_internal && is_system_lunacast_namespace(track.track_ns) {
     return None
   }
-  let mut eff_cache_mode = cache_mode
-  if eff_cache_mode is None {
-    for p in track_properties {
-      if p is IntPair(k, v) && k == @wire.prop_max_cache_duration && v > 0UL {
-        eff_cache_mode = Some(Windowed)
-        break
-      }
-    }
-  }
+  let (eff_kind, eff_cache_mode) = publication_policy(
+    track, kind, cache_mode, track_properties,
+  )
   guard self.get_or_create_track(
-      track, kind, default_priority, default_group_order, eff_cache_mode, cache_cap_bytes,
+      track, eff_kind, default_priority, default_group_order, eff_cache_mode, cache_cap_bytes,
     )
     is Some(tid) else {
     return None
@@ -396,6 +390,13 @@ pub fn RelayEngine::register_publisher(
       old_state.unbind_rx_alias(stale_aliases[i])
     }
   }
+  // Commit the policy only once this publisher is authorized to replace the
+  // previous one. A subscriber may have created this hub before PUBLISH.
+  self.configure_track_cache(
+    tid, hub, eff_kind, eff_cache_mode, cache_cap_bytes,
+  )
+  hub.default_priority = default_priority
+  hub.default_group_order = default_group_order
   hub.publisher_peer = peer
   hub.publisher_bound = true
   hub.upstream_paused = false

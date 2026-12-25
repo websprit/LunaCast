@@ -16,6 +16,7 @@ pub struct MoqtNetClient {
 }
 pub fn MoqtNetClient::cancel_request_stream(Self, UInt64) -> Bool
 pub fn MoqtNetClient::close(Self) -> Unit
+pub fn MoqtNetClient::close_code(Self) -> UInt64?
 pub fn MoqtNetClient::close_request_stream(Self, UInt64) -> Bool
 pub async fn MoqtNetClient::connect(String, Bytes, high_throughput? : Bool, quic_cc? : String) -> Self
 pub fn MoqtNetClient::fetch_finished_count(Self) -> Int32

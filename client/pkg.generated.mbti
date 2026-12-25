@@ -58,7 +58,10 @@ pub struct MoqtClient {
 }
 pub async fn MoqtClient::abort_subgroup_stream(Self, UInt64, code? : UInt64) -> Bool
 pub fn MoqtClient::cancel_request_stream(Self, UInt64) -> Bool
+pub fn MoqtClient::capture_drained(Self) -> Bool
+pub fn MoqtClient::capture_interrupted(Self) -> Bool
 pub fn MoqtClient::close(Self) -> Unit
+pub fn MoqtClient::close_code(Self) -> UInt64?
 pub async fn MoqtClient::close_graceful(Self) -> Unit
 pub fn MoqtClient::close_request_stream(Self, UInt64) -> Bool
 pub async fn MoqtClient::connect(MoqtClientConfig) -> Self
@@ -97,6 +100,7 @@ pub fn MoqtClient::send_track_status(Self, @wire.FullTrackName) -> Bool
 pub fn MoqtClient::set_fetch_object_responder(Self, (@wire.FullTrackName, UInt64, Array[@wire.MessageParam]) -> Array[FetchObject]) -> Unit
 pub fn MoqtClient::set_fetch_responder(Self, (@wire.FullTrackName, UInt64) -> Array[(UInt64, UInt64, Bytes)]) -> Unit
 pub fn MoqtClient::sub_ok_count(Self) -> Int32
+pub fn MoqtClient::subscribe_capture(Self, @wire.FullTrackName, rendezvous_timeout_ms? : UInt64) -> Bool
 pub fn MoqtClient::subscribe_namespace(Self, @wire.TrackNamespace) -> UInt64?
 pub fn MoqtClient::subscribe_track(Self, @wire.FullTrackName, rendezvous_timeout_ms? : UInt64) -> Bool
 pub fn MoqtClient::subscribe_track_with_params(Self, @wire.FullTrackName, Array[@wire.MessageParam]) -> UInt64?

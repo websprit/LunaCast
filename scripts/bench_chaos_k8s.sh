@@ -219,26 +219,8 @@ END_TS=$(( $(date +%s) + SOAK_SECONDS ))
 EPOCH=1
 SOAK_OK=0
 while [ "$(date +%s)" -lt "$END_TS" ] || [ "$SOAK_OK" -lt 2 ]; do
-  python3 - "$EPOCH" <<'PY' | \
-    "$CLI_BIN" publish --addr "$NETEM_ADDR" --insecure-dev-cert --token-env SOAK_JWT \
-      --ns soak/e2ee --track "ep$EPOCH" --framing line --media-kind data \
-      --sframe-room chaos-soak --sframe-passphrase-env SOAK_PASS --sframe-publisher pub1 --sframe-epoch "$EPOCH" \
-      --input - --hold-ms 1200 &
-import sys, time
-ep = sys.argv[1]
-for k in ("a", "b", "c", "d"):
-    sys.stdout.write(f"e2ee-epoch-{ep}-{k}\n")
-    sys.stdout.flush()
-    time.sleep(0.18)
-PY
-  PPID_S=$!
-  sleep 0.25
-  "$CLI_BIN" subscribe --addr "$NETEM_ADDR" --insecure-dev-cert --token-env SOAK_JWT \
-    --ns soak/e2ee --track "ep$EPOCH" --framing line \
-    --sframe-room chaos-soak --sframe-passphrase-env SOAK_PASS --sframe-publisher pub1 --sframe-epoch "$EPOCH" \
-    --max-objects 2 --timeout-ms 5000 --output "$WORK_DIR/soak_ep${EPOCH}.txt"
-  wait "$PPID_S"
-  grep -q "e2ee-epoch-${EPOCH}-" "$WORK_DIR/soak_ep${EPOCH}.txt"
+  moon run --deny-warn scripts/test_sframe_epoch.mbtx -- \
+    "$CLI_BIN" "$NETEM_ADDR" "$EPOCH" "$WORK_DIR/soak_ep${EPOCH}.txt"
   EPOCH=$((EPOCH + 1))
   SOAK_OK=$((SOAK_OK + 1))
 done
