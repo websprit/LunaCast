@@ -38,7 +38,7 @@ typedef struct lc_loc_meta {
   int32_t  voice_activity;
 } lc_loc_meta_t;
 
-/* Return static version string ("lunacast-core/0.2.1"). */
+/* Return static version string ("lunacast-core/0.2.2"). */
 const char *lc_version(void);
 
 /* Idempotent explicit initialization (also invoked automatically on first call). */

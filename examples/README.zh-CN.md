@@ -9,7 +9,7 @@
 | 脚本 | 场景说明 | 启动命令 |
 | --- | --- | --- |
 | [`01_single_node_jwt_room.sh`](./01_single_node_jwt_room.sh) | 单核鉴权 SFU、内置 `lunacast token` 签发 HS256 房间票据、房间 MSF `altGroup` 目录拉取、单向闭麦红线（远端解除闭麦返回 `403`）与即时踢人吊销。 | `./examples/01_single_node_jwt_room.sh` |
-| [`02_cluster_4workers_cascade.sh`](./02_cluster_4workers_cascade.sh) | 单端口 4 进程纯 MoonBit 两级 CID 分流集群（`--workers=4 --dispatch=pure`）、同机 32B Loopback TCP L2 级联与客户端 UDP 端口迁移零丢包验证。 | `./examples/02_cluster_4workers_cascade.sh` |
+| [`02_cluster_4workers_cascade.sh`](./02_cluster_4workers_cascade.sh) | 一个监督进程和四个 Worker 通过用户态 CID 分流共用一个 UDP 端口（`--workers=4 --dispatch=pure`）。示例验证使用 32 字节帧头和回环 TCP 的 L2 级联扇出，以及客户端在线迁移端口。 | `./examples/02_cluster_4workers_cascade.sh` |
 | [`03_browser_simulcast_demo.sh`](./03_browser_simulcast_demo.sh) | 编译 Wasm-GC SDK 并一键拉起浏览器实时 Simulcast 会议室（`WebTransport` + `WS QMUX-v1` 降级 + Annex-B `WebCodecs` + 合成源兜底），自动打印 Alice（`180p+360p`）、Bob（`300 kbps` 限速切 `180p`）、Carol（不限速 `360p`）预填票据链接；加 `--smoke-check` 可执行非交互自检。 | `./examples/03_browser_simulcast_demo.sh` |
 | [`04_browser_meeting_demo.sh`](./04_browser_meeting_demo.sh) | 仅用于开发，默认监听回环地址。局域网模式需要 HTTPS 和至少 16 个字符的 `LUNACAST_MEETING_ACCESS_CODE`。邀请制会议见[虚拟机部署手册](../deploy/meeting/README.zh-CN.md)。 | `./examples/04_browser_meeting_demo.sh --e2e` |
 | [`05_ai_voice_agent_demo.sh`](./05_ai_voice_agent_demo.sh) | 实时多模态 AI 语音 Agent（`ai_agent_echo.py` + `sdk/python`）：自动校验 HMAC 签名 `agent.dispatch` Webhook、MSF Catalog 自动发现、流式 48kHz TTS Subgroup 音频与 `eventtimeline` 字幕流、以及 `RESET_STREAM(CANCELLED=0x0)` 语音打断。 | `./examples/05_ai_voice_agent_demo.sh --smoke-check` |

@@ -1,16 +1,22 @@
-# LunaCast High-Performance Distributed Architecture Blueprint (v0.2.1)
+# LunaCast High-Performance Distributed Architecture Blueprint (v0.2.2)
 
 English | [简体中文](./architecture.zh-CN.md)
 
 ![LunaCast v0.2 Panoramic Architecture](./architecture-overview.svg)
 
 > [!IMPORTANT]
-> This blueprint establishes three non-negotiable engineering principles: **Performance First, Minimal Memory Footprint, and Shortest Possible Call Path**.
-> Under these principles, the entire system targets four concrete baselines:
-> 1. **Protocol Standards**: Align directly with IETF **`draft-ietf-moq-transport-23`** + **MSF Catalog** + **LOC (Low Overhead Container)**;
-> 2. **Physical Hot/Cold Path Separation**: Keep clean abstractions and strict validation on the control plane; enforce **zero dynamic trait dispatch, zero per-packet intermediate event array allocations, and raw byte-slice pass-through** on the media forwarding hot path, compressing per-object forwarding to **$\le 4$ direct calls**;
-> 3. **Strict Memory Budgets**: Target **`< 64 KiB` resident memory per active connection**, `0 B` cache for audio tracks, a hard `128 KiB` per-connection send queue ceiling, and a worker-wide global memory watermark to prevent OOM;
+> **Design goals**. Keep forwarding latency and memory use low, and separate I/O from protocol state.
+> The implementation follows four principles.
+> 1. **Protocol scope**. Use MOQT draft-23, MSF draft-02 and LOC draft-05.
+> 2. **Forwarding**. Validate control messages separately, reuse the driver's per-connection event buffer and pass media via read-only slices.
+> 3. **Memory budgets**. Target an RSS increase below 64 KiB per active connection, disable audio caching by default and bound the per-connection queue at 128 KiB.
 > 4. **Native deployment**. LunaCast ships as a single binary for **Linux and macOS** on physical servers, virtual machines and Kubernetes. **Windows** support is experimental.
+
+### Native build profiles
+
+The default server uses five project C files in `driver/` for socket helpers, UDP batching, packet protection acceleration, Linux eBPF and QUIC plugins. `moon run scripts/build_pure.mbtx` builds a separate server and CLI using the built-in MoonQUIC packet protection and async UDP sockets. It omits those C files and checks the resulting symbols with `nm`. Both builds use the Native runtime and the platform code in their dependencies. The portable build uses the socket library's canonical IPv6 representation, including its scope, which may allocate.
+
+The default preserves native acceleration and plugin support. The portable profile trades those features for fewer project-specific build inputs. The `--dispatch=pure` flag chooses a user-space router at runtime. See the [build and interoperability guide](./build-and-interop.md).
 
 ---
 
@@ -24,8 +30,8 @@ The following constraints shape the forwarding path. See the [performance report
 | **Packet protection** | Each direction and key phase needs independent cipher state | MoonQUIC prefers `ChaCha20-Poly1305` in TLS 1.3. The server probes OpenSSL EVP at endpoint creation and uses the MoonBit implementation when acceleration is unavailable. |
 | **UDP I/O** | Byte-by-byte copies and serial waits add work to each packet | The driver uses bulk copies or zero-copy `Bytes` views and batches UDP sends on supported Linux sockets. |
 | **QUIC stream scheduling** | Large video bursts can fill transport buffers before the relay can prioritize audio | The relay limits outstanding writes per stream and applies two levels of congestion shedding using LOC metadata and stream resets. |
-| **Process & Inter-Worker Overhead** | Every extra resident process costs another runtime footprint and IPC hop; re-running QUIC/MOQT codecs on localhost wastes CPU and lengthens latency | **Single-binary architecture**: eliminate standalone `agent` processes (Worker 0 hosts a lightweight control coroutine); inter-worker traffic on the same host uses **`127.0.0.1` Loopback TCP + fixed 32-byte pass-through frames** (zero encryption, zero Varint re-encoding, identical on Linux/macOS/Windows) |
-| **Multi-Core UDP Routing & Language Purity** | Default `SO_REUSEPORT` 4-tuple hashing breaks connections on NAT migration or worker restarts; Linux eBPF requires optional C bytecode that must not compromise pure-MoonBit builds | Adopt **private two-level 8B routing CIDs (`NodeId + WorkerSlotId`, referencing QUIC-LB first-byte rotation bits)** matching `moonquic`'s fixed `cid_size = 8`, plus dual dispatch modes: **pure MoonBit mode (`--dispatch=pure`, zero C build dependencies) across all OSes including Linux** and optional **`--dispatch=ebpf`** zero-hop kernel dispatch on high-density Linux hosts |
+| **Process and worker overhead** | Each process consumes memory and same-node relaying adds IPC | One executable supplies the supervisor and all worker roles. Worker 0 handles directory coordination. Siblings exchange data over loopback TCP with authenticated 32-byte headers. |
+| **Multi-core UDP routing** | Address changes can disrupt affinity with four-tuple hashing | Eight-byte routing CIDs encode the node and worker slot. Both builds support user-space dispatch. The default Linux build also supports eBPF. |
 
 ---
 
@@ -60,6 +66,8 @@ flowchart LR
 3. **Wire Pass-Through (No Decode-Then-Re-Encode)**:
    - Incoming MOQT `ObjectProperties` and media `Payload` byte spans remain untouched and immutable;
    - MOQT readers expose zero-copy `ObjectChunk` views. When metadata is needed, `loc` scans the properties in place to populate the `LocFastMeta` value with the timescale, timestamp, frame markings and audio level.
+   - The fast path reads key-value pairs as `KvpView` values and carries a scalar accumulator through one immutable block. Error paths still allocate diagnostics. `scripts/check_loc_allocations.mbtx` checks direct allocator sites in six generated Native functions. It does not measure process RSS or total transport allocations.
+   - Each connection reuses its converted `PeerEvent` batch and clears it after processing. MoonQUIC 0.4.2 still copies its own event array in `Session::take_events`. Subgroup headers reach the relay before object callbacks. Bidirectional control data is processed after unidirectional setup.
    - The relay writes the original `raw_props` and `payload` slices into each downstream subgroup stream without re-encoding properties for each subscriber.
 4. **Zero String or `Map[Bytes, ...]` Lookups on the Hot Path**:
    - `FullTrackName` resolves once through `NamespaceTrie` during control-plane `PUBLISH` / `SUBSCRIBE` to assign generational handles **`TrackId(SlotKey)`** and **`PeerId(SlotKey)`**;
@@ -110,7 +118,7 @@ Enforce three nested caps — per connection, per track, and per worker — so m
 | Resource Item | Hard Budget | Memory-Saving Mechanism |
 | --- | --- | --- |
 | **Active connection footprint** | **`< 64 KiB` RSS increase per connection** | Phase 5 subtracts idle server RSS from RSS under load and divides by the subscriber count. The idle baseline includes the process-wide EVP provider when enabled. |
-| **Audio Track TrackCache** | **`0 B` (disabled by default)** | Interactive voice never replays stale audio; pure pass-through with zero caching overhead |
+| **Audio track cache** | **`0 B` by default** | `--media-kind audio` sets `MAX_CACHE_DURATION=0` and the application-specific track property `0x3C01` with value `lunacast/audio`. Relays recognize the exact pair on publish and cascade hops. Older clients can still use names such as `audio`, `opus` and `mic`. |
 | **Video Track TrackCache** | **SFU default: current keyframe `Object 0` only (cap `512 KiB / track`, `525,312 B` incl. `1 KiB` header headroom); Broadcast mode configurable up to `1 MiB`** | Retain only the latest keyframe/active-group references needed for instant late-join; evict whole groups immediately once exceeded |
 | **Downstream pending queue** | **`128 KiB` and `128` active streams per peer** | `PeerPacer` applies two levels of congestion shedding to keep each subscriber within the queue limits. |
 | **QUIC Default Flow Control** | **`256 KiB` conn / `64 KiB` stream / `32` bidi + `32` uni** | `QuicServerConfig::default` caps multi-tenant windows (`max_connections = 16,384`); `high_throughput` sets `16 MB` (`16,000,000 B`) / `960 KiB` / `128` bidi + `128` uni streams |
@@ -140,14 +148,14 @@ flowchart TD
     end
 
     subgraph NodeA["Single-Binary Node A (Bare Metal / VM / K8s Pod, NodeId=1)"]
-        DispA["Dispatch: --dispatch=pure (Cross-OS MoonBit cid_router) | --dispatch=ebpf (Optional Linux Kernel Zero-Hop)"]
-        WA0["Worker 0 (Media Core + Embedded Light Control Coroutine)"]
+        DispA["Supervisor A and dispatcher (user-space or Linux eBPF)"]
+        WA0["Worker 0 (media and directory coordination)"]
         WA1["Worker 1 (Pure Media Core)"]
     end
 
     subgraph NodeB["Single-Binary Node B (NodeId=2)"]
-        DispB["Dispatch: pure (Pure MoonBit) | ebpf (Optional Linux)"]
-        WB0["Worker 0 (Media Core + Embedded Light Control Coroutine)"]
+        DispB["Supervisor B and dispatcher (user-space or Linux eBPF)"]
+        WB0["Worker 0 (media and directory coordination)"]
     end
 
     Browser --> L4
@@ -165,7 +173,7 @@ flowchart TD
 ```
 
 ### 4.1 Four Hop-Eliminating Design Choices
-1. **Single Binary, Zero Extra Processes**: Eliminate any standalone `lunacast-agent` daemon. **`Worker 0`** owns the single node-level connection to `ClusterDirectory` (etcd / Redis / Gossip), broadcasts directory deltas to `Worker 1..N-1` over `LoopHeader` control frames (`loop_op_dir_*`), and proxies sibling namespace route updates; the supervisor monitors workers over `--supervisor-ctrl` and restarts crashed slots automatically. With `workers = 1`, a single process binds UDP directly with **0 IPC hops**.
+1. **Process model**. A single worker binds UDP directly. For `--workers=N` with `N > 1`, a resident supervisor launches N worker processes from the same executable, monitors `--supervisor-ctrl` and restarts failed slots. Four workers therefore use five processes. This costs a runtime instance and keeps restart control available even if Worker 0 fails. Worker 0 owns the node's directory integration and relays updates to its siblings over `loop_op_dir_*` control frames.
 2. **Room affinity** lets ingress URLs or signaling hints steer members of a room to the same worker for in-process zero-copy fan-out. The cascade connects peers on different workers.
 3. **Level 2 Intra-Node Cascade: Fixed 32-Byte Pass-Through Frames**:
    - Sibling workers on the same host share the exact same binary build and communicate over cross-OS `127.0.0.1` Loopback TCP (`TCP_NODELAY` + startup random 256-bit HMAC handshake) using a **fixed 32-byte binary header + raw `raw_props` + `payload`**:
@@ -214,7 +222,7 @@ flowchart TD
 | Dimension | Linux (Primary Production: Bare Metal / VM / K8s) | macOS (Primary Dev / Edge Node) | Windows (Experimental) |
 | --- | --- | --- | --- |
 | **Toolchain / I/O Engine** | `moonc native` + GCC/Clang / `epoll` | `moonc native` + Apple Clang / `kqueue` | `moonc native` + **MSVC** / `IOCP` |
-| **Single-Port Multi-Core UDP Dispatch** | **Explicit Dual Modes**:<br>1. `--dispatch=pure` (**Pure MoonBit mode**, default, zero C dependencies, unprivileged, uses pure MoonBit `cid_router` with 4,096-slot 8-way 15s-TTL Initial/0-RTT affinity + zero-alloc `sockaddr` hashing);<br>2. `--dispatch=ebpf` (zero-hop Linux kernel `SO_ATTACH_REUSEPORT_EBPF` steering wired directly into `cmd/lunacast` via `driver/ebpf_reuseport.c` raw `bpf()` syscall + abstract Unix `SCM_RIGHTS` socket registration, zero `-lbpf` runtime dependency; supports `--ebpf-fallback=true` to fall back to `pure` on unprivileged hosts) | `--dispatch=pure` (pure MoonBit user-space `cid_router` with isomorphic CID decoding) | `--dispatch=pure` (shares the exact same pure MoonBit `cid_router`) |
+| **Single-port dispatch** | Both builds default to `--dispatch=pure` with the user-space CID router. The standard build can use `--dispatch=ebpf` with kernel support and privileges. Set `--ebpf-fallback=true` to permit fallback. | User-space CID router | User-space CID router (experimental) |
 | **Single-Core Minimal Mode** | `workers = 1` binds UDP directly (0 dispatch hops) | `workers = 1` binds UDP directly (0 dispatch hops) | `workers = 1` binds UDP directly (0 dispatch hops) |
 | **Intra-Node Inter-Worker Link** | `127.0.0.1` Loopback TCP (32B fixed pass-through) | `127.0.0.1` Loopback TCP (32B fixed pass-through) | `127.0.0.1` Loopback TCP (32B fixed pass-through) |
 
@@ -247,7 +255,7 @@ The plugin ABI uses listener-local connection keys and QUIC stream IDs. Callback
 ### 6.3 `loc` + `msf` + `sframe` (Zero-Decryption Media Awareness, Standard Room Catalog & RFC 9605 E2EE)
 - **LOC Public Properties (`draft-ietf-moq-loc-05`)**: read-only hot-path scan populates `LocFastMeta`:
   - `0x09` `Video Frame Marking` (1..4 bytes, RFC 9626 `I`/`D`/`B`/`TID`/`LID`/`TL0PICIDX`) drives **Level 1 discardable/temporal-layer frame dropping** and **glitch-free keyframe switching**;
-  - `0x0C` `Audio Level` (VAD + dBov) enables Top-N active speaker detection **without decrypting E2EE payloads**;
+  - Public `0x0C` audio levels (VAD + dBov) support speaker detection without payload decryption. When policy requires E2EE, the meeting client hides these levels and disables this signal for the server.
   - `0x08` Timescale, `0x0B` Immutable Properties, `0x0D`/`0x0F` Video/Audio Config, `0x10` Timestamp (`timestamp_us`), and `0x11` Codec String pass through verbatim.
 - **Two-Level Congestion Shedding (`PeerPacer`)**:
   - **Level 0 (normal)** respects subscriber and publisher priority. When priorities tie across tracks with deadlines, audio comes first, followed by the newest video group’s base-layer keyframe. A subscription retains its requested group order.

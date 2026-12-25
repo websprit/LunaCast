@@ -36,7 +36,7 @@ The 2026-12-13 comparisons ran on local OrbStack Kubernetes (Linux arm64). The f
 | Ubuntu | 99.804 / 340.420 | 6.02 | 16.89 | 13,500 / 19,480 | 59.80 |
 | macOS 15 | 68.208 / 210.666 | 5.97 | 16.26 | 5,280 / 11,136 | 58.56 |
 
-Phase 5 divides the increase in server RSS by the subscriber count. The Linux endpoint probes EVP at startup, so the idle measurement includes the provider load. Both jobs passed the 64 KiB limit. In a separate four-worker run, 6/8 subscribers stayed connected after one worker was killed. Both jobs recorded 198 objects and 18 port migrations.
+Phase 5 divides the increase in server RSS by the subscriber count. The Linux endpoint probes EVP at startup, so the idle measurement includes the provider load. Both jobs passed the 64 KiB limit. A separate test used one supervisor and four workers. After one worker was killed, 6/8 subscribers stayed connected. Both jobs recorded 198 objects and 18 port migrations.
 
 Local OrbStack Kubernetes repeated Phase 5 four times with the same fix, measuring 50.88, 50.24, 50.24 and 50.72 KiB per connection. One separate 10-second Chrome SFrame call at 20% loss (MoonQUIC BBR, seed `20261210`) passed the output checks. The longest canvas gap was 559.2 ms and the longest audio enqueue gap was 198.9 ms. This short check is independent of the 30-second trials.
 

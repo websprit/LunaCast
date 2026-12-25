@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.2.0)'
+        description: 'Release tag matching moon.mod (e.g. 0.2.2)'
         required: true
         type: string
       prerelease:
@@ -62,15 +62,20 @@ jobs:
         run: |
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
-          "$HOME/.moon/bin/moon" version
+          "$HOME/.moon/bin/moon" version --all
 
       - name: Update Mooncakes registry
         run: moon update
 
       - name: Build release binaries and Wasm-GC browser SDK
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          moon run --deny-warn scripts/check_toolchain.mbtx
           ./scripts/build_web_wasm.sh
           moon build --target native --release cmd/lunacast cmd/lunacast-cli cmd/lunacast-recorder cmd/lunacast-rtmp-ingest
+          moon run --deny-warn scripts/build_pure.mbtx
+          moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure
 
       - name: Package release archive
         env:
@@ -91,7 +96,8 @@ jobs:
           "${STAGE}/bin/lunacast-rtmp-ingest" --help >/dev/null
           cp web/*.html web/*.js web/lunacast_wasm.wasm "${STAGE}/web/"
           cp examples/meeting_dev_server.py "${STAGE}/examples/"
-          cp README.md README.zh-CN.md LICENSE "${STAGE}/"
+          cp -R _build/pure/bin "${STAGE}/pure"
+          cp README.md README.zh-CN.md LICENSE NOTICE "${STAGE}/"
           mkdir -p release-assets
           tar -C dist -czf "release-assets/lunacast-${TAG}-${TARGET}.tar.gz" "lunacast-${TAG}-${TARGET}"
 
@@ -99,7 +105,7 @@ jobs:
             WEB_STAGE="dist/lunacast-web-wasm-${TAG}"
             mkdir -p "${WEB_STAGE}"
             cp web/*.html web/*.js web/lunacast_wasm.wasm "${WEB_STAGE}/"
-            cp LICENSE "${WEB_STAGE}/"
+            cp LICENSE NOTICE "${WEB_STAGE}/"
             tar -C dist -czf "release-assets/lunacast-web-wasm-${TAG}.tar.gz" "lunacast-web-wasm-${TAG}"
           fi
           ls -lh release-assets/
@@ -146,45 +152,27 @@ jobs:
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Sync git tag and create/update GitHub Release
+      - name: Tag the tested commit and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          # Keep the Git tag pointing at the exact commit built by this workflow run
-          # so Release source archives and commit badges never stay stale on re-runs.
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f "$TAG" "$GITHUB_SHA"
-          git push -f origin "refs/tags/$TAG"
-
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          BUILD_UTC="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-            EDIT_ARGS=(
-              --title "LunaCast ${TAG}"
-              --target "$GITHUB_SHA"
-              --notes "Built from commit \`${SHORT_SHA}\` at ${BUILD_UTC}."
-            )
-            if [ "$PRERELEASE" = "true" ]; then
-              EDIT_ARGS+=(--prerelease=true)
-            else
-              EDIT_ARGS+=(--prerelease=false --latest)
-            fi
-            gh release edit "$TAG" "${EDIT_ARGS[@]}"
+          # A retry may reuse a tag only if the first run pushed it at this commit.
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA" || {
+              echo "Refusing to move an existing tag" >&2
+              exit 1
+            }
           else
-            CREATE_ARGS=(
-              --title "LunaCast ${TAG}"
-              --target "$GITHUB_SHA"
-              --generate-notes
-            )
-            if [ "$PRERELEASE" = "true" ]; then
-              CREATE_ARGS+=(--prerelease)
-            else
-              CREATE_ARGS+=(--latest)
-            fi
-            gh release create "$TAG" release-assets/* "${CREATE_ARGS[@]}"
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG"
           fi
+
+          CREATE_ARGS=(--title "LunaCast ${TAG}" --verify-tag --generate-notes)
+          if [ "$PRERELEASE" = "true" ]; then
+            CREATE_ARGS+=(--prerelease)
+          else
+            CREATE_ARGS+=(--latest)
+          fi
+          gh release create "$TAG" release-assets/* "${CREATE_ARGS[@]}"

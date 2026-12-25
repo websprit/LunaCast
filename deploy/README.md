@@ -32,6 +32,8 @@ Production deployment templates enforcing the non-negotiable runtime rules from 
 
 ## Validation & Helm Usage
 
+Build the server, recorder and RTMP gateway with the [local image and Helm instructions](../docs/build-and-interop.md). The example renders all three repository overrides and does not assume anonymous registry access.
+
 The optional cluster templates default to a single StatefulSet replica and no mesh. Prepare the existing `lunacast-state` claim with a nonempty, initialized `revocations.log` writable by UID 10001. Supply the separate `lunacast-metrics` Secret. Only enable ServiceMonitor with a private read-only HTTPS collector. The DaemonSet requires one explicitly labelled node. A multi-node deployment needs coordinated authorization, distinct per-node journal volumes and private mesh addresses. The single-node issuer is deployed separately.
 
 Run the machine-checked manifest, Helm template, Grafana metric & PrometheusRule verifier before deploying:

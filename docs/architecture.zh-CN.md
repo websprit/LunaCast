@@ -1,16 +1,22 @@
-# LunaCast 极致性能分布式工程架构蓝图（v0.2.1）
+# LunaCast 极致性能分布式工程架构蓝图（v0.2.2）
 
 [English](./architecture.md) | 简体中文
 
 ![LunaCast v0.2 全景架构图](./architecture-overview.svg)
 
 > [!IMPORTANT]
-> 本蓝图确立三条不可妥协的最高工程铁律：**性能第一、内存尽可能少用、调用链路尽可能短**。
-> 在此铁律下，全系统围绕四项硬指标展开设计：
-> 1. **协议标准**：锁定 IETF **`draft-ietf-moq-transport-23`** + **MSF Catalog** + **LOC（Low Overhead Container）**；
-> 2. **冷热路径物理分离**：控制面保持清晰抽象与强类型校验；媒体转发热路径**零动态 Trait 虚派发、零中间事件数组分配、原字节切片直通**，单对象转发压缩至 **$\le 4$ 次直接调用**；
-> 3. **极致内存预算**：单连接常驻内存目标 **`< 64 KiB`**，音频轨道 `0 B` 缓存，单连接队列硬顶 `128 KiB`，全 Worker 级全局内存硬水位防 OOM；
+> **设计目标**。降低转发时延与内存开销，将 I/O 与协议状态分离。
+> 实现遵循四项原则。
+> 1. **协议范围**。使用 MOQT draft-23、MSF draft-02 和 LOC draft-05。
+> 2. **媒体转发**。控制消息单独校验，驱动复用每个连接的事件缓冲区，并用只读切片传递媒体。
+> 3. **内存预算**。每个活跃连接的 RSS 增量目标低于 64 KiB，默认禁用音频缓存，单连接队列上限为 128 KiB。
 > 4. **原生部署**。LunaCast 以单个二进制文件交付，支持在物理服务器、虚拟机和 Kubernetes 中运行，主要面向 **Linux 和 macOS**。**Windows** 支持仍处于实验阶段。
+
+### Native 构建方式
+
+默认服务端使用 `driver/` 下五个项目 C 文件，处理套接字、UDP 批量收发、包保护加速、Linux eBPF 和外部 QUIC 插件。`moon run scripts/build_pure.mbtx` 独立构建服务端和 CLI，使用 MoonQUIC 内置包保护和异步 UDP 套接字。它排除这五个 C 文件，并用 `nm` 检查生成的符号。两种构建均使用 Native 运行时和依赖中的平台代码。纯 MoonBit 版使用套接字库格式化包含作用域的 IPv6 地址，这一步可能分配内存。
+
+默认版保留原生加速和插件支持。纯 MoonBit 版通过关闭这些功能减少项目专用的构建依赖。`--dispatch=pure` 在运行时选择用户态路由。详情见[构建和互通指南](./build-and-interop.zh-CN.md)。
 
 ---
 
@@ -24,8 +30,8 @@
 | **数据包保护** | 每个方向和密钥阶段都需要独立的加密状态 | MoonQUIC 在 TLS 1.3 中优先选择 `ChaCha20-Poly1305`。服务端在创建端点时探测 OpenSSL EVP，无法加速时使用 MoonBit 实现。 |
 | **UDP 收发** | 逐字节复制和串行等待增加每个包的处理开销 | 驱动采用批量复制或零拷贝 `Bytes` 视图，在支持批量发送的 Linux 套接字上成批发送 UDP 包。 |
 | **QUIC 流调度** | 突发视频数据可能在中继优先调度音频前填满传输缓冲区 | 中继限制每条流上未完成的写入量，结合 LOC 元数据与流重置进行两级拥塞裁剪。 |
-| **进程与跨 Worker 开销** | 多一个常驻进程即多一份运行时内存与一跳 IPC；同机再跑一遍 QUIC/MOQT 编解码既耗 CPU 又拉长链路 | **单二进制架构**：取消独立 `agent` 进程（由 Worker 0 内置轻量控制协程）；同机跨 Worker 走 **`127.0.0.1` Loopback TCP + 32 字节定长直通帧**（零加密、零 Varint 重编解码，Linux/macOS/Windows 三端一致） |
-| **多核 UDP 路由与语言纯粹性** | 默认 `SO_REUSEPORT` 4-tuple 哈希在客户端切换网络或 Worker 变动时引发断流雪崩；同时 Linux eBPF 需要可选 C 字节码，不可破坏纯 MoonBit 构建 | 采用匹配 `moonquic` 固定 `cid_size = 8` 的**私有两级 8B 路由 CID（`NodeId + WorkerSlotId`，参考 QUIC-LB 首字节轮转位）**并提供双分流模式：**全平台（含 Linux）默认支持纯 MoonBit 模式（`--dispatch=pure`，零 C 编译依赖）**；Linux 高密生产可选开启 **`--dispatch=ebpf`** 内核零跳加速 |
+| **进程与跨 Worker 开销** | 各进程占用独立内存，同机转发需要 IPC | 监督进程和所有 Worker 使用同一可执行文件。Worker 0 负责目录协调，同级 Worker 通过回环 TCP 和带认证的 32 字节帧头交换数据。 |
+| **多核 UDP 路由** | 地址变化会影响四元组哈希的连接亲和性 | 8 字节路由 CID 编码节点和 Worker 槽位。两种构建都支持用户态分流，默认 Linux 构建还支持 eBPF。 |
 
 ---
 
@@ -60,6 +66,8 @@ flowchart LR
 3. **Wire Pass-Through（原字节透传，禁止“解码再重编码”）**：
    - 上游发来的 MOQT `ObjectProperties` 字节段与媒体 `Payload` 字节段均保持原样不可变；
    - MOQT 读取器提供零拷贝 `ObjectChunk` 视图。`loc` 按需原地扫描属性，将时间尺度、时间戳、帧标记与音量写入 `LocFastMeta` 值类型。
+   - 快速路径以 `KvpView` 值读取键值对，用标量累积已解析字段，最多进入一层不可变属性。错误路径仍会为诊断信息分配内存。`scripts/check_loc_allocations.mbtx` 检查六个 Native 生成函数中的直接分配点，检查范围不含进程 RSS 和传输层总分配量。
+   - 每个连接复用转换后的 `PeerEvent` 批次，处理后立即清空。MoonQUIC 0.4.2 的 `Session::take_events` 仍会复制其内部事件数组。中继先接收子组头，再处理对象回调，双向控制数据在单向流建立之后处理。
    - 中继将原始 `raw_props` 和 `payload` 切片写入各下游 Subgroup 流，避免为每个订阅端重复编码属性。
 4. **热路径零字符串 / 零 `Map[Bytes, ...]` 查找**：
    - `FullTrackName` 仅在控制面 `PUBLISH` / `SUBSCRIBE` 时查一次 `NamespaceTrie` 并分配世代句柄 **`TrackId(SlotKey)`**、**`PeerId(SlotKey)`**；
@@ -110,7 +118,7 @@ flowchart LR
 | 资源项 | 预算硬指标 | 省内存工程机制 |
 | --- | --- | --- |
 | **单活跃连接常驻内存** | **每连接 RSS 增量 `< 64 KiB`** | Phase 5 用负载下的服务端 RSS 减去空闲 RSS，再除以订阅端数量。启用 EVP 时，空闲基线已包含进程加载加密库的开销。 |
-| **音频轨道 TrackCache** | **`0 B`（默认不缓存）** | 实时互动语音绝不回放历史音频，纯直通转发，零缓存占用 |
+| **音频轨道缓存** | **默认 `0 B`** | `--media-kind audio` 设置 `MAX_CACHE_DURATION=0` 和应用自定义轨道属性 `0x3C01`，值为 `lunacast/audio`。中继在发布和级联时识别这一确切键值对，仍兼容旧客户端的 `audio`、`opus` 和 `mic` 等名称。 |
 | **视频轨道 TrackCache** | **SFU 默认仅留当前 Group 关键帧 `Object 0`（上限 `512 KiB / track`，代码默认 `525,312 B` 含 `1 KiB` 头部余量）；直播模式可配至 `1 MiB`** | 仅保留秒开所需的最新关键帧与当前活跃帧指针；超过上限按整 Group 立刻释放引用 |
 | **单下游发送队列** | **每个对端最多 `128 KiB` 与 `128` 条活跃流** | `PeerPacer` 对每个订阅端执行两级拥塞裁剪，限制待发队列的字节数和流数。 |
 | **QUIC 默认流控预算** | **单连接 `256 KiB` / 单流 `64 KiB` / 双向 `32` + 单向 `32`** | `QuicServerConfig::default` 紧缩多租户窗口（`max_connections = 16,384`）；`high_throughput` 配置为 `16 MB`（`16,000,000 B`）/ `960 KiB` / 双向 `128` + 单向 `128` 流 |
@@ -140,14 +148,14 @@ flowchart TD
     end
 
     subgraph NodeA["单二进制节点 A (物理机 / VM / K8s Pod, NodeId=1)"]
-        DispA["分流模式: --dispatch=pure (三端纯 MoonBit cid_router) | --dispatch=ebpf (Linux 可选内核零跳)"]
-        WA0["Worker 0 (媒体核 + 内置轻控制协程, 省掉独立 Agent 进程)"]
+        DispA["监督进程 A 和分流器（用户态或 Linux eBPF）"]
+        WA0["Worker 0（媒体和目录协调）"]
         WA1["Worker 1 (纯媒体核)"]
     end
 
     subgraph NodeB["单二进制节点 B (NodeId=2)"]
-        DispB["分流模式: pure (纯 MoonBit) | ebpf (Linux 可选)"]
-        WB0["Worker 0 (媒体核 + 内置轻控制协程)"]
+        DispB["监督进程 B 和分流器（用户态或 Linux eBPF）"]
+        WB0["Worker 0（媒体和目录协调）"]
     end
 
     Browser --> L4
@@ -165,7 +173,7 @@ flowchart TD
 ```
 
 ### 4.1 削减跳数的四项关键设计
-1. **单二进制、零多余进程**：取消独立的 `lunacast-agent` 常驻进程。每个节点由 **`Worker 0`** 独占维护与 `ClusterDirectory`（etcd / Redis / Gossip）的 1 条外部连接，经 `LoopHeader` 控制帧（`loop_op_dir_*`）向 `Worker 1..N-1` 广播目录增量并代理发布/撤回兄弟命名空间路由；监管器通过 `--supervisor-ctrl` 监控并在子进程崩溃时自动重启恢复；`workers = 1` 时单进程直绑 UDP，**全程 0 IPC 跳数**。
+1. **进程模型**。单 Worker 直接绑定 UDP。配置 `--workers=N` 且 `N > 1` 时，一个常驻监督进程用同一可执行文件启动 N 个 Worker，通过 `--supervisor-ctrl` 监控并重启失效的槽位。四个 Worker 共使用五个进程。这一设计增加一份运行时开销，使 Worker 0 退出时仍有独立的故障恢复能力。Worker 0 负责节点目录对接，经 `loop_op_dir_*` 控制帧向同级 Worker 传递更新。
 2. **房间亲和**通过接入 URL 或信令提示，优先将同一房间的成员引导到同一 Worker，使用进程内零拷贝扇出。分布在不同 Worker 的成员通过级联互通。
 3. **Level 2 同机跨 Worker：32 字节定长直通帧（砍掉二次协议栈！）**：
    - 同机 Worker 均为同版本可信进程，基于全平台统一的 `127.0.0.1` Loopback TCP（`TCP_NODELAY` + 启动随机 256-bit HMAC 握手），使用**定长 32 字节二进制帧头 + 原始 `raw_props` + `payload` 直通**：
@@ -214,7 +222,7 @@ flowchart TD
 | 维度 | Linux（主力生产：实体机 / VM / K8s） | macOS（主力开发 / 边缘轻节点） | Windows（实验性支持） |
 | --- | --- | --- | --- |
 | **构建链 / I/O 引擎** | `moonc native` + GCC/Clang / `epoll` | `moonc native` + Apple Clang / `kqueue` | `moonc native` + **MSVC** / `IOCP` |
-| **单端口多核 UDP 分流** | **双模式显式切换**：<br>1. `--dispatch=pure`（**纯 MoonBit 模式**，默认，零 C 依赖、无需特权，走纯 MoonBit `cid_router`，内置 4,096 槽 8 路 15s-TTL 握手亲和表与零分配 `sockaddr` 哈希）；<br>2. `--dispatch=ebpf`（已通过 `driver/ebpf_reuseport.c` 原始 `bpf()` 系统调用与抽象 Unix 套接字 `SCM_RIGHTS` 直接集成进 `cmd/lunacast` 主进程，零 `-lbpf` 动态库依赖实现 `SO_ATTACH_REUSEPORT_EBPF` 内核零跳直通；附加 `--ebpf-fallback=true` 可在无 `CAP_BPF` 环境自动回退 `pure`） | `--dispatch=pure`（纯 MoonBit 用户态前置 `cid_router`，同构 CID 解码） | `--dispatch=pure`（复用同一套纯 MoonBit `cid_router`） |
+| **单端口分流** | 两种构建默认使用 `--dispatch=pure` 用户态 CID 路由。标准版在内核支持且具备相应权限时可用 `--dispatch=ebpf`，设置 `--ebpf-fallback=true` 可允许回退。 | 用户态 CID 路由 | 用户态 CID 路由（实验性） |
 | **单核极简部署** | `workers = 1` 单进程直绑 UDP（0 路由跳） | `workers = 1` 单进程直绑 UDP（0 路由跳） | `workers = 1` 单进程直绑 UDP（0 路由跳） |
 | **同机跨 Worker 通道** | `127.0.0.1` Loopback TCP（32B 定长直通） | `127.0.0.1` Loopback TCP（32B 定长直通） | `127.0.0.1` Loopback TCP（32B 定长直通） |
 
@@ -247,7 +255,7 @@ flowchart TD
 ### 6.3 `loc` + `msf` + `sframe`（零解密媒体感知、标准会议目录与 RFC 9605 E2EE）
 - **LOC Public Properties（`draft-ietf-moq-loc-05`）**：热路径只读扫描出 `LocFastMeta`，直接利用：
   - `0x09` `Video Frame Marking`（1..4 字节，RFC 9626 `I`/`D`/`B`/`TID`/`LID`/`TL0PICIDX`）驱动 **Level 1 轻度拥塞丢弃 `Discardable`/高 `TID` 帧** 与 **零黑屏关键帧切层**；
-  - `0x0C` `Audio Level`（VAD + dBov）在 **不解密端到端加密（E2EE）载荷** 的前提下实现 Top-N 活跃发言人检测；
+  - 公开的 `0x0C` 音量属性（VAD + dBov）支持服务端在不解密载荷的情况下检测主讲人。策略要求端到端加密时，会议客户端隐藏音量，服务端无法获得该信号。
   - `0x08` Timescale、`0x0B` Immutable Properties、`0x0D`/`0x0F` Video/Audio Config、`0x10` Timestamp（`timestamp_us`）、`0x11` Codec String 原字节透传。
 - **两级拥塞裁剪（`PeerPacer`）**：
   - **Level 0（正常）** 按订阅和发布优先级调度。在优先级相同时，带时限的跨轨调度先选音频，再选最新视频组的基础层关键帧。同一订阅保留请求的组顺序。

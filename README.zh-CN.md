@@ -2,11 +2,11 @@
 
 [English](./README.md) | 简体中文
 
-**LunaCast** 是一个采用纯 [MoonBit](https://www.moonbitlang.com/) 编写、围绕严格 **Sans-I/O** 协议内核构建的高性能 **MoQ（Media over QUIC）Relay 与 SFU**，面向亚秒级实时音视频与数据分发场景——覆盖多人互动视频会议、超低延迟直播、云游戏/远程桌面、机器人遥操作、实时多模态 AI 代理与边缘物联回传——一套核心协议栈同时驱动 Native 多进程集群与 WebAssembly（`wasm-gc`）浏览器客户端。
+**LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **项目状态：`v0.2.1` — Phase 0–7 与演进阶段 1–8 全部完成**
+> **[LunaCast `v0.2.2`](https://github.com/websprit/LunaCast/releases/tag/0.2.2)**
 >
-> 全仓 **30 个模块包**（11 个跨目标 Sans-I/O 核心包 + 19 个 Native 运行时/SDK/归档/RTMP/集群/压测包）、与 `meetecho/imquic` 及无头 Chrome 的双跨栈互操作、MOQT `draft-23` Range Filters（`0x25–0x29`）、SFU 智能调度与单轨 SVC（`LID+TID`）、**RFC 9605 (`SFrame`) + RFC 10079 + `moq-secure-objects` + LOC `0x0A`** 端到端加密与 `e2ee-ctrl` 自动 PCS 纪元协调、纯同步 C ABI（`ffi/`）、Python `asyncio` 与 `@lunacast/client` TS SDK（`RESET_STREAM` 语音打断）、合规录制与 CMAF/S3/DVR（`cmd/lunacast-recorder`）、零转码 OBS RTMP/RTMPS 推流网关（`cmd/lunacast-rtmp-ingest` + `web/watch.html`）、三级 `Edge->Mid->Origin` 树状级联、零宿主导入 `wasm-gc` 浏览器 SDK（`web/lunacast_wasm.wasm`）以及经静态契约核验的 Helm / Grafana / Prometheus / Kubernetes / systemd 部署套件均已交付并完成实测验证。
+> 作为库使用时可安装 [Mooncakes 模块](https://mooncakes.io/docs/websprit/lunacast)。Linux x86-64 和 macOS arm64 的发布压缩包在 `bin/` 提供默认工具，在 `pure/` 提供纯 MoonBit 版服务端和 CLI，在 `web/` 提供浏览器文件。
 
 ---
 
@@ -15,7 +15,7 @@
 - **原生面向 MoQ，摆脱传统 WebRTC 历史包袱**：传统 WebRTC SFU 背负 `SDP + ICE + DTLS + SRTP + SCTP` 五层历史复杂度；LunaCast 基于 IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**，直接将实时媒体发布/订阅统一在 **QUIC**、**WebTransport over HTTP/3**（`draft-ietf-webtrans-http3-17`）与 **WebSocket `QMUX-v1`** 多路复用降级通道之上。
 - **一码多端（Native + Wasm-GC 同核）**：线格式编解码、会话状态机、LOC 快捷元数据扫描、MSF 目录聚合与 SFU 调度器均为 100% Sans-I/O 纯 MoonBit 代码，既可编译为**单二进制多进程服务端**，也可编译为**零宿主导入的 `wasm-gc` 浏览器 SDK**（`web/lunacast_wasm.wasm`）。
 - **媒体转发**使用 `#valtype` 描述符、`SlotMap` 索引和只读 `BytesView` 切片，让多个订阅端共享同一份载荷。基准测试分别测量中继延迟与在线 QUIC 连接内存。
-- **标准 `RFC 9605 (SFrame)` 端到端加密与零解密会议智能**：无需解密媒体载荷，直接从 `LOC` 公开/不可变属性（`0x0B`）只读提取 RFC 6464 音量与 RFC 9626 视频帧标记，驱动主讲人提权、MOQT `REQUEST_UPDATE` Dynacast 启停及隔离 `altGroup`（`encryptionScheme: "sframe"`）关键帧边界跨轨切层；双目标 `sframe/` 核心包与零依赖浏览器 WebCrypto 栈（`web/e2ee_crypto.js`）实现比特级同构的 **IETF `RFC 9605` + `RFC 10079` SFrame** 媒体端到端加密。
+- **加密会议**使用 SFrame 保护媒体。发布端在 LOC 属性中公开音量或视频帧标记时，SFU 能在不读取媒体内容的情况下调整主讲人优先级和切换视频层。会议要求端到端加密时，浏览器会隐藏音量，服务端无法用隐藏的音量判断主讲人。
 
 ---
 
@@ -60,11 +60,31 @@ python3 scripts/check_package_boundaries.py
 
 在仓库根目录执行 MoonBit 命令，由 `moon.work` 选择固定的源码版本。该版本包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。发布前请暂存待发布的文件，准备好 Git 和 `unzip`，运行 `moon run scripts/check_mooncakes.mbtx`。该命令会对照 Git 暂存区检查 ZIP 内容，并通过外部项目测试注册表中的依赖。
 
+### 选择服务端构建方式
+
+默认 Native 版使用 LunaCast 的 C 接口处理套接字、UDP 批量收发、可选的包保护加速、eBPF 和外部 QUIC 引擎。纯 MoonBit 版在独立目录中只放入服务端、CLI 和内置 MoonQUIC 传输所需的 MoonBit 源码。两种构建均使用 MoonBit Native 运行时、C 编译器和 `moonbitlang/async` 提供的平台 I/O。
+
+```sh
+moon update
+moon run --deny-warn scripts/check_toolchain.mbtx
+moon build --target native --release cmd/lunacast cmd/lunacast-cli
+moon run --deny-warn scripts/build_pure.mbtx
+_build/pure/bin/lunacast --version
+moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure
+moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
+```
+
+纯 MoonBit 构建需要 `nm`，结果写入 `_build/pure/bin/`，与默认构建互不影响。请使用 `--quic-engine=moonquic --dispatch=pure`。两版都可通过该分流参数选择用户态路由。配置四个 Worker 时，同一可执行文件启动一个监督进程和四个 Worker，Worker 0 负责目录协调。设计取舍见[架构说明](./docs/architecture.zh-CN.md)，服务端、录制器和 RTMP 网关的镜像构建见[本地构建指南](./docs/build-and-interop.zh-CN.md)。
+
 ### 在本机发布和订阅数据
 
 准备好 Bash、Python 3 和 `shasum` 后，在仓库根目录运行 [`./scripts/test_cli_e2e.sh`](./scripts/test_cli_e2e.sh)。脚本会启动本地中继，在 `cli/plain/test` 命名空间的 `data` 轨道上发送 3 个对象，并比较订阅端输出与原始输入的 SHA-256。脚本还会检查加密传输和缓存回取。全部通过时，最后一行显示 `ALL_CLI_E2E_PASSED`。
 
-要将指定数量的对象写入文件，请使用 `lunacast-cli subscribe --output <path> --max-objects <N>`，其中 N 为正整数。CLI 按组 ID 和对象 ID 对不同 QUIC 流收到的对象排序，最多缓冲 32 个对象，载荷与属性合计不超过 8 MiB。如果迟到的对象应排在已写入的数据之前，命令会报错，文件也不完整。标准输出及未指定接收数量的订阅仍会立即输出每批数据。
+要将指定数量的对象写入文件，请使用 `lunacast-cli subscribe --output <path> --max-objects <N>`，其中 N 为正整数。CLI 按组 ID 和对象 ID 对不同 QUIC 流收到的对象排序，最多缓冲 32 个对象，载荷与属性合计不超过 8 MiB。收到 `PUBLISH_DONE` 后，CLI 会在空闲超时期限内等待迟到的流。`--timeout-ms 0` 关闭实时接收的空闲超时，初次订阅和结束后等待迟到流的期限仍为 5 秒。
+
+接收数量不足、订阅中断、检测到子组重置或迟到对象应排在已写入数据之前时，命令返回非零状态并保留部分文件。标准输出和未指定数量的订阅仍会立即输出每批数据。
+
+使用 `publish --media-kind audio` 时，即使轨道名为 `speech` 等自定义名称，CLI 也会声明实时音频轨道。订阅端可实时接收对象，之后无法通过 `FETCH` 从中继缓存取回这些帧。仍在线且没有归档数据的 CLI 发布端会以 `NOT_SUPPORTED` 拒绝转发来的请求。
 
 ### 选择 QUIC 引擎
 
@@ -78,7 +98,7 @@ MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubi
 # 1) 单核鉴权 SFU + 内置 'lunacast token' 签发房间 JWT + MSF 目录拉取 + 单向闭麦/踢人验证
 ./examples/01_single_node_jwt_room.sh
 
-# 2) 单端口 4 进程纯 MoonBit 集群 (--workers=4 --dispatch=pure) + L2 32B 回环级联 + 端口迁移零丢包
+# 2) 一个监督进程和四个 Worker 共用一个端口（--dispatch=pure），验证 L2 级联和 NAT 端口迁移
 ./examples/02_cluster_4workers_cascade.sh
 
 # 3) 浏览器 WebTransport + WebCodecs 双流 Simulcast 实时会议室 (打印 Alice/Bob/Carol 预填链接)
@@ -132,7 +152,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 ## 架构总览
 
-完整 `v0.2.1` 工程架构蓝图见 [docs/architecture.zh-CN.md](./docs/architecture.zh-CN.md)。
+完整 `v0.2.2` 工程架构蓝图见 [docs/architecture.zh-CN.md](./docs/architecture.zh-CN.md)。
 
 ![LunaCast v0.2 全景架构图](./docs/architecture-overview.svg)
 
@@ -239,9 +259,11 @@ E2EE_PASS="shared-secret" "$CLI" subscribe \
 
 ## 全量验证与工具链要求
 
-本项目面向 **MoonBit `v1.0.0-rc1` 及以上版本**（`moon` 工具链，支持 Linux `x86_64` / `arm64` 与 macOS `Apple Silicon`）。安装方式见 [MoonBit 官方下载指南](https://www.moonbitlang.com/download/)。
+请使用 **`moonc` 1.0.0-rc1 或更新版本**，支持 Linux（x86-64 或 arm64）和 macOS（Apple Silicon）。安装方法见 [MoonBit 工具链下载指南](https://www.moonbitlang.com/download/)。可复现的参考组合为 `moon 0.1.20261207` 与 `moonc v1.0.0-rc2+ca74ebe6d`。检查脚本会单独读取编译器版本。
 
 ```sh
+moon version --all
+moon run --deny-warn scripts/check_toolchain.mbtx
 python3 scripts/check_package_boundaries.py
 python3 scripts/check_protocol_matrix.py
 python3 scripts/check_deploy_manifests.py
@@ -254,6 +276,8 @@ moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf 
 node scripts/test_sframe_webcrypto.mjs
 ./scripts/interop_phase2_chrome.sh
 ./scripts/test_cli_e2e.sh
+moon run --deny-warn scripts/test_cli_capture.mbtx
+moon run --deny-warn scripts/check_loc_allocations.mbtx
 ./scripts/build_ffi.sh
 python3 sdk/python/tests/test_python_sdk.py -v
 node --test sdk/ts/test/*.test.mjs
@@ -265,8 +289,10 @@ QUICK=1 ./scripts/bench_netem_matrix.sh
 
 在安装了 Google Chrome 的 OrbStack 主机上运行 `./scripts/verify_local_k8s.sh` 即可进行[本地 Kubernetes 验证](./docs/performance.zh-CN.md#local-k8s)。设置 `IMQUIC_EXAMPLES_DIR` 可加入独立客户端互操作测试。脚本会打印结果目录，并在退出时删除临时命名空间。
 
+[构建和互通指南](./docs/build-and-interop.zh-CN.md)列出了外部依赖版本、两种互通测试方式、分配检查和镜像覆盖方法。
+
 ---
 
 ## 开源协议
 
-本项目基于 [Apache License 2.0](./LICENSE) 开源。
+LunaCast 基于 [Apache-2.0](./LICENSE) 开源。设计参考、改编范围及上游声明详见 [NOTICE](./NOTICE)。

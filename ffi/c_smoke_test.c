@@ -5,7 +5,7 @@
 
 int main(void) {
   lc_core_init();
-  assert(strcmp(lc_version(), "lunacast-core/0.2.1") == 0);
+  assert(strcmp(lc_version(), "lunacast-core/0.2.2") == 0);
 
   /* 1. MOQT 62-bit varint round-trip */
   uint8_t vbuf[16];

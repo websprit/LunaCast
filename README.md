@@ -2,11 +2,11 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-**LunaCast** is a pure [MoonBit](https://www.moonbitlang.com/) **MoQ (Media over QUIC) Relay & SFU** engineered around a strict **Sans-I/O** core, targeting sub-second real-time media & data distribution — from multi-party conferencing and ultra-low-latency live streaming to cloud gaming, robotics teleoperation, and multimodal AI agents — across Native multi-process clusters and WebAssembly (`wasm-gc`) browser clients.
+**LunaCast** is a [MoonBit](https://www.moonbitlang.com/) relay and selective forwarding unit (SFU) for Media over QUIC. Its Sans-I/O core runs on Native and Wasm-GC. The server routes named audio, video and data tracks for conferencing, live streaming and real-time applications.
 
-> **Project Status: `v0.2.1` — Phases 0–7 & Evolution Stages 1–8 Complete**
+> **[LunaCast `v0.2.2`](https://github.com/websprit/LunaCast/releases/tag/0.2.2)**
 >
-> All **30 packages** (11 cross-target Sans-I/O packages + 19 Native runtime, SDK, archive, RTMP, cluster & benchmark packages), cross-stack interop against `meetecho/imquic` and headless Google Chrome, MOQT `draft-23` Range Filters (`0x25–0x29`), live SFU controllers + single-track SVC (`LID+TID`), **RFC 9605 (`SFrame`) + RFC 10079 + `moq-secure-objects` + LOC `0x0A`** E2EE with `e2ee-ctrl` automatic PCS epoch coordination, pure sync C ABI (`ffi/`), Python `asyncio` & `@lunacast/client` TS SDKs (Barge-In `RESET_STREAM`), compliance recorder & CMAF/S3/DVR (`cmd/lunacast-recorder`), zero-transcode OBS RTMP/RTMPS ingest (`cmd/lunacast-rtmp-ingest` + `web/watch.html`), 3-tier `Edge->Mid->Origin` tree cascading, zero-import `wasm-gc` browser SDK (`web/lunacast_wasm.wasm`), and statically verified Helm / Grafana / Prometheus / Kubernetes / systemd manifests are implemented and verified.
+> Install the [Mooncakes module](https://mooncakes.io/docs/websprit/lunacast) for library use. Linux x86-64 and macOS arm64 release archives contain the default tools in `bin/`, the portable server and CLI in `pure/`, and browser files in `web/`.
 
 ---
 
@@ -15,7 +15,7 @@ English | [简体中文](./README.zh-CN.md)
 - **Built for MoQ, Free of Legacy WebRTC Baggage**: Traditional WebRTC SFUs carry five layers of historical complexity (`SDP + ICE + DTLS + SRTP + SCTP`). LunaCast unifies real-time media pub/sub directly over **QUIC**, **WebTransport over HTTP/3** (`draft-ietf-webtrans-http3-17`), and **WebSocket `QMUX-v1`** fallback using IETF **MOQT `draft-23` + LOC `draft-05` + MSF `draft-02`**.
 - **One Core, Dual Targets (Native + Wasm-GC)**: Wire codecs, session state machines, LOC fast metadata scanners, MSF catalog aggregators, and SFU schedulers are 100% Sans-I/O MoonBit. The exact same protocol core powers both the **native multi-worker server** and a **zero-host-import `wasm-gc` browser SDK** (`web/lunacast_wasm.wasm`).
 - **Media forwarding** uses `#valtype` descriptors, indexed `SlotMap` lookups and read-only `BytesView` slices to share payloads across subscribers. The benchmark suite measures relay latency and live QUIC memory separately.
-- **E2EE-Ready Conferencing Intelligence + Standard RFC 9605 (`SFrame`) E2EE**: Extracts RFC 6464 audio levels and RFC 9626 video frame markings from `LOC` public/immutable properties (`0x0B`) without decrypting media payloads — driving dominant-speaker boosts, MOQT `REQUEST_UPDATE` Dynacast, and isolated `altGroup` Simulcast cutovers (`encryptionScheme: "sframe"`) while media frames are protected end-to-end via **IETF RFC 9605 (`SFrame`) + RFC 10079** (`sframe/` Sans-I/O core & `web/e2ee_crypto.js` zero-dependency WebCrypto stack).
+- **Encrypted meetings** use SFrame for media. When publishers expose audio levels or video frame markings in LOC properties, the SFU can prioritize speakers and switch video layers without reading the media. The browser hides audio levels when the meeting requires end-to-end encryption. Server-side speaker selection cannot use hidden levels.
 
 ---
 
@@ -60,11 +60,31 @@ python3 scripts/check_package_boundaries.py
 
 Run MoonBit commands from the repository root so `moon.work` selects the pinned source. The fork includes the PTO and BBR fixes and keeps NewReno as the default. To check the package before a release, stage the intended files and run `moon run scripts/check_mooncakes.mbtx` with Git and `unzip` available. It checks the ZIP against the Git index and tests an external consumer against the registry dependency.
 
+### Choose a server build
+
+The default Native build uses LunaCast C bindings for socket helpers, UDP batching, optional packet protection acceleration, eBPF and external QUIC engines. The portable build stages only MoonBit sources for the server, CLI and built-in MoonQUIC transport. Both use the MoonBit Native runtime, a C compiler and the platform I/O provided by `moonbitlang/async`.
+
+```sh
+moon update
+moon run --deny-warn scripts/check_toolchain.mbtx
+moon build --target native --release cmd/lunacast cmd/lunacast-cli
+moon run --deny-warn scripts/build_pure.mbtx
+_build/pure/bin/lunacast --version
+moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure
+moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
+```
+
+The portable build needs `nm` and writes to `_build/pure/bin/` without changing the main build. Use `--quic-engine=moonquic --dispatch=pure`. The dispatch flag selects user-space routing in either binary. With four workers, one supervisor and four workers run the same executable. Worker 0 manages directory coordination. See the [architecture](./docs/architecture.md) for the trade-offs and [local container builds](./docs/build-and-interop.md) for the server, recorder and RTMP gateway.
+
 ### Publish and subscribe locally
 
 Run [`./scripts/test_cli_e2e.sh`](./scripts/test_cli_e2e.sh) from the repository root with Bash, Python 3 and `shasum` available. The script starts a local relay, sends three objects on the `data` track in the `cli/plain/test` namespace and compares the subscriber’s output with the original input using SHA-256. It also checks encrypted delivery and cached retrieval. A successful run ends with `ALL_CLI_E2E_PASSED`.
 
-For a finite file capture, use `lunacast-cli subscribe --output <path> --max-objects <N>` with a positive count. The CLI orders objects by group and object ID across QUIC streams. It buffers up to 32 objects and 8 MiB of payloads and properties. If a late object belongs before data already written, the command fails and the file is incomplete. Standard output and open-ended subscriptions emit each receive batch immediately.
+To capture a fixed number of objects, run `lunacast-cli subscribe --output <path> --max-objects <N>` with a positive count. The CLI reorders up to 32 objects or 8 MiB of payloads and properties across QUIC streams. After `PUBLISH_DONE`, it waits for outstanding streams within the idle timeout. With `--timeout-ms 0`, live reception has no idle timeout. The initial subscription and the wait for late streams still have five-second limits.
+
+A short capture, an interrupted subscription, a subgroup reset or an object that precedes already written data causes a nonzero exit. The partial file remains available. Standard output and open-ended subscriptions still emit each receive batch immediately.
+
+With `publish --media-kind audio` the CLI declares a live-only audio track even for custom names such as `speech`. Subscribers receive live objects. A later `FETCH` cannot recover those frames from the relay cache. A connected CLI publisher that has no archive rejects forwarded requests with `NOT_SUPPORTED`.
 
 ### Choose a QUIC engine
 
@@ -78,7 +98,7 @@ MoonQUIC and picoquic default to NewReno. MsQuic and quiche default to Cubic. Se
 # 1) Single-node authenticated SFU + built-in 'lunacast token' JWT minting + MSF Catalog + Mute/Kick
 ./examples/01_single_node_jwt_room.sh
 
-# 2) 4-Worker single-port multi-process cluster (--workers=4 --dispatch=pure) + L2 cascade + NAT migration
+# 2) One supervisor and four workers on a single port (--dispatch=pure), L2 cascade and NAT migration
 ./examples/02_cluster_4workers_cascade.sh
 
 # 3) Live Browser WebTransport + WebCodecs Simulcast Room Demo (Alice 180p+360p, Bob 300kbps, Carol uncapped)
@@ -132,7 +152,7 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 ## Architecture Overview
 
-See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.1` engineering blueprint.
+See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.2` engineering blueprint.
 
 ![LunaCast v0.2 Panoramic Architecture](./docs/architecture-overview.svg)
 
@@ -239,9 +259,11 @@ Run `./scripts/build_web_wasm.sh` to build the browser files and stage the same 
 
 ## Verification & Toolchain
 
-LunaCast targets **MoonBit `v1.0.0-rc1` or later** (`moon` CLI) on Linux (`x86_64` / `arm64`) and macOS (`Apple Silicon`). Install `moon` via the [MoonBit Download Guide](https://www.moonbitlang.com/download/).
+Use **`moonc` 1.0.0-rc1 or newer** on Linux (x86-64 or arm64) or macOS (Apple Silicon). Install the [MoonBit toolchain](https://www.moonbitlang.com/download/). A reference build uses `moon 0.1.20261207` and `moonc v1.0.0-rc2+ca74ebe6d`. The version check reads the compiler version separately from the CLI version.
 
 ```sh
+moon version --all
+moon run --deny-warn scripts/check_toolchain.mbtx
 python3 scripts/check_package_boundaries.py
 python3 scripts/check_protocol_matrix.py
 python3 scripts/check_deploy_manifests.py
@@ -254,6 +276,8 @@ moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf 
 node scripts/test_sframe_webcrypto.mjs
 ./scripts/interop_phase2_chrome.sh
 ./scripts/test_cli_e2e.sh
+moon run --deny-warn scripts/test_cli_capture.mbtx
+moon run --deny-warn scripts/check_loc_allocations.mbtx
 ./scripts/build_ffi.sh
 python3 sdk/python/tests/test_python_sdk.py -v
 node --test sdk/ts/test/*.test.mjs
@@ -265,8 +289,10 @@ QUICK=1 ./scripts/bench_netem_matrix.sh
 
 For [local Kubernetes verification](./docs/performance.md#local-k8s), run `./scripts/verify_local_k8s.sh` on OrbStack with Google Chrome installed. Set `IMQUIC_EXAMPLES_DIR` to include independent interoperability tests. The script prints the results directory and deletes its temporary namespace on exit.
 
+The [build and interoperability guide](./docs/build-and-interop.md) lists the external revisions, both interop modes, the allocation check and image overrides.
+
 ---
 
 ## License
 
-Licensed under the [Apache License 2.0](./LICENSE).
+LunaCast is licensed under [Apache-2.0](./LICENSE). [NOTICE](./NOTICE) lists design references, adaptations and upstream notices.

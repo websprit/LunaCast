@@ -1,6 +1,6 @@
 name = "websprit/lunacast"
 
-version = "0.2.1"
+version = "0.2.2"
 
 readme = "README.md"
 
@@ -12,7 +12,7 @@ keywords = [ "moq", "quic", "webtransport", "sfu", "relay", "media" ]
 
 preferred_target = "native"
 
-description = "A pure MoonBit MoQ (Media over QUIC) Relay & SFU"
+description = "A MoonBit Media over QUIC relay and SFU with a portable protocol core"
 
 import {
   "moonbitlang/async@0.22.11",
