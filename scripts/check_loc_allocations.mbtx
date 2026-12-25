@@ -1,0 +1,67 @@
+----
+import {
+  "moonbitlang/async/fs",
+  "moonbitlang/core/env",
+}
+----
+
+// Diagnostic for the generated Native release C. This checks direct allocator
+// sites, not OS memory use. Revisit the matcher if the compiler changes its ABI.
+
+///|
+async fn main {
+  let args = @env.args()
+  let file = if args.length() == 2 {
+    args[1]
+  } else {
+    "_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.c"
+  }
+  let source = @fs.read_file(file).text()
+  let functions = [
+    "parse__loc__properties", "scan__loc__properties", "seen__once", "pack__marking",
+    "read__kvp", "read__vi64",
+  ]
+  let found : Set[String] = Set([])
+  let mut unexpected = 0
+  for section in source.split("\nstatic ") {
+    guard section.split_once("\n") is Some((signature, rest)) else { continue }
+    if !signature.contains("websprit8lunacast") {
+      continue
+    }
+    for name in functions {
+      if !signature.has_suffix(name + "(") {
+        continue
+      }
+      guard rest.split_once("\n}") is Some((body, _)) && body.contains("{") else {
+        continue
+      }
+      // Skip forward declarations preceding the native function bodies.
+      if body.contains(");") && !body.contains(") {") {
+        continue
+      }
+      if found.contains(name) {
+        fail("Ambiguous generated symbol: " + name)
+      }
+      found.insert(name)
+      let mut sites = 0
+      for line in body.split("\n") {
+        if line.contains("moonbit_malloc(") &&
+          !line.contains("WireError_2eWireError") &&
+          !line.contains("LocError_2eLocError") {
+          sites += 1
+        }
+      }
+      println("\{name} direct non-error allocations: \{sites}")
+      unexpected += sites
+    }
+  }
+  guard unexpected == 0 else {
+    fail("Unexpected allocation sites: \{unexpected}")
+  }
+  for name in functions {
+    guard found.contains(name) else {
+      fail("Missing generated symbol: " + name)
+    }
+  }
+  println("LOC_ALLOCATIONS_OK")
+}

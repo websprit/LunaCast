@@ -114,6 +114,7 @@ priv struct ActivePeerConn {
   bwe : @sfu.PeerBandwidthAllocator
   switcher : @sfu.SimulcastSwitcher
   /// Reusable hot-path scratch buffers avoiding per-wake / per-object allocations.
+  quic_events : Array[@driver.PeerEvent]
   deferred_bidi : Array[(UInt64, Bytes, Bool)]
   wt_deferred_bidi : Array[(UInt64, Bytes, Bool)]
   pending_releases : Array[(UInt64, Int64)]
@@ -182,6 +183,7 @@ fn ActivePeerConn::new(
     published_tracks: [],
     bwe: @sfu.PeerBandwidthAllocator::new(),
     switcher: @sfu.SimulcastSwitcher::new(),
+    quic_events: [],
     deferred_bidi: [],
     wt_deferred_bidi: [],
     pending_releases: [],
@@ -802,8 +804,10 @@ fn ActivePeerConn::on_quic_session_wake(
 
   // 2. Drain QUIC events -> feed unidirectional streams (`SETUP`!) BEFORE bidirectional streams.
   self.deferred_bidi.clear()
-  for qev in sess.take_events() {
+  sess.drain_events_into(self.quic_events)
+  for qev in self.quic_events {
     if !self.ingress.allow_event(qev, now_ms) {
+      self.quic_events.clear()
       sess.close(
         @wire.err_internal_error,
         b"ingress rate exceeded",
@@ -867,6 +871,7 @@ fn ActivePeerConn::on_quic_session_wake(
       }
     }
   }
+  self.quic_events.clear()
   for item in self.deferred_bidi {
     let (bsid, bdata, bfin) = item
     self.moqt.on_bidi_stream_data(bsid, bdata[:], bfin)

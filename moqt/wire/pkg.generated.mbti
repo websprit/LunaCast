@@ -319,6 +319,8 @@ pub fn put_varint_into(FixedArray[Byte], Int32, UInt64) -> Int32
 
 pub fn ranges_contain(Array[FilterRange], UInt64) -> Bool
 
+pub fn read_kvp(BytesView, UInt64, UInt64) -> KvpView raise WireError
+
 pub let req_err_conflicting_filters : UInt64
 
 pub let req_err_does_not_exist : UInt64
@@ -497,6 +499,13 @@ pub(all) enum KeyValuePair {
   BytesPair(UInt64, Bytes)
 }
 pub fn KeyValuePair::key(Self) -> UInt64
+
+pub struct KvpView {
+  key : UInt64
+  integer : UInt64
+  bytes : BytesView
+  consumed : Int32
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) struct Location {

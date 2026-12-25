@@ -50,7 +50,7 @@ priv struct PluginPeer {
   bbr : Bool
   mut active : Bool
   mut next_uni : UInt64
-  mut events : Array[PeerEvent]
+  events : Array[PeerEvent]
 }
 
 ///|
@@ -90,9 +90,26 @@ pub fn QuicPeer::is_active(self : QuicPeer) -> Bool {
 
 ///|
 pub fn QuicPeer::take_events(self : QuicPeer) -> Array[PeerEvent] {
+  let events = []
+  self.drain_events_into(events)
+  events
+}
+
+///|
+/// Replace a reusable batch with newly available events in transport order.
+/// The caller owns the buffer and can clear it after processing the payloads.
+///
+/// ```mbt nocheck
+/// let batch : Array[@driver.PeerEvent] = []
+/// peer.drain_events_into(batch)
+/// ```
+pub fn QuicPeer::drain_events_into(
+  self : QuicPeer,
+  result : Array[PeerEvent],
+) -> Unit {
+  result.clear()
   match self.backend {
-    Moon(s) => {
-      let result : Array[PeerEvent] = []
+    Moon(s) =>
       for event in s.take_events() {
         match event {
           Connected => result.push(Connected)
@@ -109,12 +126,9 @@ pub fn QuicPeer::take_events(self : QuicPeer) -> Array[PeerEvent] {
             }
         }
       }
-      result
-    }
     Foreign(p) => {
-      let result = p.events
-      p.events = []
-      result
+      result.append(p.events)
+      p.events.clear()
     }
   }
 }

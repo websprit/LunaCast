@@ -321,62 +321,67 @@ fn seen_once(seen : UInt64, bit : UInt64) -> UInt64 raise @wire.WireError {
 /// Searches both outer mutable properties and single-level `IMMUTABLE_PROPERTIES (0x0B)` per
 /// `draft-ietf-moq-transport-23` §10.7 and `draft-ietf-moq-loc-05` §3.1.2.
 pub fn parse_loc_properties(props : BytesView) -> LocFastMeta raise LocError {
-  let mut timescale = 0UL
-  let mut timestamp = 0UL
-  let mut packed = 0UL
+  scan_loc_properties(props, LocFastMeta::empty(), false) catch {
+    @wire.WireError(_, why) => raise LocError(why)
+  }
+}
+
+///|
+/// Carry the scalar accumulator through at most one immutable block. Keeping
+/// these fields local avoids boxing mutable variables in visitor closures.
+fn scan_loc_properties(
+  props : BytesView,
+  initial : LocFastMeta,
+  nested : Bool,
+) -> LocFastMeta raise @wire.WireError {
+  let mut timescale = initial.timescale
+  let mut timestamp = initial.timestamp
+  let mut packed = initial.packed
   let mut saw_immutable = false
-  let handle_kv = fn(
-    k : UInt64,
-    iv : UInt64,
-    bv : BytesView,
-  ) raise @wire.WireError {
+  let mut offset = 0
+  let mut prev = 0UL
+  while offset < props.length() {
+    let kv = @wire.read_kvp(props[offset:], prev, @wire.err_malformed_object)
+    let k = kv.key
+    prev = k
+    offset += kv.consumed
     if k == prop_timescale {
       packed = seen_once(packed, FLAG_HAS_TIMESCALE)
-      timescale = iv
+      timescale = kv.integer
     } else if k == prop_timestamp {
       packed = seen_once(packed, FLAG_HAS_TIMESTAMP)
-      timestamp = iv
+      timestamp = kv.integer
     } else if k == prop_audio_level {
-      if iv > 0xFFUL {
+      if kv.integer > 0xFFUL {
         raise @wire.WireError(0UL, "AUDIO_LEVEL exceeds 8 bits")
       }
-      packed = seen_once(packed, FLAG_HAS_AUDIO_LEVEL) | (iv << 32)
+      packed = seen_once(packed, FLAG_HAS_AUDIO_LEVEL) | (kv.integer << 32)
     } else if k == prop_video_frame_marking {
       if (packed & FLAG_HAS_VIDEO_MARKING) != 0UL {
         raise @wire.WireError(0UL, "duplicate LOC property")
       }
-      packed = packed | pack_marking(bv)
-    }
-  }
-  @wire.each_kvp(props, @wire.err_malformed_object, fn(
-    k,
-    iv,
-    bv,
-  ) raise @wire.WireError {
-    if k == prop_immutable_properties {
+      packed = packed | pack_marking(kv.bytes)
+    } else if k == prop_immutable_properties {
+      if nested {
+        raise @wire.WireError(
+          @wire.err_malformed_object, "nested IMMUTABLE_PROPERTIES",
+        )
+      }
       if saw_immutable {
         raise @wire.WireError(
           @wire.err_malformed_object, "duplicate IMMUTABLE_PROPERTIES",
         )
       }
       saw_immutable = true
-      @wire.each_kvp(bv, @wire.err_malformed_object, fn(
-        ik,
-        iiv,
-        ibv,
-      ) raise @wire.WireError {
-        if ik == prop_immutable_properties {
-          raise @wire.WireError(
-            @wire.err_malformed_object, "nested IMMUTABLE_PROPERTIES",
-          )
-        }
-        handle_kv(ik, iiv, ibv)
-      })
-    } else {
-      handle_kv(k, iv, bv)
+      let inner = scan_loc_properties(
+        kv.bytes,
+        { timescale, timestamp, packed, },
+        true,
+      )
+      timescale = inner.timescale
+      timestamp = inner.timestamp
+      packed = inner.packed
     }
-  }) catch {
-    @wire.WireError(_, why) => raise LocError(why)
   }
   { timescale, timestamp, packed, }
 }

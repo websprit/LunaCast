@@ -832,38 +832,12 @@ pub fn write_varint(buf : Buffer, v : UInt64) -> Unit {
 /// Decode one MOQT `draft-23` §8.1 `vi64` variable-length integer (including valid non-minimal
 /// encodings such as `0x8000` or `0xc00000` for `0`). Returns `None` if `view` is truncated.
 pub fn decode_varint(view : BytesView) -> (UInt64, Int32)? {
-  if view.length() == 0 {
-    return None
-  }
-  let b0 = view.unsafe_get(0).to_int()
-  if (b0 & 0x80) == 0 {
-    return Some((b0.to_uint64(), 1))
-  }
-  let (total_len, mask) = if (b0 & 0xC0) == 0x80 {
-    (2, 0x3F)
-  } else if (b0 & 0xE0) == 0xC0 {
-    (3, 0x1F)
-  } else if (b0 & 0xF0) == 0xE0 {
-    (4, 0x0F)
-  } else if (b0 & 0xF8) == 0xF0 {
-    (5, 0x07)
-  } else if (b0 & 0xFC) == 0xF8 {
-    (6, 0x03)
-  } else if (b0 & 0xFE) == 0xFC {
-    (7, 0x01)
-  } else if b0 == 0xFE {
-    (8, 0x00)
+  let v = read_vi64(view)
+  if v.size == 0 {
+    None
   } else {
-    (9, 0x00)
+    Some((v.value, v.size))
   }
-  if view.length() < total_len {
-    return None
-  }
-  let mut acc = (b0 & mask).to_uint64()
-  for i = 1; i < total_len; i = i + 1 {
-    acc = (acc << 8) | view.unsafe_get(i).to_uint64()
-  }
-  Some((acc, total_len))
 }
 
 ///|
@@ -917,13 +891,12 @@ fn Cursor::remaining(self : Cursor) -> Int32 {
 
 ///|
 fn Cursor::u64(self : Cursor) -> UInt64 raise WireError {
-  match decode_varint(self.buf[self.off:]) {
-    Some((v, n)) => {
-      self.off += n
-      v
-    }
-    None => raise WireError(self.trunc_code, "truncated varint")
+  let v = read_vi64(self.buf[self.off:])
+  if v.size == 0 {
+    raise WireError(self.trunc_code, "truncated varint")
   }
+  self.off += v.size
+  v.value
 }
 
 ///|

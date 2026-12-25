@@ -880,3 +880,35 @@ test "stalled uni credit bounds repair replies independently of rate and STOP fr
   assert_true(a.pc.admit_repair(a.sess, 3001UL))
   assert_eq(a.pc.moqt.state(), Established)
 }
+
+///|
+test "draining QUIC events replaces a peer's batch and never replays old payloads" {
+  let relay = @relay.RelayEngine::new()
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  let p = RepairTestPeer::new(relay, cert)
+  let events : Array[@driver.PeerEvent] = [Closed(99UL)]
+  p.sess.drain_events_into(events)
+  assert_true(events.any(fn(ev) { ev is Connected }))
+  assert_false(events.any(fn(ev) { ev is Closed(_) }))
+  for i in 1..<=2 {
+    let sid = p.client.open_uni()
+    p.client.write(sid, b"payload", fin=true)
+    let us = 30000L + i.to_int64() * 2000L
+    for pkt in p.client.poll_out(us) {
+      p.endpoint.recv(
+        pkt,
+        @socket.Addr::parse("127.0.0.1:9000"),
+        us + 500L,
+        wall=@async.now() / 1000L,
+      )
+    }
+    p.sess.drain_events_into(events)
+    assert_true(
+      events.any(fn(ev) {
+        ev is Readable(id, bytes, true) && id == sid && bytes == b"payload"
+      }),
+    )
+    p.sess.drain_events_into(events)
+    assert_true(events.is_empty())
+  }
+}

@@ -139,6 +139,7 @@ pub struct QuicPeer {
 pub fn QuicPeer::alpn(Self) -> String?
 pub fn QuicPeer::buffered(Self, UInt64) -> UInt64
 pub fn QuicPeer::close(Self, UInt64, Bytes, Int64, application? : Bool) -> Unit
+pub fn QuicPeer::drain_events_into(Self, Array[PeerEvent]) -> Unit
 pub fn QuicPeer::from_moon(@conn.Session[@socket.Addr]) -> Self
 pub fn QuicPeer::is_active(Self) -> Bool
 pub fn QuicPeer::keepalive(Self, Int64) -> Bool

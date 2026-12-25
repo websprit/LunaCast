@@ -159,23 +159,13 @@ pub fn each_kvp(
   trunc_code : UInt64,
   f : (UInt64, UInt64, BytesView) -> Unit raise WireError,
 ) -> Unit raise WireError {
-  let c = Cursor::new(view, trunc_code)
+  let mut offset = 0
   let mut prev = 0UL
-  while c.remaining() > 0 {
-    let delta = c.u64()
-    if delta > 0xFFFF_FFFF_FFFF_FFFFUL - prev {
-      raise WireError(
-        err_delta_encoding_overflow, "Key-Value-Pair type overflow",
-      )
-    }
-    let k = prev + delta
-    prev = k
-    if (k & 1UL) == 0UL {
-      f(k, c.u64(), view[0:0])
-    } else {
-      let v = c.len_view(max_kvp_value_bytes, err_field_length_exceeded)
-      f(k, 0UL, v)
-    }
+  while offset < view.length() {
+    let kv = read_kvp(view[offset:], prev, trunc_code)
+    f(kv.key, kv.integer, kv.bytes)
+    prev = kv.key
+    offset += kv.consumed
   }
 }
 
