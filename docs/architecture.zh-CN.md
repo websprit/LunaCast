@@ -407,7 +407,7 @@ LunaCast/
 | **Phase 2** | UDP、CID 路由与 WebTransport draft-17 | `scripts/bench_phase2_udp.sh` 报告双进程回环吞吐的最小值、中位数与最大值。`scripts/interop_phase2_chrome.sh` 在 Chrome 中验证 WebTransport 流、数据报、MOQT draft-23 发布订阅和优雅关闭。 |
 | **Phase 3** | MOQT draft-23、LOC 与 MSF | Native 和 Wasm-GC 测试覆盖线格式向量、异常输入、会话状态转换及 `ObjectChunk` 零拷贝交付。`scripts/interop_phase5_imquic.sh` 验证原生 QUIC 与 WebTransport 互操作。 |
 | **Phase 4** | 中继扇出、`TrackCache` 与 `PeerPacer` | `scripts/bench_phase4_relay.sh` 测量 4 KiB 对象一推百端的扇出延迟和 1,000 个对端的峰值 RSS 增量。长稳测试覆盖 64 MiB 缓存上限、对端进出、拥塞裁剪与资源回收。可通过 `SOAK_SECONDS` 设置时长。 |
-| **Phase 5** | Worker 故障、端口迁移、eBPF 分流、mTLS 级联与真实 QUIC 连接 RSS | `scripts/bench_phase5_cluster.sh` 强制终止四个 Worker 中的一个，要求至少保留 6 个订阅端、交付 180 个对象并完成 18 次端口迁移。另启的服务端需向默认 100 个订阅端中的至少 95 个交付数据，且每个订阅端平均 RSS 增量低于 64 KiB。 |
+| **Phase 5** | Worker 故障、端口迁移、eBPF 分流、mTLS 级联与真实 QUIC 连接 RSS | `scripts/bench_phase5_cluster.sh` 强制终止四个 Worker 中的一个，要求至少保留 6 个订阅端、交付 180 个对象并完成 18 次端口迁移。独立探测等到订阅确认后再发送，按组号、对象编号和载荷核对，每个接收端只计一次。默认要求 100 个订阅端中至少 95 个收到数据，且每个订阅端平均 RSS 增量低于 64 KiB。 |
 | **Phase 6** | SFU、SFrame、Wasm-GC SDK、JWT 认证与房间管理 | Chrome 测试加载 `web/lunacast_wasm.wasm`，检查 WebTransport 和 WebSocket `QMUX-v1` 跨传输交付、MSF 房间目录和 LOC 关键帧。`scripts/test_sframe_webcrypto.mjs` 验证 MoonBit 与 WebCrypto 的加密和密钥轮换互操作。 |
 | **Phase 7** | Simulcast、`RelayEngine::rebind_subscription_track` 与房间令牌 | 浏览器示例验证按独立关键帧切换 MSF `altGroup` 中的轨道、保持订阅端 `tx_alias` 不变，并使用 `lunacast token` 签发的 JWT 加入房间。 |
 | **演进阶段 1–4** | 协议矩阵、SFrame 纪元轮换、集群路由、租户配额与 CLI | `scripts/check_protocol_matrix.py` 检查协议版本矩阵。`scripts/test_cli_e2e.sh` 验证媒体管道，`scripts/bench_netem_matrix.sh` 按配置的丢包、时延和乱序条件测量交付情况。 |

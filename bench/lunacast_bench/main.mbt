@@ -169,56 +169,99 @@ async fn run_e2e_4w(server_ep : String, cert_der : Bytes) -> Unit {
 }
 
 ///|
+let rss_probe_payload : Bytes = b"live-quic-rss"
+
+///|
+// A QUIC receive batch may contain only control packets. Give each subscriber
+// one pass and allow up to one second for late batches, counting each peer once.
+async fn count_rss_deliveries(
+  n : Int32,
+  flush : async () -> Unit,
+  poll : async (Int32) -> Array[(UInt64, UInt64, Bytes)],
+) -> Int32 {
+  let seen = Array::make(n, false)
+  let mut delivered = 0
+  let start = @bench.monotonic_clock_start()
+  for round in 0..<32 {
+    if delivered == n || @async.is_being_cancelled() {
+      break
+    }
+    flush()
+    for i in 0..<n {
+      if seen[i] {
+        continue
+      }
+      if round > 0 && @bench.monotonic_clock_end(start) >= 1_000_000.0 {
+        return delivered
+      }
+      if poll(i).contains((1UL, 0UL, rss_probe_payload)) {
+        seen[i] = true
+        delivered += 1
+      }
+    }
+  }
+  delivered
+}
+
+///|
 async fn run_rss_clients(
   server_ep : String,
   cert_der : Bytes,
   num_conns : Int32,
   hold_ms : Int32,
 ) -> Unit {
+  guard num_conns > 0 else { fail("rss-clients needs at least one subscriber") }
   let track : @wire.FullTrackName = {
     track_ns: { parts: [b"rss", b"fullstack"], },
     name: b"vid",
   }
   let pub_cli = @testkit.MoqtNetClient::connect(server_ep, cert_der)
+  defer pub_cli.close()
   if !pub_cli.wait_established(max_steps=120) {
-    abort("rss publisher failed")
+    fail("rss publisher failed")
   }
-  ignore(pub_cli.publish_track(track, 0UL))
+  guard pub_cli.publish_track(track, 0UL) else {
+    fail("rss publish request failed")
+  }
   for i = 0; i < 20 && pub_cli.pub_ok_count() == 0; i = i + 1 {
     pub_cli.pump_once(wait_ms=5)
   }
+  guard pub_cli.pub_ok_count() > 0 else { fail("rss publish not confirmed") }
 
   let clients : Array[@testkit.MoqtNetClient] = Array(capacity=num_conns)
+  defer (for c in clients {
+    c.close()
+  })
   for i = 0; i < num_conns; i = i + 1 {
     let c = @testkit.MoqtNetClient::connect(server_ep, cert_der)
+    clients.push(c)
     if !c.wait_established(max_steps=120) {
-      abort("rss client \{i} failed handshake")
+      fail("rss client \{i} failed handshake")
     }
-    ignore(c.subscribe_track(track))
-    for k = 0; k < 6 && c.sub_ok_count() == 0; k = k + 1 {
+    guard c.subscribe_track(track) else {
+      fail("rss client \{i} subscribe request failed")
+    }
+    for k = 0; k < 32 && c.sub_ok_count() == 0; k = k + 1 {
       c.pump_once(wait_ms=3)
     }
-    clients.push(c)
+    guard c.sub_ok_count() > 0 else { fail("rss client \{i} not subscribed") }
   }
 
   // Push one live object across all `num_conns` active QUIC + MOQT + Relay sessions!
   let props = mk_kf_props(0UL)
-  pub_cli.send_subgroup_object(0UL, 1UL, 0UL, props[:], b"live-quic-rss"[:])
-  pub_cli.pump_once(wait_ms=5)
-  let mut delivered = 0
-  for c in clients {
-    c.pump_once(wait_ms=4)
-    delivered += c.take_received_objects().length()
-  }
+  pub_cli.send_subgroup_object(0UL, 1UL, 0UL, props[:], rss_probe_payload[:])
+  let delivered = count_rss_deliveries(
+    num_conns,
+    () => pub_cli.pump_once(wait_ms=5),
+    i => {
+      clients[i].pump_once(wait_ms=4)
+      clients[i].take_received_objects()
+    },
+  )
   @stdio.stdout.write(
     "RSS_CLIENTS_READY conns=\{num_conns} delivered=\{delivered}\n",
   )
   @async.sleep(hold_ms)
-
-  pub_cli.close()
-  for c in clients {
-    c.close()
-  }
 }
 
 ///|

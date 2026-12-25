@@ -3,6 +3,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+CONNS="${CONNS:-100}"
+if ! [[ "$CONNS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "CONNS must be a positive subscriber count" >&2
+  exit 2
+fi
 echo "=== LunaCast Phase 5 Multi-Process Cluster & Full-Stack RSS Verification ==="
 echo "Host: $(uname -s) $(uname -r) $(uname -m)"
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -176,7 +181,6 @@ SERVER_PID=$!
 wait_healthz "http://127.0.0.1:${ADMIN_1W}/healthz"
 IDLE_RSS_KB=$(get_rss_kb "$SERVER_PID")
 
-CONNS="${CONNS:-100}"
 "$BENCH" rss-clients "127.0.0.1:${PORT_1W}" "$SEED" "$CONNS" 800 >"$TMP_CLI" 2>&1 &
 CLI_PID=$!
 
@@ -207,7 +211,7 @@ m = re.search(r"RSS_CLIENTS_READY conns=(\d+) delivered=(\d+)", text)
 assert m, f"Missing RSS_CLIENTS_READY in:\n{text}"
 got_conns, delivered = map(int, m.groups())
 assert got_conns == conns, f"Expected {conns} live clients, got {got_conns}"
-assert delivered >= int(conns * 0.95), f"Expected >= 95% live delivery, got {delivered}/{conns}"
+assert 95 * conns <= 100 * delivered <= 100 * conns, f"Expected 95-100% live delivery, got {delivered}/{conns}"
 assert per_kb < 64.0, f"Per-connection RSS {per_kb:.2f} KiB exceeded 64 KiB budget!"
 print(f"ASSERT_RSS_OK: conns={got_conns}, delivered={delivered}, per_conn_kb={per_kb:.2f} KiB (< 64 KiB)")
 PY
