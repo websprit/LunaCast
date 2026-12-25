@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/testkit"
 
 import {
@@ -11,9 +11,7 @@ import {
 // Errors
 
 // Types and methods
-pub struct MoqtNetClient {
-  // private fields
-}
+type MoqtNetClient
 pub fn MoqtNetClient::cancel_request_stream(Self, UInt64) -> Bool
 pub fn MoqtNetClient::close(Self) -> Unit
 pub fn MoqtNetClient::close_code(Self) -> UInt64?

@@ -4,13 +4,13 @@
 
 ///|
 /// Opaque server certificate bundle keeping `priv_key` strictly encapsulated inside `driver`.
-pub struct ServerCert {
-  priv cert_der : Bytes
-  priv priv_key : @x509.PrivateKey
-  priv sha256_bytes : Bytes
-  priv sha256_hex : String
-  priv not_before : Int64
-  priv not_after : Int64
+struct ServerCert {
+  cert_der : Bytes
+  priv_key : @x509.PrivateKey
+  sha256_bytes : Bytes
+  sha256_hex : String
+  not_before : Int64
+  not_after : Int64
 }
 
 ///|
@@ -450,8 +450,8 @@ pub fn build_tls_server(
 /// during background rotation without leaking `@tls` types across `server/` package boundaries.
 /// Note: upstream `@tls.Server.key` is immutable; to rotate the underlying ECDSA private key,
 /// perform a rolling restart with a new `--cert-seed-file`.
-pub struct RotatingTlsServer {
-  priv srv : @tls.Server
+struct RotatingTlsServer {
+  srv : @tls.Server
 }
 
 ///|

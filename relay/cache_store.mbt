@@ -190,15 +190,15 @@ fn GroupRing::insert_at(
 /// Worker-wide shared memory ceiling across all active `TrackCache` instances.
 /// Uses an $O(1)$ intrusive doubly-linked list over non-empty tracks ordered from LRU (`lru_head`)
 /// to MRU (`lru_tail`).
-pub struct GlobalCacheBudget {
-  priv cap_bytes : Int64
-  priv mut total_bytes : Int64
-  priv tracks : Array[TrackCache]
-  priv mut lru_head : Int32
-  priv mut lru_tail : Int32
-  priv mut evicted_groups : UInt64
-  priv mut evicted_objects : UInt64
-  priv mut oversize_skipped : UInt64
+struct GlobalCacheBudget {
+  cap_bytes : Int64
+  mut total_bytes : Int64
+  tracks : Array[TrackCache]
+  mut lru_head : Int32
+  mut lru_tail : Int32
+  mut evicted_groups : UInt64
+  mut evicted_objects : UInt64
+  mut oversize_skipped : UInt64
 }
 
 ///|
@@ -381,25 +381,25 @@ fn GlobalCacheBudget::make_room(
 
 ///|
 /// Per-track bounded ring/keyframe `GroupCache`.
-pub struct TrackCache {
-  priv track_id : TrackId
-  priv mode : CacheMode
-  priv cap_bytes : Int64
-  priv max_objects_per_group : Int32
-  priv budget : GlobalCacheBudget
-  priv mut budget_slot : Int32
-  priv mut lru_prev : Int32
-  priv mut lru_next : Int32
-  priv mut in_lru : Bool
-  priv groups : GroupRing
-  priv inflight : Array[StreamingCacheSlot]
-  priv mut bytes_used : Int64
-  priv mut largest : ObjLocation
-  priv mut latest_keyframe_group : UInt64
-  priv mut has_keyframe : Bool
-  priv mut has_evicted : Bool
-  priv mut max_evicted_group : UInt64
-  priv mut max_cache_duration_ms : UInt64
+struct TrackCache {
+  track_id : TrackId
+  mode : CacheMode
+  cap_bytes : Int64
+  max_objects_per_group : Int32
+  budget : GlobalCacheBudget
+  mut budget_slot : Int32
+  mut lru_prev : Int32
+  mut lru_next : Int32
+  mut in_lru : Bool
+  groups : GroupRing
+  inflight : Array[StreamingCacheSlot]
+  mut bytes_used : Int64
+  mut largest : ObjLocation
+  mut latest_keyframe_group : UInt64
+  mut has_keyframe : Bool
+  mut has_evicted : Bool
+  mut max_evicted_group : UInt64
+  mut max_cache_duration_ms : UInt64
 }
 
 ///|

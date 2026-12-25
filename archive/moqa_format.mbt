@@ -181,17 +181,17 @@ pub fn decode_moqa_bytes(
 
 ///|
 /// Streaming `.moqa` file writer with incremental disk-backed MSF `mediatimeline` indexing (`0600`).
-pub struct MoqaFileWriter {
-  priv moqa_path : String
-  priv ndjson_path : String
-  priv timeline_json_path : String
-  priv moqa_file : @fs.File
-  priv ndjson_file : @fs.File
-  priv mut index_track : String?
-  priv mut index_clock : TrackTimelineClock?
-  priv mut records_written : UInt64
-  priv mut timeline_entries : UInt64
-  priv mut closed : Bool
+struct MoqaFileWriter {
+  moqa_path : String
+  ndjson_path : String
+  timeline_json_path : String
+  moqa_file : @fs.File
+  ndjson_file : @fs.File
+  mut index_track : String?
+  mut index_clock : TrackTimelineClock?
+  mut records_written : UInt64
+  mut timeline_entries : UInt64
+  mut closed : Bool
 }
 
 ///|

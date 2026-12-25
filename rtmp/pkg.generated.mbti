@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/rtmp"
 
 import {
@@ -103,9 +103,7 @@ pub(all) struct DemuxedVideoFrame {
   annexb_payload : Bytes
 }
 
-pub struct FlvAudioDemuxer {
-  // private fields
-}
+type FlvAudioDemuxer
 pub fn FlvAudioDemuxer::audio_config(Self) -> Bytes
 pub fn FlvAudioDemuxer::channels(Self) -> Int32
 pub fn FlvAudioDemuxer::codec(Self) -> String
@@ -113,16 +111,12 @@ pub fn FlvAudioDemuxer::demux(Self, UInt32, BytesView) -> DemuxedAudioFrame? rai
 pub fn FlvAudioDemuxer::new() -> Self
 pub fn FlvAudioDemuxer::sample_rate(Self) -> Int32
 
-pub struct FlvVideoDemuxer {
-  // private fields
-}
+type FlvVideoDemuxer
 pub fn FlvVideoDemuxer::codec(Self) -> String
 pub fn FlvVideoDemuxer::demux(Self, UInt32, BytesView) -> DemuxedVideoFrame? raise RtmpError
 pub fn FlvVideoDemuxer::new() -> Self
 
-pub struct RtmpChunkReader {
-  // private fields
-}
+type RtmpChunkReader
 pub fn RtmpChunkReader::chunk_size(Self) -> Int32
 pub fn RtmpChunkReader::feed(Self, BytesView, (RtmpMessage) -> Unit) -> Unit raise RtmpError
 pub fn RtmpChunkReader::new() -> Self

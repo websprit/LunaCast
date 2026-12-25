@@ -80,6 +80,13 @@ jobs:
           make -C bpf linux-attach-check
           make -C bpf clean
 
+      - name: Run the pinned MoonQUIC library tests separately
+        run: |
+          snapshot="$(mktemp -d)"
+          git -C vendor/moonquic archive HEAD moon.mod src | tar -x -C "$snapshot"
+          cd "$snapshot"
+          moon test --target native -j 2
+
       - name: Run Native & Wasm-GC unit test suites
         run: |
           moon test --target native -j 2

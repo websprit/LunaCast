@@ -39,7 +39,7 @@ The organizer controls membership locally. The issuer stores invitation and medi
 ## 2. Prerequisites & Browser Matrix
 
 ### Build & Local Run Requirements
-- Run `git submodule update --init --recursive` in the checkout before building from source or with Docker. The workspace loads `vendor/moonquic`.
+- Run `git submodule update --init --recursive` and `python3 scripts/check_package_boundaries.py` in the checkout to compare `websprit/moonquic@0.4.2` with the source in `vendor/moonquic`.
 - **MoonBit toolchain** (`moon`) for building `cmd/lunacast` (Native) and `wasm_sdk` (`wasm-gc`).
 - **Python 3.10+** (standard library only) for `examples/meeting_dev_server.py`.
 - **OpenSSL** (bundled on macOS/Linux) for automatic LAN self-signed TLS certificates; optional **`mkcert`** for locally trusted certificates.

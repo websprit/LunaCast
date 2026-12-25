@@ -229,6 +229,33 @@ def label(rel: str) -> str:
     return rel if rel else "(root)"
 
 
+def check_moonquic(root: pathlib.Path, nodes: list[dict]) -> list[str]:
+    """Compare the resolved release with the Git snapshot, excluding examples."""
+    packages = [node for node in nodes if node["module"] == MOONQUIC_MODULE]
+    if not packages or any(node["source"]["kind"] != "registry" for node in packages):
+        return [f"{MOONQUIC_MODULE} must resolve from Mooncakes"]
+    if any(node["module"] == "moonbitstack/moonquic" for node in nodes):
+        return ["Unexpected second MoonQUIC implementation in the dependency graph"]
+
+    reference = root / MOONQUIC_DIR
+    installed = root / ".mooncakes" / MOONQUIC_MODULE
+    # The fork publishes its six library packages and their tests. Git also
+    # carries runnable examples, which are outside the distributed module.
+    expected = {
+        p.relative_to(reference)
+        for p in (reference / "src").rglob("*")
+        if p.is_file() and not p.is_relative_to(reference / "src/examples")
+    }
+    expected.update(map(pathlib.Path, ("moon.mod", "LICENSE", "NOTICE", "README.md")))
+    actual = {p.relative_to(installed) for p in installed.rglob("*") if p.is_file()}
+    problems = [f"MoonQUIC file set differs for {p}" for p in sorted(expected ^ actual)]
+    for path in sorted(expected & actual):
+        a, b = reference / path, installed / path
+        if not a.is_file() or a.read_bytes() != b.read_bytes():
+            problems.append(f"MoonQUIC release differs from {MOONQUIC_DIR}/{path}")
+    return problems
+
+
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     quic_dir = root / MOONQUIC_DIR
@@ -255,17 +282,7 @@ def main() -> int:
     local_ids = {
         nid for nid in graph["root"] if nodes[nid]["module"] == MODULE_NAME
     }
-    failures: list[str] = []
-
-    # Source builds use the pinned checkout. The ZIP consumer check separately
-    # exercises registry resolution without this workspace or the submodule.
-    quic = [node for node in nodes if node["module"] == MOONQUIC_MODULE]
-    if not quic or any(
-        node["source"]["kind"] != "local"
-        or pathlib.Path(node["source"]["path"]).resolve() != quic_dir.resolve()
-        for node in quic
-    ):
-        failures.append(f"{MOONQUIC_MODULE} must resolve to vendor/moonquic through moon.work")
+    failures = check_moonquic(root, nodes)
 
     # 1. Every local package must be classified.
     for nid in sorted(local_ids, key=lambda i: nodes[i]["rel"]):

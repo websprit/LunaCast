@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/relay"
 
 import {
@@ -98,9 +98,7 @@ pub(all) enum FetchResult {
   Error(code~ : UInt64, reason~ : String)
 }
 
-pub struct GlobalCacheBudget {
-  // private fields
-}
+type GlobalCacheBudget
 pub fn GlobalCacheBudget::cap_bytes(Self) -> Int64
 pub fn GlobalCacheBudget::evicted_groups(Self) -> UInt64
 pub fn GlobalCacheBudget::evicted_objects(Self) -> UInt64
@@ -123,9 +121,7 @@ pub(all) enum NamespaceNotify {
   Done(peer~ : PeerId, request_id~ : UInt64, suffix~ : @wire.TrackNamespace)
 }
 
-pub struct NamespaceTrie {
-  // private fields
-}
+type NamespaceTrie
 pub fn NamespaceTrie::each_published_under(Self, @wire.TrackNamespace, (@wire.TrackNamespace, PeerId) -> Unit) -> Unit
 pub fn NamespaceTrie::match_publishers(Self, @wire.TrackNamespace) -> Array[PeerId]
 pub fn NamespaceTrie::match_subscribers(Self, @wire.TrackNamespace, (NsSubscriber, @wire.TrackNamespace) -> Unit) -> Unit
@@ -185,9 +181,7 @@ pub fn PeerId::index(Self) -> Int32
 pub fn PeerId::invalid() -> Self
 pub fn PeerId::is_valid(Self) -> Bool
 
-pub struct PeerPacer {
-  // private fields
-}
+type PeerPacer
 pub fn PeerPacer::abort_subgroup(Self, SubKey, UInt64, UInt64, UInt64) -> Unit
 pub fn PeerPacer::carry_opened_streams(Self, SubKey, UInt64) -> Unit
 pub fn PeerPacer::clear_subscription(Self, SubKey, code? : UInt64) -> UInt64
@@ -247,9 +241,7 @@ pub(all) struct RelayConfig {
 }
 pub fn RelayConfig::default() -> Self
 
-pub struct RelayEngine {
-  // private fields
-}
+type RelayEngine
 pub fn RelayEngine::active_unpaused_subscribers(Self, @wire.FullTrackName) -> Int32
 pub fn RelayEngine::add_peer(Self, is_server_side? : Bool, is_internal? : Bool, stream_write_watermark_bytes? : Int32) -> PeerId?
 pub fn RelayEngine::config(Self) -> RelayConfig
@@ -352,9 +344,7 @@ pub(all) struct SlotKey {
 pub fn SlotKey::invalid() -> Self
 pub fn SlotKey::is_valid(Self) -> Bool
 
-pub struct SlotMap[T] {
-  // private fields
-}
+type SlotMap[T]
 pub fn[T] SlotMap::capacity_used(Self[T]) -> Int32
 pub fn[T] SlotMap::contains(Self[T], SlotKey) -> Bool
 pub fn[T] SlotMap::each(Self[T], (SlotKey, T) -> Unit) -> Unit
@@ -390,9 +380,7 @@ pub(all) enum SubscribeResult {
   ProtocolError(code~ : UInt64, reason~ : String)
 }
 
-pub struct TrackCache {
-  // private fields
-}
+type TrackCache
 pub fn TrackCache::abort_subgroup(Self, UInt64, UInt64) -> Unit
 pub fn TrackCache::bytes_used(Self) -> Int64
 pub fn TrackCache::clear(Self) -> Unit

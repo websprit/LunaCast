@@ -96,12 +96,12 @@ priv struct RoomState {
 }
 
 ///|
-pub struct RoomManager {
-  priv rooms : Map[String, RoomState]
-  priv webhooks : Array[WebhookEvent]
+struct RoomManager {
+  rooms : Map[String, RoomState]
+  webhooks : Array[WebhookEvent]
   /// Monotonic catalog `group_id` floor across room destroy/recreate cycles so returning or
   /// lingering subscribers never see a regressed `(group_id, object_id)` on the same room catalog.
-  priv mut catalog_seq_floor : UInt64
+  mut catalog_seq_floor : UInt64
 }
 
 ///|

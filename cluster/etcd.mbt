@@ -3,23 +3,23 @@
 /// (`/v3/lease/*`, `/v3/kv/*`, multi-endpoint failover, strict base64 KV decoding).
 
 ///|
-pub struct EtcdDirectory {
-  priv endpoints : Array[String]
-  priv prefix : String
-  priv bearer_token : String
-  priv auth_secret : Bytes
-  priv store : ClusterStateStore
-  priv mut active_ep_idx : Int32
-  priv mut lease_id : String
-  priv mut last_ttl_sec : Int64
-  priv mut last_keepalive_ms : UInt64
-  priv mut policy_lease_id : String
-  priv mut policy_ttl_sec : Int64
-  priv mut policy_keepalive_ms : UInt64
-  priv mut last_etcd_revision : Int64
-  priv mut consecutive_sync_errors : Int32
-  priv mut force_full_resync : Bool
-  priv mut full_resync_count : UInt64
+struct EtcdDirectory {
+  endpoints : Array[String]
+  prefix : String
+  bearer_token : String
+  auth_secret : Bytes
+  store : ClusterStateStore
+  mut active_ep_idx : Int32
+  mut lease_id : String
+  mut last_ttl_sec : Int64
+  mut last_keepalive_ms : UInt64
+  mut policy_lease_id : String
+  mut policy_ttl_sec : Int64
+  mut policy_keepalive_ms : UInt64
+  mut last_etcd_revision : Int64
+  mut consecutive_sync_errors : Int32
+  mut force_full_resync : Bool
+  mut full_resync_count : UInt64
 }
 
 ///|

@@ -66,22 +66,22 @@ impl ClusterDirectory with fn policy_snapshot_complete(_self) {
 /// Bounded local state mirror shared by all four `ClusterDirectory` adapters.
 /// Enforces `max_nodes` and `max_routes`, tracks monotonic revisions & per-node startup epochs
 /// (fencing zombie processes), and computes exact `ClusterDelta` diffs across snapshots or gossip.
-pub struct ClusterStateStore {
-  priv local_node : UInt16
-  priv max_nodes : Int32
-  priv max_routes : Int32
-  priv max_policies : Int32
-  priv max_hops : Byte
-  priv max_pending_deltas : Int32
-  priv nodes : Array[NodeRecord]
-  priv routes : Array[RouteOrigin]
-  priv revocations : Array[SubjectRevocation]
-  priv mutes : Array[TrackMuteRecord]
-  priv known_node_epochs : Map[UInt16, UInt64]
-  priv pending_deltas : Array[ClusterDelta]
-  priv mut deltas_dropped : UInt64
-  priv mut replay_policies : Bool
-  priv mut next_local_rev : UInt64
+struct ClusterStateStore {
+  local_node : UInt16
+  max_nodes : Int32
+  max_routes : Int32
+  max_policies : Int32
+  max_hops : Byte
+  max_pending_deltas : Int32
+  nodes : Array[NodeRecord]
+  routes : Array[RouteOrigin]
+  revocations : Array[SubjectRevocation]
+  mutes : Array[TrackMuteRecord]
+  known_node_epochs : Map[UInt16, UInt64]
+  pending_deltas : Array[ClusterDelta]
+  mut deltas_dropped : UInt64
+  mut replay_policies : Bool
+  mut next_local_rev : UInt64
 }
 
 ///|
@@ -636,8 +636,8 @@ pub fn ClusterStateStore::lookup_sub_namespaces(
 // ===========================================================================
 
 ///|
-pub struct StandaloneDirectory {
-  priv store : ClusterStateStore
+struct StandaloneDirectory {
+  store : ClusterStateStore
 }
 
 ///|

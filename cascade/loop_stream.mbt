@@ -126,8 +126,8 @@ priv struct InflightSlice {
 ///|
 /// Stateful streaming receiver tracking only current multi-slice offsets per
 /// `(track_slot, group_id, subgroup_id)` without buffering or reassembling payload bytes.
-pub struct LoopRxStreamTracker {
-  priv inflight : Array[InflightSlice]
+struct LoopRxStreamTracker {
+  inflight : Array[InflightSlice]
 }
 
 ///|
@@ -315,10 +315,10 @@ pub fn LoopRxStreamTracker::decode_to_fast_object(
 ///|
 /// Deduplicates intra-node `SubTrack` pulls so $N \ge 1$ local viewers on Worker $A$ send
 /// exactly **1** `SubTrack` frame to sibling Worker $B$, and only send `UnsubTrack` when $N \to 0$.
-pub struct LoopPullTable {
-  priv entries : Array[(@wire.FullTrackName, Byte, UInt32, Int32)]
-  priv max_entries : Int32
-  priv mut next_slot : UInt32
+struct LoopPullTable {
+  entries : Array[(@wire.FullTrackName, Byte, UInt32, Int32)]
+  max_entries : Int32
+  mut next_slot : UInt32
 }
 
 ///|

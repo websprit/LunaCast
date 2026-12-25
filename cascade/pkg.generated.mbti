@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/cascade"
 
 import {
@@ -142,9 +142,7 @@ pub(all) struct LoopHeader {
   payload_len : UInt16
 }
 
-pub struct LoopPullTable {
-  // private fields
-}
+type LoopPullTable
 pub fn LoopPullTable::acquire(Self, @wire.FullTrackName, Byte) -> (UInt32, Bool)?
 pub fn LoopPullTable::clear_worker(Self, Byte) -> Array[UInt32]
 pub fn LoopPullTable::find_track_by_slot(Self, UInt32) -> @wire.FullTrackName?
@@ -153,17 +151,13 @@ pub fn LoopPullTable::length(Self) -> Int32
 pub fn LoopPullTable::new(max_entries? : Int32) -> Self
 pub fn LoopPullTable::release(Self, @wire.FullTrackName, owner_worker? : Byte) -> (Byte, UInt32)?
 
-pub struct LoopRxStreamTracker {
-  // private fields
-}
+type LoopRxStreamTracker
 pub fn LoopRxStreamTracker::clear_subgroup(Self, UInt32, UInt64, UInt32) -> Unit
 pub fn LoopRxStreamTracker::clear_track(Self, UInt32) -> Unit
 pub fn LoopRxStreamTracker::decode_to_fast_object(Self, @relay.TrackId, LoopHeader, Bytes, Bytes, UInt64) -> @relay.FastObjectRef raise CascadeError
 pub fn LoopRxStreamTracker::new() -> Self
 
-pub struct MeshPullTable {
-  // private fields
-}
+type MeshPullTable
 pub fn MeshPullTable::acquire(Self, UInt16, @wire.FullTrackName, () -> UInt64) -> (UInt64, Bool)?
 pub fn MeshPullTable::force_remove(Self, UInt16, @wire.FullTrackName) -> UInt64?
 pub fn MeshPullTable::length(Self) -> Int32
@@ -184,9 +178,7 @@ pub fn MeshQuicClient::step(Self, @relay.RelayEngine, @relay.PeerId, Int64, rela
 pub fn MeshQuicClient::subscribe_track(Self, UInt16, @wire.FullTrackName) -> Bool
 pub fn MeshQuicClient::unsubscribe_track(Self, UInt16, @wire.FullTrackName, @relay.RelayEngine, @relay.PeerId, on_downstream? : (@relay.DownstreamControl) -> Unit) -> Bool
 
-pub struct PureCidRouter {
-  // private fields
-}
+type PureCidRouter
 pub fn PureCidRouter::classify_client_packet(Self, BytesView, @socket.Addr, now_ms? : UInt64) -> @socket.Addr?
 pub fn PureCidRouter::is_draining(Self) -> Bool
 pub fn PureCidRouter::is_trusted_worker_addr(Self, @socket.Addr) -> Bool

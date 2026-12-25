@@ -21,7 +21,7 @@ LunaCast 公网服务端在启动时选择 QUIC 实现。四种引擎均支持�
 
 Linux 直发且启用批量发送时，MoonQUIC BBR 对已确认的连接每轮最多取两个就绪包。每包独立检查发送时间和拥塞窗口。握手时可对缺片和重复请求发出有限探测。详见[握手与百端对照](./benchmarks/quic-tail-20261212.zh-CN.md)。
 
-LunaCast 通过子模块固定到 [`25bed89`](https://github.com/websprit/moonquic/commit/25bed8945a4baa94a6314d241f4386e7fd02caf6)。重置流时按已发送偏移量报告最终长度，单独的 FIN 在确认前保持有效。可通过 [媒体恢复实验](./media-recovery.zh-CN.md) 启用流调度与包构造追踪。其他引擎保持各自的调度逻辑。
+LunaCast 将安装的 `websprit/moonquic@0.4.2` 与子模块固定的 [`25bed89`](https://github.com/websprit/moonquic/commit/25bed8945a4baa94a6314d241f4386e7fd02caf6) 逐文件比对。重置流时按已发送偏移量报告最终长度，单独的 FIN 在确认前保持有效。可通过 [媒体恢复实验](./media-recovery.zh-CN.md) 启用流调度与包构造追踪。其他引擎保持各自的调度逻辑。
 
 持续 FETCH 时，服务端按对端初始额度和后续 `MAX_STREAMS` 更新开启双向流。浏览器在这些流上的回复不占用浏览器主动开启双向流的额度。遵循 [RFC 9000 §3.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2)，对端发起的双向流可以在额度内先收到 `STOP_SENDING` 或 `MAX_STREAM_DATA`。取消未开始的回复时只重置发送方向，迟到的请求仍可读取。部署时请同时更新服务端和浏览器 SDK。
 

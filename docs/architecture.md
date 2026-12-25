@@ -318,13 +318,13 @@ The plugin ABI uses listener-local connection keys and QUIC stream IDs. Callback
 
 ## 8. Compact Repository Layout
 
-LunaCast imports [`websprit/moonquic`](https://mooncakes.io/docs/websprit/moonquic). Source builds pin the [fork](https://github.com/websprit/moonquic/tree/lunacast-mooncakes) in Git and select it via `moon.work`. After pulling updates, run `git submodule update --init --recursive`. The package boundary check verifies the local source. The Mooncakes archive excludes the workspace and submodule. CI tests this archive with the registry version of the same fork, including its [PTO acknowledgment handling](https://github.com/moonbitstack/moonquic/pull/1) and [BBR timing fixes](https://github.com/moonbitstack/moonquic/pull/2).
+LunaCast, the portable build and library consumers all resolve [`websprit/moonquic@0.4.2`](https://mooncakes.io/docs/websprit/moonquic) from Mooncakes. The [fork](https://github.com/websprit/moonquic/tree/lunacast-mooncakes) includes fixes for [PTO acknowledgment handling](https://github.com/moonbitstack/moonquic/pull/1) and [BBR timing](https://github.com/moonbitstack/moonquic/pull/2). Run `git submodule update --init --recursive` after pulling changes. The boundary check compares the installed library and metadata byte for byte with the pinned source. CI tests that source separately, then runs the consumer example against the LunaCast ZIP. The ZIP excludes the workspace, example and submodule.
 
 ```text
 LunaCast/
 ├── moon.mod                          # websprit/lunacast (Apache-2.0)
-├── moon.work                         # Selects the local MoonQUIC module
-├── vendor/moonquic/                  # Pinned Git submodule
+├── moon.work                         # LunaCast and examples/consumer
+├── vendor/moonquic/                  # Reference source for the published transport
 ├── Dockerfile                        # Multi-stage non-root (UID 10001) production container build
 ├── AGENTS.md                         # Repository engineering & package-boundary rules
 ├── .github/workflows/ci.yml          # Linux + macOS CI (boundaries, fmt, mbti, eBPF, Chrome E2E, cluster soak)

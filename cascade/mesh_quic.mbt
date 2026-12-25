@@ -49,9 +49,9 @@ pub fn parse_mesh_setup_options(
 
 ///|
 /// Deduplicates inter-node `SUBSCRIBE` requests per `(origin_node, track)` on the rendezvous worker.
-pub struct MeshPullTable {
-  priv entries : Array[(UInt16, @wire.FullTrackName, UInt64, Int32)]
-  priv max_entries : Int32
+struct MeshPullTable {
+  entries : Array[(UInt16, @wire.FullTrackName, UInt64, Int32)]
+  max_entries : Int32
 }
 
 ///|

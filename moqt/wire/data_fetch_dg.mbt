@@ -659,15 +659,15 @@ pub fn SubgroupWriter::write_object(
 
 ///|
 /// Serializes objects on one Fetch stream using the smallest Serialization Flags encoding.
-pub struct FetchWriter {
-  priv descending : Bool
-  priv mut has_entry : Bool
-  priv mut has_object : Bool
-  priv mut last_was_object : Bool
-  priv mut prior_group : UInt64
-  priv mut prior_object : UInt64
-  priv mut prior_subgroup : UInt64
-  priv mut prior_priority : Byte
+struct FetchWriter {
+  descending : Bool
+  mut has_entry : Bool
+  mut has_object : Bool
+  mut last_was_object : Bool
+  mut prior_group : UInt64
+  mut prior_object : UInt64
+  mut prior_subgroup : UInt64
+  mut prior_priority : Byte
 }
 
 ///|

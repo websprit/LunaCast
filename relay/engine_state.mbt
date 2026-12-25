@@ -472,24 +472,24 @@ fn PeerState::find_pending_first_obj_subgroup_idx(
 ///|
 /// Single-worker MoQ Relay engine integrating `SlotMap`, `NamespaceTrie`, `GlobalCacheBudget`,
 /// `TrackCache`, and per-peer `PeerPacer`.
-pub struct RelayEngine {
-  priv config : RelayConfig
-  priv budget : GlobalCacheBudget
-  priv peers : SlotMap[PeerState]
-  priv tracks : SlotMap[TrackHub]
-  priv track_index : Map[Bytes, TrackId]
-  priv expired_keys : Map[TrackId, UInt64]
-  priv ns_tracks : Map[Bytes, Array[TrackId]]
-  priv ns_trie : NamespaceTrie
-  priv sub_tracks : Array[SubTracksEntry]
-  priv muted_tracks : Map[Bytes, @wire.FullTrackName]
-  priv mut total_objects_in : UInt64
-  priv mut total_bytes_in : UInt64
-  priv mut total_objects_fanned_out : UInt64
-  priv mut upstream_dedup_hits : UInt64
-  priv mut late_join_replays : UInt64
-  priv mut internal_peer_count : Int32
-  priv telemetry : RelayTelemetryTotals
+struct RelayEngine {
+  config : RelayConfig
+  budget : GlobalCacheBudget
+  peers : SlotMap[PeerState]
+  tracks : SlotMap[TrackHub]
+  track_index : Map[Bytes, TrackId]
+  expired_keys : Map[TrackId, UInt64]
+  ns_tracks : Map[Bytes, Array[TrackId]]
+  ns_trie : NamespaceTrie
+  sub_tracks : Array[SubTracksEntry]
+  muted_tracks : Map[Bytes, @wire.FullTrackName]
+  mut total_objects_in : UInt64
+  mut total_bytes_in : UInt64
+  mut total_objects_fanned_out : UInt64
+  mut upstream_dedup_hits : UInt64
+  mut late_join_replays : UInt64
+  mut internal_peer_count : Int32
+  telemetry : RelayTelemetryTotals
 }
 
 ///|

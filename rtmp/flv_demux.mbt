@@ -29,11 +29,11 @@ pub(all) struct DemuxedAudioFrame {
 
 ///|
 /// Stateful FLV / Enhanced RTMP video demuxer converting AVCC / HVCC into Annex-B access units.
-pub struct FlvVideoDemuxer {
-  priv mut codec : String
-  priv mut nal_len_size : Int32
-  priv mut param_sets_annexb : Bytes
-  priv mut raw_config : Bytes
+struct FlvVideoDemuxer {
+  mut codec : String
+  mut nal_len_size : Int32
+  mut param_sets_annexb : Bytes
+  mut raw_config : Bytes
 }
 
 ///|
@@ -312,11 +312,11 @@ pub fn FlvVideoDemuxer::demux(
 
 ///|
 /// Stateful FLV / Enhanced RTMP Audio demuxer supporting AAC-LC (`mp4a.40.2`) and Opus (`opus`).
-pub struct FlvAudioDemuxer {
-  priv mut codec : String
-  priv mut sample_rate : Int32
-  priv mut channels : Int32
-  priv mut audio_config : Bytes
+struct FlvAudioDemuxer {
+  mut codec : String
+  mut sample_rate : Int32
+  mut channels : Int32
+  mut audio_config : Bytes
 }
 
 ///|

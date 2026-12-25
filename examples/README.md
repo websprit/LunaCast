@@ -2,7 +2,7 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-Run `git submodule update --init --recursive` at the repository root before building the examples.
+From the repository root, run `git submodule update --init --recursive` and `python3 scripts/check_package_boundaries.py` to verify MoonQUIC. The [consumer example](./consumer) uses the public protocol and transport APIs. Run `moon test --target native examples/consumer/core examples/consumer/transport` and `moon test --target wasm-gc examples/consumer/core`. Copy `examples/consumer` outside this checkout to test the published libraries directly.
 
 All scripts build from source and allocate ephemeral secrets in memory (zero plaintext CLI secrets). For the full video meeting usage and production deployment guide, see [`docs/meeting-guide.md`](../docs/meeting-guide.md).
 

@@ -37,8 +37,8 @@ pub fn udp_server_raw_fd(_srv : @socket.UdpServer) -> Int32 {
 }
 
 ///|
-pub struct EbpfSteering {
-  priv mut handle : UInt64
+struct EbpfSteering {
+  mut handle : UInt64
 }
 
 ///|

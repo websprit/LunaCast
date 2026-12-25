@@ -318,13 +318,13 @@ flowchart TD
 
 ## 8. 精简仓库目录结构
 
-LunaCast 导入 [`websprit/moonquic`](https://mooncakes.io/docs/websprit/moonquic)。源码构建通过 Git 子模块固定[分支](https://github.com/websprit/moonquic/tree/lunacast-mooncakes)的提交，由 `moon.work` 选择本地源码。拉取更新后运行 `git submodule update --init --recursive`。包边界检查会核对本地源码路径。Mooncakes 归档排除工作区和子模块。CI 使用注册表中同一分支的发布版本测试归档，该版本包含 [PTO 确认处理修复](https://github.com/moonbitstack/moonquic/pull/1) 和 [BBR 计时修复](https://github.com/moonbitstack/moonquic/pull/2)。
+LunaCast、纯 MoonBit 构建和外部项目都从 Mooncakes 安装 [`websprit/moonquic@0.4.2`](https://mooncakes.io/docs/websprit/moonquic)。此[分支](https://github.com/websprit/moonquic/tree/lunacast-mooncakes)包含 [PTO 确认处理修复](https://github.com/moonbitstack/moonquic/pull/1) 和 [BBR 计时修复](https://github.com/moonbitstack/moonquic/pull/2)。拉取更新后运行 `git submodule update --init --recursive`。包边界检查将安装的库源码和元数据与固定提交逐字节比对。CI 单独测试该提交，并用 LunaCast 的 ZIP 测试外部项目示例。ZIP 排除工作区、示例和子模块。
 
 ```text
 LunaCast/
 ├── moon.mod                          # websprit/lunacast (Apache-2.0)
-├── moon.work                         # 选择本地 MoonQUIC 模块
-├── vendor/moonquic/                  # 固定提交的 Git 子模块
+├── moon.work                         # LunaCast 和 examples/consumer
+├── vendor/moonquic/                  # 用于核对传输层发布包的源码
 ├── Dockerfile                        # 多阶段非 root（UID 10001）生产容器构建文件
 ├── AGENTS.md                         # 仓库级工程规范与包边界铁律
 ├── .github/workflows/ci.yml          # Linux + macOS 双端 CI（包边界、fmt、mbti、eBPF、Chrome E2E、压测）

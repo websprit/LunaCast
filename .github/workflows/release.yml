@@ -72,6 +72,7 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           moon run --deny-warn scripts/check_toolchain.mbtx
+          python3 scripts/check_package_boundaries.py
           ./scripts/build_web_wasm.sh
           moon build --target native --release cmd/lunacast cmd/lunacast-cli cmd/lunacast-recorder cmd/lunacast-rtmp-ingest
           moon run --deny-warn scripts/build_pure.mbtx

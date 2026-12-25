@@ -35,11 +35,11 @@ fn TrieNode::is_empty(self : TrieNode) -> Bool {
 
 ///|
 /// Prefix tree indexed by `TrackNamespace.parts` (`Array[Bytes]`) with bounded capacity.
-pub struct NamespaceTrie {
-  priv root : TrieNode
-  priv max_entries : Int32
-  priv mut pub_count : Int32
-  priv mut sub_count : Int32
+struct NamespaceTrie {
+  root : TrieNode
+  max_entries : Int32
+  mut pub_count : Int32
+  mut sub_count : Int32
 }
 
 ///|

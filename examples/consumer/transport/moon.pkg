@@ -1,0 +1,7 @@
+import {
+  "websprit/lunacast/client",
+  "websprit/lunacast/driver",
+  "websprit/lunacast/server",
+} for "test"
+
+supported_targets = "native"

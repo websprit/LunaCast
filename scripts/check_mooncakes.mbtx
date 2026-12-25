@@ -25,8 +25,8 @@ async fn export_sources(src : String, dest : String) -> Unit {
 
 ///|
 fn publish_file(path : String) -> Bool {
-  // Portable driver alternatives belong to the source-only build tool.
-  if path.has_prefix("scripts/pure/") {
+  // The portable replacements and standalone example are separate from the library.
+  if path.has_prefix("scripts/pure/") || path.has_prefix("examples/consumer/") {
     return false
   }
   match path {
@@ -53,44 +53,20 @@ fn publish_file(path : String) -> Bool {
 ///|
 async fn check_consumer(tmp : String, zip : String) -> Unit {
   let consumer = "\{tmp}/consumer"
-  @fs.mkdir(consumer)
+  // Use the exact example exported from the index, away from the parent workspace.
+  @shell.Cmd("mv", ["\{tmp}/source/examples/consumer", consumer]).run()
   @shell.Cmd("unzip", ["-q", zip, "-d", "\{consumer}/lunacast"]).run()
   let workspace =
     #|members = [".", "./lunacast"]
-  let manifest =
-    #|name = "local/consumer"
-    #|version = "0.0.1"
-    #|import { "websprit/lunacast@0.0.0", }
   @fs.write_file("\{consumer}/moon.work", workspace)
-  @fs.write_file("\{consumer}/moon.mod", manifest)
-  @fs.mkdir("\{consumer}/core")
-  let core_pkg =
-    #|import { "websprit/lunacast/cid", "websprit/lunacast/moqt/wire", } for "test"
-    #|supported_targets = "all"
-  let core_test =
-    #|test "read a MOQT integer" {
-    #|  assert_eq(@cid.cid_len, 8)
-    #|  assert_eq(@wire.decode_varint(b"\x01"[:]), Some((1UL, 1)))
-    #|}
-  @fs.write_file("\{consumer}/core/moon.pkg", core_pkg)
-  @fs.write_file("\{consumer}/core/core_test.mbt", core_test)
-  @fs.mkdir("\{consumer}/transport")
-  let transport_pkg =
-    #|import { "websprit/lunacast/driver", "websprit/lunacast/server", } for "test"
-    #|supported_targets = "native"
-  let transport_test =
-    #|test "use the QUIC driver with the server" {
-    #|  let cc = @driver.QuicCongestion::parse("bbr")
-    #|  assert_eq(cc.name(), "bbr")
-    #|  ignore(cc.to_moonquic())
-    #|  ignore(@server.LunaCastConfig::default())
-    #|}
-  @fs.write_file("\{consumer}/transport/moon.pkg", transport_pkg)
-  @fs.write_file("\{consumer}/transport/transport_test.mbt", transport_test)
-  @shell.Cmd("moon", ["test", "--target", "wasm-gc", "core"], cwd=consumer).run()
   @shell.Cmd(
     "moon",
-    ["test", "--target", "native", "core", "transport"],
+    ["test", "--deny-warn", "--target", "wasm-gc", "core"],
+    cwd=consumer,
+  ).run()
+  @shell.Cmd(
+    "moon",
+    ["test", "--deny-warn", "--target", "native", "core", "transport"],
     cwd=consumer,
   ).run()
 }

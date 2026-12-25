@@ -768,9 +768,9 @@ pub fn decode_control_msg(
 ///|
 /// Incremental control/request stream reader. Bytes are buffered only while a message is
 /// incomplete, and the buffer grows with received bytes rather than the declared length.
-pub struct ControlReader {
-  priv carry : Buffer
-  priv max_body : Int32
+struct ControlReader {
+  carry : Buffer
+  max_body : Int32
 }
 
 ///|

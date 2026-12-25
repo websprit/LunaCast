@@ -109,11 +109,11 @@ priv struct TrackAllocState {
 }
 
 ///|
-pub struct PeerBandwidthAllocator {
-  priv cfg : AllocatorConfig
-  priv track_states : Map[String, TrackAllocState]
-  priv mut pending_base : (String, @wire.FullTrackName)?
-  priv mut last_budget_bps : Int64
+struct PeerBandwidthAllocator {
+  cfg : AllocatorConfig
+  track_states : Map[String, TrackAllocState]
+  mut pending_base : (String, @wire.FullTrackName)?
+  mut last_budget_bps : Int64
 }
 
 ///|

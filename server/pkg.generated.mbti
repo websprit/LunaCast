@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/server"
 
 import {
@@ -137,9 +137,7 @@ pub(all) enum AuthDecision {
   ExpiredToken(String)
 }
 
-pub struct AuthVerifier {
-  // private fields
-}
+type AuthVerifier
 pub fn AuthVerifier::authorize(Self, AuthAction, @wire.TrackNamespace, Array[(UInt64, Bytes)], Array[(UInt64, Bytes)], now_sec? : Int64, track_name? : Bytes) -> AuthDecision
 pub fn AuthVerifier::export_subject_revocations(Self) -> Array[(String, Int64)]
 pub fn AuthVerifier::from_jwk(StringView, issuer? : String, audience? : String, required_root? : String, leeway_sec? : Int64) -> Result[Self, String]
@@ -149,9 +147,7 @@ pub fn AuthVerifier::next_revocation_gen(Self, String) -> Int64
 pub fn AuthVerifier::revoke_jti(Self, String) -> Unit
 pub fn AuthVerifier::revoke_subject_below(Self, String, Int64) -> Unit
 
-pub struct CascadeTreeState {
-  // private fields
-}
+type CascadeTreeState
 pub fn CascadeTreeState::active_count(Self) -> Int32
 pub fn CascadeTreeState::drain_withdraw_all(Self) -> Array[@wire.TrackNamespace]
 pub fn CascadeTreeState::new() -> Self
@@ -179,9 +175,7 @@ pub(all) enum LogFormat {
   Json
 }
 
-pub struct LunaCastConfig {
-  // private fields
-}
+type LunaCastConfig
 pub fn LunaCastConfig::agent_dispatch_webhook(Self) -> String
 pub fn LunaCastConfig::allow_unauthenticated(Self) -> Bool
 pub fn LunaCastConfig::allowed_origins(Self) -> Array[String]
@@ -242,9 +236,7 @@ pub(all) struct WorkerReadyInfo {
   mesh_cert_der : Bytes
 }
 
-pub struct WorkerRuntime {
-  // private fields
-}
+type WorkerRuntime
 pub fn WorkerRuntime::active_cascade_pull_count(Self) -> Int32
 pub fn WorkerRuntime::auth_verifier(Self) -> AuthVerifier
 pub fn WorkerRuntime::cert(Self) -> @driver.ServerCert

@@ -107,11 +107,11 @@ priv struct ChunkStreamState {
 
 ///|
 /// Incremental RTMP Chunk Stream demuxer with strict DoS bounds.
-pub struct RtmpChunkReader {
-  priv mut chunk_size : Int32
-  priv streams : Map[Int32, ChunkStreamState]
-  priv mut pending_bytes : Bytes
-  priv mut total_buffered : Int32
+struct RtmpChunkReader {
+  mut chunk_size : Int32
+  streams : Map[Int32, ChunkStreamState]
+  mut pending_bytes : Bytes
+  mut total_buffered : Int32
 }
 
 ///|

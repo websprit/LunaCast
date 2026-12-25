@@ -43,90 +43,90 @@ pub(all) enum LogFormat {
 ///|
 /// Validated server configuration keeping runtime secrets (`cluster_secret`, `cert_seed`,
 /// `admin_token`, `redis_password`, `auth_jwt_secret`, `webhook_secret`) strictly private.
-pub struct LunaCastConfig {
-  priv role : ServerRole
-  priv dispatch : DispatchMode
-  priv ebpf_fallback_pure : Bool
-  priv node_id : UInt16
-  priv workers : Int32
-  priv worker_slot : Byte
-  priv listen_udp : String
-  priv worker_addrs : Array[String]
-  priv public_uri : String
-  priv mesh_listen_udp : String
-  priv mesh_advertise : String
-  priv mesh_sni : String
-  priv loop_listen_tcp : String
-  priv sibling_loops : Array[(Byte, String)]
-  priv supervisor_ctrl_tcp : String
-  priv proxy_return_udp : String
-  priv admin_http : String
-  priv ws_listen_tcp : String
-  priv tls_cert_file : String
-  priv tls_key_file : String
-  priv enable_debug_http : Bool
-  priv admin_token : String
-  priv admin_token_file : String
-  priv metrics_token : String
-  priv metrics_token_file : String
-  priv drain_grace_ms : Int32
-  priv cluster_kind : DirectoryKind
-  priv cluster_endpoints : Array[String]
-  priv gossip_listen_udp : String
-  priv redis_username : String
-  priv redis_password : String
-  priv redis_password_file : String
-  priv cluster_secret : Bytes
-  priv cluster_secret_file : String
-  priv local_l2_secret : Bytes
-  priv etcd_token : String
-  priv etcd_token_file : String
-  priv cert_seed : Bytes
-  priv cert_seed_file : String
+struct LunaCastConfig {
+  role : ServerRole
+  dispatch : DispatchMode
+  ebpf_fallback_pure : Bool
+  node_id : UInt16
+  workers : Int32
+  worker_slot : Byte
+  listen_udp : String
+  worker_addrs : Array[String]
+  public_uri : String
+  mesh_listen_udp : String
+  mesh_advertise : String
+  mesh_sni : String
+  loop_listen_tcp : String
+  sibling_loops : Array[(Byte, String)]
+  supervisor_ctrl_tcp : String
+  proxy_return_udp : String
+  admin_http : String
+  ws_listen_tcp : String
+  tls_cert_file : String
+  tls_key_file : String
+  enable_debug_http : Bool
+  admin_token : String
+  admin_token_file : String
+  metrics_token : String
+  metrics_token_file : String
+  drain_grace_ms : Int32
+  cluster_kind : DirectoryKind
+  cluster_endpoints : Array[String]
+  gossip_listen_udp : String
+  redis_username : String
+  redis_password : String
+  redis_password_file : String
+  cluster_secret : Bytes
+  cluster_secret_file : String
+  local_l2_secret : Bytes
+  etcd_token : String
+  etcd_token_file : String
+  cert_seed : Bytes
+  cert_seed_file : String
   /// PEM/DER public certificate files of trusted cluster mesh peers (NEVER private keys/seeds).
-  priv trusted_cert_files : Array[String]
+  trusted_cert_files : Array[String]
   /// In-memory DER public certificates of trusted cluster mesh peers (used by tests & API callers).
-  priv trusted_cert_ders : Array[Bytes]
-  priv allowed_origins : Array[String]
-  priv require_origin : Bool
-  priv high_throughput : Bool
-  priv quic_cc : @driver.QuicCongestion?
-  priv quic_engine : @driver.QuicEngine
-  priv auth_jwt_secret : Bytes
-  priv auth_jwt_secret_file : String
-  priv auth_jwt_ed25519_pub : Bytes
-  priv auth_jwt_ed25519_pub_file : String
-  priv auth_required_root : String
-  priv auth_issuer : String
-  priv auth_audience : String
-  priv revocation_file : String
-  priv allow_unauthenticated : Bool
-  priv webhook_secret : Bytes
-  priv webhook_secret_file : String
-  priv allow_private_webhooks : Bool
-  priv allow_insecure_transport : Bool
-  priv auto_room_catalog : Bool
-  priv cid_subkey : Bytes
-  priv public_cert_subseed : Bytes
-  priv mesh_cert_subseed : Bytes
-  priv secrets_from_stdin : Bool
-  priv ebpf_sock_name : String
-  priv mesh_leaf_cert_der : Bytes
-  priv mesh_ca_cert_der : Bytes
-  priv cascade_link_cost : UInt32
-  priv cascade_reannounce : Bool
-  priv cascade_reannounce_holddown_ms : Int32
-  priv max_rooms_per_node : Int32
-  priv max_client_connections : Int32
-  priv max_ingress_bps : Int32
-  priv max_participants_per_room : Int32
-  priv max_publish_ops_per_track : Int32
-  priv max_catalog_bytes : Int32
-  priv admin_rate_limit_rpm : Int32
-  priv server_mode : ServerMode
-  priv log_format : LogFormat
-  priv wt_max_sessions : UInt64
-  priv agent_dispatch_webhook : String
+  trusted_cert_ders : Array[Bytes]
+  allowed_origins : Array[String]
+  require_origin : Bool
+  high_throughput : Bool
+  quic_cc : @driver.QuicCongestion?
+  quic_engine : @driver.QuicEngine
+  auth_jwt_secret : Bytes
+  auth_jwt_secret_file : String
+  auth_jwt_ed25519_pub : Bytes
+  auth_jwt_ed25519_pub_file : String
+  auth_required_root : String
+  auth_issuer : String
+  auth_audience : String
+  revocation_file : String
+  allow_unauthenticated : Bool
+  webhook_secret : Bytes
+  webhook_secret_file : String
+  allow_private_webhooks : Bool
+  allow_insecure_transport : Bool
+  auto_room_catalog : Bool
+  cid_subkey : Bytes
+  public_cert_subseed : Bytes
+  mesh_cert_subseed : Bytes
+  secrets_from_stdin : Bool
+  ebpf_sock_name : String
+  mesh_leaf_cert_der : Bytes
+  mesh_ca_cert_der : Bytes
+  cascade_link_cost : UInt32
+  cascade_reannounce : Bool
+  cascade_reannounce_holddown_ms : Int32
+  max_rooms_per_node : Int32
+  max_client_connections : Int32
+  max_ingress_bps : Int32
+  max_participants_per_room : Int32
+  max_publish_ops_per_track : Int32
+  max_catalog_bytes : Int32
+  admin_rate_limit_rpm : Int32
+  server_mode : ServerMode
+  log_format : LogFormat
+  wt_max_sessions : UInt64
+  agent_dispatch_webhook : String
 }
 
 ///|

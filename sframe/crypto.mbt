@@ -368,11 +368,11 @@ priv struct RecvKeyEntry {
 ///|
 /// Stateful RFC 9605 SFrame encryption/decryption context enforcing send/receive key separation
 /// (§4.4.1), monotonic send counters (§9.1), and optional 128-frame sliding anti-replay (§9.3).
-pub struct SFrameContext {
-  priv suite : CipherSuite
-  priv anti_replay : Bool
-  priv send_keys : Map[UInt64, SendKeyEntry]
-  priv recv_keys : Map[UInt64, RecvKeyEntry]
+struct SFrameContext {
+  suite : CipherSuite
+  anti_replay : Bool
+  send_keys : Map[UInt64, SendKeyEntry]
+  recv_keys : Map[UInt64, RecvKeyEntry]
 }
 
 ///|

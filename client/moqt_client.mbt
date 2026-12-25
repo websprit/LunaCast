@@ -88,54 +88,54 @@ pub fn parse_trusted_certs(raw : BytesView) -> Array[Bytes] raise {
 }
 
 ///|
-pub struct MoqtClient {
-  priv server_addr : @socket.Addr
-  priv mut quic : @conn.Client
-  priv mut activity : @driver.ClientActivity
-  priv new_transport : () -> @conn.Client raise
-  priv mut initial_started_us : Int64
-  priv mut initial_restarts : Int32
-  priv mut control_probe : ControlProbe?
-  priv mut pto_events_total : Int64
-  priv moqt : @session.MoqtSession
-  priv mut udp : @socket.UdpClient
-  priv clock : @driver.MonotonicClock
-  priv rx_buf : FixedArray[Byte]
-  priv auth_jwt : Bytes
-  priv partial_rx : Map[UInt64, PartialRxObject]
-  priv mut partial_rx_bytes : Int32
-  priv received_objects : Array[ReceivedObject]
-  priv tx_subgroups : Map[UInt64, OpenTxSubgroup]
-  priv publications : Map[UInt64, PublicationStreams]
-  priv subgroup_resets : Array[ReceivedSubgroupReset]
-  priv mut next_bidi_sid : UInt64
-  priv mut ctrl_sid : UInt64?
-  priv mut first_pending_uni : UInt64
-  priv mut setup_sent : Bool
-  priv mut established : Bool
-  priv mut quic_handshake_us : Int64
-  priv mut moqt_setup_us : Int64
-  priv mut peer_implementation : String
-  priv mut sub_ok_count : Int32
-  priv mut pub_ok_count : Int32
-  priv mut req_ok_count : Int32
-  priv mut last_req_error : UInt64?
-  priv mut last_ok_largest : @wire.Location?
-  priv mut last_track_props : Array[@wire.KeyValuePair]
-  priv mut pub_done_count : Int32
-  priv mut capture : Capture?
-  priv mut peer_control : UInt64?
-  priv mut fetch_finished_count : Int32
-  priv mut fetch_responder : ((
+struct MoqtClient {
+  server_addr : @socket.Addr
+  mut quic : @conn.Client
+  mut activity : @driver.ClientActivity
+  new_transport : () -> @conn.Client raise
+  mut initial_started_us : Int64
+  mut initial_restarts : Int32
+  mut control_probe : ControlProbe?
+  mut pto_events_total : Int64
+  moqt : @session.MoqtSession
+  mut udp : @socket.UdpClient
+  clock : @driver.MonotonicClock
+  rx_buf : FixedArray[Byte]
+  auth_jwt : Bytes
+  partial_rx : Map[UInt64, PartialRxObject]
+  mut partial_rx_bytes : Int32
+  received_objects : Array[ReceivedObject]
+  tx_subgroups : Map[UInt64, OpenTxSubgroup]
+  publications : Map[UInt64, PublicationStreams]
+  subgroup_resets : Array[ReceivedSubgroupReset]
+  mut next_bidi_sid : UInt64
+  mut ctrl_sid : UInt64?
+  mut first_pending_uni : UInt64
+  mut setup_sent : Bool
+  mut established : Bool
+  mut quic_handshake_us : Int64
+  mut moqt_setup_us : Int64
+  mut peer_implementation : String
+  mut sub_ok_count : Int32
+  mut pub_ok_count : Int32
+  mut req_ok_count : Int32
+  mut last_req_error : UInt64?
+  mut last_ok_largest : @wire.Location?
+  mut last_track_props : Array[@wire.KeyValuePair]
+  mut pub_done_count : Int32
+  mut capture : Capture?
+  mut peer_control : UInt64?
+  mut fetch_finished_count : Int32
+  mut fetch_responder : ((
     @wire.FullTrackName,
     UInt64,
     Array[@wire.MessageParam],
   ) -> Array[FetchObject])?
-  priv ns_announced : Array[@wire.TrackNamespace]
-  priv ns_done : Array[@wire.TrackNamespace]
-  priv mut goaway_uri : String?
-  priv mut closed : Bool
-  priv mut close_code : UInt64?
+  ns_announced : Array[@wire.TrackNamespace]
+  ns_done : Array[@wire.TrackNamespace]
+  mut goaway_uri : String?
+  mut closed : Bool
+  mut close_code : UInt64?
 }
 
 ///|

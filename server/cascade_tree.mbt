@@ -107,15 +107,15 @@ fn ReannouncedPrefixEntry::last_attempt(
 ///|
 /// Per-node bounded Mid-Tier re-announcement controller with token-bucket rate limiting and
 /// withdrawal holddown hysteresis.
-pub struct CascadeTreeState {
-  priv entries : Map[Bytes, ReannouncedPrefixEntry]
+struct CascadeTreeState {
+  entries : Map[Bytes, ReannouncedPrefixEntry]
   // Map preserves insertion order. Failed writes rejoin at the tail after backoff.
-  priv admissions : Map[Bytes, Unit]
-  priv mut tokens : Int32
-  priv mut last_refill_ms : UInt64?
-  priv mut total_announced : UInt64
-  priv mut total_withdrawn : UInt64
-  priv mut write_failures : UInt64
+  admissions : Map[Bytes, Unit]
+  mut tokens : Int32
+  mut last_refill_ms : UInt64?
+  mut total_announced : UInt64
+  mut total_withdrawn : UInt64
+  mut write_failures : UInt64
 }
 
 ///|

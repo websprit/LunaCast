@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/sframe"
 
 import {
@@ -75,9 +75,7 @@ pub(all) struct DerivedSecrets {
   sframe_salt : Bytes
 }
 
-pub struct RoomSFrameKeyring {
-  // private fields
-}
+type RoomSFrameKeyring
 pub fn RoomSFrameKeyring::cipher_suite(Self) -> CipherSuite
 pub fn RoomSFrameKeyring::create_stream_encryptor(Self, String, String, UInt64) -> RoomStreamEncryptor raise SFrameError
 pub fn RoomSFrameKeyring::current_epoch(Self) -> UInt32
@@ -92,16 +90,12 @@ pub fn RoomSFrameKeyring::rotate_passphrase(Self, String, now_ms? : UInt64, grac
 pub fn RoomSFrameKeyring::rotate_ratchet(Self, steps? : UInt32, now_ms? : UInt64, grace_ms? : UInt64) -> UInt32 raise SFrameError
 pub fn RoomSFrameKeyring::rotate_raw_secret(Self, BytesView, now_ms? : UInt64, grace_ms? : UInt64) -> UInt32 raise SFrameError
 
-pub struct RoomStreamEncryptor {
-  // private fields
-}
+type RoomStreamEncryptor
 pub fn RoomStreamEncryptor::encrypt_frame(Self, BytesView, UInt64, UInt64, Bool) -> Bytes raise SFrameError
 pub fn RoomStreamEncryptor::epoch(Self) -> UInt32
 pub fn RoomStreamEncryptor::kid(Self) -> UInt64
 
-pub struct SFrameContext {
-  // private fields
-}
+type SFrameContext
 pub fn SFrameContext::add_recv_key(Self, UInt64, BytesView) -> Unit raise SFrameError
 pub fn SFrameContext::add_send_key(Self, UInt64, BytesView) -> Unit raise SFrameError
 pub fn SFrameContext::cipher_suite(Self) -> CipherSuite
@@ -125,9 +119,7 @@ pub(all) struct SecureObjectKeys {
   salt : Bytes
 }
 
-pub struct SecureObjectsContext {
-  // private fields
-}
+type SecureObjectsContext
 pub fn SecureObjectsContext::kid(Self) -> UInt64
 pub fn SecureObjectsContext::new(CipherSuite, BytesView, BytesView, BytesView, UInt64) -> Self raise SFrameError
 pub fn SecureObjectsContext::open_object(Self, UInt64, UInt64, BytesView, BytesView) -> Bytes raise SFrameError

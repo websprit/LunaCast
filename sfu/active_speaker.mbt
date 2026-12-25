@@ -85,11 +85,11 @@ priv struct SpeakerTrackState {
 }
 
 ///|
-pub struct ActiveSpeakerObserver {
-  priv cfg : ActiveSpeakerConfig
-  priv speakers : Map[String, SpeakerTrackState]
-  priv mut dominant : String?
-  priv mut last_switch_ms : UInt64
+struct ActiveSpeakerObserver {
+  cfg : ActiveSpeakerConfig
+  speakers : Map[String, SpeakerTrackState]
+  mut dominant : String?
+  mut last_switch_ms : UInt64
 }
 
 ///|

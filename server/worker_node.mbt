@@ -180,92 +180,90 @@ pub fn derive_mesh_ca_cert_der(cfg : LunaCastConfig) -> Bytes raise {
 }
 
 ///|
-pub struct WorkerRuntime {
-  priv cfg : LunaCastConfig
-  priv auth : AuthVerifier
-  priv admission : RoomAdmission
-  priv mut cert : @driver.ServerCert
-  priv public_tls_server : @driver.RotatingTlsServer
-  priv mut cert_last_rotate_ms : UInt64
-  priv mut cert_rotation_seq : UInt64
-  priv mesh_cert : @driver.ServerCert
-  priv mesh_ca_cert_der : Bytes
-  priv relay : @relay.RelayEngine
-  priv loop_pub_peer : @relay.PeerId
-  priv loop_sub_peer : @relay.PeerId
-  priv sfu_pub_peer : @relay.PeerId
-  priv rooms : @sfu.RoomManager
-  priv dynacast : @sfu.DynacastController
-  priv room_speakers : Map[String, @sfu.ActiveSpeakerObserver]
-  priv switcher_watch_by_name : Map[Bytes, Array[ActivePeerConn]]
-  priv switcher_peer_keys : Map[@relay.PeerId, Array[Bytes]]
-  priv switcher_tid_cache : Map[@relay.TrackId, Array[ActivePeerConn]?]
-  priv temporal_rates : Map[@relay.TrackId, TemporalRate]
-  priv audio_speaker_tid_cache : Map[
+struct WorkerRuntime {
+  cfg : LunaCastConfig
+  auth : AuthVerifier
+  admission : RoomAdmission
+  mut cert : @driver.ServerCert
+  public_tls_server : @driver.RotatingTlsServer
+  mut cert_last_rotate_ms : UInt64
+  mut cert_rotation_seq : UInt64
+  mesh_cert : @driver.ServerCert
+  mesh_ca_cert_der : Bytes
+  relay : @relay.RelayEngine
+  loop_pub_peer : @relay.PeerId
+  loop_sub_peer : @relay.PeerId
+  sfu_pub_peer : @relay.PeerId
+  rooms : @sfu.RoomManager
+  dynacast : @sfu.DynacastController
+  room_speakers : Map[String, @sfu.ActiveSpeakerObserver]
+  switcher_watch_by_name : Map[Bytes, Array[ActivePeerConn]]
+  switcher_peer_keys : Map[@relay.PeerId, Array[Bytes]]
+  switcher_tid_cache : Map[@relay.TrackId, Array[ActivePeerConn]?]
+  temporal_rates : Map[@relay.TrackId, TemporalRate]
+  audio_speaker_tid_cache : Map[
     @relay.TrackId,
     (@sfu.ActiveSpeakerObserver, String)?,
   ]
-  priv parsed_room_catalogs : Map[String, (UInt64, @msf.MsfCatalog)]
-  priv mut next_control_tick_ms : UInt64
-  priv room_catalog_aliases : Map[String, UInt64]
-  priv room_catalog_empty_since : Map[String, UInt64]
-  priv muted_participant_roles : Map[String, Bool]
-  priv pending_room_syncs : @async.Queue[Bytes]
-  priv webhook_queue : @async.Queue[(String, @sfu.WebhookEvent)]
-  priv agent_dispatched_rooms : Map[String, UInt64]
-  priv active_recorder_peers : Map[(@relay.PeerId, String, String), Int64]
-  priv conns : Map[Bytes, ActivePeerConn]
-  priv sess_refs : Map[Bytes, @driver.QuicPeer]
-  priv peer_to_cid : Map[@relay.PeerId, Bytes]
-  priv mesh_conns : Map[Bytes, ActivePeerConn]
-  priv mesh_sess_refs : Map[Bytes, @driver.QuicPeer]
-  priv mesh_peer_to_cid : Map[@relay.PeerId, Bytes]
-  priv loop_pulls : @cascade.LoopPullTable
-  priv active_l2_pulls : Map[Bytes, ActiveL2Pull]
-  priv active_l3_pulls : Map[Bytes, ActiveL3Pull]
-  priv route_leases : RouteLeases
-  priv sibling_pulls : Map[Byte, SiblingPulls]
-  priv cascade_tree : CascadeTreeState
-  priv pending_loop_reqs : @async.Queue[(Byte, UInt32, @wire.FullTrackName)]
-  priv sibling_loops : Array[(Byte, String)]
-  priv sibling_ns_owners : Map[Bytes, (@wire.TrackNamespace, Array[Byte])]
-  priv sibling_room_tracks : Array[(Byte, String, String, String)]
-  priv sibling_recorders : Array[(Byte, String, String)]
-  priv sibling_sinks : Map[Bytes, Array[SiblingSubSink]]
-  priv mut sibling_sink_count : Int32
-  priv l2_ctrl_conns : Map[String, @socket.Tcp]
-  priv l2_ctrl_locks : Map[String, L2ControlSlot]
-  priv pending_sibling_resync : Map[Byte, String]
-  priv pending_mesh_reqs : @async.Queue[
-    (UInt16, String, Byte, @wire.FullTrackName),
-  ]
-  priv pending_mesh_unsubs : @async.Queue[(UInt16, @wire.FullTrackName)]
-  priv local_published_ns : Map[Bytes, @wire.TrackNamespace]
-  priv mut virtual_alias_seq : UInt64
-  priv mut loop_sub_req_seq : UInt64
-  priv mut last_cascade_reap_ms : UInt64
-  priv mut draining : Bool
-  priv mut directory_ready : Bool
-  priv pending_revocations : Map[String, Int64]
-  priv mut drain_target_uri : String
-  priv mut stop_flag : Bool
-  priv mut active_ws_conns : Int32
-  priv ws_peers : Map[@relay.PeerId, ActiveWsPeer]
+  parsed_room_catalogs : Map[String, (UInt64, @msf.MsfCatalog)]
+  mut next_control_tick_ms : UInt64
+  room_catalog_aliases : Map[String, UInt64]
+  room_catalog_empty_since : Map[String, UInt64]
+  muted_participant_roles : Map[String, Bool]
+  pending_room_syncs : @async.Queue[Bytes]
+  webhook_queue : @async.Queue[(String, @sfu.WebhookEvent)]
+  agent_dispatched_rooms : Map[String, UInt64]
+  active_recorder_peers : Map[(@relay.PeerId, String, String), Int64]
+  conns : Map[Bytes, ActivePeerConn]
+  sess_refs : Map[Bytes, @driver.QuicPeer]
+  peer_to_cid : Map[@relay.PeerId, Bytes]
+  mesh_conns : Map[Bytes, ActivePeerConn]
+  mesh_sess_refs : Map[Bytes, @driver.QuicPeer]
+  mesh_peer_to_cid : Map[@relay.PeerId, Bytes]
+  loop_pulls : @cascade.LoopPullTable
+  active_l2_pulls : Map[Bytes, ActiveL2Pull]
+  active_l3_pulls : Map[Bytes, ActiveL3Pull]
+  route_leases : RouteLeases
+  sibling_pulls : Map[Byte, SiblingPulls]
+  cascade_tree : CascadeTreeState
+  pending_loop_reqs : @async.Queue[(Byte, UInt32, @wire.FullTrackName)]
+  sibling_loops : Array[(Byte, String)]
+  sibling_ns_owners : Map[Bytes, (@wire.TrackNamespace, Array[Byte])]
+  sibling_room_tracks : Array[(Byte, String, String, String)]
+  sibling_recorders : Array[(Byte, String, String)]
+  sibling_sinks : Map[Bytes, Array[SiblingSubSink]]
+  mut sibling_sink_count : Int32
+  l2_ctrl_conns : Map[String, @socket.Tcp]
+  l2_ctrl_locks : Map[String, L2ControlSlot]
+  pending_sibling_resync : Map[Byte, String]
+  pending_mesh_reqs : @async.Queue[(UInt16, String, Byte, @wire.FullTrackName)]
+  pending_mesh_unsubs : @async.Queue[(UInt16, @wire.FullTrackName)]
+  local_published_ns : Map[Bytes, @wire.TrackNamespace]
+  mut virtual_alias_seq : UInt64
+  mut loop_sub_req_seq : UInt64
+  mut last_cascade_reap_ms : UInt64
+  mut draining : Bool
+  mut directory_ready : Bool
+  pending_revocations : Map[String, Int64]
+  mut drain_target_uri : String
+  mut stop_flag : Bool
+  mut active_ws_conns : Int32
+  ws_peers : Map[@relay.PeerId, ActiveWsPeer]
   /// Monotonic process startup generation fencing stale zombie writes in `ClusterDirectory`.
-  priv node_epoch : UInt64
+  node_epoch : UInt64
   /// Short-term L3 failover penalty map (`origin_node -> penalized_until_ms`, capped at 128).
-  priv l3_origin_penalty_until_ms : Map[UInt16, UInt64]
-  priv admin_limiter : AdminRateLimiter
-  priv track_rate_limiter : TrackRateLimiter
-  priv mut cascade_upstream_pulls_total : UInt64
-  priv mut cascade_bytes_total : UInt64
-  priv mut directory_full_resyncs_cached : UInt64
-  priv sub_setup_hist : FixedHistogram8
-  priv first_frame_hist : FixedHistogram8
-  priv sfu_tick_hist : FixedHistogram8
-  priv track_pub_start_ms : Map[Bytes, UInt64]
+  l3_origin_penalty_until_ms : Map[UInt16, UInt64]
+  admin_limiter : AdminRateLimiter
+  track_rate_limiter : TrackRateLimiter
+  mut cascade_upstream_pulls_total : UInt64
+  mut cascade_bytes_total : UInt64
+  mut directory_full_resyncs_cached : UInt64
+  sub_setup_hist : FixedHistogram8
+  first_frame_hist : FixedHistogram8
+  sfu_tick_hist : FixedHistogram8
+  track_pub_start_ms : Map[Bytes, UInt64]
   /// Plan B whole-node metrics cache on Worker 0 (`sibling_slot -> WorkerMetricsSnapshot`).
-  priv sibling_metrics : Map[Byte, WorkerMetricsSnapshot]
+  sibling_metrics : Map[Byte, WorkerMetricsSnapshot]
 }
 
 ///|

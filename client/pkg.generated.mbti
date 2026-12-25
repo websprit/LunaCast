@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/client"
 
 import {
@@ -30,9 +30,7 @@ pub(all) struct FetchObject {
   payload : Bytes
 }
 
-pub struct FrameSplitter {
-  // private fields
-}
+type FrameSplitter
 pub fn FrameSplitter::feed(Self, BytesView) -> Array[(Bytes, Bool)]
 pub fn FrameSplitter::flush(Self) -> Array[(Bytes, Bool)]
 pub fn FrameSplitter::new(FramingMode) -> Self
@@ -53,9 +51,7 @@ pub(all) enum MediaKind {
 }
 pub fn MediaKind::as_str(Self) -> String
 
-pub struct MoqtClient {
-  // private fields
-}
+type MoqtClient
 pub async fn MoqtClient::abort_subgroup_stream(Self, UInt64, code? : UInt64) -> Bool
 pub fn MoqtClient::cancel_request_stream(Self, UInt64) -> Bool
 pub fn MoqtClient::capture_drained(Self) -> Bool
@@ -156,9 +152,7 @@ pub(all) struct ReceivedSubgroupReset {
   code : UInt64
 }
 
-pub struct SFrameMediaAdapter {
-  // private fields
-}
+type SFrameMediaAdapter
 pub fn SFrameMediaAdapter::current_epoch(Self) -> UInt32
 pub fn SFrameMediaAdapter::decrypt_frame(Self, BytesView, UInt64, UInt64, Bool, now_ms? : UInt64) -> Bytes raise @sframe.SFrameError
 pub fn SFrameMediaAdapter::decrypt_frame_for(Self, BytesView, String, String, UInt64, UInt64, Bool, now_ms? : UInt64) -> Bytes raise @sframe.SFrameError

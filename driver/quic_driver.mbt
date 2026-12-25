@@ -9,8 +9,8 @@
 
 ///|
 /// Zero-allocation microsecond monotonic clock backed by OS `CLOCK_MONOTONIC`.
-pub struct MonotonicClock {
-  priv origin : @bench.Timestamp
+struct MonotonicClock {
+  origin : @bench.Timestamp
 }
 
 ///|
@@ -373,10 +373,10 @@ pub fn QuicServerConfig::high_throughput(
 
 ///|
 /// Quota-aware allocator for server-initiated streams (`1, 5, 9...` for bidi; `3, 7, 11...` for uni).
-pub struct ServerStreamAlloc {
-  priv is_uni : Bool
-  priv mut next_seq : UInt64
-  priv mut max_streams : UInt64
+struct ServerStreamAlloc {
+  is_uni : Bool
+  mut next_seq : UInt64
+  mut max_streams : UInt64
 }
 
 ///|
@@ -410,8 +410,8 @@ pub fn ServerStreamAlloc::try_open(self : ServerStreamAlloc) -> UInt64? {
 
 ///|
 /// Backwards-compatible alias for server-initiated bidirectional stream allocation.
-pub struct ServerBidiAlloc {
-  priv inner : ServerStreamAlloc
+struct ServerBidiAlloc {
+  inner : ServerStreamAlloc
 }
 
 ///|

@@ -57,19 +57,19 @@ pub fn CidRouterStats::new() -> CidRouterStats {
 }
 
 ///|
-pub struct PureCidRouter {
-  priv local_node : UInt16
-  priv mut secret : @cid.CidSecret
-  priv mut prev_secret : @cid.CidSecret?
-  priv proxy_auth_key : Bytes
-  priv worker_addrs : Array[@socket.Addr]
-  priv worker_alive : FixedArray[Bool]
-  priv worker_load : FixedArray[Int32]
-  priv affinity : FixedArray[InitialAffinitySlot]
-  priv clock : @driver.MonotonicClock
-  priv mut rr_cursor : Int32
-  priv mut draining : Bool
-  priv stats : CidRouterStats
+struct PureCidRouter {
+  local_node : UInt16
+  mut secret : @cid.CidSecret
+  mut prev_secret : @cid.CidSecret?
+  proxy_auth_key : Bytes
+  worker_addrs : Array[@socket.Addr]
+  worker_alive : FixedArray[Bool]
+  worker_load : FixedArray[Int32]
+  affinity : FixedArray[InitialAffinitySlot]
+  clock : @driver.MonotonicClock
+  mut rr_cursor : Int32
+  mut draining : Bool
+  stats : CidRouterStats
 }
 
 ///|

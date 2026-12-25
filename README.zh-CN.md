@@ -51,14 +51,14 @@ test "decode a MOQT integer" {
 
 ### 从源码构建
 
-源码构建使用 Git 子模块 `vendor/moonquic` 固定 [MoonQUIC 的 LunaCast 分支](https://github.com/websprit/moonquic/tree/lunacast-mooncakes)。首次克隆使用 `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`。已有仓库拉取更新后，请在构建前运行以下命令，Docker 构建也需要这一步。
+源码构建和外部项目使用同一份 [MoonQUIC 发布包](https://mooncakes.io/docs/websprit/moonquic)（`websprit/moonquic@0.4.2`）。Git 子模块固定[用于核对的源码](https://github.com/websprit/moonquic/tree/lunacast-mooncakes)。首次克隆使用 `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`。拉取更新后，运行以下命令，将安装的库与子模块逐文件比对。
 
 ```sh
 git submodule update --init --recursive
 python3 scripts/check_package_boundaries.py
 ```
 
-在仓库根目录执行 MoonBit 命令，由 `moon.work` 选择固定的源码版本。该版本包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。发布前请暂存待发布的文件，准备好 Git 和 `unzip`，运行 `moon run scripts/check_mooncakes.mbtx`。该命令会对照 Git 暂存区检查 ZIP 内容，并通过外部项目测试注册表中的依赖。
+在仓库根目录执行 MoonBit 命令。该分支包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。工作区包含 LunaCast 和一个[外部项目示例](./examples/consumer)。发布前请暂存待发布的文件，准备好 Git 和 `unzip`，运行 `moon run scripts/check_mooncakes.mbtx`。该命令会对照暂存区检查 ZIP 内容，再用解压后的库测试示例。
 
 ### 选择服务端构建方式
 
@@ -259,7 +259,7 @@ E2EE_PASS="shared-secret" "$CLI" subscribe \
 
 ## 全量验证与工具链要求
 
-请使用 **`moonc` 1.0.0-rc1 或更新版本**，支持 Linux（x86-64 或 arm64）和 macOS（Apple Silicon）。安装方法见 [MoonBit 工具链下载指南](https://www.moonbitlang.com/download/)。可复现的参考组合为 `moon 0.1.20261207` 与 `moonc v1.0.0-rc2+ca74ebe6d`。检查脚本会单独读取编译器版本。
+请使用 **`moonc` 1.0.0-rc1 或更新版本**，支持 Linux（x86-64 或 arm64）和 macOS（Apple Silicon）。安装方法见 [MoonBit 工具链下载指南](https://www.moonbitlang.com/download/)。要复现仓库中的 `.mbti` 文件，请使用 `moon 0.1.20261218` 与 `moonc v1.0.0-rc3+59b6157b9`。rc2 工具链生成的文件头略有不同。检查脚本会单独读取编译器版本。
 
 ```sh
 moon version --all

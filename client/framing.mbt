@@ -238,10 +238,10 @@ fn annexb_is_non_vcl_prefix_unit(unit : BytesView) -> Bool {
 /// Incremental byte-stream frame splitter emitting `(payload, is_keyframe)` pairs.
 /// In `AnnexB` mode, non-VCL prefix NALUs (`SPS`/`PPS`/`VPS`/`AUD`/`SEI`) are coalesced with their
 /// following VCL slice so every keyframe MOQT Object is self-decodable on Late-Join / `FETCH`.
-pub struct FrameSplitter {
-  priv mode : FramingMode
-  priv mut pending : Bytes
-  priv mut annexb_prefix : Bytes
+struct FrameSplitter {
+  mode : FramingMode
+  mut pending : Bytes
+  mut annexb_prefix : Bytes
 }
 
 ///|
@@ -434,12 +434,12 @@ pub fn encode_framed_output(mode : FramingMode, payload : BytesView) -> Bytes {
 
 ///|
 /// Transparent RFC 9605 SFrame media encryption/decryption adapter for Native MOQT clients & CLI.
-pub struct SFrameMediaAdapter {
-  priv keyring : @sframe.RoomSFrameKeyring
-  priv publisher_uid : String
-  priv media_kind : String
-  priv mut next_kid : UInt64
-  priv mut encryptor : @sframe.RoomStreamEncryptor?
+struct SFrameMediaAdapter {
+  keyring : @sframe.RoomSFrameKeyring
+  publisher_uid : String
+  media_kind : String
+  mut next_kid : UInt64
+  mut encryptor : @sframe.RoomStreamEncryptor?
 }
 
 ///|

@@ -1,8 +1,8 @@
 ///|
 /// Receive and drive timers for one single-path native client.
-pub struct ClientActivity {
-  priv client : @conn.Client
-  priv mut last_app_rx_us : Int64
+struct ClientActivity {
+  client : @conn.Client
+  mut last_app_rx_us : Int64
 }
 
 ///|

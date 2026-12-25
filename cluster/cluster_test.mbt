@@ -1578,7 +1578,7 @@ async test "Phase 2.2: RedisDirectory tracks incomplete SCAN recovery and bumps 
             }
             let raw = scratch.unsafe_reinterpret_as_bytes()[0:n]
             // Detect SCAN vs SET/MGET simply via command token.
-            let is_scan = raw.to_owned().to_string().contains("SCAN")
+            let is_scan = raw.find(b"$4\r\nSCAN\r\n"[:]) is Some(_)
             if is_scan {
               scan_calls.val += 1
               if scan_calls.val == 1 {

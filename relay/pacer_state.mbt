@@ -270,36 +270,36 @@ fn copy_view_into(
 ///|
 /// Per-peer congestion pacer enforcing 128 KiB pending cap, 16..24 KiB write low-watermark,
 /// and Level 1 / Level 2 shedding with 0 steady-state heap allocations on Subgroup drain.
-pub struct PeerPacer {
-  priv max_pending_bytes : Int32
-  priv max_queued_chunks : Int32
-  priv stream_low_watermark : Int32
-  priv level1_lag_ms : UInt64
-  priv level2_lag_ms : UInt64
-  priv level1_drop_min_tid : Byte
-  priv max_active_streams : Int32
-  priv mut next_uni_stream_id : UInt64
-  priv mut queued_bytes : Int32
-  priv mut queued_chunks : Int32
-  priv streams : Array[OutStreamState]
-  priv dg_ring : DatagramRing
-  priv watermarks : Array[SubWatermark]
-  priv pending_resets : ResetRing
-  priv mut expired_keys : Map[TrackId, UInt64]?
-  priv mut scratch : FixedArray[Byte]
-  priv mut has_swept_ms : Bool
-  priv mut last_sweep_ms : UInt64
-  priv mut next_queue_deadline_ms : UInt64
-  priv mut delivery_revision : UInt64
-  priv mut enqueued_cnt : UInt64
-  priv mut sent_objects_cnt : UInt64
-  priv mut sent_bytes_cnt : UInt64
-  priv mut l1_dropped_cnt : UInt64
-  priv mut l2_resets_cnt : UInt64
-  priv mut l2_dropped_cnt : UInt64
-  priv mut ttl_dropped_cnt : UInt64
-  priv mut stale_dropped_cnt : UInt64
-  priv mut overcap_dropped_cnt : UInt64
+struct PeerPacer {
+  max_pending_bytes : Int32
+  max_queued_chunks : Int32
+  stream_low_watermark : Int32
+  level1_lag_ms : UInt64
+  level2_lag_ms : UInt64
+  level1_drop_min_tid : Byte
+  max_active_streams : Int32
+  mut next_uni_stream_id : UInt64
+  mut queued_bytes : Int32
+  mut queued_chunks : Int32
+  streams : Array[OutStreamState]
+  dg_ring : DatagramRing
+  watermarks : Array[SubWatermark]
+  pending_resets : ResetRing
+  mut expired_keys : Map[TrackId, UInt64]?
+  mut scratch : FixedArray[Byte]
+  mut has_swept_ms : Bool
+  mut last_sweep_ms : UInt64
+  mut next_queue_deadline_ms : UInt64
+  mut delivery_revision : UInt64
+  mut enqueued_cnt : UInt64
+  mut sent_objects_cnt : UInt64
+  mut sent_bytes_cnt : UInt64
+  mut l1_dropped_cnt : UInt64
+  mut l2_resets_cnt : UInt64
+  mut l2_dropped_cnt : UInt64
+  mut ttl_dropped_cnt : UInt64
+  mut stale_dropped_cnt : UInt64
+  mut overcap_dropped_cnt : UInt64
 }
 
 ///|

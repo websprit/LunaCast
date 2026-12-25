@@ -1,0 +1,6 @@
+import {
+  "websprit/lunacast/cid",
+  "websprit/lunacast/moqt/wire",
+} for "test"
+
+supported_targets = "all"

@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/wasm_sdk"
 
 import {
@@ -123,9 +123,7 @@ pub(all) struct DecodedMediaFrame {
   payload : Bytes
 }
 
-pub struct LunaClient {
-  // private fields
-}
+type LunaClient
 pub fn LunaClient::active_data_streams(Self) -> Int32
 pub fn LunaClient::cancel_repair(Self, UInt64) -> Bool
 pub fn LunaClient::catalog_tracks(Self) -> Array[@msf.MsfTrack]
@@ -162,17 +160,13 @@ pub(all) enum RenderSchedule {
   DropLate(late_by_us~ : Int64)
 }
 
-pub struct SharedSyncPlayhead {
-  // private fields
-}
+type SharedSyncPlayhead
 pub fn SharedSyncPlayhead::clock_offset_us(Self) -> Int64
 pub fn SharedSyncPlayhead::new(target_buffer_ms? : Int64, max_late_ms? : Int64, slew_cfg? : SlewConfig) -> Self
 pub fn SharedSyncPlayhead::schedule_frame(Self, Int64, Int64, is_audio? : Bool, is_keyframe? : Bool) -> RenderSchedule
 pub fn SharedSyncPlayhead::set_target_buffer_ms(Self, Int64) -> Unit
 
-pub struct SlewClock {
-  // private fields
-}
+type SlewClock
 pub fn SlewClock::is_initialized(Self) -> Bool
 pub fn SlewClock::new(cfg? : SlewConfig) -> Self
 pub fn SlewClock::observe(Self, Int64, Int64) -> Int64

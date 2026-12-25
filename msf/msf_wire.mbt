@@ -225,9 +225,9 @@ pub fn decode_catalog_bytes(
 ///|
 /// Merges per-publisher track lists into one room catalog and emits minimal delta updates.
 /// Full Track Names must be unique across publishers.
-pub struct CatalogAggregator {
-  priv publishers : Map[String, Array[MsfTrack]]
-  priv order : Array[String]
+struct CatalogAggregator {
+  publishers : Map[String, Array[MsfTrack]]
+  order : Array[String]
 }
 
 ///|

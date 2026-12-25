@@ -63,5 +63,11 @@ async fn main {
     guard manifest.split("\n").any(line => line.trim() == expected) else {
       fail("Release tag does not match moon.mod")
     }
+    // A workspace member can resolve locally even with a stale version.
+    let example = @fs.read_file("examples/consumer/moon.mod").text()
+    let dependency = "\"websprit/lunacast@\{tag}\","
+    guard example.split("\n").any(line => line.trim() == dependency) else {
+      fail("Update examples/consumer/moon.mod to use websprit/lunacast@\{tag}")
+    }
   }
 }

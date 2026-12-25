@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/msf"
 
 import {
@@ -79,9 +79,7 @@ pub(all) suberror MsfError {
 }
 
 // Types and methods
-pub struct CatalogAggregator {
-  // private fields
-}
+type CatalogAggregator
 pub fn CatalogAggregator::new() -> Self
 pub fn CatalogAggregator::remove_publisher(Self, String, Int64) -> MsfDelta?
 pub fn CatalogAggregator::snapshot(Self, Int64) -> MsfCatalog raise MsfError
@@ -145,9 +143,7 @@ pub(all) struct MediaTimelineTemplate {
 pub fn MediaTimelineTemplate::entry_at(Self, UInt64) -> MediaTimelineEntry
 
 #derive(Eq, @debug.Debug)
-pub struct MsfCatalog {
-  // private fields
-}
+type MsfCatalog
 pub fn MsfCatalog::generated_at_ms(Self) -> Int64?
 pub fn MsfCatalog::is_complete(Self) -> Bool
 pub fn MsfCatalog::new(Array[MsfTrack], generated_at_ms? : Int64, is_complete? : Bool) -> Self raise MsfError
@@ -160,9 +156,7 @@ pub(all) struct MsfDelta {
 }
 
 #derive(Eq, @debug.Debug)
-pub struct MsfTrack {
-  // private fields
-}
+type MsfTrack
 pub fn MsfTrack::audio(String, codec~ : String, bitrate~ : Int64, samplerate~ : Int64, channel_config~ : String, track_ns? : String, render_group? : Int64, target_latency_ms? : Int64, encryption_scheme? : String, cipher_suite? : String, is_live? : Bool) -> Self raise MsfError
 pub fn MsfTrack::fields(Self) -> Map[String, @json.Json]
 pub fn MsfTrack::from_fields(Map[String, @json.Json]) -> Self raise MsfError

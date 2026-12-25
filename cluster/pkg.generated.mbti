@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/cluster"
 
 import {
@@ -107,9 +107,7 @@ pub(all) enum ClusterDelta {
   TrackMuteChanged(TrackMuteRecord)
 }
 
-pub struct ClusterStateStore {
-  // private fields
-}
+type ClusterStateStore
 pub fn ClusterStateStore::alloc_revision(Self, now_ms? : UInt64) -> UInt64
 pub fn ClusterStateStore::delete_node(Self, UInt16, min_revision? : UInt64) -> Bool
 pub fn ClusterStateStore::delete_route(Self, @wire.TrackNamespace, UInt16, min_revision? : UInt64) -> Bool
@@ -132,9 +130,7 @@ pub fn ClusterStateStore::upsert_revocation(Self, SubjectRevocation) -> Bool rai
 pub fn ClusterStateStore::upsert_route(Self, RouteOrigin) -> Bool raise ClusterError
 pub fn ClusterStateStore::upsert_track_mute(Self, TrackMuteRecord) -> Bool raise ClusterError
 
-pub struct EtcdDirectory {
-  // private fields
-}
+type EtcdDirectory
 pub fn EtcdDirectory::new(local_node~ : UInt16, endpoints~ : Array[String], prefix? : String, bearer_token? : String, auth_secret? : Bytes) -> Self raise ClusterError
 pub impl ClusterDirectory for EtcdDirectory
 
@@ -159,9 +155,7 @@ pub(all) enum NodeStatus {
 pub fn NodeStatus::from_byte(Byte) -> Self?
 pub fn NodeStatus::to_byte(Self) -> Byte
 
-pub struct RedisDirectory {
-  // private fields
-}
+type RedisDirectory
 pub fn RedisDirectory::close(Self) -> Unit
 pub fn RedisDirectory::new(local_node~ : UInt16, endpoint~ : String, prefix? : String, username? : String, password? : String, auth_secret? : Bytes) -> Self raise ClusterError
 pub impl ClusterDirectory for RedisDirectory
@@ -178,15 +172,11 @@ pub(all) struct RouteOrigin {
   origin_epoch : UInt64
 }
 
-pub struct StandaloneDirectory {
-  // private fields
-}
+type StandaloneDirectory
 pub fn StandaloneDirectory::new(local_node? : UInt16) -> Self
 pub impl ClusterDirectory for StandaloneDirectory
 
-pub struct StaticGossipDirectory {
-  // private fields
-}
+type StaticGossipDirectory
 pub fn StaticGossipDirectory::add_peer(Self, @socket.Addr) -> Unit
 pub fn StaticGossipDirectory::auth_failures(Self) -> UInt64
 pub async fn StaticGossipDirectory::bind(local_node~ : UInt16, bind_addr~ : String, seed_peers~ : Array[String], secret~ : Bytes) -> Self

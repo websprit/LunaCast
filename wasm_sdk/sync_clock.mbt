@@ -62,12 +62,12 @@ pub fn SlewConfig::default() -> SlewConfig {
 ///|
 /// Monotonic clock offset tracker converting remote media timestamps into local wall-clock
 /// presentation timestamps with <= 500 ppm drift slewing.
-pub struct SlewClock {
-  priv cfg : SlewConfig
-  priv mut initialized : Bool
+struct SlewClock {
+  cfg : SlewConfig
+  mut initialized : Bool
   /// Estimated `(local_us - media_us)` offset in microseconds.
-  priv mut offset_us : Int64
-  priv mut last_update_local_us : Int64
+  mut offset_us : Int64
+  mut last_update_local_us : Int64
 }
 
 ///|
@@ -151,12 +151,12 @@ pub(all) enum RenderSchedule {
 
 ///|
 /// Shared multi-track AV synchronization playhead coordinating audio + video tracks via `SlewClock`.
-pub struct SharedSyncPlayhead {
-  priv clock : SlewClock
-  priv mut target_buffer_us : Int64
-  priv max_late_us : Int64
-  priv mut has_audio : Bool
-  priv mut last_audio_local_us : Int64
+struct SharedSyncPlayhead {
+  clock : SlewClock
+  mut target_buffer_us : Int64
+  max_late_us : Int64
+  mut has_audio : Bool
+  mut last_audio_local_us : Int64
 }
 
 ///|

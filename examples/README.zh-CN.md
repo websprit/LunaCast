@@ -2,7 +2,7 @@
 
 [English](./README.md) | 简体中文
 
-编译示例前，在仓库根目录执行 `git submodule update --init --recursive`。
+在仓库根目录运行 `git submodule update --init --recursive` 和 `python3 scripts/check_package_boundaries.py` 核对 MoonQUIC。[外部项目示例](./consumer) 使用公开的协议和传输接口。运行 `moon test --target native examples/consumer/core examples/consumer/transport` 和 `moon test --target wasm-gc examples/consumer/core`。将 `examples/consumer` 复制到仓库外，即可直接测试已发布的库。
 
 所有脚本均从源码构建并在内存中生成临时密钥（零命令行明文密钥）。完整的视频会议使用、多端局域网联调及 Docker / Kubernetes / `systemd` 生产部署手册请见 [`docs/meeting-guide.zh-CN.md`](../docs/meeting-guide.zh-CN.md)。
 

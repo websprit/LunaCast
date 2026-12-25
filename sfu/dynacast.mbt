@@ -52,9 +52,9 @@ priv struct DynacastTrackState {
 }
 
 ///|
-pub struct DynacastController {
-  priv cfg : DynacastConfig
-  priv tracks : Map[Bytes, DynacastTrackState]
+struct DynacastController {
+  cfg : DynacastConfig
+  tracks : Map[Bytes, DynacastTrackState]
 }
 
 ///|

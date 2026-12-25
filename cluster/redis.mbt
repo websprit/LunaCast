@@ -266,20 +266,20 @@ async fn read_resp_val(stream : RedisStream, depth : Int32) -> RespVal {
 }
 
 ///|
-pub struct RedisDirectory {
-  priv host : String
-  priv port : Int32
-  priv use_tls : Bool
-  priv mut resolved_addr : @socket.Addr?
-  priv prefix : String
-  priv username : String
-  priv password : String
-  priv auth_secret : Bytes
-  priv store : ClusterStateStore
-  priv io_mutex : @async.Semaphore
-  priv mut conn : RedisStream?
-  priv mut needs_full_reconcile : Bool
-  priv mut full_resync_count : UInt64
+struct RedisDirectory {
+  host : String
+  port : Int32
+  use_tls : Bool
+  mut resolved_addr : @socket.Addr?
+  prefix : String
+  username : String
+  password : String
+  auth_secret : Bytes
+  store : ClusterStateStore
+  io_mutex : @async.Semaphore
+  mut conn : RedisStream?
+  mut needs_full_reconcile : Bool
+  mut full_resync_count : UInt64
 }
 
 ///|

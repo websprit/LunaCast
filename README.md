@@ -51,14 +51,14 @@ Run `moon test --target native` or `moon test --target wasm-gc` for the protocol
 
 ### Build from source
 
-Source builds use the [LunaCast branch of MoonQUIC](https://github.com/websprit/moonquic/tree/lunacast-mooncakes) pinned by the `vendor/moonquic` Git submodule. Clone with `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`. In an existing checkout, run the following after pulling changes, including before a Docker build.
+Source builds and library users install the same [MoonQUIC fork](https://mooncakes.io/docs/websprit/moonquic) (`websprit/moonquic@0.4.2`). The Git submodule pins its [reference source](https://github.com/websprit/moonquic/tree/lunacast-mooncakes). Clone with `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`. After pulling updates, verify the installed library against the submodule.
 
 ```sh
 git submodule update --init --recursive
 python3 scripts/check_package_boundaries.py
 ```
 
-Run MoonBit commands from the repository root so `moon.work` selects the pinned source. The fork includes the PTO and BBR fixes and keeps NewReno as the default. To check the package before a release, stage the intended files and run `moon run scripts/check_mooncakes.mbtx` with Git and `unzip` available. It checks the ZIP against the Git index and tests an external consumer against the registry dependency.
+Run MoonBit commands from the repository root. The fork includes the PTO and BBR fixes and keeps NewReno as the default. The workspace contains LunaCast and a [consumer example](./examples/consumer). With Git and `unzip` available, stage the intended files and run `moon run scripts/check_mooncakes.mbtx` to verify the ZIP against the index and test the example using the extracted library.
 
 ### Choose a server build
 
@@ -259,7 +259,7 @@ Run `./scripts/build_web_wasm.sh` to build the browser files and stage the same 
 
 ## Verification & Toolchain
 
-Use **`moonc` 1.0.0-rc1 or newer** on Linux (x86-64 or arm64) or macOS (Apple Silicon). Install the [MoonBit toolchain](https://www.moonbitlang.com/download/). A reference build uses `moon 0.1.20261207` and `moonc v1.0.0-rc2+ca74ebe6d`. The version check reads the compiler version separately from the CLI version.
+Use **`moonc` 1.0.0-rc1 or newer** on Linux (x86-64 or arm64) or macOS (Apple Silicon). Install the [MoonBit toolchain](https://www.moonbitlang.com/download/). To reproduce the checked-in `.mbti` files, use `moon 0.1.20261218` and `moonc v1.0.0-rc3+59b6157b9`. The rc2 toolchain uses a different generated header. The version check reads the compiler version separately from the CLI version.
 
 ```sh
 moon version --all

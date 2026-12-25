@@ -27,8 +27,8 @@ pub(all) suberror MsfError {
 ///|
 /// One catalog track object (§5.2), validated as a complete declaration.
 #derive(Eq, Debug)
-pub struct MsfTrack {
-  priv fields : Map[String, Json]
+struct MsfTrack {
+  fields : Map[String, Json]
 }
 
 ///|
@@ -41,9 +41,9 @@ pub(all) struct TrackRef {
 
 ///|
 #derive(Eq, Debug)
-pub struct MsfCatalog {
-  priv root : Map[String, Json]
-  priv tracks : Array[MsfTrack]
+struct MsfCatalog {
+  root : Map[String, Json]
+  tracks : Array[MsfTrack]
 }
 
 ///|

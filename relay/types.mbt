@@ -317,12 +317,12 @@ pub fn RelayConfig::default() -> RelayConfig {
 ///|
 /// Dense `Int32`-indexed arena with free list and 32-bit generation tags.
 /// Lookup is a single bounds-checked array load + generation compare (no hashing).
-pub struct SlotMap[T] {
-  priv items : Array[T?]
-  priv gens : Array[UInt32]
-  priv free : Array[Int32]
-  priv mut len : Int32
-  priv max_slots : Int32
+struct SlotMap[T] {
+  items : Array[T?]
+  gens : Array[UInt32]
+  free : Array[Int32]
+  mut len : Int32
+  max_slots : Int32
 }
 
 ///|

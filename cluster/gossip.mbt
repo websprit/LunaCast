@@ -88,22 +88,22 @@ fn accept_gossip_seq(prev : SeqWindow?, seq : UInt64) -> SeqWindow? {
 }
 
 ///|
-pub struct StaticGossipDirectory {
-  priv sock : @socket.UdpServer
-  priv peers : Array[@socket.Addr]
-  priv secret : Bytes
-  priv store : ClusterStateStore
-  priv rx_scratch : FixedArray[Byte]
+struct StaticGossipDirectory {
+  sock : @socket.UdpServer
+  peers : Array[@socket.Addr]
+  secret : Bytes
+  store : ClusterStateStore
+  rx_scratch : FixedArray[Byte]
   /// Bounded per-sender 64-packet sliding sequence tracker preventing packet replay attacks.
-  priv sender_seqs : Map[UInt16, SeqWindow]
+  sender_seqs : Map[UInt16, SeqWindow]
   /// Per-sender cooldown timestamps throttling `op=0x05` anti-entropy replies against UDP amplification.
-  priv last_pull_reply_ms : Map[UInt16, Int64]
+  last_pull_reply_ms : Map[UInt16, Int64]
   /// Per-sender cooldown timestamps throttling epoch-reset anti-entropy pulls.
-  priv last_epoch_pull_ms : Map[UInt16, Int64]
-  priv mut tx_seq : UInt64
-  priv mut auth_failures : UInt64
-  priv mut replay_drops : UInt64
-  priv mut full_resync_count : UInt64
+  last_epoch_pull_ms : Map[UInt16, Int64]
+  mut tx_seq : UInt64
+  mut auth_failures : UInt64
+  mut replay_drops : UInt64
+  mut full_resync_count : UInt64
 }
 
 ///|

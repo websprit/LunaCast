@@ -55,9 +55,9 @@ priv struct AltGroupSwitchState {
 }
 
 ///|
-pub struct SimulcastSwitcher {
-  priv cfg : SwitcherConfig
-  priv groups : Map[String, AltGroupSwitchState]
+struct SimulcastSwitcher {
+  cfg : SwitcherConfig
+  groups : Map[String, AltGroupSwitchState]
 }
 
 ///|

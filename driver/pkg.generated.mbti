@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/driver"
 
 import {
@@ -71,9 +71,7 @@ pub fn udp_server_raw_fd(@socket.UdpServer) -> Int32
 // Errors
 
 // Types and methods
-pub struct ClientActivity {
-  // private fields
-}
+type ClientActivity
 pub fn ClientActivity::new(@conn.Client) -> Self
 pub fn ClientActivity::recv(Self, Bytes, Int64) -> Unit raise
 pub fn ClientActivity::tick(Self, Int64) -> Unit
@@ -88,9 +86,7 @@ pub(all) struct DriverStats {
 }
 pub fn DriverStats::new() -> Self
 
-pub struct EbpfSteering {
-  // private fields
-}
+type EbpfSteering
 pub fn EbpfSteering::attach_local_fd(Self, Int32, Int32) -> Result[Unit, String]
 pub fn EbpfSteering::close(Self) -> Unit
 pub fn EbpfSteering::poll_accept_worker(Self) -> Int32
@@ -98,9 +94,7 @@ pub fn EbpfSteering::set_draining(Self, Bool) -> Unit
 pub fn EbpfSteering::set_worker_alive(Self, Int32, Bool) -> Unit
 pub fn EbpfSteering::try_create(node_id~ : UInt16, worker_count~ : Int32, secret~ : @cid.CidSecret, prev_secret? : @cid.CidSecret, sock_name? : String, auth_token? : Bytes) -> Result[Self, String]
 
-pub struct MonotonicClock {
-  // private fields
-}
+type MonotonicClock
 pub fn MonotonicClock::now_us(Self) -> Int64
 pub fn MonotonicClock::start() -> Self
 
@@ -189,32 +183,24 @@ pub(all) struct QuicServerConfig {
 pub fn QuicServerConfig::default(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise
 pub fn QuicServerConfig::high_throughput(bind_addr? : String, node_id? : UInt16, worker_slot? : Byte, cid_secret? : @cid.CidSecret) -> Self raise
 
-pub struct RotatingTlsServer {
-  // private fields
-}
+type RotatingTlsServer
 pub fn RotatingTlsServer::new(ServerCert, alpn? : Array[String]) -> Self raise
 pub fn RotatingTlsServer::replace_leaf_cert(Self, ServerCert) -> Unit
 pub fn RotatingTlsServer::tls_server(Self) -> @tls.Server
 
-pub struct ServerBidiAlloc {
-  // private fields
-}
+type ServerBidiAlloc
 pub fn ServerBidiAlloc::new(initial_max_streams? : UInt64) -> Self
 pub fn ServerBidiAlloc::try_open_bidi(Self) -> UInt64?
 pub fn ServerBidiAlloc::update_max_streams(Self, UInt64) -> Unit
 
-pub struct ServerCert {
-  // private fields
-}
+type ServerCert
 pub fn ServerCert::cert_der(Self) -> Bytes
 pub fn ServerCert::not_after(Self) -> Int64
 pub fn ServerCert::not_before(Self) -> Int64
 pub fn ServerCert::sha256_bytes(Self) -> Bytes
 pub fn ServerCert::sha256_hex(Self) -> String
 
-pub struct ServerStreamAlloc {
-  // private fields
-}
+type ServerStreamAlloc
 pub fn ServerStreamAlloc::new(is_uni? : Bool, initial_max_streams? : UInt64) -> Self
 pub fn ServerStreamAlloc::try_open(Self) -> UInt64?
 pub fn ServerStreamAlloc::update_max_streams(Self, UInt64) -> Unit

@@ -401,11 +401,11 @@ fn EpochSlot::cold_decrypt_and_admit(
 
 ///|
 /// Per-outbound-stream RFC 9605 encryptor bound to `(room_id, publisher_uid, media_kind, kid)`.
-pub struct RoomStreamEncryptor {
-  priv prefix : Bytes
-  priv kid : UInt64
-  priv epoch : UInt32
-  priv entry : SendKeyEntry
+struct RoomStreamEncryptor {
+  prefix : Bytes
+  kid : UInt64
+  epoch : UInt32
+  entry : SendKeyEntry
 }
 
 ///|
@@ -442,14 +442,14 @@ pub fn RoomStreamEncryptor::encrypt_frame(
 }
 
 ///|
-pub struct RoomSFrameKeyring {
-  priv suite : CipherSuite
-  priv room_id_utf8 : Bytes
-  priv anti_replay : Bool
-  priv mut active : EpochSlot
+struct RoomSFrameKeyring {
+  suite : CipherSuite
+  room_id_utf8 : Bytes
+  anti_replay : Bool
+  mut active : EpochSlot
   /// Flat single-slot grace window `(previous_slot, expires_at_ms)`. Never chained.
-  priv mut prev : (EpochSlot, UInt64)?
-  priv used_send_kids : Map[String, Bool]
+  mut prev : (EpochSlot, UInt64)?
+  used_send_kids : Map[String, Bool]
 }
 
 ///|

@@ -4,8 +4,8 @@
 /// while preserving the exact testkit API surface and live UDP migration helper.
 
 ///|
-pub struct MoqtNetClient {
-  priv inner : @client.MoqtClient
+struct MoqtNetClient {
+  inner : @client.MoqtClient
 }
 
 ///|

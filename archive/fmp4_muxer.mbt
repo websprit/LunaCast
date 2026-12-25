@@ -447,13 +447,13 @@ pub fn build_cmaf_media_segment(
 ///|
 /// Per-GOP streaming CMAF muxer that flushes on each new keyframe / GOP boundary (or when the
 /// hard per-segment sample cap is reached) and frees memory immediately.
-pub struct CmafGopMuxer {
-  priv track_id : Int32
-  priv max_samples : Int32
-  priv mut seq_num : UInt32
-  priv mut decode_time : UInt64
-  priv samples : Array[CmafSample]
-  priv mut gop_start_decode_time : UInt64
+struct CmafGopMuxer {
+  track_id : Int32
+  max_samples : Int32
+  mut seq_num : UInt32
+  mut decode_time : UInt64
+  samples : Array[CmafSample]
+  mut gop_start_decode_time : UInt64
 }
 
 ///|

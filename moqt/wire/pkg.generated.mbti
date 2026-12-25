@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/moqt/wire"
 
 import {
@@ -439,9 +439,7 @@ pub(all) enum ControlMsg {
 pub fn ControlMsg::msg_type(Self) -> UInt64
 pub fn ControlMsg::request_id(Self) -> UInt64?
 
-pub struct ControlReader {
-  // private fields
-}
+type ControlReader
 pub fn ControlReader::buffered(Self) -> Int32
 pub fn ControlReader::feed(Self, BytesView, Bool, (ControlMsg) -> Unit raise WireError) -> Unit raise WireError
 pub fn ControlReader::new(max_control_message_size? : Int32) -> Self
@@ -473,9 +471,7 @@ pub fn FetchReader::buffered(Self) -> Int32
 pub fn FetchReader::feed(Self, BytesView, Bool, (ObjectChunk) -> Unit) -> Unit raise WireError
 pub fn FetchReader::new(UInt64, descending? : Bool, max_properties? : Int32) -> Self
 
-pub struct FetchWriter {
-  // private fields
-}
+type FetchWriter
 pub fn FetchWriter::new(descending? : Bool) -> Self
 pub fn FetchWriter::write_end(Self, @buffer.Buffer, Bool) -> Unit raise WireError
 pub fn FetchWriter::write_end_of_range(Self, @buffer.Buffer, UInt64, UInt64, UInt64) -> Unit raise WireError

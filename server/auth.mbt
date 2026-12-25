@@ -273,17 +273,17 @@ fn json_str_list_field(m : Map[String, Json], key : String) -> Array[String] {
 ///|
 /// Stateful MOQT Authorization Token verifier supporting HS256, EdDSA (Ed25519 / JWK),
 /// Scoped Key root confinement, and instant subject/JTI revocation generations.
-pub struct AuthVerifier {
-  priv issuer : String
-  priv audience : String
-  priv hs256_secret : Bytes
-  priv ed25519_pub : Bytes
-  priv required_root : String
-  priv required_root_segs : Array[Bytes]
-  priv leeway_sec : Int64
-  priv revoked_jti : Map[String, Bool]
-  priv min_gen_by_subject : Map[String, Int64]
-  priv mut policy_unavailable : Bool
+struct AuthVerifier {
+  issuer : String
+  audience : String
+  hs256_secret : Bytes
+  ed25519_pub : Bytes
+  required_root : String
+  required_root_segs : Array[Bytes]
+  leeway_sec : Int64
+  revoked_jti : Map[String, Bool]
+  min_gen_by_subject : Map[String, Int64]
+  mut policy_unavailable : Bool
 }
 
 ///|

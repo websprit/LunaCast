@@ -177,16 +177,16 @@ pub fn build_secure_object_aad(
 
 ///|
 /// Stateful track-scoped `moq-secure-objects` AEAD context for one `(track, kid)`.
-pub struct SecureObjectsContext {
-  priv suite : CipherSuite
-  priv track_ns_wire : Bytes
-  priv track_name : Bytes
-  priv kid : UInt64
-  priv cipher : FrameCipher
-  priv salt : Bytes
-  priv mut has_sealed : Bool
-  priv mut last_group_id : UInt64
-  priv mut last_object_id : UInt64
+struct SecureObjectsContext {
+  suite : CipherSuite
+  track_ns_wire : Bytes
+  track_name : Bytes
+  kid : UInt64
+  cipher : FrameCipher
+  salt : Bytes
+  mut has_sealed : Bool
+  mut last_group_id : UInt64
+  mut last_object_id : UInt64
 }
 
 ///|

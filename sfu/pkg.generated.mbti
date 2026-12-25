@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "websprit/lunacast/sfu"
 
 import {
@@ -36,9 +36,7 @@ pub(all) struct ActiveSpeakerConfig {
 }
 pub fn ActiveSpeakerConfig::default() -> Self
 
-pub struct ActiveSpeakerObserver {
-  // private fields
-}
+type ActiveSpeakerObserver
 pub fn ActiveSpeakerObserver::bind_participant_video(Self, String, @wire.FullTrackName?) -> Unit
 pub fn ActiveSpeakerObserver::dominant_speaker(Self) -> String?
 pub fn ActiveSpeakerObserver::evaluate(Self, UInt64) -> SpeakerSnapshot
@@ -81,9 +79,7 @@ pub(all) struct DynacastConfig {
 }
 pub fn DynacastConfig::default() -> Self
 
-pub struct DynacastController {
-  // private fields
-}
+type DynacastController
 pub fn DynacastController::acquire_switch_hold(Self, @wire.FullTrackName, UInt64) -> Array[DynacastAction]
 pub fn DynacastController::is_paused(Self, @wire.FullTrackName) -> Bool
 pub fn DynacastController::new(cfg? : DynacastConfig) -> Self
@@ -122,18 +118,14 @@ pub(all) struct ParticipantCapabilities {
 }
 pub fn ParticipantCapabilities::standard() -> Self
 
-pub struct PeerBandwidthAllocator {
-  // private fields
-}
+type PeerBandwidthAllocator
 pub fn PeerBandwidthAllocator::allocate(Self, TransportCongestion, Int64, Array[VideoTrackDemand], UInt64, probe_idle_base? : Bool) -> Array[LayerAllocation]
 pub fn PeerBandwidthAllocator::clear(Self) -> Unit
 pub fn PeerBandwidthAllocator::last_budget_bps(Self) -> Int64
 pub fn PeerBandwidthAllocator::new(cfg? : AllocatorConfig) -> Self
 pub fn PeerBandwidthAllocator::remove_group(Self, String) -> Unit
 
-pub struct RoomManager {
-  // private fields
-}
+type RoomManager
 pub fn RoomManager::auto_register_published_track(Self, String, String, String, ParticipantCapabilities, UInt64, token_generation? : Int64) -> CatalogPublishUpdate?
 pub fn RoomManager::auto_unregister_published_track(Self, String, String, String, UInt64) -> CatalogPublishUpdate?
 pub fn RoomManager::has_active_recorder(Self, String) -> Bool
@@ -177,9 +169,7 @@ pub(all) struct SimulcastLayer {
   max_tid : Byte
 }
 
-pub struct SimulcastSwitcher {
-  // private fields
-}
+type SimulcastSwitcher
 pub fn SimulcastSwitcher::active_track(Self, String) -> @wire.FullTrackName?
 pub fn SimulcastSwitcher::clear(Self, DynacastController, UInt64) -> Array[SwitchAction]
 pub fn SimulcastSwitcher::group_count(Self) -> Int32

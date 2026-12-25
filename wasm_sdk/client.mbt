@@ -100,47 +100,47 @@ pub(all) enum ClientEvent {
 }
 
 ///|
-pub struct LunaClient {
-  priv moqt : @session.MoqtSession
-  priv target_buffer_ms : Int64
-  priv default_playhead : SharedSyncPlayhead
+struct LunaClient {
+  moqt : @session.MoqtSession
+  target_buffer_ms : Int64
+  default_playhead : SharedSyncPlayhead
   /// Per-publisher (`track_ns`) isolated `SharedSyncPlayhead` map (bounded at 128 publishers)
   /// so independent participant media clocks never cross-contaminate `SlewClock` / `DropLate`.
-  priv playheads : Map[String, SharedSyncPlayhead]
-  priv playhead_order : Array[String]
-  priv mut last_playhead_key : String
-  priv mut next_bidi_sid : UInt64
-  priv mut catalog_track : @wire.FullTrackName?
-  priv mut current_catalog : @msf.MsfCatalog?
+  playheads : Map[String, SharedSyncPlayhead]
+  playhead_order : Array[String]
+  mut last_playhead_key : String
+  mut next_bidi_sid : UInt64
+  mut catalog_track : @wire.FullTrackName?
+  mut current_catalog : @msf.MsfCatalog?
   /// Prebuilt set of known audio track keys from the active MSF Catalog so E2EE privacy mode
   /// can omit cleartext LOC Audio Level (`0x0C`) without misclassifying audio as video.
-  priv audio_track_keys : Map[String, Bool]
+  audio_track_keys : Map[String, Bool]
   /// Prebuilt set of known MSF `eventtimeline` track keys (from explicit subscription or Catalog).
-  priv event_timeline_track_keys : Map[String, Bool]
+  event_timeline_track_keys : Map[String, Bool]
   /// Monotonic `(group_id, object_id)` high-water mark preventing out-of-order QUIC uni streams
   /// from rolling the room catalog back to an older snapshot/delta.
-  priv mut last_catalog_loc : (UInt64, UInt64)?
-  priv mut auth_state : AuthAliasState
-  priv mut next_auth_alias_id : UInt64
-  priv pending_delete_aliases : Array[UInt64]
-  priv mut auth_jwt : Bytes
-  priv pending_actions : Array[ClientAction]
-  priv pending_events : Array[ClientEvent]
-  priv rx_partial : Map[UInt64, (UInt64, UInt64, Buffer, Int32, Bytes, UInt64)]
-  priv mut rx_partial_bytes : Int32
-  priv pending_sub_sids : Array[UInt64]
+  mut last_catalog_loc : (UInt64, UInt64)?
+  mut auth_state : AuthAliasState
+  mut next_auth_alias_id : UInt64
+  pending_delete_aliases : Array[UInt64]
+  mut auth_jwt : Bytes
+  pending_actions : Array[ClientAction]
+  pending_events : Array[ClientEvent]
+  rx_partial : Map[UInt64, (UInt64, UInt64, Buffer, Int32, Bytes, UInt64)]
+  mut rx_partial_bytes : Int32
+  pending_sub_sids : Array[UInt64]
   /// Active local `PUBLISH` lanes mapped as `pub_sid -> (track_alias, opened_subgroup_streams)`.
-  priv pub_lanes : Map[UInt64, (UInt64, UInt64)]
-  priv published_tracks : Map[UInt64, @wire.FullTrackName]
-  priv repair_rx : Map[UInt64, PendingRepair]
-  priv repair_tx : Map[UInt64, RepairTarget]
-  priv pub_awaiting_initial_ok : Map[UInt64, Bool]
-  priv mut uses_explicit_publish : Bool
-  priv sub_sid_alias : Map[UInt64, UInt64]
-  priv closing_sub_alias : Map[UInt64, UInt64]
+  pub_lanes : Map[UInt64, (UInt64, UInt64)]
+  published_tracks : Map[UInt64, @wire.FullTrackName]
+  repair_rx : Map[UInt64, PendingRepair]
+  repair_tx : Map[UInt64, RepairTarget]
+  pub_awaiting_initial_ok : Map[UInt64, Bool]
+  mut uses_explicit_publish : Bool
+  sub_sid_alias : Map[UInt64, UInt64]
+  closing_sub_alias : Map[UInt64, UInt64]
   /// Bounded hold buffer for Subgroup uni streams arriving ahead of `SUBSCRIBE_OK` (QUIC stream race).
-  priv early_uni : Array[(UInt64, UInt64, Buffer, Bool, Int64)]
-  priv discarded_early_sids : Array[UInt64]
+  early_uni : Array[(UInt64, UInt64, Buffer, Bool, Int64)]
+  discarded_early_sids : Array[UInt64]
 }
 
 ///|
