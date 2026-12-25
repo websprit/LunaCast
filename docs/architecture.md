@@ -226,6 +226,8 @@ flowchart TD
 | **Single-Core Minimal Mode** | `workers = 1` binds UDP directly (0 dispatch hops) | `workers = 1` binds UDP directly (0 dispatch hops) | `workers = 1` binds UDP directly (0 dispatch hops) |
 | **Intra-Node Inter-Worker Link** | `127.0.0.1` Loopback TCP (32B fixed pass-through) | `127.0.0.1` Loopback TCP (32B fixed pass-through) | `127.0.0.1` Loopback TCP (32B fixed pass-through) |
 
+Windows CI checks Native and Wasm-GC separately. The Windows backend of `moonbitlang/async@0.22.11` lacks server-side TLS for TCP. Configuring native WSS or RTMPS on Windows fails before binding, even if plaintext has been explicitly allowed. Use a TLS proxy with a loopback listener for those protocols. QUIC uses a separate TLS implementation.
+
 ---
 
 ### 5.3 Public QUIC listeners

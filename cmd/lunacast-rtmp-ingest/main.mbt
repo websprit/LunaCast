@@ -203,16 +203,32 @@ fn parse_ingest_opts(args : ArrayView[String]) -> Result[IngestOpts, String] {
   if o.relay_addr.is_empty() {
     return Err("--relay-addr <host:port> is required")
   }
+  if o.validate_listener(rtmps_accept is Some(_)) is Err(message) {
+    return Err(message)
+  }
+  Ok(o)
+}
+
+///|
+fn IngestOpts::validate_listener(
+  o : IngestOpts,
+  tls_available : Bool,
+) -> Result[Unit, String] {
   if o.tls_cert_file.is_empty() != o.tls_key_file.is_empty() {
     return Err("--tls-cert-file and --tls-key-file must both be specified")
   }
   let has_tls = !o.tls_cert_file.is_empty()
+  if has_tls && !tls_available {
+    return Err(
+      "Native RTMPS requires server TLS, which is unavailable on Windows",
+    )
+  }
   if !has_tls && !is_loopback_bind(o.rtmp_listen) && !o.allow_insecure_rtmp {
     return Err(
       "plaintext RTMP on non-loopback address (\{o.rtmp_listen}) is blocked by default; configure --tls-cert-file/--tls-key-file for RTMPS or pass --allow-insecure-rtmp",
     )
   }
-  Ok(o)
+  Ok(())
 }
 
 ///|
@@ -696,6 +712,18 @@ async fn[S : @io.Reader + @io.Writer] handle_rtmp_stream(
 }
 
 ///|
+// The Windows backend of moonbitlang/async supports TLS clients only.
+#cfg(platform="windows")
+let rtmps_accept : (async (@socket.Tcp, String, String) -> @tls.Tls?)? = None
+
+///|
+#cfg(not(platform="windows"))
+let rtmps_accept : (async (@socket.Tcp, String, String) -> @tls.Tls?)? = Some(
+  accept_rtmps_tls,
+)
+
+///|
+#cfg(not(platform="windows"))
 #warnings("-alert_internal")
 async fn accept_rtmps_tls(
   tcp : @socket.Tcp,
@@ -766,8 +794,8 @@ async fn run_ingest_server(o : IngestOpts) -> Unit {
           }
         }
         if has_tls {
-          if accept_rtmps_tls(tcp, o.tls_cert_file, o.tls_key_file)
-            is Some(tls_s) {
+          guard rtmps_accept is Some(accept) else { return }
+          if accept(tcp, o.tls_cert_file, o.tls_key_file) is Some(tls_s) {
             defer tls_s.close()
             handle_rtmp_stream(tls_s, peer_ip, o, trusted, fallback_jwt)
           }

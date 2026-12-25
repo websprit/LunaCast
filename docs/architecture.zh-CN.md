@@ -226,6 +226,8 @@ flowchart TD
 | **单核极简部署** | `workers = 1` 单进程直绑 UDP（0 路由跳） | `workers = 1` 单进程直绑 UDP（0 路由跳） | `workers = 1` 单进程直绑 UDP（0 路由跳） |
 | **同机跨 Worker 通道** | `127.0.0.1` Loopback TCP（32B 定长直通） | `127.0.0.1` Loopback TCP（32B 定长直通） | `127.0.0.1` Loopback TCP（32B 定长直通） |
 
+Windows CI 分别检查 Native 和 Wasm-GC。`moonbitlang/async@0.22.11` 的 Windows 后端缺少 TCP 服务端 TLS 支持。在 Windows 上配置原生 WSS 或 RTMPS 会在绑定端口前报错，即使显式允许明文也不会降级。这两种协议可以使用 TLS 代理转发到本机回环监听器。QUIC 使用独立的 TLS 实现。
+
 ---
 
 ### 5.3 公网 QUIC 监听器

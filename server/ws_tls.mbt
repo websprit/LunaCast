@@ -536,16 +536,25 @@ async fn tls_read_ws_message(
 }
 
 ///|
+// The Windows backend of moonbitlang/async supports TLS clients only.
+#cfg(platform="windows")
+let wss_accept : (async (@socket.Tcp, String, String) -> @tls.Tls?)? = None
+
+///|
+#cfg(not(platform="windows"))
+let wss_accept : (async (@socket.Tcp, String, String) -> @tls.Tls?)? = Some(
+  accept_wss_tls,
+)
+
+///|
+#cfg(not(platform="windows"))
 #warnings("-alert_internal")
-async fn handle_tls_ws_conn(
-  rt : WorkerRuntime,
-  ctx : WorkerRunCtx,
+async fn accept_wss_tls(
   tcp : @socket.Tcp,
   cert_file : String,
   key_file : String,
-) -> Unit {
-  defer tcp.close()
-  let tls_opt = @async.with_timeout_opt(5000, () => {
+) -> @tls.Tls? {
+  @async.with_timeout_opt(5000, () => {
     @tls.Tls::server(
       tcp,
       private_key_file=key_file,
@@ -556,7 +565,19 @@ async fn handle_tls_ws_conn(
   }) catch {
     _ => None
   }
-  guard tls_opt is Some(tls_conn) else { return }
+}
+
+///|
+async fn handle_tls_ws_conn(
+  rt : WorkerRuntime,
+  ctx : WorkerRunCtx,
+  tcp : @socket.Tcp,
+  cert_file : String,
+  key_file : String,
+) -> Unit {
+  defer tcp.close()
+  guard wss_accept is Some(accept) else { return }
+  guard accept(tcp, cert_file, key_file) is Some(tls_conn) else { return }
   defer tls_conn.close()
 
   let (head_str, leftover_rx) = match tls_read_http1_head_bounded(tls_conn) {

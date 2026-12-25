@@ -279,10 +279,39 @@ fn LunaCastConfig::validate_meeting_entry(
 }
 
 ///|
+fn validate_ws_tls(
+  listen : String,
+  cert : String,
+  key : String,
+  tls_available : Bool,
+) -> Result[Unit, String] {
+  if cert.is_empty() != key.is_empty() {
+    return Err(
+      "--tls-cert-file and --tls-key-file must both be provided together",
+    )
+  }
+  if !listen.is_empty() && !cert.is_empty() && !tls_available {
+    return Err(
+      "Native WSS requires server TLS, which is unavailable on Windows",
+    )
+  }
+  Ok(())
+}
+
+///|
 /// Enforce fail-closed runtime authentication invariants before starting any worker.
 pub fn LunaCastConfig::validate_runtime_security(
   self : LunaCastConfig,
 ) -> Result[Unit, String] {
+  if validate_ws_tls(
+      self.ws_listen_tcp,
+      self.tls_cert_file,
+      self.tls_key_file,
+      wss_accept is Some(_),
+    )
+    is Err(message) {
+    return Err(message)
+  }
   let non_zero_worker_no_admin = self.role == Worker &&
     self.worker_slot != b'\x00' &&
     self.admin_http.is_empty()

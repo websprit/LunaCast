@@ -173,10 +173,15 @@ jobs:
           irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
           echo "$HOME\.moon\bin" >> $env:GITHUB_PATH
 
-      - name: Probe Native & Wasm-GC compile status on Windows
-        shell: pwsh
-        run: |
-          moon version --all
-          moon update
-          moon check --target native
-          moon check --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+      - name: Print MoonBit versions
+        run: moon version --all
+
+      - name: Update Mooncakes registry
+        run: moon update
+
+      # Each PowerShell step reports its own exit code to Actions.
+      - name: Check Native on Windows
+        run: moon check --target native --deny-warn
+
+      - name: Check Wasm-GC on Windows
+        run: moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk

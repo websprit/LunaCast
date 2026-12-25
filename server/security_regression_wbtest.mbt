@@ -357,6 +357,27 @@ test "Regression: congestion-paused subscriber retains cascade pull and single-t
 }
 
 ///|
+test "a WSS listener requires a full key pair and server TLS even on loopback" {
+  let addr = "127.0.0.1:8443"
+  assert_true(validate_ws_tls(addr, "", "", false) is Ok(_))
+  assert_true(validate_ws_tls(addr, "cert.pem", "key.pem", true) is Ok(_))
+  guard validate_ws_tls(addr, "cert.pem", "key.pem", false) is Err(message) else {
+    fail("WSS cannot downgrade to plaintext")
+  }
+  assert_true(message.contains("WSS"))
+  for (cert, key) in [("cert.pem", ""), ("", "key.pem")] {
+    let cfg = try! LunaCastConfig::default().with_overrides(
+      allow_unauthenticated=true,
+      allow_insecure_transport=true,
+      ws_listen_tcp=addr,
+      tls_cert_file=cert,
+      tls_key_file=key,
+    )
+    assert_true(cfg.validate_runtime_security() is Err(_))
+  }
+}
+
+///|
 test "Security P1: non-loopback plaintext admin/WS/etcd/redis rejected by default and public_uri SAN extraction" {
   let base = try! LunaCastConfig::default().with_overrides(
     allow_unauthenticated=true,
@@ -370,7 +391,7 @@ test "Security P1: non-loopback plaintext admin/WS/etcd/redis rejected by defaul
   let opt_admin = try! bad_admin.with_overrides(allow_insecure_transport=true)
   assert_true(opt_admin.validate_runtime_security() is Ok(_))
 
-  // 2. Non-loopback `--ws-listen` without TLS certs rejected; with TLS certs passes.
+  // 2. Public WSS also needs a platform that can accept TLS connections.
   let bad_ws = try! base.with_overrides(ws_listen_tcp="0.0.0.0:8443")
   assert_true(bad_ws.validate_runtime_security() is Err(_))
   let tls_ws = try! bad_ws.with_overrides(
@@ -378,7 +399,7 @@ test "Security P1: non-loopback plaintext admin/WS/etcd/redis rejected by defaul
     tls_key_file="/etc/lunacast/key.pem",
     allowed_origins=["https://meet.example.com"],
   )
-  assert_true(tls_ws.validate_runtime_security() is Ok(_))
+  assert_eq(tls_ws.validate_runtime_security() is Ok(_), wss_accept is Some(_))
 
   // 3. Non-loopback `http://` etcd & `redis://` rejected; loopback or `https://` / `rediss://` pass.
   let bad_etcd = try! base.with_overrides(cluster_kind=EtcdDir, cluster_endpoints=[

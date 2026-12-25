@@ -814,10 +814,14 @@ pub fn parse_cli_args(
     require_origin = true
   }
 
-  if tls_cert_file.is_empty() != tls_key_file.is_empty() {
-    return Err(
-      "--tls-cert-file and --tls-key-file must both be provided together",
+  if validate_ws_tls(
+      ws_listen_tcp,
+      tls_cert_file,
+      tls_key_file,
+      wss_accept is Some(_),
     )
+    is Err(message) {
+    return Err(message)
   }
   Ok({
     role,
