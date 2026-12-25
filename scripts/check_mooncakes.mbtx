@@ -69,6 +69,14 @@ async fn check_consumer(tmp : String, zip : String) -> Unit {
     ["test", "--deny-warn", "--target", "native", "core", "transport"],
     cwd=consumer,
   ).run()
+  let pinned = @fs.read_file("\{tmp}/source/vendor/moonquic/moon.mod").binary()
+  let published = @fs.read_file(
+    "\{consumer}/.mooncakes/websprit/moonquic/moon.mod",
+  ).binary()
+  guard published == pinned else {
+    fail("The installed MoonQUIC manifest differs from the pinned fork")
+  }
+  println("Verified the MoonQUIC dependency in the external consumer")
 }
 
 ///|

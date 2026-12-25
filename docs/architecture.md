@@ -318,13 +318,13 @@ The plugin ABI uses listener-local connection keys and QUIC stream IDs. Callback
 
 ## 8. Compact Repository Layout
 
-LunaCast, the portable build and library consumers all resolve [`websprit/moonquic@0.4.2`](https://mooncakes.io/docs/websprit/moonquic) from Mooncakes. The [fork](https://github.com/websprit/moonquic/tree/lunacast-mooncakes) includes fixes for [PTO acknowledgment handling](https://github.com/moonbitstack/moonquic/pull/1) and [BBR timing](https://github.com/moonbitstack/moonquic/pull/2). Run `git submodule update --init --recursive` after pulling changes. The boundary check compares the installed library and metadata byte for byte with the pinned source. CI tests that source separately, then runs the consumer example against the LunaCast ZIP. The ZIP excludes the workspace, example and submodule.
+Source and portable builds use the pinned [MoonQUIC fork](https://github.com/websprit/moonquic/tree/lunacast-mooncakes). It includes fixes for [PTO acknowledgment handling](https://github.com/moonbitstack/moonquic/pull/1) and [BBR timing](https://github.com/moonbitstack/moonquic/pull/2). Run `git submodule update --init --recursive` after pulling changes. The boundary check requires the pinned source. CI also unpacks the LunaCast ZIP outside this workspace and tests an external consumer with [`websprit/moonquic@0.4.2`](https://mooncakes.io/docs/websprit/moonquic). The Git revision updates the opaque `Pacer` declaration and generated interfaces for rc3. The ZIP excludes the workspace, example and submodule.
 
 ```text
 LunaCast/
 ├── moon.mod                          # websprit/lunacast (Apache-2.0)
-├── moon.work                         # LunaCast and examples/consumer
-├── vendor/moonquic/                  # Reference source for the published transport
+├── moon.work                         # LunaCast, MoonQUIC and examples/consumer
+├── vendor/moonquic/                  # Pinned transport for source builds
 ├── Dockerfile                        # Multi-stage non-root (UID 10001) production container build
 ├── AGENTS.md                         # Repository engineering & package-boundary rules
 ├── .github/workflows/ci.yml          # Linux + macOS CI (boundaries, fmt, mbti, eBPF, Chrome E2E, cluster soak)

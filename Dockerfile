@@ -11,6 +11,7 @@ ENV PATH="/root/.moon/bin:${PATH}"
 WORKDIR /src
 COPY moon.mod moon.work ./
 COPY examples/consumer/moon.mod ./examples/consumer/
+COPY vendor/moonquic/moon.mod ./vendor/moonquic/
 RUN moon update
 
 FROM toolchain AS source

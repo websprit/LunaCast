@@ -31,7 +31,7 @@ jobs:
           - os: ubuntu-latest
             target: linux-amd64
             upload_web_bundle: true
-          - os: macos-15
+          - os: macos-26
             target: darwin-arm64
             upload_web_bundle: false
 

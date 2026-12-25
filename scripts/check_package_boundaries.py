@@ -230,30 +230,18 @@ def label(rel: str) -> str:
 
 
 def check_moonquic(root: pathlib.Path, nodes: list[dict]) -> list[str]:
-    """Compare the resolved release with the Git snapshot, excluding examples."""
+    """All transport packages in a source build must use the pinned checkout."""
+    reference = (root / MOONQUIC_DIR).resolve()
     packages = [node for node in nodes if node["module"] == MOONQUIC_MODULE]
-    if not packages or any(node["source"]["kind"] != "registry" for node in packages):
-        return [f"{MOONQUIC_MODULE} must resolve from Mooncakes"]
+    if not packages or any(
+        node["source"]["kind"] != "local"
+        or pathlib.Path(node["source"]["path"]).resolve() != reference
+        for node in packages
+    ):
+        return [f"{MOONQUIC_MODULE} must resolve to {MOONQUIC_DIR} through moon.work"]
     if any(node["module"] == "moonbitstack/moonquic" for node in nodes):
         return ["Unexpected second MoonQUIC implementation in the dependency graph"]
-
-    reference = root / MOONQUIC_DIR
-    installed = root / ".mooncakes" / MOONQUIC_MODULE
-    # The fork publishes its six library packages and their tests. Git also
-    # carries runnable examples, which are outside the distributed module.
-    expected = {
-        p.relative_to(reference)
-        for p in (reference / "src").rglob("*")
-        if p.is_file() and not p.is_relative_to(reference / "src/examples")
-    }
-    expected.update(map(pathlib.Path, ("moon.mod", "LICENSE", "NOTICE", "README.md")))
-    actual = {p.relative_to(installed) for p in installed.rglob("*") if p.is_file()}
-    problems = [f"MoonQUIC file set differs for {p}" for p in sorted(expected ^ actual)]
-    for path in sorted(expected & actual):
-        a, b = reference / path, installed / path
-        if not a.is_file() or a.read_bytes() != b.read_bytes():
-            problems.append(f"MoonQUIC release differs from {MOONQUIC_DIR}/{path}")
-    return problems
+    return []
 
 
 def main() -> int:

@@ -6,7 +6,7 @@ The public LunaCast server selects its QUIC implementation at startup. All four 
 
 | `--quic-engine` | Version used | Default CC | `--quic-cc=bbr` | `--quic-cc=newreno` |
 | --- | --- | --- | --- | --- |
-| `moonquic` | websprit fork `25bed89` | NewReno | Fork BBR | Yes |
+| `moonquic` | websprit fork `a1ef571` | NewReno | Fork BBR | Yes |
 | `msquic` | Microsoft 2.5.14 | Cubic | Preview BBR | Rejected |
 | `quiche` | Cloudflare 0.30.1 | Cubic | BBRv2 gcongestion | Reno |
 | `picoquic` | private-octopus `d99fc523` + [media patch](../engines/picoquic/bbr-media.patch) | NewReno | BBR1L | Yes |
@@ -21,7 +21,7 @@ In a two-way call Chrome may send only acknowledgements for incoming media after
 
 On direct Linux sockets with batch sends, MoonQUIC BBR polls up to two ready packets per established connection per turn. Each packet still checks pacing and congestion credit. Handshakes use bounded probes for missing fragments and repeated requests. See [handshake and fan-out results](./benchmarks/quic-tail-20261212.md).
 
-LunaCast checks the installed `websprit/moonquic@0.4.2` against [`25bed89`](https://github.com/websprit/moonquic/commit/25bed8945a4baa94a6314d241f4386e7fd02caf6). A reset reports the sent offset as its final size. A standalone FIN stays pending until acknowledged or cancelled. [Media recovery experiments](./media-recovery.md) can enable stream scheduling and packet construction tracing. The other engines retain their own schedulers.
+The source build pins [`a1ef571`](https://github.com/websprit/moonquic/commit/a1ef57162af207bde2e471d69190561d4e5f86c8). A reset reports the sent offset as its final size. A standalone FIN stays pending until acknowledged or cancelled. [Media recovery experiments](./media-recovery.md) can enable stream scheduling and packet construction tracing. The other engines retain their own schedulers.
 
 For sustained FETCH traffic, the server opens bidirectional streams against the peer’s initial credit and later `MAX_STREAMS` updates. Browser replies on these streams do not consume the budget for streams opened by the browser. Under [RFC 9000 §3.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2), `STOP_SENDING` or `MAX_STREAM_DATA` can arrive first on a peer-initiated bidirectional stream within credit. Cancelling a reply before it starts resets the send side and leaves the delayed request readable. Update the server and browser SDK together.
 

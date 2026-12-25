@@ -51,14 +51,14 @@ Run `moon test --target native` or `moon test --target wasm-gc` for the protocol
 
 ### Build from source
 
-Source builds and library users install the same [MoonQUIC fork](https://mooncakes.io/docs/websprit/moonquic) (`websprit/moonquic@0.4.2`). The Git submodule pins its [reference source](https://github.com/websprit/moonquic/tree/lunacast-mooncakes). Clone with `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`. After pulling updates, verify the installed library against the submodule.
+Source builds use a pinned [MoonQUIC checkout](https://github.com/websprit/moonquic/commit/a1ef57162af207bde2e471d69190561d4e5f86c8) with the rc3-compatible `Pacer` declaration. Library users get [`websprit/moonquic@0.4.2`](https://mooncakes.io/docs/websprit/moonquic) with the same transport algorithms. Clone with `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`. After pulling changes, update and verify the submodule before building.
 
 ```sh
 git submodule update --init --recursive
 python3 scripts/check_package_boundaries.py
 ```
 
-Run MoonBit commands from the repository root. The fork includes the PTO and BBR fixes and keeps NewReno as the default. The workspace contains LunaCast and a [consumer example](./examples/consumer). With Git and `unzip` available, stage the intended files and run `moon run scripts/check_mooncakes.mbtx` to verify the ZIP against the index and test the example using the extracted library.
+Run MoonBit commands from the repository root. The fork includes the PTO and BBR fixes and keeps NewReno as the default. The workspace includes LunaCast, MoonQUIC and a [consumer example](./examples/consumer). With Git and `unzip` available, stage the intended files and run `moon run scripts/check_mooncakes.mbtx` to verify the ZIP against the index, run the example using the extracted library and check the installed transport manifest.
 
 ### Choose a server build
 

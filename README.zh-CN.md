@@ -51,14 +51,14 @@ test "decode a MOQT integer" {
 
 ### 从源码构建
 
-源码构建和外部项目使用同一份 [MoonQUIC 发布包](https://mooncakes.io/docs/websprit/moonquic)（`websprit/moonquic@0.4.2`）。Git 子模块固定[用于核对的源码](https://github.com/websprit/moonquic/tree/lunacast-mooncakes)。首次克隆使用 `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`。拉取更新后，运行以下命令，将安装的库与子模块逐文件比对。
+源码构建使用固定提交的 [MoonQUIC](https://github.com/websprit/moonquic/commit/a1ef57162af207bde2e471d69190561d4e5f86c8)，其中 `Pacer` 的声明适配了 rc3 编译器。外部项目安装 [`websprit/moonquic@0.4.2`](https://mooncakes.io/docs/websprit/moonquic)，两者使用相同的传输算法。首次克隆使用 `git clone --recurse-submodules https://github.com/websprit/LunaCast.git`。拉取更新后，请在构建前更新并核对子模块。
 
 ```sh
 git submodule update --init --recursive
 python3 scripts/check_package_boundaries.py
 ```
 
-在仓库根目录执行 MoonBit 命令。该分支包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。工作区包含 LunaCast 和一个[外部项目示例](./examples/consumer)。发布前请暂存待发布的文件，准备好 Git 和 `unzip`，运行 `moon run scripts/check_mooncakes.mbtx`。该命令会对照暂存区检查 ZIP 内容，再用解压后的库测试示例。
+在仓库根目录执行 MoonBit 命令。该分支包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。工作区包含 LunaCast、MoonQUIC 和一个[外部项目示例](./examples/consumer)。发布前请暂存待发布的文件，准备好 Git 和 `unzip`，运行 `moon run scripts/check_mooncakes.mbtx`。该命令会对照暂存区检查 ZIP 内容，用解压后的库测试示例，并核对已安装传输库的模块清单。
 
 ### 选择服务端构建方式
 

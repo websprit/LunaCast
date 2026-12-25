@@ -39,7 +39,7 @@
 ## 2. 环境要求与浏览器兼容性
 
 ### 本地构建与运行依赖
-- 在仓库中执行 `git submodule update --init --recursive` 和 `python3 scripts/check_package_boundaries.py`，核对 `websprit/moonquic@0.4.2` 与 `vendor/moonquic` 中的源码。
+- 从源码或 Docker 构建前，在仓库中执行 `git submodule update --init --recursive` 和 `python3 scripts/check_package_boundaries.py`，拉取并核对固定的 `vendor/moonquic`。
 - **MoonBit 工具链**（`moon`）：用于编译 `cmd/lunacast`（Native）和 `wasm_sdk`（`wasm-gc`）。
 - **Python 3.10+**（仅标准库）：运行开发门户 `examples/meeting_dev_server.py`。
 - **OpenSSL**（macOS / Linux 自带）：自动生成局域网 IP SAN 自签名 HTTPS 证书；可选安装 **`mkcert`** 获得本机受信任证书。
