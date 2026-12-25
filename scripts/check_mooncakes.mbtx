@@ -25,10 +25,15 @@ async fn export_sources(src : String, dest : String) -> Unit {
 
 ///|
 fn publish_file(path : String) -> Bool {
+  // Portable driver alternatives belong to the source-only build tool.
+  if path.has_prefix("scripts/pure/") {
+    return false
+  }
   match path {
     "moon.mod"
     | "moon.pkg"
     | "LICENSE"
+    | "NOTICE"
     | "README.md"
     | "README.zh-CN.md"
     | "ffi/include/lunacast.h"

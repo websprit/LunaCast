@@ -71,60 +71,69 @@ async fn main {
           @env.exit(1)
         }
       }
-      match cfg.role() {
-        Standalone =>
-          if cfg.workers() <= 1 {
+      @async.with_task_group(group => {
+        // Startup is also consumed over pipes. Avoid depending on libc's
+        // line buffering when the optional native socket code is absent.
+        let ready = fn(line : String) {
+          group.spawn_bg(allow_failure=true, () => {
+            @stdio.stdout.write(line + "\n")
+          })
+        }
+        match cfg.role() {
+          Standalone =>
+            if cfg.workers() <= 1 {
+              let worker = @server.WorkerRuntime::new(cfg)
+              worker.run(on_ready=info => {
+                let mesh_s = match info.mesh_addr {
+                  Some(a) => a.to_string()
+                  None => "off"
+                }
+                let admin_s = match info.admin_addr {
+                  Some(a) => a.to_string()
+                  None => "off"
+                }
+                ready(
+                  "LUNACAST_READY mode=single node=\{info.node_id} listen=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s} admin=\{admin_s} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()} cert_sha256=\{info.cert_sha256_hex}",
+                )
+              })
+            } else {
+              let cert = @server.derive_public_cert(cfg)
+              let sha_hex = cert.sha256_hex()
+              @server.run_multiprocess_cluster(exe_path, cfg, on_cluster_ready=(
+                pub_addr,
+                pids,
+              ) => {
+                ready(
+                  "LUNACAST_READY mode=multiprocess node=\{cfg.node_id()} workers=\{cfg.workers()} listen=\{pub_addr} worker_pids=\{format_pids(pids[:])} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()} cert_sha256=\{sha_hex}",
+                )
+              })
+            }
+          Worker => {
             let worker = @server.WorkerRuntime::new(cfg)
             worker.run(on_ready=info => {
               let mesh_s = match info.mesh_addr {
                 Some(a) => a.to_string()
                 None => "off"
               }
-              let admin_s = match info.admin_addr {
-                Some(a) => a.to_string()
-                None => "off"
-              }
-              println(
-                "LUNACAST_READY mode=single node=\{info.node_id} listen=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s} admin=\{admin_s} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()} cert_sha256=\{info.cert_sha256_hex}",
-              )
-            })
-          } else {
-            let cert = @server.derive_public_cert(cfg)
-            let sha_hex = cert.sha256_hex()
-            @server.run_multiprocess_cluster(exe_path, cfg, on_cluster_ready=(
-              pub_addr,
-              pids,
-            ) => {
-              println(
-                "LUNACAST_READY mode=multiprocess node=\{cfg.node_id()} workers=\{cfg.workers()} listen=\{pub_addr} worker_pids=\{format_pids(pids[:])} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()} cert_sha256=\{sha_hex}",
+              ready(
+                "LUNACAST_WORKER_READY node=\{info.node_id} slot=\{info.worker_slot} quic=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()}",
               )
             })
           }
-        Worker => {
-          let worker = @server.WorkerRuntime::new(cfg)
-          worker.run(on_ready=info => {
-            let mesh_s = match info.mesh_addr {
-              Some(a) => a.to_string()
-              None => "off"
+          Router => {
+            if cfg.worker_addrs().is_empty() {
+              let msg = "--role=router requires --worker-addrs=<ip:port,...>"
+              println("[LunaCast] CLI error: \{msg}")
+              @env.exit(1)
             }
-            println(
-              "LUNACAST_WORKER_READY node=\{info.node_id} slot=\{info.worker_slot} quic=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()}",
-            )
-          })
-        }
-        Router => {
-          if cfg.worker_addrs().is_empty() {
-            let msg = "--role=router requires --worker-addrs=<ip:port,...>"
-            println("[LunaCast] CLI error: \{msg}")
-            @env.exit(1)
+            @server.run_standalone_router(cfg, on_ready=(pub_a, ret_a, n_w) => {
+              ready(
+                "LUNACAST_ROUTER_READY node=\{cfg.node_id()} listen=\{pub_a} return=\{ret_a} workers=\{n_w}",
+              )
+            })
           }
-          @server.run_standalone_router(cfg, on_ready=(pub_a, ret_a, n_w) => {
-            println(
-              "LUNACAST_ROUTER_READY node=\{cfg.node_id()} listen=\{pub_a} return=\{ret_a} workers=\{n_w}",
-            )
-          })
         }
-      }
+      })
     }
   }
 }

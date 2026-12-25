@@ -1,24 +1,4 @@
 ///|
-extern "c" fn ffi_udp_prepare(fd : Int32) -> Bool = "lunacast_udp_prepare"
-
-///|
-#borrow(packets, peers)
-extern "c" fn ffi_udp_send_batch(
-  fd : Int32,
-  packets : FixedArray[Bytes],
-  peers : FixedArray[@socket.Addr],
-  count : Int32,
-) -> Int32 = "lunacast_udp_send_batch"
-
-///|
-#borrow(buf, peer)
-extern "c" fn ffi_udp_recv_now(
-  fd : Int32,
-  buf : FixedArray[Byte],
-  peer : FixedArray[@socket.Addr],
-) -> Int32 = "lunacast_udp_recv_now"
-
-///|
 /// A bounded turn for both directions. The TX lock protects the two send
 /// arrays. Only the receive coroutine accesses the source address slot.
 priv struct UdpBatch {

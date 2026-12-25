@@ -2,6 +2,7 @@
 # See scripts/check_mooncakes.mbtx for the ZIP and consumer checks.
 *
 !/LICENSE
+!/NOTICE
 !/README.md
 !/README.zh-CN.md
 !/moon.mod

@@ -23,4 +23,8 @@ node_modules
 !/README.zh-CN.md
 docs/*
 !docs/protocol-matrix.json
+!docs/protocol-matrix.md
+!docs/protocol-matrix.zh-CN.md
+web/lunacast_wasm.wasm
+sdk/ts/runtime/
 **/_build/

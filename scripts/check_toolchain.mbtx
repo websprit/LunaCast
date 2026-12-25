@@ -1,0 +1,67 @@
+----
+import {
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+fn supported(output : String) -> Bool {
+  let raw = output.split_once(" ").map(p => p.0.to_owned()).unwrap_or(output)
+  let version = raw.split_once("+").map(p => p.0.to_owned()).unwrap_or(raw)
+  let bare = if version.has_prefix("v") {
+    version[1:].to_owned()
+  } else {
+    version
+  }
+  let (number, suffix) = match bare.split_once("-") {
+    Some((n, tag)) => (n, Some(tag))
+    None => (bare[:], None)
+  }
+  guard number.split(".").to_array() is [a, b, c] else { return false }
+  try {
+    let major = @string.parse_int(a)
+    let minor = @string.parse_int(b)
+    let patch = @string.parse_int(c)
+    if major < 1 || minor < 0 || patch < 0 {
+      return false
+    }
+    if major > 1 || minor > 0 || patch > 0 {
+      return true
+    }
+    match suffix {
+      None => true
+      Some(tag) => tag.has_prefix("rc") && @string.parse_int(tag[2:]) >= 1
+    }
+  } catch {
+    _ => false
+  }
+}
+
+///|
+async fn main {
+  for ok in ["v1.0.0-rc1", "1.0.0-rc2+abc (build)", "1.0.0", "1.1.0", "v2.0.0"] {
+    guard supported(ok) else { fail("Rejected supported version " + ok) }
+  }
+  for old in ["0.10.16", "1.0.0-rc0", "1.0.0-beta1", "", "unknown", "1.0"] {
+    if supported(old) {
+      fail("Accepted unsupported version " + old)
+    }
+  }
+  let version = @shell.Cmd("moonc", ["-v"]).output()
+  version.check()
+  let value = (version.stdout() + version.stderr()).trim().to_owned()
+  guard supported(value) else {
+    fail("LunaCast requires moonc >= 1.0.0-rc1. Found " + value)
+  }
+  println("moonc " + value)
+  if @env.get_env_var("RELEASE_TAG") is Some(tag) {
+    let manifest = @fs.read_file("moon.mod").text()
+    let expected = "version = \"\{tag}\""
+    guard manifest.split("\n").any(line => line.trim() == expected) else {
+      fail("Release tag does not match moon.mod")
+    }
+  }
+}

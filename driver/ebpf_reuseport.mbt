@@ -1,60 +1,4 @@
 ///|
-/// Native Linux `SO_ATTACH_REUSEPORT_EBPF` (`BPF_PROG_TYPE_SK_REUSEPORT`) kernel steering manager
-/// and cross-platform eBPF bytecode VM self-test bindings.
-
-///|
-extern "c" fn ffi_ebpf_bytecode_selftest() -> Int32 = "lunacast_ebpf_bytecode_selftest"
-
-///|
-#borrow(sock_name_ascii, auth_token32, out_err_arr)
-extern "c" fn ffi_ebpf_create(
-  node_id : Int32,
-  worker_count : Int32,
-  active_key : UInt64,
-  active_rot : Int32,
-  prev_key : UInt64,
-  prev_rot : Int32,
-  has_prev : Int32,
-  sock_name_ascii : Bytes,
-  sock_name_len : Int32,
-  auth_token32 : Bytes,
-  out_err_arr : FixedArray[Int32],
-) -> UInt64 = "lunacast_ebpf_create"
-
-///|
-extern "c" fn ffi_ebpf_close(handle : UInt64) -> Unit = "lunacast_ebpf_close"
-
-///|
-extern "c" fn ffi_ebpf_attach_local_fd(
-  handle : UInt64,
-  slot : Int32,
-  udp_fd : Int32,
-) -> Int32 = "lunacast_ebpf_attach_local_fd"
-
-///|
-extern "c" fn ffi_ebpf_poll_accept_worker(handle : UInt64) -> Int32 = "lunacast_ebpf_poll_accept_worker"
-
-///|
-extern "c" fn ffi_ebpf_set_worker_alive(
-  handle : UInt64,
-  slot : Int32,
-  alive : Int32,
-) -> Int32 = "lunacast_ebpf_set_worker_alive"
-
-///|
-extern "c" fn ffi_ebpf_set_draining(handle : UInt64, draining : Int32) -> Int32 = "lunacast_ebpf_set_draining"
-
-///|
-#borrow(sock_name_ascii, auth_token32)
-extern "c" fn ffi_ebpf_send_worker_fd(
-  sock_name_ascii : Bytes,
-  sock_name_len : Int32,
-  slot : Int32,
-  udp_fd : Int32,
-  auth_token32 : Bytes,
-) -> Int32 = "lunacast_ebpf_send_worker_fd"
-
-///|
 fn ascii_string_to_bytes(s : String) -> Bytes {
   FixedArray::makei(s.length(), i => {
     (s.code_unit_at(i).to_int() & 0xFF).to_byte()
@@ -106,6 +50,9 @@ pub fn EbpfSteering::try_create(
   sock_name~ : String = "",
   auth_token~ : Bytes = b"",
 ) -> Result[EbpfSteering, String] {
+  if !native_io_supported {
+    return Err("the pure MoonBit build requires --dispatch=pure")
+  }
   if !sock_name.is_empty() && auth_token.length() < 32 {
     return Err("ebpf SCM_RIGHTS socket requires a 32-byte authentication token")
   }

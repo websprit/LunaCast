@@ -1,0 +1,54 @@
+Optional change to the imquic control test at 134ccba28182456d3a2ee999b3b73733da76f2cb.
+https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-interop-test.c
+
+Schedule the first connection on the imquic callback thread and request a
+graceful close before removing the client. Leave the library, protocol messages,
+case selection, deadlines and assertions unchanged. Apply with
+git apply --unidiff-zero in a disposable checkout of the specified revision.
+
+MIT License
+
+Copyright (c) 2024-2026 Meetecho
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+diff --git a/examples/moq-interop-test.c b/examples/moq-interop-test.c
+index e2af88b985e3d0e7542570b565f0907426fab3f5..70e7b6b1d43c1bf2baa74cdd35e28ed83f8b0331 100644
+--- a/examples/moq-interop-test.c
++++ b/examples/moq-interop-test.c
+@@ -95,0 +96,2 @@ static void imquic_moq_interop_client_destroy(imquic_moq_interop_client *mc) {
++		if(mc->conn != NULL)
++			imquic_close_connection(mc->conn, 0, NULL);
+@@ -341,0 +344,5 @@ done:
++static gboolean start_on_loop(void *client) {
++	imquic_start_endpoint(client);
++	return G_SOURCE_REMOVE;
++}
++
+@@ -369,4 +376,6 @@ static int imquic_moq_interop_perform_test(imquic_moq_interop_test_context *test
+-	if(test->subscriber_first || test->publisher == NULL) {
+-		imquic_start_endpoint(test->subscriber->client);
+-	} else {
+-		imquic_start_endpoint(test->publisher->client);
++	imquic_moq_interop_client *first = test->subscriber_first || test->publisher == NULL ?
++		test->subscriber : test->publisher;
++	if(imquic_schedule_timer(0, start_on_loop, first->client) == NULL) {
++		imquic_moq_interop_test_context_cleanup(test);
++		g_print("Bail out! Failed to schedule first connection\n");
++		return -1;

@@ -36,10 +36,15 @@ jobs:
         run: |
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
-          "$HOME/.moon/bin/moon" version
+          "$HOME/.moon/bin/moon" version --all
 
       - name: Update Mooncakes registry
         run: moon update
+
+      - name: Check compiler version and interop result parsing
+        run: |
+          moon run --deny-warn scripts/check_toolchain.mbtx
+          moon run --deny-warn scripts/imquic_control.mbtx -- --self-test
 
       - name: Check package boundaries, file sizes, and bilingual doc parity
         run: |
@@ -94,6 +99,8 @@ jobs:
           node --check scripts/chrome_group_trace.js
           node --check scripts/chrome_uplink.js
           ./scripts/test_cli_e2e.sh
+          moon run --deny-warn scripts/test_cli_capture.mbtx
+          moon run --deny-warn scripts/check_loc_allocations.mbtx
           ./scripts/build_ffi.sh
           python3 sdk/python/tests/test_python_sdk.py -v
           node --test sdk/ts/test/*.test.mjs
@@ -121,6 +128,34 @@ jobs:
       - name: Run Phase 5 4-Worker SIGKILL survival & live QUIC RSS verification
         run: ./scripts/bench_phase5_cluster.sh
 
+  portable:
+    name: Pure MoonBit driver and live delivery
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Verify portable binaries, capture and multi-worker delivery
+        run: |
+          moon update
+          moon run --deny-warn scripts/check_toolchain.mbtx
+          moon run --deny-warn scripts/build_pure.mbtx
+          moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure
+          moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
+
+  validation-image:
+    name: Check Docker validation inputs and offline SDK install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - run: docker build --target validation-smoke .
+
   windows-compile-probe:
     name: Windows Compile Probe (non-blocking)
     runs-on: windows-latest
@@ -141,7 +176,7 @@ jobs:
       - name: Probe Native & Wasm-GC compile status on Windows
         shell: pwsh
         run: |
-          moon version
+          moon version --all
           moon update
           moon check --target native
           moon check --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk

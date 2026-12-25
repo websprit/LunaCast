@@ -1,0 +1,157 @@
+----
+import {
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/process",
+  "moonbitlang/core/env",
+}
+----
+
+// Run against a disposable interop relay with its development certificate.
+// The wrapping script owns the relay and runs the media forwarding tests.
+
+///|
+let cases : Array[String] = [
+  "setup-only", "announce-only", "publish-namespace-done", "subscribe-error", "rendezvous-timeout",
+  "announce-subscribe", "subscribe-before-announce",
+]
+
+///|
+fn valid_tap(tap : String, expected : Array[String]) -> Bool {
+  let mut index = 0
+  let mut plan = false
+  for line in tap.split("\n") {
+    if line.trim().has_prefix("not ok") || line.trim().has_prefix("Bail out!") {
+      return false
+    }
+    if line.has_prefix("1..") {
+      if plan || line != "1..\{expected.length()}" {
+        return false
+      }
+      plan = true
+    } else if line.has_prefix("ok ") {
+      if index >= expected.length() ||
+        line != "ok \{index+1} - \{expected[index]}" {
+        return false
+      }
+      index += 1
+    }
+  }
+  plan && index == expected.length()
+}
+
+///|
+fn verdict(code : Int32, tap_ok : Bool, diagnostics : String) -> Int32 {
+  if code != 0 {
+    return code
+  }
+  // GLib may report a timer failure during teardown even when all cases
+  // printed "ok" and the external process returned zero.
+  if !tap_ok || diagnostics.contains("GLib-CRITICAL") {
+    return 1
+  }
+  0
+}
+
+///|
+async fn run_case(
+  exe : String,
+  prefix : String,
+  url : String,
+  selected : String?,
+) -> Int32 {
+  let expected = if selected is Some(name) { [name] } else { cases }
+  let label = selected.unwrap_or("continuous")
+  let base = prefix + "-" + label
+  let vars = { "TLS_DISABLE_VERIFY": "1", "RELAY_URL": url }
+  if selected is Some(name) {
+    vars["TESTCASE"] = name
+  }
+  let stdout = @process.redirect_to_file(base + ".tap")
+  let stderr = @process.redirect_to_file(base + ".stderr")
+  let status = @async.with_timeout_opt(
+    if selected is Some(_) {
+      20000
+    } else {
+      90000
+    },
+    () => @process.run(exe, [], extra_env=vars, stdout~, stderr~),
+  )
+  let code = match status {
+    Some(n) if n < 0 => 128 - n
+    Some(n) => n
+    None => 124
+  }
+  let tap = @fs.read_file(base + ".tap").text()
+  let passed = valid_tap(tap, expected)
+  let diagnostics = @fs.read_file(base + ".stderr").text()
+  let status_code = verdict(code, passed, diagnostics)
+  let result = "\{base} exit=\{code} tap_ok=\{passed} verdict=\{status_code}"
+  @fs.write_file(base + ".status", result + "\n")
+  println(tap)
+  println(result)
+  status_code
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  if args.length() == 2 && args[1] == "--self-test" {
+    let one = ["setup-only"]
+    let ok = "1..1\nok 1 - setup-only\n"
+    guard valid_tap(ok, one) else { fail("valid result rejected") }
+    guard verdict(0, true, "") == 0 &&
+      verdict(139, true, "") == 139 &&
+      verdict(124, false, "") == 124 &&
+      verdict(0, false, "") != 0 &&
+      verdict(0, true, "GLib-CRITICAL **: g_source_destroy") != 0 else {
+      fail("A control run needs a clean process exit, TAP and diagnostics")
+    }
+    for
+      bad in [
+        "",
+        ok + ok,
+        "1..2\nok 1 - setup-only\n",
+        "1..1\nok 1 - other\n",
+        ok + "    not ok 1 - nested failure\n",
+        ok + "Bail out!\n",
+      ] {
+      if valid_tap(bad, one) {
+        fail("malformed TAP accepted")
+      }
+    }
+    println("IMQUIC_TAP_CHECK_OK")
+    return
+  }
+  guard args.length() == 4 || (args.length() == 5 && args[4] == "--continuous") else {
+    fail("Expected executable, host, port and optional --continuous")
+  }
+  @env.unset_env_var("TESTCASE")
+  let mode = if args.length() == 5 { "continuous" } else { "isolated" }
+  let dir = "_build/interop/\{@env.now()}-\{mode}"
+  @fs.mkdir(dir, recursive=true)
+  println("imquic control logs: " + dir)
+  let addr = args[2] + ":" + args[3]
+  let mut failed = 0
+  for
+    (transport, url) in [
+      ("raw", "moqt://" + addr),
+      ("wt", "https://" + addr + "/moq"),
+    ] {
+    let selection : Array[String?] = if mode == "continuous" {
+      [None]
+    } else {
+      cases.map(name => Some(name))
+    }
+    for item in selection {
+      let code = run_case(args[1], dir + "/" + transport, url, item)
+      if code != 0 && failed == 0 {
+        failed = code
+      }
+    }
+  }
+  if failed != 0 {
+    eprintln("imquic failed. Inspect " + dir)
+    @env.exit(failed)
+  }
+}

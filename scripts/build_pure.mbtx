@@ -1,0 +1,128 @@
+----
+import {
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+}
+----
+
+// Build only the server and native CLI in an isolated source tree. The
+// MoonBit Native runtime and dependencies such as moonbitlang/async still
+// provide platform I/O. No LunaCast C sources or native libraries are staged.
+
+///|
+async fn stage_package(
+  dir : String,
+  dest : String,
+  vendor~ : Bool = false,
+) -> Unit {
+  @fs.mkdir(dest + "/" + dir, recursive=true, allow_exist=true)
+  for name in @fs.readdir(dir) {
+    let path = dir + "/" + name
+    if vendor && @fs.kind(path, follow_symlink=false) is Directory {
+      stage_package(path, dest, vendor=true)
+      continue
+    }
+    if name != "moon.pkg" &&
+      (
+        !name.has_suffix(".mbt") ||
+        name.has_suffix("_test.mbt") ||
+        name.has_suffix("_wbtest.mbt")
+      ) {
+      continue
+    }
+    if dir == "driver" &&
+      ["native_io.mbt", "native_sock.mbt", "packet_cipher.mbt"].contains(name) {
+      continue
+    }
+    let source = @fs.read_file(path).text()
+    let data = if path == "driver/moon.pkg" {
+      // Keep production imports, excluding the EVP adapter's only dependency.
+      // Neither the native-only tests nor their extra imports are staged.
+      guard source.split_once("\n}\n") is Some((imports, rest)) &&
+        imports.has_prefix("import {") &&
+        rest.contains("\"native-stub\"") else {
+        fail("Unexpected driver manifest")
+      }
+      imports
+      .to_owned()
+      .replace(old="  \"moonbitstack/mooncrypt/spec\",\n", new="") +
+      "\n}\n\nsupported_targets = \"native\"\n"
+    } else {
+      source
+    }
+    if data.contains("native-stub") ||
+      data.contains("extern \"c\"") ||
+      data.contains("extern \"C\"") {
+      fail("Native binding in portable source " + path)
+    }
+    @fs.write_file(dest + "/" + path, data)
+  }
+}
+
+///|
+async fn main {
+  guard @fs.exists("vendor/moonquic/moon.mod") else {
+    fail("Run git submodule update --init --recursive first")
+  }
+  let tmp = @fs.tmpdir(prefix="lunacast-pure-")
+  defer @fs.rmdir(tmp, recursive=true)
+  let packages = [
+    ".", "cid", "webtransport_h3", "moqt/wire", "moqt/session", "loc", "msf", "sframe",
+    "relay", "sfu", "driver", "cluster", "cascade", "server", "client", "testkit",
+    "cmd/lunacast", "cmd/lunacast-cli",
+  ]
+  for dir in packages {
+    stage_package(dir, tmp)
+  }
+  stage_package("vendor/moonquic/src", tmp, vendor=true)
+  for file in ["moon.mod", "moon.work", "vendor/moonquic/moon.mod"] {
+    @fs.write_file(tmp + "/" + file, @fs.read_file(file))
+  }
+  for name in ["portable.mbt", "portable_wbtest.mbt"] {
+    @fs.write_file(
+      tmp + "/driver/" + name,
+      @fs.read_file("scripts/pure/" + name),
+    )
+  }
+  @shell.Cmd(
+    "moon",
+    ["test", "--target", "native", "--deny-warn", "driver/portable_wbtest.mbt"],
+    cwd=tmp,
+  ).run()
+  @shell.Cmd(
+    "moon",
+    [
+      "build", "--release", "--target", "native", "--deny-warn", "cmd/lunacast",
+      "cmd/lunacast-cli",
+    ],
+    cwd=tmp,
+  ).run()
+  let output = "_build/pure/bin"
+  @fs.mkdir(output, recursive=true, allow_exist=true)
+  for bin in ["lunacast", "lunacast-cli"] {
+    let path = tmp +
+      "/_build/native/release/build/websprit/lunacast/cmd/" +
+      bin +
+      "/" +
+      bin +
+      ".exe"
+    let symbols = @shell.Cmd("nm", ["-g", path]).output(
+      max_output_bytes=16 * 1024 * 1024,
+    )
+    symbols.check()
+    let names = symbols.stdout()
+    guard !names.is_empty() else { fail("Missing symbol table: " + bin) }
+    for
+      symbol in [
+        "lunacast_addr_", "lunacast_udp_", "lunacast_ebpf_", "lc_packet_", "lc_open",
+        "lc_poll",
+      ] {
+      if names.contains(" " + symbol) || names.contains(" _" + symbol) {
+        fail("Unexpected native symbol in " + bin + ": " + symbol)
+      }
+    }
+    @fs.write_file(output + "/" + bin, @fs.read_file(path), permission=0o755)
+    @fs.chmod(output + "/" + bin, 0o755)
+  }
+  println("PURE_BUILD_OK " + output)
+}

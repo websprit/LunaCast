@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 targets=(. cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk)
 uname -sm
 moon version
+moon run --deny-warn scripts/check_toolchain.mbtx
 lunacast --version
 python3 scripts/check_package_boundaries.py
 python3 scripts/check_protocol_matrix.py
@@ -29,6 +30,8 @@ python3 scripts/test_summarize_quic_matrix.py
 node --check scripts/chrome_group_trace.js
 node --check scripts/chrome_uplink.js
 ./scripts/test_cli_e2e.sh
+moon run --deny-warn scripts/test_cli_capture.mbtx
+moon run --deny-warn scripts/check_loc_allocations.mbtx
 if [[ "${LUNACAST_TEST_QUIC_PLUGINS:-0}" == 1 ]]; then
   cc -I "$HOME/.moon/include" engines/bridge_test.c "$HOME/.moon/lib/runtime/runtime.c" \
     -ldl -lm -o /tmp/lc-bridge-test

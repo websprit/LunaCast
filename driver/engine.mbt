@@ -1,69 +1,4 @@
 ///|
-/// Private bindings to engine_stub.c. No MoonBit callback runs on a QUIC
-/// worker thread. All foreign pointers are invalidated before dlclose.
-#borrow(host, cert, key)
-extern "c" fn plugin_open(
-  engine : Int32,
-  host : Bytes,
-  port : Int32,
-  cc : Int32,
-  cert : Bytes,
-  key : Bytes,
-) -> UInt64 = "lc_open"
-
-///|
-extern "c" fn plugin_port(raw : UInt64) -> Int32 = "lc_port"
-
-///|
-extern "c" fn plugin_error(raw : UInt64) -> Bytes = "lc_error"
-
-///|
-#borrow(cert, key)
-extern "c" fn plugin_reload(raw : UInt64, cert : Bytes, key : Bytes) -> Int32 = "lc_reload"
-
-///|
-extern "c" fn plugin_poll(raw : UInt64, now_us : Int64) -> Int32 = "lc_poll"
-
-///|
-extern "c" fn plugin_kind(raw : UInt64) -> Int32 = "lc_kind"
-
-///|
-extern "c" fn plugin_conn(raw : UInt64) -> UInt64 = "lc_conn"
-
-///|
-extern "c" fn plugin_stream(raw : UInt64) -> UInt64 = "lc_stream"
-
-///|
-extern "c" fn plugin_code(raw : UInt64) -> UInt64 = "lc_code"
-
-///|
-extern "c" fn plugin_pop(raw : UInt64) -> Bytes = "lc_pop"
-
-///|
-#borrow(data)
-extern "c" fn plugin_send(
-  raw : UInt64,
-  op : Int32,
-  conn : UInt64,
-  sid : UInt64,
-  code : UInt64,
-  data : Bytes,
-) -> Int32 = "lc_send"
-
-///|
-extern "c" fn plugin_buffered(
-  raw : UInt64,
-  conn : UInt64,
-  sid : UInt64,
-) -> UInt64 = "lc_buffered"
-
-///|
-extern "c" fn plugin_stat(raw : UInt64, conn : UInt64, key : Int32) -> UInt64 = "lc_stat"
-
-///|
-extern "c" fn plugin_dispose(raw : UInt64) -> Unit = "lc_dispose"
-
-///|
 priv struct Plugin {
   mut raw : UInt64
   peers : Map[Bytes, QuicPeer]
@@ -197,6 +132,11 @@ pub async fn run_server_transport(
         )
       },
       on_shutdown=(_, t) => on_shutdown(t),
+    )
+  }
+  guard native_io_supported else {
+    raise Failure::Failure(
+      "the pure MoonBit build supports only --quic-engine=moonquic",
     )
   }
   guard !cfg.reuse_port_lb &&

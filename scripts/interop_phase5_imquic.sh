@@ -120,13 +120,8 @@ else
   Q1=4433
 fi
 
-RAW_TAP="$(TLS_DISABLE_VERIFY=1 RELAY_URL="moqt://${single_host}:${Q1}" "$IMQUIC_EXAMPLES_DIR/imquic-moq-interop-test")"
-echo "$RAW_TAP"
-[[ "$(echo "$RAW_TAP" | grep -c '^ok ')" -eq 7 ]]
-
-WT_TAP="$(TLS_DISABLE_VERIFY=1 RELAY_URL="https://${single_host}:${Q1}/moq" "$IMQUIC_EXAMPLES_DIR/imquic-moq-interop-test")"
-echo "$WT_TAP"
-[[ "$(echo "$WT_TAP" | grep -c '^ok ')" -eq 7 ]]
+moon run --deny-warn scripts/imquic_control.mbtx -- \
+  "$IMQUIC_EXAMPLES_DIR/imquic-moq-interop-test" "$single_host" "$Q1" "$@"
 
 stop_srv
 
