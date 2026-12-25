@@ -28,7 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # The rolling image can link startup objects that require x86-64-v3.
+          - os: ubuntu-24.04
             target: linux-amd64
             upload_web_bundle: true
           - os: macos-26
@@ -56,7 +57,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+          sudo apt-get install -y --no-install-recommends binutils libssl-dev pkg-config
 
       - name: Install MoonBit toolchain
         run: |
@@ -90,14 +91,20 @@ jobs:
             cp "${BIN_ROOT}/${bin}/${bin}.exe" "${STAGE}/bin/${bin}"
           done
           chmod 0755 "${STAGE}/bin/lunacast" "${STAGE}/bin/lunacast-cli" "${STAGE}/bin/lunacast-recorder" "${STAGE}/bin/lunacast-rtmp-ingest"
-          # Smoke check built executables
-          "${STAGE}/bin/lunacast" --help >/dev/null
-          "${STAGE}/bin/lunacast-cli" --help >/dev/null
-          "${STAGE}/bin/lunacast-recorder" --help >/dev/null
-          "${STAGE}/bin/lunacast-rtmp-ingest" --help >/dev/null
+          cp -R _build/pure/bin "${STAGE}/pure"
+          for exe in "${STAGE}"/bin/* "${STAGE}/pure/lunacast" "${STAGE}/pure/lunacast-cli"; do
+            if [[ "$TARGET" == linux-amd64 ]]; then
+              isa="$(LC_ALL=C readelf -n "$exe" | sed -n 's/.*x86 ISA needed: //p')"
+              echo "$exe requires ${isa:-an unknown ISA}"
+              if [[ "$isa" != x86-64-baseline ]]; then
+                echo "Refusing to ship a Linux binary without a baseline x86-64 ISA declaration" >&2
+                exit 1
+              fi
+            fi
+            "$exe" --help >/dev/null
+          done
           cp web/*.html web/*.js web/lunacast_wasm.wasm "${STAGE}/web/"
           cp examples/meeting_dev_server.py "${STAGE}/examples/"
-          cp -R _build/pure/bin "${STAGE}/pure"
           cp README.md README.zh-CN.md LICENSE NOTICE "${STAGE}/"
           mkdir -p release-assets
           tar -C dist -czf "release-assets/lunacast-${TAG}-${TARGET}.tar.gz" "lunacast-${TAG}-${TARGET}"
