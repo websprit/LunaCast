@@ -171,6 +171,13 @@ jobs:
           for round in round-1 round-2; do
             grep -Fxq "lunacast=$GITHUB_SHA" *-upstream/"$round"/versions.txt
             grep -Fxq 'runner=upstream' *-upstream/"$round"/versions.txt
+            grep -Eq '^control\.timerslack_ns=[1-9][0-9]*$' *-upstream/"$round"/scheduling.txt
+            outcomes=(*-upstream/"$round"/*/*.outcome)
+            test "${#outcomes[@]}" -eq 7
+            for outcome in "${outcomes[@]}"; do
+              grep -Eq '^subscription=(error|ok)$' "$outcome"
+              grep -Eq '^publisher_announced=(true|false)$' "$outcome"
+            done
             for stage in isolated continuous fresh-raw fresh-wt recovery sg dg wt multi; do
               grep -Fxq "$stage passed=true" *-upstream/"$round"/"$stage.status"
             done

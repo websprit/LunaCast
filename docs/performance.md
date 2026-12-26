@@ -67,6 +67,12 @@ Each worker owns a `RelayEngine` with a default 64 MiB group cache. Four workers
 
 Check `lunacast_cache_bytes_used` and `lunacast_cache_cap_bytes` by `worker_slot` on one node admin endpoint. Once all worker samples arrive, sum each slot once. The 54,000-frame synthetic workload measures cache reclamation. Use a separate wall-clock soak to measure sustained operation.
 
+### Memory per live subscriber
+
+Run `./scripts/bench_phase5_cluster.sh` with the default 100 subscribers. The script measures the server's idle RSS after readiness and its active RSS after a publisher delivers an object to all subscribers. It divides the difference by 100, including the publisher and shared costs in the numerator. CI requires every delivery and a result below 64 KiB per subscriber. The measurement varies with the workload and the operating system.
+
+Subscription-only connections defer the receive alias table until a low publisher alias is accepted. The protocol session allocates its inbound media table on the first live stream, its discard history on the first discard and its request ID bitmap on the first gap. A two-way conference can use all four structures.
+
 ### Other project benchmarks
 
 The 75 MoonQUIC reference cases include the default quick matrix (12), full matrix (36), sweep (16) and eleven individual tests. The three matrices delivered every frame. Six single-subscriber BBR trials at 5% loss delivered 3,000/3,000 frames with no scheduled delay reaching one second. The 500 ms object delivery timeout case received 59/100 frames. That deadline does not bound end-to-end delay.

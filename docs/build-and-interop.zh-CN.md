@@ -82,11 +82,13 @@ moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
 
 默认模式为每个用例启动独立进程，Raw QUIC 和 WebTransport 各七项。`--continuous` 为每种传输各启动一个进程，在其中连续运行七项。两种模式都对同一中继先测 Raw，再测 WebTransport。测试使用开发证书，外部示例仅在回环测试中关闭证书验证。
 
-Linux 默认只对外部示例进程执行 `taskset -c <允许的首个 CPU> chrt -b 0`。单个 CPU 配合 `SCHED_BATCH` 减少启动端点时 GLib 线程唤醒造成的抢占。中继沿用原调度。上游 `134ccba` 的定时器问题在系统默认调度下仍能复现，单独固定 CPU 也未能避免。用 `IMQUIC_SCHEDULING=native ./scripts/interop_phase5_imquic.sh --continuous` 单独记录对照组。非 Linux 默认采用系统调度。
+Linux 下，测试工具对外部客户端执行 `taskset -c <允许的首个 CPU> chrt -b 0`，减少启动端点时 GLib 线程唤醒造成的抢占。仅在启动原版控制程序时，启动器在自身进程内将 [Linux 定时器容差](https://man7.org/linux/man-pages/man5/proc_pid_timerslack_ns.5.html) 设为 50 ms，再通过 `exec` 执行原程序。测试工具检查 `exec` 后的生效值并写入 `scheduling.txt`。中继和媒体示例均不继承这项额外容差。协议期限和用例顺序保持不变。
+
+上游 `134ccba` 的[定时器清理](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/src/quic.c#L254-L260)存在竞态。最后一项报告成功后，还可能触发另一处竞态。[控制程序](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-interop-test.c#L389)每微秒轮询一次，可能在发布者的[就绪回调](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-interop-test.c#L492-L497)执行前移除发布者。定时器容差允许 Linux 合并这些唤醒。调度设置可降低风险，上游源码和二进制保持原样。用 `IMQUIC_SCHEDULING=native ./scripts/interop_phase5_imquic.sh --continuous` 单独记录系统默认调度下的对照结果。非 Linux 平台默认采用系统调度。
 
 请从干净的递归检出执行 `--record-pair`。Linux 发布检查要求三份外部源码都位于固定提交且已跟踪文件没有修改。每轮在 `_build/interop/<时间戳>-upstream/round-{1,2}/` 保存版本、实际服务端、三个客户端和加载的 imquic 动态库的 SHA-256、调度方式、控制面 TAP、标准错误、退出状态、媒体日志和指标。每个阶段独立保留结果。未运行的阶段有状态标记。非零退出、超时、TAP 缺项、子用例失败或 `GLib-CRITICAL` 都会失败。失败后不会自动重试。
 
-每轮额外使用新中继独立执行两种传输，再强制终止已公告命名空间的 Raw 发布者，确认服务器仍保留旧连接后复测 WebTransport。第六项 `announce-subscribe` 要求新发布者和订阅者都报告成功。第七项 `subscribe-before-announce` 在上游示例中允许返回订阅错误。该示例的发布者不会确认这一次请求，故障恢复日志中的超时错误表示请求已结束。
+每轮额外使用新中继独立执行两种传输，再强制终止已公告命名空间的 Raw 发布者，确认服务器仍保留旧连接后复测 WebTransport。第六项 `announce-subscribe` 要求新发布者和订阅者都报告成功。第七项 `subscribe-before-announce` 必须观察到订阅请求及响应，`.outcome` 文件记录响应结果和发布者是否已公告。没有可用发布者且未请求[等待发布者](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html#section-9.19.6)时，中继应立即返回错误。故障恢复时，示例发布者不会确认此次订阅，超时响应也可结束该用例。
 
 媒体阶段分别运行带属性的子组、数据报、WebTransport 到 Raw QUIC 和四 Worker 级联。脚本比较两端对象组号、对象号、顺序、长度、文本载荷、投递方式和属性，并检查双方退出状态。跨 Worker 还要求同一次采样中出现两个承载连接的 Worker、活跃级联和四份正确的缓存预算。外部预置中继没有本地管理指标时，结果标为 `external-unverified`，不用于发布。
 

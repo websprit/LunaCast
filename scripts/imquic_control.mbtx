@@ -69,7 +69,7 @@ async fn run_case(
   let label = selected.unwrap_or("continuous")
   let base = prefix + "-" + label
   let vars = { "TLS_DISABLE_VERIFY": "1", "RELAY_URL": url, "VERBOSE": "1" }
-  let (program, flags) = launch_args(cpu, exe)
+  let (program, flags) = control_args(cpu, exe)
   if selected is Some(name) {
     vars["TESTCASE"] = name
   }
@@ -90,6 +90,17 @@ async fn run_case(
   }
   let tap = @fs.read_file(base + ".tap").text()
   let passed = verified_tap(tap, expected)
+  if expected.contains("subscribe-before-announce") {
+    let detail = case_detail(tap, "subscribe-before-announce")
+    @fs.write_file(
+      base + ".outcome",
+      "subscription=" +
+      subscription_result(detail) +
+      "\npublisher_announced=" +
+      detail.contains(" - publisher announced namespace\n").to_string() +
+      "\n",
+    )
+  }
   let diagnostics = @fs.read_file(base + ".stderr").text()
   let status_code = verdict(code, passed, diagnostics + tap)
   let result = "\{base} exit=\{code} tap_ok=\{passed} verdict=\{status_code}"
@@ -152,6 +163,27 @@ async fn complete(dir : String, continuous : Bool) -> Bool {
 }
 
 ///|
+fn case_detail(tap : String, name : String) -> StringView {
+  guard tap.split_once("# Subtests: " + name + "\n") is Some((_, rest)) else {
+    return ""
+  }
+  rest.split("# Subtests:").to_array()[0]
+}
+
+///|
+fn subscription_result(detail : StringView) -> String {
+  match
+    (
+      detail.contains(" - subscriber received ok to subscription\n"),
+      detail.contains(" - subscriber received error to subscription\n"),
+    ) {
+    (true, false) => "ok"
+    (false, true) => "error"
+    _ => "invalid"
+  }
+}
+
+///|
 /// Upstream also accepts a REQUEST_ERROR for announce-subscribe. Verify the
 /// affirmative path in its own verbose subtest, independent of TAP success.
 fn verified_tap(tap : String, expected : Array[String]) -> Bool {
@@ -159,12 +191,18 @@ fn verified_tap(tap : String, expected : Array[String]) -> Bool {
     return false
   }
   if expected.contains("announce-subscribe") {
-    guard tap.split_once("# Subtests: announce-subscribe\n") is Some((_, rest)) else {
+    let sub = case_detail(tap, "announce-subscribe")
+    if !sub.contains(" - publisher accepted subscribe\n") ||
+      subscription_result(sub) != "ok" {
       return false
     }
-    let sub = rest.split("# Subtests:").to_array()[0]
-    if !sub.contains(" - publisher accepted subscribe\n") ||
-      !sub.contains(" - subscriber received ok to subscription\n") {
+  }
+  // The subscriber asks for no rendezvous wait. An immediate error is
+  // legitimate, but a TAP ok without an observed response proves nothing.
+  if expected.contains("subscribe-before-announce") {
+    let sub = case_detail(tap, "subscribe-before-announce")
+    if !sub.contains(" - subscriber subscribed to track\n") ||
+      subscription_result(sub) == "invalid" {
       return false
     }
   }
@@ -181,6 +219,31 @@ fn launch_args(cpu : String, exe : String) -> (String, Array[String]) {
   } else {
     ("taskset", ["-c", cpu, "chrt", "-b", "0", exe])
   }
+}
+
+///|
+/// The upstream control program polls with g_usleep(1). On an early
+/// subscription error it can remove the publisher before the ready callback
+/// finishes. Allow Linux to coalesce these wakeups in the controller process
+/// only. The relay, harness deadlines and pub/sub examples keep their timers.
+let control_slack_ns = "50000000"
+
+///|
+fn control_args(cpu : String, exe : String) -> (String, Array[String]) {
+  if cpu == "native" {
+    return (exe, [])
+  }
+  let (program, flags) = launch_args(cpu, "sh")
+  // Set the calling process's timer slack and replace it with the original
+  // executable. Pass all values through argv, including paths with spaces.
+  (
+    program,
+    flags +
+    [
+      "-ec", "printf %s \"$0\" > /proc/self/timerslack_ns; exec \"$@\"", control_slack_ns,
+      exe,
+    ],
+  )
 }
 
 ///|
@@ -211,8 +274,11 @@ async fn scheduling() -> String {
   guard select_cpu(read_command("cat", ["/proc/self/status"])) is Some(cpu) else {
     fail("Cannot find the Linux process CPU set")
   }
-  let (exe, args) = launch_args(cpu, "true")
-  ignore(read_command(exe, args))
+  let (exe, args) = control_args(cpu, "cat")
+  guard read_command(exe, args + ["/proc/self/timerslack_ns"]) ==
+    control_slack_ns else {
+    fail("Linux did not apply the requested imquic controller timer slack")
+  }
   cpu
 }
 
@@ -574,7 +640,7 @@ async fn suite(
     if cpu == "native" {
       "native\n"
     } else {
-      "taskset -c \{cpu} chrt -b 0\n"
+      "taskset -c \{cpu} chrt -b 0\ncontrol.timerslack_ns=\{control_slack_ns}\n"
     },
   )
   println("imquic logs: " + root)
@@ -719,7 +785,33 @@ async fn main {
     for i, name in cases {
       tap += "ok \{i+1} - \{name}\n"
     }
-    let verbose = "# Subtests: announce-subscribe\n    ok 7 - publisher accepted subscribe\n    ok 8 - subscriber received ok to subscription\n"
+    let accepted = "# Subtests: announce-subscribe\n    ok 7 - publisher accepted subscribe\n    ok 8 - subscriber received ok to subscription\n"
+    let early = "# Subtests: subscribe-before-announce\n    ok 2 - subscriber subscribed to track\n"
+    let rejected = "    ok 3 - subscriber received error to subscription\n"
+    let verbose = accepted + early + rejected
+    let (plain, argv) = control_args("native", "/a b/c")
+    let (batch, flags) = control_args("2", "/a b/c")
+    guard plain == "/a b/c" &&
+      argv.is_empty() &&
+      batch == "taskset" &&
+      flags.last() == Some("/a b/c") &&
+      flags.contains(control_slack_ns) &&
+      !verified_tap(accepted + early + tap, cases) &&
+      !verified_tap(
+        verbose + "    ok 4 - subscriber received ok to subscription\n" + tap,
+        cases,
+      ) &&
+      verified_tap(
+        accepted +
+        early +
+        rejected.replace(old="received error", new="received ok") +
+        tap,
+        cases,
+      ) else {
+      fail(
+        "Check the selected controller and the actual subscribe-before-announce response",
+      )
+    }
     guard !verified_tap(tap, cases) &&
       verified_tap(verbose + tap, cases) &&
       !verified_tap(

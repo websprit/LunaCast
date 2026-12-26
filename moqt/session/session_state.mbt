@@ -155,7 +155,7 @@ priv struct ReqLane {
 /// Sliding window of seen peer Request IDs (index = id >> 1) for duplicate detection (§6.4.2.1)
 /// without unbounded state. IDs below `base` count as seen.
 priv struct IdWindow {
-  bits : FixedArray[UInt64]
+  mut bits : FixedArray[UInt64]
   mut base : UInt64
 }
 
@@ -167,7 +167,7 @@ let id_window_words : Int32 = 128
 
 ///|
 fn IdWindow::new() -> IdWindow {
-  { bits: FixedArray::make(id_window_words, 0UL), base: 0UL, }
+  { bits: [], base: 0UL, }
 }
 
 ///|
@@ -192,6 +192,15 @@ fn IdWindow::set(self : IdWindow, idx : UInt64, on : Bool) -> Unit {
 fn IdWindow::mark(self : IdWindow, idx : UInt64) -> Bool {
   if idx < self.base {
     return false
+  }
+  // Sequential requests need only a high-water mark. Once we encounter a
+  // gap, keep the full window for duplicates and out-of-order deliveries.
+  if self.bits.length() == 0 {
+    if idx == self.base {
+      self.base += 1UL
+      return true
+    }
+    self.bits = FixedArray::make(id_window_words, 0UL)
   }
   if idx - self.base >= id_window_bits {
     let new_base = idx - id_window_bits + 1UL
@@ -261,9 +270,9 @@ pub struct MoqtSession {
   priv mut next_request_id : UInt64
   priv peer_ids : IdWindow
   // streams
-  priv fast_uni : FixedArray[UniSlot?]
+  priv mut fast_uni : FixedArray[UniSlot?]
   priv overflow_uni : Map[UInt64, UniSlot]
-  priv discard_ring : FixedArray[UInt64?]
+  priv mut discard_ring : FixedArray[UInt64?]
   priv mut discard_pos : Int32
   priv mut uni_count : Int32
   priv mut data_count : Int32
@@ -338,9 +347,9 @@ pub fn MoqtSession::new(
       Server => 1UL
     },
     peer_ids: IdWindow::new(),
-    fast_uni: FixedArray::make(fast_uni_slots, None),
+    fast_uni: [],
     overflow_uni: Map([]),
-    discard_ring: FixedArray::make(fast_uni_slots, None),
+    discard_ring: [],
     discard_pos: 0,
     uni_count: 0,
     data_count: 0,
@@ -570,7 +579,7 @@ fn fill_order(params : Array[@wire.MessageParam]) -> Bool? {
 
 ///|
 fn MoqtSession::is_discard_uni(self : MoqtSession, sid : UInt64) -> Bool {
-  for i = 0; i < fast_uni_slots; i = i + 1 {
+  for i = 0; i < self.discard_ring.length(); i = i + 1 {
     if self.discard_ring[i] == Some(sid) {
       return true
     }
@@ -580,9 +589,12 @@ fn MoqtSession::is_discard_uni(self : MoqtSession, sid : UInt64) -> Bool {
 
 ///|
 fn MoqtSession::mark_discard_uni(self : MoqtSession, sid : UInt64) -> Unit {
-  self.uni_remove(sid)
   if self.is_discard_uni(sid) {
     return
+  }
+  self.uni_remove(sid)
+  if self.discard_ring.length() == 0 {
+    self.discard_ring = FixedArray::make(fast_uni_slots, None)
   }
   self.discard_ring[self.discard_pos] = Some(sid)
   self.discard_pos = (self.discard_pos + 1) & (fast_uni_slots - 1)
@@ -590,7 +602,7 @@ fn MoqtSession::mark_discard_uni(self : MoqtSession, sid : UInt64) -> Unit {
 
 ///|
 fn MoqtSession::clear_discard_uni(self : MoqtSession, sid : UInt64) -> Unit {
-  for i = 0; i < fast_uni_slots; i = i + 1 {
+  for i = 0; i < self.discard_ring.length(); i = i + 1 {
     if self.discard_ring[i] == Some(sid) {
       self.discard_ring[i] = None
     }
@@ -599,6 +611,15 @@ fn MoqtSession::clear_discard_uni(self : MoqtSession, sid : UInt64) -> Unit {
 
 ///|
 fn MoqtSession::uni_get(self : MoqtSession, sid : UInt64) -> UniSlot? {
+  // A subscriber may only send control messages. A discarded stream can
+  // still precede the first live inbound media stream.
+  if self.fast_uni.length() == 0 {
+    return if self.is_discard_uni(sid) {
+      Some({ sid, lane: Discard, })
+    } else {
+      None
+    }
+  }
   let i = ((sid >> 2) & (fast_uni_slots - 1).to_uint64()).to_int()
   match self.fast_uni[i] {
     Some(s) if s.sid == sid => Some(s)
@@ -639,6 +660,9 @@ fn MoqtSession::uni_put(
       @wire.err_internal_error, "unidirectional stream table full",
     )
   }
+  if self.fast_uni.length() == 0 {
+    self.fast_uni = FixedArray::make(fast_uni_slots, None)
+  }
   let slot : UniSlot = { sid, lane, }
   let i = ((sid >> 2) & (fast_uni_slots - 1).to_uint64()).to_int()
   if self.fast_uni[i] is None {
@@ -653,6 +677,9 @@ fn MoqtSession::uni_put(
 ///|
 fn MoqtSession::uni_remove(self : MoqtSession, sid : UInt64) -> Unit {
   self.clear_discard_uni(sid)
+  if self.fast_uni.length() == 0 {
+    return
+  }
   let i = ((sid >> 2) & (fast_uni_slots - 1).to_uint64()).to_int()
   match self.fast_uni[i] {
     Some(s) if s.sid == sid => {

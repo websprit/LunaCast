@@ -248,7 +248,7 @@ priv struct TrackHub {
 priv struct PeerState {
   pacer : PeerPacer
   is_internal : Bool
-  rx_alias_fast : FixedArray[TrackId]
+  mut rx_alias_fast : FixedArray[TrackId]
   /// Sorted flat array of `(rx_alias, TrackId)` for `rx_alias >= 256` (zero `Map` on hot path).
   rx_alias_extra : Array[(UInt64, TrackId)]
   published_bindings : Array[(UInt64, TrackId)]
@@ -269,7 +269,7 @@ fn PeerState::new(
   {
     pacer: PeerPacer::new(config~, is_server_side~),
     is_internal,
-    rx_alias_fast: FixedArray::make(fast_rx_alias_slots, TrackId::invalid()),
+    rx_alias_fast: [],
     rx_alias_extra: [],
     published_bindings: [],
     rx_subgroups: [],
@@ -333,6 +333,14 @@ fn PeerState::bind_rx_alias(
   }
   self.published_bindings.push((rx_alias, track_id))
   if rx_alias < fast_rx_alias_slots.to_uint64() {
+    // Keep O(1) reads for publishers without charging every subscriber
+    // for a receive table. Allocate only after accepting the first binding.
+    if self.rx_alias_fast.length() == 0 {
+      self.rx_alias_fast = FixedArray::make(
+        fast_rx_alias_slots,
+        TrackId::invalid(),
+      )
+    }
     self.rx_alias_fast[rx_alias.to_int()] = track_id
   } else {
     // Insert maintaining ascending `rx_alias` order for binary search.
@@ -354,7 +362,9 @@ fn PeerState::bind_rx_alias(
 ///|
 fn PeerState::unbind_rx_alias(self : PeerState, rx_alias : UInt64) -> Unit {
   if rx_alias < fast_rx_alias_slots.to_uint64() {
-    self.rx_alias_fast[rx_alias.to_int()] = TrackId::invalid()
+    if self.rx_alias_fast.length() != 0 {
+      self.rx_alias_fast[rx_alias.to_int()] = TrackId::invalid()
+    }
   } else {
     for i = 0; i < self.rx_alias_extra.length(); i = i + 1 {
       if self.rx_alias_extra[i].0 == rx_alias {
@@ -383,6 +393,9 @@ fn PeerState::unbind_rx_alias(self : PeerState, rx_alias : UInt64) -> Unit {
 /// Hash-free $O(1)$ / bounded binary-search lookup on the media hot path (zero `Map` access).
 fn PeerState::lookup_rx_track(self : PeerState, rx_alias : UInt64) -> TrackId {
   if rx_alias < fast_rx_alias_slots.to_uint64() {
+    if self.rx_alias_fast.length() == 0 {
+      return TrackId::invalid()
+    }
     return self.rx_alias_fast[rx_alias.to_int()]
   }
   let mut lo = 0
