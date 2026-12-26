@@ -102,6 +102,8 @@ The development portal additionally accepts `mode` (`auto`, `wt`, `ws`), `codec`
 ./examples/04_browser_meeting_demo.sh --e2e
 ```
 
+The default is loopback. `--e2e` uses a temporary HTTPS certificate and a random access code. Pass `--bind=0.0.0.0` only for testing on a trusted LAN. Use `--loopback-only` to restrict listeners to the local machine. `CHROME_SIMULCAST_OK` reports the rendered 1080p → 360p → 1080p transition on one subscription as screen sharing starts and stops, with its track alias, keyframe checks, decoder errors and longest paint gap.
+
 ### 3.6 Weak-network audio and video
 
 Choose the same **Video Quality** preset on both ends. Repair requires SFrame and WebTransport. The camera uses ordinary recovery over WSS or when media encryption is disabled.

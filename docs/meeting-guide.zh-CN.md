@@ -102,6 +102,8 @@ TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem \
 ./examples/04_browser_meeting_demo.sh --e2e
 ```
 
+默认使用回环地址。`--e2e` 使用临时 HTTPS 证书及随机访问码。需要在可信局域网测试时显式指定 `--bind=0.0.0.0`。使用 `--loopback-only` 可将监听限制在本机。`CHROME_SIMULCAST_OK` 记录屏幕共享前后同一订阅从 1080p 切到 360p 再恢复的实际画面尺寸、轨道别名、首帧是否为关键帧、解码错误和最长绘制间隔。
+
 ### 3.6 弱网下的音视频
 
 发布端和订阅端在 **Video Quality** 选择相同档位。补帧需要 SFrame 和 WebTransport。通过 WSS 或未启用媒体加密时，摄像头使用普通恢复机制。

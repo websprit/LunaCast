@@ -21,7 +21,7 @@ moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
 
 `CLI_CAPTURE_OK` covers a short file transfer and a live-only audio track. An explicitly finite file subscription returns an error if the requested count cannot be delivered. `CLI_CLUSTER_OK` confirms that four independent subscribers received both frames from one publisher. The cluster runs on loopback with one supervisor and four workers. Use the [meeting guide](./meeting-guide.md) for authenticated sessions.
 
-`LOC_ALLOCATIONS_OK` means the generated Native release C for six parser functions contains no direct `moonbit_malloc` call sites outside the recognized error constructors. The check depends on compiler symbol names and fails if it cannot locate them. The check excludes the transport, object storage and total process memory. Use the [performance guide](./performance.md) for runtime measurements.
+`LOC_ALLOCATIONS_OK` covers six parser functions in the server and the same paths plus `extract_loc_configs` in the FFI library. The generated Native release C contains no direct `moonbit_malloc` call sites outside the recognized error constructors. The check depends on compiler symbol names and fails if it cannot locate them. The check excludes the transport, object storage and total process memory. Use the [performance guide](./performance.md) for runtime measurements.
 
 ## Local images and Helm overrides
 
@@ -82,6 +82,8 @@ export IMQUIC_EXAMPLES_DIR="$LAB/imquic/examples"
 The default command launches a fresh imquic process per control case, seven on raw QUIC and seven on WebTransport. `--continuous` runs all seven on each transport in a single process per transport to exercise teardown between cases. Both commands also check subgroup and datagram forwarding, WebTransport-to-QUIC bridging and a four-worker cascade. They use development certificates and synthetic data on loopback. The external tools disable certificate verification for this local test.
 
 Each process writes `.tap`, `.stderr` and `.status` under `_build/interop/<timestamp>-<mode>/`. The status records the exit code, TAP result and final verdict. A nonzero exit, timeout, missing or unexpected case, failed subtest or `GLib-CRITICAL` fails the run. The script does not retry.
+
+Use a clean recursive checkout and the dependency layout above. After setting `IMQUIC_EXAMPLES_DIR`, run `moon run --deny-warn scripts/imquic_control.mbtx -- --record`. The recorder uses loopback relays and saves raw output, media logs, exit codes and `versions.txt` under `_build/interop/<timestamp>-<runner>/`. It records the revisions of LunaCast, MoonQUIC, imquic, picoquic and picotls, the Git blob ID of the controller source, compiler and platform. Rebuild and record separately before and after changing the external runner. Both modes run even when the first fails. Either failure makes the command fail.
 
 ### Optional imquic test runner adjustment
 

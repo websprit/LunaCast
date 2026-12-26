@@ -66,7 +66,7 @@ flowchart LR
 3. **Wire Pass-Through (No Decode-Then-Re-Encode)**:
    - Incoming MOQT `ObjectProperties` and media `Payload` byte spans remain untouched and immutable;
    - MOQT readers expose zero-copy `ObjectChunk` views. When metadata is needed, `loc` scans the properties in place to populate the `LocFastMeta` value with the timescale, timestamp, frame markings and audio level.
-   - The fast path reads key-value pairs as `KvpView` values and carries a scalar accumulator through one immutable block. Error paths still allocate diagnostics. `scripts/check_loc_allocations.mbtx` checks direct allocator sites in six generated Native functions. It does not measure process RSS or total transport allocations.
+   - The fast path reads key-value pairs as `KvpView` values and carries a scalar accumulator through one immutable block. Error paths still allocate diagnostics. `scripts/check_loc_allocations.mbtx` checks six parser functions in the server and the same paths plus `extract_loc_configs` in the Native FFI build. It does not measure process RSS or total transport allocations.
    - Each connection reuses its converted `PeerEvent` batch and clears it after processing. MoonQUIC 0.4.2 still copies its own event array in `Session::take_events`. Subgroup headers reach the relay before object callbacks. Bidirectional control data is processed after unidirectional setup.
    - The relay writes the original `raw_props` and `payload` slices into each downstream subgroup stream without re-encoding properties for each subscriber.
 4. **Zero String or `Map[Bytes, ...]` Lookups on the Hot Path**:
@@ -390,7 +390,7 @@ LunaCast/
 │   ├── build_web_wasm.sh             # Builds zero-import Wasm-GC SDK -> web/lunacast_wasm.wasm
 │   ├── build_ffi.sh                  # Builds static & shared `liblunacast_core` + runs C ABI smoke tests
 │   ├── e2e_chrome_webtransport.py    # Zero-dep CDP pipe driver for headless Chrome WebTransport + MOQT-23 E2E
-│   ├── e2e_chrome_meeting.py         # Multi-party LAN HTTPS Chrome meeting E2E (WT <-> WSS, screen share, TLS hot-reload)
+│   ├── e2e_chrome_meeting.py         # Multi-party HTTPS Chrome E2E on loopback by default (WT <-> WSS, screen share, TLS hot-reload)
 │   ├── interop_phase2_chrome.sh      # Reproducible headless Chrome WebTransport + MOQT-23 + DRAIN/GOAWAY suite
 │   ├── bench_phase2_udp.sh           # Reproducible multi-run Phase 2 UDP throughput benchmark harness
 │   ├── bench_phase4_relay.sh         # Reproducible Phase 4 1-to-100 latency, OS RSS, and zero-leak soak harness

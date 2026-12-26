@@ -21,7 +21,7 @@ moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
 
 `CLI_CAPTURE_OK` 覆盖接收数量不足的文件传输和仅供实时订阅的音频轨道。文件订阅指定对象数量后，未能收齐就会返回错误。`CLI_CLUSTER_OK` 确认四个独立订阅端都收到了同一发布端发出的两帧数据。测试集群在本机回环运行，包含一个监督进程和四个 Worker。带身份认证的会话请参阅[会议指南](./meeting-guide.zh-CN.md)。
 
-`LOC_ALLOCATIONS_OK` 表示六个解析函数生成的 Native release C 代码中，除已识别的错误构造外，未发现直接调用 `moonbit_malloc` 的位置。此检查依赖编译器符号命名，找不到指定函数时会失败。检查范围不含传输层、对象存储和进程总内存。运行时测量见[性能指南](./performance.zh-CN.md)。
+`LOC_ALLOCATIONS_OK` 表示服务端的六个解析函数以及 FFI 中的相同路径和 `extract_loc_configs` 生成的 Native release C 代码中，除已识别的错误构造外，未发现直接调用 `moonbit_malloc` 的位置。此检查依赖编译器符号命名，找不到指定函数时会失败。检查范围不含传输层、对象存储和进程总内存。运行时测量见[性能指南](./performance.zh-CN.md)。
 
 ## 本地镜像与 Helm 配置
 
@@ -82,6 +82,8 @@ export IMQUIC_EXAMPLES_DIR="$LAB/imquic/examples"
 默认命令为每个控制用例启动独立的 imquic 进程，原生 QUIC 和 WebTransport 各运行七项。`--continuous` 为每种传输各启动一个进程，连续运行七项，以检查各用例之间的资源清理。两种模式还会检查子组转发、数据报转发、WebTransport 到 QUIC 的桥接和四 Worker 级联。测试在本机回环使用开发证书与合成数据，外部工具在这项本地测试中关闭证书校验。
 
 每个进程的 `.tap`、`.stderr` 和 `.status` 文件保存在 `_build/interop/<时间戳>-<模式>/`。状态文件分别记录进程退出码、TAP 检查结果和最终判定。进程非零退出、超时、用例缺失或名称不符、子测试失败或出现 `GLib-CRITICAL` 都会导致本次运行失败。脚本不会自动重试。
+
+使用干净的递归克隆和上面的依赖布局，设置 `IMQUIC_EXAMPLES_DIR` 后运行 `moon run --deny-warn scripts/imquic_control.mbtx -- --record`。脚本使用回环中继，在 `_build/interop/<时间戳>-<控制程序类型>/` 保留两种模式的原始记录、媒体测试日志、退出码和 `versions.txt`。版本文件包含 LunaCast、MoonQUIC、imquic、picoquic、picotls 的提交，以及控制程序源码的 Git 对象 ID、编译器和平台。修改外部测试程序前后请分别构建并保存独立记录。即使第一个模式失败，脚本也会运行第二个模式。任一模式失败都会导致命令失败。
 
 ### 可选的 imquic 测试程序调整
 

@@ -147,7 +147,8 @@ def check_flow(pub_flags, sub_flags, expected_token):
   pub.terminate()
   out, _ = sub.communicate(timeout=3)
   pub.communicate(timeout=3)
-  assert expected_token in out, f"missing {expected_token!r} in:\n{out[-1200:]}"
+  if expected_token not in out:
+    raise RuntimeError(f"missing {expected_token!r} in:\n{out[-1200:]}")
 
 check_flow(
   ["-r", host, "-R", port, "-q", "-M", "23", "-9", "-x", "-n", "interop", "-N", "sg", "-D", "subgroup"],
@@ -189,7 +190,8 @@ sub.terminate()
 pub.terminate()
 out, _ = sub.communicate(timeout=3)
 pub.communicate(timeout=3)
-assert "delivery=STREAM_HEADER_SUBGROUP" in out, f"4-worker interop failed:\n{out[-1200:]}"
+if "delivery=STREAM_HEADER_SUBGROUP" not in out:
+  raise RuntimeError(f"4-worker interop failed:\n{out[-1200:]}")
 print("MULTIWORKER_4W_IMQUIC_OK")
 PY
 

@@ -36,6 +36,7 @@ import secrets
 import selectors
 import shutil
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -1343,6 +1344,7 @@ def build_server_class(
 
     class _Server(http.server.ThreadingHTTPServer):
         allow_reuse_address = True
+        allow_reuse_port = False
         daemon_threads = True
         address_family = fam
 
@@ -1352,7 +1354,10 @@ def build_server_class(
                     self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
                 except OSError:
                     pass
-            super().server_bind()
+            # HTTPServer.server_bind also runs getfqdn() before listening.
+            # Keep startup independent of reverse DNS for local addresses.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
 
         def process_request(self, request: socket.socket, client_address: object) -> None:
             if not conn_sem.acquire(blocking=False):
@@ -1615,6 +1620,8 @@ def main() -> int:
         bind_target = args.host.strip().strip("[]")
         httpd = srv_cls((bind_target, args.port), handler)
         try:
+            print(f"[dev-server] listening on {scheme}://{format_url_host(httpd.server_name)}:{httpd.server_port}",
+                  flush=True)
             httpd.serve_forever()
         except KeyboardInterrupt:
             pass

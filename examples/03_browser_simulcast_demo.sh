@@ -40,13 +40,6 @@ ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 ED25519_SEED="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 ED25519_PUB="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token --print-ed25519-pub)"
 
-ALICE_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
-  --alg=EdDSA --sub=alice --room=demo --sources=camera,microphone --ttl-sec=7200)"
-BOB_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
-  --alg=EdDSA --sub=bob --room=demo --can-publish=false --max-bitrate-bps=300000 --ttl-sec=7200)"
-CAROL_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
-  --alg=EdDSA --sub=carol --room=demo --can-publish=false --ttl-sec=7200)"
-
 LUNACAST_CLUSTER_SECRET="$CLUSTER_SECRET" \
 LUNACAST_CERT_SEED="$CERT_SEED" \
 LUNACAST_ADMIN_TOKEN="$ADMIN_TOKEN" \
@@ -70,13 +63,44 @@ cleanup() {
 }
 trap cleanup EXIT
 
+probe_ready() {
+  local status
+  status="$(curl -fsS --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' "$1" 2>/dev/null)" || return 1
+  [[ "$status" == "200" ]]
+}
+
+READY=0
+DEADLINE=$((SECONDS + 10))
 for _ in $(seq 1 40); do
-  if curl -fsS "http://127.0.0.1:${ADMIN_PORT}/readyz" >/dev/null 2>&1 && \
-     curl -fsS "http://127.0.0.1:${WEB_PORT}/lunacast_wasm.wasm" >/dev/null 2>&1; then
+  (( SECONDS < DEADLINE )) || break
+  if ! kill -0 "$SRV_PID" 2>/dev/null || ! kill -0 "$WEB_PID" 2>/dev/null; then
+    echo "ERROR: Simulcast server exited during startup" >&2
+    exit 1
+  fi
+  if probe_ready "http://127.0.0.1:${ADMIN_PORT}/readyz" && \
+     probe_ready "http://127.0.0.1:${WEB_PORT}/lunacast_wasm.wasm" && \
+     kill -0 "$SRV_PID" 2>/dev/null && kill -0 "$WEB_PID" 2>/dev/null; then
+    READY=1
     break
   fi
-  sleep 0.05
+  sleep 0.1
 done
+
+if [[ "$READY" -ne 1 ]]; then
+  echo "ERROR: Timed out waiting for simulcast /readyz and /lunacast_wasm.wasm" >&2
+  exit 1
+fi
+if [[ "$SMOKE_ONLY" -eq 1 ]]; then
+  echo "EXAMPLE_03_SMOKE_OK"
+  exit 0
+fi
+
+ALICE_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
+  --alg=EdDSA --sub=alice --room=demo --sources=camera,microphone --ttl-sec=7200)"
+BOB_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
+  --alg=EdDSA --sub=bob --room=demo --can-publish=false --max-bitrate-bps=300000 --ttl-sec=7200)"
+CAROL_JWT="$(LUNACAST_AUTH_ED25519_SEED_HEX="$ED25519_SEED" "$LUNACAST" token \
+  --alg=EdDSA --sub=carol --room=demo --can-publish=false --ttl-sec=7200)"
 
 WT_URL="https%3A%2F%2F127.0.0.1%3A${QUIC_PORT}%2Fmoq"
 ADM_URL="http%3A%2F%2F127.0.0.1%3A${ADMIN_PORT}"
@@ -91,7 +115,7 @@ LunaCast Browser Simulcast Room Ready!
   Static Web UI       : http://127.0.0.1:${WEB_PORT}
 
 Open two or three Chrome tabs and click "Join Room"
-(Ed25519 JWTs are placed in URL fragments `#jwt=...` so they are never sent in HTTP requests or Referer headers, and are wiped from the address bar immediately on load):
+(Ed25519 JWTs are placed in URL fragments #jwt=... so they are never sent in HTTP requests or Referer headers, and are wiped from the address bar immediately on load):
   1) Alice (Simulcast Publisher: 180p + 360p):
      ${BASE_WEB}&uid=alice&pub=simulcast#jwt=${ALICE_JWT}
 
@@ -102,11 +126,6 @@ Open two or three Chrome tabs and click "Join Room"
      ${BASE_WEB}&uid=carol&pub=recvonly#jwt=${CAROL_JWT}
 ================================================================================
 EOF
-
-if [[ "$SMOKE_ONLY" -eq 1 ]]; then
-  echo "EXAMPLE_03_SMOKE_OK"
-  exit 0
-fi
 
 echo "Press Ctrl+C to stop the demo servers..."
 wait "$SRV_PID"

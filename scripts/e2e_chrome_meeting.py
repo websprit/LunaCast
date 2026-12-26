@@ -4,9 +4,9 @@ Headless Chrome Multi-Scenario Video Meeting End-to-End Verification (`web/meeti
 
 Zero third-party Python dependencies (uses Chrome `--remote-debugging-pipe` CDP).
 Exercises the full local & multi-machine LAN HTTPS meeting stack end-to-end:
-  1. Pluggable `--tls-cert` / `--tls-key` HTTPS on `0.0.0.0` (with physical LAN IP SANs),
+  1. Pluggable `--tls-cert` / `--tls-key` HTTPS on loopback (optional LAN IP SANs),
      same-origin `certSha256` delivery, and `/ws` `QMUX-v1` reverse proxy to `127.0.0.1`.
-  2. Cross-transport two-party call: Alice joins via LAN/HTTPS WebTransport (`1080p` Simulcast),
+  2. Cross-transport two-party call: Alice joins via HTTPS WebTransport (`1080p` Simulcast),
      Bob joins via same-origin `wss://.../ws` QMUX proxy (`720p` Simulcast); both verify real
      WebCodecs `decodedVideoFrames >= 2` and `decodedAudioFrames >= 2`.
   3. Dynamic 1080p Screen Share over WebTransport -> SFU -> WSS QMUX (`decodedScreenFrames >= 1`),
@@ -15,8 +15,10 @@ Exercises the full local & multi-machine LAN HTTPS meeting stack end-to-end:
      destroys the room, then both rejoin `standup` and rediscover each other via monotonic catalog).
   5. Live zero-downtime TLS certificate hot-reload when `--tls-cert` / `--tls-key` are renewed on disk.
 
-Set LUNACAST_E2E_LOOPBACK_WORKERS=1 or 4 for a local-only test of the
-single-worker or cross-worker setup, including the HTTPS portal.
+By default all listeners use 127.0.0.1 with one worker. Set
+LUNACAST_E2E_LOOPBACK_WORKERS=4 to exercise the loopback cross-worker setup.
+To test on a private LAN, explicitly set LUNACAST_E2E_BIND_HOST=0.0.0.0
+without a loopback worker count. The admin listener always stays on loopback.
 For an existing local cluster SFU set LUNACAST_E2E_SFU_IP to its private IPv4
 address and LUNACAST_AUTH_ED25519_SEED_HEX to the matching test signing seed.
 The loopback HTTPS portal uses port LUNACAST_E2E_WEB_PORT (default 18743),
@@ -31,6 +33,7 @@ from __future__ import annotations
 import csv
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import json
 import math
@@ -56,10 +59,20 @@ from e2e_chrome_webtransport import (  # noqa: E402
     find_chrome_binary,
     terminate_proc,
 )
-from meeting_dev_server import detect_lan_ipv4, generate_openssl_self_signed  # noqa: E402
+from meeting_dev_server import HEX64_RE, detect_lan_ipv4, generate_openssl_self_signed  # noqa: E402
 
 
-def pick_wildcard_free_ports(host: str = "0.0.0.0") -> tuple[int, int, int]:
+def meeting_bind_host(host: str, remote: str, loopback_workers: str) -> str:
+    if loopback_workers and (remote or loopback_workers not in {"1", "4"}):
+        raise ValueError("Select 1 or 4 loopback workers without a remote SFU")
+    if host in {"127.0.0.1", "localhost"}:
+        return "127.0.0.1"
+    if host == "0.0.0.0" and not remote and not loopback_workers:
+        return host
+    raise ValueError("E2E requires loopback or --bind=0.0.0.0 without a remote SFU or loopback workers")
+
+
+def pick_meeting_ports(host: str) -> tuple[int, int, int]:
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     t_loop = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     t_wild = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -254,18 +267,42 @@ def build_direct_opener() -> urllib.request.OpenerDirector:
     )
 
 
-def wait_http_ok(opener: urllib.request.OpenerDirector, url: str, timeout: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout
-    last_err = ""
-    while time.monotonic() < deadline:
+def wait_http_ok(opener: urllib.request.OpenerDirector, url: str, timeout: float = 10.0, *,
+                 process: subprocess.Popen | None = None, require_pin: bool = False) -> None:
+    started = time.monotonic()
+    deadline = started + timeout
+    attempts = 0
+    last_err = "no response"
+    while True:
+        if process is not None and (rc := process.poll()) is not None:
+            raise RuntimeError(f"Server exited with code {rc} while waiting for {url} ({last_err})")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        attempts += 1
         try:
-            with opener.open(url, timeout=1.0) as resp:
-                if resp.status == 200:
+            # /api/config may spend 1.5s getting the pin from the SFU.
+            with opener.open(url, timeout=min(3.0, remaining)) as resp:
+                if resp.status != 200:
+                    last_err = f"HTTP {resp.status}"
+                elif require_pin and not valid_config_pin(resp.read(8192)):
+                    last_err = "portal returned no valid certificate pin"
+                else:
+                    elapsed = time.monotonic() - started
+                    print(f"[INFO] Ready {url} after {elapsed:.2f}s ({attempts} probes)", flush=True)
                     return
-        except Exception as exc:  # noqa: BLE001
-            last_err = str(exc)
-        time.sleep(0.05)
-    raise RuntimeError(f"Timed out waiting for {url}: {last_err}")
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            reason = getattr(exc, "reason", exc)
+            last_err = f"{type(reason).__name__}: {reason}"
+        time.sleep(max(0.0, min(0.05, deadline - time.monotonic())))
+    raise RuntimeError(f"Timed out waiting for {url} after {time.monotonic() - started:.2f}s "
+                       f"({attempts} probes, last error: {last_err})")
+
+
+def valid_config_pin(body: bytes) -> bool:
+    config = json.loads(body)
+    pin = config.get("certSha256") if isinstance(config, dict) else None
+    return isinstance(pin, str) and HEX64_RE.fullmatch(pin) is not None
 
 
 def fetch_tls_leaf_sha256(host: str, port: int) -> str:
@@ -347,6 +384,28 @@ def poll_snapshot(
             return snap
         time.sleep(0.1)
     raise RuntimeError(f"Timed out waiting for {desc}; last snapshot={last}")
+
+
+def wait_camera_layer(cdp: HttpsAwareCdpSession, sid: str, step: int) -> dict:
+    """Wait out the SFU's upgrade cooldown, with video still playing throughout."""
+    expected = ["1920x1080", "640x360", "1920x1080"][:step]
+    deadline = time.monotonic() + 12
+    while True:
+        stats = eval_await(cdp, sid, "window.simulcastProbe.stats")
+        layers = stats["layers"]
+        if (stats["decoderErrors"] or len(stats["requests"]) > 1 or
+                len(stats["aliases"]) > 1 or stats["maxGapMs"] >= 1500 or
+                time.monotonic() >= deadline):
+            break
+        if len(layers) >= step and layers[-1]["draws"] >= 3:
+            if ([layer["size"] for layer in layers] == expected and
+                    all(layer["key"] and layer["draws"] >= 3 for layer in layers) and
+                    len(stats["requests"]) == 1 and
+                    stats["aliases"] == [stats["requests"][0]["alias"]]):
+                return stats
+            break
+        time.sleep(0.05)
+    raise RuntimeError(f"Expected continuous keyframe switches {expected} on one subscription: {stats}")
 
 
 def verify_group_call(cdp: HttpsAwareCdpSession, web_port: int, access_code: str) -> None:
@@ -1585,9 +1644,8 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
 
     remote = os.environ.get("LUNACAST_E2E_SFU_IP", "")
     loopback_workers = os.environ.get("LUNACAST_E2E_LOOPBACK_WORKERS", "")
-    if loopback_workers and (remote or loopback_workers not in {"1", "4"}):
-        raise ValueError("Select 1 or 4 loopback workers without a remote SFU")
-    bind_host = "127.0.0.1" if remote or loopback_workers else "0.0.0.0"
+    bind_host = meeting_bind_host(os.environ.get("LUNACAST_E2E_BIND_HOST", "127.0.0.1"), remote,
+                                  loopback_workers)
     if remote:
         if not ipaddress.IPv4Address(remote).is_private:
             raise ValueError("Use an isolated local SFU address")
@@ -1596,9 +1654,9 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         wss_port = int(os.environ.get("LUNACAST_E2E_WSS_PORT", "8443"))
         lan_ip = None
     else:
-        quic_port, admin_port, web_port = pick_wildcard_free_ports(bind_host)
+        quic_port, admin_port, web_port = pick_meeting_ports(bind_host)
         wss_port = 0
-        lan_ip = None if loopback_workers else detect_lan_ipv4()
+        lan_ip = detect_lan_ipv4() if bind_host == "0.0.0.0" else None
     sfu_host = remote or "127.0.0.1"
     admin_url = f"http://{sfu_host}:{admin_port}"
     web_endpoints = [f"--wt-url=https://{sfu_host}:{quic_port}/moq"] if remote else [f"--quic-port={quic_port}"]
@@ -1660,23 +1718,18 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
     sfu_log = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
     web_log = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
 
-    sfu_proc = None if remote else subprocess.Popen(
-        [
-            str(lunacast_bin),
-            "--role=standalone",
-            f"--workers={loopback_workers or 1}",
-            "--high-throughput",
-            f"--listen={bind_host}:{quic_port}",
-            f"--revocation-file={revocations}",
-            f"--admin-http=127.0.0.1:{admin_port}",
-            f"--allowed-origins={','.join(allowed_origins)}",
-            "--auto-room-catalog=true",
-        ],
-        env=srv_env,
-        stdout=sfu_log,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    sfu_proc = None
+    sfu_args = [
+        str(lunacast_bin),
+        "--role=standalone",
+        f"--workers={loopback_workers or 1}",
+        "--high-throughput",
+        f"--listen={bind_host}:{quic_port}",
+        f"--revocation-file={revocations}",
+        f"--admin-http=127.0.0.1:{admin_port}",
+        f"--allowed-origins={','.join(allowed_origins)}",
+        "--auto-room-catalog=true",
+    ]
 
     web_env = os.environ.copy()
     web_env["LUNACAST_AUTH_ED25519_SEED_HEX"] = ed_seed_hex
@@ -1712,10 +1765,14 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
     running_netem = False
     opener = build_direct_opener()
     try:
-        wait_http_ok(opener, f"{admin_url}/readyz")
-        wait_http_ok(opener, f"https://{alice_host}:{web_port}/api/config")
-        wait_http_ok(opener, f"https://{alice_host}:{web_port}/meeting.html")
-        wait_http_ok(opener, f"https://127.0.0.1:{web_port}/lunacast_wasm.wasm")
+        # Bind the HTTPS port before workers request ephemeral loopback ports.
+        # Static files need no SFU, so this isolates TLS from pin retrieval.
+        wait_http_ok(opener, f"https://{alice_host}:{web_port}/meeting.html", process=web_proc)
+        wait_http_ok(opener, f"https://127.0.0.1:{web_port}/lunacast_wasm.wasm", process=web_proc)
+        if not remote:
+            sfu_proc = subprocess.Popen(sfu_args, env=srv_env, stdout=sfu_log, stderr=subprocess.STDOUT, text=True)
+        wait_http_ok(opener, f"{admin_url}/readyz", process=sfu_proc)
+        wait_http_ok(opener, f"https://{alice_host}:{web_port}/api/config", process=web_proc, require_pin=True)
 
         quic_origins = [f"{sfu_host}:{quic_port}"]
         if remote and netem_port:
@@ -1762,10 +1819,13 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             alice_sid,
             f'window.__lunacastMeeting.join({{ room: "standup", uid: "alice", mode: "wt", videoMode: "1080p", accessCode: "{access_code}" }})',
         )
+        # A 3.2 Mbps JWT funds Alice's 2.5 Mbps camera plus audio and upgrade
+        # headroom. The higher priority screen share leaves only the 360p layer.
+        eval_await(cdp, bob_sid, (ROOT_DIR / "scripts/chrome_simulcast.js").read_text(encoding="utf-8"))
         eval_await(
             cdp,
             bob_sid,
-            f'window.__lunacastMeeting.join({{ room: "standup", uid: "bob", mode: "ws", videoMode: "720p", accessCode: "{access_code}" }})',
+            f'window.__lunacastMeeting.join({{ room: "standup", uid: "bob", mode: "ws", videoMode: "720p", maxBitrateBps: 3200000, accessCode: "{access_code}" }})',
         )
 
         alice_av = poll_snapshot(
@@ -1809,6 +1869,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         print("[PASS] Wasm-GC SDK and Simulcast publication (360p+1080p, 360p+720p)")
 
         # 2. Dynamic 1080p Screen Share + `PUBLISH_DONE` unpublish across WT -> WSS.
+        wait_camera_layer(cdp, bob_sid, 1)
         eval_await(cdp, alice_sid, "window.__lunacastMeeting.startScreenShare(true)")
         bob_scr = poll_snapshot(
             cdp,
@@ -1825,6 +1886,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             f"bob remoteScreens={bob_scr['remoteScreens']}, decScreen={bob_scr['stats']['decodedScreenFrames']}"
         )
 
+        wait_camera_layer(cdp, bob_sid, 2)
         eval_await(cdp, alice_sid, "window.__lunacastMeeting.stopScreenShare()")
         bob_scr_gone = poll_snapshot(
             cdp,
@@ -1834,6 +1896,8 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             timeout=10.0,
         )
         print(f"[PASS] Screen Share Unpublish Cleanup: bob remoteScreens={bob_scr_gone['remoteScreens']}")
+        print("CHROME_SIMULCAST_OK", json.dumps(wait_camera_layer(cdp, bob_sid, 3)))
+        eval_await(cdp, bob_sid, "window.simulcastProbe.restore()")
 
         # 3. Full empty-room destroy + Rejoin monotonic catalog recovery!
         eval_await(cdp, alice_sid, "window.__lunacastMeeting.leave()")
@@ -2015,7 +2079,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             terminate_proc(web_proc)
             netem_url = f"https://{sfu_host}:{netem_port}/moq"
             web_proc = start_portal([f"--wt-url={netem_url}"])
-            wait_http_ok(opener, f"https://127.0.0.1:{web_port}/api/config")
+            wait_http_ok(opener, f"https://127.0.0.1:{web_port}/api/config", process=web_proc, require_pin=True)
             running_netem = True
             try:
                 verify_netem_call(cdp, web_port, access_code, netem_url, sample_seconds, require_output,

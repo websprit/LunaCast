@@ -66,7 +66,7 @@ flowchart LR
 3. **Wire Pass-Through（原字节透传，禁止“解码再重编码”）**：
    - 上游发来的 MOQT `ObjectProperties` 字节段与媒体 `Payload` 字节段均保持原样不可变；
    - MOQT 读取器提供零拷贝 `ObjectChunk` 视图。`loc` 按需原地扫描属性，将时间尺度、时间戳、帧标记与音量写入 `LocFastMeta` 值类型。
-   - 快速路径以 `KvpView` 值读取键值对，用标量累积已解析字段，最多进入一层不可变属性。错误路径仍会为诊断信息分配内存。`scripts/check_loc_allocations.mbtx` 检查六个 Native 生成函数中的直接分配点，检查范围不含进程 RSS 和传输层总分配量。
+   - 快速路径以 `KvpView` 值读取键值对，用标量累积已解析字段，最多进入一层不可变属性。错误路径仍会为诊断信息分配内存。`scripts/check_loc_allocations.mbtx` 检查服务端六个解析函数以及 FFI 中的相同路径和 `extract_loc_configs`，定位 Native 生成代码中的直接分配点，检查范围不含进程 RSS 和传输层总分配量。
    - 每个连接复用转换后的 `PeerEvent` 批次，处理后立即清空。MoonQUIC 0.4.2 的 `Session::take_events` 仍会复制其内部事件数组。中继先接收子组头，再处理对象回调，双向控制数据在单向流建立之后处理。
    - 中继将原始 `raw_props` 和 `payload` 切片写入各下游 Subgroup 流，避免为每个订阅端重复编码属性。
 4. **热路径零字符串 / 零 `Map[Bytes, ...]` 查找**：
@@ -390,7 +390,7 @@ LunaCast/
 │   ├── build_web_wasm.sh             # 构建零宿主导入 Wasm-GC SDK -> web/lunacast_wasm.wasm
 │   ├── build_ffi.sh                  # 构建静态与动态 `liblunacast_core` 并执行 C ABI 冒烟测试
 │   ├── e2e_chrome_webtransport.py    # 零第三方依赖 CDP 管道无头 Chrome WebTransport + MOQT-23 E2E 驱动
-│   ├── e2e_chrome_meeting.py         # 局域网 HTTPS 多方 Chrome 会议 E2E（WT <-> WSS、屏幕共享、TLS 热重载）
+│   ├── e2e_chrome_meeting.py         # 默认回环 HTTPS 多方 Chrome 会议 E2E（WT <-> WSS、屏幕共享、TLS 热重载）
 │   ├── interop_phase2_chrome.sh      # 无头 Chrome 互通测试，覆盖 WebTransport、MOQT-23 和 DRAIN/GOAWAY
 │   ├── bench_phase2_udp.sh           # 可复现多轮 Phase 2 UDP 吞吐压测脚本
 │   ├── bench_phase4_relay.sh         # 可复现 Phase 4 1 推 100 延迟、OS RSS 与零泄漏长稳压测脚本

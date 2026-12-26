@@ -124,16 +124,71 @@ test "LOC rejects malformed and duplicate properties" {
 }
 
 ///|
-test "extract_loc_configs rejects duplicate config attributes (0x0D / 0x0F / 0x11)" {
-  // Duplicate VIDEO_CONFIG (0x0D followed by delta 0 -> second 0x0D) MUST raise WireError.
-  let dup_vcfg = hex("0D 02 0164 00 02 0164")
-  let failed = try {
-    ignore(@loc.extract_loc_configs(dup_vcfg[:]))
-    false
-  } catch {
-    _ => true
+test "extract_loc_configs borrows both blocks and resumes outer delta decoding" {
+  // A sliced property block starts with TIMESCALE, then immutable AUDIO_CONFIG.
+  // The outer VIDEO_CONFIG delta is relative to 0x0B, not the inner 0x0F.
+  let data = hex("FF 08 01 03 04 0F 02 4142 02 01 56 04 03 617663 FF")
+  let cfg = @loc.extract_loc_configs(data[1:data.length() - 1])
+  assert_eq(cfg.audio_config, b"AB"[:])
+  assert_eq(cfg.video_config, b"V"[:])
+  assert_eq(cfg.codec_string, b"avc"[:])
+  assert_true(physical_equal(cfg.audio_config.data(), data))
+  assert_true(physical_equal(cfg.video_config.data(), data))
+  assert_true(physical_equal(cfg.codec_string.data(), data))
+}
+
+///|
+test "extract_loc_configs handles empty and final immutable blocks" {
+  let empty = @loc.extract_loc_configs(hex("0B 00 04 01 41")[:])
+  assert_eq(empty.audio_config, b"A"[:])
+  let last = @loc.extract_loc_configs(hex("0B 03 11 01 43")[:])
+  assert_eq(last.codec_string, b"C"[:])
+  assert_true(last.video_config.is_empty())
+  assert_true(last.audio_config.is_empty())
+}
+
+///|
+fn config_error(h : String) -> String raise {
+  ignore(@loc.extract_loc_configs(hex(h)[:])) catch {
+    @loc.LocError(why) => return why
   }
-  assert_true(failed)
+  fail("accepted malformed LOC configuration: " + h)
+}
+
+///|
+test "extract_loc_configs rejects duplicates including empty properties across blocks" {
+  assert_eq(
+    config_error("0D 02 0164 00 02 0164"),
+    "duplicate LOC Video Config property",
+  )
+  assert_eq(
+    config_error("0B 02 0D 00 02 01 56"),
+    "duplicate LOC Video Config property",
+  )
+  assert_eq(
+    config_error("0B 02 0F 00 04 01 41"),
+    "duplicate LOC Audio Config property",
+  )
+  assert_eq(
+    config_error("0B 02 11 00 06 01 43"),
+    "duplicate LOC Codec String property",
+  )
+  assert_eq(config_error("0B 00 00 00"), "duplicate IMMUTABLE_PROPERTIES")
+  assert_eq(config_error("0B 02 0B 00"), "nested IMMUTABLE_PROPERTIES")
+}
+
+///|
+test "extract_loc_configs bounds truncated fields to their own property block" {
+  // Outer bytes following the block cannot complete a short inner value.
+  assert_eq(
+    config_error("0B 03 0F 02 41 02 01 56"),
+    "truncated length-prefixed field",
+  )
+  assert_eq(
+    config_error("0B 03 0F 01 41 02 02 56"),
+    "truncated length-prefixed field",
+  )
+  assert_eq(config_error("0B 01 80 04 01 41"), "truncated varint")
 }
 
 ///|

@@ -15,14 +15,16 @@
 #   BIND_HOST=0.0.0.0 requires HTTPS and LUNACAST_MEETING_ACCESS_CODE (16+ characters).
 #   BIND_HOST=127.0.0.1 ./examples/04_browser_meeting_demo.sh  # Pure loopback HTTP mode
 #   PUBLIC_HOST=meet.lan.example.com TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem ./examples/04_browser_meeting_demo.sh
-#   ./examples/04_browser_meeting_demo.sh --smoke-check    # Fast non-interactive HTTP + HTTPS LAN smoke test
-#   ./examples/04_browser_meeting_demo.sh --e2e            # Headless Chrome two-party WT + HTTPS LAN WS E2E
+#   ./examples/04_browser_meeting_demo.sh --smoke-check    # Non-interactive HTTPS loopback smoke test
+#   ./examples/04_browser_meeting_demo.sh --e2e            # Headless Chrome WT + WS on loopback
+#   ./examples/04_browser_meeting_demo.sh --e2e --bind=0.0.0.0  # LAN E2E with a temporary access code
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 MODE="interactive"
+LOOPBACK_ONLY=0
 BIND_HOST="${BIND_HOST:-127.0.0.1}"
 PUBLIC_HOST="${PUBLIC_HOST:-}"
 TLS_MODE="${TLS_MODE:-auto}"
@@ -34,7 +36,7 @@ for arg in "$@"; do
   case "$arg" in
     --smoke-check) MODE="smoke" ;;
     --e2e) MODE="e2e" ;;
-    --loopback-only) BIND_HOST="127.0.0.1" ;;
+    --loopback-only) LOOPBACK_ONLY=1 ;;
     --bind=*) BIND_HOST="${arg#*=}" ;;
     --public-host=*) PUBLIC_HOST="${arg#*=}" ;;
     --tls-mode=*) TLS_MODE="${arg#*=}" ;;
@@ -46,6 +48,9 @@ for arg in "$@"; do
       ;;
   esac
 done
+if [[ "$LOOPBACK_ONLY" -eq 1 ]]; then
+  BIND_HOST="127.0.0.1"
+fi
 
 if [[ ( -n "$TLS_CERT" && -z "$TLS_KEY" ) || ( -z "$TLS_CERT" && -n "$TLS_KEY" ) ]]; then
   echo "ERROR: --tls-cert / TLS_CERT and --tls-key / TLS_KEY must be provided together" >&2
@@ -55,7 +60,7 @@ fi
 if [[ "$MODE" == "e2e" ]]; then
   "$ROOT_DIR/scripts/build_web_wasm.sh" >/dev/null
   moon build --target native --release cmd/lunacast >/dev/null
-  python3 "$ROOT_DIR/scripts/e2e_chrome_meeting.py"
+  LUNACAST_E2E_BIND_HOST="$BIND_HOST" python3 "$ROOT_DIR/scripts/e2e_chrome_meeting.py"
   exit 0
 fi
 
@@ -79,9 +84,9 @@ trap cleanup EXIT INT TERM
 if [[ "$MODE" == "smoke" ]]; then
   read -r QUIC_PORT ADMIN_PORT WEB_PORT < <(python3 -c '
 import socket
-u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("0.0.0.0", 0))
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("127.0.0.1", 0))
 t1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM); t1.bind(("127.0.0.1", 0))
-t2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM); t2.bind(("0.0.0.0", 0))
+t2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM); t2.bind(("127.0.0.1", 0))
 print(u.getsockname()[1], t1.getsockname()[1], t2.getsockname()[1])
 u.close(); t1.close(); t2.close()
 ')
@@ -94,17 +99,18 @@ else
   WEB_PORT="${WEB_PORT:-8090}"
 fi
 
-LAN_IP="$(python3 "$ROOT_DIR/examples/meeting_dev_server.py" --print-lan-ip)"
+LAN_IP=""
 ALL_LAN_IPS=()
-while IFS= read -r _lip; do
-  if [[ -n "$_lip" ]]; then
-    ALL_LAN_IPS+=("$_lip")
-  fi
-done < <(python3 "$ROOT_DIR/examples/meeting_dev_server.py" --print-all-lan-ips)
-
 IS_LOOPBACK=0
 if [[ "$BIND_HOST" == "127.0.0.1" || "$BIND_HOST" == "localhost" || "$BIND_HOST" == "::1" ]]; then
   IS_LOOPBACK=1
+else
+  while IFS= read -r _lip; do
+    if [[ -n "$_lip" ]]; then
+      ALL_LAN_IPS+=("$_lip")
+      LAN_IP="${LAN_IP:-$_lip}"
+    fi
+  done < <(python3 "$ROOT_DIR/examples/meeting_dev_server.py" --print-all-lan-ips)
 fi
 
 SCHEME="http"

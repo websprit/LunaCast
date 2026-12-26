@@ -3,7 +3,7 @@
 ///
 /// - Property IDs (LOC-05 §2.3): TIMESCALE 0x08, VIDEO_FRAME_MARKING 0x09, AUDIO_LEVEL 0x0C,
 ///   VIDEO_CONFIG 0x0D, AUDIO_CONFIG 0x0F, TIMESTAMP 0x10, CODEC_STRING 0x11.
-/// - Properties are MOQT Key-Value-Pairs; parsing reuses `@wire.each_kvp` and ignores unknown
+/// - Properties are MOQT Key-Value-Pairs; parsing reuses `@wire.read_kvp` and ignores unknown
 ///   types, as required for relays (draft-23 §8.4).
 /// - `LocFastMeta` holds only scalars (24 bytes, no reference-counted fields), so it can be passed
 ///   along the forwarding path without heap traffic.
@@ -413,62 +413,55 @@ pub fn extract_loc_configs(props : BytesView) -> LocConfigRefs raise LocError {
   let mut saw_ac = false
   let mut saw_cs = false
   let mut saw_immutable = false
-  let handle_cfg = fn(k : UInt64, bv : BytesView) raise @wire.WireError {
-    if k == prop_video_config {
-      if saw_vc {
-        raise @wire.WireError(
-          @wire.err_malformed_object, "duplicate LOC Video Config property",
-        )
-      }
-      saw_vc = true
-      video_config = bv
-    } else if k == prop_audio_config {
-      if saw_ac {
-        raise @wire.WireError(
-          @wire.err_malformed_object, "duplicate LOC Audio Config property",
-        )
-      }
-      saw_ac = true
-      audio_config = bv
-    } else if k == prop_codec_string {
-      if saw_cs {
-        raise @wire.WireError(
-          @wire.err_malformed_object, "duplicate LOC Codec String property",
-        )
-      }
-      saw_cs = true
-      codec_string = bv
+  // One suspended suffix suffices because immutable blocks cannot nest.
+  // Track presence separately so an empty config still counts as a property.
+  let mut remaining = props
+  let mut outer_tail = props[0:0]
+  let mut nested = false
+  let mut prev = 0UL
+  while nested || !remaining.is_empty() {
+    if remaining.is_empty() {
+      remaining = outer_tail
+      prev = prop_immutable_properties
+      nested = false
+      continue
     }
-  }
-  @wire.each_kvp(props, @wire.err_malformed_object, fn(
-    k,
-    _iv,
-    bv,
-  ) raise @wire.WireError {
-    if k == prop_immutable_properties {
+    let kv = @wire.read_kvp(remaining, prev, @wire.err_malformed_object) catch {
+      @wire.WireError(_, why) => raise LocError(why)
+    }
+    remaining = remaining[kv.consumed:]
+    prev = kv.key
+    if kv.key == prop_immutable_properties {
+      if nested {
+        raise LocError("nested IMMUTABLE_PROPERTIES")
+      }
       if saw_immutable {
-        raise @wire.WireError(
-          @wire.err_malformed_object, "duplicate IMMUTABLE_PROPERTIES",
-        )
+        raise LocError("duplicate IMMUTABLE_PROPERTIES")
       }
       saw_immutable = true
-      @wire.each_kvp(bv, @wire.err_malformed_object, fn(
-        ik,
-        _iiv,
-        ibv,
-      ) raise @wire.WireError {
-        if ik == prop_immutable_properties {
-          raise @wire.WireError(
-            @wire.err_malformed_object, "nested IMMUTABLE_PROPERTIES",
-          )
-        }
-        handle_cfg(ik, ibv)
-      })
-    } else {
-      handle_cfg(k, bv)
+      nested = true
+      outer_tail = remaining
+      remaining = kv.bytes
+      prev = 0UL
+    } else if kv.key == prop_video_config {
+      if saw_vc {
+        raise LocError("duplicate LOC Video Config property")
+      }
+      saw_vc = true
+      video_config = kv.bytes
+    } else if kv.key == prop_audio_config {
+      if saw_ac {
+        raise LocError("duplicate LOC Audio Config property")
+      }
+      saw_ac = true
+      audio_config = kv.bytes
+    } else if kv.key == prop_codec_string {
+      if saw_cs {
+        raise LocError("duplicate LOC Codec String property")
+      }
+      saw_cs = true
+      codec_string = kv.bytes
     }
-  }) catch {
-    @wire.WireError(_, why) => raise LocError(why)
   }
   { video_config, audio_config, codec_string, }
 }

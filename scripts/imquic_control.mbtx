@@ -3,6 +3,7 @@ import {
   "moonbitlang/async",
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
+  "moonbitlang/async/shell",
   "moonbitlang/core/env",
 }
 ----
@@ -94,8 +95,134 @@ async fn run_case(
 }
 
 ///|
+fn runner_kind(blob : String) -> String {
+  match blob {
+    "e2af88b985e3d0e7542570b565f0907426fab3f5" => "upstream"
+    "70e7b6b1d43c1bf2baa74cdd35e28ed83f8b0331" => "lifecycle-patch"
+    _ => "custom"
+  }
+}
+
+///|
+async fn read_command(exe : String, args : Array[String]) -> String {
+  let result = @shell.Cmd(exe, args).output()
+  result.check()
+  result.stdout().trim().to_owned()
+}
+
+///|
+async fn revision(dir : String) -> String {
+  read_command("git", ["-C", dir, "rev-parse", "HEAD"])
+}
+
+///|
+async fn complete(dir : String, continuous : Bool) -> Bool {
+  if !@fs.exists(dir) {
+    return false
+  }
+  for transport in ["raw", "wt"] {
+    for name in (if continuous { ["continuous"] } else { cases }) {
+      let base = dir + "/" + transport + "-" + name
+      for ext in [".tap", ".status", ".stderr"] {
+        if !@fs.exists(base + ext) {
+          return false
+        }
+      }
+      if @fs.read_file(base + ".status").text() !=
+        "\{base} exit=0 tap_ok=true verdict=0\n" ||
+        !valid_tap(
+          @fs.read_file(base + ".tap").text(),
+          if continuous {
+            cases
+          } else {
+            [name]
+          },
+        ) ||
+        verdict(0, true, @fs.read_file(base + ".stderr").text()) != 0 {
+        return false
+      }
+    }
+  }
+  true
+}
+
+///|
+/// Collect both modes even if the first fails. Keep the raw process evidence
+/// alongside the exact source and runner identities in a fresh directory.
+async fn record() -> Unit {
+  guard @env.get_env_var("IMQUIC_EXAMPLES_DIR") is Some(examples) &&
+    examples.has_prefix("/") else {
+    fail(
+      "Set IMQUIC_EXAMPLES_DIR to the absolute path of the built imquic examples",
+    )
+  }
+  for name in ["IMQUIC_SINGLE_HOST", "IMQUIC_MULTI_HOST", "ALLOW_SKIP"] {
+    @env.unset_env_var(name)
+  }
+  let dirty = read_command("git", [
+    "status", "--porcelain", "--untracked-files=normal",
+  ])
+  guard dirty.is_empty() else { fail("Record from a clean LunaCast checkout") }
+  let source = revision(".")
+  let runner = read_command("git", [
+    "-C", examples, "hash-object", "moq-interop-test.c",
+  ])
+  let platform = read_command("uname", ["-srm"])
+  let version = read_command("moonc", ["-v"])
+  let start = @env.now()
+  let root = "_build/interop/\{start}-\{runner_kind(runner)}"
+  @fs.mkdir(root, recursive=true)
+  let info = [
+    "lunacast=" + source,
+    "moonquic=" + revision("vendor/moonquic"),
+    "imquic=" + revision(examples),
+    "picoquic=" + revision(examples + "/../picoquic"),
+    "picotls=" + revision(examples + "/../../picotls"),
+    "runner=" + runner_kind(runner),
+    "runner_blob=" + runner,
+    "platform=" + platform,
+    "moonc=" + version,
+    "started_ms=\{start}",
+  ]
+  @fs.write_file(root + "/versions.txt", info.join("\n") + "\n")
+  println("imquic evidence: " + root)
+  let mut success = true
+  for mode in ["isolated", "continuous"] {
+    let continuous = mode == "continuous"
+    let args = ["scripts/interop_phase5_imquic.sh"]
+    if continuous {
+      args.push("--continuous")
+    }
+    let log = @process.redirect_to_file(root + "/" + mode + ".log")
+    let code = @process.run(
+      "bash",
+      args,
+      extra_env={ "LUNACAST_INTEROP_RECORD": root },
+      stdout=log,
+      stderr=log,
+    )
+    let passed = code == 0 &&
+      complete(root + "/" + mode, continuous) &&
+      @fs.read_file(root + "/" + mode + ".log")
+      .text()
+      .contains("ALL_PHASE5_IMQUIC_INTEROP_PASSED")
+    let summary = "\{mode} exit=\{code} passed=\{passed}"
+    @fs.write_file(root + "/" + mode + ".status", summary + "\n")
+    println(summary)
+    if !passed {
+      success = false
+    }
+  }
+  guard success && revision(".") == source else { fail("Inspect " + root) }
+}
+
+///|
 async fn main {
   let args = @env.args()
+  if args.length() == 2 && args[1] == "--record" {
+    record()
+    return
+  }
   if args.length() == 2 && args[1] == "--self-test" {
     let one = ["setup-only"]
     let ok = "1..1\nok 1 - setup-only\n"
@@ -120,6 +247,26 @@ async fn main {
         fail("malformed TAP accepted")
       }
     }
+    let root = @fs.tmpdir(prefix="lunacast-tap-")
+    defer @fs.rmdir(root, recursive=true)
+    let mut tap = "1..\{cases.length()}\n"
+    for i, name in cases {
+      tap += "ok \{i+1} - \{name}\n"
+    }
+    for transport in ["raw", "wt"] {
+      let base = root + "/" + transport + "-continuous"
+      @fs.write_file(base + ".tap", tap)
+      @fs.write_file(base + ".stderr", "")
+      @fs.write_file(base + ".status", "\{base} exit=0 tap_ok=true verdict=0\n")
+    }
+    guard complete(root, true) && !complete(root, false) else {
+      fail("Evidence mode mismatch")
+    }
+    @fs.write_file(root + "/wt-continuous.stderr", "GLib-CRITICAL")
+    guard !complete(root, true) else { fail("Accepted dirty diagnostics") }
+    @fs.write_file(root + "/wt-continuous.stderr", "")
+    @fs.write_file(root + "/raw-continuous.status", "exit=139")
+    guard !complete(root, true) else { fail("Accepted incomplete status") }
     println("IMQUIC_TAP_CHECK_OK")
     return
   }
@@ -128,7 +275,11 @@ async fn main {
   }
   @env.unset_env_var("TESTCASE")
   let mode = if args.length() == 5 { "continuous" } else { "isolated" }
-  let dir = "_build/interop/\{@env.now()}-\{mode}"
+  let dir = match @env.get_env_var("LUNACAST_INTEROP_RECORD") {
+    Some(path) if path.has_prefix("_build/interop/") && !path.contains("..") =>
+      path + "/" + mode
+    _ => "_build/interop/\{@env.now()}-\{mode}"
+  }
   @fs.mkdir(dir, recursive=true)
   println("imquic control logs: " + dir)
   let addr = args[2] + ":" + args[3]

@@ -1,6 +1,7 @@
 ----
 import {
   "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
   "moonbitlang/core/env",
 }
 ----
@@ -9,18 +10,33 @@ import {
 // sites, not OS memory use. Revisit the matcher if the compiler changes its ABI.
 
 ///|
-async fn main {
-  let args = @env.args()
-  let file = if args.length() == 2 {
-    args[1]
-  } else {
-    "_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.c"
+fn direct_sites(body : StringView) -> Int32 {
+  let mut sites = 0
+  for i, tail in body.split("moonbit_malloc(") {
+    if i == 0 {
+      continue
+    }
+    // Exempt only sizeof the two error objects, never an entire source line.
+    if tail.split_once(")") is Some((arg, _)) &&
+      arg.has_prefix("sizeof(struct ") &&
+      (
+        arg.has_suffix("_2fwire_2eWireError_2eWireError") ||
+        arg.has_suffix("_2floc_2eLocError_2eLocError")
+      ) {
+      continue
+    }
+    sites += 1
   }
+  sites
+}
+
+///|
+async fn check_file(file : String, functions : Array[String]) -> Unit {
+  println("Checking " + file)
   let source = @fs.read_file(file).text()
-  let functions = [
-    "parse__loc__properties", "scan__loc__properties", "seen__once", "pack__marking",
-    "read__kvp", "read__vi64",
-  ]
+  guard source.contains("moonbit_malloc(") else {
+    fail("Unrecognized generated allocator in " + file)
+  }
   let found : Set[String] = Set([])
   let mut unexpected = 0
   for section in source.split("\nstatic ") {
@@ -32,25 +48,16 @@ async fn main {
       if !signature.has_suffix(name + "(") {
         continue
       }
-      guard rest.split_once("\n}") is Some((body, _)) && body.contains("{") else {
-        continue
-      }
-      // Skip forward declarations preceding the native function bodies.
-      if body.contains(");") && !body.contains(") {") {
+      // Forward declarations end with ');' and have no function body.
+      guard rest.split_once("\n) {\n") is Some((_, definition)) &&
+        definition.split_once("\n}") is Some((body, _)) else {
         continue
       }
       if found.contains(name) {
         fail("Ambiguous generated symbol: " + name)
       }
       found.insert(name)
-      let mut sites = 0
-      for line in body.split("\n") {
-        if line.contains("moonbit_malloc(") &&
-          !line.contains("WireError_2eWireError") &&
-          !line.contains("LocError_2eLocError") {
-          sites += 1
-        }
-      }
+      let sites = direct_sites(body)
       println("\{name} direct non-error allocations: \{sites}")
       unexpected += sites
     }
@@ -63,5 +70,32 @@ async fn main {
       fail("Missing generated symbol: " + name)
     }
   }
+}
+
+///|
+async fn main {
+  let root = "_build/native/release/build/websprit/lunacast/"
+  // The server strips configuration extraction as dead code. Always check
+  // the FFI build too, including when inspecting an explicit server C file.
+  let (server, ffi) = match @env.args() {
+    [_] => {
+      @shell.Cmd("moon", [
+        "build", "--target", "native", "--release", "cmd/lunacast", "ffi",
+      ]).run()
+      (root + "cmd/lunacast/lunacast.c", root + "ffi/ffi.c")
+    }
+    [_, server] => {
+      @shell.Cmd("moon", ["build", "--target", "native", "--release", "ffi"]).run()
+      (server, root + "ffi/ffi.c")
+    }
+    [_, server, ffi] => (server, ffi)
+    _ => fail("Usage: check_loc_allocations.mbtx [server.c [ffi.c]]")
+  }
+  let fast_path = [
+    "parse__loc__properties", "scan__loc__properties", "seen__once", "pack__marking",
+    "read__kvp", "read__vi64",
+  ]
+  check_file(server, fast_path)
+  check_file(ffi, fast_path + ["extract__loc__configs"])
   println("LOC_ALLOCATIONS_OK")
 }

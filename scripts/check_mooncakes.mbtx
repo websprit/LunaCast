@@ -1,6 +1,7 @@
 ----
 import {
   "moonbitlang/async/fs",
+  "moonbitlang/core/env",
   "moonbitlang/async/shell",
 }
 ----
@@ -48,10 +49,52 @@ fn publish_file(path : String) -> Bool {
 }
 
 ///|
+/// Source links in the installed README must also work before a new tag exists.
+async fn check_source_links(src : String) -> Unit {
+  let repo = "https://github.com/websprit/LunaCast/"
+  let raw = "https://raw.githubusercontent.com/websprit/LunaCast/"
+  for
+    name in [
+      "README.md", "README.zh-CN.md", "examples/README.md", "examples/README.zh-CN.md",
+    ] {
+    let text = @fs.read_file(src + "/" + name).text()
+    guard text.split_once("moon update") is Some((before, after)) &&
+      !before.contains("scripts/check_package_boundaries.py") &&
+      after.contains("scripts/check_package_boundaries.py") else {
+      fail("Update the registry before the first dependency check in " + name)
+    }
+    for i, chunk in text.split("](") {
+      guard i != 0 && chunk.split_once(")") is Some((url, _)) else { continue }
+      if url == repo + "releases/latest" ||
+        url.has_prefix(repo + "actions/runs/") {
+        continue
+      }
+      if !url.has_prefix(repo) && !url.has_prefix(raw) {
+        continue
+      }
+      let mut resolved = false
+      for prefix in [repo + "blob/main/", repo + "tree/main/", raw + "main/"] {
+        if url.has_prefix(prefix) {
+          let target = url[prefix.length():]
+          let path = match target.split_once("#") {
+            Some((path, _)) => path
+            None => target
+          }
+          resolved = !path.is_empty() &&
+            !path.contains("..") &&
+            @fs.exists(src + "/" + path.to_owned())
+          break
+        }
+      }
+      guard resolved else { fail("Unresolved source link in \{name}: \{url}") }
+    }
+  }
+}
+
+///|
 /// Check the installed README, including local links that work only in a
 /// source checkout. Exercise its two MoonBit snippets as a separate package.
-async fn stage_readme_example(consumer : String) -> Unit {
-  let root = consumer + "/lunacast/"
+async fn stage_readme_example(consumer : String, root : String) -> Unit {
   let sample = consumer + "/readme"
   @fs.mkdir(sample)
   for name in ["README.md", "README.zh-CN.md"] {
@@ -90,15 +133,34 @@ async fn stage_readme_example(consumer : String) -> Unit {
 // dependency graph must resolve without the source checkout's MoonQUIC.
 
 ///|
-async fn check_consumer(tmp : String, zip : String) -> Unit {
+async fn check_consumer(tmp : String, zip : String?) -> Unit {
   let consumer = "\{tmp}/consumer"
   // Use the exact example exported from the index, away from the parent workspace.
   @shell.Cmd("mv", ["\{tmp}/source/examples/consumer", consumer]).run()
-  @shell.Cmd("unzip", ["-q", zip, "-d", "\{consumer}/lunacast"]).run()
-  stage_readme_example(consumer)
-  let workspace =
-    #|members = [".", "./lunacast"]
-  @fs.write_file("\{consumer}/moon.work", workspace)
+  if zip is Some(archive) {
+    @shell.Cmd("unzip", ["-q", archive, "-d", "\{consumer}/lunacast"]).run()
+    let workspace =
+      #|members = [".", "./lunacast"]
+    @fs.write_file("\{consumer}/moon.work", workspace)
+  } else {
+    // No local workspace override. Test exactly what an external user gets.
+    @shell.Cmd("moon", ["update"], cwd=consumer).run()
+    @shell.Cmd(
+      "moon",
+      ["check", "--target", "native", "--deny-warn"],
+      cwd=consumer,
+    ).run()
+  }
+  let library = if zip is Some(_) {
+    consumer + "/lunacast"
+  } else {
+    consumer + "/.mooncakes/websprit/lunacast"
+  }
+  guard @fs.read_file(library + "/moon.mod").binary() ==
+    @fs.read_file(tmp + "/source/moon.mod").binary() else {
+    fail("Installed LunaCast manifest differs from the staged module")
+  }
+  stage_readme_example(consumer, library + "/")
   @shell.Cmd(
     "moon",
     ["test", "--deny-warn", "--target", "wasm-gc", "core", "readme"],
@@ -125,10 +187,20 @@ async fn main {
   defer @fs.rmdir(tmp, recursive=true)
   let src = "\{tmp}/source"
   export_sources(".", src)
+  check_source_links(src)
   guard @fs.exists("vendor/moonquic/moon.mod") else {
     fail("Run git submodule update --init --recursive first")
   }
   export_sources("vendor/moonquic", "\{src}/vendor/moonquic")
+  let args = @env.args()
+  if args.length() == 2 && args[1] == "--published" {
+    check_consumer(tmp, None)
+    println(
+      "Verified the published LunaCast module without a workspace override",
+    )
+    return
+  }
+  guard args.length() == 1 else { fail("Expected no arguments or --published") }
   // Simulate local notes, a private guide and generated artifacts.
   @fs.mkdir("\{src}/docs/local-only", recursive=true)
   @fs.mkdir("\{src}/scripts/_build", recursive=true)
@@ -169,5 +241,5 @@ async fn main {
     fail("Missing ZIP entries: \{expected.to_array().join(", ")}")
   }
   println("Verified \{count} tracked files in \{archive}")
-  check_consumer(tmp, zip)
+  check_consumer(tmp, Some(zip))
 }

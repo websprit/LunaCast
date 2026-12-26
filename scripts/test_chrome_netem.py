@@ -13,8 +13,30 @@ from unittest.mock import patch
 from bench_chrome_k8s import NETEM_PROFILES, main as bench_main, parse_args
 from e2e_chrome_meeting import (
     KEY_BUDGET_COUNTERS, KEY_FEC_COUNTERS, capture_group_trace, netem_measurements, report_netem_call, report_netem_handshake,
-    isolated_repair, verify_key_recovery, verify_netem_call, verify_netem_handshakes, verify_sliding, write_netem_frame_trace,
+    isolated_repair, verify_key_recovery, verify_netem_call, verify_netem_handshakes, verify_sliding,
+    wait_camera_layer, write_netem_frame_trace,
 )
+
+
+class SimulcastTests(unittest.TestCase):
+    def test_resubscription_wrong_layer_and_decoder_stalls_cannot_pass(self):
+        high = dict(size="1920x1080", key=True, draws=4)
+        low = dict(size="640x360", key=True, draws=75)
+        request = dict(stream="20", alias="2")
+        probe = dict(requests=[request], aliases=["2"], layers=[high, low, high],
+                     decoderErrors=[], maxGapMs=51)
+        with patch("e2e_chrome_meeting.eval_await", return_value=probe):
+            self.assertEqual(wait_camera_layer(None, "bob", 3), probe)
+        for change in (
+            dict(requests=[request, dict(stream="24", alias="2")]),
+            dict(aliases=["3"]), dict(aliases=["2", "3"]),
+            dict(layers=[high, high, high]), dict(layers=[high, dict(low, key=False), high]),
+            dict(layers=[high, dict(low, draws=1), high]), dict(layers=[high, low, dict(high, key=False)]),
+            dict(decoderErrors=["decode failed"]), dict(maxGapMs=1500),
+        ):
+            with self.subTest(change), patch("e2e_chrome_meeting.eval_await", return_value=dict(probe, **change)):
+                with self.assertRaisesRegex(RuntimeError, "one subscription"):
+                    wait_camera_layer(None, "bob", 3)
 
 
 class KeyRecoveryTests(unittest.TestCase):

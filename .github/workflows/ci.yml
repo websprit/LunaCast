@@ -88,6 +88,7 @@ jobs:
           node --test scripts/test_meeting_security.mjs
           moon build --target native --release cmd/lunacast
           python3 scripts/test_meeting_issuer.py -v
+          python3 scripts/test_demo_startup.py
           node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs scripts/test_camera_adapt.mjs scripts/test_camera_fec.mjs scripts/test_chrome_quality.mjs
           node --test scripts/test_camera_repair.mjs scripts/test_camera_budget.mjs scripts/test_key_shards.mjs scripts/test_key_fec.mjs scripts/test_key_delivery.mjs scripts/test_sliding_fec.mjs
           node --test scripts/test_camera_open.mjs scripts/test_camera_rate_guard.mjs
