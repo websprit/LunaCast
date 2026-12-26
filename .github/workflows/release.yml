@@ -186,6 +186,12 @@ jobs:
             for stage in "${media[@]}"; do
               grep -Eq "^$stage .*exact=true .*passed=true$" *-upstream/"$round"/"$stage"/result.status
             done
+            for stage in owners multi-owners multi-local-owners; do
+              owner=6
+              if [[ "$stage" == multi-local-owners ]]; then owner=3; fi
+              grep -Fxq "owner=$owner others_requested=true" *-upstream/"$round"/"$stage"/owner.status
+              grep -Fxq "$stage publishers=6 requested=6 senders=1 sub=0 exact=true clean=true passed=true" *-upstream/"$round"/"$stage"/result.status
+            done
             for stage in recovery multi-recovery; do
               grep -Fxq 'injected=SIGKILL exit=-9 retained=true' *-upstream/"$round"/"$stage"/prior.status
               grep -Eq '^objects=[1-9][0-9]* group_end=[0-9]+ retired=true$' *-upstream/"$round"/"$stage"/handoff.status

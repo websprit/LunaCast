@@ -279,6 +279,8 @@ async fn check_cluster(server : String, cli : String, tmp : String) -> Unit {
     )
     defer srv.cancel()
     let addr = endpoint(log)
+    // Use the admin socket actually bound by worker 0, including port 0.
+    wait_cli_counts(log)
     check_cluster_fetch(tmp, cli, addr)
     check_open_capture(tmp, cli, addr, viewers=4)
     let common = [
@@ -344,10 +346,17 @@ async fn wait_cli_counts(
   tracks~ : Int32 = 0,
 ) -> Unit {
   let mut admin = ""
-  for field in @fs.read_file(relay_log).text().split(" ") {
-    if field.has_prefix("admin=127.0.0.1:") {
-      admin = field[6:].to_owned()
+  // The supervisor and the workers can write their ready lines in either order.
+  for _ in 0..<50 {
+    for field in @fs.read_file(relay_log).text().split(" ") {
+      if field.has_prefix("admin=127.0.0.1:") {
+        admin = field[6:].to_owned()
+      }
     }
+    if !admin.is_empty() {
+      break
+    }
+    @async.sleep(20)
   }
   guard !admin.is_empty() else { fail("Missing local admin listener") }
   for _ in 0..<30 {

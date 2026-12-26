@@ -253,6 +253,22 @@ fn metrics_ok(
 
 ///|
 fn self_test() -> Unit raise {
+  let request = "[moq-pub/1] Incoming subscribe for 'interop--video' (ID 1)"
+  let cancelled = "Got RESET_STREAM for unknown STREAM 1: 1 (Cancelled)"
+  let ready = [request, request, "", request, request, request]
+  guard other_publishers_requested(ready, 3, "video") &&
+    !other_publishers_requested(ready, 6, "video") &&
+    !other_publishers_requested(ready, 3, "absent") &&
+    !other_publishers_requested(
+      [request, request, cancelled, request, request, ""],
+      6,
+      "video",
+    ) &&
+    !other_publishers_requested([request, request], 1, "video") else {
+    fail(
+      "Cannot release the matching publisher before the other requests arrive",
+    )
+  }
   let common = "group=0, id=1, payload=2 bytes, properties=0, delivery=OBJECT_DATAGRAM, status=NORMAL_OBJECT, eos=0\n"
   let sent = "  -- 2026-01-01 01:02:03\nSent object: x, " + common
   let rx = "Incoming object: x, " + common + "  -- 03\n"
@@ -323,6 +339,26 @@ fn self_test() -> Unit raise {
     fail("Metric verification failed")
   }
   println("IMQUIC_MEDIA_CHECK_OK")
+}
+
+///|
+/// An early winner can cancel a competing QUIC stream before the other
+/// endpoint parses SUBSCRIBE. A reset is not evidence of a received request.
+fn other_publishers_requested(
+  logs : Array[String],
+  owner : Int32,
+  track : String,
+) -> Bool {
+  if owner < 1 || owner > logs.length() {
+    return false
+  }
+  for i, body in logs {
+    if body.contains("Incoming subscribe for 'interop--" + track + "'") !=
+      (i + 1 != owner) {
+      return false
+    }
+  }
+  true
 }
 
 ///|
@@ -444,7 +480,47 @@ async fn check_rendezvous(
       Some(p) => p
       None => {
         @async.sleep(250)
-        subscribe()
+        if count == 1 {
+          subscribe()
+        } else {
+          // Delay only the matching publisher in this fan-out fixture. It
+          // has already announced. Resume as soon as the other five have
+          // observed the request, with the normal subscriber deadline.
+          let winner = pubs[owner - 1]
+          let pid = winner.pid.to_string()
+          guard winner.try_wait() is None &&
+            @process.run("kill", ["-STOP", pid]) == 0 else {
+            fail("Failed to pause the matching publisher")
+          }
+          defer @async.protect_from_cancel(() => {
+            if winner.try_wait() is None &&
+              @process.run("kill", ["-CONT", pid]) != 0 {
+              fail("Failed to resume the matching publisher")
+            }
+          })
+          let pending = subscribe()
+          let observed = @async.with_timeout_opt(1500, () => {
+            while pending.try_wait() is None && winner.try_wait() is None {
+              let logs = []
+              for i in 1..<=count {
+                logs.push(@fs.read_file(dir + "/pub-\{i}.out").text())
+              }
+              if other_publishers_requested(logs, owner, target) {
+                return true
+              }
+              @async.sleep(10)
+            }
+            false
+          }).unwrap_or(false)
+          @fs.write_file(
+            dir + "/owner.status",
+            "owner=\{owner} others_requested=\{observed}\n",
+          )
+          guard observed else {
+            fail("Competing publisher requests incomplete")
+          }
+          pending
+        }
       }
     }
     let code = @async.with_timeout_opt(7000, () => viewer.wait()).unwrap_or(124)

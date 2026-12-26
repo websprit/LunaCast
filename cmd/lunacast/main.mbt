@@ -115,8 +115,12 @@ async fn main {
                 Some(a) => a.to_string()
                 None => "off"
               }
+              let admin_s = match info.admin_addr {
+                Some(a) => a.to_string()
+                None => "off"
+              }
               ready(
-                "LUNACAST_WORKER_READY node=\{info.node_id} slot=\{info.worker_slot} quic=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()}",
+                "LUNACAST_WORKER_READY node=\{info.node_id} slot=\{info.worker_slot} quic=\{info.quic_addr} loop=\{info.loop_addr} mesh=\{mesh_s} admin=\{admin_s} quic_engine=\{cfg.quic_engine().name()} quic_cc=\{cfg.quic_cc_name()}",
               )
             })
           }

@@ -4,8 +4,8 @@ import {
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
   "moonbitlang/async/shell",
-  "moonbitlang/async/socket",
   "moonbitlang/core/env",
+  "moonbitlang/core/string",
 }
 ----
 
@@ -145,6 +145,7 @@ async fn complete(dir : String, continuous : Bool) -> Bool {
   for transport in ["raw", "wt"] {
     for name in (if continuous { ["continuous"] } else { cases }) {
       let base = dir + "/" + transport + "-" + name
+      let expected = if continuous { cases } else { [name] }
       for ext in [".tap", ".status", ".stderr"] {
         if !@fs.exists(base + ext) {
           return false
@@ -152,14 +153,7 @@ async fn complete(dir : String, continuous : Bool) -> Bool {
       }
       if @fs.read_file(base + ".status").text() !=
         "\{base} exit=0 tap_ok=true verdict=0\n" ||
-        !verified_tap(
-          @fs.read_file(base + ".tap").text(),
-          if continuous {
-            cases
-          } else {
-            [name]
-          },
-        ) ||
+        !verified_tap(@fs.read_file(base + ".tap").text(), expected) ||
         verdict(0, true, @fs.read_file(base + ".stderr").text()) != 0 {
         return false
       }
@@ -416,13 +410,35 @@ async fn provenance(
 }
 
 ///|
-async fn endpoint_ports() -> (String, String) {
-  let addr = @socket.Addr::parse("127.0.0.1:0")
-  let quic = @socket.UdpServer(addr)
-  defer quic.close()
-  let admin = @socket.TcpServer(addr)
-  defer admin.close()
-  (quic.addr.port().to_string(), admin.addr.port().to_string())
+/// Read the actual bindings. Closing two temporary sockets before spawn
+/// allowed a worker's ephemeral listener to claim the intended admin port.
+fn endpoint_ports(log : String) -> (String, String)? {
+  let mut udp = None
+  let mut http = None
+  for line in log.split("\n") {
+    let root = line.has_prefix("LUNACAST_READY ")
+    if !root &&
+      !(line.has_prefix("LUNACAST_WORKER_READY ") && line.contains(" slot=0 ")) {
+      continue
+    }
+    for field in line.split(" ") {
+      guard field.split_once("=127.0.0.1:") is Some((key, raw)) else {
+        continue
+      }
+      let n = @string.parse_int(raw) catch { _ => continue }
+      guard n > 0 && n <= 65535 && raw == n.to_string() else { continue }
+      if root && key == "listen" {
+        udp = Some(raw.to_owned())
+      }
+      if key == "admin" {
+        http = Some(raw.to_owned())
+      }
+    }
+  }
+  match (udp, http) {
+    (Some(port), Some(admin)) => Some((port, admin))
+    _ => None
+  }
 }
 
 ///|
@@ -460,6 +476,21 @@ async fn control(
     }
   }
   failed
+}
+
+///|
+async fn read_metrics(admin : String) -> String {
+  let url = admin + "/metrics"
+  read_command("curl", ["-fsS", "--noproxy", "*", "--max-time", "3", url])
+}
+
+///|
+fn has_metric(text : String, name : String, value : Int32) -> Bool {
+  text
+  .split("\n")
+  .any(line => {
+    line.has_prefix("lunacast_" + name + "{") && line.has_suffix("} \{value}")
+  })
 }
 
 ///|
@@ -504,20 +535,9 @@ async fn lose_publisher(
   }
   let exit = prior.wait()
   @async.sleep(500)
-  let metrics = read_command("curl", [
-    "-fsS",
-    "--noproxy",
-    "*",
-    "--max-time",
-    "3",
-    admin + "/metrics",
-  ])
+  let metrics = read_metrics(admin)
   @fs.write_file(dir + "/before.metrics", metrics + "\n")
-  let retained = metrics
-    .split("\n")
-    .any(line => {
-      line.has_prefix("lunacast_active_peers{") && line.has_suffix("} 1")
-    })
+  let retained = has_metric(metrics, "active_peers", 1)
   @fs.write_file(
     dir + "/prior.status",
     "injected=SIGKILL exit=\{exit} retained=\{retained}\n",
@@ -537,61 +557,51 @@ async fn run_stage(
   cpu : String,
 ) -> Bool {
   let multi = stage == "multi" || stage.has_prefix("multi-")
-  let remote = @env.get_env_var(
-    if multi {
-      "IMQUIC_MULTI_HOST"
-    } else {
-      "IMQUIC_SINGLE_HOST"
-    },
-  )
+  let key = if multi { "IMQUIC_MULTI_HOST" } else { "IMQUIC_SINGLE_HOST" }
+  let remote = @env.get_env_var(key)
   @async.with_task_group(group => {
     let (host, port, admin, server) = if remote is Some(host) {
       (host, "4433", "-", None)
     } else {
-      let (port, http) = endpoint_ports()
-      let admin = "http://127.0.0.1:" + http
+      let (workers, cache) = if multi { (4, 65) } else { (1, 0) }
       let relay = @process.spawn(
         group,
         server_bin,
         [
           "--role=standalone",
-          if multi {
-            "--workers=4"
-          } else {
-            "--workers=1"
-          },
+          "--workers=\{workers}",
           "--dispatch=pure",
           "--allow-unauthenticated=true",
-          if multi {
-            "--node-cache-mib=65"
-          } else {
-            "--node-cache-mib=0"
-          },
-          "--listen=127.0.0.1:" + port,
-          "--admin-http=127.0.0.1:" + http,
+          "--node-cache-mib=\{cache}",
+          "--listen=127.0.0.1:0",
+          "--admin-http=127.0.0.1:0",
         ],
         stdout=@process.redirect_to_file(dir + "/relay.out"),
         stderr=@process.redirect_to_file(dir + "/relay.err"),
         cancel_handler=@process.graceful_cancel(timeout=3000),
       )
-      let mut healthy = false
+      let mut available = None
       for _ in 0..<150 {
         @async.sleep(40)
         if relay.try_wait() is Some(_) {
           break
         }
-        if @fs.read_file(dir + "/relay.out").text().contains("LUNACAST_READY") &&
-          @process.run(
+        guard endpoint_ports(@fs.read_file(dir + "/relay.out").text())
+          is Some((port, http)) else {
+          continue
+        }
+        let admin = "http://127.0.0.1:" + http
+        if @process.run(
             "curl",
             ["-fs", "--noproxy", "*", "--max-time", "2", admin + "/healthz"],
             stdout=@process.redirect_to_file(dir + "/health"),
           ) ==
           0 {
-          healthy = true
+          available = Some((port, admin))
           break
         }
       }
-      if !healthy {
+      guard available is Some((port, admin)) else {
         relay.cancel()
         fail("No ready relay for " + stage)
       }
@@ -626,28 +636,11 @@ async fn run_stage(
         let code = control(controller, host, port, dir, true, cpu, transports=[
           "wt",
         ])
-        let after = read_command("curl", [
-          "-fsS",
-          "--noproxy",
-          "*",
-          "--max-time",
-          "3",
-          admin + "/metrics",
-        ])
+        let after = read_metrics(admin)
         @fs.write_file(dir + "/after.metrics", after + "\n")
         code == 0 &&
-        after
-        .split("\n")
-        .any(line => {
-          line.has_prefix("lunacast_subscribe_setup_duration_ms_count{") &&
-          line.has_suffix("} 1")
-        }) &&
-        after
-        .split("\n")
-        .any(line => {
-          line.has_prefix("lunacast_objects_in_total{") &&
-          line.has_suffix("} 0")
-        }) &&
+        has_metric(after, "subscribe_setup_duration_ms_count", 1) &&
+        has_metric(after, "objects_in_total", 0) &&
         deliver()
       }
       _ => deliver()
@@ -718,37 +711,25 @@ async fn comparison_controller(
   let source = work + "/moq-interop-test.c"
   let prefix = work + "/imquic-moq-"
   let exe = prefix + "interop-test"
-  @shell.Cmd("patch", [
-    "-s",
-    "-f",
-    "--fuzz=0",
-    "-o",
-    source,
-    examples + "/moq-interop-test.c",
-    "docs/interop/imquic-134ccba-endpoint-lifecycle.patch",
-  ]).run()
+  let change = "docs/interop/imquic-134ccba-endpoint-lifecycle.patch"
+  let original = examples + "/moq-interop-test.c"
+  @shell.Cmd("patch", ["-s", "-f", "--fuzz=0", "-o", source, original, change]).run()
   let blob = read_command("git", ["hash-object", source])
   guard runner_kind(blob) == "lifecycle-patch" else {
     fail("Unexpected comparison source")
   }
+  let objects = examples + "/imquic_moq_interop_test"
+  let example_headers = "-I" + examples
+  let libdir = "-L\{examples}/../src/.libs"
+  let options = objects + "-moq-interop-test-options.o"
+  let utils = objects + "-moq-utils.o"
+  let headers = "-I\{examples}/../src"
   let args = [
-    "-Wall",
-    "-g",
-    "-O2",
-    "-I" + examples + "/../src",
-    "-I" + examples,
-    "-o",
-    exe,
-    source,
-    examples + "/imquic_moq_interop_test-moq-interop-test-options.o",
-    examples + "/imquic_moq_interop_test-moq-utils.o",
-    "-L" + examples + "/../src/.libs",
-    "-limquic",
+    "-Wall", "-g", "-O2", headers, example_headers, "-o", exe, source, options, utils,
+    libdir, "-limquic",
   ]
-  for
-    flag in read_command("pkg-config", ["--cflags", "--libs", "glib-2.0"]).split(
-      " ",
-    ) {
+  let flags = read_command("pkg-config", ["--cflags", "--libs", "glib-2.0"])
+  for flag in flags.split(" ") {
     if !flag.is_empty() {
       args.push(flag.to_owned())
     }
@@ -901,6 +882,20 @@ async fn main {
     return
   }
   if args is [_, "--self-test"] {
+    let ready = "LUNACAST_READY mode=multiprocess listen=127.0.0.1:4567 "
+    let worker = "LUNACAST_WORKER_READY node=1 slot=0 admin=127.0.0.1:9876"
+    let bound = Some(("4567", "9876"))
+    guard endpoint_ports(ready + "admin=127.0.0.1:9876") == bound &&
+      endpoint_ports(ready + "\n" + worker) == bound &&
+      endpoint_ports(worker + "\n" + ready) == bound &&
+      endpoint_ports(ready + "\n" + worker.replace(old="slot=0", new="slot=1"))
+      is None &&
+      endpoint_ports(ready + "admin=127.0.0.1:0") is None &&
+      endpoint_ports(ready + "admin=127.0.0.1:65536") is None &&
+      endpoint_ports(ready + "admin=10.0.0.1:90") is None &&
+      endpoint_ports(worker) is None else {
+      fail("Invalid relay endpoint discovery")
+    }
     let one = ["setup-only"]
     let ok = "1..1\nok 1 - setup-only\n"
     guard valid_tap(ok, one) else { fail("valid result rejected") }
