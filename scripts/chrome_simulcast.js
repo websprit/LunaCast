@@ -8,6 +8,7 @@
   const Decoder = window.VideoDecoder;
   const stats = {requests: [], aliases: [], layers: [], decoderErrors: [], maxGapMs: 0};
   const keyframes = new Set();
+  const decoded = new WeakMap();
   let lastPaint;
   let restoreSession;
   const camera = track => track?.namespace.at(-1) === "alice" && track.name.startsWith("video-");
@@ -19,6 +20,10 @@
       if (ev.type === "SubscribeAccepted" && camera(this.streamIdToTrack.get(ev.streamId))) {
         stats.requests.push({stream: String(ev.streamId), alias: String(ev.trackAlias)});
       }
+      // Both the Wasm demuxer and the fast path emit MediaFrame events.
+      if (ev.type === "MediaFrame" && camera(ev.track) && ev.isKeyframe && ev.objectId === 0n) {
+        keyframes.add(Number(ev.timestampUs));
+      }
       return onEvent.call(this, ev);
     };
     client.scheduleLocMeta = function(frame) {
@@ -26,7 +31,6 @@
       if (camera(meta?.track)) {
         const alias = String(frame.trackAlias);
         if (!stats.aliases.includes(alias)) stats.aliases.push(alias);
-        if (meta.isKeyframe && frame.objectId === 0n) keyframes.add(Number(meta.timestampUs));
       }
       return meta;
     };
@@ -38,15 +42,32 @@
   };
   window.VideoDecoder = class extends Decoder {
     constructor(init) {
-      super({...init, error(e) {
+      // The player can decode a late IDR for reference without painting it.
+      // Associate input and output within this decoder, before the player
+      // discards hidden frames. A screen decoder can reuse the same PTS.
+      const pending = new Map();
+      let layer;
+      super({...init, output(frame) {
+        const size = frame.displayWidth + "x" + frame.displayHeight;
+        if (layer?.size !== size) {
+          const key = pending.get(frame.timestamp) === "key" && keyframes.has(frame.timestamp);
+          layer = {size, key, draws: 0};
+        }
+        pending.delete(frame.timestamp);
+        decoded.set(frame, layer);
+        init.output(frame);
+      }, error(e) {
         stats.decoderErrors.push(e.message);
         init.error(e);
       }});
+      this.pending = pending;
     }
     decode(chunk) {
+      this.pending.set(chunk.timestamp, chunk.type);
       try {
         super.decode(chunk);
       } catch (e) {
+        this.pending.delete(chunk.timestamp);
         stats.decoderErrors.push(e.message);
         throw e;
       }
@@ -58,10 +79,10 @@
       const now = performance.now();
       if (lastPaint != null) stats.maxGapMs = Math.max(stats.maxGapMs, now - lastPaint);
       lastPaint = now;
-      const size = frame.displayWidth + "x" + frame.displayHeight;
-      const key = keyframes.delete(frame.timestamp);
-      if (stats.layers.at(-1)?.size !== size) stats.layers.push({size, key, draws: 0});
-      stats.layers.at(-1).draws++;
+      const layer = decoded.get(frame);
+      if (!layer) throw new Error("Painted camera frame has no decoder output");
+      if (stats.layers.at(-1) !== layer) stats.layers.push(layer);
+      layer.draws++;
     }
     return result;
   };

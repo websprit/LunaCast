@@ -3,6 +3,62 @@ import {readFileSync} from "node:fs";
 import test from "node:test";
 import {runInNewContext} from "node:vm";
 
+const probeScript = readFileSync(new URL("./chrome_simulcast.js", import.meta.url), "utf8")
+  .replace('await import("./lunacast_client.js")', "modules");
+
+test("Simulcast checks the decoded IDR even when only a newer delta is painted", async () => {
+  class LunaCastSession {
+    client = {scheduleLocMeta: value => value};
+    async connect() {}
+    onEvent() {}
+  }
+  class VideoFrame {
+    constructor(chunk) { Object.assign(this, chunk); }
+  }
+  class VideoDecoder {
+    constructor({output}) { this.output = output; }
+    decode(chunk) { this.output(new VideoFrame(chunk)); }
+  }
+  class Canvas {
+    canvas = {closest: () => true};
+    drawImage() {}
+  }
+  const window = {VideoDecoder};
+  await runInNewContext(probeScript, {
+    modules: {LunaCastSession}, window, VideoFrame, CanvasRenderingContext2D: Canvas, performance,
+  });
+  const session = new LunaCastSession();
+  await session.connect();
+  const canvas = new Canvas();
+  const frame = (timestamp, type, displayWidth) =>
+    ({timestamp, type, displayWidth, displayHeight: displayWidth * 9 / 16});
+  const decoder = new window.VideoDecoder({
+    output: image => { if (image.timestamp !== 100) canvas.drawImage(image); },
+  });
+  const screen = new window.VideoDecoder({output() {}});
+  const track = {namespace: ["room", "alice"], name: "video-1080p"};
+  const announce = timestamp => session.onEvent({
+    type: "MediaFrame", track, isKeyframe: true, objectId: 0n, timestampUs: BigInt(timestamp),
+  });
+  announce(100);
+  decoder.decode(frame(100, "key", 1920)); // reference-only
+  decoder.decode(frame(101, "delta", 1920));
+  const {layers} = window.simulcastProbe.stats;
+  assert.equal(layers[0].key, true);
+  assert.equal(layers[0].draws, 1);
+  // A screen keyframe with the same PTS and a later camera keyframe cannot
+  // turn a transition that actually started with a delta into a valid one.
+  screen.decode(frame(102, "key", 640));
+  decoder.decode(frame(102, "delta", 640));
+  announce(103);
+  decoder.decode(frame(103, "key", 640));
+  assert.equal(layers.length, 2);
+  assert.equal(layers[1].key, false);
+  assert.equal(layers[1].draws, 2);
+  window.simulcastProbe.restore();
+  assert.equal(window.VideoDecoder, VideoDecoder);
+});
+
 // Two isolated page globals and a synchronous, in-memory channel. Only
 // replace the two page module imports, never the sampling or metrics code.
 const install = readFileSync(new URL("./chrome_quality.js", import.meta.url), "utf8")
