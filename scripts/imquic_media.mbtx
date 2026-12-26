@@ -253,6 +253,14 @@ fn metrics_ok(
 
 ///|
 fn self_test() -> Unit raise {
+  let final_log = "Shutting down client\nBye!\n"
+  guard clean_exit(final_log, "") &&
+    !clean_exit(final_log + "Stream 1 has been reset by the peer\n", "") &&
+    !clean_exit("Stopping publisher, please wait...\n", "") &&
+    !clean_exit(final_log, "GLib-CRITICAL: g_hash_table_lookup") &&
+    !clean_exit("GLib-ERROR\n" + final_log, "") else {
+    fail("Incomplete or late endpoint callbacks must fail the run")
+  }
   let request = "[moq-pub/1] Incoming subscribe for 'interop--video' (ID 1)"
   let cancelled = "Got RESET_STREAM for unknown STREAM 1: 1 (Cancelled)"
   let ready = [request, request, "", request, request, request]
@@ -544,11 +552,9 @@ async fn check_rendezvous(
       }
       let path = dir + "/pub-" + (i + 1).to_string()
       let log = @fs.read_file(path + ".out").text()
-      let diagnostic = log + @fs.read_file(path + ".err").text()
+      let diagnostic = @fs.read_file(path + ".err").text()
       @fs.write_file(path + ".status", "exit=\{exit}\n")
-      if exit != 0 ||
-        diagnostic.contains("GLib-CRITICAL") ||
-        diagnostic.contains("GLib-ERROR") {
+      if exit != 0 || !clean_exit(log, diagnostic) {
         clean = false
       }
       if log.contains("Incoming subscribe for 'interop--" + target + "'") {
@@ -580,6 +586,37 @@ async fn check_rendezvous(
     println(result)
     @fs.write_file(dir + "/result.status", result + "\n")
     passed
+  })
+}
+
+///|
+async fn finish_client(child : @process.Process) -> Int32 {
+  if child.try_wait() is Some(exit) {
+    return exit
+  }
+  let signal = @process.run("kill", ["-TERM", child.pid.to_string()])
+  if signal != 0 && child.try_wait() is None {
+    return 125
+  }
+  @async.with_timeout_opt(5000, () => child.wait()).unwrap_or(124)
+}
+
+///|
+/// A callback after the endpoint has shut down is a teardown failure
+/// even if all payloads matched and the client returned zero.
+fn clean_exit(output : String, diagnostic : String) -> Bool {
+  finished(output) && glib_ok(output, diagnostic)
+}
+
+///|
+fn finished(output : String) -> Bool {
+  output.trim().has_suffix("\nBye!")
+}
+
+///|
+fn glib_ok(output : String, diagnostic : String) -> Bool {
+  ![output, diagnostic].any(log => {
+    log.contains("GLib-CRITICAL") || log.contains("GLib-ERROR")
   })
 }
 
@@ -687,23 +724,15 @@ async fn main {
       }
     }
     let active = subscriber.try_wait() is None && publisher.try_wait() is None
-    for proc in [subscriber, publisher] {
-      if proc.try_wait() is None {
-        ignore(@process.run("kill", ["-TERM", proc.pid.to_string()]))
-      }
-    }
-    let s = @async.with_timeout_opt(5000, () => subscriber.wait()).unwrap_or(
-      124,
-    )
-    let p = @async.with_timeout_opt(5000, () => publisher.wait()).unwrap_or(124)
+    // Let the publisher finish before a viewer teardown can cancel its
+    // request stream. PUBLISH_DONE may also stop the subscriber by itself.
+    let p = finish_client(publisher)
+    let s = finish_client(subscriber)
     let sent = @fs.read_file(dir + "/pub.out").text()
     let received = @fs.read_file(sub_path).text()
-    let clean = ![
-      sent,
-      received,
-      @fs.read_file(dir + "/pub.err").text(),
-      @fs.read_file(dir + "/sub.err").text(),
-    ].any(body => body.contains("GLib-CRITICAL") || body.contains("GLib-ERROR"))
+    let closed = finished(sent) && finished(received)
+    let clean = glib_ok(sent, @fs.read_file(dir + "/pub.err").text()) &&
+      glib_ok(received, @fs.read_file(dir + "/sub.err").text())
     let (n, equal) = validate(sent, received, mode)
     let accepted = received.contains("Subscription 0 accepted")
     // The clock publisher closes a minute with an empty END_OF_GROUP
@@ -755,6 +784,7 @@ async fn main {
       ) &&
       s == 0 &&
       p == 0 &&
+      closed &&
       clean &&
       equal &&
       (snapshots > 0 || admin == "-")
@@ -763,7 +793,7 @@ async fn main {
     } else {
       snapshots.to_string()
     }
-    let result = "\{mode} active=\{active} pub=\{p} sub=\{s} objects=\{n} exact=\{equal} metrics=\{evidence} glib_ok=\{clean} passed=\{passed}"
+    let result = "\{mode} active=\{active} pub=\{p} sub=\{s} objects=\{n} exact=\{equal} metrics=\{evidence} closed=\{closed} glib_ok=\{clean} passed=\{passed}"
     if recovery {
       @fs.write_file(
         dir + "/handoff.status",

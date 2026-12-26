@@ -178,13 +178,19 @@ jobs:
               grep -Eq '^subscription=(error|ok)$' "$outcome"
               grep -Eq '^publisher_announced=(true|false)$' "$outcome"
             done
-            media=(recovery multi-recovery sg dg wt multi multi-announce multi-wt-pub multi-wt-sub
-                   late multi-late missing multi-missing owners multi-owners multi-local-owners)
+            streams=(recovery multi-recovery sg dg wt multi multi-announce multi-wt-pub multi-wt-sub)
+            media=("${streams[@]}" late multi-late missing multi-missing owners multi-owners multi-local-owners)
             for stage in isolated continuous fresh-raw fresh-wt "${media[@]}"; do
               grep -Fxq "$stage passed=true" *-upstream/"$round"/"$stage.status"
             done
             for stage in "${media[@]}"; do
               grep -Eq "^$stage .*exact=true .*passed=true$" *-upstream/"$round"/"$stage"/result.status
+            done
+            for stage in "${streams[@]}"; do
+              grep -Eq '^.+ closed=true glib_ok=true passed=true$' *-upstream/"$round"/"$stage"/result.status
+              for role in pub sub; do
+                test "$(tail -n 1 *-upstream/"$round"/"$stage"/"$role.out")" = 'Bye!'
+              done
             done
             for stage in owners multi-owners multi-local-owners; do
               owner=6
