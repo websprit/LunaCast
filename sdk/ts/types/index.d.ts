@@ -100,6 +100,20 @@ export declare class WsQmuxTransport {
   close(): void;
 }
 
+export interface PublishTrackOptions {
+  /** Called after allocation and before transport I/O. */
+  onAllocated?: (streamId: bigint) => void;
+}
+
+export interface ConfirmPublicationOptions {
+  /** Delay in milliseconds before each retry of a busy track (MOQT 10). */
+  delays?: readonly number[];
+  /** Per-attempt deadline for the write and response. Expiry closes this session. */
+  timeoutMs?: number;
+  /** Receives the one-based retry number. */
+  onRetry?: (attempt: number) => void;
+}
+
 export declare class LunaCastSession {
   constructor(opts?: LunaCastSessionOptions);
   onEvent: (ev: LunaClientEvent) => void;
@@ -111,7 +125,8 @@ export declare class LunaCastSession {
     wsUrl?: string;
     serverCertHashBytes?: Uint8Array | null;
   }): Promise<{ transport: "ws" | "webtransport"; protocol: string }>;
-  publishTrack(nsParts: string[], trackName: string, trackAlias?: bigint): Promise<bigint>;
+  publishTrack(nsParts: string[], trackName: string, trackAlias?: bigint, opts?: PublishTrackOptions): Promise<bigint>;
+  publishConfirmedTrack(nsParts: string[], trackName: string, trackAlias: bigint, opts?: ConfirmPublicationOptions): Promise<bigint>;
   canSendMedia(isAudio: boolean, isKeyframe: boolean): boolean;
   publishLocFrame(frame: LocFrame & {
     isAudio?: boolean;
@@ -138,7 +153,8 @@ export declare class LunaCastSession {
     records: EventTimelineRecord[] | string;
     gzip?: boolean;
   }): Promise<boolean>;
-  unpublishTrack(streamId: bigint): Promise<boolean>;
+  /** A stalled teardown closes the session and resolves false. Default is 2000 ms. */
+  unpublishTrack(streamId: bigint, opts?: { timeoutMs?: number }): Promise<boolean>;
   unsubscribeTrack(streamId: bigint): Promise<boolean>;
   updatePause(streamId: bigint, paused: boolean, requestKeyframe?: boolean, requestedGroup?: bigint): Promise<boolean>;
   close(opts?: { notify?: boolean; reason?: string }): void;

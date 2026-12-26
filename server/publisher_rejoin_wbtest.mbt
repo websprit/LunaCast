@@ -54,7 +54,7 @@ test "publisher probes require a matching grant, generation and publication inst
     track_ns: { parts: [b"room", b"test", b"alice"], },
     name: b"video-360p",
   }
-  let key = ("test", "alice", "video-360p")
+  let key : RoomTrackKey = { room: "test", uid: "alice", name: "video-360p", }
   rt.local_room_tracks[key] = (pc.peer_id, 101L)
   pc.req_streams.push((8UL, PubTrack(track, 7UL)))
   assert_true(record_grant_in_list(pc.stream_grants, 8UL, grant))
@@ -79,7 +79,7 @@ test "publisher probes require a matching grant, generation and publication inst
   let remote = session_test_worker(b'\x01')
   let ctx = new_mirror_ctx()
   for instance in [100L, 101L] {
-    remote.sibling_room_tracks[(b'\x00', "test", "alice", "video-360p")] = instance
+    remote.sibling_room_tracks[(b'\x00', key)] = instance
     assert_eq(
       remote.check_publish_admission(
         track,

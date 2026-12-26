@@ -1,9 +1,10 @@
 Optional change to the imquic control test at 134ccba28182456d3a2ee999b3b73733da76f2cb.
 https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-interop-test.c
 
-Schedule the first connection on the imquic callback thread and request a
-graceful close before removing the client. Leave the library, protocol messages,
-case selection, deadlines and assertions unchanged. Apply with
+Start clients on the imquic event loop. Detach callbacks there before reading
+the test results, then close connections and release the clients in order.
+The library, protocol messages, case selection, deadlines and assertions stay
+unchanged. Apply with
 git apply --unidiff-zero in a disposable checkout of the specified revision.
 
 MIT License
@@ -29,19 +30,55 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 diff --git a/examples/moq-interop-test.c b/examples/moq-interop-test.c
-index e2af88b985e3d0e7542570b565f0907426fab3f5..70e7b6b1d43c1bf2baa74cdd35e28ed83f8b0331 100644
+index e2af88b985e3d0e7542570b565f0907426fab3f5..f9d44d6ef9408fb1d9767cd0deb6622ee0c74464 100644
 --- a/examples/moq-interop-test.c
 +++ b/examples/moq-interop-test.c
-@@ -95,0 +96,2 @@ static void imquic_moq_interop_client_destroy(imquic_moq_interop_client *mc) {
+@@ -100,0 +101,2 @@ static void imquic_moq_interop_client_destroy(imquic_moq_interop_client *mc) {
 +		if(mc->conn != NULL)
-+			imquic_close_connection(mc->conn, 0, NULL);
-@@ -341,0 +344,5 @@ done:
++			imquic_connection_unref(mc->conn);
+@@ -112 +114 @@ typedef struct imquic_moq_interop_test_context {
+-	volatile int done, success;
++	volatile int done, success, retired, released;
+@@ -340,0 +343,32 @@ done:
++/* Finish all callbacks that can still append to the TAP log before
++ * the main thread inspects it. Both client records stay alive until
++ * their endpoints are shut down on the same loop. */
++static gboolean retire_on_loop(void *arg) {
++	imquic_moq_interop_test_context *test = arg;
++	if(test->publisher)
++		test->publisher->test = NULL;
++	if(test->subscriber)
++		test->subscriber->test = NULL;
++	g_atomic_int_set(&test->retired, 1);
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean release_on_loop(void *arg) {
++	imquic_moq_interop_test_context *test = arg;
++	imquic_moq_interop_test_context_cleanup(test);
++	g_atomic_int_set(&test->released, 1);
++	return G_SOURCE_REMOVE;
++}
++
++static void sync_on_loop(GSourceFunc operation, imquic_moq_interop_test_context *test,
++		volatile int *completed) {
++	if(imquic_schedule_timer(0, operation, test) == NULL)
++		g_error("Failed to schedule endpoint cleanup");
++	gint64 until = g_get_monotonic_time() + 2*G_USEC_PER_SEC;
++	while(!g_atomic_int_get(completed)) {
++		if(g_get_monotonic_time() > until)
++			g_error("Timed out waiting for endpoint cleanup");
++		g_usleep(100);
++	}
++}
++
+@@ -341,0 +376,5 @@ done:
 +static gboolean start_on_loop(void *client) {
 +	imquic_start_endpoint(client);
 +	return G_SOURCE_REMOVE;
 +}
 +
-@@ -369,4 +376,6 @@ static int imquic_moq_interop_perform_test(imquic_moq_interop_test_context *test
+@@ -369,4 +408,6 @@ static int imquic_moq_interop_perform_test(imquic_moq_interop_test_context *test
 -	if(test->subscriber_first || test->publisher == NULL) {
 -		imquic_start_endpoint(test->subscriber->client);
 -	} else {
@@ -52,3 +89,38 @@ index e2af88b985e3d0e7542570b565f0907426fab3f5..70e7b6b1d43c1bf2baa74cdd35e28ed8
 +		imquic_moq_interop_test_context_cleanup(test);
 +		g_print("Bail out! Failed to schedule first connection\n");
 +		return -1;
+@@ -393,0 +435 @@ static int imquic_moq_interop_perform_test(imquic_moq_interop_test_context *test
++	sync_on_loop(retire_on_loop, test, &test->retired);
+@@ -440,2 +482,6 @@ static int imquic_moq_interop_perform_test(imquic_moq_interop_test_context *test
+-	/* Cleanup */
+-	imquic_moq_interop_test_context_cleanup(test);
++	/* Connection close waits for network events, so request it off-loop. */
++	if(test->publisher && test->publisher->conn)
++		imquic_close_connection(test->publisher->conn, 0, NULL);
++	if(test->subscriber && test->subscriber->conn)
++		imquic_close_connection(test->subscriber->conn, 0, NULL);
++	sync_on_loop(release_on_loop, test, &test->released);
+@@ -483 +529 @@ static void imquic_moq_interop_new_connection(imquic_connection *conn, void *use
+-	if(client != NULL) {
++	if(client != NULL && client->test != NULL) {
+@@ -496,0 +543,2 @@ static void imquic_moq_interop_ready(imquic_connection *conn) {
++	if(client == NULL || client->test == NULL)
++		return;
+@@ -601,0 +650,2 @@ static void imquic_moq_interop_publish_namespace_accepted(imquic_connection *con
++	if(client == NULL || client->test == NULL)
++		return;
+@@ -634,0 +685,2 @@ static void imquic_moq_interop_publish_namespace_error(imquic_connection *conn,
++	if(client == NULL || client->test == NULL)
++		return;
+@@ -654,0 +707,2 @@ static void imquic_moq_interop_incoming_subscribe(imquic_connection *conn, uint6
++	if(client == NULL || client->test == NULL)
++		return;
+@@ -671,0 +726,2 @@ static void imquic_moq_interop_subscribe_accepted(imquic_connection *conn, uint6
++	if(client == NULL || client->test == NULL)
++		return;
+@@ -696,0 +753,2 @@ static void imquic_moq_interop_subscribe_error(imquic_connection *conn, uint64_t
++	if(client == NULL || client->test == NULL)
++		return;
+@@ -729 +787 @@ static void imquic_moq_interop_connection_gone(imquic_connection *conn, uint64_t
+-	if(client != NULL) {
++	if(client != NULL && client->test != NULL) {

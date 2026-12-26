@@ -1,7 +1,7 @@
 ///|
 /// Phase 5 Multi-Process & Full-Stack Network Load / Failover Bot (`bench/lunacast_bench`):
 /// Modes:
-/// 1. `e2e-4w <server_addr> <cert_seed_hex> <victim_pid_or_0>`:
+/// 1. `e2e-4w <server_addr> <cert_seed_hex> [LUNACAST_4W_ACK environment variable]`:
 ///    Connects 1 publisher + 8 subscribers across a live 4-worker `lunacast` OS process cluster,
 ///    streams LOC video objects, migrates client UDP source ports mid-flight, optionally verifies
 ///    0 drops while external harness sends `SIGKILL` to a sibling worker PID, and reports latency!
@@ -102,14 +102,33 @@ async fn run_e2e_4w(server_ep : String, cert_der : Bytes) -> Unit {
     // At Group 10, signal external harness to SIGKILL a sibling worker MID-STREAM!
     if g == 10UL {
       @stdio.stdout.write("BENCH_4W_MIDFLIGHT\n")
-      @async.sleep(150)
+      // The harness atomically acknowledges the verified exit of slot 3.
+      // Manual runs without an injector retain the normal pacing pause.
+      if @env.get_env_var("LUNACAST_4W_ACK") is Some(path) {
+        for _ in 0..<500 {
+          if @fs.exists(path) {
+            break
+          }
+          @async.sleep(10)
+        }
+        guard @fs.exists(path) else {
+          fail("Missing mid-flight worker exit acknowledgement")
+        }
+        @stdio.stdout.write(@fs.read_file(path).text())
+      } else {
+        @async.sleep(150)
+      }
     }
     // At Group 10 & Group 20, migrate publisher & all subscribers onto fresh OS UDP ports!
     if g == 10UL || g == 20UL {
-      ignore(pub_cli.migrate_udp_socket())
+      guard pub_cli.migrate_udp_socket() > 0 else {
+        fail("Publisher UDP migration failed")
+      }
       migrations += 1
       for sc in subs {
-        ignore(sc.migrate_udp_socket())
+        guard sc.migrate_udp_socket() > 0 else {
+          fail("Subscriber UDP migration failed")
+        }
         migrations += 1
       }
     }

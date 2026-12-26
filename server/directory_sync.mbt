@@ -290,6 +290,9 @@ async fn WorkerRuntime::run_directory_sync_loop(
         (last_owner_ms == 0UL || now_ms - last_owner_ms >= 3000UL) {
         last_owner_ms = now_ms
         self.send_owner_snapshot()
+        for ids in self.snapshot_live_room_ids() {
+          self.broadcast_to_siblings(@cascade.loop_op_room_sync, ids[:])
+        }
       }
       let sync_now_us = ctx.clock.now_us()
       let mut wake = false

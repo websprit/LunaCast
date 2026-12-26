@@ -71,6 +71,8 @@ Check `lunacast_cache_bytes_used` and `lunacast_cache_cap_bytes` by `worker_slot
 
 Run `./scripts/bench_phase5_cluster.sh` with the default 100 subscribers. The script measures the server's idle RSS after readiness and its active RSS after a publisher delivers an object to all subscribers. It divides the difference by 100, including the publisher and shared costs in the numerator. CI requires every delivery and a result below 64 KiB per subscriber. The measurement varies with the workload and the operating system.
 
+The workload must be alive when `RSS_CLIENTS_READY` appears and through the active sample. An absent marker, early exit, negative delta or partial delivery fails the check. The fault run has separate thresholds. It waits for group 10, checks the role and slot of the target process, verifies that SIGKILL succeeded and confirms exit before resuming delivery. It requires 6 of 8 subscribers, 180 objects and 18 port migrations at minimum.
+
 Subscription-only connections defer the receive alias table until a low publisher alias is accepted. The protocol session allocates its inbound media table on the first live stream, its discard history on the first discard and its request ID bitmap on the first gap. A two-way conference can use all four structures.
 
 ### Other project benchmarks

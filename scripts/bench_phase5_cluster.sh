@@ -8,6 +8,8 @@ if ! [[ "$CONNS" =~ ^[1-9][0-9]*$ ]]; then
   echo "CONNS must be a positive subscriber count" >&2
   exit 2
 fi
+moon run --deny-warn scripts/check_cluster_benchmark.mbtx -- --self-test
+
 echo "=== LunaCast Phase 5 Multi-Process Cluster & Full-Stack RSS Verification ==="
 echo "Host: $(uname -s) $(uname -r) $(uname -m)"
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -111,51 +113,73 @@ echo "Cluster Supervisor PID=${SERVER_PID}, Child Worker PIDs=${CHILD_PIDS}"
 
 # Security regression assertion: child worker argv MUST NOT expose cluster secret or cert seed!
 for cpid in $CHILD_PIDS; do
-  if ps -o args= -p "$cpid" | grep -q "$SECRET"; then
-    echo "FAIL: cluster secret leaked into child worker argv (PID=$cpid)!" >&2
+  child_args="$(ps -ww -o args= -p "$cpid")"
+  if [[ "$child_args" == *"$SECRET"* || "$child_args" == *"$SEED"* ]]; then
+    echo "FAIL: secret or seed leaked into child worker argv (PID=$cpid)!" >&2
     exit 1
   fi
 done
 echo "Security check OK: zero secrets exposed in worker process argv."
 
+client_running() {
+  kill -0 "$CLI_PID" 2>/dev/null &&
+    ps -o stat= -p "$CLI_PID" | awk 'NF && $1 !~ /^Z/ { alive=1 } END { exit !alive }'
+}
+
+wait_live_marker() {
+  local marker="$1" file="$2"
+  for _ in $(seq 1 400); do
+    if grep -Fxq "$marker" "$file" 2>/dev/null && client_running; then
+      return 0
+    fi
+    kill -0 "$CLI_PID" 2>/dev/null || break
+    sleep 0.025
+  done
+  cat "$file" >&2
+  echo "Expected live benchmark at $marker" >&2
+  return 1
+}
+
 # Start live 1-pub + 8-sub streaming benchmark, and SIGKILL worker-slot=3 MID-FLIGHT (at Group 10)!
-"$BENCH" e2e-4w "127.0.0.1:${PORT_4W}" "$SEED" >"$TMP_BENCH" 2>&1 &
+ACK="$TMP_DIR/worker-exit"
+LUNACAST_4W_ACK="$ACK" "$BENCH" e2e-4w "127.0.0.1:${PORT_4W}" "$SEED" >"$TMP_BENCH" 2>&1 &
 CLI_PID=$!
 
-for _ in $(seq 1 200); do
-  if grep -q "BENCH_4W_MIDFLIGHT" "$TMP_BENCH" 2>/dev/null; then
-    break
+wait_live_marker BENCH_4W_MIDFLIGHT "$TMP_BENCH"
+VICTIM_PID=""
+for p in $(pgrep -P "$SERVER_PID"); do
+  args=$(ps -ww -o args= -p "$p")
+  if [[ " $args " == *" --role=worker "* && " $args " == *" --worker-slot=3 "* ]]; then
+    if [[ -n "$VICTIM_PID" ]]; then
+      echo "Multiple workers reported slot 3" >&2
+      exit 1
+    fi
+    VICTIM_PID=$p
   fi
-  kill -0 "$CLI_PID" 2>/dev/null || break
+done
+if [[ -z "$VICTIM_PID" ]] || ! client_running; then
+  echo "Missing worker slot 3 or stream ended before injection" >&2
+  exit 1
+fi
+echo "Mid-flight streaming active. Sending SIGKILL to slot 3 PID=$VICTIM_PID"
+if ! kill -KILL "$VICTIM_PID"; then
+  echo "Worker signal failed" >&2
+  exit 1
+fi
+for _ in $(seq 1 150); do
+  kill -0 "$VICTIM_PID" 2>/dev/null || break
   sleep 0.02
 done
-
-VICTIM_PID=$(pgrep -P "$SERVER_PID" | while read -r p; do
-  if ps -o args= -p "$p" | grep -q -- "--worker-slot=3"; then
-    echo "$p"
-    break
-  fi
-done || true)
-if [[ -n "$VICTIM_PID" ]]; then
-  echo "Mid-flight streaming active: sending SIGKILL (-9) to --worker-slot=3 PID=${VICTIM_PID}..."
-  kill -9 "$VICTIM_PID" 2>/dev/null || true
+if kill -0 "$VICTIM_PID" 2>/dev/null || ! kill -0 "$SERVER_PID" || ! client_running; then
+  echo "Worker exit was not verified during active streaming" >&2
+  exit 1
 fi
-
+echo "BENCH_4W_KILL slot=3 pid=$VICTIM_PID signal=9 exited=1" >"$ACK.new"
+mv "$ACK.new" "$ACK"
 wait "$CLI_PID"
 CLI_PID=""
 cat "$TMP_BENCH"
-
-python3 - "$TMP_BENCH" <<'PY'
-import re, sys
-text = open(sys.argv[1]).read()
-m = re.search(r"BENCH_4W_OK subs=(\d+) surviving_subs=(\d+) groups=(\d+) total_received=(\d+) port_migrations=(\d+)", text)
-assert m, f"Missing BENCH_4W_OK line in:\n{text}"
-subs, surv, groups, rx, mig = map(int, m.groups())
-assert surv >= 6, f"Expected >= 6 surviving subscribers across 3 healthy workers after mid-flight SIGKILL, got {surv}/{subs}"
-assert rx >= 180, f"Expected >= 180 delivered objects across surviving workers, got {rx}"
-assert mig >= 18, f"Expected >= 18 live UDP port migrations, got {mig}"
-print(f"ASSERT_4W_OK: surviving_subs={surv}/{subs}, total_received={rx}, port_migrations={mig}")
-PY
+moon run --deny-warn scripts/check_cluster_benchmark.mbtx -- --failover "$TMP_BENCH"
 
 stop_tree "$SERVER_PID"
 SERVER_PID=""
@@ -184,34 +208,19 @@ IDLE_RSS_KB=$(get_rss_kb "$SERVER_PID")
 "$BENCH" rss-clients "127.0.0.1:${PORT_1W}" "$SEED" "$CONNS" 800 >"$TMP_CLI" 2>&1 &
 CLI_PID=$!
 
-for _ in $(seq 1 160); do
-  if grep -q "RSS_CLIENTS_READY" "$TMP_CLI" 2>/dev/null; then
-    break
-  fi
-  kill -0 "$CLI_PID" 2>/dev/null || break
-  sleep 0.05
-done
-cat "$TMP_CLI"
+wait_live_marker "RSS_CLIENTS_READY conns=$CONNS delivered=$CONNS" "$TMP_CLI"
 ACTIVE_RSS_KB=$(get_rss_kb "$SERVER_PID")
+if ! client_running; then
+  echo "RSS clients exited before sampling completed" >&2
+  exit 1
+fi
+cat "$TMP_CLI"
 echo "Healthz under load: $(curl -sf "http://127.0.0.1:${ADMIN_1W}/healthz")"
 wait "$CLI_PID"
 CLI_PID=""
 
+moon run --deny-warn scripts/check_cluster_benchmark.mbtx -- --rss "$TMP_CLI" "$CONNS" "$IDLE_RSS_KB" "$ACTIVE_RSS_KB"
 DELTA_KB=$(( ACTIVE_RSS_KB - IDLE_RSS_KB ))
 PER_CONN_KB=$(awk -v d="$DELTA_KB" -v n="$CONNS" 'BEGIN { printf "%.2f", d / n }')
 echo "Idle Server RSS:   ${IDLE_RSS_KB} KiB"
 echo "Active (${CONNS} live UDP QUIC+MOQT+Relay conns) RSS: ${ACTIVE_RSS_KB} KiB (Delta: ${DELTA_KB} KiB -> ~${PER_CONN_KB} KiB / live QUIC conn)"
-
-python3 - "$TMP_CLI" "$CONNS" "$PER_CONN_KB" <<'PY'
-import re, sys
-text = open(sys.argv[1]).read()
-conns = int(sys.argv[2])
-per_kb = float(sys.argv[3])
-m = re.search(r"RSS_CLIENTS_READY conns=(\d+) delivered=(\d+)", text)
-assert m, f"Missing RSS_CLIENTS_READY in:\n{text}"
-got_conns, delivered = map(int, m.groups())
-assert got_conns == conns, f"Expected {conns} live clients, got {got_conns}"
-assert 95 * conns <= 100 * delivered <= 100 * conns, f"Expected 95-100% live delivery, got {delivered}/{conns}"
-assert per_kb < 64.0, f"Per-connection RSS {per_kb:.2f} KiB exceeded 64 KiB budget!"
-print(f"ASSERT_RSS_OK: conns={got_conns}, delivered={delivered}, per_conn_kb={per_kb:.2f} KiB (< 64 KiB)")
-PY

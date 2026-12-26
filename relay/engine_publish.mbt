@@ -587,18 +587,10 @@ pub fn RelayEngine::retry_pending_pull(
     !hub.subs.is_empty() else {
     return false
   }
-  let ns = hub.full_name.track_ns
-  for candidate in self.ns_trie.match_publishers(ns) {
-    guard candidate != previous &&
+  for candidate in self.pending_pull_publishers(id) {
+    if candidate != previous &&
       !tried.contains(candidate) &&
-      self.peers.get(candidate.key) is Some(p) &&
-      (p.is_internal || !is_system_lunacast_namespace(ns)) else {
-      continue
-    }
-    if hub.subs.any(s => s.peer_id == candidate) {
-      continue
-    }
-    if try_open(candidate) {
+      try_open(candidate) {
       hub.publisher_peer = candidate
       return true
     }

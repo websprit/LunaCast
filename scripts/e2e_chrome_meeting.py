@@ -1832,6 +1832,13 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         bob_sid = create_page_session(cdp, bob_url)
         wait_meeting_ready(cdp, bob_sid)
 
+        if os.environ.get("LUNACAST_E2E_PUBLICATION_TIMEOUT") == "1":
+            # The next normal join uses the same page, room and publisher identity.
+            timeout_probe = (ROOT_DIR / "scripts/chrome_publication.js").read_text(encoding="utf-8")
+            opts = dict(room="standup", uid="alice", mode="wt", videoMode="720p", accessCode=access_code)
+            state = eval_await(cdp, alice_sid, timeout_probe + "(" + json.dumps(opts) + ")", timeout=20)
+            print("CHROME_PUBLICATION_TIMEOUT", json.dumps(state))
+
         # Record the actual SDK calls that submitted media tracks.
         for sid in [alice_sid, bob_sid]:
             eval_await(cdp, sid, """

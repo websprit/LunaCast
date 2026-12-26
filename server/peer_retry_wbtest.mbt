@@ -7,6 +7,7 @@ fn RepairTestPeer::pull_dispatch(
   ms : UInt64,
   samples : Array[UInt64],
   upstream~ : Array[UInt64] = [],
+  ws? : WorkerRuntime,
 ) -> Unit {
   self.pc.dispatch_moqt_events(
     self.sess,
@@ -28,6 +29,15 @@ fn RepairTestPeer::pull_dispatch(
         }
       }
       None
+    },
+    on_ws_pull_ok=(peer, sid, alias_id, params, props) => {
+      ws is Some(rt) &&
+      rt.deliver_pull_ok_any(peer, sid, alias_id, params, props)
+    },
+    on_ws_pull_err=(peer, sid, code, reason, details) => {
+      if ws is Some(rt) {
+        rt.deliver_pull_err_any(peer, sid, code, reason, details)
+      }
     },
     on_sub_ok_ms=duration => samples.push(duration),
     on_upstream_ok_ms=duration => upstream.push(duration),
@@ -155,6 +165,97 @@ test "upstream handoff retains both waiters and records each successful setup on
     selected.pull_dispatch(relay, peers, 900UL, samples, upstream~)
     assert_eq(upstream, [760UL])
     assert_eq(samples.length(), if mode == "cancelled" { 1 } else { 2 })
+  }
+}
+
+///|
+test "a shared pull asks every distinct matching owner and binds the first valid response only once" {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  for
+    (count, scenario) in [
+      (1, "last"),
+      (2, "last"),
+      (5, "last"),
+      (6, "last"),
+      (6, "first"),
+      (6, "all missing"),
+      (6, "cancel"),
+      (6, "silent"),
+      (2, "busy"),
+      (2, "unavailable"),
+    ] {
+    let last = count - 1
+    let accept_last = scenario == "last" ||
+      scenario == "busy" ||
+      scenario == "unavailable"
+    let relay = @relay.RelayEngine::new()
+    let owners = []
+    for _ in 0..<count {
+      let owner = RepairTestPeer::new(relay, cert)
+      owners.push(owner)
+      assert_true(
+        relay.publish_namespace(owner.pc.peer_id, repair_test_track.track_ns, _ => {
+          ()
+        }),
+      )
+    }
+    assert_true(
+      relay.publish_namespace(owners[last].pc.peer_id, { parts: [b"room"], }, _ => {
+        ()
+      }),
+    )
+    let a = RepairTestPeer::new(relay, cert)
+    let b = RepairTestPeer::new(relay, cert)
+    let peers = owners + [a, b]
+    let samples = []
+    a.request_live(relay, peers, 5UL, samples)
+    b.request_live(relay, peers, 6UL, samples)
+    for owner in owners {
+      assert_eq(owner.pc.upstream_pulls.length(), 1)
+    }
+    let find = fn(p) { repair_test_find(peers, p) }
+    if scenario == "cancel" {
+      for viewer in [a, b] {
+        viewer.pc.moqt.on_stream_reset(0UL)
+        viewer.pull_dispatch(relay, peers, 10UL, samples)
+      }
+    } else if scenario == "silent" {
+      owners[0].pc.tick_upstream_pulls(owners[0].sess, relay, 2505000L, find)
+    } else {
+      for i, owner in owners {
+        let good = (i == last && accept_last) || scenario == "first"
+        let raw = @wire.encode_control_msg(
+          if good {
+            SubscribeOk(track_alias=3UL, params=[], track_properties=[])
+          } else {
+            RequestError(
+              error_code=match scenario {
+                "busy" => @wire.req_err_excessive_load
+                "unavailable" => @wire.req_err_unavailable
+                _ => @wire.req_err_does_not_exist
+              },
+              retry_interval_ms=0UL,
+              reason=b"not here",
+              details=[],
+            )
+          },
+        )
+        owner.pc.moqt.on_bidi_stream_data(1UL, raw[:], !good)
+        owner.pull_dispatch(relay, peers, 30UL, samples)
+        if !good && i < last {
+          assert_true(relay.subscription_track(a.pc.peer_id, 0UL) is Some(_))
+        }
+      }
+    }
+    let ok = scenario == "first" || accept_last
+    assert_eq(relay.is_publisher_bound(repair_test_track), ok)
+    assert_eq(samples, if ok { [25UL, 24UL] } else { [] })
+    assert_eq(relay.subscription_track(a.pc.peer_id, 0UL) is Some(_), ok)
+    for i, owner in owners {
+      assert_true(owner.pc.upstream_pulls.is_empty())
+      let won = (i == last && accept_last) || (i == 0 && scenario == "first")
+      assert_eq(owner.pc.req_streams.length(), if won { 1 } else { 0 })
+    }
   }
 }
 

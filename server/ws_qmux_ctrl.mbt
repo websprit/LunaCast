@@ -202,155 +202,33 @@ fn execute_ws_subscribe_once(
   cur_ms : UInt64,
   started_ms~ : UInt64 = 0UL,
 ) -> Bool {
-  let mut triggered_cascade = false
-  if rt.relay.find_track(track) is None {
-    triggered_cascade = rt.handle_sub_miss(ctx, track)
+  let subscriber : SubscriptionPeer = {
+    peer_id: wp.peer_id,
+    moqt,
+    req_streams: wp.req_streams,
+    stream_grants: wp.stream_grants,
+    pending_rendezvous: pending_rv,
+    ws_peers: rt.ws_peers,
   }
-  let find_conn = fn(pid : @relay.PeerId) { rt.find_conn_by_peer(pid) }
-  let mut last_opened_pull : (ActivePeerConn, UInt64)? = None
-  let mut upstream_open_failed = false
-  let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
-    dispatch_upstream_action(
-      uact,
-      cur_us,
-      cur_ms,
-      find_conn,
-      rt.relay,
-      ws_peers=rt.ws_peers,
-      on_opened_pull=(c, sid) => last_opened_pull = Some((c, sid)),
-      on_open_failed=() => upstream_open_failed = true,
-    )
-  }
-  let inc_props = params_include_properties(params)
-  match
-    rt.relay.subscribe(
-      wp.peer_id,
-      request_id,
-      track,
-      params~,
-      now_ms=cur_ms,
-      on_upstream=handle_upstream,
-    ) {
-    @relay.Ok(track_id=tid, tx_alias~, largest~, ..) => {
-      if upstream_open_failed {
-        ignore(rt.relay.unsubscribe(wp.peer_id, request_id))
-        ignore(
-          moqt.respond_error(
-            stream_id,
-            @wire.req_err_internal_error,
-            reason=b"failed opening upstream subscribe stream",
-          ),
-        )
-        return true
-      }
-      if wp.req_streams.length() >= max_req_streams_per_conn {
-        ignore(rt.relay.unsubscribe(wp.peer_id, request_id))
-        ignore(
-          moqt.respond_error(
-            stream_id,
-            @wire.req_err_excessive_load,
-            reason=b"request stream limit reached",
-          ),
-        )
-        return true
-      }
-      wp.req_streams.push((stream_id, SubSubscribe(request_id)))
-      let inflight_opt = match last_opened_pull {
-        Some(p) => Some(p)
-        None =>
-          if !rt.relay.is_publisher_bound(track) {
-            rt.find_inflight_pull_by_track(tid)
-          } else {
-            None
-          }
-      }
-      if inflight_opt is Some((up_conn, srv_bsid)) {
-        for pull in up_conn.upstream_pulls {
-          if pull.srv_bsid == srv_bsid {
-            pull.waiters.push({
-              peer: wp.peer_id,
-              stream: stream_id,
-              request: request_id,
-              tx_alias,
-              include_props: inc_props,
-              started_ms,
-            })
-            break
-          }
-        }
-      } else {
-        let ok_p : Array[@wire.MessageParam] = []
-        if largest is Some((lg, lo)) {
-          ok_p.push({
-            ptype: @wire.param_largest_object,
-            value: @wire.Loc({ group: lg, object: lo, }),
-          })
-        }
-        let tprops = if inc_props { rt.relay.track_properties(tid) } else { [] }
-        let confirmed = moqt.respond_subscribe_ok(
-          stream_id,
-          tx_alias,
-          params=ok_p,
-          track_properties=tprops,
-        )
-        let setup_dur = if started_ms > 0UL && cur_ms >= started_ms {
-          cur_ms - started_ms
-        } else {
-          0UL
-        }
-        if confirmed {
-          rt.observe_sub_setup_ms(setup_dur)
-        }
-      }
-      true
-    }
-    @relay.Rejected(code~, reason~) => {
-      if code == @wire.req_err_does_not_exist && allow_hold {
-        let mut rv_ms = 0UL
-        for p in params {
-          if p.ptype == @wire.param_rendezvous_timeout &&
-            p.value is @wire.VarInt(v) {
-            rv_ms = v
-          }
-        }
-        let hold_ms = if rv_ms > 0UL {
-          if rv_ms > 30_000UL {
-            30_000UL
-          } else {
-            rv_ms
-          }
-        } else if triggered_cascade {
-          5_000UL
-        } else {
-          0UL
-        }
-        if hold_ms > 0UL && pending_rv.length() < max_rendezvous_per_conn {
-          pending_rv.push({
-            stream_id,
-            request_id,
-            track,
-            params,
-            created_ms: cur_ms,
-            deadline_ms: cur_ms + hold_ms,
-            is_cascade_wait: triggered_cascade && rv_ms == 0UL,
-          })
-          return false
-        }
-      }
-      ignore(
-        moqt.respond_error(
-          stream_id,
-          code,
-          reason=@cluster.string_to_utf8_bytes(reason),
-        ),
-      )
-      true
-    }
-    @relay.ProtocolError(code~, ..) => {
+  subscriber.subscribe(
+    rt.relay,
+    stream_id,
+    request_id,
+    track,
+    params,
+    allow_hold,
+    cur_us,
+    cur_ms,
+    tr => rt.handle_sub_miss(ctx, tr),
+    pid => rt.find_conn_by_peer(pid),
+    tid => rt.find_inflight_pull_by_track(tid),
+    started_ms~,
+    on_sub_ok_ms=dur => rt.observe_sub_setup_ms(dur),
+    on_protocol_error=code => {
       (wp.kick_fn)(code)
       false
-    }
-  }
+    },
+  )
 }
 
 ///|
@@ -941,6 +819,16 @@ fn WorkerRuntime::cleanup_dead_peer(
   ignore(
     self.relay.remove_peer(
       pc.peer_id,
+      on_upstream=action => {
+        dispatch_upstream_action(
+          action,
+          now_us,
+          now_ms,
+          find_conn,
+          self.relay,
+          ws_peers=self.ws_peers,
+        )
+      },
       on_notify=note => self.deliver_ns_any(note, now_us),
       on_downstream=dc => self.deliver_dc_any(dc, now_us),
     ),

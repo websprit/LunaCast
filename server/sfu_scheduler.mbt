@@ -278,8 +278,15 @@ fn WorkerRuntime::enqueue_room_sync_json(
   if self.cfg.workers <= 1 {
     return
   }
-  let raw = @cluster.string_to_utf8_bytes(obj.stringify())
-  ignore(self.pending_room_syncs.try_put(raw) catch { _ => false })
+  let raw = self.room_sync_bytes(obj)
+  if !(self.pending_room_syncs.try_put(raw) catch { _ => false }) {
+    // Collapse bursts into a fresh replay per destination, including removals.
+    for (slot, addr) in self.sibling_loops {
+      if slot.to_int() < self.cfg.workers && slot != self.cfg.worker_slot {
+        self.pending_sibling_resync[slot] = addr
+      }
+    }
+  }
 }
 
 ///|
@@ -498,7 +505,9 @@ fn WorkerRuntime::on_sfu_track_published(
           .contains(track) {
           self.publication_seq += 1L
           let publication = self.publication_seq
-          self.local_room_tracks[(room_id, uid, tname)] = (peer_id, publication)
+          self.local_room_tracks[{ room: room_id, uid, name: tname, }] = (
+            peer_id, publication,
+          )
           if self.cfg.workers > 1 {
             self.enqueue_room_sync_json(
               room_publish_sync(room_id, uid, tname, caps, gen, publication~),
@@ -584,25 +593,15 @@ fn WorkerRuntime::on_sfu_track_unpublished(
     is_system_reserved_namespace(track.track_ns) {
     return
   }
-  if self.cfg.auto_room_catalog &&
-    parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) &&
-    (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
-    is Some(tname) {
-    let key = (room_id, uid, tname)
+  if self.cfg.auto_room_catalog && RoomTrackKey::from_track(track) is Some(key) {
     if self.local_room_tracks.get(key) is Some((pid, publication)) {
       if owner is Some(exiting) && exiting != pid {
         return
       }
       self.local_room_tracks.remove(key)
-      self.enqueue_room_sync_json({
-        "op": Json::string("unpub"),
-        "room": Json::string(room_id),
-        "uid": Json::string(uid),
-        "track": Json::string(tname),
-        "publication": Json::number(publication.to_double()),
-      })
+      self.announce_retired_track(key, publication)
     }
-    if self.has_room_source(room_id, uid, tname) {
+    if self.has_room_source(key) {
       return
     }
   }

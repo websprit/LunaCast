@@ -270,6 +270,9 @@ async fn WorkerRuntime::replay_sibling_state(
   for line in self.snapshot_local_room_syncs() {
     guard send(@cascade.loop_op_room_sync, line) else { return false }
   }
+  for line in self.snapshot_live_room_ids() {
+    guard send(@cascade.loop_op_room_sync, line) else { return false }
+  }
   true
 }
 

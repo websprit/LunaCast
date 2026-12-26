@@ -243,19 +243,14 @@ pub fn NamespaceTrie::match_publishers(
     }
   }
   let out : Array[PeerId] = []
+  let seen : Set[PeerId] = Set([])
   let mut d = chain.length() - 1
   while d >= 0 {
     let pubs = chain[d].publishers
     for i = 0; i < pubs.length(); i = i + 1 {
       let p = pubs[i]
-      let mut seen = false
-      for j = 0; j < out.length(); j = j + 1 {
-        if out[j] == p {
-          seen = true
-          break
-        }
-      }
-      if !seen {
+      if !seen.contains(p) {
+        seen.insert(p)
         out.push(p)
       }
     }

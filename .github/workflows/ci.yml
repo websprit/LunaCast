@@ -90,7 +90,7 @@ jobs:
           moon build --target native --release cmd/lunacast
           python3 scripts/test_meeting_issuer.py -v
           python3 scripts/test_demo_startup.py
-          node --test scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs scripts/test_camera_adapt.mjs scripts/test_camera_fec.mjs scripts/test_chrome_quality.mjs
+          node --test scripts/test_publication.mjs scripts/test_video_reorder.mjs scripts/test_connection_setup.mjs scripts/test_camera_adapt.mjs scripts/test_camera_fec.mjs scripts/test_chrome_quality.mjs
           node --test scripts/test_camera_repair.mjs scripts/test_camera_budget.mjs scripts/test_key_shards.mjs scripts/test_key_fec.mjs scripts/test_key_delivery.mjs scripts/test_sliding_fec.mjs
           node --test scripts/test_camera_open.mjs scripts/test_camera_rate_guard.mjs
           python3 scripts/test_chrome_netem.py
@@ -107,6 +107,14 @@ jobs:
           ./scripts/build_ffi.sh
           python3 sdk/python/tests/test_python_sdk.py -v
           node --test sdk/ts/test/*.test.mjs
+          (
+            consumer=$(mktemp -d)
+            (cd sdk/ts && npm pack --ignore-scripts --pack-destination "$consumer")
+            cp sdk/ts/test/publication.mts "$consumer/"
+            cd "$consumer"
+            npm install --ignore-scripts --no-audit --no-fund ./lunacast-client-*.tgz typescript@5.9.3
+            ./node_modules/.bin/tsc --strict --noEmit --target es2022 --module nodenext publication.mts
+          )
           ./examples/05_ai_voice_agent_demo.sh --smoke-check
           ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
           SOAK_SECONDS=2 ./scripts/bench_chaos_k8s.sh --skip-k8s
@@ -130,7 +138,7 @@ jobs:
         run: |
           ./scripts/interop_phase2_chrome.sh
           python3 scripts/e2e_chrome_invites.py
-          LUNACAST_E2E_LOOPBACK_WORKERS=4 python3 scripts/e2e_chrome_meeting.py
+          LUNACAST_E2E_LOOPBACK_WORKERS=4 LUNACAST_E2E_PUBLICATION_TIMEOUT=1 python3 scripts/e2e_chrome_meeting.py
           moon build --target native --release bench/udp_netem_proxy
           moon run --deny-warn scripts/test_room_rejoin.mbtx
 
@@ -176,7 +184,7 @@ jobs:
       - name: Install test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential automake autoconf libtool libtool-bin cmake pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux
+          sudo apt-get install -y --no-install-recommends build-essential automake autoconf libtool libtool-bin cmake pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux patch
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
       - name: Compile the pinned examples and shared library
@@ -200,6 +208,22 @@ jobs:
         with:
           name: imquic-${{ github.sha }}
           path: _build/interop/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Compare original and corrected controller under default scheduling
+        if: ${{ !cancelled() }}
+        env:
+          IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
+        run: |
+          ulimit -c 0
+          moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native
+      - name: Preserve default scheduling results separately
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: imquic-native-${{ github.sha }}
+          path: _build/interop-native/
           retention-days: 14
           if-no-files-found: error
 

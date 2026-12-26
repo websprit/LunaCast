@@ -101,25 +101,21 @@ fn WorkerRuntime::snapshot_local_room_syncs(
     if is_system_reserved_namespace(tr.track_ns) {
       return
     }
-    guard parse_room_participant_ns(tr.track_ns) is Some((room_id, uid)) &&
-      (Some(@cluster.decode_utf8_strict(tr.name[:])) catch { _ => None })
-      is Some(tname) else {
-      return
-    }
+    guard RoomTrackKey::from_track(tr) is Some(track) else { return }
+    let { room: room_id, uid, name: tname, } = track
     let (caps, gen) = self.published_track_caps(peer_id, tr)
-    guard self.local_room_tracks.get((room_id, uid, tname))
-      is Some((owner, publication)) &&
+    guard self.local_room_tracks.get(track) is Some((owner, publication)) &&
       owner == peer_id else {
       return
     }
     let obj = room_publish_sync(room_id, uid, tname, caps, gen, publication~)
-    out.push(@cluster.string_to_utf8_bytes(obj.stringify()))
+    out.push(self.room_sync_bytes(obj))
   }
   // Include subscription-only recorders even if the owner reconnects
   // before the next controller tick.
   for (pid, room, subject), gen in self.live_recorders() {
     let obj = recorder_join_sync(room, self.recorder_uid(pid, subject), gen)
-    out.push(@cluster.string_to_utf8_bytes(obj.stringify()))
+    out.push(self.room_sync_bytes(obj))
   }
   for _, pc in self.conns {
     if !pc.closed {
@@ -141,15 +137,13 @@ fn WorkerRuntime::snapshot_local_room_syncs(
 /// publisher leaving the room may tear them down, irrespective of event order.
 fn WorkerRuntime::has_room_source(
   self : WorkerRuntime,
-  room : String,
-  uid : String,
-  name : String,
+  track : RoomTrackKey,
 ) -> Bool {
-  if self.local_room_tracks.contains((room, uid, name)) {
+  if self.local_room_tracks.contains(track) {
     return true
   }
   for i in 0..<self.cfg.workers {
-    if self.sibling_room_tracks.contains((i.to_byte(), room, uid, name)) {
+    if self.sibling_room_tracks.contains((i.to_byte(), track)) {
       return true
     }
   }
@@ -159,25 +153,15 @@ fn WorkerRuntime::has_room_source(
 ///|
 fn WorkerRuntime::forget_sibling_room_track(
   self : WorkerRuntime,
-  key : (Byte, String, String, String),
+  key : (Byte, RoomTrackKey),
   now_ms : UInt64,
 ) -> Unit {
-  let (_, room, uid, name) = key
+  let (_, track) = key
   self.sibling_room_tracks.remove(key)
-  if self.has_room_source(room, uid, name) {
+  if self.has_room_source(track) {
     return
   }
-  let track : @wire.FullTrackName = {
-    track_ns: {
-      parts: [
-        b"room",
-        @cluster.string_to_utf8_bytes(room),
-        @cluster.string_to_utf8_bytes(uid),
-      ],
-    },
-    name: @cluster.string_to_utf8_bytes(name),
-  }
-  self.cleanup_sfu_track(track, now_ms)
+  self.cleanup_sfu_track(track.to_track(), now_ms)
 }
 
 ///|
@@ -195,6 +179,11 @@ fn WorkerRuntime::purge_restarted_sibling_rooms(
   }
   for key in stale {
     self.forget_sibling_room_track(key, now_ms)
+  }
+  for key in self.retired_room_tracks.keys().to_array() {
+    if key.0 == slot {
+      self.retired_room_tracks.remove(key)
+    }
   }
   let mut r = 0
   while r < self.sibling_recorders.length() {
@@ -229,6 +218,14 @@ fn WorkerRuntime::apply_incoming_room_sync(
   guard (Some(@json.parse(txt[:])) catch { _ => None }) is Some(Object(obj)) else {
     return
   }
+  if peer_slot == self.cfg.worker_slot || peer_slot.to_int() >= self.cfg.workers {
+    return
+  }
+  if self.lookup_sibling_addr(peer_slot) is Some(addr) &&
+    obj.contains("origin") &&
+    json_str_field(obj, "origin") != addr {
+    return
+  }
   let op = json_str_field(obj, "op")
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   if op == "keyframe" {
@@ -253,16 +250,18 @@ fn WorkerRuntime::apply_incoming_room_sync(
   if !self.cfg.auto_room_catalog {
     return
   }
+  if op == "live_publications" {
+    self.reconcile_room_ids(peer_slot, obj, now_ms)
+    return
+  }
   let room_id = json_str_field(obj, "room")
   let uid = json_str_field(obj, "uid")
   let tname = json_str_field(obj, "track")
   if room_id.is_empty() || uid.is_empty() {
     return
   }
-  if peer_slot == self.cfg.worker_slot || peer_slot.to_int() >= self.cfg.workers {
-    return
-  }
-  let key = (peer_slot, room_id, uid, tname)
+  let track : RoomTrackKey = { room: room_id, uid, name: tname, }
+  let key = (peer_slot, track)
   // Legacy workers have no publication field. Their unpublish messages
   // can only retire legacy entries, never a versioned registration.
   let publication = if obj.contains("publication") {
@@ -272,17 +271,41 @@ fn WorkerRuntime::apply_incoming_room_sync(
     0L
   }
   if op == "probe_pub" {
-    // The sender verified a fresh grant for this room participant.
-    if publication > 0L &&
-      json_i64_field(obj, "gen") is Some(gen) &&
-      self.local_room_tracks.get((room_id, uid, tname)) is Some((pid, id)) &&
-      id == publication {
-      self.probe_room_publisher(pid, room_id, uid, tname, gen, now_us)
+    // Only the target can confirm a missing publication. A replacement
+    // must be announced without any gap in ownership.
+    guard publication > 0L &&
+      !tname.is_empty() &&
+      json_i64_field(obj, "owner") == Some(self.cfg.worker_slot.to_int64()) &&
+      json_i64_field(obj, "gen") is Some(gen) else {
+      return
+    }
+    match self.local_room_tracks.get(track) {
+      None => self.announce_retired_track(track, publication)
+      Some((pid, id)) if id == publication =>
+        self.probe_room_publisher(pid, track, gen, now_us)
+      Some((pid, id)) => {
+        let tr = track.to_track()
+        let (caps, actual_gen) = self.published_track_caps(pid, tr)
+        self.enqueue_room_sync_json(
+          room_publish_sync(
+            room_id,
+            uid,
+            tname,
+            caps,
+            actual_gen,
+            publication=id,
+          ),
+        )
+      }
     }
     return
   }
   if op == "pub" {
     if tname.is_empty() {
+      return
+    }
+    if self.retired_room_tracks.get(key) is Some(retired) &&
+      publication <= retired {
       return
     }
     match self.sibling_room_tracks.get(key) {
@@ -337,9 +360,7 @@ fn WorkerRuntime::apply_incoming_room_sync(
     if tname.is_empty() {
       return
     }
-    if self.sibling_room_tracks.get(key) == Some(publication) {
-      self.forget_sibling_room_track(key, now_ms)
-    }
+    self.retire_sibling_publication(key, publication, now_ms)
   } else if op == "rec_join" && self.cfg.worker_slot == b'\x00' {
     let mut exists = false
     for sr in self.sibling_recorders {

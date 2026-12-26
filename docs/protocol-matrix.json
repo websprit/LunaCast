@@ -26,6 +26,61 @@
           ]
         },
         {
+          "feature": "Direct PUBLISH to a live SUBSCRIBE with ordered object delivery",
+          "section": "§7.5, §9",
+          "status": "implemented",
+          "bound_tests": [
+            "client/client_e2e_test.mbt::MoqtClient E2E plaintext",
+            "scripts/imquic_control.mbtx::multi"
+          ]
+        },
+        {
+          "feature": "PUBLISH_NAMESPACE pull with confirmation, explicit refusal and same-relay recovery",
+          "section": "§7.5, §7.7",
+          "status": "implemented",
+          "bound_tests": [
+            "server/l2_subscription_wbtest.mbt::sibling viewers share the publisher response",
+            "scripts/imquic_control.mbtx::missing",
+            "scripts/imquic_control.mbtx::multi-missing",
+            "scripts/imquic_control.mbtx::recovery",
+            "scripts/imquic_control.mbtx::multi-recovery"
+          ]
+        },
+        {
+          "feature": "Positive RENDEZVOUS_TIMEOUT wakes on a matching late announcement",
+          "section": "§9.19.6",
+          "status": "implemented",
+          "bound_tests": [
+            "server/peer_rendezvous_wbtest.mbt::a matching announcement during rendezvous",
+            "server/peer_rendezvous_wbtest.mbt::QMUX waits for an announced publisher",
+            "scripts/imquic_control.mbtx::late",
+            "scripts/imquic_control.mbtx::multi-late"
+          ]
+        },
+        {
+          "feature": "Multiple matching publishers, first confirmed source and distinct capacity errors",
+          "section": "§7.7",
+          "status": "implemented",
+          "bound_tests": [
+            "server/peer_retry_wbtest.mbt::a shared pull asks every distinct matching owner",
+            "server/l2_subscription_wbtest.mbt::sibling refusal distinguishes exhausted upstream credit",
+            "scripts/imquic_control.mbtx::owners",
+            "scripts/imquic_control.mbtx::multi-owners",
+            "scripts/imquic_control.mbtx::multi-local-owners"
+          ]
+        },
+        {
+          "feature": "Four-worker namespace pull with verified object bytes, order and worker metrics",
+          "section": "§7.5, §7.7",
+          "status": "implemented",
+          "bound_tests": [
+            "relay/upstream_retry_test.mbt::internal control references keep the source",
+            "scripts/imquic_control.mbtx::multi-announce",
+            "scripts/imquic_control.mbtx::multi-wt-pub",
+            "scripts/imquic_control.mbtx::multi-wt-sub"
+          ]
+        },
+        {
           "feature": "FETCH cache miss proxying and FILL_PARAMETERS",
           "section": "§9.12/§9.19",
           "status": "implemented",

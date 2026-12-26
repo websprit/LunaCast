@@ -392,61 +392,88 @@ async fn WorkerRuntime::handle_l2_loop_conn(
       if self.sibling_sink_count >= max_sibling_sinks {
         return
       }
-      let mut local_loop_sub_req : UInt64? = None
-      // Support BOTH direct `Publish` tracks AND `PublishNamespace` / L3 rendezvous pulls!
-      if self.relay.find_track(tr) is None {
-        ignore(self.handle_sub_miss(ctx, tr))
-        let lreq = self.alloc_loop_sub_req()
-        let mut opened_up = false
-        let up_cb = fn(uact : @relay.UpstreamAction) -> Unit {
-          if uact
-            is @relay.SubscribeUpstream(
-              peer=up_peer,
-              track_id=tid,
-              track=utr,
-              filter~,
-            ) &&
-            self.find_conn_by_peer(up_peer) is Some((up_conn, up_sess)) {
-            if up_conn.find_inflight_pull(tid) is Some(_) {
-              opened_up = true
-            } else if up_conn.open_app_bidi_stream(up_sess) is Some(srv_bsid) {
-              let req_id = up_conn.moqt.next_request_id()
-              let up_params : Array[@wire.MessageParam] = [
-                {
-                  ptype: @wire.param_location_filter,
-                  value: @wire.LocFilter(filter),
-                },
-              ]
-              if up_conn.moqt.send_request(
-                  srv_bsid,
-                  @wire.ControlMsg::Subscribe(
-                    request_id=req_id,
-                    track=utr,
-                    params=up_params,
-                  ),
-                ) {
-                let now_us = ctx.clock.now_us()
-                up_conn.flush_moqt(up_sess, now_us)
-                opened_up = true
+      let tx_q : @async.Queue[Bytes] = @async.Queue(
+        kind=Blocking(internal_queue_cap),
+      )
+      let sink : SiblingSubSink = {
+        peer_slot,
+        track_slot: hdr.track_slot,
+        tx_queue: tx_q,
+        queued_frames: 0,
+        active: true,
+        final_status: None,
+      }
+      // Register the sink before waiting so media adjacent to SUBSCRIBE_OK
+      // cannot overtake the ACK or be lost during the asynchronous handoff.
+      if self.relay.is_publisher_bound(tr) {
+        ignore(
+          self.relay.for_each_cached_keyframe(tr, fobj => {
+            let out_frames : Array[Bytes] = []
+            if (Some(
+                @cascade.encode_object_to_loop_frames(
+                  hdr.track_slot,
+                  fobj,
+                  out_frames,
+                ),
+              ) catch {
+                _ => None
+              })
+              is Some(_) &&
+              sink.queued_frames + out_frames.length() <= internal_queue_cap {
+              for f in out_frames {
+                if (tx_q.try_put(f) catch { _ => false }) {
+                  sink.queued_frames += 1
+                }
               }
             }
-          }
-        }
-        if self.relay.subscribe(self.loop_sub_peer, lreq, tr, on_upstream=up_cb)
-          is @relay.Ok(..) {
-          local_loop_sub_req = Some(lreq)
-          ignore(opened_up)
-        } else {
-          for _w = 0; _w < 100 && self.relay.find_track(tr) is None; _w = _w + 1 {
-            @async.sleep(10)
-          }
+          }),
+        )
+      }
+      let tkey = @relay.encode_track_key(tr)
+      let bucket = match self.sibling_sinks.get(tkey) {
+        Some(b) => b
+        None => {
+          let b : Array[SiblingSubSink] = []
+          self.sibling_sinks[tkey] = b
+          b
         }
       }
-      defer (if local_loop_sub_req is Some(r) {
-        ignore(self.relay.unsubscribe(self.loop_sub_peer, r))
+      bucket.push(sink)
+      self.sibling_sink_count += 1
+      defer {
+        sink.active = false
+        if self.sibling_sinks.get(tkey) is Some(b) {
+          let mut si = 0
+          while si < b.length() {
+            if !b[si].active {
+              ignore(b.remove(si))
+              if self.sibling_sink_count > 0 {
+                self.sibling_sink_count -= 1
+              }
+            } else {
+              si += 1
+            }
+          }
+          if b.is_empty() {
+            self.sibling_sinks.remove(tkey)
+          }
+        }
+        self.refresh_l2_track_dynacast(tr, ctx.clock.now_us())
+      }
+      let req = if self.needs_sibling_subscription(tr) {
+        Some(self.alloc_loop_sub_req())
+      } else {
+        None
+      }
+      defer (if req is Some(id) {
+        self.release_sibling_subscription(id, ctx.clock.now_us())
       })
-
-      let has_track = self.relay.find_track(tr) is Some(_)
+      let outcome = if req is Some(id) {
+        self.establish_sibling_subscription(ctx, tr, id)
+      } else {
+        Ok(())
+      }
+      let has_track = outcome is Ok(_) && self.relay.is_publisher_bound(tr)
       let ack_props_bytes = if has_track {
         let tprops = self.relay.track_properties_by_name(tr)
         if tprops.is_empty() {
@@ -471,7 +498,10 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           b'\x00'
         },
         track_slot: hdr.track_slot,
-        group_id: 0UL,
+        group_id: match outcome {
+          Ok(_) => 0UL
+          Err(code) => sibling_refusal(code)
+        },
         subgroup_id: 0U,
         object_id: 0U,
         priority: b'\x00',
@@ -492,72 +522,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         return
       }
 
-      let tx_q : @async.Queue[Bytes] = @async.Queue(
-        kind=Blocking(internal_queue_cap),
-      )
-      let sink : SiblingSubSink = {
-        peer_slot,
-        track_slot: hdr.track_slot,
-        tx_queue: tx_q,
-        queued_frames: 0,
-        active: true,
-        final_status: None,
-      }
-      // Zero-copy, zero-temp-peer keyframe replay directly from `TrackCache`!
-      ignore(
-        self.relay.for_each_cached_keyframe(tr, fobj => {
-          let out_frames : Array[Bytes] = []
-          if (Some(
-              @cascade.encode_object_to_loop_frames(
-                hdr.track_slot,
-                fobj,
-                out_frames,
-              ),
-            ) catch {
-              _ => None
-            })
-            is Some(_) &&
-            sink.queued_frames + out_frames.length() <= internal_queue_cap {
-            for f in out_frames {
-              if (tx_q.try_put(f) catch { _ => false }) {
-                sink.queued_frames += 1
-              }
-            }
-          }
-        }),
-      )
-      let tkey = @relay.encode_track_key(tr)
-      let bucket = match self.sibling_sinks.get(tkey) {
-        Some(b) => b
-        None => {
-          let b : Array[SiblingSubSink] = []
-          self.sibling_sinks[tkey] = b
-          b
-        }
-      }
-      bucket.push(sink)
-      self.sibling_sink_count += 1
       self.refresh_l2_track_dynacast(tr, ctx.clock.now_us())
-      defer {
-        sink.active = false
-        if self.sibling_sinks.get(tkey) is Some(b) {
-          let mut si = 0
-          while si < b.length() {
-            if !b[si].active {
-              ignore(b.remove(si))
-              if self.sibling_sink_count > 0 {
-                self.sibling_sink_count -= 1
-              }
-            } else {
-              si += 1
-            }
-          }
-          if b.is_empty() {
-            self.sibling_sinks.remove(tkey)
-          }
-        }
-        self.refresh_l2_track_dynacast(tr, ctx.clock.now_us())
-      }
       let ack_ok = Some(conn.write(ack_wire)) catch { _ => None }
       if ack_ok is None {
         return
@@ -642,7 +607,6 @@ async fn WorkerRuntime::pull_track_from_sibling(
   owner_slot : Byte,
   slot_id : UInt32,
   track : @wire.FullTrackName,
-  addr_str : String,
 ) -> Unit {
   let tkey = @relay.encode_track_key(track)
   let mut bound_alias : UInt64? = None
@@ -656,81 +620,42 @@ async fn WorkerRuntime::pull_track_from_sibling(
       })
     }
   }
-  let addr_opt = Some(@socket.Addr::parse(addr_str[:])) catch { _ => None }
-  guard addr_opt is Some(addr) else {
-    self.fail_all_cascade_waits(
-      ctx, track, @wire.req_err_internal_error, b"invalid sibling address",
-    )
-    return
-  }
-  let conn_opt = @async.with_timeout_opt(2000, () => @socket.Tcp::connect(addr)) catch {
-    _ => None
-  }
-  guard conn_opt is Some(tcp) else {
-    self.fail_all_cascade_waits(
-      ctx, track, @wire.req_err_internal_error, b"sibling loopback connect failed",
-    )
-    return
-  }
-  defer tcp.close()
-  let l2_secret = effective_l2_secret(self.cfg)
-  let hs_ok = Some(
-    @cascade.perform_loop_client_handshake(
-      tcp,
-      self.cfg.worker_slot,
-      l2_secret[:],
-    ),
-  ) catch {
-    _ => None
-  }
-  guard hs_ok is Some(_) else {
-    self.fail_all_cascade_waits(
-      ctx, track, @wire.req_err_internal_error, b"sibling loopback handshake failed",
-    )
-    return
-  }
   let pull_start_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
-  let req_body_opt = Some(@cascade.encode_track_name_body(track)) catch {
-    _ => None
+  let candidates : SiblingCandidates = {
+    selected: None,
+    error: @wire.req_err_does_not_exist,
+    local_ready: false,
   }
-  guard req_body_opt is Some(req_body) else { return }
-  let req_hdr : @cascade.LoopHeader = {
-    op: @cascade.loop_op_sub_track,
-    flags: b'\x00',
-    track_slot: slot_id,
-    group_id: 0UL,
-    subgroup_id: 0U,
-    object_id: 0U,
-    priority: b'\x00',
-    status_byte: b'\x00',
-    loc_flags16: 0,
-    props_len: 0,
-    payload_len: 0,
+  defer (if candidates.selected is Some((tcp, _)) { tcp.close() })
+  let mut local_req = if !self.relay.is_publisher_bound(track) &&
+    self.relay.has_namespace_publisher(track.track_ns, self.loop_sub_peer) {
+    Some(self.alloc_loop_sub_req())
+  } else {
+    None
   }
-  if (Some(@cascade.encode_loop_frame(req_hdr, b""[:], req_body[:])) catch {
-      _ => None
-    })
-    is Some(req_wire) {
-    let w_ok = Some(tcp.write(req_wire)) catch { _ => None }
-    if w_ok is None {
-      self.fail_all_cascade_waits(
-        ctx, track, @wire.req_err_internal_error, b"sibling subscribe send failed",
-      )
-      return
-    }
+  defer (if local_req is Some(id) {
+    self.release_sibling_subscription(id, ctx.clock.now_us())
+  })
+  self.select_sibling_source(
+    ctx, candidates, owner_slot, slot_id, track, local_req,
+  )
+  if self.relay.is_publisher_bound(track) {
+    // A local ACK or a direct PUBLISH won, possibly during cancellation.
+    self.wake_all_rendezvous(ctx, ctx.clock.now_us())
+    // QMUX owns its receive coroutine. Give it a turn to attach its reference.
+    @async.pause()
+    return
   }
-
-  // Await explicit sibling ACK (`loop_op_sub_track` flags=1) before registering TrackHub (§7.5)!
-  let ack_opt = @async.with_timeout_opt(3000, () => {
-    @cascade.read_loop_frame(tcp)
-  }) catch {
-    _ => None
+  if local_req is Some(id) {
+    self.release_sibling_subscription(id, ctx.clock.now_us())
+    local_req = None
   }
-  guard ack_opt is Some((ahdr, aprops, _)) &&
-    ahdr.op == @cascade.loop_op_sub_track &&
-    ahdr.flags == b'\x01' else {
+  guard candidates.selected is Some((tcp, aprops)) else {
     self.fail_all_cascade_waits(
-      ctx, track, @wire.req_err_does_not_exist, b"sibling track unavailable",
+      ctx,
+      track,
+      candidates.error,
+      b"sibling track unavailable",
     )
     return
   }
@@ -783,12 +708,14 @@ async fn WorkerRuntime::pull_track_from_sibling(
     while !self.stop_flag {
       let f_opt = Some(@cascade.read_loop_frame(tcp)) catch { _ => None }
       guard f_opt is Some((fhdr, fprops, fpay)) else { break }
+      if fhdr.track_slot != slot_id {
+        status_code = @wire.pub_done_internal_error
+        break
+      }
       let now_us = ctx.clock.now_us()
       let now_ms = (now_us / 1000L).reinterpret_as_uint64()
       if fhdr.op == loop_op_publish_done {
-        if fhdr.track_slot == slot_id &&
-          @wire.decode_varint(fpay[:]) is Some((code, n)) &&
-          n == fpay.length() {
+        if @wire.decode_varint(fpay[:]) is Some((code, n)) && n == fpay.length() {
           status_code = code
         } else {
           status_code = @wire.pub_done_internal_error
@@ -796,18 +723,18 @@ async fn WorkerRuntime::pull_track_from_sibling(
         break
       } else if fhdr.op == @cascade.loop_op_object_slice {
         self.cascade_bytes_total += fpay.length().to_uint64()
-        if !saw_first_l2_frame {
-          saw_first_l2_frame = true
-          if now_ms >= pull_start_ms {
-            self.observe_first_frame_ms(now_ms - pull_start_ms)
-          }
-        }
         if (Some(
             rx_tracker.decode_to_fast_object(tid, fhdr, fprops, fpay, now_ms),
           ) catch {
             _ => None
           })
           is Some(fobj) {
+          if !saw_first_l2_frame {
+            saw_first_l2_frame = true
+            if now_ms >= pull_start_ms {
+              self.observe_first_frame_ms(now_ms - pull_start_ms)
+            }
+          }
           self.on_sfu_media_ingested(track, fobj, now_us)
           if self.relay.on_fast_object(fobj, now_ms) > 0 {
             (ctx.kick_quic_tx)()
@@ -857,15 +784,8 @@ async fn WorkerRuntime::run_l2_loop_puller(
   while !self.stop_flag {
     let req_opt = queue_get_timeout(self.pending_loop_reqs, 100)
     guard req_opt is Some((owner_slot, slot_id, track)) else { continue }
-    guard self.lookup_sibling_addr(owner_slot) is Some(addr_str) else {
-      ignore(self.loop_pulls.release(track, owner_worker=owner_slot))
-      self.fail_all_cascade_waits(
-        ctx, track, @wire.req_err_does_not_exist, b"sibling loop address unknown",
-      )
-      continue
-    }
     group.spawn_bg(no_wait=true, () => {
-      self.pull_track_from_sibling(ctx, owner_slot, slot_id, track, addr_str)
+      self.pull_track_from_sibling(ctx, owner_slot, slot_id, track)
     })
   }
 }

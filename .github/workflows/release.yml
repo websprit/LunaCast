@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag matching moon.mod (e.g. 0.2.4)'
+        description: 'Release tag matching moon.mod (e.g. 0.2.5)'
         required: true
         type: string
       prerelease:
@@ -178,8 +178,17 @@ jobs:
               grep -Eq '^subscription=(error|ok)$' "$outcome"
               grep -Eq '^publisher_announced=(true|false)$' "$outcome"
             done
-            for stage in isolated continuous fresh-raw fresh-wt recovery sg dg wt multi; do
+            media=(recovery multi-recovery sg dg wt multi multi-announce multi-wt-pub multi-wt-sub
+                   late multi-late missing multi-missing owners multi-owners multi-local-owners)
+            for stage in isolated continuous fresh-raw fresh-wt "${media[@]}"; do
               grep -Fxq "$stage passed=true" *-upstream/"$round"/"$stage.status"
+            done
+            for stage in "${media[@]}"; do
+              grep -Eq "^$stage .*exact=true .*passed=true$" *-upstream/"$round"/"$stage"/result.status
+            done
+            for stage in recovery multi-recovery; do
+              grep -Fxq 'injected=SIGKILL exit=-9 retained=true' *-upstream/"$round"/"$stage"/prior.status
+              grep -Eq '^objects=[1-9][0-9]* group_end=[0-9]+ retired=true$' *-upstream/"$round"/"$stage"/handoff.status
             done
           done
           echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id" > ci-run.txt

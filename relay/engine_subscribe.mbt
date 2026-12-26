@@ -336,49 +336,6 @@ fn pump_staged_replays(
 }
 
 ///|
-/// Ensure an upstream `SUBSCRIBE` is active when at least one non-paused subscriber exists.
-fn RelayEngine::sync_upstream_subscription(
-  self : RelayEngine,
-  tid : TrackId,
-  hub : TrackHub,
-  exclude_peer : PeerId,
-  preferred_filter : @wire.LocationFilter,
-  on_upstream : (UpstreamAction) -> Unit,
-) -> Bool {
-  let mut has_active_sub = false
-  for i = 0; i < hub.subs.length(); i = i + 1 {
-    if !hub.subs[i].paused && !hub.subs[i].sfu_congestion_paused {
-      has_active_sub = true
-      break
-    }
-  }
-  if !has_active_sub {
-    return false
-  }
-  if hub.publisher_bound || hub.upstream_subscribed {
-    return true
-  }
-  let upstream = if hub.publisher_peer.is_valid() {
-    hub.publisher_peer
-  } else {
-    self.find_upstream_publisher(hub.full_name.track_ns, exclude_peer)
-  }
-  if upstream.is_valid() {
-    hub.publisher_peer = upstream
-    hub.upstream_subscribed = true
-    on_upstream(
-      SubscribeUpstream(
-        peer=upstream,
-        track_id=tid,
-        track=hub.full_name,
-        filter=preferred_filter,
-      ),
-    )
-  }
-  false
-}
-
-///|
 /// Subscribe `peer` to `track` with automatic upstream aggregation, `PAUSED=1` lazy pull,
 /// and instant Late-Join (`KeyframeOnly` or `Windowed` multi-group replay, streaming `> 128 KiB`
 /// cached keyframes without drops).
@@ -390,6 +347,7 @@ pub fn RelayEngine::subscribe(
   params~ : Array[@wire.MessageParam] = [],
   now_ms~ : UInt64 = 0UL,
   kind_hint~ : TrackKind = default_track_kind(track),
+  require_bound~ : Bool = false,
   on_upstream~ : (UpstreamAction) -> Unit = fn(_) { () },
 ) -> SubscribeResult {
   if is_forbidden_relay_namespace(track.track_ns) {
@@ -468,6 +426,14 @@ pub fn RelayEngine::subscribe(
       }
   }
 
+  // A worker is resolving candidates on several owners. Validate the
+  // request normally, but do not attach to a provisional local hub.
+  if require_bound && !self.is_publisher_bound(track) {
+    return Rejected(
+      code=@wire.req_err_does_not_exist,
+      reason="waiting for publisher",
+    )
+  }
   let mut matched_upstream = PeerId::invalid()
   if existing_tid is None {
     matched_upstream = self.find_upstream_publisher(track.track_ns, peer)
@@ -559,7 +525,10 @@ pub fn RelayEngine::subscribe(
   // Late-Join cache replay (skipped when subscriber explicitly uses `FILL_PARAMETERS (0x23)`
   // so objects are delivered once on the standard Fill Fetch Stream per `draft-23` §3.4).
   let mut late_join = 0
-  if !parsed.paused && !parsed.has_fill_params && hub.cache.group_count() > 0 {
+  if !sub_peer.control_only &&
+    !parsed.paused &&
+    !parsed.has_fill_params &&
+    hub.cache.group_count() > 0 {
     let sub_key : SubKey = { req_id, track: tid, }
     let route : SubRoute = {
       sub: sub_key,

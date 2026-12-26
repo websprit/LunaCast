@@ -1308,6 +1308,7 @@ export class LunaCastSession {
   }
 
   async publishTrack(nsParts, trackName, trackAlias = 0n, {onAllocated} = {}) {
+    if (this.closed || !this.client) throw new Error("Session closed during publication");
     const sid = this.client.publishTrack(nsParts, trackName, trackAlias);
     onAllocated?.(sid);
     return this._sendRequest(sid);
@@ -1329,7 +1330,12 @@ export class LunaCastSession {
       // Bound both operations even if the acknowledgement has already settled.
       const deadline = Promise.withResolvers();
       const cancel = () => deadline.reject(new Error("Session closed during publication"));
-      const timer = setTimeout(() => deadline.reject(new Error("Publication timed out")), timeoutMs);
+      const timer = setTimeout(() => {
+        // A timed-out write can still reach the peer, even after an ACK.
+        // Never reuse this ordered control queue or wait on it to send FIN.
+        deadline.reject(new Error("Publication timed out"));
+        this.close();
+      }, timeoutMs);
       signal.addEventListener("abort", cancel, {once: true});
       let response;
       try {
@@ -1397,14 +1403,32 @@ export class LunaCastSession {
     return this._sendRequest(sid);
   }
 
-  async unpublishTrack(streamId) {
+  async unpublishTrack(streamId, {timeoutMs = 2000} = {}) {
     if (!this.client || this.closed) return false;
-    await this.actionChain;
-    await this._waitForUniDrain(1500);
-    if (!this.client || this.closed) return false;
-    const ok = this.client.unpublishTrack(streamId);
-    await this.flushActions();
-    return ok;
+    const signal = this.publicationStop.signal;
+    const stopped = Promise.withResolvers();
+    const cancel = () => stopped.resolve(false);
+    const finish = async () => {
+      await this.actionChain;
+      if (this.closed) return false;
+      await this._waitForUniDrain(1500);
+      if (!this.client || this.closed) return false;
+      const ok = this.client.unpublishTrack(streamId);
+      await this.flushActions();
+      return ok && !this.closed;
+    };
+    // Bound the whole operation, including an earlier write and the final
+    // FIN. An explicit close also releases any leave already in progress.
+    signal.addEventListener("abort", cancel, {once: true});
+    const timer = setTimeout(() => {
+      this.close({notify: true, reason: "Unpublish timed out"});
+    }, timeoutMs);
+    try {
+      return await Promise.race([finish(), stopped.promise]);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+    }
   }
 
   async unsubscribeTrack(streamId) {
@@ -1532,6 +1556,8 @@ export class LunaCastSession {
       this.qmux.close();
       this.qmux = null;
     }
+    for (const reader of this.wtBidiReaders.values()) reader.cancel().catch(() => {});
+    for (const writer of this.wtBidiWriters.values()) writer.abort().catch(() => {});
     this.wtBidiWriters.clear();
     this.wtBidiReaders.clear();
     this.wtUniReaders.clear();

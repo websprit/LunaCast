@@ -659,6 +659,7 @@ async fn drain_endpoint_out(
 pub async fn run_quic_udp_server(
   cfg : QuicServerConfig,
   cert : ServerCert,
+  clock~ : MonotonicClock = MonotonicClock::start(),
   congestion~ : QuicCongestion = NewReno,
   on_ready~ : (@socket.Addr) -> Unit,
   on_socket_bound~ : (Int32, @socket.Addr) -> Unit raise = (_, _) => (),
@@ -696,7 +697,6 @@ pub async fn run_quic_udp_server(
   on_socket_bound(fd, udp_srv.addr)
   on_ready(udp_srv.addr)
 
-  let clock = MonotonicClock::start()
   let mut cached_wall_sec = @async.now() / 1000L
   let auth_key = cfg.proxy_auth_key[:]
   let tx_lock = @async.Semaphore(1)

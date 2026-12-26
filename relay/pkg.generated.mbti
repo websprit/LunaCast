@@ -243,7 +243,7 @@ pub fn RelayConfig::default() -> Self
 
 type RelayEngine
 pub fn RelayEngine::active_unpaused_subscribers(Self, @wire.FullTrackName) -> Int32
-pub fn RelayEngine::add_peer(Self, is_server_side? : Bool, is_internal? : Bool, stream_write_watermark_bytes? : Int32) -> PeerId?
+pub fn RelayEngine::add_peer(Self, is_server_side? : Bool, is_internal? : Bool, control_only? : Bool, stream_write_watermark_bytes? : Int32) -> PeerId?
 pub fn RelayEngine::config(Self) -> RelayConfig
 pub fn RelayEngine::drain_peer(Self, PeerId, UInt64, Int32, (PacerOp) -> Unit) -> Int32
 pub fn RelayEngine::export_muted_tracks(Self) -> Array[@wire.FullTrackName]
@@ -252,6 +252,7 @@ pub fn RelayEngine::find_track(Self, @wire.FullTrackName) -> TrackId?
 pub fn RelayEngine::for_each_cached_keyframe(Self, @wire.FullTrackName, now_ms? : UInt64, (FastObjectRef) -> Unit) -> Int32
 pub fn RelayEngine::handle_fetch(Self, PeerId, UInt64, @wire.FullTrackName, @wire.LocationFilter, descending? : Bool, now_ms? : UInt64, params? : Array[@wire.MessageParam], inherit_sub_req_id? : UInt64?, @buffer.Buffer) -> FetchResult
 pub fn RelayEngine::has_active_subs(Self, @wire.FullTrackName) -> Bool
+pub fn RelayEngine::has_namespace_publisher(Self, @wire.TrackNamespace, PeerId) -> Bool
 pub fn RelayEngine::is_dynamic_groups(Self, TrackId) -> Bool
 pub fn RelayEngine::is_publisher_bound(Self, @wire.FullTrackName) -> Bool
 pub fn RelayEngine::is_track_muted(Self, @wire.FullTrackName) -> Bool
@@ -271,6 +272,7 @@ pub fn RelayEngine::on_upstream_stream_reset(Self, PeerId, UInt64, UInt64, UInt6
 pub fn RelayEngine::peer_delivery_revision(Self, PeerId) -> UInt64
 pub fn RelayEngine::peer_stats(Self, PeerId) -> PacerStats?
 pub fn RelayEngine::peer_stream_info(Self, PeerId, UInt64) -> PeerStreamInfo
+pub fn RelayEngine::pending_pull_publishers(Self, TrackId) -> Array[PeerId]
 pub fn RelayEngine::poll_keyframe_recovery(Self, UInt64) -> UpstreamAction?
 pub fn RelayEngine::poll_peer_next(Self, PeerId, UInt64) -> PacerOp
 pub fn RelayEngine::poll_peer_reset_only(Self, PeerId, now_ms? : UInt64) -> PacerOp
@@ -288,7 +290,7 @@ pub fn RelayEngine::set_subscription_max_tid(Self, PeerId, UInt64, TrackId, Byte
 pub fn RelayEngine::set_subscription_priority(Self, PeerId, UInt64, Byte) -> Bool
 pub fn RelayEngine::set_track_muted(Self, @wire.FullTrackName, Bool) -> Unit
 pub fn RelayEngine::stats(Self) -> RelayStats
-pub fn RelayEngine::subscribe(Self, PeerId, UInt64, @wire.FullTrackName, params? : Array[@wire.MessageParam], now_ms? : UInt64, kind_hint? : TrackKind, on_upstream? : (UpstreamAction) -> Unit) -> SubscribeResult
+pub fn RelayEngine::subscribe(Self, PeerId, UInt64, @wire.FullTrackName, params? : Array[@wire.MessageParam], now_ms? : UInt64, kind_hint? : TrackKind, require_bound? : Bool, on_upstream? : (UpstreamAction) -> Unit) -> SubscribeResult
 pub fn RelayEngine::subscribe_namespace(Self, PeerId, UInt64, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool
 pub fn RelayEngine::subscribe_tracks(Self, PeerId, UInt64, @wire.TrackNamespace, params? : Array[@wire.MessageParam], now_ms? : UInt64, on_downstream? : (DownstreamControl) -> Unit) -> SubscribeResult
 pub fn RelayEngine::subscription_active_max_lid(Self, PeerId, UInt64, TrackId) -> Byte

@@ -98,7 +98,7 @@ async fn handle_ws_qmux_session_core(
     transport=WebTransport,
     max_data_streams=256,
     max_request_streams=64,
-    implementation=b"lunacast-ws-qmux/0.2.4",
+    implementation=b"lunacast-ws-qmux/0.2.5",
   )
   let ctrl_sid = 3UL
   let mut next_srv_uni = 7UL
@@ -712,7 +712,9 @@ async fn handle_ws_qmux_session_core(
         let mut rv_changed = false
         while rvi < pending_rv.length() {
           let item = pending_rv[rvi]
-          if rt.relay.find_track(item.track) is Some(_) {
+          if item.ready(rt.relay, wp.peer_id, now_ms, tr => {
+              rt.handle_sub_miss(ctx, tr)
+            }) {
             ignore(pending_rv.remove(rvi))
             if check_ws_auth(
                 item.stream_id,
@@ -749,7 +751,6 @@ async fn handle_ws_qmux_session_core(
             ignore(moqt.respond_error(item.stream_id, err_c))
             rv_changed = true
           } else {
-            ignore(rt.handle_sub_miss(ctx, item.track))
             rvi += 1
           }
         }

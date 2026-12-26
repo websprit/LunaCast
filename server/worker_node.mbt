@@ -232,9 +232,11 @@ struct WorkerRuntime {
   sibling_loops : Array[(Byte, String)]
   sibling_ns_owners : Map[Bytes, (@wire.TrackNamespace, Array[Byte])]
   // Track the publication instance separately from a user's token generation.
-  local_room_tracks : Map[(String, String, String), (@relay.PeerId, Int64)]
+  local_room_tracks : Map[RoomTrackKey, (@relay.PeerId, Int64)]
   mut publication_seq : Int64
-  sibling_room_tracks : Map[(Byte, String, String, String), Int64]
+  mut room_sync_origin : String
+  retired_room_tracks : Map[(Byte, RoomTrackKey), Int64]
+  sibling_room_tracks : Map[(Byte, RoomTrackKey), Int64]
   sibling_recorders : Array[(Byte, String, String)]
   sibling_sinks : Map[Bytes, Array[SiblingSubSink]]
   mut sibling_sink_count : Int32
@@ -306,7 +308,8 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
   guard relay.add_peer(is_internal=true) is Some(loop_pub_peer) else {
     raise Failure::Failure("failed allocating internal loop_pub_peer")
   }
-  guard relay.add_peer(is_internal=true) is Some(loop_sub_peer) else {
+  guard relay.add_peer(is_internal=true, control_only=true)
+    is Some(loop_sub_peer) else {
     raise Failure::Failure("failed allocating internal loop_sub_peer")
   }
   guard relay.add_peer(is_internal=true) is Some(sfu_pub_peer) else {
@@ -383,6 +386,8 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     local_room_tracks: Map([]),
     publication_seq: @async.now() * 1000L,
     sibling_room_tracks: Map([]),
+    room_sync_origin: "",
+    retired_room_tracks: Map([]),
     sibling_recorders: [],
     sibling_sinks: Map([]),
     sibling_sink_count: 0,

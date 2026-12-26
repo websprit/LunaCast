@@ -248,6 +248,7 @@ priv struct TrackHub {
 priv struct PeerState {
   pacer : PeerPacer
   is_internal : Bool
+  control_only : Bool
   mut rx_alias_fast : FixedArray[TrackId]
   /// Sorted flat array of `(rx_alias, TrackId)` for `rx_alias >= 256` (zero `Map` on hot path).
   rx_alias_extra : Array[(UInt64, TrackId)]
@@ -265,10 +266,12 @@ fn PeerState::new(
   config : RelayConfig,
   is_server_side : Bool,
   is_internal : Bool,
+  control_only~ : Bool = false,
 ) -> PeerState {
   {
     pacer: PeerPacer::new(config~, is_server_side~),
     is_internal,
+    control_only,
     rx_alias_fast: [],
     rx_alias_extra: [],
     published_bindings: [],
@@ -562,10 +565,13 @@ pub fn RelayEngine::config(self : RelayEngine) -> RelayConfig {
 /// `relay.add_peer(stream_write_watermark_bytes=32_768)` allows a transport
 /// that counts unacknowledged bytes to finish a larger object before its
 /// first ACK. This does not change peer queue or delivery time limits.
+/// An internal `control_only` peer keeps upstream subscriptions alive while
+/// its separate transport owns media delivery and late-join replay.
 pub fn RelayEngine::add_peer(
   self : RelayEngine,
   is_server_side~ : Bool = true,
   is_internal~ : Bool = false,
+  control_only~ : Bool = false,
   stream_write_watermark_bytes? : Int32,
 ) -> PeerId? {
   let config = if stream_write_watermark_bytes is Some(n) && n > 0 {
@@ -573,7 +579,10 @@ pub fn RelayEngine::add_peer(
   } else {
     self.config
   }
-  let state = PeerState::new(config, is_server_side, is_internal)
+  if control_only && !is_internal {
+    return None
+  }
+  let state = PeerState::new(config, is_server_side, is_internal, control_only~)
   state.pacer.expired_keys = Some(self.expired_keys)
   match self.peers.insert(state) {
     None => None
@@ -862,25 +871,6 @@ pub fn RelayEngine::query_track_status(
     (None, None) => None
   }
   Some(best)
-}
-
-///|
-/// Shared helper finding the longest-prefix live upstream publisher other than `exclude_peer`.
-fn RelayEngine::find_upstream_publisher(
-  self : RelayEngine,
-  track_ns : @wire.TrackNamespace,
-  exclude_peer : PeerId,
-) -> PeerId {
-  let require_internal = is_system_lunacast_namespace(track_ns)
-  let pubs = self.ns_trie.match_publishers(track_ns)
-  for i = 0; i < pubs.length(); i = i + 1 {
-    if pubs[i] != exclude_peer && self.peers.get(pubs[i].key) is Some(ps) {
-      if !require_internal || ps.is_internal {
-        return pubs[i]
-      }
-    }
-  }
-  PeerId::invalid()
 }
 
 ///|

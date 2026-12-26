@@ -194,7 +194,8 @@ fn RelayEngine::dispatch_object_piece(
       }
       continue
     }
-    if self.peers.get(sub.peer_id.key) is Some(sub_peer) {
+    if self.peers.get(sub.peer_id.key) is Some(sub_peer) &&
+      !sub_peer.control_only {
       let route : SubRoute = {
         sub: sub_key,
         tx_alias: sub.tx_alias,

@@ -13,3 +13,15 @@
 | 归档录制与 RTMP 推流 | `.moqa` / CMAF fMP4 / S3 SigV4 / RTMP 1.0 + Enhanced RTMP | `project-defined` | 无损 `.moqa` 与增量 `mediatimeline` DVR 定位（`--from-ms`）、每 GOP CMAF fMP4（`0600`）、防 DNS 重绑定/IPv6 SSRF 的 S3 Multipart、零转码 H.264/H.265/AAC-LC/Opus 推流 |
 
 运行 `python3 scripts/check_protocol_matrix.py` 可校验 JSON 结构并基于严格正则核验所有绑定测试声明。
+
+## 直播交付验证
+
+下表逐项对应 [Linux 实测记录](./build-and-interop.zh-CN.md)。控制用例记录请求响应，媒体阶段还逐一比对发出和收到的对象。
+
+| 路径 | 阶段 | 通过条件 |
+| --- | --- | --- |
+| 直接 PUBLISH | `multi` | 直接发布的对象跨 Worker 送达，载荷和顺序符合预期。 |
+| 命名空间公告 | `missing`、`multi-missing`、`recovery`、`multi-recovery` | 轨道不存在时返回错误码 16 且不输出字节。原发布者被强制终止后，在同一中继上由新发布者交付首个及后续对象。 |
+| 等待中的订阅 | `late`、`multi-late` | CLI 在公告前已连接，并在非零等待期限内收到前两个片段。 |
+| 多发布者 | `owners`、`multi-owners`、`multi-local-owners` | 6 个发布者公告相同命名空间，仅匹配源发送数据。单元测试另行区分流额度耗尽与轨道不存在。 |
+| 跨 Worker 拉流 | `multi-announce`、`multi-wt-pub`、`multi-wt-sub` | 两个 Worker 都观察到对象。区分上游确认与首帧到达，核对字节和顺序，并覆盖 WebTransport 发布与订阅两个方向。 |

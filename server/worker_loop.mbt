@@ -141,6 +141,7 @@ pub async fn WorkerRuntime::run(
   )
   defer loop_srv.close()
   let loop_bound_addr = loop_srv.addr
+  self.room_sync_origin = loop_bound_addr.to_string()
 
   let admin_srv_opt : @http.Server? = if self.cfg.admin_http.is_empty() {
     None
@@ -355,6 +356,8 @@ pub async fn WorkerRuntime::run(
     @driver.run_server_transport(
       quic_cfg,
       self.cert,
+      // L2 pull requests and QUIC responses must use the same time origin.
+      clock=ctx.clock,
       engine=self.cfg.quic_engine,
       congestion?=self.cfg.quic_cc,
       on_socket_bound=(udp_fd, _baddr) => {
@@ -622,7 +625,13 @@ pub async fn WorkerRuntime::run(
             self.check_publish_admission(tr, sid, pc.stream_grants, now_us)
           },
           on_sub_ok_ms=dur => self.observe_sub_setup_ms(dur),
-          on_upstream_ok_ms=dur => self.observe_upstream_setup_ms(dur),
+          on_upstream_ok_ms=dur => {
+            self.observe_upstream_setup_ms(dur)
+            // Attach waiting viewers before reading media adjacent to the ACK.
+            if self.loop_pulls.length() > 0 {
+              self.wake_all_rendezvous(ctx, now_us)
+            }
+          },
         )
       },
     )

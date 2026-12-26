@@ -21,12 +21,11 @@ fn WorkerRuntime::check_publish_admission(
   let bound = self.relay.is_publisher_bound(track)
   guard self.cfg.auto_room_catalog &&
     self.cfg.server_mode == Sfu &&
-    parse_room_participant_ns(track.track_ns) is Some((room, uid)) &&
-    (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
-    is Some(name) else {
+    RoomTrackKey::from_track(track) is Some(key) else {
     return if bound { busy } else { None }
   }
-  if !bound && !self.has_room_source(room, uid, name) {
+  let { room, uid, name, } = key
+  if !bound && !self.has_room_source(key) {
     return None
   }
   guard self.auth.is_enabled() &&
@@ -37,15 +36,14 @@ fn WorkerRuntime::check_publish_admission(
     return busy
   }
   let gen = grants[index].claims.generation
-  if self.local_room_tracks.get((room, uid, name)) is Some((pid, _)) {
-    self.probe_room_publisher(pid, room, uid, name, gen, now_us)
+  if self.local_room_tracks.get(key) is Some((pid, _)) {
+    self.probe_room_publisher(pid, key, gen, now_us)
   } else {
     for i in 0..<self.cfg.workers {
-      if self.sibling_room_tracks.get((i.to_byte(), room, uid, name))
-        is Some(id) &&
-        id > 0L {
+      if self.sibling_room_tracks.get((i.to_byte(), key)) is Some(id) && id > 0L {
         self.enqueue_room_sync_json({
           "op": "probe_pub",
+          "owner": Json::number(i.to_double()),
           "room": Json::string(room),
           "uid": Json::string(uid),
           "track": Json::string(name),
@@ -63,22 +61,12 @@ fn WorkerRuntime::check_publish_admission(
 fn WorkerRuntime::probe_room_publisher(
   self : WorkerRuntime,
   pid : @relay.PeerId,
-  room : String,
-  uid : String,
-  name : String,
+  key : RoomTrackKey,
   generation : Int64,
   now_us : Int64,
 ) -> Unit {
-  let target : @wire.FullTrackName = {
-    track_ns: {
-      parts: [
-        b"room",
-        @cluster.string_to_utf8_bytes(room),
-        @cluster.string_to_utf8_bytes(uid),
-      ],
-    },
-    name: @cluster.string_to_utf8_bytes(name),
-  }
+  let target = key.to_track()
+  let { room, uid, .. } = key
   let same_member = fn(
     streams : Array[(UInt64, SubStreamKind)],
     grants : Array[StreamAuthGrant],

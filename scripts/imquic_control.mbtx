@@ -9,13 +9,19 @@ import {
 }
 ----
 
-// Run against a disposable interop relay with its development certificate.
-// The recorded suite starts fresh relays and preserves each stage separately.
+// Run against disposable interop relays with development certificates.
 
 ///|
 let cases : Array[String] = [
   "setup-only", "announce-only", "publish-namespace-done", "subscribe-error", "rendezvous-timeout",
   "announce-subscribe", "subscribe-before-announce",
+]
+
+///|
+let release_stages : Array[String] = [
+  "isolated", "continuous", "fresh-raw", "fresh-wt", "recovery", "sg", "dg", "wt",
+  "multi", "multi-announce", "multi-wt-pub", "multi-wt-sub", "late", "multi-late",
+  "missing", "multi-missing", "owners", "multi-owners", "multi-local-owners", "multi-recovery",
 ]
 
 ///|
@@ -114,7 +120,7 @@ async fn run_case(
 fn runner_kind(blob : String) -> String {
   match blob {
     "e2af88b985e3d0e7542570b565f0907426fab3f5" => "upstream"
-    "70e7b6b1d43c1bf2baa74cdd35e28ed83f8b0331" => "lifecycle-patch"
+    "f9d44d6ef9408fb1d9767cd0deb6622ee0c74464" => "lifecycle-patch"
     _ => "custom"
   }
 }
@@ -310,11 +316,38 @@ async fn digest(path : String) -> String {
 }
 
 ///|
+async fn linked_library(
+  binary : String,
+  examples : String,
+  strict : Bool,
+) -> String {
+  for line in read_command("ldd", [binary]).split("\n") {
+    if line.trim().has_prefix("libimquic.so") &&
+      line.split_once(" => ") is Some((_, dest)) &&
+      dest.split_once(" (") is Some((lib, _)) {
+      let real = read_command("realpath", [lib.to_owned()])
+      if strict &&
+        real !=
+        read_command("realpath", [examples + "/../src/.libs/libimquic.so"]) {
+        fail("Unexpected imquic library for " + binary)
+      }
+      return real
+    }
+  }
+  fail("Cannot identify the imquic library for " + binary)
+}
+
+///|
 async fn provenance(
   examples : String,
   prefix : String,
   strict : Bool,
-) -> Array[String] {
+) -> (String, Array[String]) {
+  guard read_command("git", [
+    "status", "--porcelain", "--untracked-files=normal",
+  ]).is_empty() else {
+    fail("Record from a clean LunaCast checkout")
+  }
   let blob = read_command("git", [
     "-C", examples, "hash-object", "moq-interop-test.c",
   ])
@@ -326,6 +359,10 @@ async fn provenance(
     "platform=" + read_command("uname", ["-srm"]),
     "moonc=" + read_command("moonc", ["-v"]),
     "sha256.lunacast=" + digest(server_bin),
+    "sha256.lunacast-cli=" +
+    digest(
+      "_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe",
+    ),
   ]
   for
     (name, dir, wanted) in [
@@ -365,25 +402,8 @@ async fn provenance(
     }
     info.push("sha256." + name + "=" + digest(binary))
     if linux {
-      let loaded = read_command("ldd", [binary])
-      let mut found = false
-      for line in loaded.split("\n") {
-        if line.trim().has_prefix("libimquic.so") &&
-          line.split_once(" => ") is Some((_, dest)) &&
-          dest.split_once(" (") is Some((lib, _)) {
-          let real = read_command("realpath", [lib.to_owned()])
-          if strict &&
-            real !=
-            read_command("realpath", [examples + "/../src/.libs/libimquic.so"]) {
-            fail("Unexpected imquic library for " + name)
-          }
-          info.push("sha256." + name + ".libimquic=" + digest(real))
-          found = true
-        }
-      }
-      if !found {
-        fail("Cannot identify the imquic library for " + name)
-      }
+      let real = linked_library(binary, examples, strict)
+      info.push("sha256." + name + ".libimquic=" + digest(real))
     }
   }
   if !linux && @fs.exists(examples + "/../src/.libs/libimquic.dylib") {
@@ -392,7 +412,7 @@ async fn provenance(
       digest(examples + "/../src/.libs/libimquic.dylib"),
     )
   }
-  info
+  (runner_kind(blob), info)
 }
 
 ///|
@@ -516,7 +536,7 @@ async fn run_stage(
   stage : String,
   cpu : String,
 ) -> Bool {
-  let multi = stage == "multi"
+  let multi = stage == "multi" || stage.has_prefix("multi-")
   let remote = @env.get_env_var(
     if multi {
       "IMQUIC_MULTI_HOST"
@@ -579,6 +599,13 @@ async fn run_stage(
     }
     defer (if server is Some(s) { s.cancel() })
     let controller = prefix + "interop-test"
+    let deliver = async fn() {
+      @process.run("moon", [
+        "run", "--deny-warn", "scripts/imquic_media.mbtx", "--", dir, prefix, stage,
+        host, port, admin, cpu,
+      ]) ==
+      0
+    }
     let ok = match stage {
       "isolated" | "continuous" => {
         let continuous = stage == "continuous"
@@ -589,6 +616,10 @@ async fn run_stage(
         let protocol = if stage == "fresh-raw" { "raw" } else { "wt" }
         control(controller, host, port, dir, true, cpu, transports=[protocol]) ==
         0
+      }
+      "multi-recovery" => {
+        lose_publisher(group, prefix, port, dir, cpu, admin)
+        deliver()
       }
       "recovery" => {
         lose_publisher(group, prefix, port, dir, cpu, admin)
@@ -610,16 +641,21 @@ async fn run_stage(
         .any(line => {
           line.has_prefix("lunacast_subscribe_setup_duration_ms_count{") &&
           line.has_suffix("} 1")
-        })
+        }) &&
+        after
+        .split("\n")
+        .any(line => {
+          line.has_prefix("lunacast_objects_in_total{") &&
+          line.has_suffix("} 0")
+        }) &&
+        deliver()
       }
-      _ =>
-        @process.run("moon", [
-          "run", "--deny-warn", "scripts/imquic_media.mbtx", "--", dir, prefix, stage,
-          host, port, admin, cpu,
-        ]) ==
-        0
+      _ => deliver()
     }
-    ok && !(server is Some(s) && s.try_wait() is Some(_))
+    if server is Some(s) && s.try_wait() is Some(_) {
+      fail("Unexpected relay exit in " + stage)
+    }
+    ok
   })
 }
 
@@ -672,7 +708,127 @@ async fn suite(
 }
 
 ///|
-async fn record(strict : Bool) -> Unit {
+/// Build only the comparison executable. Keep the original source tree, client
+/// binaries and shared library intact and record the loaded library separately.
+async fn comparison_controller(
+  examples : String,
+  work : String,
+  root : String,
+) -> String {
+  let source = work + "/moq-interop-test.c"
+  let prefix = work + "/imquic-moq-"
+  let exe = prefix + "interop-test"
+  @shell.Cmd("patch", [
+    "-s",
+    "-f",
+    "--fuzz=0",
+    "-o",
+    source,
+    examples + "/moq-interop-test.c",
+    "docs/interop/imquic-134ccba-endpoint-lifecycle.patch",
+  ]).run()
+  let blob = read_command("git", ["hash-object", source])
+  guard runner_kind(blob) == "lifecycle-patch" else {
+    fail("Unexpected comparison source")
+  }
+  let args = [
+    "-Wall",
+    "-g",
+    "-O2",
+    "-I" + examples + "/../src",
+    "-I" + examples,
+    "-o",
+    exe,
+    source,
+    examples + "/imquic_moq_interop_test-moq-interop-test-options.o",
+    examples + "/imquic_moq_interop_test-moq-utils.o",
+    "-L" + examples + "/../src/.libs",
+    "-limquic",
+  ]
+  for
+    flag in read_command("pkg-config", ["--cflags", "--libs", "glib-2.0"]).split(
+      " ",
+    ) {
+    if !flag.is_empty() {
+      args.push(flag.to_owned())
+    }
+  }
+  @shell.Cmd("cc", args).run()
+  let lib = linked_library(exe, examples, true)
+  @fs.write_file(
+    root + "/companion.txt",
+    [
+      "runner=" + runner_kind(blob),
+      "runner_blob=" + blob,
+      "sha256.interop-test=" + digest(exe),
+      "sha256.interop-test.libimquic=" + digest(lib),
+    ].join("\n") +
+    "\n",
+  )
+  prefix
+}
+
+///|
+/// The unmodified native comparison is diagnostic. A missing log, relay
+/// failure, or failed comparison controller still fails the job.
+async fn compare_native(
+  examples : String,
+  original : String,
+  meta : Array[String],
+) -> Unit {
+  let root = "_build/interop-native/\{@env.now()}"
+  guard !@fs.exists(root) else { fail("Existing evidence " + root) }
+  @fs.mkdir(root, recursive=true)
+  @fs.write_file(root + "/versions.txt", meta.join("\n") + "\n")
+  let work = @fs.tmpdir(prefix="lunacast-imquic-")
+  defer @fs.rmdir(work, recursive=true)
+  let companion = comparison_controller(examples, work, root)
+  let stages = ["continuous", "fresh-raw", "fresh-wt"]
+  let runs = ["continuous/raw", "continuous/wt", "fresh-raw/raw", "fresh-wt/wt"]
+  let mut valid = true
+  let summary : Array[String] = []
+  for (name, prefix) in [("upstream", original), ("lifecycle-patch", companion)] {
+    for round in 1..<=2 {
+      let base = root + "/\{name}/round-\{round}"
+      let ok = suite(prefix, base, stages, "native")
+      let result = "runner=\{name} round=\{round} passed=\{ok}"
+      summary.push(result)
+      @fs.write_file(root + "/summary.txt", summary.join("\n") + "\n")
+      let mut failed_controller = false
+      for run in runs {
+        let path = base + "/" + run + "-continuous"
+        for ext in [".status", ".stderr", ".tap", ".outcome"] {
+          if !@fs.exists(path + ext) {
+            valid = false
+          }
+        }
+        if @fs.exists(path + ".status") &&
+          !@fs.read_file(path + ".status").text().has_suffix(" verdict=0\n") {
+          failed_controller = true
+        }
+      }
+      for stage in stages {
+        let status = @fs.read_file(base + "/" + stage + ".status").text()
+        if status != "\{stage} passed=true\n" &&
+          status != "\{stage} passed=false\n" {
+          valid = false
+        }
+      }
+      if !ok && name == "upstream" && failed_controller {
+        println(
+          "::warning::Default scheduler comparison \{result}, inspect \{base}",
+        )
+      } else if !ok || failed_controller {
+        valid = false
+      }
+    }
+  }
+  guard valid else { fail("Inspect " + root) }
+  println("IMQUIC_COMPARISON_RECORDED " + root)
+}
+
+///|
+async fn record(strict : Bool, compare : Bool) -> Unit {
   guard @env.get_env_var("IMQUIC_EXAMPLES_DIR") is Some(examples) &&
     examples.has_prefix("/") else {
     fail(
@@ -682,20 +838,19 @@ async fn record(strict : Bool) -> Unit {
   for name in ["IMQUIC_SINGLE_HOST", "IMQUIC_MULTI_HOST", "ALLOW_SKIP"] {
     @env.unset_env_var(name)
   }
-  guard read_command("git", [
-    "status", "--porcelain", "--untracked-files=normal",
-  ]).is_empty() else {
-    fail("Record from a clean LunaCast checkout")
-  }
   @shell.Cmd("moon", [
-    "build", "--target", "native", "--release", "cmd/lunacast",
+    "build", "--target", "native", "--release", "cmd/lunacast", "cmd/lunacast-cli",
   ]).run()
-  let cpu = scheduling()
   let prefix = clients(examples)
-  let meta = provenance(examples, prefix, strict)
-  let runner = runner_kind(
-    read_command("git", ["-C", examples, "hash-object", "moq-interop-test.c"]),
-  )
+  let (runner, meta) = provenance(examples, prefix, strict)
+  if compare {
+    compare_native(examples, prefix, meta)
+    guard provenance(examples, prefix, strict) == (runner, meta) else {
+      fail("Original inputs changed during comparison")
+    }
+    return
+  }
+  let cpu = scheduling()
   let root = "_build/interop/\{@env.now()}-\{runner}"
   let rounds = if strict { 2 } else { 1 }
   let mut success = true
@@ -707,21 +862,11 @@ async fn record(strict : Bool) -> Unit {
       base + "/versions.txt",
       meta.join("\n") + "\nstarted_ms=\{@env.now()}\n",
     )
-    if !suite(
-        prefix,
-        base,
-        [
-          "isolated", "continuous", "fresh-raw", "fresh-wt", "recovery", "sg", "dg",
-          "wt", "multi",
-        ],
-        cpu,
-      ) {
+    if !suite(prefix, base, release_stages, cpu) {
       success = false
     }
   }
-  guard success &&
-    provenance(examples, prefix, strict) == meta &&
-    read_command("git", ["status", "--porcelain", "--untracked-files=normal"]).is_empty() else {
+  guard success && provenance(examples, prefix, strict) == (runner, meta) else {
     fail("Inspect " + root)
   }
   println("IMQUIC_EVIDENCE_OK " + root)
@@ -730,8 +875,8 @@ async fn record(strict : Bool) -> Unit {
 ///|
 async fn main {
   let args = @env.args()
-  if args is [_, "--record" | "--record-pair"] {
-    record(args[1] == "--record-pair")
+  if args is [_, "--record" | "--record-pair" | "--compare-native"] {
+    record(args[1] != "--record", args[1] == "--compare-native")
     return
   }
   if args is [_, "--suite", _] || args is [_, "--suite", _, "--continuous"] {
@@ -743,19 +888,19 @@ async fn main {
     }
     if own_relay {
       @shell.Cmd("moon", [
-        "build", "--target", "native", "--release", "cmd/lunacast",
+        "build", "--target", "native", "--release", "cmd/lunacast", "cmd/lunacast-cli",
       ]).run()
     }
     let mode = if args.length() == 4 { "continuous" } else { "isolated" }
     let root = "_build/interop/\{@env.now()}-" + mode
-    let stages = [mode, "sg", "dg", "wt", "multi"]
+    let stages = [mode, "sg", "dg", "wt", "multi", "multi-announce"]
     if !suite(clients(args[2]), root, stages, scheduling()) {
       @env.exit(1)
     }
     println("ALL_PHASE5_IMQUIC_INTEROP_PASSED")
     return
   }
-  if args.length() == 2 && args[1] == "--self-test" {
+  if args is [_, "--self-test"] {
     let one = ["setup-only"]
     let ok = "1..1\nok 1 - setup-only\n"
     guard valid_tap(ok, one) else { fail("valid result rejected") }

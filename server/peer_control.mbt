@@ -477,6 +477,7 @@ fn ActivePeerConn::dispatch_moqt_events(
             while k < self.upstream_pulls.length() {
               if self.upstream_pulls[k].srv_bsid == stream_id {
                 let pull = self.upstream_pulls.remove(k)
+                pull.cancel_remaining(now_us, find_conn_by_peer)
                 // A reply can arrive after the deadline but before the next tick.
                 if now_ms >= pull.deadline_ms {
                   ignore(self.moqt.cancel_request(stream_id))
@@ -619,6 +620,9 @@ fn ActivePeerConn::dispatch_moqt_events(
                     Some(pull.track) else {
                     continue
                   }
+                  if w.complete_sibling(Ok(())) {
+                    continue
+                  }
                   let props = if w.include_props {
                     track_properties
                   } else {
@@ -720,11 +724,14 @@ fn ActivePeerConn::dispatch_moqt_events(
             while k < self.upstream_pulls.length() {
               if self.upstream_pulls[k].srv_bsid == stream_id {
                 let pull = self.upstream_pulls.remove(k)
-                if (
-                    error_code == @wire.req_err_timeout ||
-                    error_code == @wire.req_err_does_not_exist
-                  ) &&
-                  self.retry_pull(pull, relay, now_us, find_conn_by_peer) {
+                if retryable_pull_error(error_code) &&
+                  self.retry_pull(
+                    pull,
+                    relay,
+                    now_us,
+                    find_conn_by_peer,
+                    refusal=error_code,
+                  ) {
                   break
                 }
                 fail_upstream_pull(

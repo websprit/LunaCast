@@ -31,6 +31,21 @@ fn direct_sites(body : StringView) -> Int32 {
 }
 
 ///|
+/// Match multiline static definitions only. A prototype before a different
+/// definition must never lend its name to that function's body.
+fn generated_definition(section : StringView) -> (StringView, StringView)? {
+  guard section.split_once("\n") is Some((signature, rest)) &&
+    signature.contains("websprit8lunacast") &&
+    signature.has_suffix("(") &&
+    rest.split_once("\n) {\n") is Some((params, definition)) &&
+    !params.contains(");") &&
+    definition.split_once("\n}") is Some((body, _)) else {
+    return None
+  }
+  Some((signature, body))
+}
+
+///|
 async fn check_file(file : String, functions : Array[String]) -> Unit {
   println("Checking " + file)
   let source = @fs.read_file(file).text()
@@ -40,17 +55,11 @@ async fn check_file(file : String, functions : Array[String]) -> Unit {
   let found : Set[String] = Set([])
   let mut unexpected = 0
   for section in source.split("\nstatic ") {
-    guard section.split_once("\n") is Some((signature, rest)) else { continue }
-    if !signature.contains("websprit8lunacast") {
+    guard generated_definition(section) is Some((signature, body)) else {
       continue
     }
     for name in functions {
       if !signature.has_suffix(name + "(") {
-        continue
-      }
-      // Forward declarations end with ');' and have no function body.
-      guard rest.split_once("\n) {\n") is Some((_, definition)) &&
-        definition.split_once("\n}") is Some((body, _)) else {
         continue
       }
       if found.contains(name) {
@@ -83,12 +92,8 @@ async fn check_empty_polls(file : String) -> Unit {
     missing.insert(name + "22take__actions__if__any(")
   }
   for section in source.split("\nstatic ") {
-    guard section.split_once("\n") is Some((signature, rest)) &&
-      signature.contains("websprit8lunacast") &&
-      signature.has_suffix("__if__any(") &&
-      rest.split_once("\n) {\n") is Some((params, definition)) &&
-      !params.contains(");") &&
-      definition.split_once("\n}") is Some((body, _)) else {
+    guard generated_definition(section) is Some((signature, body)) &&
+      signature.has_suffix("__if__any(") else {
       continue
     }
     let mut found = None
@@ -112,6 +117,14 @@ async fn check_empty_polls(file : String) -> Unit {
 
 ///|
 async fn main {
+  let sig = "int websprit8lunacast_check(\nint x"
+  let definition = sig + "\n) {\nreturn x;\n}\n"
+  let prototype = sig + "\n);\n"
+  guard generated_definition(definition[:]) is Some((_, "return x;")) &&
+    generated_definition(prototype[:]) is None &&
+    generated_definition((prototype + definition)[:]) is None else {
+    fail("Generated C definition matching failed")
+  }
   let root = "_build/native/release/build/websprit/lunacast/"
   // The server strips configuration extraction as dead code. Always check
   // the FFI build too, including when inspecting an explicit server C file.

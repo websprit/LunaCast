@@ -96,19 +96,26 @@ fn WorkerRuntime::handle_sub_miss(
   self : WorkerRuntime,
   ctx : WorkerRunCtx,
   track : @wire.FullTrackName,
+  from_sibling~ : Bool = false,
 ) -> Bool {
   let tkey = @relay.encode_track_key(track)
   // Fast idempotence guard: if an L2 or L3 pull is already active or in-flight for `track`,
   // NEVER re-acquire `loop_pulls` or push duplicate requests on `tick_rendezvous` retries!
-  if self.relay.is_publisher_bound(track) ||
-    self.loop_pulls.has_track(track) ||
-    self.active_l2_pulls.contains(tkey) ||
-    self.active_l3_pulls.contains(tkey) {
+  if self.relay.is_publisher_bound(track) || self.active_l3_pulls.contains(tkey) {
     return true
+  }
+  if self.loop_pulls.has_track(track) || self.active_l2_pulls.contains(tkey) {
+    // Two workers with stale announcements may ask one another. An inbound
+    // sibling probe must never wait on this worker's own outgoing L2 probe.
+    return !from_sibling
   }
 
   // 1. Check intra-node sibling workers first (Level 2: 32B Loopback TCP, 0 crypto).
-  let target_sibling = self.find_sibling_owner(track.track_ns)
+  let target_sibling = if from_sibling {
+    None
+  } else {
+    self.find_sibling_owner(track.track_ns)
+  }
   if target_sibling is Some(owner_slot) && owner_slot != self.cfg.worker_slot {
     if self.loop_pulls.acquire(track, owner_slot) is Some((slot_id, is_first)) {
       if is_first {
@@ -125,6 +132,11 @@ fn WorkerRuntime::handle_sub_miss(
       }
       return true
     }
+  }
+
+  // Local publishers can serve this track without an inter-node detour.
+  if self.relay.has_namespace_publisher(track.track_ns, self.loop_sub_peer) {
+    return false
   }
 
   // 2. Check inter-node `ClusterDirectory` origins (Level 3: Raw QUIC mTLS single-pull),
@@ -151,6 +163,9 @@ fn WorkerRuntime::handle_sub_miss(
         track,
         self.cfg.workers.to_byte(),
       )
+      if from_sibling && rw != self.cfg.worker_slot {
+        return false
+      }
       if rw != self.cfg.worker_slot && self.lookup_sibling_addr(rw) is Some(_) {
         if self.loop_pulls.acquire(track, rw) is Some((slot_id, is_first)) {
           if is_first {

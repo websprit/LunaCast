@@ -78,10 +78,21 @@ fn fail_upstream_pull(
     Array[@wire.KeyValuePair],
   ) -> Unit = (_, _, _, _, _) => (),
 ) -> Unit {
+  pull.cancel_remaining(now_us, find_conn_by_peer)
+  let (error_code, reason) = if pull.routes.refusal !=
+    @wire.req_err_does_not_exist &&
+    error_code == @wire.req_err_does_not_exist {
+    (pull.routes.refusal, b"not all upstream candidates could be checked")
+  } else {
+    (error_code, reason)
+  }
   for w in pull.waiters {
     let (w_peer, w_sid) = (w.peer, w.stream)
     guard relay.subscription_track(w_peer, w.request) == Some(pull.track) &&
       relay.unsubscribe(w_peer, w.request) else {
+      continue
+    }
+    if w.complete_sibling(Err(error_code)) {
       continue
     }
     if find_conn_by_peer(w_peer) is Some((w_conn, w_sess)) {
@@ -475,6 +486,7 @@ fn dispatch_upstream_action(
 ) -> Unit {
   match uact {
     @relay.SubscribeUpstream(peer=up_peer, track_id=tid, track=utr, filter~) => {
+      let mut started = None
       let open = fn(peer : @relay.PeerId) {
         guard find_conn_by_peer(peer) is Some((conn, sess)) &&
           !conn.closed &&
@@ -487,16 +499,19 @@ fn dispatch_upstream_action(
         }
         let skipped = if peer == up_peer { None } else { Some(up_peer) }
         guard conn.start_pull(sess, tid, utr, filter, now_us, now_ms, skipped?)
-          is Some(sid) else {
+          is Some(pull) else {
           return false
         }
-        on_opened_pull(conn, sid)
+        started = Some(pull)
+        on_opened_pull(conn, pull.srv_bsid)
         true
       }
       // A disconnected owner or exhausted QUIC stream credit cannot
       // host a request to be retried on the next timer tick.
       if !open(up_peer) && !relay.retry_pending_pull(tid, up_peer, [], open) {
         on_open_failed()
+      } else if started is Some(pull) {
+        pull.ask_publishers(relay, now_us, find_conn_by_peer)
       }
     }
     @relay.UnsubscribeUpstream(peer=up_peer, track_id=tid, ..) =>
@@ -505,6 +520,7 @@ fn dispatch_upstream_action(
         while i < up_conn.upstream_pulls.length() {
           if up_conn.upstream_pulls[i].track_id == tid {
             let pull = up_conn.upstream_pulls.remove(i)
+            pull.cancel_remaining(now_us, find_conn_by_peer)
             ignore(up_conn.moqt.cancel_request(pull.srv_bsid))
             up_conn.flush_moqt(up_sess, now_us)
             return
@@ -513,9 +529,11 @@ fn dispatch_upstream_action(
         }
         let mut j = 0
         while j < up_conn.req_streams.length() {
-          if up_conn.req_streams[j].1 is UpstreamSub(utid, _, _) && utid == tid {
+          if up_conn.req_streams[j].1 is UpstreamSub(utid, _, rx_alias) &&
+            utid == tid {
             let bsid = up_conn.req_streams[j].0
             ignore(up_conn.remove_req_stream(bsid))
+            relay.unregister_publisher(up_peer, rx_alias)
             ignore(up_conn.moqt.cancel_request(bsid))
             up_conn.flush_moqt(up_sess, now_us)
             return
@@ -789,8 +807,8 @@ fn ActivePeerConn::tick_upstream_pulls(
   let mut closed_any = false
   while i < self.upstream_pulls.length() {
     let pending = self.upstream_pulls[i]
-    if now_ms >= pending.retry_ms &&
-      self.retry_pull(pending, relay, now_us, find_conn_by_peer) {
+    if now_ms >= pending.routes.retry_ms &&
+      self.retry_pull(pending, relay, now_us, find_conn_by_peer, silent=true) {
       ignore(self.upstream_pulls.remove(i))
       ignore(self.moqt.cancel_request(pending.srv_bsid))
       closed_any = true
@@ -864,7 +882,7 @@ fn ActivePeerConn::tick_rendezvous(
   let mut idx = 0
   while idx < self.pending_rendezvous.length() {
     let rv = self.pending_rendezvous[idx]
-    if relay.find_track(rv.track) is Some(_) {
+    if rv.ready(relay, self.peer_id, now_ms, on_local_sub_miss) {
       ignore(self.pending_rendezvous.remove(idx))
       if self.check_request_auth(
           rv.stream_id,
@@ -909,10 +927,6 @@ fn ActivePeerConn::tick_rendezvous(
       ignore(self.moqt.respond_error(rv.stream_id, err_code, reason~))
       changed = true
     } else {
-      ignore(on_local_sub_miss(rv.track))
-      if relay.find_track(rv.track) is Some(_) {
-        continue
-      }
       idx += 1
     }
   }

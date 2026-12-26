@@ -105,6 +105,7 @@ pub async fn run_server_transport(
   cfg : QuicServerConfig,
   cert : ServerCert,
   engine~ : QuicEngine = MoonQuic,
+  clock~ : MonotonicClock = MonotonicClock::start(),
   congestion? : QuicCongestion,
   on_ready~ : (@socket.Addr) -> Unit,
   on_socket_bound~ : (Int32, @socket.Addr) -> Unit raise = (_, _) => (),
@@ -119,6 +120,7 @@ pub async fn run_server_transport(
       cfg,
       cert,
       congestion=congestion.unwrap_or(NewReno),
+      clock~,
       on_ready~,
       on_socket_bound~,
       on_kick_ready~,
@@ -190,7 +192,6 @@ pub async fn run_server_transport(
     )
   }
   let bound = @socket.Addr::parse("\{literal[:colon]}:\{port}")
-  let clock = MonotonicClock::start()
   let lookup = fn(cid) { plugin.peers.get(cid) }
   let reload = fn(cert) { plugin.reload(cert) }
   on_ready(bound)

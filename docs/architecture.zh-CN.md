@@ -1,4 +1,4 @@
-# LunaCast 极致性能分布式工程架构蓝图（v0.2.4）
+# LunaCast 极致性能分布式工程架构蓝图（v0.2.5）
 
 [English](./architecture.md) | 简体中文
 
@@ -194,11 +194,11 @@ flowchart TD
 - 三级级联最多跟踪 256 个聚合前缀。首次公告及路径变更按先进先出顺序共享令牌桶，续租和撤销各自独立调度。本地发布者优先。实际容量还受后端写入延迟限制。
 - 通过 `lunacast_route_leases` 查看普通和级联路由的待处理、有效及已过期数量，结合 `lunacast_route_write_failures_total` 识别写入失败。指标反映 Worker 最后一次确认的状态，目录丢失数据后，指标与实际状态之间可能存在短暂差异。
 - `server/directory_sync.mbt` 负责心跳和增量同步，`route_leases.mbt` 管理普通路由，`route_owners.mbt` 处理同机所有权，`route_mirror.mbt` 刷新远端镜像。L2 控制写入超时为 250 毫秒，连接与握手共用 1 秒。一次性的撤权、静音、房间和排空广播可绕过连接失败后的 500 毫秒退避。Worker 重启后若回放失败，下次按最新策略和房间状态重试。
-- 每条 L3 连接单独分配内部 Relay 对端，允许多个源站同时使用轨道别名零。原生与 Mesh 客户端在 FIN 后通告补充的流额度。使用固定版本的 MoonQUIC 分支时，单路径客户端额外记录通过验证的应用数据包，用于判断连接是否空闲。连接时钟从建连时起算，Relay 缓存过期时间仍使用 Worker 时钟。
+- 每条 L3 连接单独分配内部 Relay 对端，允许多个源站同时使用轨道别名零。原生与 Mesh 客户端在 FIN 后通告补充的流额度。使用固定版本的 MoonQUIC 分支时，单路径客户端额外记录通过验证的应用数据包，用于判断连接是否空闲。连接时钟从建连时起算，Relay 缓存过期时间仍使用 Worker 时钟。 QUIC 和 Mesh 监听端与 Worker 共用单调时钟，按统一时间基准计算拉流期限和媒体时间戳。
 - QUIC 和 WebSocket 共用 `media_rate_limiter.mbt` 和 `sfu_demand.mbt`。每个连接分别累计不足 1 字节的限速额度，每次 SFU 调度只为每条视频轨解析一次分层信息。Worker 0 读取 312、392 和 472 字节的指标快照。472 字节格式单列上游拉流建立耗时，下游按成功确认的订阅计数。
-- 命名空间拉流共用一个截止时间。首个上游无响应时，每 500 毫秒检查其他已公告相同命名空间的合格候选，最多切换四次，总计 2.5 秒。连接断开或流额度耗尽可提前切换。发布权限仍在确认时校验。没有发布者时的 `RENDEZVOUS_TIMEOUT` 单独处理。
-- 自动房间目录按 Worker、房间、成员、轨道名及发布实例跟踪归属。撤销和 Worker 重启只清理对应来源，最后一个来源退出时才清理目录及 Dynacast。相同账号重入可触发旧连接存活探测，探测不授予替换权限。
-- MOQT 和 WebTransport 在热路径使用 `take_events_if_any()` 与 `take_actions_if_any()`。空队列返回 `None`，已有批次与回调写入的新事件相互独立。
+- `RENDEZVOUS_TIMEOUT` 为正时，等待期间到达的匹配前缀公告可触发拉流。没有指定等待且没有可用源时返回 `DOES_NOT_EXIST`。每个 Worker 同时向最多 128 个不同的匹配发布者请求轨道，每 500 毫秒检查新增候选，共用 2.5 秒的截止时间。容量耗尽时可返回 `EXCESSIVE_LOAD`。本机与其他 Worker 的候选共用一次订阅，采用首个通过鉴权并完成绑定的发布者。L2 只在绑定后确认，另行统计首帧到达耗时。内部 `control_only` 订阅只保留上游引用，TCP 发送端负责回放和实时对象，不在对端节奏控制队列中重复缓存。
+- 自动房间目录按 Worker、房间、成员、轨道名及发布实例跟踪归属。撤销和 Worker 重启只清理对应来源，最后一个来源退出时才清理目录及 Dynacast。相同账号重入可触发旧连接存活探测，探测不授予替换权限。 Worker 每 3 秒分段交换活跃发布编号，每段独立覆盖一个区间，最多 256 项。缺失编号只清除该区间内的过期记录。归属探测也可让持有者确认撤销或重新公告当前实例。
+- MOQT 和 WebTransport 在热路径使用 `take_events_if_any()` 与 `take_actions_if_any()`。空队列返回 `None`，非空批次独立交付，回调中新写入的事件在下一次轮询时交付。
 
 ---
 
@@ -291,6 +291,7 @@ Windows CI 分别检查 Native 和 Wasm-GC。`moonbitlang/async@0.22.11` 的 Win
 - **输入完整性** CLI 对 `len32` 按无符号大端长度逐帧读取。超过 16 MiB 或在帧头、载荷中途到达 EOF 时，发布端报告出错帧的起始字节，发送 `PUBLISH_DONE` 的 `MALFORMED_TRACK` 状态并以非零状态退出。订阅端保留已接收的完整前缀并报告错误。
 - **音频策略** CLI 与 Python 进程桥接在音频建轨时同时声明 `MAX_CACHE_DURATION=0` 和应用属性 `0x3C01`（`lunacast/audio`）。旧版调用若在第一个对象才指定音频，桥接会在对象属性上携带同一标记。中继在写入缓存前应用该策略，清除原有缓存并将策略传到下游。媒体类型一旦确定，桥接拒绝与其冲突的对象。
 - **浏览器实时订阅** 通过 `subscribeTrack(..., {deliveryTimeoutMs})` 调用新增的 `lunacast_client_subscribe_live`，默认值 0 保留原 ABI 路径。会议为音频请求 200 毫秒，为视频和屏幕共享请求 500 毫秒。同组独立对象流使用可区分的子组 ID。每个远端视频轨按 SFrame KID 和组整理乱序帧。默认新组等关键帧最多 200 毫秒，当前组等缺失帧最多 120 毫秒，缓存上限为 8 帧或 512 KiB。当前组的丢帧不会清空同轨同密钥的后续组。
+- **浏览器发布**通过 `publishConfirmedTrack` 同时等待写入完成和发布响应，超时关闭旧会话。每次 `unpublishTrack` 的默认期限为 2 秒，包含等待已排队的写入。会议页面并发启动各轨道的清理。
 - **视频恢复** 对已认证且带播放时间的帧，最多暂存 16 帧，总量仍不超过 512 KiB。当前轨道和密钥下有两张带播放时间的帧等待重排时，从上一次提交可显示画面或关键帧起计时 320 毫秒。即使没有新帧到达，到期也会请求刷新。缺帧提前补齐时取消计时。当前组即使只暂存了一帧，到修复期限也会请求刷新。该期限为 320 毫秒加剩余播放提前量，上限 460 毫秒。同轨请求共用 400 毫秒限频。当前组仍可等待参考帧，最迟到预定播放后 480 毫秒或入队后 600 毫秒，取较早者。早于关键帧到达的差分帧，须等同组首张差分帧推进解码后才能使用相同上限。计时仍从首次到达开始，刷新请求时机不变。新关键帧会取消旧组计时器。迟到超过 120 毫秒的差分帧不绘制。若紧邻的下一帧已可用，额外传输延迟超过 320 毫秒的画面也可仅用于解码。
 - **关键帧请求**可通过同一 worker 的 QUIC、WebTransport 或 WebSocket QMUX 传递给当前发布者。中继合并重复的 `NEW_GROUP_REQUEST`。若更高组号的请求派发失败，已接纳的组号仍受去重保护，订阅端可重试更高组号。在线更换发布者时清除旧缓存、待发媒体及组号，保留订阅和累计流数。
 - **浏览器控制流** 使用 WebTransport 发送顺序 200，优先于音频（100）、关键帧（50）、可选的关键帧校验数据（40）、选择性 FETCH 响应（30）、可选的滑动窗口校验（15）和基础层差分帧（10）。实际发送仍由传输层调度。订阅更新成功只表示本地写入端接纳了数据。关闭或重置请求流会取消该流排队中的更新。QMUX 的停止发送只影响写方向。视频重排器保留最近 4 秒内最多 128 个候选偏移量来估算最小传输延迟。认证或等待解码期间过期的候选值也会被移除。
@@ -416,7 +417,7 @@ LunaCast/
 | **Phase 2** | UDP、CID 路由与 WebTransport draft-17 | `scripts/bench_phase2_udp.sh` 报告双进程回环吞吐的最小值、中位数与最大值。`scripts/interop_phase2_chrome.sh` 在 Chrome 中验证 WebTransport 流、数据报、MOQT draft-23 发布订阅和优雅关闭。 |
 | **Phase 3** | MOQT draft-23、LOC 与 MSF | Native 和 Wasm-GC 测试覆盖线格式向量、异常输入、会话状态转换及 `ObjectChunk` 零拷贝交付。`scripts/interop_phase5_imquic.sh` 验证原生 QUIC 与 WebTransport 互操作。 |
 | **Phase 4** | 中继扇出、`TrackCache` 与 `PeerPacer` | `scripts/bench_phase4_relay.sh` 测量 4 KiB 对象一推百端的扇出延迟和 1,000 个对端的峰值 RSS 增量。长稳测试覆盖 64 MiB 缓存上限、对端进出、拥塞裁剪与资源回收。可通过 `SOAK_SECONDS` 设置时长。 |
-| **Phase 5** | Worker 故障、端口迁移、eBPF 分流、mTLS 级联与真实 QUIC 连接 RSS | `scripts/bench_phase5_cluster.sh` 强制终止四个 Worker 中的一个，要求至少保留 6 个订阅端、交付 180 个对象并完成 18 次端口迁移。独立探测等到订阅确认后再发送，按组号、对象编号和载荷核对，每个接收端只计一次。默认要求 100 个订阅端中至少 95 个收到数据，且每个订阅端平均 RSS 增量低于 64 KiB。 |
+| **Phase 5** | Worker 故障、端口迁移、eBPF 分流、mTLS 级联与真实 QUIC 连接 RSS | `scripts/bench_phase5_cluster.sh` 在组号 10 暂停，验证 Worker 3 的 PID、信号发送及进程退出后继续，要求至少保留 6 个订阅端、交付 180 个对象并完成 18 次端口迁移。独立的无故障回环测试按组号、对象编号和载荷核对，每个接收端只计一次。默认 100 个订阅端必须全部收到对象，每个订阅端平均 RSS 增量低于 64 KiB。 |
 | **Phase 6** | SFU、SFrame、Wasm-GC SDK、JWT 认证与房间管理 | Chrome 测试加载 `web/lunacast_wasm.wasm`，检查 WebTransport 和 WebSocket `QMUX-v1` 跨传输交付、MSF 房间目录和 LOC 关键帧。`scripts/test_sframe_webcrypto.mjs` 验证 MoonBit 与 WebCrypto 的加密和密钥轮换互操作。 |
 | **Phase 7** | Simulcast、`RelayEngine::rebind_subscription_track` 与房间令牌 | 浏览器示例验证按独立关键帧切换 MSF `altGroup` 中的轨道、保持订阅端 `tx_alias` 不变，并使用 `lunacast token` 签发的 JWT 加入房间。 |
 | **演进阶段 1–4** | 协议矩阵、SFrame 纪元轮换、集群路由、租户配额与 CLI | `scripts/check_protocol_matrix.py` 检查协议版本矩阵。`scripts/test_cli_e2e.sh` 验证媒体管道，`scripts/bench_netem_matrix.sh` 按配置的丢包、时延和乱序条件测量交付情况。 |

@@ -4,6 +4,7 @@ import {
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
   "moonbitlang/core/env",
+  "moonbitlang/core/string",
 }
 ----
 
@@ -79,6 +80,13 @@ fn validate(sent : String, received : String, mode : String) -> (Int32, Bool) {
     meta.all(key => key.has_suffix(delivery)) else {
     return (n, false)
   }
+  if mode.has_suffix("recovery") &&
+    (
+      !meta[0].has_prefix("group=0/id=0/payload=17 bytes/") ||
+      !meta[1].has_prefix("group=0/id=1/payload=2 bytes/")
+    ) {
+    return (n, false)
+  }
   if mode == "sg" {
     let lengths = []
     let mut ids = 0
@@ -101,14 +109,91 @@ fn validate(sent : String, received : String, mode : String) -> (Int32, Bool) {
 }
 
 ///|
+fn metric(body : String, name : String, workers~ : Int32 = 1) -> Int32 {
+  let prefix = "lunacast_" + name + "{"
+  let seen : Set[String] = Set([])
+  let mut result = 0
+  for line in body.split("\n") {
+    if line.has_prefix(prefix) && line.split_once("} ") is Some((labels, count)) {
+      if seen.contains(labels.to_owned()) {
+        return -1
+      }
+      let value = @string.parse_int(count) catch { _ => return -1 }
+      if value < 0 {
+        return -1
+      }
+      seen.insert(labels.to_owned())
+      result += value
+    }
+  }
+  if seen.length() == workers {
+    result
+  } else {
+    -1
+  }
+}
+
+///|
+/// The killed publisher stays connected. The original control run already
+/// completed one subscription. Require a second one with real media and
+/// account for every object before and after both replacement clients exit.
+fn recovery_ok(
+  body : String,
+  delivered~ : Int32 = 0,
+  endings~ : Int32 = 0,
+  multi~ : Bool = false,
+) -> Bool {
+  if multi {
+    // The replacement pair lands on two distinct workers. The old connection
+    // remains on a third. An unconfirmed hub there may exist until cancellation.
+    if delivered == 0 {
+      return metrics_ok(body, true, announced=true, stale=true) &&
+        metric(body, "active_peers", workers=4) == 3
+    }
+    let total = fn(name) { metric(body, name, workers=4) }
+    return delivered >= 3 &&
+      total("active_peers") == 1 &&
+      total("active_tracks") == 0 &&
+      total("cascade_active_pulls") == 0 &&
+      total("subscribe_setup_duration_ms_count") == 1 &&
+      total("upstream_setup_duration_ms_count") == 2 &&
+      total("first_frame_latency_ms_count") == 1 &&
+      total("objects_in_total") == 2 * (delivered + endings) &&
+      // Both workers ingest each object. Only the subscriber worker
+      // queues it in a MOQT pacer. L2 owns a separate TCP sink.
+      total("objects_fanned_out_total") == delivered + endings
+  }
+  let active = delivered == 0
+  let objects = metric(body, "objects_in_total")
+  metric(body, "active_peers") == (if active { 3 } else { 1 }) &&
+  metric(body, "active_tracks") == (if active { 1 } else { 0 }) &&
+  metric(body, "subscribe_setup_duration_ms_count") == 2 &&
+  metric(body, "upstream_setup_duration_ms_count") == 2 &&
+  (if active {
+    objects > 0
+  } else {
+    objects == delivered + endings &&
+    delivered >= 3 &&
+    metric(body, "objects_fanned_out_total") == delivered + endings
+  })
+}
+
+///|
 /// Require two distinct worker slots plus an active cascade on the same
 /// snapshot. A successful delivery on a single worker does not prove L2.
-fn metrics_ok(body : String, multi : Bool) -> Bool {
+fn metrics_ok(
+  body : String,
+  multi : Bool,
+  announced~ : Bool = false,
+  stale~ : Bool = false,
+) -> Bool {
   let slots : Set[String] = Set([])
   let caps : Set[String] = Set([])
-  let mut pulls = 0
+  let pulls : Set[String] = Set([])
+  let first : Set[String] = Set([])
   let mut downstream = 0
-  let mut upstream = 0
+  let upstream : Set[String] = Set([])
+  let objects : Set[String] = Set([])
   for line in body.split("\n") {
     // The four-worker supervisor receives 65 MiB for the whole node.
     if line.has_prefix("lunacast_cache_cap_bytes{") &&
@@ -116,6 +201,15 @@ fn metrics_ok(body : String, multi : Bool) -> Bool {
       suffix.split_once("\"") is Some((id, _)) &&
       line.has_suffix("} 17039360") {
       caps.insert(id.to_owned())
+    }
+    guard line.split_once("worker_slot=\"") is Some((_, tail)) &&
+      tail.split_once("\"") is Some((id, _)) else {
+      continue
+    }
+    if line.has_prefix("lunacast_objects_in_total{") &&
+      line.split_once("} ") is Some((_, count)) &&
+      (@string.parse_int(count) catch { _ => 0 }) > 0 {
+      objects.insert(id.to_owned())
     }
     if !line.has_suffix("} 1") {
       continue
@@ -126,18 +220,35 @@ fn metrics_ok(body : String, multi : Bool) -> Bool {
       slots.insert(id.to_owned())
     }
     if line.has_prefix("lunacast_cascade_active_pulls{") {
-      pulls += 1
+      pulls.insert(id.to_owned())
+    }
+    if line.has_prefix("lunacast_first_frame_latency_ms_count{") {
+      first.insert(id.to_owned())
     }
     if line.has_prefix("lunacast_subscribe_setup_duration_ms_count{") {
       downstream += 1
     }
     if line.has_prefix("lunacast_upstream_setup_duration_ms_count{") {
-      upstream += 1
+      upstream.insert(id.to_owned())
     }
   }
   downstream == 1 &&
-  upstream == 1 &&
-  (!multi || (slots.length() == 2 && pulls == 1 && caps.length() == 4))
+  upstream.length() == (if announced { 2 } else { 1 }) &&
+  (
+    !multi ||
+    (
+      slots.length() == (if stale { 3 } else { 2 }) &&
+      pulls.length() == 1 &&
+      caps.length() == 4 &&
+      objects.length() == 2 &&
+      pulls.iter().all(slot => first.contains(slot) && objects.contains(slot)) &&
+      objects
+      .iter()
+      .all(slot => {
+        slots.contains(slot) && (!announced || upstream.contains(slot))
+      })
+    )
+  )
 }
 
 ///|
@@ -152,8 +263,25 @@ fn self_test() -> Unit raise {
     !validate(source, sub, "sg").1 &&
     !validate(source, sub.replace(old="03", new="00"), "dg").1 &&
     !validate(source, sub.replace(old="id=1", new="id=3"), "dg").1 &&
-    !validate(source, sub + rx, "dg").1 else {
+    !validate(source, sub + rx, "dg").1 &&
+    !validate(source, "Subscription 0 accepted", "recovery").1 &&
+    !validate(source, "", "recovery").1 else {
     fail("Object verification failed")
+  }
+  let cleanup = "lunacast_active_peers{} 1\nlunacast_active_tracks{} 0\n" +
+    "lunacast_subscribe_setup_duration_ms_count{} 2\nlunacast_upstream_setup_duration_ms_count{} 2\n" +
+    "lunacast_objects_in_total{} 4\nlunacast_objects_fanned_out_total{} 4\n"
+  guard recovery_ok(cleanup, delivered=4) &&
+    !recovery_ok(cleanup) &&
+    !recovery_ok(cleanup, delivered=3) &&
+    recovery_ok(cleanup, delivered=3, endings=1) &&
+    !recovery_ok(
+      cleanup.replace(old="tracks{} 0", new="tracks{} 1"),
+      delivered=4,
+    ) &&
+    !recovery_ok(cleanup.replace(old="peers{} 1", new="peers{} 3"), delivered=4) &&
+    !recovery_ok(cleanup.replace(old="count{} 2", new="count{} 1"), delivered=4) else {
+    fail("Invalid recovery evidence")
   }
   let metrics = "lunacast_active_peers{worker_slot=\"0\"} 1\n" +
     "lunacast_subscribe_setup_duration_ms_count{worker_slot=\"0\"} 1\n" +
@@ -165,7 +293,28 @@ fn self_test() -> Unit raise {
     metrics +
     "lunacast_active_peers{worker_slot=\"1\"} 1\n" +
     "lunacast_cascade_active_pulls{worker_slot=\"1\"} 1\n"
-  guard metrics_ok(metrics, false) &&
+  let cross = cross +
+    "lunacast_first_frame_latency_ms_count{worker_slot=\"1\"} 1\n" +
+    "lunacast_objects_in_total{worker_slot=\"0\"} 1\n" +
+    "lunacast_objects_in_total{worker_slot=\"1\"} 1\n"
+  let pull = cross +
+    "lunacast_upstream_setup_duration_ms_count{worker_slot=\"1\"} 1\n"
+  guard metrics_ok(pull, true, announced=true) &&
+    !metrics_ok(
+      pull.replace(old="first_frame_latency_ms_count", new="unused"),
+      true,
+      announced=true,
+    ) &&
+    !recovery_ok(pull, multi=true) &&
+    !recovery_ok(pull, delivered=4, multi=true) &&
+    !metrics_ok(cross, true, announced=true) &&
+    !metrics_ok(
+      pull.replace(old="objects_in_total", new="unused"),
+      true,
+      announced=true,
+    ) &&
+    !metrics_ok(pull, true) &&
+    metrics_ok(metrics, false) &&
     !metrics_ok(metrics, true) &&
     metrics_ok(cross, true) &&
     !metrics_ok(cross.replace(old="17039360", new="67108864"), true) &&
@@ -174,6 +323,188 @@ fn self_test() -> Unit raise {
     fail("Metric verification failed")
   }
   println("IMQUIC_MEDIA_CHECK_OK")
+}
+
+///|
+/// The CLI explicitly requests a rendezvous wait. Compare the first two
+/// objects against the selected imquic publisher's UTC clock fragments.
+fn cli_delivery(source : String, data : String) -> Bool {
+  let (meta, parts) = objects(source, true)
+  meta.length() >= 2 &&
+  parts.length() == meta.length() &&
+  meta[0].contains("/id=0/") &&
+  meta[1].contains("/id=1/") &&
+  parts[0].length() == 17 &&
+  parts[1].length() == 2 &&
+  data == parts[0] + "\n" + parts[1] + "\n"
+}
+
+///|
+async fn check_rendezvous(
+  dir : String,
+  prefix : String,
+  mode : String,
+  host : String,
+  port : String,
+  admin : String,
+  cpu : String,
+) -> Bool {
+  let late = mode.has_suffix("late")
+  let missing = mode.has_suffix("missing")
+  let count = if mode.has_suffix("owners") { 6 } else { 1 }
+  let owner = if mode == "multi-local-owners" { 3 } else { count }
+  let target = if missing { "absent" } else { "video" }
+  let data_path = dir + "/frames.txt"
+  let client = "_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe"
+  @async.with_task_group(group => {
+    let subscribe = async fn() {
+      @process.spawn(
+        group,
+        client,
+        [
+          "subscribe",
+          "--addr",
+          host + ":" + port,
+          "--insecure-dev-cert",
+          "--ns",
+          "interop",
+          "--track",
+          target,
+          "--max-objects",
+          "2",
+          "--timeout-ms",
+          "4000",
+          "--framing",
+          "line",
+          "--output",
+          data_path,
+        ],
+        stdout=@process.redirect_to_file(dir + "/sub.out"),
+        stderr=@process.redirect_to_file(dir + "/sub.err"),
+      )
+    }
+    let first = if late { Some(subscribe()) } else { None }
+    if first is Some(viewer) {
+      let path = dir + "/pending.metrics"
+      @async.sleep(450)
+      guard viewer.try_wait() is None &&
+        @process.run(
+          "curl",
+          ["-fsS", "--noproxy", "*", "--max-time", "2", admin + "/metrics"],
+          stdout=@process.redirect_to_file(path),
+        ) ==
+        0 &&
+        @fs.read_file(path)
+        .text()
+        .split("\n")
+        .any(line => {
+          line.has_prefix("lunacast_active_peers{") && line.has_suffix("} 1")
+        }) else {
+        fail("Missing live subscriber before announcement")
+      }
+    }
+    let pubs = []
+    let exe = prefix + "pub"
+    for i in 1..<=count {
+      let track = if i == owner { "video" } else { "other-" + i.to_string() }
+      let args = [
+        "-r", host, "-R", port, "-q", "-M", "23", "-n", "interop", "-N", track, "-D",
+        "subgroup",
+      ]
+      let (bin, opts) = if cpu == "native" {
+        (exe, args)
+      } else {
+        ("taskset", ["-c", cpu, "chrt", "-b", "0", exe] + args)
+      }
+      let path = dir + "/pub-\{i}"
+      let publisher = @process.spawn(
+        group,
+        bin,
+        opts,
+        stdout=@process.redirect_to_file(path + ".out"),
+        stderr=@process.redirect_to_file(path + ".err"),
+      )
+      pubs.push(publisher)
+      let mut ready = false
+      for _ in 0..<80 {
+        @async.sleep(40)
+        if publisher.try_wait() is Some(_) {
+          break
+        }
+        if @fs.read_file(path + ".out")
+          .text()
+          .contains("Publish Namespace '0' accepted") {
+          ready = true
+          break
+        }
+      }
+      guard ready else { fail("Publisher failed to announce: " + path) }
+    }
+    let viewer = match first {
+      Some(p) => p
+      None => {
+        @async.sleep(250)
+        subscribe()
+      }
+    }
+    let code = @async.with_timeout_opt(7000, () => viewer.wait()).unwrap_or(124)
+    if code == 124 {
+      viewer.cancel()
+    }
+    let mut clean = true
+    for p in pubs {
+      if p.try_wait() is Some(_) ||
+        @process.run("kill", ["-TERM", p.pid.to_string()]) != 0 {
+        clean = false
+      }
+    }
+    let mut requested = 0
+    let mut senders = 0
+    let mut expected = ""
+    for i, p in pubs {
+      let exit = @async.with_timeout_opt(4000, () => p.wait()).unwrap_or(124)
+      if exit == 124 {
+        p.cancel()
+      }
+      let path = dir + "/pub-" + (i + 1).to_string()
+      let log = @fs.read_file(path + ".out").text()
+      let diagnostic = log + @fs.read_file(path + ".err").text()
+      @fs.write_file(path + ".status", "exit=\{exit}\n")
+      if exit != 0 ||
+        diagnostic.contains("GLib-CRITICAL") ||
+        diagnostic.contains("GLib-ERROR") {
+        clean = false
+      }
+      if log.contains("Incoming subscribe for 'interop--" + target + "'") {
+        requested += 1
+      }
+      if log.contains("Sent object:") {
+        senders += 1
+      }
+      if i + 1 == owner {
+        expected = log
+      }
+    }
+    let data = if @fs.exists(data_path) {
+      @fs.read_file(data_path).text()
+    } else {
+      ""
+    }
+    let err = @fs.read_file(dir + "/sub.err").text()
+    let exact = if missing {
+      code == 1 &&
+      err.contains("SUBSCRIBE rejected with MOQT error code 16") &&
+      data.is_empty() &&
+      senders == 0
+    } else {
+      code == 0 && senders == 1 && cli_delivery(expected, data)
+    }
+    let passed = clean && exact && requested == count
+    let result = "\{mode} publishers=\{count} requested=\{requested} senders=\{senders} sub=\{code} exact=\{exact} clean=\{clean} passed=\{passed}"
+    println(result)
+    @fs.write_file(dir + "/result.status", result + "\n")
+    passed
+  })
 }
 
 ///|
@@ -188,41 +519,44 @@ async fn main {
       "Expected log directory, binary prefix, mode, host, port, metrics URL and CPU",
     )
   }
-  let multi = mode == "multi"
-  let common = [
-    "-r",
-    host,
-    "-R",
-    port,
-    "-M",
-    "23",
-    "-n",
-    if multi {
-      "mp4"
+  if mode.has_suffix("late") ||
+    mode.has_suffix("missing") ||
+    mode.has_suffix("owners") {
+    if !check_rendezvous(dir, prefix, mode, host, port, admin, cpu) {
+      @env.exit(1)
+    }
+    return
+  }
+  let multi = mode == "multi" || mode.has_prefix("multi-")
+  let recovery = mode.has_suffix("recovery")
+  let common = ["-r", host, "-R", port, "-M", "23"] +
+    (if recovery {
+      ["-n", "moq-test", "-n", "interop", "-N", "test-track"]
+    } else if multi {
+      ["-n", "mp4", "-N", "video"]
     } else {
-      "interop"
-    },
-    "-N",
-    if multi {
-      "video"
-    } else {
-      mode
-    },
-  ]
+      ["-n", "interop", "-N", mode]
+    })
   let tx = common +
     (match mode {
       "dg" => ["-q", "-D", "datagram"]
-      "wt" => ["-w", "-H", "/moq", "-D", "subgroup"]
+      "wt" | "recovery" | "multi-recovery" =>
+        ["-w", "-H", "/moq", "-D", "subgroup"]
       "sg" => ["-q", "-9", "-x", "-D", "subgroup"]
       "multi" => ["-q", "-X", "-D", "subgroup"]
-      _ => fail("Expected sg/dg/wt/multi")
+      "multi-announce" | "multi-wt-sub" => ["-q", "-D", "subgroup"]
+      "multi-wt-pub" => ["-w", "-H", "/moq", "-D", "subgroup"]
+      _ => fail("Unknown media mode: " + mode)
     })
-  let rx = common +
-    ["-q", "-t", "text"] +
-    (if mode == "sg" { ["-9"] } else { [] })
+  let rx = if mode == "multi-wt-sub" {
+    common + ["-w", "-H", "/moq", "-t", "text"]
+  } else {
+    common + ["-q", "-t", "text"] + (if mode == "sg" { ["-9"] } else { [] })
+  }
   if !@fs.exists(dir) {
     @fs.mkdir(dir, recursive=true)
   }
+  let announced = multi && !tx.contains("-X")
   let ok = @async.with_task_group(group => {
     let launch = async fn(kind : String, flags : Array[String]) {
       let exe = prefix + kind
@@ -256,7 +590,11 @@ async fn main {
             stdout=@process.redirect_to_file(path),
           ) ==
           0 &&
-          metrics_ok(@fs.read_file(path).text(), multi) {
+          (if recovery {
+            recovery_ok(@fs.read_file(path).text(), multi~)
+          } else {
+            metrics_ok(@fs.read_file(path).text(), multi, announced~)
+          }) {
           snapshots += 1
         }
         @async.sleep(450)
@@ -291,7 +629,54 @@ async fn main {
       @fs.read_file(dir + "/sub.err").text(),
     ].any(body => body.contains("GLib-CRITICAL") || body.contains("GLib-ERROR"))
     let (n, equal) = validate(sent, received, mode)
+    let accepted = received.contains("Subscription 0 accepted")
+    // The clock publisher closes a minute with an empty END_OF_GROUP
+    // status object. The relay counts it while the media comparison excludes it.
+    let endings = received
+      .split("\n")
+      .filter(line => {
+        line.contains("Incoming object:") &&
+        line.contains("status=END_OF_GROUP") &&
+        line.contains("payload=0 bytes") &&
+        line.contains("eos=1")
+      })
+      .count()
+    let mut retired = !recovery
+    if recovery && admin != "-" {
+      let path = dir + "/cleanup.metrics"
+      for _ in 0..<30 {
+        if @process.run(
+            "curl",
+            ["--noproxy", "*", "-fsS", "--max-time", "3", admin + "/metrics"],
+            stdout=@process.redirect_to_file(path),
+          ) ==
+          0 &&
+          recovery_ok(@fs.read_file(path).text(), delivered=n, endings~, multi~) {
+          retired = true
+          break
+        }
+        @async.sleep(100)
+      }
+    }
     let passed = active &&
+      retired &&
+      accepted &&
+      (
+        !(announced || recovery) ||
+        (
+          sent.contains("Publish Namespace '0' accepted") &&
+          sent.contains("Incoming subscribe for")
+        )
+      ) &&
+      (
+        !recovery ||
+        (
+          sent.contains(
+            "Incoming subscribe for 'moq.2dtest-interop--test.2dtrack'",
+          ) &&
+          received.contains("Subscribing to 'moq.2dtest-interop--test-track'")
+        )
+      ) &&
       s == 0 &&
       p == 0 &&
       clean &&
@@ -303,6 +688,12 @@ async fn main {
       snapshots.to_string()
     }
     let result = "\{mode} active=\{active} pub=\{p} sub=\{s} objects=\{n} exact=\{equal} metrics=\{evidence} glib_ok=\{clean} passed=\{passed}"
+    if recovery {
+      @fs.write_file(
+        dir + "/handoff.status",
+        "objects=\{n} group_end=\{endings} retired=\{retired}\n",
+      )
+    }
     println(result)
     @fs.write_file(dir + "/result.status", result + "\n")
     passed

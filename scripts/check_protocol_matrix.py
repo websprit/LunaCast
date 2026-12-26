@@ -30,6 +30,17 @@ def verify_test_marker(path: Path, marker: str, reference: str) -> None:
             rf'^\s*(?:async\s+)?test\s+"[^"]*{escaped}[^"]*"',
             re.MULTILINE,
         )
+    elif suffix == ".mbtx" and path.name == "imquic_control.mbtx":
+        # Bind end-to-end claims to named stages actually scheduled in each release round.
+        stages = re.search(
+            r"^let release_stages : Array\[String\] = \[\n(.*?)^\]",
+            text,
+            re.MULTILINE | re.DOTALL,
+        )
+        if not stages or not re.search(r"^\s*if !suite\(prefix, base, release_stages, cpu\)", text, re.M):
+            fail("release suite missing or not scheduled")
+        text = stages.group(1)
+        pattern = re.compile(rf'(?:^|,)\s*"{escaped}"\s*(?:,|$)', re.MULTILINE)
     elif suffix in (".mjs", ".js"):
         # Match explicit `[PASS]` assertions or test function declarations in JS verification scripts.
         pattern = re.compile(

@@ -2473,11 +2473,10 @@ async function cleanupCurrentSessionResources() {
     old.cameraFec?.reset();
     session = null;
     if (!old.closed && pubsToClose.length > 0) {
-      for (const pub of pubsToClose) {
-        if (pub.streamId !== null && pub.streamId !== undefined) {
-          await old.unpublishTrack(pub.streamId).catch(() => {});
-        }
-      }
+      // Share a single grace period across tracks. The SDK serializes control writes.
+      await Promise.all(pubsToClose
+        .filter(pub => pub.streamId != null)
+        .map(pub => old.unpublishTrack(pub.streamId).catch(() => false)));
     }
     old.close({ notify: false });
   }

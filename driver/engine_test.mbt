@@ -72,3 +72,28 @@ async test "foreign listener rejects proxy routing before binding" {
   assert_true(result is None)
   assert_false(ready)
 }
+
+///|
+async test "a worker and its listener share one monotonic time origin" {
+  let cfg = @driver.QuicServerConfig::default(bind_addr="127.0.0.1:0")
+  let cert = @driver.generate_ephemeral_cert(host="localhost")
+  let clock = @driver.MonotonicClock::start()
+  @async.sleep(20)
+  let started_us = clock.now_us()
+  let mut callback_us = 0L
+  let mut observed_us = 0L
+  @driver.run_server_transport(
+    cfg,
+    cert,
+    clock~,
+    on_ready=_ => (),
+    on_session=(_, _) => (),
+    on_drain=(_, _, now_us) => {
+      callback_us = now_us
+      observed_us = clock.now_us()
+    },
+    should_stop=() => callback_us > 0L,
+  )
+  assert_true(callback_us >= started_us)
+  assert_true(observed_us >= callback_us)
+}

@@ -2,9 +2,18 @@
 /// Subscription execution & `REQUEST_UPDATE` authorization/dispatch (`server/peer_subscribe.mbt`).
 
 ///|
-/// Shared subscription execution kernel used by both `RequestReceived(Subscribe)` and
-/// `tick_rendezvous`, enforcing `draft-23` §7.5 (never send premature `SUBSCRIBE_OK` while
-/// an upstream pull is in-flight or failed to open).
+/// The two transports share admission, waiter registration and acknowledgments.
+/// The owning connection handles protocol errors and optional FETCH streams.
+priv struct SubscriptionPeer {
+  peer_id : @relay.PeerId
+  moqt : @session.MoqtSession
+  req_streams : Array[(UInt64, SubStreamKind)]
+  stream_grants : Array[StreamAuthGrant]
+  pending_rendezvous : Array[PendingRendezvous]
+  ws_peers : Map[@relay.PeerId, ActiveWsPeer]
+}
+
+///|
 fn ActivePeerConn::execute_subscribe_once(
   self : ActivePeerConn,
   sess : @driver.QuicPeer,
@@ -21,11 +30,68 @@ fn ActivePeerConn::execute_subscribe_once(
   started_ms~ : UInt64 = 0UL,
   on_sub_ok_ms~ : (UInt64) -> Unit = _ => (),
 ) -> Bool {
-  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-  let mut triggered_cascade = false
-  if relay.find_track(track) is None {
-    triggered_cascade = on_local_sub_miss(track)
+  let subscriber : SubscriptionPeer = {
+    peer_id: self.peer_id,
+    moqt: self.moqt,
+    req_streams: self.req_streams,
+    stream_grants: self.stream_grants,
+    pending_rendezvous: self.pending_rendezvous,
+    ws_peers: self.ws_peers,
   }
+  subscriber.subscribe(
+    relay,
+    stream_id,
+    request_id,
+    track,
+    params,
+    allow_rendezvous_hold,
+    now_us,
+    (now_us / 1000L).reinterpret_as_uint64(),
+    on_local_sub_miss,
+    find_conn_by_peer,
+    find_inflight_pull_by_track,
+    started_ms~,
+    on_sub_ok_ms~,
+    on_protocol_error=code => {
+      sess.close(code, b"", now_us, application=true)
+      self.closed = true
+      true
+    },
+    on_confirmed=now_ms => {
+      if extract_fill_parameters(params) is Some(fill_p) {
+        self.emit_fill_fetch_stream(
+          sess, relay, request_id, request_id, track, params, fill_p, now_ms,
+        )
+      }
+    },
+  )
+}
+
+///|
+/// Shared subscription execution kernel used by both `RequestReceived(Subscribe)` and
+/// `tick_rendezvous`, enforcing `draft-23` §7.5 (never send premature `SUBSCRIBE_OK` while
+/// an upstream pull is in-flight or failed to open).
+fn SubscriptionPeer::subscribe(
+  self : SubscriptionPeer,
+  relay : @relay.RelayEngine,
+  stream_id : UInt64,
+  request_id : UInt64,
+  track : @wire.FullTrackName,
+  params : Array[@wire.MessageParam],
+  allow_rendezvous_hold : Bool,
+  now_us : Int64,
+  now_ms : UInt64,
+  on_local_sub_miss : (@wire.FullTrackName) -> Bool,
+  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
+  find_inflight_pull_by_track : (@relay.TrackId) -> (ActivePeerConn, UInt64)?,
+  started_ms~ : UInt64,
+  on_protocol_error~ : (UInt64) -> Bool,
+  on_confirmed~ : (UInt64) -> Unit = _ => (),
+  on_sub_ok_ms~ : (UInt64) -> Unit = _ => (),
+) -> Bool {
+  let triggered_cascade = allow_rendezvous_hold &&
+    !relay.is_publisher_bound(track) &&
+    on_local_sub_miss(track)
 
   let mut last_opened_pull : (ActivePeerConn, UInt64)? = None
   let mut upstream_open_failed = false
@@ -49,28 +115,32 @@ fn ActivePeerConn::execute_subscribe_once(
       request_id,
       track,
       params~,
+      require_bound=triggered_cascade,
       now_ms~,
       on_upstream=handle_upstream,
     ) {
     @relay.Ok(track_id=tid, tx_alias~, largest~, ..) => {
-      if upstream_open_failed {
-        ignore(relay.unsubscribe(self.peer_id, request_id))
+      let abort = fn() {
         ignore(
-          self.moqt.respond_error(
-            stream_id,
-            @wire.req_err_internal_error,
-            reason=b"failed opening upstream subscribe stream",
+          relay.unsubscribe(
+            self.peer_id,
+            request_id,
+            on_upstream=handle_upstream,
           ),
         )
-        return true
       }
-      if self.req_streams.length() >= max_req_streams_per_conn {
-        ignore(relay.unsubscribe(self.peer_id, request_id))
+      if upstream_open_failed ||
+        self.req_streams.length() >= max_req_streams_per_conn {
+        abort()
         ignore(
           self.moqt.respond_error(
             stream_id,
             @wire.req_err_excessive_load,
-            reason=b"request stream limit reached",
+            reason=if upstream_open_failed {
+              b"failed opening upstream subscribe stream"
+            } else {
+              b"request stream limit reached"
+            },
           ),
         )
         return true
@@ -88,19 +158,21 @@ fn ActivePeerConn::execute_subscribe_once(
             None
           }
       }
-      if inflight_opt is Some((up_conn, srv_bsid)) {
-        for pull in up_conn.upstream_pulls {
-          if pull.srv_bsid == srv_bsid {
-            pull.waiters.push({
-              peer: self.peer_id,
-              stream: stream_id,
-              request: request_id,
-              tx_alias,
-              include_props: inc_props,
-              started_ms,
-            })
-            break
-          }
+      if inflight_opt is Some(pending) {
+        if !add_pull_waiter(pending, {
+            peer: self.peer_id,
+            stream: stream_id,
+            request: request_id,
+            tx_alias,
+            include_props: inc_props,
+            started_ms,
+            sibling: None,
+          }) {
+          ignore(
+            retire_request(self.req_streams, self.stream_grants, stream_id),
+          )
+          abort()
+          ignore(self.moqt.respond_error(stream_id, @wire.req_err_unavailable))
         }
       } else {
         let ok_params : Array[@wire.MessageParam] = []
@@ -124,68 +196,112 @@ fn ActivePeerConn::execute_subscribe_once(
         }
         if confirmed {
           on_sub_ok_ms(setup_dur)
-        }
-        if extract_fill_parameters(params) is Some(fill_p) {
-          self.emit_fill_fetch_stream(
-            sess, relay, request_id, request_id, track, params, fill_p, now_ms,
+          on_confirmed(now_ms)
+        } else {
+          ignore(
+            retire_request(self.req_streams, self.stream_grants, stream_id),
           )
+          abort()
         }
       }
       true
     }
     @relay.Rejected(code~, reason~) => {
-      if code == @wire.req_err_does_not_exist && allow_rendezvous_hold {
-        let mut rv_ms = 0UL
-        for p in params {
-          if p.ptype == @wire.param_rendezvous_timeout &&
-            p.value is @wire.VarInt(v) {
-            rv_ms = v
-          }
-        }
-        let hold_ms = if rv_ms > 0UL {
-          if rv_ms > 30_000UL {
-            30_000UL
-          } else {
-            rv_ms
-          }
-        } else if triggered_cascade {
-          5_000UL
-        } else {
-          0UL
-        }
-        if hold_ms > 0UL {
-          if self.pending_rendezvous.length() >= max_rendezvous_per_conn {
-            ignore(
-              self.moqt.respond_error(
-                stream_id,
-                @wire.req_err_excessive_load,
-                reason=b"rendezvous queue full",
-              ),
-            )
-          } else {
-            self.pending_rendezvous.push({
-              stream_id,
-              request_id,
-              track,
-              params,
-              created_ms: now_ms,
-              deadline_ms: now_ms + hold_ms,
-              is_cascade_wait: triggered_cascade && rv_ms == 0UL,
-            })
-          }
-          return false
-        }
+      if code == @wire.req_err_does_not_exist &&
+        allow_rendezvous_hold &&
+        hold_subscription(
+          self.moqt,
+          self.pending_rendezvous,
+          stream_id,
+          request_id,
+          track,
+          params,
+          now_ms,
+          triggered_cascade,
+        ) {
+        return false
       }
       let rb = @cluster.string_to_utf8_bytes(reason)
       ignore(self.moqt.respond_error(stream_id, code, reason=rb))
       true
     }
-    @relay.ProtocolError(code~, ..) => {
-      sess.close(code, b"", now_us, application=true)
-      self.closed = true
-      true
+    @relay.ProtocolError(code~, ..) => on_protocol_error(code)
+  }
+}
+
+///|
+/// Raw QUIC, WebTransport and QMUX use the same queue limit and deadline.
+/// With no rendezvous parameter only an already initiated cascade may wait.
+fn hold_subscription(
+  moqt : @session.MoqtSession,
+  queue : Array[PendingRendezvous],
+  stream_id : UInt64,
+  request_id : UInt64,
+  track : @wire.FullTrackName,
+  params : Array[@wire.MessageParam],
+  created_ms : UInt64,
+  is_cascade_wait : Bool,
+) -> Bool {
+  let mut timeout = 0UL
+  for param in params {
+    if param.ptype == @wire.param_rendezvous_timeout &&
+      param.value is @wire.VarInt(ms) {
+      timeout = UInt64::min(ms, 30_000UL)
     }
   }
+  if timeout == 0UL {
+    if !is_cascade_wait {
+      return false
+    }
+    timeout = 5_000UL
+  }
+  if queue.length() >= max_rendezvous_per_conn {
+    ignore(
+      moqt.respond_error(
+        stream_id,
+        @wire.req_err_excessive_load,
+        reason=b"rendezvous queue full",
+      ),
+    )
+  } else {
+    queue.push({
+      stream_id,
+      request_id,
+      track,
+      params,
+      created_ms,
+      deadline_ms: created_ms + timeout,
+      is_cascade_wait,
+    })
+  }
+  true
+}
+
+///|
+/// A held subscriber must not observe a provisional local subscription
+/// while another worker may still win the same request.
+fn PendingRendezvous::ready(
+  self : PendingRendezvous,
+  relay : @relay.RelayEngine,
+  peer : @relay.PeerId,
+  now_ms : UInt64,
+  miss : (@wire.FullTrackName) -> Bool,
+) -> Bool {
+  if now_ms >= self.deadline_ms {
+    return false
+  }
+  if relay.is_publisher_bound(self.track) {
+    return true
+  }
+  if self.is_cascade_wait {
+    return false
+  }
+  if miss(self.track) {
+    self.is_cascade_wait = true
+    return relay.is_publisher_bound(self.track)
+  }
+  relay.find_track(self.track) is Some(_) ||
+  relay.has_namespace_publisher(self.track.track_ns, peer)
 }
 
 ///|

@@ -1,0 +1,147 @@
+----
+import {
+  "moonbitlang/async/fs",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+fn number(token : StringView, key : String) -> Int32? {
+  guard token.split_once("=") is Some((name, value)) &&
+    name == key &&
+    !value.is_empty() &&
+    value.iter().all(c => c >= '0' && c <= '9') else {
+    return None
+  }
+  Some(@string.parse_int(value)) catch {
+    _ => None
+  }
+}
+
+///|
+/// The client pauses at group ten until the harness verifies process exit.
+/// A final tally alone cannot establish that a fault occurred mid-stream.
+fn cluster_ok(log : String) -> Bool {
+  let mut phase = 0
+  for line in log.split("\n") {
+    if line.has_prefix("BENCH_4W_") {
+      match line.split(" ").to_array() {
+        ["BENCH_4W_MIDFLIGHT"] if phase == 0 => phase = 1
+        ["BENCH_4W_KILL", "slot=3", pid, "signal=9", "exited=1"] if phase == 1 &&
+          number(pid, "pid").unwrap_or(0) > 1 => phase = 2
+        [
+          "BENCH_4W_OK",
+          "subs=8",
+          surv,
+          "groups=30",
+          total,
+          "port_migrations=18",
+          ..,
+        ] if phase == 2 &&
+          number(surv, "surviving_subs") is Some(n) &&
+          n >= 6 &&
+          n <= 8 &&
+          number(total, "total_received") is Some(rx) &&
+          rx >= 180 &&
+          rx <= 240 => phase = 3
+        _ => return false
+      }
+    }
+  }
+  phase == 3
+}
+
+///|
+fn rss_ok(log : String, conns : Int32, idle : Int32, active : Int32) -> Bool {
+  guard conns > 0 &&
+    idle > 0 &&
+    active >= idle &&
+    (active - idle).to_int64() < 64L * conns.to_int64() else {
+    return false
+  }
+  let mut ready = false
+  for line in log.split("\n") {
+    if line.has_prefix("RSS_CLIENTS_READY") {
+      if ready || line != "RSS_CLIENTS_READY conns=\{conns} delivered=\{conns}" {
+        return false
+      }
+      ready = true
+    }
+  }
+  ready
+}
+
+///|
+fn self_test() -> Unit raise {
+  let mark = "BENCH_4W_MIDFLIGHT\n"
+  let killed = "BENCH_4W_KILL slot=3 pid=313 signal=9 exited=1\n"
+  let ok = "BENCH_4W_OK subs=8 surviving_subs=6 groups=30 total_received=198 port_migrations=18\n"
+  let good = mark + killed + ok
+  guard cluster_ok(good) else { fail("Valid failover rejected") }
+  for
+    bad in [
+      ok,
+      mark + ok,
+      mark + ok + killed,
+      killed + mark + ok,
+      good + ok,
+      good.replace(old="pid=313", new="pid="),
+      good.replace(old="slot=3", new="slot=1"),
+      good.replace(old="signal=9", new="signal=failed"),
+      good.replace(old="exited=1", new="exited=0"),
+      good.replace(old="surviving_subs=6", new="surviving_subs=5"),
+      good.replace(old="total_received=198", new="total_received=179"),
+      good.replace(old="port_migrations=18", new="port_migrations=17"),
+    ] {
+    if cluster_ok(bad) {
+      fail("Invalid injection accepted: " + bad)
+    }
+  }
+  let ready = "RSS_CLIENTS_READY conns=100 delivered=100\n"
+  guard rss_ok(ready, 100, 1000, 7399) &&
+    !rss_ok(ready, 100, 1000, 7400) &&
+    !rss_ok(ready, 100, 1000, 999) &&
+    !rss_ok(ready, 100, 0, 10) &&
+    !rss_ok(ready, 99, 1000, 2000) &&
+    !rss_ok("", 100, 1000, 2000) &&
+    !rss_ok(ready + ready, 100, 1000, 2000) else {
+    fail("Invalid RSS sample")
+  }
+  for n in [0, 94, 95, 99, 101] {
+    if rss_ok("RSS_CLIENTS_READY conns=100 delivered=\{n}", 100, 1000, 2000) {
+      fail("Invalid delivery accepted")
+    }
+  }
+  println("CLUSTER_VALIDATION_OK")
+}
+
+///|
+async fn main {
+  match @env.args() {
+    [_, "--self-test"] => self_test()
+    [_, "--failover", path] => {
+      guard cluster_ok(@fs.read_file(path).text()) else {
+        fail("Invalid mid-flight injection or delivery")
+      }
+      println("ASSERT_4W_OK")
+    }
+    [_, "--rss", path, n, idle, active] => {
+      let clients = @string.parse_int(n[:])
+      let base = @string.parse_int(idle[:])
+      let load = @string.parse_int(active[:])
+      guard rss_ok(@fs.read_file(path).text(), clients, base, load) else {
+        fail(
+          "Expected full delivery and a valid RSS increase below 64 KiB per client",
+        )
+      }
+      println(
+        "ASSERT_RSS_OK conns=\{clients} delivered=\{clients} delta_kib=\{load-base}",
+      )
+    }
+    _ =>
+      fail(
+        "Expected --self-test, --failover LOG or --rss LOG CONNS IDLE ACTIVE",
+      )
+  }
+}

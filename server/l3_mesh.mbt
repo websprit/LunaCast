@@ -95,6 +95,7 @@ async fn WorkerRuntime::run_l3_mesh_server(
   @driver.run_server_transport(
     mcfg,
     self.mesh_cert,
+    clock=ctx.clock,
     on_ready=maddr => ctx.bound_mesh_addr = Some(maddr),
     should_stop=() => self.stop_flag,
     on_drain=(lookup, _reload, now_us) => {
