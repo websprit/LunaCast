@@ -1,4 +1,4 @@
-# LunaCast 极致性能分布式工程架构蓝图（v0.2.2）
+# LunaCast 极致性能分布式工程架构蓝图（v0.2.3）
 
 [English](./architecture.md) | 简体中文
 

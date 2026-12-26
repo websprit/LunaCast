@@ -330,7 +330,7 @@ async fn build_rec_client_config(o : RecOpts) -> @client.MoqtClientConfig {
     insecure_dev_cert=o.insecure_dev_cert,
     auth_jwt=jwt_bytes,
     high_throughput=true,
-    implementation=b"lunacast-recorder/0.2.2",
+    implementation=b"lunacast-recorder/0.2.3",
   )
 }
 

@@ -164,7 +164,7 @@ fn ActivePeerConn::new(
       transport=NativeQuic,
       max_data_streams=64,
       max_request_streams=32,
-      implementation=b"lunacast/0.2.2",
+      implementation=b"lunacast/0.2.3",
     ),
     ctrl_sid: None,
     bidi_alloc: @driver.ServerBidiAlloc::new(initial_max_streams=0UL),
@@ -764,7 +764,7 @@ fn ActivePeerConn::on_quic_session_wake(
         transport=WebTransport,
         max_data_streams=128,
         max_request_streams=32,
-        implementation=b"lunacast/0.2.2",
+        implementation=b"lunacast/0.2.3",
       )
     } else if alpn_str == "moqt-23" {
       self.is_wt = false

@@ -300,7 +300,7 @@ pub fn MoqtSession::new(
   max_auth_token_cache_size~ : UInt64 = 4_096UL,
   max_filter_ranges~ : UInt64 = 16UL,
   max_pending~ : Int32 = 4_096,
-  implementation~ : Bytes = b"LunaCast/0.2.2",
+  implementation~ : Bytes = b"LunaCast/0.2.3",
   reject_after_goaway~ : Bool = true,
   buffer_before_setup~ : Bool = true,
 ) -> MoqtSession {

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag matching moon.mod (e.g. 0.2.2)'
+        description: 'Release tag matching moon.mod (e.g. 0.2.3)'
         required: true
         type: string
       prerelease:

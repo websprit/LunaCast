@@ -4,7 +4,7 @@
 
 **LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **[LunaCast `v0.2.2`](https://github.com/websprit/LunaCast/releases/tag/0.2.2)**
+> **[LunaCast `v0.2.3`](https://github.com/websprit/LunaCast/releases/tag/0.2.3)**
 >
 > 作为库使用时可安装 [Mooncakes 模块](https://mooncakes.io/docs/websprit/lunacast)。Linux x86-64 和 macOS arm64 的发布压缩包在 `bin/` 提供默认工具，在 `pure/` 提供纯 MoonBit 版服务端和 CLI，在 `web/` 提供浏览器文件。
 
@@ -68,7 +68,7 @@ git submodule update --init --recursive
 python3 scripts/check_package_boundaries.py
 ```
 
-在仓库根目录执行 MoonBit 命令。该分支包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。工作区包含 LunaCast、MoonQUIC 和一个[外部项目示例](https://github.com/websprit/LunaCast/tree/main/examples/consumer)。发布前请暂存待发布的文件，准备好 Git 和 `unzip`，运行 `moon run scripts/check_mooncakes.mbtx`。该命令会对照暂存区检查 ZIP 内容，用解压后的库测试示例，并核对已安装传输库的模块清单。
+在仓库根目录执行 MoonBit 命令。该分支包含 PTO 和 BBR 修复，默认拥塞控制仍为 NewReno。工作区包含 LunaCast、MoonQUIC 和一个[外部项目示例](https://github.com/websprit/LunaCast/tree/0.2.3/examples/consumer)。发布前请暂存待发布的文件，准备好 Git 和 `unzip`，运行 `moon run scripts/check_mooncakes.mbtx`。该命令会对照暂存区检查 ZIP 内容，用解压后的库测试示例，并核对已安装传输库的模块清单。
 
 ### 选择服务端构建方式
 
@@ -84,11 +84,11 @@ moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure
 moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
 ```
 
-纯 MoonBit 构建需要 `nm`，结果写入 `_build/pure/bin/`，与默认构建互不影响。请使用 `--quic-engine=moonquic --dispatch=pure`。两版都可通过该分流参数选择用户态路由。配置四个 Worker 时，同一可执行文件启动一个监督进程和四个 Worker，Worker 0 负责目录协调。设计取舍见[架构说明](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)，服务端、录制器和 RTMP 网关的镜像构建见[本地构建指南](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)。
+纯 MoonBit 构建需要 `nm`，结果写入 `_build/pure/bin/`，与默认构建互不影响。请使用 `--quic-engine=moonquic --dispatch=pure`。两版都可通过该分流参数选择用户态路由。配置四个 Worker 时，同一可执行文件启动一个监督进程和四个 Worker，Worker 0 负责目录协调。设计取舍见[架构说明](https://github.com/websprit/LunaCast/blob/0.2.3/docs/architecture.zh-CN.md)，服务端、录制器和 RTMP 网关的镜像构建见[本地构建指南](https://github.com/websprit/LunaCast/blob/0.2.3/docs/build-and-interop.zh-CN.md)。
 
 ### 在本机发布和订阅数据
 
-准备好 Bash、Python 3 和 `shasum` 后，在仓库根目录运行 [`./scripts/test_cli_e2e.sh`](https://github.com/websprit/LunaCast/blob/main/scripts/test_cli_e2e.sh)。脚本会启动本地中继，在 `cli/plain/test` 命名空间的 `data` 轨道上发送 3 个对象，并比较订阅端输出与原始输入的 SHA-256。脚本还会检查加密传输和缓存回取。全部通过时，最后一行显示 `ALL_CLI_E2E_PASSED`。
+准备好 Bash、Python 3 和 `shasum` 后，在仓库根目录运行 [`./scripts/test_cli_e2e.sh`](https://github.com/websprit/LunaCast/blob/0.2.3/scripts/test_cli_e2e.sh)。脚本会启动本地中继，在 `cli/plain/test` 命名空间的 `data` 轨道上发送 3 个对象，并比较订阅端输出与原始输入的 SHA-256。脚本还会检查加密传输和缓存回取。全部通过时，最后一行显示 `ALL_CLI_E2E_PASSED`。
 
 要将指定数量的对象写入文件，请使用 `lunacast-cli subscribe --output <path> --max-objects <N>`，其中 N 为正整数。CLI 按组 ID 和对象 ID 对不同 QUIC 流收到的对象排序，最多缓冲 32 个对象，载荷与属性合计不超过 8 MiB。收到 `PUBLISH_DONE` 后，CLI 会在空闲超时期限内等待迟到的流。`--timeout-ms 0` 关闭实时接收的空闲超时，初次订阅和结束后等待迟到流的期限仍为 5 秒。
 
@@ -100,7 +100,7 @@ moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
 
 ### 选择 QUIC 引擎
 
-公网监听器支持 `--quic-engine=moonquic|msquic|quiche|picoquic`，默认内置 MoonQUIC。其余三种引擎需使用 [Linux 插件镜像](https://github.com/websprit/LunaCast/blob/main/docs/quic-engines.zh-CN.md)，设置 `--workers=1` 和 `--dispatch=pure`。重启后在就绪日志中核对 `quic_engine` 和 `quic_cc`。详见 [Kubernetes 和 Chrome 对比实测](https://github.com/websprit/LunaCast/blob/main/docs/performance.zh-CN.md#quic-engines)。
+公网监听器支持 `--quic-engine=moonquic|msquic|quiche|picoquic`，默认内置 MoonQUIC。其余三种引擎需使用 [Linux 插件镜像](https://github.com/websprit/LunaCast/blob/0.2.3/docs/quic-engines.zh-CN.md)，设置 `--workers=1` 和 `--dispatch=pure`。重启后在就绪日志中核对 `quic_engine` 和 `quic_cc`。详见 [Kubernetes 和 Chrome 对比实测](https://github.com/websprit/LunaCast/blob/0.2.3/docs/performance.zh-CN.md#quic-engines)。
 
 MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubic。可为 `lunacast`、`lunacast-cli`、`lunacast-recorder` 或 `lunacast-rtmp-ingest` 分别指定 `--quic-cc=bbr`。服务端选项作用于公网监听器。原生客户端和内部 mTLS Mesh 使用 MoonQUIC，浏览器自行选择上行拥塞控制。`lunacast-cli probe --json` 中的 `quic_cc` 表示客户端配置。
 
@@ -126,13 +126,13 @@ MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubi
 ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
 ```
 
-> 本机调试见[会议指南](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md)，邀请制会议见[虚拟机部署手册](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.zh-CN.md)。请勿公开开发签票服务。
+> 本机调试见[会议指南](https://github.com/websprit/LunaCast/blob/0.2.3/docs/meeting-guide.zh-CN.md)，邀请制会议见[虚拟机部署手册](https://github.com/websprit/LunaCast/blob/0.2.3/deploy/meeting/README.zh-CN.md)。请勿公开开发签票服务。
 
 <a id="room-setup"></a>
 
 ### 手动签发房间令牌并启动服务
 
-本节和[视频示例](#cli-video)在同一个 Bash 终端执行。使用源码时，从仓库根目录运行前三行来编译并选择两个程序。使用解压后的发布包时，跳过前三行，设置 `LUNACAST=./bin/lunacast` 和 `CLI=./bin/lunacast-cli`，也可将两者都换成 `./pure/` 下的程序。使用 0.2.2 发布包独立回取时，请设置 `--workers=1`。
+本节和[视频示例](#cli-video)在同一个 Bash 终端执行。使用源码时，从仓库根目录运行前三行来编译并选择两个程序。使用解压后的发布包时，跳过前三行，设置 `LUNACAST=./bin/lunacast` 和 `CLI=./bin/lunacast-cli`，也可将两者都换成 `./pure/` 下的程序。同一节点的所有 Worker 应使用相同版本。
 
 使用 OpenSSL 生成临时签名种子。Alice 可在 `room/demo/alice` 下发布，Bob 对该房间只有读取权限。两张票据均在十分钟后过期。请勿将票据和签名种子写入命令行参数、日志或源码。
 
@@ -168,9 +168,9 @@ SERVER_PID=$!
 
 ## 架构总览
 
-完整 `v0.2.2` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
+完整 `v0.2.3` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/0.2.3/docs/architecture.zh-CN.md)。
 
-![LunaCast v0.2 全景架构图](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
+![LunaCast v0.2 全景架构图](https://raw.githubusercontent.com/websprit/LunaCast/0.2.3/docs/architecture-overview.svg)
 
 ```text
 +-----------------------------------------------------------------------+
@@ -193,25 +193,25 @@ SERVER_PID=$!
 | 测试场景 | 实测结果 | 数据来源 |
 | --- | --- | --- |
 | 100 个在线 QUIC 订阅端 | 每连接 RSS 增量为 Ubuntu 59.80 KiB、macOS 58.56 KiB | [CI，2026-12-13](https://github.com/websprit/LunaCast/actions/runs/49037961413) |
-| 四引擎，BBR、SFrame、10 个订阅端 | 丢包 5%、10%、20% 时，MoonQUIC 每档收齐 15,000 帧，写入至接收 P99 的中位数分别为 306、411、579 毫秒。 | [原生矩阵](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/media-quic-20261213.zh-CN.md) |
-| MoonQUIC `7a7e132`，无损路径，100 个订阅端 | 单进程和六进程各 3 轮收齐 37,500 帧，接收吞吐中位数分别为 993.64 和 994.43 Mbps。 | [本地扇出测试](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/media-quic-20261213.zh-CN.md) |
-| Chrome，20% 丢包，每组 10 轮十分钟通话 | 普通自适应通过 10/10 轮，原先仅用 FETCH 的方案通过 9/10 轮。绘制 P99 中位数分别为 359.6、359.3 毫秒，绘制匹配率中位数为 96.87%、97.21%，最长画面间隔为 797.5、1054.3 毫秒。 | [参考帧恢复](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/reference-recovery-20261213.zh-CN.md) |
-| Chrome，20% 丢包，四帧异或（v2 双端实验） | 另一次配对测试中，异或组 10/10 轮通过，P99 中位数为 347.25 毫秒，最长间隔 943.4 毫秒。与配对的按需补帧组相比，PSNR 中位数降低 3.95 dB。 | [参考帧恢复](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/reference-recovery-20261213.zh-CN.md) |
+| 四引擎，BBR、SFrame、10 个订阅端 | 丢包 5%、10%、20% 时，MoonQUIC 每档收齐 15,000 帧，写入至接收 P99 的中位数分别为 306、411、579 毫秒。 | [原生矩阵](https://github.com/websprit/LunaCast/blob/0.2.3/docs/benchmarks/media-quic-20261213.zh-CN.md) |
+| MoonQUIC `7a7e132`，无损路径，100 个订阅端 | 单进程和六进程各 3 轮收齐 37,500 帧，接收吞吐中位数分别为 993.64 和 994.43 Mbps。 | [本地扇出测试](https://github.com/websprit/LunaCast/blob/0.2.3/docs/benchmarks/media-quic-20261213.zh-CN.md) |
+| Chrome，20% 丢包，每组 10 轮十分钟通话 | 普通自适应通过 10/10 轮，原先仅用 FETCH 的方案通过 9/10 轮。绘制 P99 中位数分别为 359.6、359.3 毫秒，绘制匹配率中位数为 96.87%、97.21%，最长画面间隔为 797.5、1054.3 毫秒。 | [参考帧恢复](https://github.com/websprit/LunaCast/blob/0.2.3/docs/benchmarks/reference-recovery-20261213.zh-CN.md) |
+| Chrome，20% 丢包，四帧异或（v2 双端实验） | 另一次配对测试中，异或组 10/10 轮通过，P99 中位数为 347.25 毫秒，最长间隔 943.4 毫秒。与配对的按需补帧组相比，PSNR 中位数降低 3.95 dB。 | [参考帧恢复](https://github.com/websprit/LunaCast/blob/0.2.3/docs/benchmarks/reference-recovery-20261213.zh-CN.md) |
 
-默认会议档位不变。实时 WebTransport 通话会向浏览器请求低延迟发送，并在摄像头参考帧开流失败时重试一次。在启用 SFrame 的 WebTransport 通话中，双方选择 `adaptive-repair` 可按发送积压调整关键帧码率、为关键帧尾部添加校验，并减少来不及用于解码的补帧请求。参见[关键帧恢复对照测试](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/keyframe-recovery-20261213.zh-CN.md)。
+默认会议档位不变。实时 WebTransport 通话会向浏览器请求低延迟发送，并在摄像头参考帧开流失败时重试一次。在启用 SFrame 的 WebTransport 通话中，双方选择 `adaptive-repair` 可按发送积压调整关键帧码率、为关键帧尾部添加校验，并减少来不及用于解码的补帧请求。参见[关键帧恢复对照测试](https://github.com/websprit/LunaCast/blob/0.2.3/docs/benchmarks/keyframe-recovery-20261213.zh-CN.md)。
 
-另有两个基于 `adaptive-repair` 的[实验性会议档位](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md)。`adaptive-fetch` 根据等待解码的帧数调整补取时机。`adaptive-sliding` 在此基础上为摄像头差分帧增加重叠窗口校验。[十分钟对照](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/sliding-recovery-20261213.zh-CN.md)中，完整实验组的最坏停顿缩短，但绘制 P99 没有稳定改善。
+另有两个基于 `adaptive-repair` 的[实验性会议档位](https://github.com/websprit/LunaCast/blob/0.2.3/docs/meeting-guide.zh-CN.md)。`adaptive-fetch` 根据等待解码的帧数调整补取时机。`adaptive-sliding` 在此基础上为摄像头差分帧增加重叠窗口校验。[十分钟对照](https://github.com/websprit/LunaCast/blob/0.2.3/docs/benchmarks/sliding-recovery-20261213.zh-CN.md)中，完整实验组的最坏停顿缩短，但绘制 P99 没有稳定改善。
 
-在加密 WebTransport 会议中，两端选择 `adaptive-idr` 可试用按帧调整的分片、最多三片关键帧校验和接收回执。MoonQUIC 的下行重传调度由 SFU 单独设置 `LUNACAST_QUIC_MEDIA_POLICY=keyframe`。两项默认关闭。参见[测试方法](https://github.com/websprit/LunaCast/blob/main/docs/media-recovery.zh-CN.md)和[实测结果](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/stream-open-20261214.zh-CN.md)。
+在加密 WebTransport 会议中，两端选择 `adaptive-idr` 可试用按帧调整的分片、最多三片关键帧校验和接收回执。MoonQUIC 的下行重传调度由 SFU 单独设置 `LUNACAST_QUIC_MEDIA_POLICY=keyframe`。两项默认关闭。参见[测试方法](https://github.com/websprit/LunaCast/blob/0.2.3/docs/media-recovery.zh-CN.md)和[实测结果](https://github.com/websprit/LunaCast/blob/0.2.3/docs/benchmarks/stream-open-20261214.zh-CN.md)。
 
-测试条件、逐轮数据、适用范围和复测命令见[性能指南](https://github.com/websprit/LunaCast/blob/main/docs/performance.zh-CN.md)。
+测试条件、逐轮数据、适用范围和复测命令见[性能指南](https://github.com/websprit/LunaCast/blob/0.2.3/docs/performance.zh-CN.md)。
 
 
 ---
 
 ## 仓库包与目录布局
 
-包依赖遵循四层有向无环图，由 [`scripts/check_package_boundaries.py`](https://github.com/websprit/LunaCast/blob/main/scripts/check_package_boundaries.py) 机器校验（工程规范见 [`AGENTS.md`](https://github.com/websprit/LunaCast/blob/main/AGENTS.md)）：
+包依赖遵循四层有向无环图，由 [`scripts/check_package_boundaries.py`](https://github.com/websprit/LunaCast/blob/0.2.3/scripts/check_package_boundaries.py) 机器校验（工程规范见 [`AGENTS.md`](https://github.com/websprit/LunaCast/blob/0.2.3/AGENTS.md)）：
 
 | 路径 | 职责说明 | 目标后端 |
 | --- | --- | --- |
@@ -327,9 +327,9 @@ node --test sdk/ts/test/*.test.mjs
 QUICK=1 ./scripts/bench_netem_matrix.sh
 ```
 
-在安装了 Google Chrome 的 OrbStack 主机上运行 `./scripts/verify_local_k8s.sh` 即可进行[本地 Kubernetes 验证](https://github.com/websprit/LunaCast/blob/main/docs/performance.zh-CN.md#local-k8s)。设置 `IMQUIC_EXAMPLES_DIR` 可加入独立客户端互操作测试。脚本会打印结果目录，并在退出时删除临时命名空间。
+在安装了 Google Chrome 的 OrbStack 主机上运行 `./scripts/verify_local_k8s.sh` 即可进行[本地 Kubernetes 验证](https://github.com/websprit/LunaCast/blob/0.2.3/docs/performance.zh-CN.md#local-k8s)。设置 `IMQUIC_EXAMPLES_DIR` 可加入独立客户端互操作测试。脚本会打印结果目录，并在退出时删除临时命名空间。
 
-[构建和互通指南](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)列出了外部依赖版本、两种互通测试方式、分配检查和镜像覆盖方法。
+[构建和互通指南](https://github.com/websprit/LunaCast/blob/0.2.3/docs/build-and-interop.zh-CN.md)列出了外部依赖版本、两种互通测试方式、分配检查和镜像覆盖方法。
 
 ---
 

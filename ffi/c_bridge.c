@@ -163,7 +163,7 @@ static void lc_read_loc_meta(lc_loc_meta_t *out_meta) {
 }
 
 const char *lc_version(void) {
-  return "lunacast-core/0.2.2";
+  return "lunacast-core/0.2.3";
 }
 
 void lc_core_init(void) {

@@ -1,6 +1,6 @@
 {
   "name": "@lunacast/client",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Standard Browser & Node ESM/TypeScript SDK for LunaCast IETF MOQT draft-23, MSF draft-02 EventTimeline, LOC-05, and SFrame/Secure-Objects E2EE",
   "type": "module",
   "main": "./src/index.js",

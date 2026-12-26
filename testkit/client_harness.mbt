@@ -21,7 +21,7 @@ pub async fn MoqtNetClient::connect(
     trusted_cert_ders=[trusted_cert_der],
     high_throughput~,
     quic_cc=@client.QuicCongestion::parse(quic_cc),
-    implementation=b"lunacast-net-client/0.2.2",
+    implementation=b"lunacast-net-client/0.2.3",
   )
   { inner: @client.MoqtClient::connect(cfg), }
 }
