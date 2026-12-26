@@ -6,55 +6,57 @@ import {runInNewContext} from "node:vm";
 const probeScript = readFileSync(new URL("./chrome_simulcast.js", import.meta.url), "utf8")
   .replace('await import("./lunacast_client.js")', "modules");
 
-test("Simulcast checks the decoded IDR even when only a newer delta is painted", async () => {
+test("camera inputs include unpainted IDRs and exclude a screen decoder with the same PTS", async () => {
+  class Publisher {
+    publishTrack() {}
+    publishLocFrame() {}
+  }
+  const publisher = {};
+  await runInNewContext(probeScript + "('publisher')", {
+    modules: {LunaCastSession: Publisher}, window: publisher, crypto,
+  });
+  const source = new Publisher();
+  source.publishTrack([], "video-1080p", 1n);
+  source.publishLocFrame({trackAlias: 1n, payload: new Uint8Array([42]), timestampUs: 100n,
+                          isKeyframe: true, objectId: 0n});
   class LunaCastSession {
     client = {scheduleLocMeta: value => value};
     async connect() {}
     onEvent() {}
   }
-  class VideoFrame {
-    constructor(chunk) { Object.assign(this, chunk); }
-  }
+  class VideoFrame {}
   class VideoDecoder {
     constructor({output}) { this.output = output; }
-    decode(chunk) { this.output(new VideoFrame(chunk)); }
+    decode(chunk) {
+      // Simulate a hardware decoder that never emits the first reference.
+      if (chunk.timestamp !== 100) this.output(new VideoFrame());
+    }
   }
   class Canvas {
     canvas = {closest: () => true};
     drawImage() {}
   }
   const window = {VideoDecoder};
-  await runInNewContext(probeScript, {
-    modules: {LunaCastSession}, window, VideoFrame, CanvasRenderingContext2D: Canvas, performance,
+  await runInNewContext(probeScript + "('subscriber')", {
+    modules: {LunaCastSession}, window, VideoFrame, CanvasRenderingContext2D: Canvas, performance, crypto,
   });
-  const session = new LunaCastSession();
-  await session.connect();
+  await new LunaCastSession().connect();
   const canvas = new Canvas();
-  const frame = (timestamp, type, displayWidth) =>
-    ({timestamp, type, displayWidth, displayHeight: displayWidth * 9 / 16});
-  const decoder = new window.VideoDecoder({
-    output: image => { if (image.timestamp !== 100) canvas.drawImage(image); },
-  });
+  const chunk = (timestamp, type, byte) =>
+    ({timestamp, type, byteLength: 1, copyTo: dest => dest.set([byte])});
+  const decoder = new window.VideoDecoder({output: image => canvas.drawImage(image)});
   const screen = new window.VideoDecoder({output() {}});
-  const track = {namespace: ["room", "alice"], name: "video-1080p"};
-  const announce = timestamp => session.onEvent({
-    type: "MediaFrame", track, isKeyframe: true, objectId: 0n, timestampUs: BigInt(timestamp),
-  });
-  announce(100);
-  decoder.decode(frame(100, "key", 1920)); // reference-only
-  decoder.decode(frame(101, "delta", 1920));
-  const {layers} = window.simulcastProbe.stats;
-  assert.equal(layers[0].key, true);
-  assert.equal(layers[0].draws, 1);
-  // A screen keyframe with the same PTS and a later camera keyframe cannot
-  // turn a transition that actually started with a delta into a valid one.
-  screen.decode(frame(102, "key", 640));
-  decoder.decode(frame(102, "delta", 640));
-  announce(103);
-  decoder.decode(frame(103, "key", 640));
-  assert.equal(layers.length, 2);
-  assert.equal(layers[1].key, false);
-  assert.equal(layers[1].draws, 2);
+  decoder.decode(chunk(100, "key", 42));
+  screen.decode(chunk(100, "key", 11));
+  screen.decode(chunk(101, "delta", 12));
+  decoder.decode(chunk(101, "delta", 43));
+  const frames = await window.simulcastProbe.frames();
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0].id, (await publisher.simulcastProbe.frames())[0].id);
+  assert.equal(frames[0].key, true);
+  assert.equal(frames[1].key, false);
+  assert.equal(window.simulcastProbe.stats.layers[0].draws, 1);
+  publisher.simulcastProbe.restore();
   window.simulcastProbe.restore();
   assert.equal(window.VideoDecoder, VideoDecoder);
 });

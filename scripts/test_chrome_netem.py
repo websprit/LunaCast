@@ -14,29 +14,52 @@ from bench_chrome_k8s import NETEM_PROFILES, main as bench_main, parse_args
 from e2e_chrome_meeting import (
     KEY_BUDGET_COUNTERS, KEY_FEC_COUNTERS, capture_group_trace, netem_measurements, report_netem_call, report_netem_handshake,
     isolated_repair, verify_key_recovery, verify_netem_call, verify_netem_handshakes, verify_sliding,
-    wait_camera_layer, write_netem_frame_trace,
+    confirm_camera_inputs, wait_camera_layer, write_netem_frame_trace,
 )
 
 
 class SimulcastTests(unittest.TestCase):
+    def test_camera_identity_and_layer_boundaries(self):
+        layers = [dict(size=size) for size in ["1920x1080", "640x360", "1920x1080"]]
+        source = [dict(id=i, track=name, key=True)
+                  for i, name in enumerate(["video-1080p", "video-360p", "video-1080p"])]
+        chunks = [dict(id=i, key=True) for i in range(3)]
+        self.assertEqual(confirm_camera_inputs(source, chunks, layers), 3)
+        for index in range(3):
+            for rows in (source, chunks):
+                rows[index]["key"] = False
+                with self.assertRaisesRegex(RuntimeError, "keyframe"):
+                    confirm_camera_inputs(source, chunks, layers)
+                rows[index]["key"] = True
+        for invalid in (chunks[:2], chunks[1:], [dict(id=4, key=True)], []):
+            with self.assertRaises(RuntimeError):
+                confirm_camera_inputs(source, invalid, layers)
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+            confirm_camera_inputs(source + [dict(source[0], track="video-360p")], chunks, layers)
+        # A later keyframe on the same layer cannot mask a delta at the switch.
+        with self.assertRaisesRegex(RuntimeError, "keyframe"):
+            confirm_camera_inputs(source, [chunks[0], dict(chunks[1], key=False), *chunks[1:]], layers)
+
     def test_resubscription_wrong_layer_and_decoder_stalls_cannot_pass(self):
-        high = dict(size="1920x1080", key=True, draws=4)
-        low = dict(size="640x360", key=True, draws=75)
+        high = dict(size="1920x1080", draws=4)
+        low = dict(size="640x360", draws=75)
         request = dict(stream="20", alias="2")
         probe = dict(requests=[request], aliases=["2"], layers=[high, low, high],
                      decoderErrors=[], maxGapMs=51)
-        with patch("e2e_chrome_meeting.eval_await", return_value=probe):
-            self.assertEqual(wait_camera_layer(None, "bob", 3), probe)
+        chunks = [dict(id=i, key=True) for i in range(3)]
+        source = [dict(chunks[i], track=name)
+                  for i, name in enumerate(["video-1080p", "video-360p", "video-1080p"])]
+        with patch("e2e_chrome_meeting.eval_await", side_effect=[probe, chunks, source]):
+            self.assertEqual(wait_camera_layer(None, "bob", 3, "alice")["matchedInputs"], 3)
         for change in (
             dict(requests=[request, dict(stream="24", alias="2")]),
             dict(aliases=["3"]), dict(aliases=["2", "3"]),
-            dict(layers=[high, high, high]), dict(layers=[high, dict(low, key=False), high]),
-            dict(layers=[high, dict(low, draws=1), high]), dict(layers=[high, low, dict(high, key=False)]),
+            dict(layers=[high, high, high]), dict(layers=[high, dict(low, draws=1), high]),
             dict(decoderErrors=["decode failed"]), dict(maxGapMs=1500),
         ):
             with self.subTest(change), patch("e2e_chrome_meeting.eval_await", return_value=dict(probe, **change)):
                 with self.assertRaisesRegex(RuntimeError, "one subscription"):
-                    wait_camera_layer(None, "bob", 3)
+                    wait_camera_layer(None, "bob", 3, "alice")
 
 
 class KeyRecoveryTests(unittest.TestCase):

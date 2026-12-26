@@ -386,7 +386,31 @@ def poll_snapshot(
     raise RuntimeError(f"Timed out waiting for {desc}; last snapshot={last}")
 
 
-def wait_camera_layer(cdp: HttpsAwareCdpSession, sid: str, step: int) -> dict:
+def confirm_camera_inputs(published, submitted, layers):
+    """Match encoded input to a rendition without guessing which reference frames got painted."""
+    source = {}
+    for entry in published:
+        previous = source.setdefault(entry["id"], entry)
+        if previous != entry:
+            raise RuntimeError("Ambiguous camera payload across source layers")
+    transitions = []
+    for chunk in submitted:
+        frame = source.get(chunk["id"])
+        if frame is None:
+            raise RuntimeError("Camera decoder received an unrecognized payload")
+        if not transitions or transitions[-1][0] != frame["track"]:
+            transitions.append((frame["track"], frame["key"] and chunk["key"]))
+    expected = ["video-" + layer["size"].split("x")[1] + "p" for layer in layers]
+    if [track for track, _ in transitions] != expected:
+        raise RuntimeError(f"Decoder layer sequence {transitions} differs from painted layers {expected}")
+    for layer, (track, key) in zip(layers, transitions):
+        if not key:
+            raise RuntimeError(f"Layer {track} did not start with a keyframe")
+        layer.update(track=track, key=key)
+    return len(submitted)
+
+
+def wait_camera_layer(cdp: HttpsAwareCdpSession, sid: str, step: int, publisher: str) -> dict:
     """Wait out the SFU's upgrade cooldown, with video still playing throughout."""
     expected = ["1920x1080", "640x360", "1920x1080"][:step]
     deadline = time.monotonic() + 12
@@ -399,9 +423,12 @@ def wait_camera_layer(cdp: HttpsAwareCdpSession, sid: str, step: int) -> dict:
             break
         if len(layers) >= step and layers[-1]["draws"] >= 3:
             if ([layer["size"] for layer in layers] == expected and
-                    all(layer["key"] and layer["draws"] >= 3 for layer in layers) and
+                    all(layer["draws"] >= 3 for layer in layers) and
                     len(stats["requests"]) == 1 and
                     stats["aliases"] == [stats["requests"][0]["alias"]]):
+                submitted = eval_await(cdp, sid, "window.simulcastProbe.frames()")
+                published = eval_await(cdp, publisher, "window.simulcastProbe.frames()")
+                stats["matchedInputs"] = confirm_camera_inputs(published, submitted, layers)
                 return stats
             break
         time.sleep(0.05)
@@ -1813,7 +1840,9 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
                 })()
             """)
 
-        # 1. Cross-transport LAN HTTPS WebTransport (`alice`, 1080p) <-> Same-Origin WSS Proxy (`bob`, 720p).
+        probe = (ROOT_DIR / "scripts/chrome_simulcast.js").read_text(encoding="utf-8")
+        eval_await(cdp, alice_sid, probe + "('publisher')")
+        # 1. Cross-transport HTTPS WebTransport (`alice`, 1080p) <-> Same-Origin WSS Proxy (`bob`, 720p).
         eval_await(
             cdp,
             alice_sid,
@@ -1821,7 +1850,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         )
         # A 3.2 Mbps JWT funds Alice's 2.5 Mbps camera plus audio and upgrade
         # headroom. The higher priority screen share leaves only the 360p layer.
-        eval_await(cdp, bob_sid, (ROOT_DIR / "scripts/chrome_simulcast.js").read_text(encoding="utf-8"))
+        eval_await(cdp, bob_sid, probe + "('subscriber')")
         eval_await(
             cdp,
             bob_sid,
@@ -1869,7 +1898,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         print("[PASS] Wasm-GC SDK and Simulcast publication (360p+1080p, 360p+720p)")
 
         # 2. Dynamic 1080p Screen Share + `PUBLISH_DONE` unpublish across WT -> WSS.
-        wait_camera_layer(cdp, bob_sid, 1)
+        wait_camera_layer(cdp, bob_sid, 1, alice_sid)
         eval_await(cdp, alice_sid, "window.__lunacastMeeting.startScreenShare(true)")
         bob_scr = poll_snapshot(
             cdp,
@@ -1886,7 +1915,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             f"bob remoteScreens={bob_scr['remoteScreens']}, decScreen={bob_scr['stats']['decodedScreenFrames']}"
         )
 
-        wait_camera_layer(cdp, bob_sid, 2)
+        wait_camera_layer(cdp, bob_sid, 2, alice_sid)
         eval_await(cdp, alice_sid, "window.__lunacastMeeting.stopScreenShare()")
         bob_scr_gone = poll_snapshot(
             cdp,
@@ -1896,8 +1925,9 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             timeout=10.0,
         )
         print(f"[PASS] Screen Share Unpublish Cleanup: bob remoteScreens={bob_scr_gone['remoteScreens']}")
-        print("CHROME_SIMULCAST_OK", json.dumps(wait_camera_layer(cdp, bob_sid, 3)))
+        print("CHROME_SIMULCAST_OK", json.dumps(wait_camera_layer(cdp, bob_sid, 3, alice_sid)))
         eval_await(cdp, bob_sid, "window.simulcastProbe.restore()")
+        eval_await(cdp, alice_sid, "window.simulcastProbe.restore()")
 
         # 3. Full empty-room destroy + Rejoin monotonic catalog recovery!
         eval_await(cdp, alice_sid, "window.__lunacastMeeting.leave()")
