@@ -97,6 +97,7 @@ priv struct WorkerMetricsSnapshot {
   sub_setup_hist : FixedHistogram8
   first_frame_hist : FixedHistogram8
   sfu_tick_hist : FixedHistogram8
+  upstream_setup_hist : FixedHistogram8
 }
 
 ///|
@@ -134,13 +135,15 @@ fn read_m_u32(b : BytesView, off : Int32) -> Int32 {
 }
 
 ///|
-/// The original 312-byte prefix ends after two histograms. New senders
-/// append one 80-byte histogram, keeping the L2 body below 512 bytes.
+/// The original 312-byte prefix ends after two histograms. The optional
+/// SFU tick and upstream pull histograms keep the L2 body below 512 bytes.
 let legacy_worker_metrics_wire_len : Int32 = 312
 
 ///|
-let worker_metrics_snapshot_wire_len : Int32 = legacy_worker_metrics_wire_len +
-  80
+let tick_metrics_wire_len : Int32 = legacy_worker_metrics_wire_len + 80
+
+///|
+let worker_metrics_snapshot_wire_len : Int32 = tick_metrics_wire_len + 80
 
 ///|
 fn encode_worker_metrics_snapshot(snap : WorkerMetricsSnapshot) -> Bytes {
@@ -170,7 +173,13 @@ fn encode_worker_metrics_snapshot(snap : WorkerMetricsSnapshot) -> Bytes {
   write_m_u64(buf, snap.cascade_upstream_pulls)
   write_m_u64(buf, snap.cascade_bytes_total)
   write_m_u64(buf, snap.directory_full_resyncs)
-  for h in [snap.sub_setup_hist, snap.first_frame_hist, snap.sfu_tick_hist] {
+  for
+    h in [
+      snap.sub_setup_hist,
+      snap.first_frame_hist,
+      snap.sfu_tick_hist,
+      snap.upstream_setup_hist,
+    ] {
     for i = 0; i < 8; i = i + 1 {
       write_m_u64(buf, h.buckets[i])
     }
@@ -198,6 +207,7 @@ fn decode_worker_metrics_snapshot(
 ) -> WorkerMetricsSnapshot? {
   if (
       raw.length() != worker_metrics_snapshot_wire_len &&
+      raw.length() != tick_metrics_wire_len &&
       raw.length() != legacy_worker_metrics_wire_len
     ) ||
     raw.unsafe_get(0) != metrics_snapshot_magic_0 ||
@@ -254,7 +264,12 @@ fn decode_worker_metrics_snapshot(
     directory_full_resyncs,
     sub_setup_hist: read_m_histogram(raw, 152),
     first_frame_hist: read_m_histogram(raw, 232),
-    sfu_tick_hist: if raw.length() == worker_metrics_snapshot_wire_len {
+    upstream_setup_hist: if raw.length() == worker_metrics_snapshot_wire_len {
+      read_m_histogram(raw, tick_metrics_wire_len)
+    } else {
+      FixedHistogram8::new()
+    },
+    sfu_tick_hist: if raw.length() >= tick_metrics_wire_len {
       read_m_histogram(raw, legacy_worker_metrics_wire_len)
     } else {
       FixedHistogram8::new()
@@ -300,6 +315,7 @@ fn WorkerRuntime::capture_local_metrics_snapshot(
     sub_setup_hist: self.sub_setup_hist.clone(),
     first_frame_hist: self.first_frame_hist.clone(),
     sfu_tick_hist: self.sfu_tick_hist.clone(),
+    upstream_setup_hist: self.upstream_setup_hist.clone(),
   }
 }
 
@@ -646,11 +662,20 @@ fn render_prometheus_metrics(
   write_prom_histogram_family(
     sb,
     "lunacast_subscribe_setup_duration_ms",
-    "MOQT SUBSCRIBE setup duration in milliseconds.",
+    "Successful downstream SUBSCRIBE requests, including time waiting for upstream, in milliseconds.",
     nid,
     snaps,
     sub_setup_bucket_bounds,
     s => s.sub_setup_hist,
+  )
+  write_prom_histogram_family(
+    sb,
+    "lunacast_upstream_setup_duration_ms",
+    "Successful namespace or cascade pulls in milliseconds, once per shared pull.",
+    nid,
+    snaps,
+    sub_setup_bucket_bounds,
+    s => s.upstream_setup_hist,
   )
   write_prom_histogram_family(
     sb,
@@ -747,6 +772,14 @@ fn WorkerRuntime::observe_sub_setup_ms(
   dur_ms : UInt64,
 ) -> Unit {
   self.sub_setup_hist.observe_ms(sub_setup_bucket_bounds, dur_ms)
+}
+
+///|
+fn WorkerRuntime::observe_upstream_setup_ms(
+  self : WorkerRuntime,
+  dur_ms : UInt64,
+) -> Unit {
+  self.upstream_setup_hist.observe_ms(sub_setup_bucket_bounds, dur_ms)
 }
 
 ///|

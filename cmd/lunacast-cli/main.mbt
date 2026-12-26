@@ -34,6 +34,7 @@ fn cli_help() -> String {
   "  --max-objects <N>               Stop subscribe after N objects (0 = until EOF/timeout)\n" +
   "                                  A file requires N objects (reorder up to 32 / 8 MiB)\n" +
   "  --timeout-ms <N>                Idle timeout in ms (default: 5000, 0 disables live idle timeout)\n" +
+  "  --publish-wait-ms <N>           Retry a busy track for up to N ms (default 0, max 120000)\n" +
   "  --hold-ms <N>                   Hold publisher session open after EOF (default: 400)\n" +
   "  --start-group <N>               FETCH start group (default: 0)\n" +
   "  --end-group <N>                 FETCH inclusive end group (default: start group, open with --from-ms)\n" +
@@ -65,6 +66,7 @@ priv struct CliOpts {
   mut max_objects : Int32
   mut timeout_ms : Int32
   mut hold_ms : Int32
+  mut publish_wait_ms : Int32
   mut start_group : UInt64
   mut end_group : UInt64
   mut has_end_group : Bool
@@ -138,6 +140,7 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
     max_objects: 0,
     timeout_ms: 5_000,
     hold_ms: 400,
+    publish_wait_ms: 0,
     start_group: 0UL,
     end_group: 0UL,
     has_end_group: false,
@@ -221,6 +224,11 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
           Some(v) if v <= 0x7FFF_FFFFUL => opts.timeout_ms = v.to_int()
           _ => return Err("invalid --timeout-ms: \{val}")
         }
+      "publish-wait-ms" =>
+        match parse_u64_flag(val[:]) {
+          Some(v) if v <= 120_000UL => opts.publish_wait_ms = v.to_int()
+          _ => return Err("invalid --publish-wait-ms: \{val}")
+        }
       "hold-ms" =>
         match parse_u64_flag(val[:]) {
           Some(v) if v <= 0x7FFF_FFFFUL => opts.hold_ms = v.to_int()
@@ -289,7 +297,7 @@ async fn build_client_config(opts : CliOpts) -> @client.MoqtClientConfig {
     insecure_dev_cert=opts.insecure_dev_cert,
     auth_jwt=jwt_bytes,
     high_throughput=true,
-    implementation=b"lunacast-cli/0.2.3",
+    implementation=b"lunacast-cli/0.2.4",
   )
 }
 
@@ -345,10 +353,24 @@ fn is_object_keyframe(obj : @client.ReceivedObject) -> Bool {
 }
 
 ///|
+/// Release relay state on EOF, ordinary failures and cooperative cancellation.
+/// Never mask a failed command with a teardown error or wait indefinitely.
+async fn close_cli(cli : @client.MoqtClient) -> Unit noraise {
+  ignore(
+    @async.with_timeout_opt(300, () => cli.close_graceful()) catch {
+      _ => {
+        cli.close()
+        None
+      }
+    },
+  )
+}
+
+///|
 async fn run_probe(opts : CliOpts) -> Unit {
   let cfg = build_client_config(opts)
   let cli = @client.MoqtClient::connect(cfg)
-  defer cli.close()
+  defer @async.protect_from_cancel(() => close_cli(cli))
   if !cli.wait_established(max_steps=200) {
     raise Failure::Failure("MOQT handshake failed or timed out")
   }
@@ -370,29 +392,62 @@ async fn run_probe(opts : CliOpts) -> Unit {
 }
 
 ///|
+/// Wait only before reading the first byte. Never replay buffered media.
+async fn open_publication(
+  cli : @client.MoqtClient,
+  track : @wire.FullTrackName,
+  opts : CliOpts,
+) -> UInt64 {
+  let until = @async.now() + opts.publish_wait_ms.to_int64()
+  let mut backoff = 200
+  for ;; {
+    guard cli.publish_track_with_props(
+        track,
+        0UL,
+        [],
+        media_kind=opts.media_kind,
+      )
+      is Some(sid) else {
+      raise Failure::Failure("failed sending PUBLISH request")
+    }
+    for _ in 0..<100 {
+      cli.pump_once(wait_ms=10)
+      if cli.pub_ok_count() > 0 {
+        return sid
+      }
+      if cli.last_req_error() is Some(_) || cli.is_closed() {
+        break
+      }
+    }
+    guard cli.last_req_error() is Some(code) else {
+      raise Failure::Failure("PUBLISH timed out awaiting REQUEST_OK")
+    }
+    if code != @wire.req_err_unavailable {
+      raise Failure::Failure("PUBLISH rejected with MOQT error code \{code}")
+    }
+    if cli.is_closed() || @async.now() + backoff.to_int64() > until {
+      raise Failure::Failure(
+        "PUBLISH unavailable (MOQT error code \{code}). Another publisher may own the track. Use --publish-wait-ms to wait for release.",
+      )
+    }
+    @async.sleep(backoff)
+    if backoff < 1600 {
+      backoff *= 2
+    }
+  }
+}
+
+///|
 async fn run_publish(opts : CliOpts) -> Unit {
   let track = require_track(opts)
   let sframe_opt = build_sframe_adapter(opts)
   let cfg = build_client_config(opts)
   let cli = @client.MoqtClient::connect(cfg)
-  defer cli.close()
+  defer @async.protect_from_cancel(() => close_cli(cli))
   if !cli.wait_established(max_steps=200) {
     raise Failure::Failure("MOQT handshake failed")
   }
-  guard cli.publish_track_with_props(track, 0UL, [], media_kind=opts.media_kind)
-    is Some(pub_sid) else {
-    raise Failure::Failure("failed sending PUBLISH request")
-  }
-  for _i = 0; _i < 100 && cli.pub_ok_count() == 0; _i = _i + 1 {
-    cli.pump_once(wait_ms=10)
-    if cli.last_req_error() is Some(code) {
-      raise Failure::Failure("PUBLISH rejected with MOQT error code \{code}")
-    }
-  }
-  if cli.pub_ok_count() == 0 {
-    raise Failure::Failure("PUBLISH timed out awaiting REQUEST_OK")
-  }
-
+  let pub_sid = open_publication(cli, track, opts)
   let splitter = @client.FrameSplitter::new(opts.framing)
   let mut group_id = 0UL
   let mut object_id = 0UL
@@ -496,7 +551,7 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
   let sframe_opt = build_sframe_adapter(opts)
   let cfg = build_client_config(opts)
   let cli = @client.MoqtClient::connect(cfg)
-  defer cli.close()
+  defer @async.protect_from_cancel(() => close_cli(cli))
   if !cli.wait_established(max_steps=200) {
     raise Failure::Failure("MOQT handshake failed")
   }
@@ -653,7 +708,7 @@ async fn run_fetch(opts : CliOpts) -> Unit {
   let sframe_opt = build_sframe_adapter(opts)
   let cfg = build_client_config(opts)
   let cli = @client.MoqtClient::connect(cfg)
-  defer cli.close()
+  defer @async.protect_from_cancel(() => close_cli(cli))
   if !cli.wait_established(max_steps=200) {
     raise Failure::Failure("MOQT handshake failed")
   }

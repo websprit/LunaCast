@@ -25,9 +25,6 @@ let max_rendezvous_per_conn : Int32 = 32
 let max_published_per_conn : Int32 = 128
 
 ///|
-let upstream_pull_timeout_ms : UInt64 = 10_000UL
-
-///|
 /// Discriminated lifecycle tag for every active bidirectional MOQT request stream on a peer.
 priv enum SubStreamKind {
   SubSubscribe(UInt64)
@@ -61,16 +58,6 @@ priv struct PendingRendezvous {
 }
 
 ///|
-priv struct UpstreamPull {
-  srv_bsid : UInt64
-  track_id : @relay.TrackId
-  track : @wire.FullTrackName
-  deadline_ms : UInt64
-  /// `(peer_id, stream_id, req_id, tx_alias, include_properties)`
-  waiters : Array[(@relay.PeerId, UInt64, UInt64, UInt64, Bool)]
-}
-
-///|
 priv struct ActivePeerConn {
   peer_id : @relay.PeerId
   /// Shared with the worker so later QMUX publishers are visible immediately.
@@ -83,6 +70,7 @@ priv struct ActivePeerConn {
   admission : RoomAdmission
   ingress : IngressBudget
   mut last_keepalive_ms : UInt64
+  mut publication_probe_us : Int64?
   allowed_origins : Array[String]
   require_origin : Bool
   wt_max_sessions : UInt64
@@ -146,6 +134,7 @@ fn ActivePeerConn::new(
     max_bitrate_bps: 0L,
     media_rate: MediaRateLimiter::new(),
     last_keepalive_ms: 0UL,
+    publication_probe_us: None,
     allowed_origins,
     require_origin,
     wt_max_sessions: if wt_max_sessions < 1UL {
@@ -164,7 +153,7 @@ fn ActivePeerConn::new(
       transport=NativeQuic,
       max_data_streams=64,
       max_request_streams=32,
-      implementation=b"lunacast/0.2.3",
+      implementation=b"lunacast/0.2.4",
     ),
     ctrl_sid: None,
     bidi_alloc: @driver.ServerBidiAlloc::new(initial_max_streams=0UL),
@@ -296,7 +285,8 @@ fn ActivePeerConn::flush_wt(
   now_us : Int64,
 ) -> Unit {
   guard self.wt is Some(wt_srv) else { return }
-  for act in wt_srv.take_actions() {
+  guard wt_srv.take_actions_if_any() is Some(actions) else { return }
+  for act in actions {
     match act {
       @webtransport_h3.WtAction::WriteStream(sid, data, fin) =>
         sess.write(sid, data, fin~)
@@ -318,7 +308,8 @@ fn ActivePeerConn::flush_moqt(
   sess : @driver.QuicPeer,
   now_us : Int64,
 ) -> Unit {
-  for act in self.moqt.take_actions() {
+  guard self.moqt.take_actions_if_any() is Some(actions) else { return }
+  for act in actions {
     match act {
       @session.WriteControl(bytes) => {
         let csid = match self.ctrl_sid {
@@ -715,7 +706,7 @@ fn ActivePeerConn::on_quic_session_wake(
     UInt64,
     Array[@wire.MessageParam],
     Array[@wire.KeyValuePair],
-  ) -> Unit = (_, _, _, _, _) => (),
+  ) -> Bool = (_, _, _, _, _) => false,
   on_ws_pull_err~ : (
     @relay.PeerId,
     UInt64,
@@ -724,8 +715,12 @@ fn ActivePeerConn::on_quic_session_wake(
     Array[@wire.KeyValuePair],
   ) -> Unit = (_, _, _, _, _) => (),
   track_rate_limiter~ : TrackRateLimiter? = None,
-  check_publish_quota~ : (@wire.FullTrackName) -> String? = _ => None,
+  check_publish_admission~ : (@wire.FullTrackName, UInt64) -> (UInt64, Bytes)? = (
+    _,
+    _,
+  ) => None,
   on_sub_ok_ms~ : (UInt64) -> Unit = _ => (),
+  on_upstream_ok_ms~ : (UInt64) -> Unit = _ => (),
 ) -> Unit {
   if self.closed {
     return
@@ -764,7 +759,7 @@ fn ActivePeerConn::on_quic_session_wake(
         transport=WebTransport,
         max_data_streams=128,
         max_request_streams=32,
-        implementation=b"lunacast/0.2.3",
+        implementation=b"lunacast/0.2.4",
       )
     } else if alpn_str == "moqt-23" {
       self.is_wt = false
@@ -885,72 +880,74 @@ fn ActivePeerConn::on_quic_session_wake(
   // 3. If WebTransport, pump `WtEvent`s into `MoqtSession` (uni streams before bidi streams).
   if self.is_wt && self.wt is Some(wt_srv) {
     self.wt_deferred_bidi.clear()
-    for wev in wt_srv.take_events() {
-      match wev {
-        @webtransport_h3.WtEvent::SessionRequest(req) =>
-          match wt_check_protocol_offer(req.headers[:]) {
-            Mismatch => {
-              ignore(wt_srv.reject_session(req.session_id, status="406"))
-              self.flush_wt(sess, now_us)
-            }
-            offer =>
-              if self.wt_session_id is Some(_) {
-                // One ActivePeerConn binds one MOQT session; fail-closed instead of overwriting active session.
-                ignore(wt_srv.reject_session(req.session_id, status="429"))
+    if wt_srv.take_events_if_any() is Some(events) {
+      for wev in events {
+        match wev {
+          @webtransport_h3.WtEvent::SessionRequest(req) =>
+            match wt_check_protocol_offer(req.headers[:]) {
+              Mismatch => {
+                ignore(wt_srv.reject_session(req.session_id, status="406"))
                 self.flush_wt(sess, now_us)
-              } else {
-                // RFC 9651 / draft-17 §3.3: only echo `wt-protocol` when client sent `wt-available-protocols`.
-                let extra : Array[@header.Header] = if offer is Matched {
-                  [@header.Header::of("wt-protocol", "\"moqt-23\"")]
-                } else {
-                  []
-                }
-                if wt_srv.accept_session(req.session_id, extra_headers=extra) {
-                  self.wt_session_id = Some(req.session_id)
-                  self.flush_wt(sess, now_us)
-                  self.send_server_setup(sess, local_node)
-                }
               }
-          }
-        @webtransport_h3.WtEvent::ClientUniData(wsid, sid, view, fin) =>
-          if self.wt_session_id == Some(wsid) {
-            if self.media_trace is Some(trace) {
-              trace.input_sid = sid
+              offer =>
+                if self.wt_session_id is Some(_) {
+                  // One ActivePeerConn binds one MOQT session; fail-closed instead of overwriting active session.
+                  ignore(wt_srv.reject_session(req.session_id, status="429"))
+                  self.flush_wt(sess, now_us)
+                } else {
+                  // RFC 9651 / draft-17 §3.3: only echo `wt-protocol` when client sent `wt-available-protocols`.
+                  let extra : Array[@header.Header] = if offer is Matched {
+                    [@header.Header::of("wt-protocol", "\"moqt-23\"")]
+                  } else {
+                    []
+                  }
+                  if wt_srv.accept_session(req.session_id, extra_headers=extra) {
+                    self.wt_session_id = Some(req.session_id)
+                    self.flush_wt(sess, now_us)
+                    self.send_server_setup(sess, local_node)
+                  }
+                }
             }
-            input_sid = sid
-            self.moqt.on_uni_stream_data(
-              sid,
-              view,
-              fin,
-              ingest_chunk,
-              on_subgroup_header=on_sg_hdr,
-            )
-          }
-        @webtransport_h3.WtEvent::ClientBidiData(wsid, sid, view, fin) =>
-          if self.wt_session_id == Some(wsid) {
-            self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
-          }
-        @webtransport_h3.WtEvent::ServerBidiData(wsid, sid, view, fin) =>
-          if self.wt_session_id == Some(wsid) {
-            self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
-          }
-        @webtransport_h3.WtEvent::StreamReset(wsid, sid, h3_code) =>
-          if self.wt_session_id == Some(wsid) {
-            let app_code = match @webtransport_h3.h3_code_to_wt_app(h3_code) {
-              Some(c) => c.to_uint64()
-              None => @wire.reset_delivery_timeout
+          @webtransport_h3.WtEvent::ClientUniData(wsid, sid, view, fin) =>
+            if self.wt_session_id == Some(wsid) {
+              if self.media_trace is Some(trace) {
+                trace.input_sid = sid
+              }
+              input_sid = sid
+              self.moqt.on_uni_stream_data(
+                sid,
+                view,
+                fin,
+                ingest_chunk,
+                on_subgroup_header=on_sg_hdr,
+              )
             }
-            self.moqt.on_stream_reset(sid, code=app_code)
-          }
-        @webtransport_h3.WtEvent::Datagram(wsid, view) =>
-          if self.wt_session_id == Some(wsid) {
-            self.moqt.on_datagram(view, ingest_chunk)
-          }
-        @webtransport_h3.WtEvent::SessionClosed(wsid, _, _) =>
-          if self.wt_session_id == Some(wsid) {
-            self.closed = true
-          }
-        _ => ()
+          @webtransport_h3.WtEvent::ClientBidiData(wsid, sid, view, fin) =>
+            if self.wt_session_id == Some(wsid) {
+              self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
+            }
+          @webtransport_h3.WtEvent::ServerBidiData(wsid, sid, view, fin) =>
+            if self.wt_session_id == Some(wsid) {
+              self.wt_deferred_bidi.push((sid, view.to_owned(), fin))
+            }
+          @webtransport_h3.WtEvent::StreamReset(wsid, sid, h3_code) =>
+            if self.wt_session_id == Some(wsid) {
+              let app_code = match @webtransport_h3.h3_code_to_wt_app(h3_code) {
+                Some(c) => c.to_uint64()
+                None => @wire.reset_delivery_timeout
+              }
+              self.moqt.on_stream_reset(sid, code=app_code)
+            }
+          @webtransport_h3.WtEvent::Datagram(wsid, view) =>
+            if self.wt_session_id == Some(wsid) {
+              self.moqt.on_datagram(view, ingest_chunk)
+            }
+          @webtransport_h3.WtEvent::SessionClosed(wsid, _, _) =>
+            if self.wt_session_id == Some(wsid) {
+              self.closed = true
+            }
+          _ => ()
+        }
       }
     }
     for item in self.wt_deferred_bidi {
@@ -984,8 +981,9 @@ fn ActivePeerConn::on_quic_session_wake(
     on_ws_ns~,
     on_ws_pull_ok~,
     on_ws_pull_err~,
-    check_publish_quota~,
+    check_publish_admission~,
     on_sub_ok_ms~,
+    on_upstream_ok_ms~,
   )
   if self.closed {
     return

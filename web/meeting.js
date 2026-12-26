@@ -1581,6 +1581,18 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
   $("localVideo").srcObject = localMediaStream;
   $("localLabel").textContent = `${uid} (You)`;
 
+  const publish = async (name, alias, kind) => {
+    const sid = await activeSess.publishConfirmedTrack(["room", roomId, uid], name, alias, {
+      onRetry(attempt) {
+        if (session !== activeSess || sessionEpoch !== myEpoch) return;
+        $("badgeTransport").textContent = "Previous session still active · retrying " + attempt;
+        $("badgeTransport").className = "pill warn";
+      },
+    });
+    if (session === activeSess && sessionEpoch === myEpoch) activeSess.cameraFec?.accepted(kind);
+    return sid;
+  };
+
   // 1. Publish Camera Video (highest bitrate rendition first so initial catalog carries HD!)
   if (typeof VideoEncoder !== "undefined") {
     const top = profile.renditions[profile.renditions.length - 1];
@@ -1606,7 +1618,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     for (const r of orderedRenditions) {
       const baseTrName = isHevc ? `${r.name}-h265` : r.name;
       const trName = activeE2eeCtx ? `${baseTrName}-sframe` : baseTrName;
-      const sid = await activeSess.publishTrack(["room", roomId, uid], trName, r.alias);
+      const sid = await publish(trName, r.alias, "video");
       if (sessionEpoch !== myEpoch || session !== activeSess) return;
       localPublishedStreams.push({ streamId: sid, alias: r.alias, name: trName, kind: "video" });
       const item = {
@@ -1873,7 +1885,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     const audioTrackName = activeE2eeCtx ? `${baseAudioName}-sframe` : baseAudioName;
     const audioAlias = 2n;
 
-    const audioSid = await activeSess.publishTrack(["room", roomId, uid], audioTrackName, audioAlias);
+    const audioSid = await publish(audioTrackName, audioAlias, "audio");
     if (sessionEpoch !== myEpoch || session !== activeSess) return;
     localPublishedStreams.push({ streamId: audioSid, alias: audioAlias, name: audioTrackName, kind: "audio" });
 
@@ -3018,7 +3030,12 @@ async function joinMeeting(overrides = {}, resume = null) {
 
     $("localTile").hidden = !policy.canPublish;
     if (policy.canPublish) {
+      $("badgeTransport").textContent = "Connecting camera and microphone…";
+      $("badgeTransport").className = "pill";
       await startLocalMediaPublish(myEpoch, newSess, room, uid, videoMode, codecChoice, cameraOptions);
+      if (sessionEpoch !== myEpoch || session !== newSess) return;
+      $("badgeTransport").textContent = `${transportLabel} (${info.protocol})`;
+      $("badgeTransport").className = "pill ok";
     }
     if (sessionEpoch !== myEpoch || session !== newSess) return;
     // Submit the optional timelines after media without waiting for their ACKs.
@@ -3237,6 +3254,7 @@ const developmentControls = {
     cameraRepair: session?.cameraRepair ? {...session.cameraRepair.stats} : null,
     cameraTemporal: session?.cameraTemporal ? {...session.cameraTemporal.stats} : null,
     joined: session !== null,
+    publishedMedia: localPublishedStreams.filter(p => p.kind === "audio" || p.kind === "video").map(p => p.name),
     room: currentRoom,
     uid: currentUid,
     transport: transportLabel,

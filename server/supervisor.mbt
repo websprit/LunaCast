@@ -203,6 +203,7 @@ fn append_worker_tail_args(
   child_args.push(
     "--max-publish-ops-per-track=\{cfg.max_publish_ops_per_track}",
   )
+  child_args.push("--node-cache-mib=\{cfg.node_cache_mib}")
   child_args.push("--max-catalog-bytes=\{cfg.max_catalog_bytes}")
   child_args.push("--admin-rate-limit-rpm=\{cfg.admin_rate_limit_rpm}")
   child_args.push("--quic-engine=\{cfg.quic_engine.name()}")

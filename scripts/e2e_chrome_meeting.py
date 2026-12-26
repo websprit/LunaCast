@@ -1684,6 +1684,13 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         quic_port, admin_port, web_port = pick_meeting_ports(bind_host)
         wss_port = 0
         lan_ip = detect_lan_ipv4() if bind_host == "0.0.0.0" else None
+    # The local rejoin fixture owns a disposable UDP proxy, on loopback only.
+    rejoin = os.environ.get("LUNACAST_E2E_REJOIN")
+    listen_port = quic_port
+    if rejoin:
+        if remote or not loopback_workers or bind_host != "127.0.0.1":
+            raise ValueError("Rejoin testing requires a local loopback SFU")
+        quic_port, listen_port = map(int, rejoin.split(","))
     sfu_host = remote or "127.0.0.1"
     admin_url = f"http://{sfu_host}:{admin_port}"
     web_endpoints = [f"--wt-url=https://{sfu_host}:{quic_port}/moq"] if remote else [f"--quic-port={quic_port}"]
@@ -1751,7 +1758,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         "--role=standalone",
         f"--workers={loopback_workers or 1}",
         "--high-throughput",
-        f"--listen={bind_host}:{quic_port}",
+        f"--listen={bind_host}:{listen_port}",
         f"--revocation-file={revocations}",
         f"--admin-http=127.0.0.1:{admin_port}",
         f"--allowed-origins={','.join(allowed_origins)}",
@@ -1896,6 +1903,42 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             if not cdp.eval_json(sid, "performance.getEntriesByType('resource').some(r => r.name.endsWith('/lunacast_wasm.wasm'))"):
                 raise RuntimeError("Missing Wasm-GC SDK request")
         print("[PASS] Wasm-GC SDK and Simulcast publication (360p+1080p, 360p+720p)")
+
+        if rejoin:
+            # The MoonBit harness stops only Alice's UDP path. Bob stays
+            # connected. Take the reference counters *after* rejoining so
+            # buffered samples from the first session cannot pass this test.
+            print("REJOIN_DISCONNECT", flush=True)
+            if input() != "offline":
+                raise RuntimeError("Missing simulated outage")
+            eval_await(cdp, alice_sid, "window.__lunacastMeeting.leave()")
+            print("REJOIN_RESTORE", flush=True)
+            if input() != "online":
+                raise RuntimeError("Missing simulated recovery")
+            eval_await(cdp, alice_sid,
+                       'window.__lunacastMeeting.join(' + json.dumps(dict(
+                           room="standup", uid="alice", mode="wt", videoMode="1080p",
+                           accessCode=access_code)) + ')', timeout=30)
+            current = "window.__lunacastMeeting.snapshot()"
+            after = cdp.eval_json(alice_sid, current)
+            if not after["joined"] or not {"video-360p", "video-1080p"}.issubset(after["publishedMedia"]) or not any(
+                    name.startswith("audio") for name in after["publishedMedia"]):
+                raise RuntimeError("Rejoin did not confirm audio and both camera tracks. " +
+                                   cdp.eval_json(alice_sid, "document.getElementById('lobbyError').textContent"))
+            for sid, other in [(alice_sid, "bob"), (bob_sid, "alice")]:
+                before = cdp.eval_json(sid, current)["stats"]
+                resumed = poll_snapshot(cdp, sid, lambda s: s["joined"]
+                    and s["remoteParticipants"] == [other]
+                    and s["stats"]["decodedAudioFrames"] >= before["decodedAudioFrames"] + 30
+                    and s["stats"]["decodedVideoFrames"] >= before["decodedVideoFrames"] + 10
+                    and s["stats"]["txVideoFrames"] > before["txVideoFrames"]
+                    and s["stats"]["txAudioFrames"] > before["txAudioFrames"],
+                    "sustained bidirectional media after an interrupted leave")
+                print(f"[PASS] Media from {other} resumed after rejoin " +
+                      f"audio=+{resumed['stats']['decodedAudioFrames'] - before['decodedAudioFrames']} " +
+                      f"video=+{resumed['stats']['decodedVideoFrames'] - before['decodedVideoFrames']}")
+            print("CHROME_REJOIN_OK", flush=True)
+            return 0
 
         # 2. Dynamic 1080p Screen Share + `PUBLISH_DONE` unpublish across WT -> WSS.
         wait_camera_layer(cdp, bob_sid, 1, alice_sid)

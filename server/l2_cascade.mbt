@@ -762,7 +762,7 @@ async fn WorkerRuntime::pull_track_from_sibling(
   bound_alias = Some(v_alias)
   let opened_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
   if opened_ms >= pull_start_ms {
-    self.observe_sub_setup_ms(opened_ms - pull_start_ms)
+    self.observe_upstream_setup_ms(opened_ms - pull_start_ms)
   }
   let stop_q : @async.Queue[Unit] = @async.Queue(kind=Blocking(1))
   self.active_l2_pulls[tkey] = {

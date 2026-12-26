@@ -148,7 +148,9 @@ pub fn H3WebTransportServer::send_wt_max_data(Self, UInt64, UInt64) -> Bool
 pub fn H3WebTransportServer::send_wt_max_streams(Self, UInt64, is_bidi~ : Bool, UInt64) -> Bool
 pub fn H3WebTransportServer::server_init_streams(Self) -> Array[Bytes]
 pub fn H3WebTransportServer::take_actions(Self) -> Array[WtAction]
+pub fn H3WebTransportServer::take_actions_if_any(Self) -> Array[WtAction]?
 pub fn H3WebTransportServer::take_events(Self) -> Array[WtEvent]
+pub fn H3WebTransportServer::take_events_if_any(Self) -> Array[WtEvent]?
 
 #derive(Eq, @debug.Debug)
 pub(all) struct PeerH3Settings {

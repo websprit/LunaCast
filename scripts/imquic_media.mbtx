@@ -1,0 +1,313 @@
+----
+import {
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/process",
+  "moonbitlang/core/env",
+}
+----
+
+// Compare the standard imquic demo's line-oriented clock fragments and object metadata.
+// No guessing: an incomplete log is not counted as a match.
+
+///|
+fn objects(body : String, sent : Bool) -> (Array[String], Array[String]) {
+  let keys : Array[String] = []
+  let text : Array[String] = []
+  let mut clock = ""
+  let marker = if sent { "Sent object:" } else { "Incoming object:" }
+  for l in body.split("\n") {
+    if l.has_prefix("  -- ") && l.length() > 5 {
+      let value = l[5:].to_owned()
+      if sent &&
+        value.length() == 19 &&
+        value[4:5] == "-" &&
+        value[16:17] == ":" {
+        clock = value
+      }
+      if !sent &&
+        (value.length() == 2 || (value.length() == 17 && value[16:17] == ":")) {
+        text.push(value)
+      }
+    }
+    // A zero-byte EOS callback closes a stream and carries no clock fragment.
+    if l.contains(marker) &&
+      l.contains("status=NORMAL_OBJECT") &&
+      !(l.contains("payload=0 bytes") && l.contains("eos=1")) {
+      let fields : Array[String] = []
+      for token in l.split(", ") {
+        if token.has_prefix("group=") ||
+          token.has_prefix("id=") ||
+          token.has_prefix("payload=") ||
+          token.has_prefix("properties=") ||
+          token.has_prefix("delivery=") {
+          fields.push(token.to_owned())
+        }
+      }
+      if fields.length() == 5 {
+        keys.push(fields.join("/"))
+      } else {
+        keys.push(if sent { "invalid source" } else { "invalid receiver" })
+      }
+      if sent && clock.length() == 19 {
+        if l.contains("payload=17 bytes") {
+          text.push(clock[:17].to_owned())
+        }
+        if l.contains("payload=2 bytes") {
+          text.push(clock[17:].to_owned())
+        }
+      }
+    }
+  }
+  (keys, text)
+}
+
+///|
+fn validate(sent : String, received : String, mode : String) -> (Int32, Bool) {
+  let (meta, clock) = objects(sent, true)
+  let (rx, data) = objects(received, false)
+  let delivery = if mode == "dg" {
+    "delivery=OBJECT_DATAGRAM"
+  } else {
+    "delivery=STREAM_HEADER_SUBGROUP"
+  }
+  let n = meta.length()
+  guard n >= 3 &&
+    meta == rx &&
+    clock.length() == n &&
+    clock == data &&
+    meta.all(key => key.has_suffix(delivery)) else {
+    return (n, false)
+  }
+  if mode == "sg" {
+    let lengths = []
+    let mut ids = 0
+    for line in received.split("\n") {
+      if line.contains("Property '56'") && line.contains(" = ") {
+        lengths.push(line.split(" = ").to_array().last().unwrap().to_owned())
+      }
+      if line.contains("Property '57'") &&
+        line.has_suffix(" = 6c6d696e6965726f") {
+        ids += 1
+      }
+    }
+    if ids != n ||
+      lengths != data.map(x => x.length().to_string()) ||
+      !received.contains("Property '48' (Dynamic Groups) = 1") {
+      return (n, false)
+    }
+  }
+  (n, true)
+}
+
+///|
+/// Require two distinct worker slots plus an active cascade on the same
+/// snapshot. A successful delivery on a single worker does not prove L2.
+fn metrics_ok(body : String, multi : Bool) -> Bool {
+  let slots : Set[String] = Set([])
+  let caps : Set[String] = Set([])
+  let mut pulls = 0
+  let mut downstream = 0
+  let mut upstream = 0
+  for line in body.split("\n") {
+    // The four-worker supervisor receives 65 MiB for the whole node.
+    if line.has_prefix("lunacast_cache_cap_bytes{") &&
+      line.split_once("worker_slot=\"") is Some((_, suffix)) &&
+      suffix.split_once("\"") is Some((id, _)) &&
+      line.has_suffix("} 17039360") {
+      caps.insert(id.to_owned())
+    }
+    if !line.has_suffix("} 1") {
+      continue
+    }
+    if line.has_prefix("lunacast_active_peers{") &&
+      line.split_once("worker_slot=\"") is Some((_, suffix)) &&
+      suffix.split_once("\"") is Some((id, _)) {
+      slots.insert(id.to_owned())
+    }
+    if line.has_prefix("lunacast_cascade_active_pulls{") {
+      pulls += 1
+    }
+    if line.has_prefix("lunacast_subscribe_setup_duration_ms_count{") {
+      downstream += 1
+    }
+    if line.has_prefix("lunacast_upstream_setup_duration_ms_count{") {
+      upstream += 1
+    }
+  }
+  downstream == 1 &&
+  upstream == 1 &&
+  (!multi || (slots.length() == 2 && pulls == 1 && caps.length() == 4))
+}
+
+///|
+fn self_test() -> Unit raise {
+  let common = "group=0, id=1, payload=2 bytes, properties=0, delivery=OBJECT_DATAGRAM, status=NORMAL_OBJECT, eos=0\n"
+  let sent = "  -- 2026-01-01 01:02:03\nSent object: x, " + common
+  let rx = "Incoming object: x, " + common + "  -- 03\n"
+  let source = sent + sent + sent
+  let sub = rx + rx + rx
+  guard validate(source, sub, "dg").1 &&
+    !validate(sent, rx, "dg").1 &&
+    !validate(source, sub, "sg").1 &&
+    !validate(source, sub.replace(old="03", new="00"), "dg").1 &&
+    !validate(source, sub.replace(old="id=1", new="id=3"), "dg").1 &&
+    !validate(source, sub + rx, "dg").1 else {
+    fail("Object verification failed")
+  }
+  let metrics = "lunacast_active_peers{worker_slot=\"0\"} 1\n" +
+    "lunacast_subscribe_setup_duration_ms_count{worker_slot=\"0\"} 1\n" +
+    "lunacast_upstream_setup_duration_ms_count{worker_slot=\"0\"} 1\n"
+  let budget = [0, 1, 2, 3]
+    .map(i => "lunacast_cache_cap_bytes{worker_slot=\"\{i}\"} 17039360\n")
+    .join("")
+  let cross = budget +
+    metrics +
+    "lunacast_active_peers{worker_slot=\"1\"} 1\n" +
+    "lunacast_cascade_active_pulls{worker_slot=\"1\"} 1\n"
+  guard metrics_ok(metrics, false) &&
+    !metrics_ok(metrics, true) &&
+    metrics_ok(cross, true) &&
+    !metrics_ok(cross.replace(old="17039360", new="67108864"), true) &&
+    !metrics_ok(cross.replace(old="active_pulls", new="idle"), true) &&
+    !metrics_ok(cross.replace(old="slot=\"1\"", new="slot=\"0\""), true) else {
+    fail("Metric verification failed")
+  }
+  println("IMQUIC_MEDIA_CHECK_OK")
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  if args.length() == 2 && args[1] == "--self-test" {
+    self_test()
+    return
+  }
+  guard args is [_, dir, prefix, mode, host, port, admin, cpu] else {
+    fail(
+      "Expected log directory, binary prefix, mode, host, port, metrics URL and CPU",
+    )
+  }
+  let multi = mode == "multi"
+  let common = [
+    "-r",
+    host,
+    "-R",
+    port,
+    "-M",
+    "23",
+    "-n",
+    if multi {
+      "mp4"
+    } else {
+      "interop"
+    },
+    "-N",
+    if multi {
+      "video"
+    } else {
+      mode
+    },
+  ]
+  let tx = common +
+    (match mode {
+      "dg" => ["-q", "-D", "datagram"]
+      "wt" => ["-w", "-H", "/moq", "-D", "subgroup"]
+      "sg" => ["-q", "-9", "-x", "-D", "subgroup"]
+      "multi" => ["-q", "-X", "-D", "subgroup"]
+      _ => fail("Expected sg/dg/wt/multi")
+    })
+  let rx = common +
+    ["-q", "-t", "text"] +
+    (if mode == "sg" { ["-9"] } else { [] })
+  if !@fs.exists(dir) {
+    @fs.mkdir(dir, recursive=true)
+  }
+  let ok = @async.with_task_group(group => {
+    let launch = async fn(kind : String, flags : Array[String]) {
+      let exe = prefix + kind
+      let base = dir + "/" + kind
+      let (bin, opts) = if cpu == "native" {
+        (exe, flags)
+      } else {
+        ("taskset", ["-c", cpu, "chrt", "-b", "0", exe] + flags)
+      }
+      @process.spawn(
+        group,
+        bin,
+        opts,
+        stdout=@process.redirect_to_file(base + ".out"),
+        stderr=@process.redirect_to_file(base + ".err"),
+      )
+    }
+    let publisher = launch("pub", tx)
+    defer publisher.cancel()
+    @async.sleep(350)
+    let subscriber = launch("sub", rx)
+    defer subscriber.cancel()
+    let mut snapshots = 0
+    @async.sleep(1100)
+    if admin != "-" {
+      for i in 1..<=3 {
+        let path = dir + "/metrics-\{i}"
+        if @process.run(
+            "curl",
+            ["--noproxy", "*", "-fsS", "--max-time", "3", admin + "/metrics"],
+            stdout=@process.redirect_to_file(path),
+          ) ==
+          0 &&
+          metrics_ok(@fs.read_file(path).text(), multi) {
+          snapshots += 1
+        }
+        @async.sleep(450)
+      }
+    }
+    // Stop directly after another complete clock tick, away from the
+    // publication boundary. Validate the entire final logs after both exits.
+    let sub_path = dir + "/sub.out"
+    let before = objects(@fs.read_file(sub_path).text(), false).0.length()
+    for _ in 0..<70 {
+      @async.sleep(25)
+      if objects(@fs.read_file(sub_path).text(), false).0.length() > before {
+        break
+      }
+    }
+    let active = subscriber.try_wait() is None && publisher.try_wait() is None
+    for proc in [subscriber, publisher] {
+      if proc.try_wait() is None {
+        ignore(@process.run("kill", ["-TERM", proc.pid.to_string()]))
+      }
+    }
+    let s = @async.with_timeout_opt(5000, () => subscriber.wait()).unwrap_or(
+      124,
+    )
+    let p = @async.with_timeout_opt(5000, () => publisher.wait()).unwrap_or(124)
+    let sent = @fs.read_file(dir + "/pub.out").text()
+    let received = @fs.read_file(sub_path).text()
+    let clean = ![
+      sent,
+      received,
+      @fs.read_file(dir + "/pub.err").text(),
+      @fs.read_file(dir + "/sub.err").text(),
+    ].any(body => body.contains("GLib-CRITICAL") || body.contains("GLib-ERROR"))
+    let (n, equal) = validate(sent, received, mode)
+    let passed = active &&
+      s == 0 &&
+      p == 0 &&
+      clean &&
+      equal &&
+      (snapshots > 0 || admin == "-")
+    let evidence = if admin == "-" {
+      "external-unverified"
+    } else {
+      snapshots.to_string()
+    }
+    let result = "\{mode} active=\{active} pub=\{p} sub=\{s} objects=\{n} exact=\{equal} metrics=\{evidence} glib_ok=\{clean} passed=\{passed}"
+    println(result)
+    @fs.write_file(dir + "/result.status", result + "\n")
+    passed
+  })
+  if !ok {
+    @env.exit(1)
+  }
+}

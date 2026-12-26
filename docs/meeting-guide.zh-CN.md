@@ -100,6 +100,11 @@ TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem \
 
 # 完整双端无头 Chrome E2E（WT <-> WSS 音视频、1080p 屏幕共享、退房重进、TLS 零停机热重载）
 ./examples/04_browser_meeting_demo.sh --e2e
+
+# 首先验证双向音视频，再中断发布者的 UDP 通路并用同一身份重入。
+moon build --target native --release cmd/lunacast cmd/lunacast-cli bench/udp_netem_proxy
+./scripts/build_web_wasm.sh
+moon run --deny-warn scripts/test_room_rejoin.mbtx
 ```
 
 默认使用回环地址。`--e2e` 使用临时 HTTPS 证书及随机访问码。需要在可信局域网测试时显式指定 `--bind=0.0.0.0`。使用 `--loopback-only` 可将监听限制在本机。`CHROME_SIMULCAST_OK` 记录屏幕共享前后同一订阅从 1080p 切到 360p 再恢复的实际画面尺寸、轨道别名、首帧是否为关键帧、解码错误和最长绘制间隔。
@@ -178,7 +183,9 @@ python3 scripts/e2e_chrome_invites.py --realtime-renewal
 | :--- | :--- |
 | `lunacast_active_peers` | 当前外部在线连接数（已剔除内部虚拟 Peer；全员退房后归 `0`） |
 | `lunacast_active_tracks` | 当前活跃媒体轨数（空房约 3 秒后自动回收归 `0`） |
-| `lunacast_cache_bytes_used` | 当前缓存字节数（严格低于 `lunacast_cache_cap_bytes`，空房归 `0`） |
+| `lunacast_cache_bytes_used` | 按 Worker 观察缓存用量和 `lunacast_cache_cap_bytes` 上限。`--node-cache-mib` 按 Worker 分摊节点总预算 |
+| `lunacast_subscribe_setup_duration_ms` | 每个获确认的下游订阅各记录一次，包含等待上游的时间。取消、超时不计 |
+| `lunacast_upstream_setup_duration_ms` | 命名空间拉流及 L2、L3 级联成功建立的时间。多个订阅共享同一上游时只记一次 |
 | `lunacast_node_draining` | 正常运行时为 `0`，优雅排空期间为 `1` |
 | `lunacast_cascade_active_pulls` | 跨 Worker / 跨节点活跃级联拉流数 |
 | `lunacast_route_leases` | 按 `origin` 和 `cascade` 查看最后确认的租约状态。正常续租时 `expired` 为 0 |
@@ -193,4 +200,5 @@ python3 scripts/e2e_chrome_invites.py --realtime-renewal
 - **踢人待确认**。恢复服务后执行 `sudo lunacast-meeting sync`。确认前旧票可能仍然有效，应暂停分享敏感内容。
 - **摄像头或麦克风不可用**。检查发言者角色、浏览器权限和证书信任。移动端必要时点击音频控件恢复播放。
 - **WebTransport 回退**。检查 UDP 4433、精确来源和同源证书摘要接口。允许 WebSocket 升级的网络仍可通过 HTTPS 使用 WSS。
+- **断网后重新入会**。页面会等待音视频轨道的发布确认。同名轨道被占用时会提示并有限重试。确认同一账号的其他页面已经退出。旧连接仍有响应时，服务端会保留原发布者。若重试用尽，关闭旧页面，等旧连接回收后再加入。授权或配额错误需要检查凭证和房间限制。
 - **本地开发**。局域网需要 HTTPS 和开发访问码。重复使用已占用 UID 可能返回 409，各设备使用不同 UID。

@@ -231,7 +231,10 @@ struct WorkerRuntime {
   pending_loop_reqs : @async.Queue[(Byte, UInt32, @wire.FullTrackName)]
   sibling_loops : Array[(Byte, String)]
   sibling_ns_owners : Map[Bytes, (@wire.TrackNamespace, Array[Byte])]
-  sibling_room_tracks : Array[(Byte, String, String, String)]
+  // Track the publication instance separately from a user's token generation.
+  local_room_tracks : Map[(String, String, String), (@relay.PeerId, Int64)]
+  mut publication_seq : Int64
+  sibling_room_tracks : Map[(Byte, String, String, String), Int64]
   sibling_recorders : Array[(Byte, String, String)]
   sibling_sinks : Map[Bytes, Array[SiblingSubSink]]
   mut sibling_sink_count : Int32
@@ -263,9 +266,28 @@ struct WorkerRuntime {
   sub_setup_hist : FixedHistogram8
   first_frame_hist : FixedHistogram8
   sfu_tick_hist : FixedHistogram8
+  upstream_setup_hist : FixedHistogram8
   track_pub_start_ms : Map[Bytes, UInt64]
   /// Plan B whole-node metrics cache on Worker 0 (`sibling_slot -> WorkerMetricsSnapshot`).
   sibling_metrics : Map[Byte, WorkerMetricsSnapshot]
+}
+
+///|
+/// Keep the default per-worker limit unless the operator specifies a
+/// node budget. Give each low slot one remainder byte so the sum is exact.
+fn LunaCastConfig::relay_config(self : LunaCastConfig) -> @relay.RelayConfig {
+  let defaults = @relay.RelayConfig::default()
+  if self.node_cache_mib == 0 {
+    return defaults
+  }
+  let bytes = self.node_cache_mib.to_int64() * 1_048_576L
+  let count = self.workers.to_int64()
+  let extra = if self.worker_slot.to_int().to_int64() < bytes % count {
+    1L
+  } else {
+    0L
+  }
+  { ..defaults, global_cache_cap_bytes: bytes / count + extra, }
 }
 
 ///|
@@ -280,7 +302,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     "moqt-23", "h3",
   ])
   let (mesh_cert, mesh_ca_cert_der) = derive_mesh_cert_and_ca(cfg)
-  let relay = @relay.RelayEngine::new()
+  let relay = @relay.RelayEngine::new(config=cfg.relay_config())
   guard relay.add_peer(is_internal=true) is Some(loop_pub_peer) else {
     raise Failure::Failure("failed allocating internal loop_pub_peer")
   }
@@ -358,7 +380,9 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     pending_loop_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
     sibling_loops,
     sibling_ns_owners: Map([]),
-    sibling_room_tracks: [],
+    local_room_tracks: Map([]),
+    publication_seq: @async.now() * 1000L,
+    sibling_room_tracks: Map([]),
     sibling_recorders: [],
     sibling_sinks: Map([]),
     sibling_sink_count: 0,
@@ -388,6 +412,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     sub_setup_hist: FixedHistogram8::new(),
     first_frame_hist: FixedHistogram8::new(),
     sfu_tick_hist: FixedHistogram8::new(),
+    upstream_setup_hist: FixedHistogram8::new(),
     track_pub_start_ms: Map([]),
     sibling_metrics: Map([]),
   }

@@ -122,6 +122,7 @@ struct LunaCastConfig {
   max_participants_per_room : Int32
   max_publish_ops_per_track : Int32
   max_catalog_bytes : Int32
+  node_cache_mib : Int32
   admin_rate_limit_rpm : Int32
   server_mode : ServerMode
   log_format : LogFormat
@@ -542,6 +543,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     max_participants_per_room: 256,
     max_publish_ops_per_track: 0,
     max_catalog_bytes: 262_144,
+    node_cache_mib: 0,
     admin_rate_limit_rpm: 120,
     server_mode: Sfu,
     log_format: Text,
@@ -613,6 +615,7 @@ pub fn LunaCastConfig::with_overrides(
   max_participants_per_room? : Int32,
   max_publish_ops_per_track? : Int32,
   max_catalog_bytes? : Int32,
+  node_cache_mib? : Int32,
   admin_rate_limit_rpm? : Int32,
   server_mode? : ServerMode,
   log_format? : LogFormat,
@@ -660,6 +663,10 @@ pub fn LunaCastConfig::with_overrides(
   let mpo = max_publish_ops_per_track.unwrap_or(self.max_publish_ops_per_track)
   if mpo < 0 || mpo > 1_000_000 {
     raise Failure::Failure("max_publish_ops_per_track must be in 0..1000000")
+  }
+  let node_cache = node_cache_mib.unwrap_or(self.node_cache_mib)
+  if node_cache < 0 || node_cache > 1_048_576 {
+    raise Failure::Failure("node_cache_mib must be in 0..1048576")
   }
   let mcb = max_catalog_bytes.unwrap_or(self.max_catalog_bytes)
   if mcb < 4_096 || mcb > 16_777_216 {
@@ -808,6 +815,7 @@ pub fn LunaCastConfig::with_overrides(
     max_participants_per_room: mp,
     max_publish_ops_per_track: mpo,
     max_catalog_bytes: mcb,
+    node_cache_mib: node_cache,
     admin_rate_limit_rpm: arl,
     server_mode: server_mode.unwrap_or(self.server_mode),
     log_format: log_format.unwrap_or(self.log_format),

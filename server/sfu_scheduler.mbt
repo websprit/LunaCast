@@ -465,15 +465,15 @@ fn WorkerRuntime::on_sfu_track_published(
       if (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
         is Some(tname) {
         let (caps, gen) = self.published_track_caps(peer_id, track)
-        if self.rooms.auto_register_published_track(
-            room_id,
-            uid,
-            tname,
-            caps,
-            now_ms,
-            token_generation=gen,
-          )
-          is Some(upd) {
+        let update = self.rooms.auto_register_published_track(
+          room_id,
+          uid,
+          tname,
+          caps,
+          now_ms,
+          token_generation=gen,
+        )
+        if update is Some(upd) {
           if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
             self.publish_room_catalog_update(upd, now_ms)
             self.maybe_auto_dispatch_room_agent(
@@ -489,9 +489,19 @@ fn WorkerRuntime::on_sfu_track_published(
               self.wake_all_rendezvous(c, now_us)
             }
           }
+        }
+        // An overlapping publication often changes no catalog fields.
+        // Its ownership still needs to survive snapshots and sibling exits.
+        if update is Some(_) ||
+          self.rooms
+          .resolve_participant_tracks(room_id, uid, "")
+          .contains(track) {
+          self.publication_seq += 1L
+          let publication = self.publication_seq
+          self.local_room_tracks[(room_id, uid, tname)] = (peer_id, publication)
           if self.cfg.workers > 1 {
             self.enqueue_room_sync_json(
-              room_publish_sync(room_id, uid, tname, caps, gen),
+              room_publish_sync(room_id, uid, tname, caps, gen, publication~),
             )
           }
         }
@@ -568,11 +578,43 @@ fn WorkerRuntime::on_sfu_track_unpublished(
   self : WorkerRuntime,
   track : @wire.FullTrackName,
   now_ms : UInt64,
+  owner? : @relay.PeerId,
 ) -> Unit {
   if self.cfg.server_mode == Relay ||
     is_system_reserved_namespace(track.track_ns) {
     return
   }
+  if self.cfg.auto_room_catalog &&
+    parse_room_participant_ns(track.track_ns) is Some((room_id, uid)) &&
+    (Some(@cluster.decode_utf8_strict(track.name[:])) catch { _ => None })
+    is Some(tname) {
+    let key = (room_id, uid, tname)
+    if self.local_room_tracks.get(key) is Some((pid, publication)) {
+      if owner is Some(exiting) && exiting != pid {
+        return
+      }
+      self.local_room_tracks.remove(key)
+      self.enqueue_room_sync_json({
+        "op": Json::string("unpub"),
+        "room": Json::string(room_id),
+        "uid": Json::string(uid),
+        "track": Json::string(tname),
+        "publication": Json::number(publication.to_double()),
+      })
+    }
+    if self.has_room_source(room_id, uid, tname) {
+      return
+    }
+  }
+  self.cleanup_sfu_track(track, now_ms)
+}
+
+///|
+fn WorkerRuntime::cleanup_sfu_track(
+  self : WorkerRuntime,
+  track : @wire.FullTrackName,
+  now_ms : UInt64,
+) -> Unit {
   if !self.temporal_rates.is_empty() &&
     self.relay.find_track(track) is Some(tid) {
     self.temporal_rates.remove(tid)
@@ -611,14 +653,6 @@ fn WorkerRuntime::on_sfu_track_unpublished(
           self.publish_room_catalog_update(upd, now_ms)
           self.maybe_reset_room_agent_dispatch(room_id)
           self.enqueue_pending_room_webhooks()
-        }
-        if self.cfg.workers > 1 {
-          self.enqueue_room_sync_json({
-            "op": Json::string("unpub"),
-            "room": Json::string(room_id),
-            "uid": Json::string(uid),
-            "track": Json::string(tname),
-          })
         }
       }
     }

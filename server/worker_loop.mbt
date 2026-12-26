@@ -564,6 +564,7 @@ pub async fn WorkerRuntime::run(
             self.on_sfu_track_unpublished(
               tr,
               (now_us / 1000L).reinterpret_as_uint64(),
+              owner=pc.peer_id,
             )
             self.close_sibling_sinks_for_track(tr, status_code~)
             self.remove_local_ns_if_unused(
@@ -617,8 +618,11 @@ pub async fn WorkerRuntime::run(
           } else {
             None
           },
-          check_publish_quota=tr => self.check_sfu_publish_quota(tr),
+          check_publish_admission=(tr, sid) => {
+            self.check_publish_admission(tr, sid, pc.stream_grants, now_us)
+          },
           on_sub_ok_ms=dur => self.observe_sub_setup_ms(dur),
+          on_upstream_ok_ms=dur => self.observe_upstream_setup_ms(dur),
         )
       },
     )

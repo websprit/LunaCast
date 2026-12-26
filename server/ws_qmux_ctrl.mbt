@@ -16,6 +16,7 @@ priv struct ActiveWsPeer {
   bwe : @sfu.PeerBandwidthAllocator
   switcher : @sfu.SimulcastSwitcher
   wake_rx_fn : () -> Unit
+  mut probe_requested : Bool
   kick_fn : (UInt64) -> Unit
   cascade_err_fn : (UInt64, UInt64, Bytes) -> Unit
   dc_fn : (@relay.DownstreamControl) -> Unit
@@ -27,7 +28,7 @@ priv struct ActiveWsPeer {
     UInt64,
     Array[@wire.MessageParam],
     Array[@wire.KeyValuePair],
-  ) -> Unit
+  ) -> Bool
   pull_waiter_err_fn : (UInt64, UInt64, Bytes, Array[@wire.KeyValuePair]) -> Unit
 }
 
@@ -56,9 +57,11 @@ fn WorkerRuntime::deliver_pull_ok_any(
   alias_id : UInt64,
   ok_params : Array[@wire.MessageParam],
   tprops : Array[@wire.KeyValuePair],
-) -> Unit {
+) -> Bool {
   if self.ws_peers.get(peer) is Some(wp) {
     (wp.pull_waiter_ok_fn)(sid, alias_id, ok_params, tprops)
+  } else {
+    false
   }
 }
 
@@ -264,9 +267,14 @@ fn execute_ws_subscribe_once(
       if inflight_opt is Some((up_conn, srv_bsid)) {
         for pull in up_conn.upstream_pulls {
           if pull.srv_bsid == srv_bsid {
-            pull.waiters.push(
-              (wp.peer_id, stream_id, request_id, tx_alias, inc_props),
-            )
+            pull.waiters.push({
+              peer: wp.peer_id,
+              stream: stream_id,
+              request: request_id,
+              tx_alias,
+              include_props: inc_props,
+              started_ms,
+            })
             break
           }
         }
@@ -279,20 +287,20 @@ fn execute_ws_subscribe_once(
           })
         }
         let tprops = if inc_props { rt.relay.track_properties(tid) } else { [] }
-        ignore(
-          moqt.respond_subscribe_ok(
-            stream_id,
-            tx_alias,
-            params=ok_p,
-            track_properties=tprops,
-          ),
+        let confirmed = moqt.respond_subscribe_ok(
+          stream_id,
+          tx_alias,
+          params=ok_p,
+          track_properties=tprops,
         )
         let setup_dur = if started_ms > 0UL && cur_ms >= started_ms {
           cur_ms - started_ms
         } else {
           0UL
         }
-        rt.observe_sub_setup_ms(setup_dur)
+        if confirmed {
+          rt.observe_sub_setup_ms(setup_dur)
+        }
       }
       true
     }
@@ -358,6 +366,9 @@ async fn dispatch_ws_moqt_events(
   alloc_srv_uni : () -> UInt64,
   send_stream_sliced : async (UInt64, Bytes, Bool) -> Unit,
 ) -> Bool {
+  guard moqt.take_events_if_any() is Some(events) else {
+    return !(moqt.state() is @session.Closed(_))
+  }
   let find_conn = fn(pid : @relay.PeerId) { rt.find_conn_by_peer(pid) }
   let deliver_dc = fn(dc : @relay.DownstreamControl) {
     rt.deliver_dc_any(dc, cur_us)
@@ -376,7 +387,7 @@ async fn dispatch_ws_moqt_events(
     )
   }
 
-  for ev in moqt.take_events() {
+  for ev in events {
     match ev {
       @session.RequestReceived(stream_id~, msg~) =>
         match msg {
@@ -407,14 +418,15 @@ async fn dispatch_ws_moqt_events(
                     reason=b"request stream limit reached",
                   ),
                 )
-              } else if rt.check_sfu_publish_quota(track) is Some(q_err) {
-                ignore(
-                  moqt.respond_error(
-                    stream_id,
-                    @wire.req_err_excessive_load,
-                    reason=@cluster.string_to_utf8_bytes(q_err),
-                  ),
+              } else if rt.check_publish_admission(
+                  track,
+                  stream_id,
+                  wp.stream_grants,
+                  cur_us,
                 )
+                is Some((code, reason)) {
+                remove_grant_from_list(wp.stream_grants, stream_id)
+                ignore(moqt.respond_error(stream_id, code, reason~))
               } else {
                 let (ws_kind, ws_cache) = @relay.classify_track_kind_and_cache(
                   track,
@@ -716,7 +728,7 @@ async fn dispatch_ws_moqt_events(
               on_downstream=deliver_dc,
             )
             if !rt.relay.is_publisher_bound(tr) {
-              rt.on_sfu_track_unpublished(tr, cur_ms)
+              rt.on_sfu_track_unpublished(tr, cur_ms, owner=wp.peer_id)
               rt.close_sibling_sinks_for_track(tr, status_code~)
               rt.remove_local_ns_if_unused(
                 tr.track_ns,
@@ -768,7 +780,7 @@ async fn dispatch_ws_moqt_events(
                 on_downstream=deliver_dc,
               )
               if !rt.relay.is_publisher_bound(tr) {
-                rt.on_sfu_track_unpublished(tr, cur_ms)
+                rt.on_sfu_track_unpublished(tr, cur_ms, owner=wp.peer_id)
                 rt.close_sibling_sinks_for_track(tr)
                 rt.remove_local_ns_if_unused(
                   tr.track_ns,
@@ -859,6 +871,7 @@ fn WorkerRuntime::wake_all_rendezvous(
         on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
         find_conn_by_peer=find_conn,
         find_inflight_pull_by_track=find_pull,
+        on_sub_ok_ms=dur => self.observe_sub_setup_ms(dur),
       )
     }
   }
@@ -871,6 +884,7 @@ fn WorkerRuntime::wake_all_rendezvous(
         on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
         find_conn_by_peer=find_conn,
         find_inflight_pull_by_track=find_pull,
+        on_sub_ok_ms=dur => self.observe_sub_setup_ms(dur),
       )
     }
   }
@@ -935,7 +949,7 @@ fn WorkerRuntime::cleanup_dead_peer(
     self.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
   }
   for tr in pc.published_tracks {
-    self.on_sfu_track_unpublished(tr, now_ms)
+    self.on_sfu_track_unpublished(tr, now_ms, owner=pc.peer_id)
     self.close_sibling_sinks_for_track(tr)
     self.remove_local_ns_if_unused(tr.track_ns, ctx.pending_ns_withdraws)
   }

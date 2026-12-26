@@ -59,9 +59,11 @@ fn room_publish_sync(
   tname : String,
   caps : @sfu.ParticipantCapabilities,
   gen : Int64,
+  publication~ : Int64 = 0L,
 ) -> Json {
   {
     "op": Json::string("pub"),
+    "publication": Json::number(publication.to_double()),
     "room": Json::string(room_id),
     "uid": Json::string(uid),
     "track": Json::string(tname),
@@ -105,7 +107,12 @@ fn WorkerRuntime::snapshot_local_room_syncs(
       return
     }
     let (caps, gen) = self.published_track_caps(peer_id, tr)
-    let obj = room_publish_sync(room_id, uid, tname, caps, gen)
+    guard self.local_room_tracks.get((room_id, uid, tname))
+      is Some((owner, publication)) &&
+      owner == peer_id else {
+      return
+    }
+    let obj = room_publish_sync(room_id, uid, tname, caps, gen, publication~)
     out.push(@cluster.string_to_utf8_bytes(obj.stringify()))
   }
   // Include subscription-only recorders even if the owner reconnects
@@ -130,68 +137,64 @@ fn WorkerRuntime::snapshot_local_room_syncs(
 }
 
 ///|
-fn WorkerRuntime::record_sibling_room_track(
+/// The catalog and the switcher belong to the logical track. Only the last
+/// publisher leaving the room may tear them down, irrespective of event order.
+fn WorkerRuntime::has_room_source(
   self : WorkerRuntime,
-  peer_slot : Byte,
-  room_id : String,
+  room : String,
   uid : String,
-  tname : String,
-) -> Unit {
-  for entry in self.sibling_room_tracks {
-    if entry.0 == peer_slot &&
-      entry.1 == room_id &&
-      entry.2 == uid &&
-      entry.3 == tname {
-      return
+  name : String,
+) -> Bool {
+  if self.local_room_tracks.contains((room, uid, name)) {
+    return true
+  }
+  for i in 0..<self.cfg.workers {
+    if self.sibling_room_tracks.contains((i.to_byte(), room, uid, name)) {
+      return true
     }
   }
-  if self.sibling_room_tracks.length() < 8192 {
-    self.sibling_room_tracks.push((peer_slot, room_id, uid, tname))
-  }
+  false
 }
 
 ///|
-fn WorkerRuntime::remove_sibling_room_track(
+fn WorkerRuntime::forget_sibling_room_track(
   self : WorkerRuntime,
-  peer_slot : Byte,
-  room_id : String,
-  uid : String,
-  tname : String,
+  key : (Byte, String, String, String),
+  now_ms : UInt64,
 ) -> Unit {
-  let mut i = 0
-  while i < self.sibling_room_tracks.length() {
-    let e = self.sibling_room_tracks[i]
-    if e.0 == peer_slot && e.1 == room_id && e.2 == uid && e.3 == tname {
-      ignore(self.sibling_room_tracks.remove(i))
-      return
-    }
-    i += 1
+  let (_, room, uid, name) = key
+  self.sibling_room_tracks.remove(key)
+  if self.has_room_source(room, uid, name) {
+    return
   }
+  let track : @wire.FullTrackName = {
+    track_ns: {
+      parts: [
+        b"room",
+        @cluster.string_to_utf8_bytes(room),
+        @cluster.string_to_utf8_bytes(uid),
+      ],
+    },
+    name: @cluster.string_to_utf8_bytes(name),
+  }
+  self.cleanup_sfu_track(track, now_ms)
 }
 
 ///|
-/// Purge all room tracks previously synced from a crashed/restarted sibling worker `slot`,
-/// updating Worker 0's authoritative MSF room catalogs and firing `room_finished` webhooks cleanly.
+/// Drop only publications that belonged to the restarted sibling.
 fn WorkerRuntime::purge_restarted_sibling_rooms(
   self : WorkerRuntime,
   slot : Byte,
   now_ms : UInt64,
 ) -> Unit {
-  let mut i = 0
-  while i < self.sibling_room_tracks.length() {
-    if self.sibling_room_tracks[i].0 == slot {
-      let (_, room_id, uid, tname) = self.sibling_room_tracks.remove(i)
-      if self.rooms.auto_unregister_published_track(room_id, uid, tname, now_ms)
-        is Some(upd) {
-        if self.cfg.worker_slot == b'\x00' {
-          self.publish_room_catalog_update(upd, now_ms)
-          self.maybe_reset_room_agent_dispatch(room_id)
-          self.enqueue_pending_room_webhooks()
-        }
-      }
-    } else {
-      i += 1
+  let stale = []
+  for key, _ in self.sibling_room_tracks {
+    if key.0 == slot {
+      stale.push(key)
     }
+  }
+  for key in stale {
+    self.forget_sibling_room_track(key, now_ms)
   }
   let mut r = 0
   while r < self.sibling_recorders.length() {
@@ -256,10 +259,38 @@ fn WorkerRuntime::apply_incoming_room_sync(
   if room_id.is_empty() || uid.is_empty() {
     return
   }
+  if peer_slot == self.cfg.worker_slot || peer_slot.to_int() >= self.cfg.workers {
+    return
+  }
+  let key = (peer_slot, room_id, uid, tname)
+  // Legacy workers have no publication field. Their unpublish messages
+  // can only retire legacy entries, never a versioned registration.
+  let publication = if obj.contains("publication") {
+    guard json_i64_field(obj, "publication") is Some(id) else { return }
+    id
+  } else {
+    0L
+  }
+  if op == "probe_pub" {
+    // The sender verified a fresh grant for this room participant.
+    if publication > 0L &&
+      json_i64_field(obj, "gen") is Some(gen) &&
+      self.local_room_tracks.get((room_id, uid, tname)) is Some((pid, id)) &&
+      id == publication {
+      self.probe_room_publisher(pid, room_id, uid, tname, gen, now_us)
+    }
+    return
+  }
   if op == "pub" {
     if tname.is_empty() {
       return
     }
+    match self.sibling_room_tracks.get(key) {
+      Some(prev) if prev > publication => return
+      None if self.sibling_room_tracks.length() >= 8192 => return
+      _ => ()
+    }
+    self.sibling_room_tracks[key] = publication
     let pub_ns : @wire.TrackNamespace = {
       parts: [
         b"room",
@@ -272,7 +303,6 @@ fn WorkerRuntime::apply_incoming_room_sync(
     if !had_ns {
       self.fanout_external_ns_event(ctx, pub_ns, true, now_us)
     }
-    self.record_sibling_room_track(peer_slot, room_id, uid, tname)
     let caps : @sfu.ParticipantCapabilities = {
       can_publish_sources: json_str_list_field(obj, "sources"),
       hidden: json_bool_field(obj, "hidden"),
@@ -307,19 +337,8 @@ fn WorkerRuntime::apply_incoming_room_sync(
     if tname.is_empty() {
       return
     }
-    self.remove_sibling_room_track(peer_slot, room_id, uid, tname)
-    let room_b = @cluster.string_to_utf8_bytes(room_id)
-    let uid_b = @cluster.string_to_utf8_bytes(uid)
-    let tn_b = @cluster.string_to_utf8_bytes(tname)
-    let ns : @wire.TrackNamespace = { parts: [b"room", room_b, uid_b], }
-    self.dynacast.remove_track({ track_ns: ns, name: tn_b, })
-    if self.rooms.auto_unregister_published_track(room_id, uid, tname, now_ms)
-      is Some(upd) {
-      if self.cfg.worker_slot == b'\x00' {
-        self.publish_room_catalog_update(upd, now_ms)
-        self.maybe_reset_room_agent_dispatch(room_id)
-        self.enqueue_pending_room_webhooks()
-      }
+    if self.sibling_room_tracks.get(key) == Some(publication) {
+      self.forget_sibling_room_track(key, now_ms)
     }
   } else if op == "rec_join" && self.cfg.worker_slot == b'\x00' {
     let mut exists = false

@@ -140,6 +140,7 @@ pub fn QuicPeer::keepalive(Self, Int64) -> Bool
 pub fn QuicPeer::max_server_bidi(Self) -> UInt64
 pub fn QuicPeer::observe_streams(Self, ((UInt64, UInt64, Int32, Bool, Bool) -> Unit)?) -> Unit
 pub fn QuicPeer::open_uni(Self) -> UInt64
+pub fn QuicPeer::probe_activity(Self, Int64) -> Int64?
 pub fn QuicPeer::release(Self, UInt64) -> Unit
 pub fn QuicPeer::reset(Self, UInt64, UInt64) -> Unit
 pub fn QuicPeer::sample(Self) -> QuicSample

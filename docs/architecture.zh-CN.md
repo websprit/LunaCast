@@ -1,4 +1,4 @@
-# LunaCast 极致性能分布式工程架构蓝图（v0.2.3）
+# LunaCast 极致性能分布式工程架构蓝图（v0.2.4）
 
 [English](./architecture.md) | 简体中文
 
@@ -195,7 +195,10 @@ flowchart TD
 - 通过 `lunacast_route_leases` 查看普通和级联路由的待处理、有效及已过期数量，结合 `lunacast_route_write_failures_total` 识别写入失败。指标反映 Worker 最后一次确认的状态，目录丢失数据后，指标与实际状态之间可能存在短暂差异。
 - `server/directory_sync.mbt` 负责心跳和增量同步，`route_leases.mbt` 管理普通路由，`route_owners.mbt` 处理同机所有权，`route_mirror.mbt` 刷新远端镜像。L2 控制写入超时为 250 毫秒，连接与握手共用 1 秒。一次性的撤权、静音、房间和排空广播可绕过连接失败后的 500 毫秒退避。Worker 重启后若回放失败，下次按最新策略和房间状态重试。
 - 每条 L3 连接单独分配内部 Relay 对端，允许多个源站同时使用轨道别名零。原生与 Mesh 客户端在 FIN 后通告补充的流额度。使用固定版本的 MoonQUIC 分支时，单路径客户端额外记录通过验证的应用数据包，用于判断连接是否空闲。连接时钟从建连时起算，Relay 缓存过期时间仍使用 Worker 时钟。
-- QUIC 和 WebSocket 共用 `media_rate_limiter.mbt` 和 `sfu_demand.mbt`。每个连接分别累计不足 1 字节的限速额度，每次 SFU 调度只为每条视频轨解析一次分层信息。Worker 0 可以读取原有 312 字节及新增 392 字节的指标快照。
+- QUIC 和 WebSocket 共用 `media_rate_limiter.mbt` 和 `sfu_demand.mbt`。每个连接分别累计不足 1 字节的限速额度，每次 SFU 调度只为每条视频轨解析一次分层信息。Worker 0 读取 312、392 和 472 字节的指标快照。472 字节格式单列上游拉流建立耗时，下游按成功确认的订阅计数。
+- 命名空间拉流共用一个截止时间。首个上游无响应时，每 500 毫秒检查其他已公告相同命名空间的合格候选，最多切换四次，总计 2.5 秒。连接断开或流额度耗尽可提前切换。发布权限仍在确认时校验。没有发布者时的 `RENDEZVOUS_TIMEOUT` 单独处理。
+- 自动房间目录按 Worker、房间、成员、轨道名及发布实例跟踪归属。撤销和 Worker 重启只清理对应来源，最后一个来源退出时才清理目录及 Dynacast。相同账号重入可触发旧连接存活探测，探测不授予替换权限。
+- MOQT 和 WebTransport 在热路径使用 `take_events_if_any()` 与 `take_actions_if_any()`。空队列返回 `None`，已有批次与回调写入的新事件相互独立。
 
 ---
 

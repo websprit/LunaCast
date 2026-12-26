@@ -300,7 +300,7 @@ pub fn MoqtSession::new(
   max_auth_token_cache_size~ : UInt64 = 4_096UL,
   max_filter_ranges~ : UInt64 = 16UL,
   max_pending~ : Int32 = 4_096,
-  implementation~ : Bytes = b"LunaCast/0.2.3",
+  implementation~ : Bytes = b"LunaCast/0.2.4",
   reject_after_goaway~ : Bool = true,
   buffer_before_setup~ : Bool = true,
 ) -> MoqtSession {
@@ -430,26 +430,6 @@ pub fn MoqtSession::dropped_datagrams(self : MoqtSession) -> UInt64 {
 ///|
 pub fn MoqtSession::dropped_streams(self : MoqtSession) -> UInt64 {
   self.dropped_streams
-}
-
-///|
-pub fn MoqtSession::take_events(self : MoqtSession) -> Array[SessionEvent] {
-  if self.events.length() == 0 {
-    return []
-  }
-  let out = self.events
-  self.events = []
-  out
-}
-
-///|
-pub fn MoqtSession::take_actions(self : MoqtSession) -> Array[SessionAction] {
-  if self.actions.length() == 0 {
-    return []
-  }
-  let out = self.actions
-  self.actions = []
-  out
 }
 
 // ---------------------------------------------------------------------------

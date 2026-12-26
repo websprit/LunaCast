@@ -1,0 +1,111 @@
+----
+import {
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/process",
+  "moonbitlang/async/socket",
+  "moonbitlang/core/env",
+}
+----
+
+///|
+async fn ports() -> (Int32, Int32) {
+  let addr = @socket.Addr::parse("127.0.0.1:0")
+  let first = @socket.UdpServer(addr)
+  defer first.close()
+  let second = @socket.UdpServer(addr)
+  defer second.close()
+  let front = first.addr.port()
+  let back = second.addr.port()
+  (front, back)
+}
+
+///|
+/// Pause only the publisher's UDP path while it leaves, losing its QUIC
+/// close and PUBLISH_DONE. Keep Chrome, the portal and the relay running.
+async fn test_rejoin(workers : String) -> Unit {
+  let temp = @fs.tmpdir(prefix="lc-rejoin-")
+  defer @fs.rmdir(temp, recursive=true)
+  let (front, back) = ports()
+  let output = temp + "/browser"
+  @async.with_task_group(group => {
+    let launch = async fn(label : String) {
+      let ready = temp + "/" + label
+      let path = "_build/native/release/build/websprit/lunacast/bench/udp_netem_proxy/udp_netem_proxy.exe"
+      let proxy = @process.spawn(
+        group,
+        path,
+        ["--listen=127.0.0.1:\{front}", "--upstream=127.0.0.1:\{back}"],
+        stdout=@process.redirect_to_file(ready),
+      )
+      for _ in 0..<100 {
+        @async.sleep(20)
+        if @fs.read_file(ready).text().contains("NETEM_PROXY_READY") {
+          return proxy
+        }
+        if proxy.try_wait() is Some(_) {
+          break
+        }
+      }
+      fail("UDP proxy did not start")
+    }
+    let original = launch("first")
+    defer original.cancel()
+    let (input, writer) = @process.write_to_process()
+    defer writer.close()
+    let browser = @process.spawn(
+      group,
+      "python3",
+      ["-u", "scripts/e2e_chrome_meeting.py"],
+      stdin=input,
+      stdout=@process.redirect_to_file(output),
+      extra_env={
+        "LUNACAST_E2E_SFU_IP": "",
+        "LUNACAST_E2E_BIND_HOST": "127.0.0.1",
+        "LUNACAST_E2E_LOOPBACK_WORKERS": workers,
+        "LUNACAST_E2E_REJOIN": "\{front},\{back}",
+      },
+    )
+    defer browser.cancel()
+    let wait_for = async fn(marker : String) {
+      for _ in 0..<1000 {
+        @async.sleep(40)
+        if @fs.read_file(output).text().contains(marker) {
+          return
+        }
+        if browser.try_wait() is Some(_) {
+          break
+        }
+      }
+      fail("Browser did not reach \{marker}")
+    }
+    wait_for("REJOIN_DISCONNECT")
+    original.cancel()
+    ignore(original.wait())
+    writer.write("offline\n")
+    wait_for("REJOIN_RESTORE")
+    @async.sleep(500)
+    let restored = launch("second")
+    defer restored.cancel()
+    writer.write("online\n")
+    let code = browser.wait()
+    let report = @fs.read_file(output).text()
+    println(report)
+    if code != 0 || !report.contains("CHROME_REJOIN_OK") {
+      fail("Rejoin failed with \{workers} workers")
+    }
+  })
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  guard args is [_] || args is [_, "1" | "4"] else {
+    fail("Expected no argument or 1 or 4")
+  }
+  for workers in ["1", "4"] {
+    if args.length() == 1 || args.contains(workers) {
+      @async.with_timeout(90000, () => test_rejoin(workers))
+    }
+  }
+}

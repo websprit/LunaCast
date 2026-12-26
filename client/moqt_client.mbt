@@ -459,7 +459,8 @@ pub fn MoqtClient::take_received_objects(
 
 ///|
 fn MoqtClient::flush_moqt(self : MoqtClient) -> Unit {
-  for act in self.moqt.take_actions() {
+  guard self.moqt.take_actions_if_any() is Some(actions) else { return }
+  for act in actions {
     match act {
       @session.WriteControl(bytes) => {
         let csid = match self.ctrl_sid {
@@ -542,6 +543,7 @@ pub fn MoqtClient::publish_track_with_props(
   )
   self.flush_moqt()
   if ok {
+    self.last_req_error = None
     self.publications[track_alias] = {
       request_sid: bsid,
       opened: 0UL,
@@ -883,7 +885,8 @@ pub async fn MoqtClient::pump_once(
 
 ///|
 fn MoqtClient::consume_session_batch(self : MoqtClient) -> Unit {
-  for mev in self.moqt.take_events() {
+  guard self.moqt.take_events_if_any() is Some(events) else { return }
+  for mev in events {
     match mev {
       @session.SetupComplete(peer_opts) => {
         self.control_probe = None

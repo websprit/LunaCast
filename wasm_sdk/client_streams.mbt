@@ -86,7 +86,8 @@ fn LunaClient::ingest_chunk(
 
 ///|
 fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
-  for ev in self.moqt.take_events() {
+  guard self.moqt.take_events_if_any() is Some(events) else { return }
+  for ev in events {
     match ev {
       @session.SetupComplete(_) => self.pending_events.push(Connected)
       @session.RequestReceived(stream_id~, msg~) =>

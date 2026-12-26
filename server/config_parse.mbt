@@ -3,7 +3,7 @@
 /// and mounted secret-file loader (`server/config_parse.mbt`).
 
 ///|
-pub let version_string : String = "lunacast 0.2.3 (draft-ietf-moq-transport-23)"
+pub let version_string : String = "lunacast 0.2.4 (draft-ietf-moq-transport-23)"
 
 ///|
 fn parse_u32_simple(s : StringView) -> Int32? {
@@ -230,6 +230,7 @@ pub fn parse_cli_args(
   let mut max_participants_per_room = base.max_participants_per_room
   let mut max_publish_ops_per_track = base.max_publish_ops_per_track
   let mut max_catalog_bytes = base.max_catalog_bytes
+  let mut node_cache_mib = base.node_cache_mib
   let mut admin_rate_limit_rpm = base.admin_rate_limit_rpm
   let mut server_mode = base.server_mode
   let mut log_format = base.log_format
@@ -417,6 +418,12 @@ pub fn parse_cli_args(
       Some(n) if n >= 0 && n <= 1_000_000 => max_publish_ops_per_track = n
       _ =>
         return Err("LUNACAST_MAX_PUBLISH_OPS_PER_TRACK must be in 0..1000000")
+    }
+  }
+  if @env.get_env_var("LUNACAST_NODE_CACHE_MIB") is Some(v) && !v.is_empty() {
+    match parse_u32_simple(v[:]) {
+      Some(n) if n <= 1_048_576 => node_cache_mib = n
+      _ => return Err("LUNACAST_NODE_CACHE_MIB must be in 0..1048576")
     }
   }
   if @env.get_env_var("LUNACAST_MAX_CATALOG_BYTES") is Some(v) && !v.is_empty() {
@@ -747,6 +754,11 @@ pub fn parse_cli_args(
           Some(n) if n >= 0 && n <= 1_000_000 => max_publish_ops_per_track = n
           _ => return Err("--max-publish-ops-per-track must be in 0..1000000")
         }
+      "node-cache-mib" =>
+        match parse_u32_simple(val[:]) {
+          Some(n) if n <= 1_048_576 => node_cache_mib = n
+          _ => return Err("--node-cache-mib must be in 0..1048576")
+        }
       "max-catalog-bytes" =>
         match parse_u32_simple(val) {
           Some(n) if n >= 4_096 && n <= 16_777_216 => max_catalog_bytes = n
@@ -900,6 +912,7 @@ pub fn parse_cli_args(
     max_participants_per_room,
     max_publish_ops_per_track,
     max_catalog_bytes,
+    node_cache_mib,
     admin_rate_limit_rpm,
     server_mode,
     log_format,

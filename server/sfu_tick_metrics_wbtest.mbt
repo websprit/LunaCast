@@ -19,6 +19,7 @@ test "L2 worker metrics accept legacy frames and export SFU tick overruns by slo
     LunaCastConfig::default().with_overrides(allow_unauthenticated=true),
   )
   rt.observe_sub_setup_ms(6UL)
+  rt.observe_upstream_setup_ms(350UL)
   rt.observe_first_frame_ms(19UL)
   rt.observe_sfu_tick_us(1L)
   rt.observe_sfu_tick_us(100_000L)
@@ -28,8 +29,8 @@ test "L2 worker metrics accept legacy frames and export SFU tick overruns by slo
     ..snapshot,
     worker_slot: b'\x01',
   })
-  assert_eq(frame.length(), 392)
-  for size in [0, 311, 313, 391] {
+  assert_eq(frame.length(), 472)
+  for size in [0, 311, 313, 391, 393, 471] {
     assert_true(decode_worker_metrics_snapshot(frame[:size], 100UL) is None)
   }
   rt.ingest_sibling_metrics_snapshot(b'\x01', frame[:312], 100UL)
@@ -38,11 +39,21 @@ test "L2 worker metrics accept legacy frames and export SFU tick overruns by slo
   assert_eq(old.first_frame_hist.sum_ms, 19UL)
   assert_eq(old.first_frame_hist.count, 1UL)
   assert_eq(old.sfu_tick_hist.count, 0UL)
+  assert_eq(old.upstream_setup_hist.count, 0UL)
+  let v2 = decode_worker_metrics_snapshot(frame[:392], 101UL).unwrap()
+  assert_eq(v2.sfu_tick_hist.count, 3UL)
+  assert_eq(v2.upstream_setup_hist.count, 0UL)
   rt.ingest_sibling_metrics_snapshot(b'\x01', frame[:], 200UL)
   rt.observe_sfu_tick_us(200_000L)
   let out = render_prometheus_metrics(rt, now_ms=210UL)
   let prefix = "lunacast_sfu_tick_duration_ms"
   let labels = "node_id=\"1\",worker_slot=\"1\""
+  assert_true(
+    out.contains("lunacast_upstream_setup_duration_ms_sum{\{labels}} 350\n"),
+  )
+  assert_true(
+    out.contains("lunacast_subscribe_setup_duration_ms_sum{\{labels}} 6\n"),
+  )
   assert_true(out.contains("\{prefix}_bucket{\{labels},le=\"100\"} 2\n"))
   assert_true(out.contains("\{prefix}_sum{\{labels}} 202\n"))
   assert_true(out.contains("\{prefix}_count{\{labels}} 3\n"))

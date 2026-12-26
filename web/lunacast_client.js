@@ -385,6 +385,8 @@ export class LunaCastSession {
     this.mediaTrackAliases = new Set();
     this.eventTimelineTrackKeys = new Set();
     this.streamIdToTrack = new Map();
+    this.publicationAcks = new Map();
+    this.publicationStop = new AbortController();
     this.streamIdToAlias = new Map();
     this.aliasToTrack = new Map();
     this.nextServerUniId = 3n;
@@ -1270,6 +1272,9 @@ export class LunaCastSession {
         this.cameraRepair?.retire(ev.streamId);
         this._cleanupSubStream(ev.streamId);
       }
+      if (ev.type === "PublishAccepted" || ev.type === "RequestRejected" || ev.type === "TrackEnded") {
+        this.publicationAcks.get(ev.streamId)?.resolve(ev);
+      }
       this.onEvent(ev);
     }
   }
@@ -1302,9 +1307,59 @@ export class LunaCastSession {
     }
   }
 
-  async publishTrack(nsParts, trackName, trackAlias = 0n) {
+  async publishTrack(nsParts, trackName, trackAlias = 0n, {onAllocated} = {}) {
     const sid = this.client.publishTrack(nsParts, trackName, trackAlias);
+    onAllocated?.(sid);
     return this._sendRequest(sid);
+  }
+
+  // Register before flushing. A fast rejection can beat the first write's
+  // promise, and a delayed response to a retired stream must never win.
+  async publishConfirmedTrack(nsParts, trackName, trackAlias, {
+    delays = [250, 500, 1000, 2000, 2000, 2000, 2000, 2000],
+    timeoutMs = 5000, onRetry = () => {},
+  } = {}) {
+    const signal = this.publicationStop.signal;
+    for (let attempt = 0; ; attempt++) {
+      if (this.closed || !this.client) throw new Error("Session closed during publication");
+      const ack = Promise.withResolvers();
+      let sid;
+      const onAllocated = id => { sid = id; this.publicationAcks.set(id, ack); };
+      // A peer can answer while the last local write is still backpressured.
+      // Bound both operations even if the acknowledgement has already settled.
+      const deadline = Promise.withResolvers();
+      const cancel = () => deadline.reject(new Error("Session closed during publication"));
+      const timer = setTimeout(() => deadline.reject(new Error("Publication timed out")), timeoutMs);
+      signal.addEventListener("abort", cancel, {once: true});
+      let response;
+      try {
+        const write = this.publishTrack(nsParts, trackName, trackAlias, {onAllocated});
+        [, response] = await Promise.race([Promise.all([write, ack.promise]), deadline.promise]);
+      } finally {
+        signal.removeEventListener("abort", cancel);
+        clearTimeout(timer);
+        this.publicationAcks.delete(sid);
+      }
+      if (this.closed) throw new Error("Session closed during publication");
+      if (response.type === "PublishAccepted") return sid;
+      if (response.type !== "RequestRejected" || response.code !== 10n) {
+        throw new Error("Publication rejected (MOQT " + (response.code ?? "closed") + ")");
+      }
+      if (attempt >= delays.length) throw new Error("Track still in use. Leave the previous session and rejoin.");
+      onRetry(attempt + 1);
+      await new Promise((resolve, reject) => {
+        const cancel = () => {
+          clearTimeout(wait);
+          reject(new Error("Session closed during publication"));
+        };
+        const wait = setTimeout(() => {
+          signal.removeEventListener("abort", cancel);
+          resolve();
+        }, delays[attempt]);
+        if (signal.aborted) cancel();
+        else signal.addEventListener("abort", cancel, {once: true});
+      });
+    }
   }
 
   async subscribeTrack(nsParts, trackName, opts = {}) {
@@ -1448,6 +1503,9 @@ export class LunaCastSession {
   close({ notify = false, reason = "" } = {}) {
     if (this.closed) return;
     this.closed = true;
+    this.publicationStop.abort();
+    for (const ack of this.publicationAcks.values()) ack.reject(new Error("Session closed during publication"));
+    this.publicationAcks.clear();
     this.rejectConnect?.(new Error(reason || "Session closed during connect"));
     this.cameraSpare?.abort().catch(() => {});
     this.cameraSpare = null;

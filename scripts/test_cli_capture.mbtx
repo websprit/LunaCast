@@ -336,6 +336,98 @@ async fn check_cluster(server : String, cli : String, tmp : String) -> Unit {
 }
 
 ///|
+/// Check the relay while it is running. A successful process exit alone
+/// cannot distinguish a sent CONNECTION_CLOSE from the 30s idle timeout.
+async fn wait_cli_counts(
+  relay_log : String,
+  peers~ : Int32 = 0,
+  tracks~ : Int32 = 0,
+) -> Unit {
+  let mut admin = ""
+  for field in @fs.read_file(relay_log).text().split(" ") {
+    if field.has_prefix("admin=127.0.0.1:") {
+      admin = field[6:].to_owned()
+    }
+  }
+  guard !admin.is_empty() else { fail("Missing local admin listener") }
+  for _ in 0..<30 {
+    let result = @shell.Cmd("curl", [
+      "-fsS",
+      "--noproxy",
+      "*",
+      "http://\{admin}/metrics",
+    ]).output(timeout_ms=2000)
+    guard result.exit_code() == 0 else { fail("Cannot read local metrics") }
+    let mut seen_peers = false
+    let mut seen_tracks = false
+    for line in result.stdout().split("\n") {
+      if line.has_prefix("lunacast_active_peers{") &&
+        line.has_suffix("} \{peers}") {
+        seen_peers = true
+      }
+      if line.has_prefix("lunacast_active_tracks{") &&
+        line.has_suffix("} \{tracks}") {
+        seen_tracks = true
+      }
+    }
+    if seen_peers && seen_tracks {
+      return
+    }
+    @async.sleep(100)
+  }
+  fail("Expected \{peers} peers and \{tracks} tracks after CLI operation")
+}
+
+///|
+async fn check_publish_wait(tmp : String, cli : String, addr : String) -> Unit {
+  let input = tmp + "/next"
+  @fs.write_file(input, "next\n")
+  let opts = [
+    "publish", "--addr", addr, "--insecure-dev-cert", "--ns", "cli/owner", "--track",
+    "live", "--media-kind", "data", "--framing", "line", "--hold-ms", "300",
+  ]
+  let log = tmp + "/relay"
+  @async.with_task_group(group => {
+    let (pipe, writer) = @process.write_to_process()
+    defer writer.close()
+    let first = @process.spawn(group, cli, opts + ["--input", "-"], stdin=pipe)
+    defer first.cancel()
+    writer.write("first\n")
+    wait_cli_counts(log, peers=1, tracks=1)
+    for
+      (extra, message) in [
+        ([], "PUBLISH unavailable (MOQT error code 10)"),
+        (["--publish-wait-ms", "120001"], "invalid --publish-wait-ms"),
+      ] {
+      let r = @shell.Cmd(cli, opts + ["--input", input] + extra).output(
+        timeout_ms=3000,
+      )
+      guard r.exit_code() != 0 && (r.stdout() + r.stderr()).contains(message) else {
+        fail("Expected \{message}. Got " + r.stdout() + r.stderr())
+      }
+    }
+    wait_cli_counts(log, peers=1, tracks=1)
+    let next = @process.spawn(
+      group,
+      cli,
+      opts + ["--input", input, "--publish-wait-ms", "4500"],
+    )
+    defer next.cancel()
+    wait_cli_counts(log, peers=2, tracks=1)
+    @async.sleep(250)
+    guard next.try_wait() is None else {
+      fail("Waiting publisher exited before release")
+    }
+    writer.close()
+    guard first.wait() == 0 && next.wait() == 0 else {
+      fail("Expected the track to transfer after release")
+    }
+    wait_cli_counts(log)
+  })
+  println("CLI_PUBLISH_WAIT_OK")
+}
+
+///|
 async fn main {
   let args = @env.args()
   let pure = args.contains("--pure")
@@ -368,7 +460,16 @@ async fn main {
     )
     defer srv.cancel()
     let addr = endpoint(tmp + "/relay")
+    for _ in 0..<6 {
+      let result = @shell.Cmd(cli, [
+        "probe", "--addr", addr, "--insecure-dev-cert", "--json",
+      ]).output(timeout_ms=5000)
+      guard result.exit_code() == 0 else { fail("Probe failed") }
+    }
+    wait_cli_counts(tmp + "/relay")
+    @async.with_timeout(12000, () => check_publish_wait(tmp, cli, addr))
     check_len32(tmp, cli, addr)
+    wait_cli_counts(tmp + "/relay")
     check_open_capture(tmp, cli, addr)
     let common = [
       "--insecure-dev-cert", "--addr", addr, "--ns", "cli/capture", "--track", "data",
@@ -437,6 +538,7 @@ async fn main {
     }
     check_cache(tmp, cli, addr, "data")
     check_cache(tmp, cli, addr, "audio")
+    wait_cli_counts(tmp + "/relay")
   })
   println("CLI_CAPTURE_OK")
 }

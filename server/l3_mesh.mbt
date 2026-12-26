@@ -120,6 +120,7 @@ async fn WorkerRuntime::run_l3_mesh_server(
           on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
           find_conn_by_peer=find_conn,
           find_inflight_pull_by_track=find_pull,
+          on_sub_ok_ms=dur => self.observe_sub_setup_ms(dur),
         )
         pc.pump_media_out(s, self.relay, now_ms)
       }
@@ -178,6 +179,7 @@ async fn WorkerRuntime::run_l3_mesh_server(
         },
         find_conn_by_peer=find_conn,
         find_inflight_pull_by_track=find_pull,
+        on_sub_ok_ms=dur => self.observe_sub_setup_ms(dur),
         query_external_ns_suffixes=(pfx, ms) => {
           self.query_external_ns_suffixes(ctx, pfx, ms)
         },
@@ -317,10 +319,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     let now_ms = (now_us / 1000L).reinterpret_as_uint64()
     if self.active_l3_pulls.get(@relay.encode_track_key(tr)) is Some(l3) &&
       now_ms >= l3.opened_ms {
-      self.sub_setup_hist.observe_ms(
-        sub_setup_bucket_bounds,
-        now_ms - l3.opened_ms,
-      )
+      self.observe_upstream_setup_ms(now_ms - l3.opened_ms)
     }
     self.wake_all_rendezvous(ctx, now_us)
   }

@@ -61,6 +61,12 @@ The L2 setup uses one publishing worker, five downstream workers, 100 subscriber
 
 All eight trials met the gate. The 60-second runs sent 3,000 frames per receiver and the 100-second run sent 5,000. All 2,600,000 frames arrived. P99 starts at the write. The maximum includes publisher backlog. UDP errors span the Pod network namespace.
 
+### Node cache budget
+
+Each worker owns a `RelayEngine` with a default 64 MiB group cache. Four workers have a combined 256 MiB limit. Allow additional memory for network buffers, queues, indexes and the runtime. Use `--workers=4 --node-cache-mib=64` for a 64 MiB node budget and 16 MiB per worker. `LUNACAST_NODE_CACHE_MIB` accepts 0 through 1048576. Zero keeps the per-worker default. The supervisor passes the node budget to each worker, which computes its share in bytes. The lowest worker slots each receive one remainder byte.
+
+Check `lunacast_cache_bytes_used` and `lunacast_cache_cap_bytes` by `worker_slot` on one node admin endpoint. Once all worker samples arrive, sum each slot once. The 54,000-frame synthetic workload measures cache reclamation. Use a separate wall-clock soak to measure sustained operation.
+
 ### Other project benchmarks
 
 The 75 MoonQUIC reference cases include the default quick matrix (12), full matrix (36), sweep (16) and eleven individual tests. The three matrices delivered every frame. Six single-subscriber BBR trials at 5% loss delivered 3,000/3,000 frames with no scheduled delay reaching one second. The 500 ms object delivery timeout case received 59/100 frames. That deadline does not bound end-to-end delay.

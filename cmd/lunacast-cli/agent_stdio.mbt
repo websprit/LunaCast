@@ -184,7 +184,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
   let sframe_opt = build_sframe_adapter(opts)
   let cfg = build_client_config(opts)
   let cli = @client.MoqtClient::connect(cfg)
-  defer cli.close()
+  defer @async.protect_from_cancel(() => close_cli(cli))
   if !cli.wait_established(max_steps=250) {
     raise Failure::Failure("MOQT handshake failed or timed out")
   }

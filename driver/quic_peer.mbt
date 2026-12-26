@@ -325,3 +325,21 @@ pub fn QuicPeer::sample(self : QuicPeer) -> QuicSample {
     }
   }
 }
+
+///|
+/// When a track is busy, solicit an ACK from an idle session and
+/// return its last authenticated receive time. Backends without comparable
+/// packet timestamps keep their own transport timeout.
+///
+/// ```mbt nocheck
+/// let last_rx_us = peer.probe_activity(now_us)
+/// ```
+pub fn QuicPeer::probe_activity(self : QuicPeer, now_us : Int64) -> Int64? {
+  match self.backend {
+    Moon(s) if s.phase == Active => {
+      ignore(maybe_queue_session_keepalive(s, now_us, interval_us=250_000L))
+      Some(s.last_rx)
+    }
+    _ => None
+  }
+}

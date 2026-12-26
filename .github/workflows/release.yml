@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag matching moon.mod (e.g. 0.2.3)'
+        description: 'Release tag matching moon.mod (e.g. 0.2.4)'
         required: true
         type: string
       prerelease:
@@ -14,7 +14,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -128,6 +128,9 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    permissions:
+      actions: read
+      contents: write
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -154,10 +157,32 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Attach original imquic evidence from the successful main CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          grep -Fxq "version = \"$TAG\"" moon.mod
+          run_id="$(gh run list --workflow ci.yml --event push --branch main --commit "$GITHUB_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          test -n "$run_id"
+          gh run download "$run_id" --name "imquic-$GITHUB_SHA" --dir evidence
+          cd evidence
+          for round in round-1 round-2; do
+            grep -Fxq "lunacast=$GITHUB_SHA" *-upstream/"$round"/versions.txt
+            grep -Fxq 'runner=upstream' *-upstream/"$round"/versions.txt
+            for stage in isolated continuous fresh-raw fresh-wt recovery sg dg wt multi; do
+              grep -Fxq "$stage passed=true" *-upstream/"$round"/"$stage.status"
+            done
+          done
+          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id" > ci-run.txt
+          zip -qr "../release-assets/lunacast-$TAG-imquic.zip" ./
+
       - name: Generate SHA256SUMS.txt
         run: |
           cd release-assets
-          sha256sum *.tar.gz > SHA256SUMS.txt
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Tag the tested commit and publish the release

@@ -100,6 +100,11 @@ The development portal additionally accepts `mode` (`auto`, `wt`, `ws`), `codec`
 
 # Full 2-party Headless Chrome E2E (WT <-> WSS AV, 1080p screen share, leave/rejoin, TLS hot-reload)
 ./examples/04_browser_meeting_demo.sh --e2e
+
+# Verify two-way media, interrupt the publisher’s UDP path and rejoin under the same identity.
+moon build --target native --release cmd/lunacast cmd/lunacast-cli bench/udp_netem_proxy
+./scripts/build_web_wasm.sh
+moon run --deny-warn scripts/test_room_rejoin.mbtx
 ```
 
 The default is loopback. `--e2e` uses a temporary HTTPS certificate and a random access code. Pass `--bind=0.0.0.0` only for testing on a trusted LAN. Use `--loopback-only` to restrict listeners to the local machine. `CHROME_SIMULCAST_OK` reports the rendered 1080p → 360p → 1080p transition on one subscription as screen sharing starts and stops, with its track alias, keyframe checks, decoder errors and longest paint gap.
@@ -178,7 +183,9 @@ The final command waits for both clients to renew under their actual timers. The
 | :--- | :--- |
 | `lunacast_active_peers` | External connected peers (excludes internal virtual peers; drops to `0` after everyone leaves) |
 | `lunacast_active_tracks` | Active published tracks (drops to `0` ~3s after room empties) |
-| `lunacast_cache_bytes_used` | Bounded below `lunacast_cache_cap_bytes` (returns to `0` on empty room) |
+| `lunacast_cache_bytes_used` | Compare per-worker usage with `lunacast_cache_cap_bytes`. Use `--node-cache-mib` to divide a node budget across workers |
+| `lunacast_subscribe_setup_duration_ms` | One observation per confirmed downstream subscription, including upstream wait time. Cancellations and timeouts are excluded |
+| `lunacast_upstream_setup_duration_ms` | Time to establish a namespace or L2/L3 cascade pull. Subscribers that share a pull produce one upstream observation |
 | `lunacast_node_draining` | `0` during normal operation; `1` during graceful drain |
 | `lunacast_cascade_active_pulls` | Active inter-worker / inter-node pulls |
 | `lunacast_route_leases` | Last confirmed lease states for `origin` and `cascade`. Expect zero `expired` routes during normal renewals |
@@ -193,4 +200,5 @@ The final command waits for both clients to renew under their actual timers. The
 - **Pending kicks**. Run `sudo lunacast-meeting sync` after service recovery. Until confirmation, older tickets can remain active. Stop sharing sensitive material.
 - **No camera or microphone**. Check the presenter role, browser permissions and certificate trust. On mobile, tap the audio control to resume playback if needed.
 - **WebTransport fallback**. Check UDP 4433, the exact origin and the same-origin digest endpoint. WSS over HTTPS remains available when the network allows WebSocket upgrades.
+- **Rejoining after network loss**. The page waits for audio and video publication confirmations. A busy track triggers a visible, bounded retry. Close any other tab publishing with the same account. The server preserves a responsive owner. If retries run out, let the old connection expire and rejoin. Check credentials and room limits for authorization or quota errors.
 - **Local development**. A LAN host needs HTTPS and the development code. A duplicate active UID can produce HTTP 409. Use a different UID per device.

@@ -324,6 +324,7 @@ pub fn cli_usage_text() -> String {
   "  --max-ingress-bps=<N>             Input bits/s per peer (meeting default: 12000000)\n" +
   "  --max-participants-per-room=<N>   Max active participants per room (default: 256)\n" +
   "  --max-publish-ops-per-track=<N>   Per-track object rate cap (meeting default: 120/s)\n" +
+  "  --node-cache-mib=<MiB>            Share a node group cache cap across workers (0 = 64 MiB per worker)\n" +
   "  --max-catalog-bytes=<bytes>       Max serialized room MSF catalog size (default: 262144)\n" +
   "  --admin-rate-limit-rpm=<N>        Admin HTTP write rate limit req/min (default: 120)\n" +
   "  --allowed-origins=<o1,o2,...>     WebTransport/HTTP Origin allowlist\n" +

@@ -79,8 +79,11 @@ fn fail_upstream_pull(
   ) -> Unit = (_, _, _, _, _) => (),
 ) -> Unit {
   for w in pull.waiters {
-    let (w_peer, w_sid, w_req, _w_alias, _inc_props) = w
-    ignore(relay.unsubscribe(w_peer, w_req))
+    let (w_peer, w_sid) = (w.peer, w.stream)
+    guard relay.subscription_track(w_peer, w.request) == Some(pull.track) &&
+      relay.unsubscribe(w_peer, w.request) else {
+      continue
+    }
     if find_conn_by_peer(w_peer) is Some((w_conn, w_sess)) {
       ignore(w_conn.remove_req_stream(w_sid))
       ignore(w_conn.moqt.respond_error(w_sid, error_code, reason~, details~))
@@ -471,53 +474,31 @@ fn dispatch_upstream_action(
   on_open_failed~ : () -> Unit = () => (),
 ) -> Unit {
   match uact {
-    @relay.SubscribeUpstream(peer=up_peer, track_id=tid, track=utr, filter~) =>
-      match find_conn_by_peer(up_peer) {
-        Some((up_conn, up_sess)) => {
-          if up_conn.find_inflight_pull(tid) is Some(existing_bsid) {
-            on_opened_pull(up_conn, existing_bsid)
-            return
-          }
-          if up_conn.upstream_pulls.length() >= max_upstream_pulls_per_conn {
-            on_open_failed()
-            return
-          }
-          match up_conn.open_app_bidi_stream(up_sess) {
-            Some(srv_bsid) => {
-              let req_id = up_conn.moqt.next_request_id()
-              let up_params : Array[@wire.MessageParam] = [
-                {
-                  ptype: @wire.param_location_filter,
-                  value: @wire.LocFilter(filter),
-                },
-              ]
-              if up_conn.moqt.send_request(
-                  srv_bsid,
-                  @wire.ControlMsg::Subscribe(
-                    request_id=req_id,
-                    track=utr,
-                    params=up_params,
-                  ),
-                ) {
-                up_conn.upstream_pulls.push({
-                  srv_bsid,
-                  track_id: tid,
-                  track: utr,
-                  deadline_ms: now_ms + upstream_pull_timeout_ms,
-                  waiters: [],
-                })
-                on_opened_pull(up_conn, srv_bsid)
-                up_conn.flush_moqt(up_sess, now_us)
-              } else {
-                up_sess.reset(srv_bsid, @wire.err_internal_error)
-                on_open_failed()
-              }
-            }
-            None => on_open_failed()
-          }
+    @relay.SubscribeUpstream(peer=up_peer, track_id=tid, track=utr, filter~) => {
+      let open = fn(peer : @relay.PeerId) {
+        guard find_conn_by_peer(peer) is Some((conn, sess)) &&
+          !conn.closed &&
+          sess.is_active() else {
+          return false
         }
-        None => on_open_failed()
+        if conn.find_inflight_pull(tid) is Some(existing) {
+          on_opened_pull(conn, existing)
+          return true
+        }
+        let skipped = if peer == up_peer { None } else { Some(up_peer) }
+        guard conn.start_pull(sess, tid, utr, filter, now_us, now_ms, skipped?)
+          is Some(sid) else {
+          return false
+        }
+        on_opened_pull(conn, sid)
+        true
       }
+      // A disconnected owner or exhausted QUIC stream credit cannot
+      // host a request to be retried on the next timer tick.
+      if !open(up_peer) && !relay.retry_pending_pull(tid, up_peer, [], open) {
+        on_open_failed()
+      }
+    }
     @relay.UnsubscribeUpstream(peer=up_peer, track_id=tid, ..) =>
       if find_conn_by_peer(up_peer) is Some((up_conn, up_sess)) {
         let mut i = 0
@@ -769,6 +750,9 @@ fn ActivePeerConn::fail_all_upstream_pulls(
 ) -> Unit {
   while !self.upstream_pulls.is_empty() {
     let pull = self.upstream_pulls.remove(0)
+    if self.retry_pull(pull, relay, now_us, find_conn_by_peer) {
+      continue
+    }
     fail_upstream_pull(
       pull,
       @wire.req_err_internal_error,
@@ -804,13 +788,28 @@ fn ActivePeerConn::tick_upstream_pulls(
   let mut i = 0
   let mut closed_any = false
   while i < self.upstream_pulls.length() {
-    if now_ms >= self.upstream_pulls[i].deadline_ms {
+    let pending = self.upstream_pulls[i]
+    if now_ms >= pending.retry_ms &&
+      self.retry_pull(pending, relay, now_us, find_conn_by_peer) {
+      ignore(self.upstream_pulls.remove(i))
+      ignore(self.moqt.cancel_request(pending.srv_bsid))
+      closed_any = true
+    } else if now_ms >= pending.deadline_ms {
       let pull = self.upstream_pulls.remove(i)
       ignore(self.moqt.cancel_request(pull.srv_bsid))
       closed_any = true
       fail_upstream_pull(
-        pull, @wire.req_err_timeout, b"upstream subscribe timed out", relay, now_us,
+        pull,
+        @wire.req_err_timeout,
+        b"upstream subscribe timed out",
+        relay,
+        now_us,
         find_conn_by_peer,
+        on_ws_pull_err=(peer, sid, code, reason, details) => {
+          if self.ws_peers.get(peer) is Some(wp) {
+            (wp.pull_waiter_err_fn)(sid, code, reason, details)
+          }
+        },
       )
     } else {
       i += 1

@@ -4,9 +4,9 @@
 
 **LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **LunaCast `v0.2.3`** · [最新发布版本及下载](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast `v0.2.4`** · [最新发布版本及下载](https://github.com/websprit/LunaCast/releases/latest)
 >
-> 作为库使用时可安装 [Mooncakes 模块](https://mooncakes.io/docs/websprit/lunacast)。Linux x86-64 和 macOS arm64 的发布压缩包在 `bin/` 提供默认工具，在 `pure/` 提供纯 MoonBit 版服务端和 CLI，在 `web/` 提供浏览器文件。
+> 作为库使用时可安装 [Mooncakes 模块](https://mooncakes.io/docs/websprit/lunacast)。Linux x86-64 和 macOS arm64 的发布压缩包在 `bin/` 提供默认工具，在 `pure/` 提供纯 MoonBit 版服务端和 CLI，在 `web/` 提供浏览器文件。 预编译的 Apple 芯片版本要求 macOS 26.0 或更高版本。其他系统可参考[源码构建说明](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)，需具备本机 C 工具链。下载后可用 `shasum -a 256 -c SHA256SUMS.txt` 核对同一目录中的全部附件。
 
 ---
 
@@ -96,6 +96,8 @@ moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
 
 使用 `publish --framing len32` 时，每帧以大端长度开头，载荷最多为 16 MiB。帧头或载荷截断、长度超限都会结束发布，命令返回非零状态并在标准错误中报告字节偏移。此前的完整帧可能已经交付。
 
+同名轨道已有发布者时，`publish` 默认立即返回 MOQT 错误 10。可用 `--publish-wait-ms 35000` 等待旧连接释放轨道，最长为 120000 毫秒。只有发布获确认后才会读取输入，授权错误立即返回。正常退出时 CLI 会尝试发送连接关闭通知。
+
 使用 `publish --media-kind audio`，或在 Python SDK 中调用 `await client.publish_track("room/demo/alice", "speech", 1, media_kind="audio")`。自定义音频轨道只供实时订阅，`FETCH` 返回 `NOT_SUPPORTED`。后续对象沿用建轨时声明的类型，进程桥接会拒绝类型冲突。未声明时由第一个对象确定类型，默认是音频。请同时更新 Python SDK、CLI 与中继。新版 SDK 会拒绝通过不支持声明轨道类型的旧 CLI 发布。
 
 ### 选择 QUIC 引擎
@@ -168,7 +170,7 @@ SERVER_PID=$!
 
 ## 架构总览
 
-完整 `v0.2.3` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
+完整 `v0.2.4` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
 
 ![LunaCast v0.2 全景架构图](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
@@ -232,8 +234,8 @@ SERVER_PID=$!
 - [x] **Phase 0 — 项目初始化**：仓库搭建、四层包边界定义与中英文架构蓝图。
 - [x] **Phase 1 — 传输层基准**通过 `bench/phase1_probe` 测量包保护和 `moonquic` + `moontls` 协议栈。
 - [x] **Phase 2 — WebTransport over HTTP/3** 包含 `webtransport_h3`、`driver`、`cid`、`bench/wt_echo`、UDP 基准与无头 Chrome 测试。
-- [x] **Phase 3 — Sans-I/O MOQT 协议核**：实现 `moqt/{wire,session}`（`draft-23`）、`loc`（`draft-05`）与 `msf`（`draft-02`），通过 10 万组变异测试及 `meetecho/imquic` 互操作（Raw QUIC 7/7 + WebTransport 7/7）。
-- [x] **Phase 4 — MoQ Relay 转发引擎**：实现零拷贝 `RelayEngine`、64 MiB LRU `TrackCache` / `FETCH` 与两级 `PeerPacer` 拥塞裁剪（`bench/phase4_relay_bench`）。
+- [x] **Phase 3 — Sans-I/O MOQT 协议核**　实现 `moqt/{wire,session}`（draft-23）、`loc`（draft-05）和 `msf`（draft-02），覆盖 10 万组变异测试。原版 `meetecho/imquic` 在 Raw QUIC 和 WebTransport 上各有 7 项控制用例。CI 分别验证逐例和连续执行，并独立核对媒体对象。Linux 测试默认对外部客户端使用单核批处理调度，系统默认调度下仍可能出现上游 GLib 定时器异常。详见[复现方法](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)和[两轮原始记录](https://github.com/websprit/LunaCast/releases/download/0.2.4/lunacast-0.2.4-imquic.zip)。
+- [x] **Phase 4 — MoQ Relay 转发引擎**：实现零拷贝 `RelayEngine`、每个 Worker 默认 64 MiB 的 LRU `TrackCache` / `FETCH` 与两级 `PeerPacer` 拥塞裁剪（`bench/phase4_relay_bench`）。
 - [x] **Phase 5 — 多进程集群与跨机级联**：实现 `cluster`（`etcd`/`redis`/`gossip`/`standalone`）、L2 32B 回环 + L3 Raw QUIC mTLS 级联、中途 `SIGKILL` 自愈与 `GOAWAY` 排空（`bench/lunacast_bench`、`bpf/`）。
 - [x] **Phase 6 — SFU 会议层、浏览器 Wasm-GC SDK 与部署清单**：实现 `sfu/`、`wasm_sdk/`（`web/lunacast_wasm.wasm`）、`web/` WebTransport + WS `QMUX-v1` + WebCodecs 舞台、HS256/EdDSA/JWK JWT 鉴权、房间管理 API + 防 SSRF 签名 Webhook 及 K8s/systemd 清单。
 - [x] **Phase 7 — 真多轨 Simulcast 切层、内置 Token CLI 与交付闭环**：打通 MSF `altGroup` 关键帧边界跨轨原子重绑定（`rebind_subscription_track`）、内置 `lunacast token` 安全签发子命令、浏览器双档位 Simulcast 推流（含无摄像头合成源回退）及可运行 `examples/` 套件。

@@ -45,6 +45,7 @@ jobs:
         run: |
           moon run --deny-warn scripts/check_toolchain.mbtx
           moon run --deny-warn scripts/imquic_control.mbtx -- --self-test
+          moon run --deny-warn scripts/imquic_media.mbtx -- --self-test
 
       - name: Check package boundaries, file sizes, and bilingual doc parity
         run: |
@@ -130,6 +131,8 @@ jobs:
           ./scripts/interop_phase2_chrome.sh
           python3 scripts/e2e_chrome_invites.py
           LUNACAST_E2E_LOOPBACK_WORKERS=4 python3 scripts/e2e_chrome_meeting.py
+          moon build --target native --release bench/udp_netem_proxy
+          moon run --deny-warn scripts/test_room_rejoin.mbtx
 
       - name: Run Phase 4 Relay latency, RSS, and wall-clock zero-leak soak
         env:
@@ -139,6 +142,66 @@ jobs:
 
       - name: Run Phase 5 4-Worker SIGKILL survival & live QUIC RSS verification
         run: ./scripts/bench_phase5_cluster.sh
+
+  imquic:
+    name: Original imquic, two complete rounds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: meetecho/imquic
+          ref: 134ccba28182456d3a2ee999b3b73733da76f2cb
+          path: _build/lab/imquic
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: private-octopus/picoquic
+          ref: 55c3553324cec2a93c5910957b9fd1bc03e49f60
+          path: _build/lab/imquic/picoquic
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: h2o/picotls
+          ref: e446233b4100ebcdec60901c05bfb7f4cd369c5d
+          path: _build/lab/picotls
+          submodules: recursive
+          persist-credentials: false
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential automake autoconf libtool libtool-bin cmake pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Compile the pinned examples and shared library
+        working-directory: _build/lab/imquic
+        run: |
+          cmake -S picoquic -B picoquic -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DPICOQUIC_FETCH_PTLS=Y -DFETCHCONTENT_SOURCE_DIR_PICOTLS="$GITHUB_WORKSPACE/_build/lab/picotls" -DBUILD_TESTING=OFF
+          cmake --build picoquic --parallel 4
+          sh autogen.sh
+          ./configure --enable-moq-examples
+          make -j4
+      - name: Check shared and fresh relays, lost publisher, media and L2 metrics
+        env:
+          IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
+          IMQUIC_SCHEDULING: batch
+        run: |
+          moon update
+          moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
+      - name: Preserve both rounds including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: imquic-${{ github.sha }}
+          path: _build/interop/
+          retention-days: 14
+          if-no-files-found: error
 
   portable:
     name: Pure MoonBit driver and live delivery

@@ -55,7 +55,9 @@ pub fn MoqtSession::stop_data_stream(Self, UInt64, code? : UInt64) -> Bool
 pub fn MoqtSession::stop_fetch_data(Self, UInt64) -> Bool
 pub fn MoqtSession::stream_auth_tokens(Self, UInt64) -> Array[(UInt64, Bytes)]
 pub fn MoqtSession::take_actions(Self) -> Array[SessionAction]
+pub fn MoqtSession::take_actions_if_any(Self) -> Array[SessionAction]?
 pub fn MoqtSession::take_events(Self) -> Array[SessionEvent]
+pub fn MoqtSession::take_events_if_any(Self) -> Array[SessionEvent]?
 
 #derive(Eq, @debug.Debug)
 pub(all) enum Role {

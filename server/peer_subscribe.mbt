@@ -91,9 +91,14 @@ fn ActivePeerConn::execute_subscribe_once(
       if inflight_opt is Some((up_conn, srv_bsid)) {
         for pull in up_conn.upstream_pulls {
           if pull.srv_bsid == srv_bsid {
-            pull.waiters.push(
-              (self.peer_id, stream_id, request_id, tx_alias, inc_props),
-            )
+            pull.waiters.push({
+              peer: self.peer_id,
+              stream: stream_id,
+              request: request_id,
+              tx_alias,
+              include_props: inc_props,
+              started_ms,
+            })
             break
           }
         }
@@ -106,20 +111,20 @@ fn ActivePeerConn::execute_subscribe_once(
           })
         }
         let tprops = if inc_props { relay.track_properties(tid) } else { [] }
-        ignore(
-          self.moqt.respond_subscribe_ok(
-            stream_id,
-            tx_alias,
-            params=ok_params,
-            track_properties=tprops,
-          ),
+        let confirmed = self.moqt.respond_subscribe_ok(
+          stream_id,
+          tx_alias,
+          params=ok_params,
+          track_properties=tprops,
         )
         let setup_dur = if started_ms > 0UL && now_ms >= started_ms {
           now_ms - started_ms
         } else {
           0UL
         }
-        on_sub_ok_ms(setup_dur)
+        if confirmed {
+          on_sub_ok_ms(setup_dur)
+        }
         if extract_fill_parameters(params) is Some(fill_p) {
           self.emit_fill_fetch_stream(
             sess, relay, request_id, request_id, track, params, fill_p, now_ms,

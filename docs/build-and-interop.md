@@ -4,7 +4,7 @@ English | [简体中文](./build-and-interop.zh-CN.md)
 
 ## Build and verify the server
 
-Start in a recursive Git checkout. Use the [MoonBit toolchain](https://www.moonbitlang.com/download/), a native C compiler and `nm`. The default server links the five driver stubs listed in [driver/moon.pkg](../driver/moon.pkg). The portable build omits them, uses the pinned MoonQUIC submodule and leaves the source tree unchanged.
+Start in a recursive Git checkout. Use the [MoonBit toolchain](https://www.moonbitlang.com/download/), a native C compiler and `nm`. The default server links the five driver stubs listed in [driver/moon.pkg](../driver/moon.pkg). The portable build omits them, uses the pinned MoonQUIC submodule and leaves the source tree unchanged. The 0.2.4 macOS binaries target arm64 on macOS 26.0 or later. They use ad hoc signing and have no notarization. For an older macOS version, build with a local toolchain and verify compatibility.
 
 ```sh
 git submodule update --init --recursive
@@ -25,15 +25,15 @@ moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
 
 ## Local images and Helm overrides
 
-The chart's registry names are configurable defaults. Anonymous access to those tags is not guaranteed. Build the images locally or use a registry your nodes can reach. The examples use the chart's `v0.2.3` tag and UID/GID 10001. The Helm command renders YAML locally and enables both optional workloads for inspection.
+The chart's registry names are configurable defaults. Anonymous access to those tags is not guaranteed. Build the images locally or use a registry your nodes can reach. The examples use the chart's `v0.2.4` tag and UID/GID 10001. The Helm command renders YAML locally and enables both optional workloads for inspection.
 
 ```sh
-docker build --target runtime -t local/lunacast:v0.2.3 .
-docker build --target recorder -t local/lunacast-recorder:v0.2.3 .
-docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.3 .
-docker run --rm --read-only --network none local/lunacast:v0.2.3 --version
-docker run --rm --read-only --network none local/lunacast-recorder:v0.2.3 --help
-docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.3 --help
+docker build --target runtime -t local/lunacast:v0.2.4 .
+docker build --target recorder -t local/lunacast-recorder:v0.2.4 .
+docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.4 .
+docker run --rm --read-only --network none local/lunacast:v0.2.4 --version
+docker run --rm --read-only --network none local/lunacast-recorder:v0.2.4 --help
+docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.4 --help
 helm lint deploy/helm/lunacast --strict
 helm template local deploy/helm/lunacast \
   --set image.repository=local/lunacast \
@@ -52,7 +52,7 @@ docker run --rm lunacast-validation:local bash scripts/test_validation_pod.sh
 
 The following revisions were exercised in an isolated Debian 12 ARM64 environment. Install MoonBit and the following build dependencies in the test environment.
 
-`build-essential automake autoconf libtool libtool-bin cmake libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev python3 procps libevent-dev zlib1g-dev libnghttp3-dev libssl-dev git curl ca-certificates`
+`util-linux pkg-config build-essential automake autoconf libtool libtool-bin cmake libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev python3 procps libevent-dev zlib1g-dev libnghttp3-dev libssl-dev git curl ca-certificates`
 
 ```sh
 LAB=$(mktemp -d)
@@ -77,13 +77,20 @@ git -C "$LAB/picotls" submodule update --init --recursive
 export IMQUIC_EXAMPLES_DIR="$LAB/imquic/examples"
 ./scripts/interop_phase5_imquic.sh
 ./scripts/interop_phase5_imquic.sh --continuous
+moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
 ```
 
-The default command launches a fresh imquic process per control case, seven on raw QUIC and seven on WebTransport. `--continuous` runs all seven on each transport in a single process per transport to exercise teardown between cases. Both commands also check subgroup and datagram forwarding, WebTransport-to-QUIC bridging and a four-worker cascade. They use development certificates and synthetic data on loopback. The external tools disable certificate verification for this local test.
+The default runs a new process per case, seven each on Raw QUIC and WebTransport. `--continuous` runs all seven in one process per transport. Both modes use the same relay for Raw followed by WebTransport. The local examples disable certificate verification for loopback development certificates.
 
-Each process writes `.tap`, `.stderr` and `.status` under `_build/interop/<timestamp>-<mode>/`. The status records the exit code, TAP result and final verdict. A nonzero exit, timeout, missing or unexpected case, failed subtest or `GLib-CRITICAL` fails the run. The script does not retry.
+On Linux the harness runs only the external clients with `taskset -c <first permitted CPU> chrt -b 0`. A single CPU and `SCHED_BATCH` reduce wakeup preemption by the GLib thread during endpoint startup. The relay keeps its original scheduling. Upstream `134ccba` can still report a timer failure under native scheduling or CPU affinity alone. Record a separate control with `IMQUIC_SCHEDULING=native ./scripts/interop_phase5_imquic.sh --continuous`. Other platforms default to native scheduling.
 
-Use a clean recursive checkout and the dependency layout above. After setting `IMQUIC_EXAMPLES_DIR`, run `moon run --deny-warn scripts/imquic_control.mbtx -- --record`. The recorder uses loopback relays and saves raw output, media logs, exit codes and `versions.txt` under `_build/interop/<timestamp>-<runner>/`. It records the revisions of LunaCast, MoonQUIC, imquic, picoquic and picotls, the Git blob ID of the controller source, compiler and platform. Rebuild and record separately before and after changing the external runner. Both modes run even when the first fails. Either failure makes the command fail.
+Run `--record-pair` from a clean recursive checkout. The Linux release check requires all three pinned external revisions with clean tracked files. Each `_build/interop/<timestamp>-upstream/round-{1,2}/` stores revisions, SHA-256 hashes of the server, three clients and their loaded imquic library, scheduling, TAP, stderr, process results, media logs and metrics. Each stage retains its result, even when skipped. A nonzero exit, timeout, incomplete TAP, failed subtest or `GLib-CRITICAL` fails the run. There are no automatic retries.
+
+Each round also runs each transport against a fresh relay. A recovery stage kills a Raw namespace publisher, verifies its connection remains registered, and runs WebTransport on the same relay. Case six, `announce-subscribe`, requires positive acceptance at both publisher and subscriber. Upstream case seven, `subscribe-before-announce`, permits a subscription error. Its publisher does not confirm that request, so a timeout response in the recovery log indicates the request completed.
+
+The media stages cover subgroups with properties, datagrams, WebTransport to Raw QUIC and a four-worker cascade. They compare group and object IDs, order, lengths, text payloads, delivery type and properties and require both clients to exit cleanly. The cascade also requires two distinct worker slots with peers, an active pull and four correct cache budgets in one snapshot. Preconfigured external relays without local metrics are marked `external-unverified` and excluded from release evidence.
+
+Use `moon run --deny-warn scripts/imquic_control.mbtx -- --record` for one diagnostic round, including comparisons with the optional patch below. Each runner has a separate evidence directory.
 
 ### Optional imquic test runner adjustment
 

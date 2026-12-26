@@ -4,7 +4,7 @@
 
 ## 构建并验证服务端
 
-在包含子模块的 Git 仓库根目录操作。准备好 [MoonBit 工具链](https://www.moonbitlang.com/download/)、本机 C 编译器和 `nm`。默认服务端链接 [driver/moon.pkg](../driver/moon.pkg) 中列出的五个 C 文件。纯 MoonBit 构建排除这五个文件，使用固定版本的 MoonQUIC 子模块，不修改原始源码。
+在包含子模块的 Git 仓库根目录操作。准备好 [MoonBit 工具链](https://www.moonbitlang.com/download/)、本机 C 编译器和 `nm`。默认服务端链接 [driver/moon.pkg](../driver/moon.pkg) 中列出的五个 C 文件。纯 MoonBit 构建排除这五个文件，使用固定版本的 MoonQUIC 子模块，不修改原始源码。 0.2.4 的预编译 macOS 工具面向 arm64 和 macOS 26.0 及以上版本，采用临时签名，未公证。其他版本的 macOS 请用本机工具链从源码构建并验证兼容性。
 
 ```sh
 git submodule update --init --recursive
@@ -25,15 +25,15 @@ moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
 
 ## 本地镜像与 Helm 配置
 
-Chart 中的镜像仓库名称是可配置的默认值，无法保证相应标签允许匿名拉取。可在本地构建镜像，也可使用节点有权访问的镜像仓库。示例沿用 Chart 的 `v0.2.3` 标签和 UID/GID 10001。Helm 命令仅在本地渲染 YAML，并开启两个可选工作负载供检查。
+Chart 中的镜像仓库名称是可配置的默认值，无法保证相应标签允许匿名拉取。可在本地构建镜像，也可使用节点有权访问的镜像仓库。示例沿用 Chart 的 `v0.2.4` 标签和 UID/GID 10001。Helm 命令仅在本地渲染 YAML，并开启两个可选工作负载供检查。
 
 ```sh
-docker build --target runtime -t local/lunacast:v0.2.3 .
-docker build --target recorder -t local/lunacast-recorder:v0.2.3 .
-docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.3 .
-docker run --rm --read-only --network none local/lunacast:v0.2.3 --version
-docker run --rm --read-only --network none local/lunacast-recorder:v0.2.3 --help
-docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.3 --help
+docker build --target runtime -t local/lunacast:v0.2.4 .
+docker build --target recorder -t local/lunacast-recorder:v0.2.4 .
+docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.4 .
+docker run --rm --read-only --network none local/lunacast:v0.2.4 --version
+docker run --rm --read-only --network none local/lunacast-recorder:v0.2.4 --help
+docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.4 --help
 helm lint deploy/helm/lunacast --strict
 helm template local deploy/helm/lunacast \
   --set image.repository=local/lunacast \
@@ -52,7 +52,7 @@ docker run --rm lunacast-validation:local bash scripts/test_validation_pod.sh
 
 以下版本已在隔离的 Debian 12 ARM64 环境中验证。请在测试环境中安装 MoonBit 和以下构建依赖。
 
-`build-essential automake autoconf libtool libtool-bin cmake libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev python3 procps libevent-dev zlib1g-dev libnghttp3-dev libssl-dev git curl ca-certificates`
+`util-linux pkg-config build-essential automake autoconf libtool libtool-bin cmake libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev python3 procps libevent-dev zlib1g-dev libnghttp3-dev libssl-dev git curl ca-certificates`
 
 ```sh
 LAB=$(mktemp -d)
@@ -77,13 +77,20 @@ git -C "$LAB/picotls" submodule update --init --recursive
 export IMQUIC_EXAMPLES_DIR="$LAB/imquic/examples"
 ./scripts/interop_phase5_imquic.sh
 ./scripts/interop_phase5_imquic.sh --continuous
+moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
 ```
 
-默认命令为每个控制用例启动独立的 imquic 进程，原生 QUIC 和 WebTransport 各运行七项。`--continuous` 为每种传输各启动一个进程，连续运行七项，以检查各用例之间的资源清理。两种模式还会检查子组转发、数据报转发、WebTransport 到 QUIC 的桥接和四 Worker 级联。测试在本机回环使用开发证书与合成数据，外部工具在这项本地测试中关闭证书校验。
+默认模式为每个用例启动独立进程，Raw QUIC 和 WebTransport 各七项。`--continuous` 为每种传输各启动一个进程，在其中连续运行七项。两种模式都对同一中继先测 Raw，再测 WebTransport。测试使用开发证书，外部示例仅在回环测试中关闭证书验证。
 
-每个进程的 `.tap`、`.stderr` 和 `.status` 文件保存在 `_build/interop/<时间戳>-<模式>/`。状态文件分别记录进程退出码、TAP 检查结果和最终判定。进程非零退出、超时、用例缺失或名称不符、子测试失败或出现 `GLib-CRITICAL` 都会导致本次运行失败。脚本不会自动重试。
+Linux 默认只对外部示例进程执行 `taskset -c <允许的首个 CPU> chrt -b 0`。单个 CPU 配合 `SCHED_BATCH` 减少启动端点时 GLib 线程唤醒造成的抢占。中继沿用原调度。上游 `134ccba` 的定时器问题在系统默认调度下仍能复现，单独固定 CPU 也未能避免。用 `IMQUIC_SCHEDULING=native ./scripts/interop_phase5_imquic.sh --continuous` 单独记录对照组。非 Linux 默认采用系统调度。
 
-使用干净的递归克隆和上面的依赖布局，设置 `IMQUIC_EXAMPLES_DIR` 后运行 `moon run --deny-warn scripts/imquic_control.mbtx -- --record`。脚本使用回环中继，在 `_build/interop/<时间戳>-<控制程序类型>/` 保留两种模式的原始记录、媒体测试日志、退出码和 `versions.txt`。版本文件包含 LunaCast、MoonQUIC、imquic、picoquic、picotls 的提交，以及控制程序源码的 Git 对象 ID、编译器和平台。修改外部测试程序前后请分别构建并保存独立记录。即使第一个模式失败，脚本也会运行第二个模式。任一模式失败都会导致命令失败。
+请从干净的递归检出执行 `--record-pair`。Linux 发布检查要求三份外部源码都位于固定提交且已跟踪文件没有修改。每轮在 `_build/interop/<时间戳>-upstream/round-{1,2}/` 保存版本、实际服务端、三个客户端和加载的 imquic 动态库的 SHA-256、调度方式、控制面 TAP、标准错误、退出状态、媒体日志和指标。每个阶段独立保留结果。未运行的阶段有状态标记。非零退出、超时、TAP 缺项、子用例失败或 `GLib-CRITICAL` 都会失败。失败后不会自动重试。
+
+每轮额外使用新中继独立执行两种传输，再强制终止已公告命名空间的 Raw 发布者，确认服务器仍保留旧连接后复测 WebTransport。第六项 `announce-subscribe` 要求新发布者和订阅者都报告成功。第七项 `subscribe-before-announce` 在上游示例中允许返回订阅错误。该示例的发布者不会确认这一次请求，故障恢复日志中的超时错误表示请求已结束。
+
+媒体阶段分别运行带属性的子组、数据报、WebTransport 到 Raw QUIC 和四 Worker 级联。脚本比较两端对象组号、对象号、顺序、长度、文本载荷、投递方式和属性，并检查双方退出状态。跨 Worker 还要求同一次采样中出现两个承载连接的 Worker、活跃级联和四份正确的缓存预算。外部预置中继没有本地管理指标时，结果标为 `external-unverified`，不用于发布。
+
+使用 `moon run --deny-warn scripts/imquic_control.mbtx -- --record` 可单独保存一轮诊断，包括以下可选补丁的对照结果。对照组与原版分目录存放。
 
 ### 可选的 imquic 测试程序调整
 

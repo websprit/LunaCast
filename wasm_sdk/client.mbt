@@ -155,7 +155,7 @@ pub fn LunaClient::new(
       transport~,
       max_data_streams=256,
       max_request_streams=64,
-      implementation=b"lunacast-wasm-sdk/0.2.3",
+      implementation=b"lunacast-wasm-sdk/0.2.4",
     ),
     target_buffer_ms,
     default_playhead: SharedSyncPlayhead::new(target_buffer_ms~),
@@ -267,7 +267,8 @@ fn LunaClient::drop_rx_partial(self : LunaClient, sid : UInt64) -> Unit {
 
 ///|
 fn LunaClient::drain_moqt_actions(self : LunaClient) -> Unit {
-  for act in self.moqt.take_actions() {
+  guard self.moqt.take_actions_if_any() is Some(actions) else { return }
+  for act in actions {
     match act {
       @session.WriteControl(b) =>
         self.pending_actions.push(OpenControlStream(b))

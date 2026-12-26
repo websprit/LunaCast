@@ -122,30 +122,6 @@ pub fn H3WebTransportServer::pending_connect_count(
   self.pending_connects.length()
 }
 
-///|
-pub fn H3WebTransportServer::take_events(
-  self : H3WebTransportServer,
-) -> Array[WtEvent] {
-  if self.events.length() == 0 {
-    return []
-  }
-  let out = self.events
-  self.events = []
-  out
-}
-
-///|
-pub fn H3WebTransportServer::take_actions(
-  self : H3WebTransportServer,
-) -> Array[WtAction] {
-  if self.actions.length() == 0 {
-    return []
-  }
-  let out = self.actions
-  self.actions = []
-  out
-}
-
 // ---------------------------------------------------------------------------
 // Direct-indexed fast stream table (64 slots + Map overflow)
 // ---------------------------------------------------------------------------
@@ -712,6 +688,7 @@ pub fn H3WebTransportServer::on_stream_reset(
       )
     Some(WtConnectPending(session_id)) => {
       self.pending_connects.remove(session_id)
+      self.mark_session_terminated(session_id)
       self.teardown_session_children(session_id)
       self.retire_stream(sid)
     }
@@ -784,6 +761,7 @@ pub fn H3WebTransportServer::accept_session(
   }
   if self.active_sessions.length().to_uint64() >= self.effective_max_sessions() {
     self.pending_connects.remove(session_id)
+    self.mark_session_terminated(session_id)
     self.teardown_session_children(session_id)
     self.reset_bidi_stream(session_id, h3_request_rejected, pc.fin)
     return false

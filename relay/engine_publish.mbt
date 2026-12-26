@@ -557,3 +557,51 @@ fn RelayEngine::terminate_track_publication(
   }
   self.maybe_gc_track(tid)
 }
+
+///|
+/// Move a pending SUBSCRIBE to another namespace owner. The caller opens
+/// the replacement stream synchronously and must not re-enter the relay.
+/// On failure the old stream remains authoritative. Publication still
+/// requires the normal per-track authorization and registration on OK.
+///
+/// ```mbt test
+/// test {
+///   let engine = @relay.RelayEngine::new()
+///   let gone = @relay.TrackId::invalid()
+///   assert_false(
+///     engine.retry_pending_pull(gone, @relay.PeerId::invalid(), [], _ => true),
+///   )
+/// }
+/// ```
+pub fn RelayEngine::retry_pending_pull(
+  self : RelayEngine,
+  id : TrackId,
+  previous : PeerId,
+  tried : Array[PeerId],
+  try_open : (PeerId) -> Bool,
+) -> Bool {
+  guard self.tracks.get(id.key) is Some(hub) &&
+    !hub.publisher_bound &&
+    hub.upstream_subscribed &&
+    hub.publisher_peer == previous &&
+    !hub.subs.is_empty() else {
+    return false
+  }
+  let ns = hub.full_name.track_ns
+  for candidate in self.ns_trie.match_publishers(ns) {
+    guard candidate != previous &&
+      !tried.contains(candidate) &&
+      self.peers.get(candidate.key) is Some(p) &&
+      (p.is_internal || !is_system_lunacast_namespace(ns)) else {
+      continue
+    }
+    if hub.subs.any(s => s.peer_id == candidate) {
+      continue
+    }
+    if try_open(candidate) {
+      hub.publisher_peer = candidate
+      return true
+    }
+  }
+  false
+}

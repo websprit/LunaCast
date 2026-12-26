@@ -98,7 +98,7 @@ async fn handle_ws_qmux_session_core(
     transport=WebTransport,
     max_data_streams=256,
     max_request_streams=64,
-    implementation=b"lunacast-ws-qmux/0.2.3",
+    implementation=b"lunacast-ws-qmux/0.2.4",
   )
   let ctrl_sid = 3UL
   let mut next_srv_uni = 7UL
@@ -129,6 +129,7 @@ async fn handle_ws_qmux_session_core(
     published_prefixes: ws_pub_prefixes,
     bwe: @sfu.PeerBandwidthAllocator::new(),
     switcher: @sfu.SimulcastSwitcher::new(),
+    probe_requested: false,
     wake_rx_fn: () => ignore(rx_q.try_put(WsRxEvent::Wake) catch { _ => false }),
     kick_fn: code => kick_close_code = Some(code),
     cascade_err_fn: (sid, code, reason) => {
@@ -217,13 +218,11 @@ async fn handle_ws_qmux_session_core(
       false
     },
     pull_waiter_ok_fn: (sid, alias_id, ok_params, tprops) => {
-      ignore(
-        moqt.respond_subscribe_ok(
-          sid,
-          alias_id,
-          params=ok_params,
-          track_properties=tprops,
-        ),
+      moqt.respond_subscribe_ok(
+        sid,
+        alias_id,
+        params=ok_params,
+        track_properties=tprops,
       )
     },
     pull_waiter_err_fn: (sid, code, reason, details) => {
@@ -267,7 +266,7 @@ async fn handle_ws_qmux_session_core(
       rt.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
     }
     for tr in ws_pub_tracks {
-      rt.on_sfu_track_unpublished(tr, end_ms)
+      rt.on_sfu_track_unpublished(tr, end_ms, owner=peer_id)
       rt.close_sibling_sinks_for_track(tr)
       rt.remove_local_ns_if_unused(tr.track_ns, ctx.pending_ns_withdraws)
     }
@@ -373,7 +372,8 @@ async fn handle_ws_qmux_session_core(
   }
 
   let flush_moqt_ws = async fn() -> Unit {
-    for act in moqt.take_actions() {
+    guard moqt.take_actions_if_any() is Some(actions) else { return }
+    for act in actions {
       match act {
         @session.WriteControl(b) =>
           ignore(send_frame(StreamData(stream_id=ctrl_sid, fin=false, data=b)))
@@ -676,7 +676,10 @@ async fn handle_ws_qmux_session_core(
           break
         }
         let cur_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
-        if cur_ms >= last_rx_ms + 25_000UL {
+        let probe = wp.probe_requested
+        wp.probe_requested = false
+        if cur_ms >= last_rx_ms + 25_000UL ||
+          (probe && cur_ms >= last_rx_ms + 500UL) {
           if !(ws.ping)() {
             closed = true
             ignore(rx_q.try_put(WsRxEvent::Closed) catch { _ => false })

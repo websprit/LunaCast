@@ -210,7 +210,7 @@ pub fn MeshQuicClient::connect(
     transport=NativeQuic,
     max_data_streams=128,
     max_request_streams=64,
-    implementation=b"lunacast-mesh/0.2.3",
+    implementation=b"lunacast-mesh/0.2.4",
   )
   let cli : MeshQuicClient = {
     local_node,
@@ -257,7 +257,8 @@ fn MeshQuicClient::flush_moqt_actions(
   self : MeshQuicClient,
   now_us : Int64,
 ) -> Unit {
-  for act in self.moqt.take_actions() {
+  guard self.moqt.take_actions_if_any() is Some(actions) else { return }
+  for act in actions {
     match act {
       @session.WriteControl(bytes) => {
         let sid = match self.ctrl_sid {
@@ -493,13 +494,27 @@ pub fn MeshQuicClient::step(
     }
   }
 
-  for mev in self.moqt.take_events() {
-    match mev {
-      @session.SetupComplete(peer_opts) =>
-        // Fail closed if peer omits `setup_opt_origin_node` or violates loop / HopLimit guard!
-        match parse_mesh_setup_options(peer_opts[:]) {
-          Some((pnid, phop)) => {
-            if !@cluster.can_accept_cascade_route(self.local_node, pnid, phop) {
+  if self.moqt.take_events_if_any() is Some(events) {
+    for mev in events {
+      match mev {
+        @session.SetupComplete(peer_opts) =>
+          // Fail closed if peer omits `setup_opt_origin_node` or violates loop / HopLimit guard!
+          match parse_mesh_setup_options(peer_opts[:]) {
+            Some((pnid, phop)) => {
+              if !@cluster.can_accept_cascade_route(self.local_node, pnid, phop) {
+                self.quic_cli.close(
+                  @wire.err_protocol_violation,
+                  b"",
+                  now_us,
+                  application=true,
+                )
+                self.closed = true
+                return
+              }
+              self.peer_node_id = pnid
+              self.established = true
+            }
+            None => {
               self.quic_cli.close(
                 @wire.err_protocol_violation,
                 b"",
@@ -509,174 +524,162 @@ pub fn MeshQuicClient::step(
               self.closed = true
               return
             }
-            self.peer_node_id = pnid
-            self.established = true
           }
-          None => {
-            self.quic_cli.close(
-              @wire.err_protocol_violation,
-              b"",
-              now_us,
-              application=true,
-            )
-            self.closed = true
-            return
-          }
-        }
-      @session.SubgroupHeaderReceived(..) => ()
-      @session.ResponseReceived(stream_id~, msg~) =>
-        match msg {
-          @wire.ControlMsg::SubscribeOk(track_alias~, params~, ..) => {
-            let mut found : (UInt16, @wire.FullTrackName)? = None
-            let mut i = 0
-            while i < self.pending_subs.length() {
-              let (sid, onid, tr) = self.pending_subs[i]
-              if sid == stream_id {
-                found = Some((onid, tr))
-                ignore(self.pending_subs.remove(i))
-                break
-              }
-              i += 1
-            }
-            if found is Some((onid, tr)) {
-              let largest_opt = extract_largest_location(params[:])
-              let (m_kind, m_cache) = @relay.classify_track_kind_and_cache(tr)
-              if relay.register_publisher(
-                  mesh_pub_peer,
-                  tr,
-                  track_alias,
-                  kind=m_kind,
-                  cache_mode?=m_cache,
-                )
-                is Some(tid) {
-                if largest_opt is Some(loc) {
-                  relay.record_upstream_largest(tid, loc.group, loc.object)
+        @session.SubgroupHeaderReceived(..) => ()
+        @session.ResponseReceived(stream_id~, msg~) =>
+          match msg {
+            @wire.ControlMsg::SubscribeOk(track_alias~, params~, ..) => {
+              let mut found : (UInt16, @wire.FullTrackName)? = None
+              let mut i = 0
+              while i < self.pending_subs.length() {
+                let (sid, onid, tr) = self.pending_subs[i]
+                if sid == stream_id {
+                  found = Some((onid, tr))
+                  ignore(self.pending_subs.remove(i))
+                  break
                 }
-                self.active_subs.push({
-                  stream_id,
-                  origin_node: onid,
-                  track: tr,
-                  track_alias,
-                })
-                on_sub_ok(tr, track_alias, largest_opt)
-              } else {
-                ignore(self.pull_table.force_remove(onid, tr))
-                ignore(self.moqt.finish_stream(stream_id))
-                on_sub_error(
-                  tr, @wire.req_err_internal_error, "local relay publisher registration full",
-                )
+                i += 1
+              }
+              if found is Some((onid, tr)) {
+                let largest_opt = extract_largest_location(params[:])
+                let (m_kind, m_cache) = @relay.classify_track_kind_and_cache(tr)
+                if relay.register_publisher(
+                    mesh_pub_peer,
+                    tr,
+                    track_alias,
+                    kind=m_kind,
+                    cache_mode?=m_cache,
+                  )
+                  is Some(tid) {
+                  if largest_opt is Some(loc) {
+                    relay.record_upstream_largest(tid, loc.group, loc.object)
+                  }
+                  self.active_subs.push({
+                    stream_id,
+                    origin_node: onid,
+                    track: tr,
+                    track_alias,
+                  })
+                  on_sub_ok(tr, track_alias, largest_opt)
+                } else {
+                  ignore(self.pull_table.force_remove(onid, tr))
+                  ignore(self.moqt.finish_stream(stream_id))
+                  on_sub_error(
+                    tr, @wire.req_err_internal_error, "local relay publisher registration full",
+                  )
+                }
               }
             }
+            @wire.ControlMsg::RequestError(error_code~, reason~, ..) => {
+              let mut found : (UInt16, @wire.FullTrackName)? = None
+              let mut i = 0
+              while i < self.pending_subs.length() {
+                let (sid, onid, tr) = self.pending_subs[i]
+                if sid == stream_id {
+                  found = Some((onid, tr))
+                  ignore(self.pending_subs.remove(i))
+                  break
+                }
+                i += 1
+              }
+              if found is Some((onid, tr)) {
+                ignore(self.pull_table.force_remove(onid, tr))
+                let reason_str = @cluster.decode_utf8_strict(reason[:]) catch {
+                  _ => "upstream subscribe rejected"
+                }
+                on_sub_error(tr, error_code, reason_str)
+              }
+            }
+            _ => ()
           }
-          @wire.ControlMsg::RequestError(error_code~, reason~, ..) => {
-            let mut found : (UInt16, @wire.FullTrackName)? = None
+        @session.StreamMessage(stream_id~, msg~) =>
+          if msg is @wire.ControlMsg::PublishDone(status_code~, reason~, ..) {
             let mut i = 0
-            while i < self.pending_subs.length() {
-              let (sid, onid, tr) = self.pending_subs[i]
-              if sid == stream_id {
-                found = Some((onid, tr))
-                ignore(self.pending_subs.remove(i))
+            while i < self.active_subs.length() {
+              if self.active_subs[i].stream_id == stream_id {
+                let sub = self.active_subs.remove(i)
+                ignore(self.pull_table.force_remove(sub.origin_node, sub.track))
+                relay.unregister_publisher(
+                  mesh_pub_peer,
+                  sub.track_alias,
+                  status_code~,
+                  reason~,
+                  on_downstream~,
+                )
+                on_pub_done(sub.track, status_code)
                 break
               }
               i += 1
             }
-            if found is Some((onid, tr)) {
-              ignore(self.pull_table.force_remove(onid, tr))
-              let reason_str = @cluster.decode_utf8_strict(reason[:]) catch {
-                _ => "upstream subscribe rejected"
-              }
-              on_sub_error(tr, error_code, reason_str)
-            }
           }
-          _ => ()
-        }
-      @session.StreamMessage(stream_id~, msg~) =>
-        if msg is @wire.ControlMsg::PublishDone(status_code~, reason~, ..) {
+        @session.RequestClosed(stream_id~, ..) => {
           let mut i = 0
-          while i < self.active_subs.length() {
-            if self.active_subs[i].stream_id == stream_id {
-              let sub = self.active_subs.remove(i)
-              ignore(self.pull_table.force_remove(sub.origin_node, sub.track))
-              relay.unregister_publisher(
-                mesh_pub_peer,
-                sub.track_alias,
-                status_code~,
-                reason~,
-                on_downstream~,
+          while i < self.pending_subs.length() {
+            let (sid, onid, tr) = self.pending_subs[i]
+            if sid == stream_id {
+              ignore(self.pending_subs.remove(i))
+              ignore(self.pull_table.force_remove(onid, tr))
+              on_sub_error(
+                tr, @wire.req_err_internal_error, "upstream subscribe stream closed",
               )
-              on_pub_done(sub.track, status_code)
               break
             }
             i += 1
           }
-        }
-      @session.RequestClosed(stream_id~, ..) => {
-        let mut i = 0
-        while i < self.pending_subs.length() {
-          let (sid, onid, tr) = self.pending_subs[i]
-          if sid == stream_id {
-            ignore(self.pending_subs.remove(i))
-            ignore(self.pull_table.force_remove(onid, tr))
-            on_sub_error(
-              tr, @wire.req_err_internal_error, "upstream subscribe stream closed",
-            )
-            break
+          let mut j = 0
+          while j < self.active_subs.length() {
+            if self.active_subs[j].stream_id == stream_id {
+              let sub = self.active_subs.remove(j)
+              ignore(self.pull_table.force_remove(sub.origin_node, sub.track))
+              relay.unregister_publisher(
+                mesh_pub_peer,
+                sub.track_alias,
+                on_downstream~,
+              )
+              on_pub_done(sub.track, @wire.pub_done_track_ended)
+              break
+            }
+            j += 1
           }
-          i += 1
         }
-        let mut j = 0
-        while j < self.active_subs.length() {
-          if self.active_subs[j].stream_id == stream_id {
-            let sub = self.active_subs.remove(j)
-            ignore(self.pull_table.force_remove(sub.origin_node, sub.track))
-            relay.unregister_publisher(
-              mesh_pub_peer,
-              sub.track_alias,
-              on_downstream~,
-            )
-            on_pub_done(sub.track, @wire.pub_done_track_ended)
-            break
-          }
-          j += 1
-        }
-      }
-      @session.SubgroupFinished(
-        stream_id~,
-        track_alias~,
-        group_id~,
-        subgroup_id~,
-        end_of_group~,
-        ..
-      ) => {
-        relay.on_subgroup_finished(
-          mesh_pub_peer,
-          track_alias,
-          group_id,
-          end_of_group,
+        @session.SubgroupFinished(
+          stream_id~,
+          track_alias~,
+          group_id~,
           subgroup_id~,
-          stream_id~,
-          now_ms=media_ms,
-        )
-        if self.moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
-          on_subgroup_finished(tr_name, group_id, subgroup_id, end_of_group)
+          end_of_group~,
+          ..
+        ) => {
+          relay.on_subgroup_finished(
+            mesh_pub_peer,
+            track_alias,
+            group_id,
+            end_of_group,
+            subgroup_id~,
+            stream_id~,
+            now_ms=media_ms,
+          )
+          if self.moqt.rx_track_for_alias(track_alias) is Some(tr_name) {
+            on_subgroup_finished(tr_name, group_id, subgroup_id, end_of_group)
+          }
         }
-      }
-      @session.SubgroupReset(
-        stream_id~,
-        track_alias~,
-        group_id~,
-        subgroup_id~,
-        code~,
-      ) =>
-        relay.on_upstream_stream_reset(
-          mesh_pub_peer,
-          track_alias,
-          group_id,
-          subgroup_id,
+        @session.SubgroupReset(
           stream_id~,
+          track_alias~,
+          group_id~,
+          subgroup_id~,
           code~,
-        )
-      _ => ()
+        ) =>
+          relay.on_upstream_stream_reset(
+            mesh_pub_peer,
+            track_alias,
+            group_id,
+            subgroup_id,
+            stream_id~,
+            code~,
+          )
+        _ => ()
+      }
     }
   }
   self.flush_moqt_actions(now_us)

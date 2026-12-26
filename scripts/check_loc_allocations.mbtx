@@ -73,6 +73,44 @@ async fn check_file(file : String, functions : Array[String]) -> Unit {
 }
 
 ///|
+/// A fresh mutable [] on the empty path would cost an allocation on each
+/// poll. Check the four compiled producers, including dead-code elimination.
+async fn check_empty_polls(file : String) -> Unit {
+  let source = @fs.read_file(file).text()
+  let missing : Set[String] = Set([])
+  for name in ["MoqtSession", "H3WebTransportServer"] {
+    missing.insert(name + "21take__events__if__any(")
+    missing.insert(name + "22take__actions__if__any(")
+  }
+  for section in source.split("\nstatic ") {
+    guard section.split_once("\n") is Some((signature, rest)) &&
+      signature.contains("websprit8lunacast") &&
+      signature.has_suffix("__if__any(") &&
+      rest.split_once("\n) {\n") is Some((params, definition)) &&
+      !params.contains(");") &&
+      definition.split_once("\n}") is Some((body, _)) else {
+      continue
+    }
+    let mut found = None
+    for name in missing {
+      if signature.has_suffix(name) {
+        found = Some(name)
+        break
+      }
+    }
+    guard found is Some(name) else { continue }
+    guard body.split_once(" == 0) {\n    return 0;") is Some((before, _)) &&
+      !before.contains("moonbit_malloc(") &&
+      !before.contains("moonbit_empty_ref_array") else {
+      fail("Missing allocation-free empty branch in " + name)
+    }
+    missing.remove(name)
+  }
+  guard missing.is_empty() else { fail("Incomplete empty poll checks") }
+  println("EMPTY_POLLS_OK")
+}
+
+///|
 async fn main {
   let root = "_build/native/release/build/websprit/lunacast/"
   // The server strips configuration extraction as dead code. Always check
@@ -96,6 +134,7 @@ async fn main {
     "read__kvp", "read__vi64",
   ]
   check_file(server, fast_path)
+  check_empty_polls(server)
   check_file(ffi, fast_path + ["extract__loc__configs"])
   println("LOC_ALLOCATIONS_OK")
 }

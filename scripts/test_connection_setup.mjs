@@ -742,3 +742,57 @@ test("a real opening error still checks for certificate rotation", async t => {
   peer.send(setup);
   assert.equal((await connect).transport, "webtransport");
 });
+
+for (const mode of ["wt", "ws"]) {
+  test(mode + " waits for PUBLISH agreement and reuses the alias after a busy track", async t => {
+    const {session, peer, connect, written} = fixture(t, mode);
+    const setup = await written;
+    peer.send(setup);
+    await connect;
+    const sent = [], notices = [];
+    const send = session._sendRequest.bind(session);
+    t.mock.method(session, "_sendRequest", async sid => {
+      const result = await send(sid);
+      sent.push(sid);
+      // Deliver the response before the write promise returns to the caller.
+      session.client.onBidiData(sid, sent.length === 1
+        ? Uint8Array.of(5, 3, 10, 0, 0) : Uint8Array.of(7, 1, 0), sent.length === 1);
+      session.drainEvents();
+      return result;
+    });
+    const accepted = await session.publishConfirmedTrack(["room", "demo", "me"], "video", 1n,
+      {delays: [1], onRetry: n => notices.push(n)});
+    assert.deepEqual(notices, [1]);
+    assert.equal(sent.length, 2);
+    assert.notEqual(sent[0], sent[1]);
+    assert.equal(accepted, sent[1]);
+    assert.equal(session.publicationAcks.size, 0);
+  });
+}
+
+test("publish confirmation stops on denial, expiry, cancellation and exhausted retries", async t => {
+  for (const reason of ["denial", "timeout", "close", "busy", "stalledAfterAck", "closedAfterAck"]) {
+    const session = new LunaCastSession();
+    let sid = 0n;
+    let events = [];
+    session.client = {close() {}, publishTrack() { return sid += 4n; }, pollEvents() { return events.splice(0); }};
+    t.mock.method(session, "_sendRequest", async streamId => {
+      if (reason === "stalledAfterAck" || reason === "closedAfterAck") {
+        events.push({type: "PublishAccepted", streamId});
+        session.drainEvents();
+        if (reason === "closedAfterAck") session.close();
+        return new Promise(() => {});
+      }
+      if (reason === "timeout") return new Promise(() => {});
+      if (reason === "close") { session.close(); return; }
+      events.push({type: "RequestRejected", streamId, code: reason === "busy" ? 10n : 3n});
+      session.drainEvents();
+    });
+    const match = {denial: /rejected.*3/, timeout: /timed out/, close: /closed/, busy: /still in use/,
+      stalledAfterAck: /timed out/, closedAfterAck: /closed/};
+    await assert.rejects(session.publishConfirmedTrack(["room", "test", "me"], "audio", 2n,
+      {delays: [1], timeoutMs: 50}), match[reason]);
+    assert.equal(sid, reason === "busy" ? 8n : 4n);
+    assert.equal(session.publicationAcks.size, 0);
+  }
+});

@@ -1,4 +1,4 @@
-# LunaCast High-Performance Distributed Architecture Blueprint (v0.2.3)
+# LunaCast High-Performance Distributed Architecture Blueprint (v0.2.4)
 
 English | [简体中文](./architecture.zh-CN.md)
 
@@ -195,7 +195,10 @@ flowchart TD
 - Monitor pending, live and expired origin and cascade routes with `lunacast_route_leases` and failed writes with `lunacast_route_write_failures_total`. Metrics reflect the worker's last confirmation and can briefly diverge from a directory that lost its data.
 - `server/directory_sync.mbt` handles heartbeats and deltas. `route_leases.mbt` manages ordinary routes, `route_owners.mbt` tracks sibling ownership, and `route_mirror.mbt` refreshes remote routes. L2 writes time out after 250 ms. Connection setup and authentication share a 1-second deadline. One-time revocation, mute, room and drain broadcasts bypass the 500 ms reconnect backoff. After a worker restart, failed replays are retried with current policy and room state.
 - Each L3 connection owns an internal relay peer so that two origins can both use track alias zero. Native and mesh clients advertise replenished stream credit after FIN. With the pinned MoonQUIC fork, the single-path client adapter also tracks authenticated application packets for idle detection. The link clock starts at connection creation and relay cache deadlines use the worker clock.
-- QUIC and WebSocket share `media_rate_limiter.mbt` and `sfu_demand.mbt`. Each connection carries fractional byte credits across ticks. The SFU resolves each video track's layer information once per tick. Worker 0 accepts both legacy 312-byte and new 392-byte metrics snapshots.
+- QUIC and WebSocket share `media_rate_limiter.mbt` and `sfu_demand.mbt`. Each connection carries fractional byte credits across ticks. The SFU resolves each video track's layer information once per tick. Worker 0 accepts 312-, 392- and 472-byte metrics snapshots. The 472-byte format measures shared upstream setup separately from successful downstream subscription confirmations.
+- A namespace pull shares one deadline across candidates. After 500 ms of silence the relay looks for another eligible namespace owner, with up to four switches within 2.5 seconds. Disconnects and exhausted stream credit allow an earlier switch. Publication still requires authorization at confirmation. Requests without an announced publisher use a separate `RENDEZVOUS_TIMEOUT`.
+- The automatic room catalog tracks each publication by worker, room, participant, track name and instance. Withdrawal and worker restart remove only the matching source. Catalog and Dynacast cleanup wait for the final source. A returning account can prompt a liveness check on its earlier connection while the current owner retains control.
+- MOQT and WebTransport use `take_events_if_any()` and `take_actions_if_any()` on hot paths. Empty queues return `None`. Nonempty batches are detached so writes made in callbacks are delivered on the next poll.
 
 ---
 
