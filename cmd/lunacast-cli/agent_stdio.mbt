@@ -129,15 +129,6 @@ fn parse_cmd_track(m : Map[String, Json]) -> @wire.FullTrackName? {
 }
 
 ///|
-fn parse_cmd_media_kind(m : Map[String, Json]) -> @client.MediaKind {
-  match json_get_str(m, "media_kind").to_lower() {
-    "video" => @client.Video
-    "audio" => @client.Audio
-    _ => @client.Data
-  }
-}
-
-///|
 fn parse_cmd_audio_level(m : Map[String, Json]) -> Byte? {
   let has_db = m.contains("audio_level_dbov")
   let has_vad = m.contains("voice_activity")
@@ -201,6 +192,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
   emit_stdio_frame(
     Map([
       ("ev", Json::string("ready")),
+      ("track_media_kind", Json::boolean(true)),
       ("addr", Json::string(opts.addr)),
       ("quic_handshake_ms", Json::number(cli.quic_handshake_ms())),
       ("moqt_setup_ms", Json::number(cli.moqt_setup_ms())),
@@ -306,13 +298,34 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
               Some(tr) => {
                 let track_alias = json_get_u64(m, "alias", 0UL)
                 let hdr_str = json_get_str(m, "event_header")
+                let kind = parse_media_kind(json_get_str(m, "media_kind"))
+                if (kind is None && m.contains("media_kind")) ||
+                  (!hdr_str.is_empty() && kind is Some(k) && k != Data) {
+                  emit_stdio_ack(
+                    seq,
+                    false,
+                    error="invalid media_kind for track",
+                  )
+                  continue
+                }
+                let media_kind = if hdr_str.is_empty() {
+                  kind
+                } else {
+                  Some(@client.Data)
+                }
                 let props : Array[@wire.KeyValuePair] = if !hdr_str.is_empty() {
                   let hb = @utf8.encode(hdr_str[:])
                   [@msf.encode_event_timeline_header_prop(hb[:])]
                 } else {
                   []
                 }
-                match cli.publish_track_with_props(tr, track_alias, props) {
+                match
+                  cli.publish_track_with_props(
+                    tr,
+                    track_alias,
+                    props,
+                    media_kind?,
+                  ) {
                   Some(bsid) => emit_stdio_ack(seq, true, stream_id=Some(bsid))
                   None =>
                     emit_stdio_ack(seq, false, error="publish_track failed")
@@ -364,43 +377,6 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             let ok = cli.cancel_request_stream(bsid)
             emit_stdio_ack(seq, ok)
           }
-          "send_object" => {
-            let track_alias = json_get_u64(m, "alias", 0UL)
-            let gid = json_get_u64(m, "group_id", 1UL)
-            let oid = json_get_u64(m, "object_id", 0UL)
-            let kind = parse_cmd_media_kind(m)
-            let ts_us = json_get_u64(m, "timestamp_us", 0UL)
-            let is_kf = json_get_bool(m, "is_keyframe", oid == 0UL)
-            let audio_level = parse_cmd_audio_level(m)
-            let enc_res : Result[Bytes, Error] = try {
-              match sframe_opt {
-                Some(sf) => Ok(sf.encrypt_frame(bbytes[:], gid, oid, is_kf))
-                None => Ok(bbytes)
-              }
-            } catch {
-              e => Err(e)
-            }
-            match enc_res {
-              Err(e) =>
-                emit_stdio_ack(seq, false, error="sframe encrypt failed: \{e}")
-              Ok(wire_pay) => {
-                let props = @client.build_loc_properties(
-                  kind,
-                  ts_us,
-                  is_kf,
-                  audio_level?,
-                )
-                cli.send_subgroup_object(
-                  track_alias,
-                  gid,
-                  oid,
-                  props[:],
-                  wire_pay[:],
-                )
-                emit_stdio_ack(seq, true)
-              }
-            }
-          }
           "open_subgroup" => {
             let track_alias = json_get_u64(m, "alias", 0UL)
             let gid = json_get_u64(m, "group_id", 1UL)
@@ -414,15 +390,46 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             )
             emit_stdio_ack(seq, true, stream_id=Some(usid))
           }
-          "write_subgroup_object" => {
+          "send_object" | "write_subgroup_object" => {
+            let writing = op == "write_subgroup_object"
             let usid = json_get_u64(m, "stream_id", 0UL)
+            let track_alias = json_get_u64(m, "alias", 0UL)
             let gid = json_get_u64(m, "group_id", 1UL)
             let oid = json_get_u64(m, "object_id", 0UL)
-            let kind = parse_cmd_media_kind(m)
+            let media_kind = parse_media_kind(json_get_str(m, "media_kind"))
+            if media_kind is None && m.contains("media_kind") {
+              emit_stdio_ack(seq, false, error="invalid media_kind")
+              continue
+            }
             let ts_us = json_get_u64(m, "timestamp_us", 0UL)
             let is_kf = json_get_bool(m, "is_keyframe", oid == 0UL)
             let fin = json_get_bool(m, "fin", false)
             let audio_level = parse_cmd_audio_level(m)
+            let props = if writing {
+              cli.media_object_properties(
+                ts_us,
+                is_kf,
+                subgroup_stream=usid,
+                media_kind?,
+                audio_level?,
+              )
+            } else {
+              cli.media_object_properties(
+                ts_us,
+                is_kf,
+                track_alias~,
+                media_kind?,
+                audio_level?,
+              )
+            }
+            guard props is Some(props) else {
+              emit_stdio_ack(
+                seq,
+                false,
+                error="invalid publication or inconsistent media_kind",
+              )
+              continue
+            }
             let enc_res : Result[Bytes, Error] = try {
               match sframe_opt {
                 Some(sf) => Ok(sf.encrypt_frame(bbytes[:], gid, oid, is_kf))
@@ -434,13 +441,17 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             match enc_res {
               Err(e) =>
                 emit_stdio_ack(seq, false, error="sframe encrypt failed: \{e}")
-              Ok(wire_pay) => {
-                let props = @client.build_loc_properties(
-                  kind,
-                  ts_us,
-                  is_kf,
-                  audio_level?,
+              Ok(wire_pay) if !writing => {
+                cli.send_subgroup_object(
+                  track_alias,
+                  gid,
+                  oid,
+                  props[:],
+                  wire_pay[:],
                 )
+                emit_stdio_ack(seq, true)
+              }
+              Ok(wire_pay) => {
                 let ok = cli.write_subgroup_object(
                   usid,
                   oid,
@@ -487,6 +498,22 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
                   error="invalid eventtimeline records",
                 )
               Some(recs) => {
+                // The timeline encoder supplies its own properties. Use the
+                // same publication binding as the other object commands.
+                guard cli.media_object_properties(
+                    0UL,
+                    true,
+                    track_alias~,
+                    media_kind=Data,
+                  )
+                  is Some(_) else {
+                  emit_stdio_ack(
+                    seq,
+                    false,
+                    error="invalid event timeline media_kind",
+                  )
+                  continue
+                }
                 let pay = @msf.encode_event_timeline_bytes(recs, gzip=gz)
                 let props = if gz {
                   @msf.encode_compression_property(@msf.msf_compression_gzip) catch {

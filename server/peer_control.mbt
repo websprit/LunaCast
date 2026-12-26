@@ -14,10 +14,13 @@ fn ActivePeerConn::dispatch_moqt_events(
   now_us : Int64,
   now_ms : UInt64,
   on_local_track_published : (@wire.FullTrackName) -> Unit,
-  on_local_track_unpublished : (@wire.FullTrackName) -> Unit,
+  on_local_track_unpublished : (@wire.FullTrackName, UInt64) -> Unit,
   on_local_ns_published : (@wire.TrackNamespace) -> Unit,
   on_local_ns_unpublished : (@wire.TrackNamespace) -> Unit,
   on_local_sub_miss : (@wire.FullTrackName) -> Bool,
+  on_sibling_fetch~ : (FetchQuery, (FetchReply, Int64) -> Unit) -> Bool = (_, _) => {
+    false
+  },
   on_subgroup_finished : (@wire.FullTrackName, UInt64, UInt64, Bool) -> Unit,
   find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   find_inflight_pull_by_track : (@relay.TrackId) -> (ActivePeerConn, UInt64)?,
@@ -235,125 +238,17 @@ fn ActivePeerConn::dispatch_moqt_events(
               return
             }
           }
-          @wire.ControlMsg::Fetch(request_id~, track~, params~) => {
-            if self.stopped_bidi.contains(stream_id) {
-              self.moqt.on_stop_sending(stream_id)
-              continue
-            }
-            if !self.check_request_auth(
-                stream_id,
-                FetchTrack,
-                track.track_ns,
-                track_name=track.name,
-              ) {
-              continue
-            }
-            let (filter, desc, inc_props, bad_filter) = parse_fetch_params(
-              params,
+          @wire.ControlMsg::Fetch(request_id~, track~, params~) =>
+            self.handle_fetch(
+              sess,
+              relay,
+              stream_id,
+              { request_id, track, params, },
+              now_us,
+              now_ms,
+              find_conn_by_peer,
+              on_sibling_fetch,
             )
-            if bad_filter {
-              ignore(
-                self.moqt.respond_error(
-                  stream_id,
-                  @wire.req_err_invalid_filter,
-                  reason=b"range filters not enabled",
-                ),
-              )
-            } else {
-              let repair = self.video_repair(relay, track, params, filter)
-              if repair is Some(_) && !self.admit_repair(sess, now_ms) {
-                ignore(
-                  self.moqt.respond_error(
-                    stream_id, @wire.req_err_excessive_load,
-                  ),
-                )
-                continue
-              }
-              let fbuf = Buffer(capacity=1024)
-              match
-                relay.handle_fetch(
-                  self.peer_id,
-                  request_id,
-                  track,
-                  filter,
-                  descending=desc,
-                  now_ms~,
-                  params~,
-                  fbuf,
-                ) {
-                @relay.ServedFromCache(track_id=ftid, objects_written~) => {
-                  let ok_params : Array[@wire.MessageParam] = []
-                  if relay.query_track_status(track) is Some(Some((lg, lo))) {
-                    ok_params.push({
-                      ptype: @wire.param_largest_object,
-                      value: @wire.Loc({ group: lg, object: lo, }),
-                    })
-                  }
-                  if repair is Some(target) && objects_written == 1 {
-                    target.trace("cache", request_id, fbuf.length())
-                    self.reply_repair(
-                      sess,
-                      target,
-                      stream_id,
-                      request_id,
-                      ok_params,
-                      fbuf.to_bytes(),
-                      now_ms,
-                    )
-                    continue
-                  }
-                  let tprops = if inc_props {
-                    relay.track_properties(ftid)
-                  } else {
-                    []
-                  }
-                  ignore(
-                    self.moqt.respond_ok(
-                      stream_id,
-                      params=ok_params,
-                      track_properties=tprops,
-                      fin=true,
-                    ),
-                  )
-                  let (fsid, _) = self.open_app_uni_stream(sess)
-                  sess.write(fsid, fbuf.to_bytes(), fin=true)
-                }
-                @relay.CacheMiss(upstream_peer~, ..) => {
-                  let mut proxied = false
-                  if find_conn_by_peer(upstream_peer)
-                    is Some((up_conn, up_sess)) {
-                    proxied = open_upstream_fetch_proxy(
-                      self.peer_id,
-                      stream_id,
-                      request_id,
-                      track,
-                      params,
-                      desc,
-                      inc_props,
-                      up_conn,
-                      up_sess,
-                      now_us,
-                      now_ms,
-                      repair,
-                    )
-                  }
-                  if !proxied {
-                    ignore(
-                      self.moqt.respond_error(
-                        stream_id,
-                        @wire.req_err_invalid_range,
-                        reason=b"empty cache",
-                      ),
-                    )
-                  }
-                }
-                @relay.Error(code~, reason~) => {
-                  let rb = @cluster.string_to_utf8_bytes(reason)
-                  ignore(self.moqt.respond_error(stream_id, code, reason=rb))
-                }
-              }
-            }
-          }
           @wire.ControlMsg::TrackStatus(track~, params=ts_params, ..) => {
             if !self.check_request_auth(
                 stream_id,
@@ -521,7 +416,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                 )
                 self.remove_published_track(track)
                 if !relay.is_publisher_bound(track) {
-                  on_local_track_unpublished(track)
+                  on_local_track_unpublished(track, status_code)
                 }
               }
               Some(UpstreamSub(_, track, track_alias)) => {
@@ -532,7 +427,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                   reason~,
                   on_downstream=deliver_downstream_ctrl,
                 )
-                on_local_track_unpublished(track)
+                on_local_track_unpublished(track, status_code)
               }
               _ => ()
             }
@@ -555,7 +450,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                   reason=b"upstream request goaway",
                   on_downstream=deliver_downstream_ctrl,
                 )
-                on_local_track_unpublished(track)
+                on_local_track_unpublished(track, @wire.pub_done_going_away)
               }
               _ => ()
             }
@@ -899,7 +794,7 @@ fn ActivePeerConn::dispatch_moqt_events(
               on_downstream=deliver_downstream_ctrl,
             )
             self.remove_published_track(track)
-            on_local_track_unpublished(track)
+            on_local_track_unpublished(track, @wire.pub_done_track_ended)
           }
           Some(UpstreamSub(_, track, track_alias)) => {
             relay.unregister_publisher(
@@ -907,7 +802,7 @@ fn ActivePeerConn::dispatch_moqt_events(
               track_alias,
               on_downstream=deliver_downstream_ctrl,
             )
-            on_local_track_unpublished(track)
+            on_local_track_unpublished(track, @wire.pub_done_track_ended)
           }
           Some(PubNamespace(prefix)) => {
             ignore(

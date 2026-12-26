@@ -33,6 +33,7 @@ pub(all) struct FetchObject {
 type FrameSplitter
 pub fn FrameSplitter::feed(Self, BytesView) -> Array[(Bytes, Bool)]
 pub fn FrameSplitter::flush(Self) -> Array[(Bytes, Bool)]
+pub fn FrameSplitter::input_error(Self) -> String?
 pub fn FrameSplitter::new(FramingMode) -> Self
 
 #derive(Eq, @debug.Debug)
@@ -68,9 +69,11 @@ pub fn MoqtClient::initial_restarts(Self) -> Int32
 pub fn MoqtClient::is_closed(Self) -> Bool
 pub fn MoqtClient::is_established(Self) -> Bool
 pub fn MoqtClient::last_ok_largest(Self) -> @wire.Location?
+pub fn MoqtClient::last_publish_done_status(Self) -> UInt64?
 pub fn MoqtClient::last_req_error(Self) -> UInt64?
 pub fn MoqtClient::last_track_properties(Self) -> Array[@wire.KeyValuePair]
 pub fn MoqtClient::local_port(Self) -> Int32
+pub fn MoqtClient::media_object_properties(Self, UInt64, Bool, track_alias? : UInt64, subgroup_stream? : UInt64, media_kind? : MediaKind, audio_level? : Byte) -> Bytes?
 pub async fn MoqtClient::migrate_udp_socket(Self) -> Int32
 pub fn MoqtClient::moqt_setup_ms(Self) -> Double
 pub fn MoqtClient::ns_announced(Self) -> Array[@wire.TrackNamespace]
@@ -83,7 +86,7 @@ pub fn MoqtClient::publish_credit(Self, Int32, use_bytes? : Bool) -> PublishCred
 pub fn MoqtClient::publish_done_count(Self) -> Int32
 pub fn MoqtClient::publish_namespace(Self, @wire.TrackNamespace) -> UInt64?
 pub fn MoqtClient::publish_track(Self, @wire.FullTrackName, UInt64) -> Bool
-pub fn MoqtClient::publish_track_with_props(Self, @wire.FullTrackName, UInt64, Array[@wire.KeyValuePair], params? : Array[@wire.MessageParam]) -> UInt64?
+pub fn MoqtClient::publish_track_with_props(Self, @wire.FullTrackName, UInt64, Array[@wire.KeyValuePair], params? : Array[@wire.MessageParam], media_kind? : MediaKind) -> UInt64?
 pub async fn MoqtClient::pump_once(Self, wait_ms? : Int32) -> Unit
 pub fn MoqtClient::quic_cc(Self) -> @driver.QuicCongestion
 pub fn MoqtClient::quic_handshake_ms(Self) -> Double

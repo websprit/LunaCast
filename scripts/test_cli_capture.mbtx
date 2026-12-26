@@ -26,6 +26,134 @@ async fn endpoint(log : String) -> String {
 }
 
 ///|
+async fn check_len32(tmp : String, cli : String, addr : String) -> Unit {
+  let prefix = b"\x00\x00\x00\x03one"
+  let file = tmp + "/input.bin"
+  let cases = [
+    ("short-header", b"\x00\x00", "header"),
+    ("short-payload", b"\x00\x00\x00\x03tw", "payload"),
+    ("invalid-length", b"\x01\x00\x00\x01", "length"),
+  ]
+  for (name, tail, problem) in cases {
+    let data = prefix + tail
+    @fs.write_file(file, data)
+    for pipe in [false, true] {
+      let opts = [
+        "publish",
+        "--addr",
+        addr,
+        "--insecure-dev-cert",
+        "--ns",
+        "cli/len32",
+        "--track",
+        "\{name}-\{pipe}",
+        "--media-kind",
+        "data",
+        "--framing",
+        "len32",
+        "--hold-ms",
+        "100",
+        "--input",
+      ]
+      let r = if pipe {
+        @shell.Cmd(cli, opts + ["-"], stdin=Binary(data)).output(
+          timeout_ms=8000,
+        )
+      } else {
+        @shell.Cmd(cli, opts + [file]).output(timeout_ms=8000)
+      }
+      let msg = r.stdout() + r.stderr()
+      guard r.exit_code() != 0 &&
+        msg.contains("len32") &&
+        msg.contains("byte 7") &&
+        msg.contains(problem) else {
+        fail(
+          "Expected len32 \{name} failure (pipe=\{pipe}), exit=\{r.exit_code()} \{msg}",
+        )
+      }
+    }
+  }
+}
+
+///|
+/// Even an unlimited subscription must observe the publishing error. Keep
+/// the complete prefix in the file without appending a text diagnostic.
+async fn check_open_capture(
+  tmp : String,
+  cli : String,
+  addr : String,
+  viewers~ : Int32 = 1,
+) -> Unit {
+  let prefix = b"\x00\x00\x00\x03one"
+  let opts = [
+    "--addr", addr, "--insecure-dev-cert", "--ns", "cli/len32", "--track", "open",
+    "--media-kind", "data", "--framing", "len32",
+  ]
+  @async.with_task_group(group => {
+    let (input, writer) = @process.write_to_process()
+    defer writer.close()
+    let pub_log = tmp + "/publisher.log"
+    let publisher = @process.spawn(
+      group,
+      cli,
+      ["publish", "--input", "-"] + opts,
+      stdin=input,
+      stderr=@process.redirect_to_file(pub_log),
+    )
+    defer publisher.cancel()
+    let readers : Array[@process.Process] = []
+    for i in 0..<viewers {
+      let output = tmp + "/prefix-\{i}"
+      readers.push(
+        @process.spawn(
+          group,
+          cli,
+          [
+            "subscribe", "--output", output, "--max-objects", "0", "--timeout-ms",
+            "4000",
+          ] +
+          opts,
+          stdout=@process.redirect_to_file(output + ".out"),
+          stderr=@process.redirect_to_file(output + ".err"),
+        ),
+      )
+    }
+    for i in 0..<viewers {
+      let file = tmp + "/prefix-\{i}"
+      for _ in 0..<100 {
+        if @fs.exists(file) {
+          break
+        }
+        @async.sleep(30)
+      }
+      guard @fs.exists(file) else {
+        fail("Missing subscription for len32 viewer \{i}")
+      }
+    }
+    writer.write(prefix + b"\x00\x00\x00\x03tw")
+    writer.close()
+    guard publisher.wait() != 0 &&
+      @fs.read_file(pub_log).text().contains("truncated len32") else {
+      fail("Truncated publisher reported success")
+    }
+    for i, reader in readers {
+      let file = tmp + "/prefix-\{i}"
+      let code = reader.wait()
+      let errors = @fs.read_file(file + ".err").text()
+      guard code != 0 &&
+        errors.contains("malformed publication") &&
+        @fs.read_file(file + ".out").binary().is_empty() &&
+        @fs.read_file(file).binary() == prefix else {
+        fail(
+          "Len32 viewer \{i} exit=\{code} did not report a malformed publication: " +
+          errors,
+        )
+      }
+    }
+  })
+}
+
+///|
 async fn check_cache(
   tmp : String,
   cli : String,
@@ -92,6 +220,51 @@ async fn check_cache(
 }
 
 ///|
+/// Open a new connection for each request. No subscription may seed a
+/// sibling cache before the first independent FETCH.
+async fn check_cluster_fetch(tmp : String, cli : String, addr : String) -> Unit {
+  let common = [
+    "--insecure-dev-cert", "--addr", addr, "--ns", "cli/cache", "--framing", "line",
+    "--media-kind", "data",
+  ]
+  let opts = common + ["--track", "clip"]
+  let input = tmp + "/cold"
+  let data = "cached on publisher worker\n"
+  @fs.write_file(input, data)
+  @async.with_task_group(group => {
+    let publisher = @process.spawn(
+      group,
+      cli,
+      ["publish", "--input", input, "--hold-ms", "10000"] + opts,
+    )
+    defer publisher.cancel()
+    @async.sleep(500)
+    let dest = tmp + "/retrieved"
+    let get = [
+      "fetch", "--start-group", "1", "--end-group", "1", "--timeout-ms", "2500",
+      "--output", dest,
+    ]
+    for i in 0..<16 {
+      let r = @shell.Cmd(cli, get + opts).output(timeout_ms=5000)
+      guard r.exit_code() == 0 && @fs.read_file(dest).text() == data else {
+        fail("Independent FETCH \{i} failed: " + r.stdout() + r.stderr())
+      }
+    }
+    let r = @shell.Cmd(cli, get + common + ["--track", "absent"]).output(
+      timeout_ms=5000,
+    )
+    guard r.exit_code() != 0 &&
+      (r.stdout() + r.stderr()).contains(
+        "FETCH rejected with MOQT error code 16\n",
+      ) &&
+      @fs.read_file(dest).binary().is_empty() else {
+      fail("An absent track must return DOES_NOT_EXIST")
+    }
+  })
+  println("CLI_FETCH_OK workers=4 independent=16")
+}
+
+///|
 async fn check_cluster(server : String, cli : String, tmp : String) -> Unit {
   @async.with_task_group(group => {
     let log = tmp + "/cluster"
@@ -106,6 +279,8 @@ async fn check_cluster(server : String, cli : String, tmp : String) -> Unit {
     )
     defer srv.cancel()
     let addr = endpoint(log)
+    check_cluster_fetch(tmp, cli, addr)
+    check_open_capture(tmp, cli, addr, viewers=4)
     let common = [
       "--insecure-dev-cert", "--addr", addr, "--ns", "cli/cluster", "--track", "speech",
       "--media-kind", "audio", "--framing", "line",
@@ -193,6 +368,8 @@ async fn main {
     )
     defer srv.cancel()
     let addr = endpoint(tmp + "/relay")
+    check_len32(tmp, cli, addr)
+    check_open_capture(tmp, cli, addr)
     let common = [
       "--insecure-dev-cert", "--addr", addr, "--ns", "cli/capture", "--track", "data",
       "--media-kind", "data", "--framing", "line",

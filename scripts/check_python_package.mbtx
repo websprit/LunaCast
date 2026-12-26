@@ -1,0 +1,73 @@
+----
+import {
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+  "moonbitlang/core/env",
+}
+----
+
+// Run from the repository root after building a wheel and sdist from sdk/python.
+// Pass the distribution directory and, optionally, the Python executable.
+
+///|
+async fn read_member(archive : String, path : String) -> String {
+  let cmd = if archive.has_suffix(".whl") {
+    @shell.Cmd("unzip", ["-p", archive, path])
+  } else {
+    @shell.Cmd("tar", ["-xzOf", archive, path])
+  }
+  let result = cmd.output()
+  result.check()
+  result.stdout()
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  guard args.length() == 2 || args.length() == 3 else {
+    fail("Usage: moon run scripts/check_python_package.mbtx -- DIST [PYTHON]")
+  }
+  let python = if args.length() == 3 { args[2] } else { "python3" }
+  let dir = args[1]
+  let files = @fs.readdir(dir)
+  let sources = files.filter(name => {
+    name.has_prefix("lunacast-") && name.has_suffix(".tar.gz")
+  })
+  guard sources.length() == 1 else { fail("Expected one LunaCast sdist") }
+  let source = sources[0]
+  let name = source[0:source.length() - 7].to_owned()
+  let info = name + ".dist-info/"
+  let sdist = dir + "/" + source
+  let wheel = dir + "/" + name + "-py3-none-any.whl"
+  for
+    (archive, metadata, prefix) in [
+      (wheel, info + "METADATA", info + "licenses/"),
+      (sdist, name + "/PKG-INFO", name + "/"),
+    ] {
+    let fields = read_member(archive, metadata)
+    guard fields.contains("\nLicense-Expression: Apache-2.0\n") else {
+      fail("Missing Apache-2.0 license expression in " + metadata)
+    }
+    for file in ["LICENSE", "NOTICE"] {
+      guard fields.contains("\nLicense-File: " + file + "\n") &&
+        read_member(archive, prefix + file) == @fs.read_file(file).text() else {
+        fail("Missing or outdated " + file + " in " + archive)
+      }
+    }
+  }
+  let tmp = @fs.tmpdir(prefix="lunacast-python-")
+  defer @fs.rmdir(tmp, recursive=true)
+  @shell.Cmd(python, [
+    "-m", "pip", "install", "--disable-pip-version-check", "--no-index", "--no-cache-dir",
+    "--no-deps", "--target", tmp, wheel,
+  ]).run()
+  // -E and -S leave only this target directory and the standard library.
+  @shell.Cmd(
+    python,
+    [
+      "-E", "-S", "-c", "from lunacast import AgentSession, AsyncMoqtClient, CoreFfi",
+    ],
+    cwd=tmp,
+  ).run()
+  println("PYTHON_PACKAGE_OK " + name)
+}

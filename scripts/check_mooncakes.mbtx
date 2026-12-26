@@ -47,6 +47,45 @@ fn publish_file(path : String) -> Bool {
   }
 }
 
+///|
+/// Check the installed README, including local links that work only in a
+/// source checkout. Exercise its two MoonBit snippets as a separate package.
+async fn stage_readme_example(consumer : String) -> Unit {
+  let root = consumer + "/lunacast/"
+  let sample = consumer + "/readme"
+  @fs.mkdir(sample)
+  for name in ["README.md", "README.zh-CN.md"] {
+    let text = @fs.read_file(root + name).text()
+    for i, chunk in text.split("](./").to_array() {
+      guard i != 0 && chunk.split_once(")") is Some((link, _)) else { continue }
+      let path = match link.split_once("#") {
+        Some((p, _)) => p
+        None => link
+      }
+      guard !path.contains("..") && @fs.exists(root + path.to_owned()) else {
+        fail("Missing local link target in " + name + ": " + path.to_owned())
+      }
+    }
+    let snippets : Array[String] = []
+    for i, part in text.split("```moonbit\n").to_array() {
+      if i > 0 && part.split_once("\n```") is Some((code, _)) {
+        snippets.push(code.to_owned() + "\n")
+      }
+    }
+    guard snippets.length() >= 2 else {
+      fail("Missing library example in " + name)
+    }
+    for index, file in ["moon.pkg", "readme_test.mbt"] {
+      let path = sample + "/" + file
+      if name == "README.md" {
+        @fs.write_file(path, snippets[index])
+      } else if @fs.read_file(path).text() != snippets[index] {
+        fail("The two README examples differ for " + file)
+      }
+    }
+  }
+}
+
 // Only LunaCast is a workspace member alongside the consumer. The published
 // dependency graph must resolve without the source checkout's MoonQUIC.
 
@@ -56,17 +95,18 @@ async fn check_consumer(tmp : String, zip : String) -> Unit {
   // Use the exact example exported from the index, away from the parent workspace.
   @shell.Cmd("mv", ["\{tmp}/source/examples/consumer", consumer]).run()
   @shell.Cmd("unzip", ["-q", zip, "-d", "\{consumer}/lunacast"]).run()
+  stage_readme_example(consumer)
   let workspace =
     #|members = [".", "./lunacast"]
   @fs.write_file("\{consumer}/moon.work", workspace)
   @shell.Cmd(
     "moon",
-    ["test", "--deny-warn", "--target", "wasm-gc", "core"],
+    ["test", "--deny-warn", "--target", "wasm-gc", "core", "readme"],
     cwd=consumer,
   ).run()
   @shell.Cmd(
     "moon",
-    ["test", "--deny-warn", "--target", "native", "core", "transport"],
+    ["test", "--deny-warn", "--target", "native", "core", "transport", "readme"],
     cwd=consumer,
   ).run()
   let pinned = @fs.read_file("\{tmp}/source/vendor/moonquic/moon.mod").binary()

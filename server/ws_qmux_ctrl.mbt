@@ -498,53 +498,42 @@ async fn dispatch_ws_moqt_events(
             }
           @wire.ControlMsg::Fetch(request_id~, track~, params~) =>
             if check_ws_auth(stream_id, FetchTrack, track.track_ns, track.name) {
-              let (flt, desc, inc_props, bad_flt) = parse_fetch_params(params)
-              if bad_flt {
-                ignore(
-                  moqt.respond_error(stream_id, @wire.req_err_invalid_filter),
-                )
+              let query : FetchQuery = { request_id, track, params, }
+              let owners = rt.sibling_fetch_owners(track)
+              let result = if owners.is_empty() {
+                query.read_cache(rt.relay, wp.peer_id, cur_ms)
               } else {
-                let fbuf = Buffer(capacity=512)
-                match
-                  rt.relay.handle_fetch(
-                    wp.peer_id,
-                    request_id,
+                let reply = rt.fetch_from_siblings(wp.peer_id, query, owners)
+                if !fetch_grant_live(
+                    rt.auth,
+                    wp.stream_grants,
+                    stream_id,
                     track,
-                    flt,
-                    descending=desc,
-                    now_ms=cur_ms,
-                    params~,
-                    fbuf,
-                  ) {
-                  @relay.ServedFromCache(track_id=ftid, ..) => {
-                    let tprops = if inc_props {
-                      rt.relay.track_properties(ftid)
-                    } else {
-                      []
-                    }
-                    ignore(
-                      moqt.respond_ok(
-                        stream_id,
-                        track_properties=tprops,
-                        fin=true,
-                      ),
-                    )
-                    let fsid = alloc_srv_uni()
-                    send_stream_sliced(fsid, fbuf.to_bytes(), true)
-                  }
-                  @relay.CacheMiss(..) =>
-                    ignore(
-                      moqt.respond_error(stream_id, @wire.req_err_invalid_range),
-                    )
-                  @relay.Error(code~, reason~) =>
-                    ignore(
-                      moqt.respond_error(
-                        stream_id,
-                        code,
-                        reason=@cluster.string_to_utf8_bytes(reason),
-                      ),
-                    )
+                  ) ||
+                  rt.relay.is_track_muted(track) {
+                  Refused(
+                    @wire.req_err_unauthorized, b"FETCH authorization expired",
+                  )
+                } else {
+                  reply
                 }
+              }
+              match result {
+                Cached(params~, track_properties~, stream~, ..) =>
+                  if moqt.respond_ok(
+                      stream_id,
+                      params~,
+                      track_properties~,
+                      fin=true,
+                    ) {
+                    send_stream_sliced(alloc_srv_uni(), stream, true)
+                  }
+                Proxy(_) =>
+                  ignore(
+                    moqt.respond_error(stream_id, @wire.req_err_invalid_range),
+                  )
+                Refused(code, reason) =>
+                  ignore(moqt.respond_error(stream_id, code, reason~))
               }
             }
           @wire.ControlMsg::TrackStatus(track~, params=ts_p, ..) =>
@@ -728,7 +717,7 @@ async fn dispatch_ws_moqt_events(
             )
             if !rt.relay.is_publisher_bound(tr) {
               rt.on_sfu_track_unpublished(tr, cur_ms)
-              rt.close_sibling_sinks_for_track(tr)
+              rt.close_sibling_sinks_for_track(tr, status_code~)
               rt.remove_local_ns_if_unused(
                 tr.track_ns,
                 ctx.pending_ns_withdraws,

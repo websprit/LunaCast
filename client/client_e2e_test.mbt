@@ -328,6 +328,7 @@ async test "a live subscription replenishes QUIC credit across multiple stream w
       }
     }
     assert_eq(capture.sub_ok_count(), 1)
+    assert_eq(capture.last_publish_done_status(), None)
     assert_false(capture.capture_drained())
     // The hold interval measures elapsed time, independently of ACK bursts.
     publisher.send_subgroup_object(0UL, 321UL, 0UL, b""[:], b"last"[:])
@@ -354,6 +355,10 @@ async test "a live subscription replenishes QUIC credit across multiple stream w
       }
     }
     assert_true(capture.capture_drained())
+    assert_eq(
+      capture.last_publish_done_status(),
+      Some(@wire.pub_done_track_ended),
+    )
     assert_false(capture.capture_interrupted())
     assert_eq(capture.close_code(), None)
     let objects = capture.take_received_objects()

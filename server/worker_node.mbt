@@ -18,6 +18,7 @@ priv struct SiblingSubSink {
   tx_queue : @async.Queue[Bytes]
   mut queued_frames : Int32
   mut active : Bool
+  mut final_status : UInt64?
 }
 
 ///|
@@ -222,6 +223,7 @@ struct WorkerRuntime {
   mesh_peer_to_cid : Map[@relay.PeerId, Bytes]
   loop_pulls : @cascade.LoopPullTable
   active_l2_pulls : Map[Bytes, ActiveL2Pull]
+  sibling_fetches : SiblingFetchLimits
   active_l3_pulls : Map[Bytes, ActiveL3Pull]
   route_leases : RouteLeases
   sibling_pulls : Map[Byte, SiblingPulls]
@@ -348,6 +350,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     mesh_peer_to_cid: Map([]),
     loop_pulls: @cascade.LoopPullTable::new(),
     active_l2_pulls: Map([]),
+    sibling_fetches: SiblingFetchLimits::new(),
     active_l3_pulls: Map([]),
     route_leases: RouteLeases::new(),
     sibling_pulls: Map([]),

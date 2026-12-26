@@ -19,15 +19,20 @@ All scripts build from source and allocate ephemeral secrets in memory (zero pla
 
 Run `./scripts/test_cli_e2e.sh` for automated SHA-256 verification of plaintext, RFC 9605 SFrame Annex-B, `fetch`, and `probe --json`.
 
-```sh
-# Publish newline-delimited JSON events (AI Agent / telemetry stream)
-printf '{"role":"agent","text":"hello"}\n' | \
-  ./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe publish \
-    --addr 127.0.0.1:4433 --ca-cert cert.pem \
-    --ns ai/agent1 --track events --framing line --media-kind data
+Start a fresh [local server](../README.md#room-setup). After `LUNACAST_READY`, stay in the same Bash terminal. Alice publishes a JSON event. Bob reads the event and the room catalog while Alice is online. Follow the main README to stop the server afterwards.
 
-# Fetch cached room MSF catalog snapshot
-./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe fetch \
-  --addr 127.0.0.1:4433 --ca-cert cert.pem \
+```sh
+printf '{"role":"agent","text":"hello"}\n' | \
+  ALICE_JWT="$ALICE_JWT" "$CLI" publish \
+    --addr "$ADDR" --insecure-dev-cert --token-env ALICE_JWT \
+    --ns room/demo/alice --track events --framing line --media-kind data --hold-ms 4000 &
+PUB_PID=$!
+sleep 0.5
+BOB_JWT="$BOB_JWT" "$CLI" fetch \
+  --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT \
+  --ns room/demo/alice --track events --start-group 1 --end-group 1 --framing line
+BOB_JWT="$BOB_JWT" "$CLI" fetch \
+  --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT \
   --ns lunacast/v1/room/demo --track catalog --start-group 1 --end-group 1 --framing raw
+wait "$PUB_PID"
 ```

@@ -10,12 +10,14 @@ import subprocess
 import sys
 import time
 import unittest
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 
-from lunacast import AgentSession, AsyncMoqtClient, CoreFfi, RESET_CANCELLED  # noqa: E402
+from lunacast import (  # noqa: E402
+    AgentSession, AsyncMoqtClient, CoreFfi, RESET_CANCELLED, SubgroupStream,
+)
 
 
 class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
@@ -105,7 +107,8 @@ class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
                     proc.kill()
                 await proc.communicate()
 
-    async def test_async_agent_session_and_barge_in_reset(self) -> None:
+    @asynccontextmanager
+    async def _server(self, *args: str):
         srv_bin = REPO_ROOT / "_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
         self.assertTrue(srv_bin.is_file(), f"Missing server binary: {srv_bin}")
 
@@ -120,7 +123,8 @@ class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
             "--drain-grace-ms=250",  # Allow a graceful drain within the 2 s teardown timeout.
             "--allow-unauthenticated=true",
             "--allow-insecure-transport=true",
-            "--auto-room-catalog=true",
+            "--admin-http=127.0.0.1:0",
+            *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=env,
@@ -138,7 +142,121 @@ class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
                     listen_addr = m.group(1)
                     break
             self.assertTrue(listen_addr, "lunacast server failed to emit LUNACAST_READY")
+            yield listen_addr
+        finally:
+            with suppress(ProcessLookupError):
+                srv.terminate()
+            try:
+                await asyncio.wait_for(srv.communicate(), timeout=2.0)
+            except asyncio.TimeoutError:
+                with suppress(ProcessLookupError):
+                    srv.kill()
+                await srv.communicate()
 
+    async def test_publishing_rejects_a_sidecar_without_track_kind_support(self) -> None:
+        client = AsyncMoqtClient("127.0.0.1:1")
+        client.ready_info = {"ev": "ready", "implementation": "lunacast/0.2.2"}
+        with self.assertRaisesRegex(RuntimeError, "lunacast-cli"):
+            await client.publish_track("room/demo/alice", "speech", 1, media_kind="audio")
+
+    async def test_concurrent_subgroup_writes_serialize_acknowledged_ids(self) -> None:
+        client = AsyncMoqtClient("127.0.0.1:1")
+        seen = []
+
+        async def acknowledge(req, payload):
+            seen.append(req["object_id"])
+            await asyncio.sleep(0)
+            if payload == b"bad":
+                raise RuntimeError("conflicting media_kind")
+
+        client._request = acknowledge
+        sg = SubgroupStream(client, 2, 1)
+        results = await asyncio.gather(
+            sg.write_object(b"bad"),
+            sg.write_object(b"one"),
+            sg.write_object(b"two", fin=True),
+            sg.write_object(b"after-fin"),
+            return_exceptions=True,
+        )
+        self.assertIsInstance(results[0], RuntimeError)
+        self.assertEqual(results[1:3], [None, None])
+        self.assertIsInstance(results[3], RuntimeError)
+        self.assertEqual(seen, [0, 0, 1])
+        self.assertEqual(sg.next_object_id, 2)
+
+    async def _check_audio_cache(self, workers: int) -> None:
+        async with self._server(
+            "--server-mode=relay", "--dispatch=pure", f"--workers={workers}"
+        ) as addr, AsyncMoqtClient(
+            addr, insecure_dev_cert=True
+        ) as publisher, AsyncMoqtClient(addr, insecure_dev_cert=True) as listener:
+            # Old clients first specify the kind on an object. Use the same
+            # track name for data so a name-based workaround cannot pass.
+            for alias, (declared, kind, subgroup) in enumerate((
+                (None, "audio", False),
+                (None, "audio", True),
+                ("audio", "audio", False),
+                ("audio", "audio", True),
+                ("data", "data", False),
+                (None, "data", True),
+            ), 1):
+                ns = f"room/voice/p{alias}"
+                payload = f"sample-{alias}".encode()
+                kwargs = {"media_kind": declared} if declared else {}
+                await publisher.publish_track(ns, "speech", alias, **kwargs)
+                await listener.subscribe_track(ns, "speech")
+                # Wait for the SUBSCRIBE round trip before publishing a live-only object.
+                await asyncio.sleep(0.18)
+                if declared == "audio":
+                    with self.assertRaisesRegex(RuntimeError, "media_kind"):
+                        await publisher.publish_event_timeline(alias, 1, 0, [{"T": 1, "data": "bad"}])
+                params = {} if declared else {"media_kind": kind}
+                if subgroup:
+                    sg = await publisher.open_subgroup(alias, 1)
+                    if declared:
+                        with self.assertRaisesRegex(RuntimeError, "media_kind"):
+                            await sg.write_object(b"wrong", media_kind="video", fin=True)
+                        self.assertFalse(sg.closed)
+                        self.assertEqual(sg.next_object_id, 0)
+                    await sg.write_object(payload, fin=True, **params)
+                else:
+                    if declared:
+                        with self.assertRaisesRegex(RuntimeError, "media_kind"):
+                            await publisher.send_object(alias, 1, 0, b"wrong", media_kind="video")
+                    await publisher.send_object(alias, 1, 0, payload, **params)
+                obj = await asyncio.wait_for(listener.objects.get(), timeout=4.0)
+                self.assertIsNotNone(obj)
+                self.assertEqual((obj.ns, obj.track, obj.object_id, obj.payload), (ns, "speech", 0, payload))
+                for _ in range(workers):
+                    fetch = await asyncio.create_subprocess_exec(
+                        publisher.cli_binary, "fetch", "--insecure-dev-cert", "--addr", addr,
+                        "--ns", ns, "--track", "speech", "--framing", "raw",
+                        "--start-group", "1", "--end-group", "1", "--timeout-ms", "2500",
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    )
+                    out, err = await asyncio.wait_for(fetch.communicate(), timeout=5.0)
+                    if kind == "audio":
+                        self.assertEqual(out, b"")
+                        self.assertNotEqual(fetch.returncode, 0)
+                        self.assertIn(b"FETCH rejected with MOQT error code 3\n", err)
+                    else:
+                        self.assertEqual(fetch.returncode, 0, err)
+                        self.assertEqual(out, payload)
+            with self.assertRaisesRegex(RuntimeError, "media_kind"):
+                await publisher.publish_track("room/voice/test", "speech", 90, media_kind="typo")
+            with self.assertRaisesRegex(RuntimeError, "media_kind"):
+                await publisher.publish_track(
+                    "room/voice/test", "events", 91, media_kind="audio", event_header="{}"
+                )
+
+    async def test_custom_audio_is_live_only(self) -> None:
+        await self._check_audio_cache(1)
+
+    async def test_custom_audio_is_live_only_across_workers(self) -> None:
+        await self._check_audio_cache(4)
+
+    async def test_async_agent_session_and_barge_in_reset(self) -> None:
+        async with self._server("--auto-room-catalog=true") as listen_addr:
             async with AsyncMoqtClient(
                 listen_addr, insecure_dev_cert=True
             ) as agent_cli, AsyncMoqtClient(
@@ -243,15 +361,6 @@ class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
                 await check_interruption(2, "vad:alice")
 
                 await agent.stop()
-        finally:
-            with suppress(ProcessLookupError):
-                srv.terminate()
-            try:
-                await asyncio.wait_for(srv.communicate(), timeout=2.0)
-            except asyncio.TimeoutError:
-                with suppress(ProcessLookupError):
-                    srv.kill()
-                await srv.communicate()
 
 
 if __name__ == "__main__":

@@ -39,7 +39,17 @@ English | [简体中文](./README.zh-CN.md)
 
 Run `moon add websprit/lunacast` in your MoonBit module. [LunaCast on Mooncakes](https://mooncakes.io/docs/websprit/lunacast) depends on [`websprit/moonquic`](https://mooncakes.io/docs/websprit/moonquic), so library users can build without a Git checkout or a local workspace override.
 
-For a small example, add `"websprit/lunacast/moqt/wire"` to the imports in your package's `moon.pkg`. This test reads a MOQT variable-length integer and checks the number of bytes consumed.
+Create a small package in your module. Put this in its `moon.pkg` so that the test-only import also passes strict checks on both targets.
+
+```moonbit
+import {
+  "websprit/lunacast/moqt/wire",
+} for "test"
+
+supported_targets = "all"
+```
+
+Save the following test as `readme_test.mbt` in the same directory.
 
 ```moonbit
 test "decode a MOQT integer" {
@@ -47,7 +57,7 @@ test "decode a MOQT integer" {
 }
 ```
 
-Run `moon test --target native` or `moon test --target wasm-gc` for the protocol packages. The transport driver and server require Native.
+From that package run `moon test --target native --deny-warn` and `moon test --target wasm-gc --deny-warn`. The transport driver and server require Native.
 
 ### Build from source
 
@@ -58,7 +68,7 @@ git submodule update --init --recursive
 python3 scripts/check_package_boundaries.py
 ```
 
-Run MoonBit commands from the repository root. The fork includes the PTO and BBR fixes and keeps NewReno as the default. The workspace includes LunaCast, MoonQUIC and a [consumer example](./examples/consumer). With Git and `unzip` available, stage the intended files and run `moon run scripts/check_mooncakes.mbtx` to verify the ZIP against the index, run the example using the extracted library and check the installed transport manifest.
+Run MoonBit commands from the repository root. The fork includes the PTO and BBR fixes and keeps NewReno as the default. The workspace includes LunaCast, MoonQUIC and a [consumer example](https://github.com/websprit/LunaCast/tree/main/examples/consumer). With Git and `unzip` available, stage the intended files and run `moon run scripts/check_mooncakes.mbtx` to verify the ZIP against the index, run the example using the extracted library and check the installed transport manifest.
 
 ### Choose a server build
 
@@ -74,21 +84,23 @@ moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure
 moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
 ```
 
-The portable build needs `nm` and writes to `_build/pure/bin/` without changing the main build. Use `--quic-engine=moonquic --dispatch=pure`. The dispatch flag selects user-space routing in either binary. With four workers, one supervisor and four workers run the same executable. Worker 0 manages directory coordination. See the [architecture](./docs/architecture.md) for the trade-offs and [local container builds](./docs/build-and-interop.md) for the server, recorder and RTMP gateway.
+The portable build needs `nm` and writes to `_build/pure/bin/` without changing the main build. Use `--quic-engine=moonquic --dispatch=pure`. The dispatch flag selects user-space routing in either binary. With four workers, one supervisor and four workers run the same executable. Worker 0 manages directory coordination. See the [architecture](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the trade-offs and [local container builds](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) for the server, recorder and RTMP gateway.
 
 ### Publish and subscribe locally
 
-Run [`./scripts/test_cli_e2e.sh`](./scripts/test_cli_e2e.sh) from the repository root with Bash, Python 3 and `shasum` available. The script starts a local relay, sends three objects on the `data` track in the `cli/plain/test` namespace and compares the subscriber’s output with the original input using SHA-256. It also checks encrypted delivery and cached retrieval. A successful run ends with `ALL_CLI_E2E_PASSED`.
+Run [`./scripts/test_cli_e2e.sh`](https://github.com/websprit/LunaCast/blob/main/scripts/test_cli_e2e.sh) from the repository root with Bash, Python 3 and `shasum` available. The script starts a local relay, sends three objects on the `data` track in the `cli/plain/test` namespace and compares the subscriber’s output with the original input using SHA-256. It also checks encrypted delivery and cached retrieval. A successful run ends with `ALL_CLI_E2E_PASSED`.
 
 To capture a fixed number of objects, run `lunacast-cli subscribe --output <path> --max-objects <N>` with a positive count. The CLI reorders up to 32 objects or 8 MiB of payloads and properties across QUIC streams. After `PUBLISH_DONE`, it waits for outstanding streams within the idle timeout. With `--timeout-ms 0`, live reception has no idle timeout. The initial subscription and the wait for late streams still have five-second limits.
 
 A short capture, an interrupted subscription, a subgroup reset or an object that precedes already written data causes a nonzero exit. The partial file remains available. Standard output and open-ended subscriptions still emit each receive batch immediately.
 
-With `publish --media-kind audio` the CLI declares a live-only audio track even for custom names such as `speech`. Subscribers receive live objects. A later `FETCH` cannot recover those frames from the relay cache. A connected CLI publisher that has no archive rejects forwarded requests with `NOT_SUPPORTED`.
+For `publish --framing len32`, each big-endian length precedes a payload of at most 16 MiB. A truncated header or payload, or a length above the limit, ends the publication with a nonzero exit and a byte offset on stderr. Complete frames may already have reached subscribers.
+
+Use `publish --media-kind audio` or `await client.publish_track("room/demo/alice", "speech", 1, media_kind="audio")` with the Python SDK. Custom audio tracks are live-only. `FETCH` returns `NOT_SUPPORTED`. Later objects inherit the declared kind. The sidecar rejects a conflicting kind. If omitted at publication, the first object selects the kind and defaults to audio. Update the Python SDK, CLI and relay together. The SDK refuses to publish through older CLIs that lack track type support.
 
 ### Choose a QUIC engine
 
-The public listener accepts `--quic-engine=moonquic|msquic|quiche|picoquic`. MoonQUIC remains the built-in default. The other three require the [Linux plugin image](./docs/quic-engines.md), `--workers=1` and `--dispatch=pure`. Check `quic_engine` and `quic_cc` in the ready line after a restart. See the [Kubernetes and Chrome comparison](./docs/performance.md#quic-engines).
+The public listener accepts `--quic-engine=moonquic|msquic|quiche|picoquic`. MoonQUIC remains the built-in default. The other three require the [Linux plugin image](https://github.com/websprit/LunaCast/blob/main/docs/quic-engines.md), `--workers=1` and `--dispatch=pure`. Check `quic_engine` and `quic_cc` in the ready line after a restart. See the [Kubernetes and Chrome comparison](https://github.com/websprit/LunaCast/blob/main/docs/performance.md#quic-engines).
 
 MoonQUIC and picoquic default to NewReno. MsQuic and quiche default to Cubic. Select `--quic-cc=bbr` independently for `lunacast`, `lunacast-cli`, `lunacast-recorder` or `lunacast-rtmp-ingest`. The server setting applies to its public listener. Native clients and the internal mTLS mesh use MoonQUIC. Browser uplinks choose their own controller. The `quic_cc` value in `lunacast-cli probe --json` describes the client.
 
@@ -114,35 +126,39 @@ MoonQUIC and picoquic default to NewReno. MsQuic and quiche default to Cubic. Se
 ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
 ```
 
-> Use [the meeting guide](./docs/meeting-guide.md) for local testing and [the VM runbook](./deploy/meeting/README.md) for invitation-only meetings. Never expose the development issuer.
+> Use [the meeting guide](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md) for local testing and [the VM runbook](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.md) for invitation-only meetings. Never expose the development issuer.
+
+<a id="room-setup"></a>
 
 ### Issue room tokens and start the server manually
 
-Secrets are passed strictly via environment variables or `--*-file` mounts (plaintext secret CLI flags are forbidden):
+Use one Bash terminal for this section and the [video example](#cli-video). From a source checkout run the first three lines to build and select both programs. From an extracted release skip those lines and set `LUNACAST=./bin/lunacast` and `CLI=./bin/lunacast-cli`, or use `./pure/` for both. With release 0.2.2 use `--workers=1` for independent FETCH.
+
+OpenSSL generates a temporary signing seed. Alice can publish under `room/demo/alice`. Bob has read-only access to the room. Both tickets last ten minutes. Keep the tickets and signing seed out of command arguments, logs and source files.
 
 ```sh
-moon build --target native --release cmd/lunacast
+moon build --target native --release cmd/lunacast cmd/lunacast-cli
 LUNACAST=./_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe
+CLI=./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe
 
-# Mint an Ed25519 (EdDSA) room JWT so media workers hold ONLY the 32-byte public key (zero signing secret on workers)
+ADDR=127.0.0.1:4433
 export LUNACAST_AUTH_ED25519_SEED_HEX="$(openssl rand -hex 32)"
-export LUNACAST_AUTH_JWT_ED25519_PUB="$("$LUNACAST" token --print-ed25519-pub)"
-ALICE_JWT="$("$LUNACAST" token --alg=EdDSA --sub=alice --room=demo --sources=camera,microphone --ttl-sec=3600)"
+VERIFY_KEY="$("$LUNACAST" token --print-ed25519-pub)"
+ALICE_JWT="$("$LUNACAST" token --alg=EdDSA --sub=alice --room=demo --sources=camera,microphone --ttl-sec=600)"
+BOB_JWT="$("$LUNACAST" token --alg=EdDSA --sub=bob --room=demo --can-publish=false --ttl-sec=600)"
 unset LUNACAST_AUTH_ED25519_SEED_HEX
 
-# Start a 4-worker standalone node (use --dispatch=ebpf on Linux CAP_BPF hosts, or --dispatch=pure anywhere)
+LUNACAST_AUTH_JWT_ED25519_PUB="$VERIFY_KEY" \
 LUNACAST_CLUSTER_SECRET="$(openssl rand -hex 32)" \
 LUNACAST_CERT_SEED="$(openssl rand -hex 32)" \
-LUNACAST_ADMIN_TOKEN="$(openssl rand -hex 16)" \
-LUNACAST_AUTH_REQUIRED_ROOT="room" \
-"$LUNACAST" \
-  --role=standalone \
-  --dispatch=pure \
-  --workers=4 \
-  --listen=127.0.0.1:4433 \
-  --admin-http=127.0.0.1:8080 \
-  --auto-room-catalog=true
+LUNACAST_ADMIN_TOKEN="$(openssl rand -hex 32)" \
+LUNACAST_AUTH_REQUIRED_ROOT=room \
+"$LUNACAST" --role=standalone --dispatch=pure --workers=4 \
+  --listen="$ADDR" --admin-http=127.0.0.1:0 --auto-room-catalog=true &
+SERVER_PID=$!
 ```
+
+Wait for `LUNACAST_READY` before continuing. The server generates a development certificate from `LUNACAST_CERT_SEED`. Use `--insecure-dev-cert` only for this loopback test. For a server with a trusted certificate, use its DNS name and specify the CA bundle with `--ca-cert /path/to/ca.pem` and the matching `--sni`.
 
 > **Secure-by-Default Runtime Policy**:
 > - Issue new tickets with matching `iss` and `aud` (defaults `lunacast` and `lunacast-moq`), `nbf` and `exp`. Maximum validity is 12 hours. The production issuer uses 10-minute Ed25519 tickets. HS256 requires at least 32 bytes of random key material.
@@ -152,9 +168,9 @@ LUNACAST_AUTH_REQUIRED_ROOT="room" \
 
 ## Architecture Overview
 
-See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.2` engineering blueprint.
+See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.2` engineering blueprint.
 
-![LunaCast v0.2 Panoramic Architecture](./docs/architecture-overview.svg)
+![LunaCast v0.2 Panoramic Architecture](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
 ```text
 +-----------------------------------------------------------------------+
@@ -177,25 +193,25 @@ See [docs/architecture.md](./docs/architecture.md) for the complete `v0.2.2` eng
 | Test | Measurement | Source |
 | --- | --- | --- |
 | 100 live QUIC subscribers | RSS increase per connection of 59.80 KiB on Ubuntu and 58.56 KiB on macOS | [CI, 2026-12-13](https://github.com/websprit/LunaCast/actions/runs/49037961413) |
-| Four engines, BBR, SFrame and 10 subscribers | At 5%, 10% and 20% loss, MoonQUIC delivered 15,000/15,000 frames per profile. Median write-to-receipt P99 was 306, 411 and 579 ms. | [Native matrix](./docs/benchmarks/media-quic-20261213.md) |
-| MoonQUIC `7a7e132`, clean path, 100 subscribers | One and six workers each delivered 37,500/37,500 frames in three trials. Median receive rates were 993.64 and 994.43 Mbps. | [Local fan-out](./docs/benchmarks/media-quic-20261213.md) |
-| Chrome, 20% loss, ten 10-minute calls per group | Ordinary adaptive video passed 10/10 and the original FETCH-only mode passed 9/10. Median draw P99 was 359.6 and 359.3 ms, median match 96.87% and 97.21%, and longest gap 797.5 and 1054.3 ms respectively. | [Reference recovery](./docs/benchmarks/reference-recovery-20261213.md) |
-| Chrome, 20% loss, four-frame XOR (v2, paired test) | In a separate paired test, XOR passed 10/10 with 347.25 ms median draw P99 and a 943.4 ms longest gap. Median PSNR fell by 3.95 dB compared with the paired FETCH group. | [Reference recovery](./docs/benchmarks/reference-recovery-20261213.md) |
+| Four engines, BBR, SFrame and 10 subscribers | At 5%, 10% and 20% loss, MoonQUIC delivered 15,000/15,000 frames per profile. Median write-to-receipt P99 was 306, 411 and 579 ms. | [Native matrix](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/media-quic-20261213.md) |
+| MoonQUIC `7a7e132`, clean path, 100 subscribers | One and six workers each delivered 37,500/37,500 frames in three trials. Median receive rates were 993.64 and 994.43 Mbps. | [Local fan-out](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/media-quic-20261213.md) |
+| Chrome, 20% loss, ten 10-minute calls per group | Ordinary adaptive video passed 10/10 and the original FETCH-only mode passed 9/10. Median draw P99 was 359.6 and 359.3 ms, median match 96.87% and 97.21%, and longest gap 797.5 and 1054.3 ms respectively. | [Reference recovery](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/reference-recovery-20261213.md) |
+| Chrome, 20% loss, four-frame XOR (v2, paired test) | In a separate paired test, XOR passed 10/10 with 347.25 ms median draw P99 and a 943.4 ms longest gap. Median PSNR fell by 3.95 dB compared with the paired FETCH group. | [Reference recovery](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/reference-recovery-20261213.md) |
 
-The default meeting preset stays the same. Live WebTransport calls request low-latency sending and retry a camera reference once if opening its stream fails. In an SFrame-encrypted WebTransport call, choose `adaptive-repair` on both ends to adjust keyframe bitrate to the send backlog, protect the keyframe tail with parity and skip FETCH requests unlikely to help the decoder. See the [keyframe recovery comparison](./docs/benchmarks/keyframe-recovery-20261213.md).
+The default meeting preset stays the same. Live WebTransport calls request low-latency sending and retry a camera reference once if opening its stream fails. In an SFrame-encrypted WebTransport call, choose `adaptive-repair` on both ends to adjust keyframe bitrate to the send backlog, protect the keyframe tail with parity and skip FETCH requests unlikely to help the decoder. See the [keyframe recovery comparison](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/keyframe-recovery-20261213.md).
 
-Two experimental [meeting presets](./docs/meeting-guide.md) build on `adaptive-repair`. Use `adaptive-fetch` to time FETCH requests according to how many frames are waiting to decode. Choose `adaptive-sliding` to add overlapping parity windows for camera deltas. In [ten-minute comparisons](./docs/benchmarks/sliding-recovery-20261213.md), the combined build shortened the worst gap without a consistent draw P99 improvement.
+Two experimental [meeting presets](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md) build on `adaptive-repair`. Use `adaptive-fetch` to time FETCH requests according to how many frames are waiting to decode. Choose `adaptive-sliding` to add overlapping parity windows for camera deltas. In [ten-minute comparisons](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/sliding-recovery-20261213.md), the combined build shortened the worst gap without a consistent draw P99 improvement.
 
-In an encrypted WebTransport call, select `adaptive-idr` on both ends to try adaptive shard widths, up to three keyframe parity equations and delivery receipts. Set `LUNACAST_QUIC_MEDIA_POLICY=keyframe` separately on the SFU for MoonQUIC downlink retry scheduling. Both are off by default. See the [test guide](./docs/media-recovery.md) and [results](./docs/benchmarks/stream-open-20261214.md).
+In an encrypted WebTransport call, select `adaptive-idr` on both ends to try adaptive shard widths, up to three keyframe parity equations and delivery receipts. Set `LUNACAST_QUIC_MEDIA_POLICY=keyframe` separately on the SFU for MoonQUIC downlink retry scheduling. Both are off by default. See the [test guide](https://github.com/websprit/LunaCast/blob/main/docs/media-recovery.md) and [results](https://github.com/websprit/LunaCast/blob/main/docs/benchmarks/stream-open-20261214.md).
 
-See the [performance guide](./docs/performance.md) for test conditions, per-run data, limits and reproduction commands.
+See the [performance guide](https://github.com/websprit/LunaCast/blob/main/docs/performance.md) for test conditions, per-run data, limits and reproduction commands.
 
 
 ---
 
 ## Package & Directory Layout
 
-Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_package_boundaries.py`](./scripts/check_package_boundaries.py) (see [`AGENTS.md`](./AGENTS.md)):
+Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_package_boundaries.py`](https://github.com/websprit/LunaCast/blob/main/scripts/check_package_boundaries.py) (see [`AGENTS.md`](https://github.com/websprit/LunaCast/blob/main/AGENTS.md)):
 
 | Path | Responsibility | Targets |
 | --- | --- | --- |
@@ -226,29 +242,50 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 
 ---
 
+<a id="cli-video"></a>
+
 ## Native Media & AI Pipeline CLI (`lunacast-cli`)
 
+Continue in the [same terminal](#room-setup) with FFmpeg built with `libx264`. The commands generate a ten-frame H.264 sample, subscribe as Bob, then publish as Alice. Both clients use Alice’s SFrame publisher ID and the same fresh passphrase. The server receives neither the passphrase nor the signing seed.
+
 ```sh
-moon build --target native --release cmd/lunacast-cli
-CLI=./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe
+BOB_JWT="$BOB_JWT" "$CLI" probe --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT --json
+DEMO="$(mktemp -d)"
+E2EE_PASS="$(openssl rand -hex 32)"
+ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=160x90:rate=5 \
+  -frames:v 10 -c:v libx264 -threads 1 -tune zerolatency -g 10 -f h264 "$DEMO/input.h264"
 
-# 1. Probe QUIC handshake & MOQT SETUP latency
-"$CLI" probe --addr 127.0.0.1:4433 --ca-cert cert.pem --json
+BOB_JWT="$BOB_JWT" E2EE_PASS="$E2EE_PASS" "$CLI" subscribe \
+  --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT \
+  --ns room/demo/alice --track video-sframe --media-kind video --framing raw \
+  --sframe-room demo --sframe-publisher alice --sframe-passphrase-env E2EE_PASS \
+  --max-objects 10 --timeout-ms 5000 --output "$DEMO/live.h264" &
+SUB_PID=$!
+sleep 0.3
+ALICE_JWT="$ALICE_JWT" E2EE_PASS="$E2EE_PASS" "$CLI" publish \
+  --addr "$ADDR" --insecure-dev-cert --token-env ALICE_JWT \
+  --ns room/demo/alice --track video-sframe --media-kind video --framing annexb \
+  --sframe-room demo --sframe-publisher alice --sframe-passphrase-env E2EE_PASS \
+  --input "$DEMO/input.h264" --hold-ms 4000 &
+PUB_PID=$!
+wait "$SUB_PID"
+cmp "$DEMO/input.h264" "$DEMO/live.h264" && echo LIVE_OK
 
-# 2. Pipe live FFmpeg H.264 Annex-B into a MOQT Relay (with optional RFC 9605 SFrame E2EE)
-ffmpeg -re -i input.mp4 -c:v libx264 -f h264 - | \
-  E2EE_PASS="shared-secret" "$CLI" publish \
-    --addr 127.0.0.1:4433 --ca-cert cert.pem \
-    --ns room/demo/cam1 --track video-sframe \
-    --framing annexb --media-kind video \
-    --sframe-room demo --sframe-passphrase-env E2EE_PASS
+BOB_JWT="$BOB_JWT" E2EE_PASS="$E2EE_PASS" "$CLI" fetch \
+  --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT \
+  --ns room/demo/alice --track video-sframe --media-kind video --framing raw \
+  --sframe-room demo --sframe-publisher alice --sframe-passphrase-env E2EE_PASS \
+  --start-group 1 --end-group 1 --timeout-ms 3000 --output "$DEMO/cache.h264"
+cmp "$DEMO/input.h264" "$DEMO/cache.h264" && echo FETCH_OK
+wait "$PUB_PID"
+```
 
-# 3. Subscribe & pipe decrypted Annex-B directly into ffplay or recorder file
-E2EE_PASS="shared-secret" "$CLI" subscribe \
-  --addr 127.0.0.1:4433 --ca-cert cert.pem \
-  --ns room/demo/cam1 --track video-sframe \
-  --framing raw --media-kind video \
-  --sframe-room demo --sframe-passphrase-env E2EE_PASS | ffplay -f h264 -
+Look for `LIVE_OK` and `FETCH_OK`. Each compares the decrypted video byte for byte with the input. The second read uses a new connection while the publisher remains online. Play it with `ffplay -f h264 "$DEMO/live.h264"` if available. Stop the local server and clear the credentials when finished.
+
+```sh
+kill "$SERVER_PID"
+wait "$SERVER_PID"
+unset ALICE_JWT BOB_JWT E2EE_PASS VERIFY_KEY
 ```
 
 ---
@@ -275,8 +312,11 @@ moon test --target native
 moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 node scripts/test_sframe_webcrypto.mjs
 ./scripts/interop_phase2_chrome.sh
+python3 scripts/e2e_chrome_invites.py
+LUNACAST_E2E_LOOPBACK_WORKERS=4 python3 scripts/e2e_chrome_meeting.py
 ./scripts/test_cli_e2e.sh
 moon run --deny-warn scripts/test_cli_capture.mbtx
+moon run --deny-warn scripts/test_cli_capture.mbtx -- --cluster
 moon run --deny-warn scripts/check_loc_allocations.mbtx
 ./scripts/build_ffi.sh
 python3 sdk/python/tests/test_python_sdk.py -v
@@ -287,9 +327,9 @@ node --test sdk/ts/test/*.test.mjs
 QUICK=1 ./scripts/bench_netem_matrix.sh
 ```
 
-For [local Kubernetes verification](./docs/performance.md#local-k8s), run `./scripts/verify_local_k8s.sh` on OrbStack with Google Chrome installed. Set `IMQUIC_EXAMPLES_DIR` to include independent interoperability tests. The script prints the results directory and deletes its temporary namespace on exit.
+For [local Kubernetes verification](https://github.com/websprit/LunaCast/blob/main/docs/performance.md#local-k8s), run `./scripts/verify_local_k8s.sh` on OrbStack with Google Chrome installed. Set `IMQUIC_EXAMPLES_DIR` to include independent interoperability tests. The script prints the results directory and deletes its temporary namespace on exit.
 
-The [build and interoperability guide](./docs/build-and-interop.md) lists the external revisions, both interop modes, the allocation check and image overrides.
+The [build and interoperability guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) lists the external revisions, both interop modes, the allocation check and image overrides.
 
 ---
 

@@ -69,7 +69,7 @@ class AgentSession:
             separators=(",", ":"),
         )
         self._audio_pub_sid = await self.client.publish_track(
-            self.agent_ns, "audio", self.AUDIO_ALIAS
+            self.agent_ns, "audio", self.AUDIO_ALIAS, media_kind="audio"
         )
         self._events_pub_sid = await self.client.publish_track(
             self.agent_ns, "events", self.EVENTS_ALIAS, event_header=header

@@ -379,12 +379,8 @@ async fn run_publish(opts : CliOpts) -> Unit {
   if !cli.wait_established(max_steps=200) {
     raise Failure::Failure("MOQT handshake failed")
   }
-  let track_props : Array[@wire.KeyValuePair] = match opts.media_kind {
-    Audio =>
-      [IntPair(@wire.prop_max_cache_duration, 0UL), @wire.lunacast_audio_track]
-    Video | Data => []
-  }
-  guard cli.publish_track_with_props(track, 0UL, track_props) is Some(pub_sid) else {
+  guard cli.publish_track_with_props(track, 0UL, [], media_kind=opts.media_kind)
+    is Some(pub_sid) else {
     raise Failure::Failure("failed sending PUBLISH request")
   }
   for _i = 0; _i < 100 && cli.pub_ok_count() == 0; _i = _i + 1 {
@@ -441,33 +437,41 @@ async fn run_publish(opts : CliOpts) -> Unit {
   }
 
   let scratch = FixedArray::make(16_384, b'\x00')
-  if opts.input_path == "-" {
-    while true {
-      let n = @stdio.stdin.read(scratch, offset=0, max_len=16_384)
-      if n <= 0 {
-        break
-      }
-      let view = scratch.unsafe_reinterpret_as_bytes()[0:n]
-      for frame in splitter.feed(view) {
-        send_one(frame.0, frame.1)
-      }
-    }
+  let input = if opts.input_path == "-" {
+    None
   } else {
-    let in_file = @fs.open(opts.input_path, mode=ReadOnly)
-    defer in_file.close()
-    while true {
-      let n = in_file.read(scratch, offset=0, max_len=16_384)
-      if n <= 0 {
-        break
-      }
-      let view = scratch.unsafe_reinterpret_as_bytes()[0:n]
-      for frame in splitter.feed(view) {
-        send_one(frame.0, frame.1)
-      }
+    Some(@fs.open(opts.input_path, mode=ReadOnly))
+  }
+  defer (if input is Some(f) { f.close() })
+  while splitter.input_error() is None {
+    let n = match input {
+      None => @stdio.stdin.read(scratch, offset=0, max_len=16_384)
+      Some(f) => f.read(scratch, offset=0, max_len=16_384)
+    }
+    if n <= 0 {
+      break
+    }
+    let view = scratch.unsafe_reinterpret_as_bytes()[0:n]
+    for frame in splitter.feed(view) {
+      send_one(frame.0, frame.1)
     }
   }
   for frame in splitter.flush() {
     send_one(frame.0, frame.1)
+  }
+  if splitter.input_error() is Some(problem) {
+    // Preserve complete objects already accepted by the transport. Do not
+    // keep reading a corrupt pipe or advertise a clean end of publication.
+    if group_id > 0UL {
+      ignore(cli.wait_publish_drained(hold_ms=100, timeout_ms=2000))
+    }
+    ignore(
+      cli.send_publish_done(pub_sid, status_code=@wire.pub_done_malformed_track),
+    )
+    cli.pump_once(wait_ms=10)
+    raise Failure::Failure(
+      "\{problem} (\{group_id} complete frames submitted before error)",
+    )
   }
 
   let hold_ms = if opts.hold_ms > 0 { opts.hold_ms } else { 100 }
@@ -598,15 +602,23 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
       }
     }
     if finished || (opts.max_objects > 0 && rx_count >= opts.max_objects) {
+      let malformed = cli.last_publish_done_status() ==
+        Some(@wire.pub_done_malformed_track)
       if finite_file && (rx_count < opts.max_objects || interrupted) {
         let cause = match cli.close_code() {
           Some(code) => "connection closed with code \{code}"
+          None if malformed => "malformed publication"
           None if interrupted => "subscription interrupted or subgroup reset"
           None if eof => "end of publication"
           None => "idle timeout or disconnect"
         }
         raise Failure::Failure(
           "incomplete file capture: received \{rx_count} of \{opts.max_objects} objects (\{cause})",
+        )
+      }
+      if malformed {
+        raise Failure::Failure(
+          "malformed publication after \{rx_count} objects",
         )
       }
       break
@@ -748,7 +760,7 @@ async fn main {
       match res {
         Ok(_) => ()
         Err(e) => {
-          println("[lunacast-cli] error: \{e}")
+          @stdio.stderr.write("[lunacast-cli] error: \{e}\n")
           @env.exit(1)
         }
       }

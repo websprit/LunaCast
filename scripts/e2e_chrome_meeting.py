@@ -15,6 +15,8 @@ Exercises the full local & multi-machine LAN HTTPS meeting stack end-to-end:
      destroys the room, then both rejoin `standup` and rediscover each other via monotonic catalog).
   5. Live zero-downtime TLS certificate hot-reload when `--tls-cert` / `--tls-key` are renewed on disk.
 
+Set LUNACAST_E2E_LOOPBACK_WORKERS=1 or 4 for a local-only test of the
+single-worker or cross-worker setup, including the HTTPS portal.
 For an existing local cluster SFU set LUNACAST_E2E_SFU_IP to its private IPv4
 address and LUNACAST_AUTH_ED25519_SEED_HEX to the matching test signing seed.
 The loopback HTTPS portal uses port LUNACAST_E2E_WEB_PORT (default 18743),
@@ -57,14 +59,14 @@ from e2e_chrome_webtransport import (  # noqa: E402
 from meeting_dev_server import detect_lan_ipv4, generate_openssl_self_signed  # noqa: E402
 
 
-def pick_wildcard_free_ports() -> tuple[int, int, int]:
+def pick_wildcard_free_ports(host: str = "0.0.0.0") -> tuple[int, int, int]:
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     t_loop = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     t_wild = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        u.bind(("0.0.0.0", 0))
+        u.bind((host, 0))
         t_loop.bind(("127.0.0.1", 0))
-        t_wild.bind(("0.0.0.0", 0))
+        t_wild.bind((host, 0))
         return u.getsockname()[1], t_loop.getsockname()[1], t_wild.getsockname()[1]
     finally:
         u.close()
@@ -1582,6 +1584,10 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         return 1
 
     remote = os.environ.get("LUNACAST_E2E_SFU_IP", "")
+    loopback_workers = os.environ.get("LUNACAST_E2E_LOOPBACK_WORKERS", "")
+    if loopback_workers and (remote or loopback_workers not in {"1", "4"}):
+        raise ValueError("Select 1 or 4 loopback workers without a remote SFU")
+    bind_host = "127.0.0.1" if remote or loopback_workers else "0.0.0.0"
     if remote:
         if not ipaddress.IPv4Address(remote).is_private:
             raise ValueError("Use an isolated local SFU address")
@@ -1590,9 +1596,9 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         wss_port = int(os.environ.get("LUNACAST_E2E_WSS_PORT", "8443"))
         lan_ip = None
     else:
-        quic_port, admin_port, web_port = pick_wildcard_free_ports()
+        quic_port, admin_port, web_port = pick_wildcard_free_ports(bind_host)
         wss_port = 0
-        lan_ip = detect_lan_ipv4()
+        lan_ip = None if loopback_workers else detect_lan_ipv4()
     sfu_host = remote or "127.0.0.1"
     admin_url = f"http://{sfu_host}:{admin_port}"
     web_endpoints = [f"--wt-url=https://{sfu_host}:{quic_port}/moq"] if remote else [f"--quic-port={quic_port}"]
@@ -1658,9 +1664,9 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
         [
             str(lunacast_bin),
             "--role=standalone",
-            "--workers=1",
+            f"--workers={loopback_workers or 1}",
             "--high-throughput",
-            f"--listen=0.0.0.0:{quic_port}",
+            f"--listen={bind_host}:{quic_port}",
             f"--revocation-file={revocations}",
             f"--admin-http=127.0.0.1:{admin_port}",
             f"--allowed-origins={','.join(allowed_origins)}",
@@ -1683,7 +1689,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
                 sys.executable,
                 str(ROOT_DIR / "examples/meeting_dev_server.py"),
                 "--development-only",
-                "--host=127.0.0.1" if remote else "--host=0.0.0.0",
+                f"--host={bind_host}",
                 f"--port={web_port}",
                 f"--web-dir={ROOT_DIR / 'web'}",
                 f"--lunacast-bin={lunacast_bin}",

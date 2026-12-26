@@ -20,6 +20,8 @@ let max_client_tx_subgroups : Int32 = 256
 ///|
 priv struct OpenTxSubgroup {
   writer : @wire.SubgroupWriter
+  track_alias : UInt64
+  request_sid : UInt64?
 }
 
 ///|
@@ -68,7 +70,11 @@ pub fn MoqtClient::open_subgroup_stream(
   let buf = Buffer(capacity=24)
   @wire.encode_subgroup_header(buf, hdr)
   let writer = @wire.SubgroupWriter::new(hdr)
-  self.tx_subgroups[sid] = { writer, }
+  self.tx_subgroups[sid] = {
+    writer,
+    track_alias,
+    request_sid: self.publications.get(track_alias).map(p => p.request_sid),
+  }
   self.quic.write(sid, buf.to_bytes(), fin=false)
   sid
 }
@@ -166,6 +172,50 @@ pub fn MoqtClient::pending_uni_span(self : MoqtClient) -> UInt64 {
 priv struct PublicationStreams {
   request_sid : UInt64
   mut opened : UInt64
+  mut media_kind : MediaKind?
+  declared : Bool
+}
+
+///|
+/// Build properties for a published alias or an open subgroup. Untyped
+/// publications inherit their first object's kind (audio by default).
+/// Return None for a missing, stale or conflicting publication.
+pub fn MoqtClient::media_object_properties(
+  self : MoqtClient,
+  timestamp_us : UInt64,
+  is_keyframe : Bool,
+  track_alias? : UInt64,
+  subgroup_stream? : UInt64,
+  media_kind? : MediaKind,
+  audio_level? : Byte,
+) -> Bytes? {
+  let publication = match (track_alias, subgroup_stream) {
+    (Some(id), None) => self.publications.get(id)
+    (None, Some(id)) => {
+      guard self.tx_subgroups.get(id) is Some(stream) else { return None }
+      guard self.publications.get(stream.track_alias) is Some(p) &&
+        stream.request_sid == Some(p.request_sid) else {
+        return None
+      }
+      Some(p)
+    }
+    _ => None
+  }
+  guard publication is Some(p) else { return None }
+  let kind = media_kind.unwrap_or(p.media_kind.unwrap_or(Audio))
+  if p.media_kind is Some(bound) && bound != kind {
+    return None
+  }
+  let props = encode_media_properties(
+    kind,
+    timestamp_us,
+    is_keyframe,
+    audio_level,
+    kind == Audio && !p.declared,
+  )
+  guard !props.is_empty() else { return None }
+  p.media_kind = Some(kind)
+  Some(props)
 }
 
 ///|

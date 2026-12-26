@@ -100,6 +100,7 @@ jobs:
           node --check scripts/chrome_uplink.js
           ./scripts/test_cli_e2e.sh
           moon run --deny-warn scripts/test_cli_capture.mbtx
+          moon run --deny-warn scripts/test_cli_capture.mbtx -- --cluster
           moon run --deny-warn scripts/check_loc_allocations.mbtx
           ./scripts/build_ffi.sh
           python3 sdk/python/tests/test_python_sdk.py -v
@@ -107,6 +108,15 @@ jobs:
           ./examples/05_ai_voice_agent_demo.sh --smoke-check
           ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
           SOAK_SECONDS=2 ./scripts/bench_chaos_k8s.sh --skip-k8s
+
+      - name: Verify Python sdist, wheel and offline imports
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sdk-build"
+          PYTHON="$RUNNER_TEMP/sdk-build/bin/python"
+          "$PYTHON" -m pip install build
+          "$PYTHON" -m build --outdir "$RUNNER_TEMP/sdk-dist" sdk/python
+          moon run --deny-warn scripts/check_python_package.mbtx -- "$RUNNER_TEMP/sdk-dist" "$PYTHON"
 
       - name: Verify late joins across Redis route expiry and restart
         if: runner.os == 'Linux'
@@ -118,6 +128,7 @@ jobs:
         run: |
           ./scripts/interop_phase2_chrome.sh
           python3 scripts/e2e_chrome_invites.py
+          LUNACAST_E2E_LOOPBACK_WORKERS=4 python3 scripts/e2e_chrome_meeting.py
 
       - name: Run Phase 4 Relay latency, RSS, and wall-clock zero-leak soak
         env:

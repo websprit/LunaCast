@@ -103,6 +103,9 @@ fn RepairTestPeer::dispatch(
   relay : @relay.RelayEngine,
   peers : Array[RepairTestPeer],
   us~ : Int64 = 50_000L,
+  on_sibling_fetch~ : (FetchQuery, (FetchReply, Int64) -> Unit) -> Bool = (_, _) => {
+    false
+  },
 ) -> Unit {
   self.pc.dispatch_moqt_events(
     self.sess,
@@ -111,13 +114,14 @@ fn RepairTestPeer::dispatch(
     us,
     (us / 1000L).reinterpret_as_uint64(),
     _ => (),
-    _ => (),
+    (_, _) => (),
     _ => (),
     _ => (),
     _ => false,
     (_, _, _, _) => (),
     p => repair_test_find(peers, p),
     _ => None,
+    on_sibling_fetch~,
   )
   self.pc.flush_moqt(self.sess, us)
 }
@@ -142,6 +146,9 @@ fn RepairTestPeer::request(
   peers : Array[RepairTestPeer],
   req : UInt64,
   params~ : Array[@wire.MessageParam] = repair_test_params(),
+  on_sibling_fetch~ : (FetchQuery, (FetchReply, Int64) -> Unit) -> Bool = (_, _) => {
+    false
+  },
 ) -> Unit raise {
   let track = repair_test_track
   assert_true(relay.subscribe(self.pc.peer_id, 2UL, track) is Ok(..))
@@ -162,7 +169,7 @@ fn RepairTestPeer::request(
       self.pc.moqt.on_bidi_stream_data(4UL, data[:], fin)
     }
   }
-  self.dispatch(relay, peers)
+  self.dispatch(relay, peers, on_sibling_fetch~)
 }
 
 ///|

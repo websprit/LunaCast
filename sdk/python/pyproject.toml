@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "lunacast"
 version = "0.2.2"
 description = "Zero-dependency Python asyncio & ctypes SDK for LunaCast IETF MOQT draft-23, MSF, LOC-05, and SFrame/Secure-Objects AI Agents"
 requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 dependencies = []
 
 [tool.setuptools.packages.find]

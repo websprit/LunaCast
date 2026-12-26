@@ -19,15 +19,20 @@
 
 运行 `./scripts/test_cli_e2e.sh` 可自动端到端校验明文、`RFC 9605 SFrame` Annex-B 推拉 SHA-256 一致性、`fetch` 缓存拉取与 `probe --json`。
 
-```sh
-# 推送按行分隔的 JSON 事件流（AI Agent / 实时遥测）
-printf '{"role":"agent","text":"hello"}\n' | \
-  ./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe publish \
-    --addr 127.0.0.1:4433 --ca-cert cert.pem \
-    --ns ai/agent1 --track events --framing line --media-kind data
+在全新的[本机服务示例](../README.zh-CN.md#room-setup)中看到 `LUNACAST_READY` 后，在同一 Bash 终端执行以下命令。Alice 发布一条 JSON 事件，Bob 在发布者在线时分别回取事件和房间目录。结束后按主 README 的说明停止服务。
 
-# 拉取房间缓存的 MSF Catalog 快照
-./_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe fetch \
-  --addr 127.0.0.1:4433 --ca-cert cert.pem \
+```sh
+printf '{"role":"agent","text":"hello"}\n' | \
+  ALICE_JWT="$ALICE_JWT" "$CLI" publish \
+    --addr "$ADDR" --insecure-dev-cert --token-env ALICE_JWT \
+    --ns room/demo/alice --track events --framing line --media-kind data --hold-ms 4000 &
+PUB_PID=$!
+sleep 0.5
+BOB_JWT="$BOB_JWT" "$CLI" fetch \
+  --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT \
+  --ns room/demo/alice --track events --start-group 1 --end-group 1 --framing line
+BOB_JWT="$BOB_JWT" "$CLI" fetch \
+  --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT \
   --ns lunacast/v1/room/demo --track catalog --start-group 1 --end-group 1 --framing raw
+wait "$PUB_PID"
 ```

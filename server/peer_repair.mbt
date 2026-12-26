@@ -249,16 +249,26 @@ fn ActivePeerConn::repair_grant_live(
   sid : UInt64,
   track : @wire.FullTrackName,
 ) -> Bool {
-  if self.is_mesh || !self.auth.is_enabled() {
+  self.is_mesh || fetch_grant_live(self.auth, self.stream_grants, sid, track)
+}
+
+///|
+fn fetch_grant_live(
+  auth : AuthVerifier,
+  grants : Array[StreamAuthGrant],
+  sid : UInt64,
+  track : @wire.FullTrackName,
+) -> Bool {
+  if !auth.is_enabled() {
     return true
   }
-  for g in self.stream_grants {
+  for g in grants {
     guard g.stream_id == sid else { continue }
-    if list_has_expired_or_revoked_grant([g], self.auth, @async.now() / 1000L) {
+    if list_has_expired_or_revoked_grant([g], auth, @async.now() / 1000L) {
       return false
     }
     return !(g.room_scope is BroadRoom &&
-      self.auth.is_subject_revoked(
+      auth.is_subject_revoked(
         g.claims.subject,
         g.claims.generation,
         room_id=extract_room_id_from_ns(track.track_ns).unwrap_or(""),

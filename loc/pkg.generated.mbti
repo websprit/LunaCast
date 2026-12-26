@@ -76,6 +76,7 @@ pub fn LocFastMeta::has_timestamp(Self) -> Bool
 pub fn LocFastMeta::has_video_marking(Self) -> Bool
 pub fn LocFastMeta::is_discardable(Self) -> Bool
 pub fn LocFastMeta::is_independent(Self) -> Bool
+pub fn LocFastMeta::is_live_audio(Self) -> Bool
 pub fn LocFastMeta::layer_id(Self) -> Byte?
 pub fn LocFastMeta::marking_len(Self) -> Int32
 pub fn LocFastMeta::temporal_id(Self) -> Byte

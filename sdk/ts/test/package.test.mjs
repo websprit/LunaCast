@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +18,12 @@ test("a packed SDK works in an offline project outside the repository", async t 
   assert.match(file, /^lunacast-client-.*\.tgz$/);
   execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit",
     "--no-fund", "--no-save", join(cwd, file)], { cwd });
+  const installed = join(cwd, "node_modules/@lunacast/client");
+  const manifest = JSON.parse(await readFile(join(installed, "package.json"), "utf8"));
+  assert.equal(manifest.license, "Apache-2.0");
+  for (const name of ["LICENSE", "NOTICE"]) {
+    assert.deepEqual(await readFile(join(installed, name)), await readFile(join(sdk, "../..", name)));
+  }
   execFileSync(process.execPath, ["--input-type=module", "-e", `
     import assert from "node:assert/strict";
     import { readFile } from "node:fs/promises";

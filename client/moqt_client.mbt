@@ -123,6 +123,7 @@ struct MoqtClient {
   mut last_ok_largest : @wire.Location?
   mut last_track_props : Array[@wire.KeyValuePair]
   mut pub_done_count : Int32
+  mut last_pub_status : UInt64?
   mut capture : Capture?
   mut peer_control : UInt64?
   mut fetch_finished_count : Int32
@@ -268,6 +269,7 @@ pub async fn MoqtClient::connect(cfg : MoqtClientConfig) -> MoqtClient {
     last_ok_largest: None,
     last_track_props: [],
     pub_done_count: 0,
+    last_pub_status: None,
     capture: None,
     peer_control: None,
     fetch_finished_count: 0,
@@ -399,6 +401,13 @@ pub fn MoqtClient::publish_done_count(self : MoqtClient) -> Int32 {
 }
 
 ///|
+/// Status code of the last received PUBLISH_DONE, or None before any
+/// publication has ended. A single-track reader can check this at EOF.
+pub fn MoqtClient::last_publish_done_status(self : MoqtClient) -> UInt64? {
+  self.last_pub_status
+}
+
+///|
 pub fn MoqtClient::fetch_finished_count(self : MoqtClient) -> Int32 {
   self.fetch_finished_count
 }
@@ -498,13 +507,27 @@ fn MoqtClient::alloc_bidi_sid(self : MoqtClient) -> UInt64? {
 }
 
 ///|
+/// When media_kind is Audio, announce zero replay duration even for a
+/// custom track name. A declaration also constrains media_object_properties.
 pub fn MoqtClient::publish_track_with_props(
   self : MoqtClient,
   track : @wire.FullTrackName,
   track_alias : UInt64,
   track_properties : Array[@wire.KeyValuePair],
   params~ : Array[@wire.MessageParam] = [],
+  media_kind? : MediaKind,
 ) -> UInt64? {
+  let track_properties = if media_kind == Some(Audio) {
+    let props = track_properties.filter(p => {
+      p.key() != @wire.prop_max_cache_duration &&
+      p.key() != @wire.lunacast_audio_track.key()
+    })
+    props.push(IntPair(@wire.prop_max_cache_duration, 0UL))
+    props.push(@wire.lunacast_audio_track)
+    props
+  } else {
+    track_properties
+  }
   guard self.alloc_bidi_sid() is Some(bsid) else { return None }
   let req_id = self.moqt.next_request_id()
   let ok = self.moqt.send_request(
@@ -519,7 +542,12 @@ pub fn MoqtClient::publish_track_with_props(
   )
   self.flush_moqt()
   if ok {
-    self.publications[track_alias] = { request_sid: bsid, opened: 0UL, }
+    self.publications[track_alias] = {
+      request_sid: bsid,
+      opened: 0UL,
+      media_kind,
+      declared: media_kind is Some(_),
+    }
     self.watch_control(bsid, self.clock.now_us())
     Some(bsid)
   } else {
@@ -905,8 +933,9 @@ fn MoqtClient::consume_session_batch(self : MoqtClient) -> Unit {
           @wire.ControlMsg::Namespace(suffix~, ..) =>
             self.ns_announced.push(suffix)
           @wire.ControlMsg::NamespaceDone(suffix~) => self.ns_done.push(suffix)
-          @wire.ControlMsg::PublishDone(stream_count~, ..) => {
+          @wire.ControlMsg::PublishDone(stream_count~, status_code~, ..) => {
             self.pub_done_count += 1
+            self.last_pub_status = Some(status_code)
             if self.capture is Some(c) && stream_id == c.sid {
               c.expected = Some(stream_count)
             }

@@ -154,6 +154,6 @@ E2EE_PASS="cli-sframe-pass-2026" "$CLI" fetch \
   --sframe-room demo --sframe-passphrase-env E2EE_PASS --sframe-epoch 2 \
   --timeout-ms 3000 --output "$TMPD/fetch_out.h264"
 wait "$PUB_SF_PID"
-test -s "$TMPD/fetch_out.h264"
+cmp "$TMPD/annexb_in.h264" "$TMPD/fetch_out.h264"
 echo "[4/4] SFrame FETCH cached group verified + wrong passphrase strictly rejected!"
 echo "ALL_CLI_E2E_PASSED"

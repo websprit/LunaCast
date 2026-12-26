@@ -46,6 +46,9 @@ const FLAG_HAS_VIDEO_MARKING : UInt64 = 0x04UL
 const FLAG_HAS_AUDIO_LEVEL : UInt64 = 0x08UL
 
 ///|
+const FLAG_LIVE_AUDIO : UInt64 = 0x80UL
+
+///|
 /// A LOC property violates its definition (the track is malformed, draft-23 §12.1).
 #derive(Eq, Debug)
 pub(all) suberror LocError {
@@ -58,6 +61,7 @@ pub(all) suberror LocError {
 /// `packed` layout:
 /// - bits 0..3:   presence flags
 /// - bits 4..6:   frame marking length (1..4 bytes)
+/// - bit 7:       application-specific live audio hint
 /// - bits 8..15:  marking byte 0 (`S E I D B TID` per RFC 9626)
 /// - bits 16..23: marking byte 1 (`LID`)
 /// - bits 24..31: marking byte 2 (`TL0PICIDX`)
@@ -246,6 +250,13 @@ pub fn LocFastMeta::tl0_pic_idx(self : LocFastMeta) -> Byte? {
 }
 
 ///|
+/// A bridge that learns the media kind after PUBLISH carries the exact
+/// LunaCast audio property on its objects. AUDIO_LEVEL alone is not a hint.
+pub fn LocFastMeta::is_live_audio(self : LocFastMeta) -> Bool {
+  (self.packed & FLAG_LIVE_AUDIO) != 0UL
+}
+
+///|
 pub fn LocFastMeta::has_audio_level(self : LocFastMeta) -> Bool {
   (self.packed & FLAG_HAS_AUDIO_LEVEL) != 0UL
 }
@@ -381,6 +392,10 @@ fn scan_loc_properties(
       timescale = inner.timescale
       timestamp = inner.timestamp
       packed = inner.packed
+    } else if @wire.lunacast_audio_track is BytesPair(key, marker) &&
+      k == key &&
+      kv.bytes == marker[:] {
+      packed = packed | FLAG_LIVE_AUDIO
     }
   }
   { timescale, timestamp, packed, }
@@ -481,6 +496,9 @@ pub fn encode_loc_properties(
   }
   if meta.has_audio_level() {
     kvps.push(IntPair(prop_audio_level, (meta.packed >> 32) & 0xFFUL))
+  }
+  if meta.is_live_audio() {
+    kvps.push(@wire.lunacast_audio_track)
   }
   if meta.has_timestamp() {
     kvps.push(IntPair(prop_timestamp, meta.timestamp))

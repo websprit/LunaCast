@@ -203,7 +203,7 @@ async def run_smoke_check() -> None:
 
         async with AsyncMoqtClient(listen_addr, insecure_dev_cert=True) as human_cli:
             # 1. Alice publishes her microphone & eventtimeline track -> triggers auto `agent.dispatch` Webhook!
-            await human_cli.publish_track("room/standup/alice", "audio", 1)
+            await human_cli.publish_track("room/standup/alice", "audio", 1, media_kind="audio")
             await human_cli.publish_track(
                 "room/standup/alice", "events", 2, event_header='{"role":"human"}'
             )

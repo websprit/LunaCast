@@ -98,6 +98,9 @@ fn RelayEngine::dispatch_object_piece(
   now_ms : UInt64,
 ) -> Int32 {
   if obj.is_first_piece() {
+    if obj.meta.is_live_audio() {
+      self.apply_live_audio_hint(tid, hub)
+    }
     if hub.kind == Video && obj.group_id > hub.latest_video_group {
       hub.latest_video_group = obj.group_id
     }
@@ -747,6 +750,12 @@ pub fn RelayEngine::handle_fetch(
     return Error(code=@wire.req_err_unauthorized, reason="track is muted")
   }
   let has_upstream = hub.publisher_peer.is_valid() && hub.publisher_peer != peer
+  if hub.cache.mode() == Disabled && hub.kind == Audio {
+    return Error(
+      code=@wire.req_err_not_supported,
+      reason="live audio cannot be fetched",
+    )
+  }
   if hub.cache.mode() == Disabled && has_upstream {
     self.telemetry.cache_misses += 1UL
     return CacheMiss(track_id=tid, upstream_peer=hub.publisher_peer)

@@ -560,12 +560,12 @@ pub async fn WorkerRuntime::run(
             self.on_sfu_track_published(pc.peer_id, tr, now_us, ctx=Some(ctx))
             self.notify_local_publish(ctx, tr.track_ns)
           },
-          on_local_track_unpublished=tr => {
+          on_local_track_unpublished=(tr, status_code) => {
             self.on_sfu_track_unpublished(
               tr,
               (now_us / 1000L).reinterpret_as_uint64(),
             )
-            self.close_sibling_sinks_for_track(tr)
+            self.close_sibling_sinks_for_track(tr, status_code~)
             self.remove_local_ns_if_unused(
               tr.track_ns,
               ctx.pending_ns_withdraws,
@@ -576,6 +576,9 @@ pub async fn WorkerRuntime::run(
             self.remove_local_ns_if_unused(ns, ctx.pending_ns_withdraws)
           },
           on_local_sub_miss=tr => self.handle_sub_miss(ctx, tr),
+          on_sibling_fetch=(query, reply) => {
+            self.start_sibling_fetch(ctx, group, pc.peer_id, query, reply)
+          },
           on_object_ingested=(tr, fobj) => {
             self.note_first_frame_for_metrics(tr, fobj.is_first_piece(), now_us)
             self.on_sfu_media_ingested(tr, fobj, now_us)

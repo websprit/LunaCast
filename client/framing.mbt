@@ -57,6 +57,17 @@ pub fn build_loc_properties(
   is_keyframe : Bool,
   audio_level? : Byte,
 ) -> Bytes {
+  encode_media_properties(kind, timestamp_us, is_keyframe, audio_level, false)
+}
+
+///|
+fn encode_media_properties(
+  kind : MediaKind,
+  timestamp_us : UInt64,
+  is_keyframe : Bool,
+  audio_level : Byte?,
+  late_audio : Bool,
+) -> Bytes {
   let buf = Buffer(capacity=24)
   let meta_opt = match kind {
     Video => {
@@ -109,7 +120,10 @@ pub fn build_loc_properties(
       }
   }
   if meta_opt is Some(meta) {
-    ignore(Some(@loc.encode_loc_properties(buf, meta)) catch { _ => None })
+    let extra = if late_audio { [@wire.lunacast_audio_track] } else { [] }
+    @loc.encode_loc_properties(buf, meta, extra~) catch {
+      _ => return b""
+    }
   }
   buf.to_bytes()
 }
@@ -240,13 +254,42 @@ fn annexb_is_non_vcl_prefix_unit(unit : BytesView) -> Bool {
 /// following VCL slice so every keyframe MOQT Object is self-decodable on Late-Join / `FETCH`.
 struct FrameSplitter {
   mode : FramingMode
+  len32 : Len32Reader?
   mut pending : Bytes
   mut annexb_prefix : Bytes
 }
 
 ///|
 pub fn FrameSplitter::new(mode : FramingMode) -> FrameSplitter {
-  { mode, pending: b"", annexb_prefix: b"", }
+  {
+    mode,
+    len32: if mode == Len32 {
+      Some(Len32Reader::new())
+    } else {
+      None
+    },
+    pending: b"",
+    annexb_prefix: b"",
+  }
+}
+
+///|
+/// Check after each feed and after flushing at EOF. A malformed len32
+/// frame ends this input. Previously completed frames stay available.
+///
+/// ```mbt check
+/// test {
+///   let reader = @client.FrameSplitter::new(Len32)
+///   ignore(reader.feed(b"\x00"[:]))
+///   ignore(reader.flush())
+///   assert_true(reader.input_error() is Some(_))
+/// }
+/// ```
+pub fn FrameSplitter::input_error(self : FrameSplitter) -> String? {
+  match self.len32 {
+    Some(reader) => reader.error
+    None => None
+  }
 }
 
 ///|
@@ -288,6 +331,10 @@ pub fn FrameSplitter::feed(
   if chunk.length() == 0 {
     return out
   }
+  if self.len32 is Some(reader) {
+    reader.feed(chunk, out)
+    return out
+  }
   if self.mode == Raw {
     out.push((chunk.to_owned(), true))
     return out
@@ -305,30 +352,7 @@ pub fn FrameSplitter::feed(
   combined.write_bytesview(chunk)
   let data = combined.to_bytes()
   match self.mode {
-    Len32 => {
-      let mut off = 0
-      while off + 4 <= data.length() {
-        let len = ((data.unsafe_get(off).to_uint() << 24) |
-        (data.unsafe_get(off + 1).to_uint() << 16) |
-        (data.unsafe_get(off + 2).to_uint() << 8) |
-        data.unsafe_get(off + 3).to_uint()).reinterpret_as_int()
-        if len < 0 || len > max_splitter_frame_bytes {
-          // Malformed length prefix: reset buffer safely.
-          self.pending = b""
-          return out
-        }
-        if off + 4 + len > data.length() {
-          break
-        }
-        out.push((data[off + 4:off + 4 + len].to_owned(), true))
-        off += 4 + len
-      }
-      self.pending = if off < data.length() {
-        data[off:].to_owned()
-      } else {
-        b""
-      }
-    }
+    Len32 => ()
     Line => {
       let mut start = 0
       for i = 0; i < data.length(); i = i + 1 {
@@ -403,7 +427,8 @@ pub fn FrameSplitter::flush(self : FrameSplitter) -> Array[(Bytes, Bool)] {
         out.push((rem, annexb_is_keyframe_unit(rem[:])))
       }
     Line => if !tail.is_empty() { out.push((tail, true)) }
-    Len32 | Raw => ()
+    Len32 => if self.len32 is Some(reader) { reader.finish() }
+    Raw => ()
   }
   out
 }

@@ -78,46 +78,52 @@ class SubgroupStream:
         self.stream_id = stream_id
         self.group_id = group_id
         self.next_object_id = 0
+        self._object_lock = asyncio.Lock()
         self.closed = False
 
     async def write_object(
         self,
         payload: bytes,
         *,
-        media_kind: str = "audio",
+        media_kind: str | None = None,
         timestamp_us: int = 0,
         is_keyframe: bool | None = None,
         audio_level_dbov: int | None = None,
         voice_activity: bool | None = None,
         fin: bool = False,
     ) -> None:
-        if self.closed:
-            raise RuntimeError("SubgroupStream is already closed or aborted")
-        oid = self.next_object_id
-        self.next_object_id += 1
-        kf = (oid == 0) if is_keyframe is None else is_keyframe
-        req: dict[str, Any] = {
-            "op": "write_subgroup_object",
-            "stream_id": self.stream_id,
-            "group_id": self.group_id,
-            "object_id": oid,
-            "media_kind": media_kind,
-            "timestamp_us": timestamp_us,
-            "is_keyframe": kf,
-            "fin": fin,
-        }
-        if audio_level_dbov is not None:
-            req["audio_level_dbov"] = int(audio_level_dbov)
-        if voice_activity is not None:
-            req["voice_activity"] = bool(voice_activity)
-        await self._client._request(req, payload)
-        if fin:
-            self.closed = True
+        # Commit an ID only after the sidecar accepts it. A queued write must
+        # also observe a successful FIN from the preceding write.
+        async with self._object_lock:
+            if self.closed:
+                raise RuntimeError("SubgroupStream is already closed or aborted")
+            oid = self.next_object_id
+            kf = (oid == 0) if is_keyframe is None else is_keyframe
+            req: dict[str, Any] = {
+                "op": "write_subgroup_object",
+                "stream_id": self.stream_id,
+                "group_id": self.group_id,
+                "object_id": oid,
+                "timestamp_us": timestamp_us,
+                "is_keyframe": kf,
+                "fin": fin,
+            }
+            if media_kind is not None:
+                req["media_kind"] = media_kind
+            if audio_level_dbov is not None:
+                req["audio_level_dbov"] = int(audio_level_dbov)
+            if voice_activity is not None:
+                req["voice_activity"] = bool(voice_activity)
+            await self._client._request(req, payload)
+            self.next_object_id += 1
+            if fin:
+                self.closed = True
 
     async def finish(self) -> None:
-        if not self.closed:
-            self.closed = True
-            await self._client._request({"op": "finish_subgroup", "stream_id": self.stream_id})
+        async with self._object_lock:
+            if not self.closed:
+                self.closed = True
+                await self._client._request({"op": "finish_subgroup", "stream_id": self.stream_id})
 
     async def abort(self, code: int = RESET_CANCELLED) -> None:
         """Immediately emit QUIC `RESET_STREAM` (`CANCELLED = 0x0`) to stop downstream playback."""
@@ -362,17 +368,31 @@ class AsyncMoqtClient:
             self._pending_acks.pop(seq, None)
 
     async def publish_track(
-        self, ns: str, track: str, alias: int, *, event_header: str = ""
+        self,
+        ns: str,
+        track: str,
+        alias: int,
+        *,
+        event_header: str = "",
+        media_kind: str | None = None,
     ) -> int:
-        res = await self._request(
-            {
-                "op": "publish_track",
-                "ns": ns,
-                "track": track,
-                "alias": alias,
-                "event_header": event_header,
-            }
-        )
+        """Declare audio, video or data. Audio is live-only regardless of its name.
+
+        Objects inherit the declaration. Without one, the first object sets
+        the kind (default audio). Event timelines are always data.
+        """
+        if self.ready_info and self.ready_info.get("track_media_kind") is not True:
+            raise RuntimeError("Update lunacast-cli before publishing. The sidecar lacks track media_kind support.")
+        req: dict[str, Any] = {
+            "op": "publish_track",
+            "ns": ns,
+            "track": track,
+            "alias": alias,
+            "event_header": event_header,
+        }
+        if media_kind is not None:
+            req["media_kind"] = media_kind
+        res = await self._request(req)
         return int(res.get("stream_id", 0))
 
     async def unpublish_track(self, stream_id: int) -> None:
@@ -419,7 +439,7 @@ class AsyncMoqtClient:
         object_id: int,
         payload: bytes,
         *,
-        media_kind: str = "audio",
+        media_kind: str | None = None,
         timestamp_us: int = 0,
         is_keyframe: bool | None = None,
         audio_level_dbov: int | None = None,
@@ -431,10 +451,11 @@ class AsyncMoqtClient:
             "alias": alias,
             "group_id": group_id,
             "object_id": object_id,
-            "media_kind": media_kind,
             "timestamp_us": timestamp_us,
             "is_keyframe": kf,
         }
+        if media_kind is not None:
+            req["media_kind"] = media_kind
         if audio_level_dbov is not None:
             req["audio_level_dbov"] = int(audio_level_dbov)
         if voice_activity is not None:

@@ -21,6 +21,8 @@
     "./lunacast_wasm.wasm": "./runtime/lunacast_wasm.wasm"
   },
   "files": [
+    "LICENSE",
+    "NOTICE",
     "src/",
     "runtime/lunacast_client.js",
     "runtime/lunacast_wasm.js",

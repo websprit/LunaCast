@@ -673,10 +673,15 @@ fn ActivePeerConn::on_quic_session_wake(
   relay : @relay.RelayEngine,
   now_us : Int64,
   on_local_track_published~ : (@wire.FullTrackName) -> Unit = _ => (),
-  on_local_track_unpublished~ : (@wire.FullTrackName) -> Unit = _ => (),
+  on_local_track_unpublished~ : (@wire.FullTrackName, UInt64) -> Unit = (_, _) => {
+    ()
+  },
   on_local_ns_published~ : (@wire.TrackNamespace) -> Unit = _ => (),
   on_local_ns_unpublished~ : (@wire.TrackNamespace) -> Unit = _ => (),
   on_local_sub_miss~ : (@wire.FullTrackName) -> Bool = _ => false,
+  on_sibling_fetch~ : (FetchQuery, (FetchReply, Int64) -> Unit) -> Bool = (_, _) => {
+    false
+  },
   on_object_ingested~ : (@wire.FullTrackName, @relay.FastObjectRef) -> Unit = (
     _,
     _,
@@ -969,6 +974,7 @@ fn ActivePeerConn::on_quic_session_wake(
     on_local_ns_published,
     on_local_ns_unpublished,
     on_local_sub_miss,
+    on_sibling_fetch~,
     on_subgroup_finished,
     find_conn_by_peer,
     find_inflight_pull_by_track,

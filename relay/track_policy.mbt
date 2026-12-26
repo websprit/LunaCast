@@ -55,3 +55,34 @@ fn RelayEngine::configure_track_cache(
   }
   hub.kind = kind
 }
+
+///|
+/// An older agent can supply the kind only when sending its first object.
+/// Apply the restriction before inserting any bytes. Already-connected hops
+/// see the same hint on the object, while later hops get the track properties.
+fn RelayEngine::apply_live_audio_hint(
+  self : RelayEngine,
+  tid : TrackId,
+  hub : TrackHub,
+) -> Unit {
+  if hub.kind == Audio && hub.cache.mode() == Disabled {
+    return
+  }
+  let kind = if is_system_lunacast_namespace(hub.full_name.track_ns) ||
+    is_event_timeline_name(hub.full_name.name) {
+    hub.kind
+  } else {
+    Audio
+  }
+  if hub.kind == kind && hub.cache.mode() == Disabled {
+    return
+  }
+  self.configure_track_cache(tid, hub, kind, Some(Disabled), None)
+  let props = hub.track_properties.filter(p => {
+    p.key() != @wire.prop_max_cache_duration &&
+    p.key() != @wire.lunacast_audio_track.key()
+  })
+  props.push(IntPair(@wire.prop_max_cache_duration, 0UL))
+  props.push(@wire.lunacast_audio_track)
+  hub.track_properties = props
+}
