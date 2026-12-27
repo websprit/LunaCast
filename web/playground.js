@@ -191,7 +191,7 @@ function renderStats() {
   els.btnToggleE2ee.setAttribute("aria-pressed", String(e2ee.enabled));
   els.btnRotateEpoch.disabled = !e2ee.enabled;
   els.btnTamper.disabled = !e2ee.enabled;
-  els.btnReplay.disabled = !e2ee.enabled || !sandbox.lastEncryptedVideoWire;
+  els.btnReplay.disabled = !e2ee.enabled;
 
   els.e2eeSuiteCell.textContent = e2ee.cipherSuite;
   els.e2eeEpochCell.textContent = String(e2ee.epoch);

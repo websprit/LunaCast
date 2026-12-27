@@ -370,11 +370,19 @@ body {
 
 .tab-panels {
   display: grid;
+  align-items: start;
 }
 
 .tab-panels > [role="tabpanel"] {
   grid-area: 1 / 1;
   min-inline-size: 0;
+  position: relative;
+  z-index: 1;
+}
+
+.tab-panels > [role="tabpanel"][hidden] {
+  pointer-events: none;
+  z-index: 0;
 }
 
 .panel-body {

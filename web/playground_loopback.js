@@ -703,8 +703,10 @@ export class PlaygroundSandbox {
     if (this.e2eeEnabled && this.pubVideoEnc) {
       payload = await this.pubVideoEnc(plainBytes, gid, oid, isKeyframe);
       this.stats.e2eeEncrypted += 1;
-      this.lastEncryptedVideoWire = payload;
-      this.lastEncryptedVideoMeta = { groupId: gid, objectId: oid, isKeyframe };
+      if (!tamperBit && !(dropIfDelta && !isKeyframe)) {
+        this.lastEncryptedVideoWire = payload;
+        this.lastEncryptedVideoMeta = { groupId: gid, objectId: oid, isKeyframe };
+      }
     }
     const tsUs = this._nowUs();
     this.publisher.publishLocFrame({
@@ -733,8 +735,11 @@ export class PlaygroundSandbox {
   }
 
   async simulateReplayAttack() {
-    if (!this.e2eeEnabled || !this.lastEncryptedVideoWire || !this.lastEncryptedVideoMeta) {
-      throw new Error("Send at least one E2EE-encrypted video frame before simulating a replay attack");
+    if (!this.e2eeEnabled) {
+      throw new Error("Enable RFC 9605 SFrame E2EE before simulating a replay attack");
+    }
+    if (!this.lastEncryptedVideoWire || !this.lastEncryptedVideoMeta) {
+      await this.sendVideoFrame({ isKeyframe: true, label: "E2EE-Seed-Frame" });
     }
     const { groupId, objectId, isKeyframe } = this.lastEncryptedVideoMeta;
     const tsUs = this._nowUs();
