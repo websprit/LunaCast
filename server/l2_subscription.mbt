@@ -18,7 +18,7 @@ fn WorkerRuntime::subscribe_sibling(
       peer => self.find_conn_by_peer(peer),
       self.relay,
       ws_peers=self.ws_peers,
-      on_opened_pull=(pc, sid) => opened = Some((pc, sid)),
+      on_opened_pull=pull => opened = Some(pull),
       on_open_failed=() => failed = true,
     )
   })
@@ -34,7 +34,12 @@ fn WorkerRuntime::subscribe_sibling(
       }
       let pending = match opened {
         Some(owner) => Some(owner)
-        None => self.find_inflight_pull_by_track(tid)
+        None =>
+          pending_pull(
+            tid,
+            t => self.find_inflight_pull_by_track(t),
+            self.ws_peers,
+          )
       }
       let channel = @async.Queue(kind=Blocking(1))
       guard pending is Some(owner) &&
@@ -46,6 +51,7 @@ fn WorkerRuntime::subscribe_sibling(
           include_props: true,
           started_ms: now_ms,
           sibling: Some(channel),
+          retry: None,
         }) else {
         return Err(@wire.req_err_unavailable)
       }
@@ -95,10 +101,8 @@ async fn WorkerRuntime::establish_sibling_subscription(
   track : @wire.FullTrackName,
   req : UInt64,
 ) -> Result[Unit, UInt64] {
-  match self.subscribe_sibling(track, req, ctx.clock.now_us()) {
-    Ok(None) => Ok(())
-    Ok(Some(reply)) =>
-      queue_get_timeout(reply, 2700).unwrap_or(Err(@wire.req_err_timeout))
+  match self.wait_for_sibling_owner(ctx, track, req) {
+    Ok(_) => Ok(())
     Err(code) => {
       // A rendezvous worker may itself need an L3 pull. A placeholder
       // created on the way is never proof of an established publisher.

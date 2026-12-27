@@ -59,7 +59,7 @@ fn mk_sub_params(
 // ===========================================================================
 
 ///|
-test "relay subscription aggregation issues 1 upstream pull and delays pull when PAUSED=1" {
+test "relay subscription aggregation establishes the first paused request once" {
   let relay = @relay.RelayEngine::new()
   let pub_peer = relay.add_peer().unwrap()
   let track = mk_track([b"live", b"room1"], b"video")
@@ -68,7 +68,7 @@ test "relay subscription aggregation issues 1 upstream pull and delays pull when
   )
 
   let upstream_subs : Array[@relay.UpstreamAction] = []
-  // First viewer joins with PAUSED=1 -> must NOT pull upstream yet!
+  // Confirm availability even though this viewer receives no media.
   let paused_viewer = relay.add_peer().unwrap()
   guard relay.subscribe(
       paused_viewer,
@@ -80,7 +80,7 @@ test "relay subscription aggregation issues 1 upstream pull and delays pull when
     is Ok(..) else {
     fail("paused sub failed")
   }
-  assert_eq(upstream_subs.length(), 0)
+  assert_eq(upstream_subs.length(), 1)
 
   let viewers : Array[@relay.PeerId] = []
   let mut deduped_cnt = 0
@@ -98,7 +98,7 @@ test "relay subscription aggregation issues 1 upstream pull and delays pull when
     }
   }
   assert_eq(upstream_subs.length(), 1)
-  assert_eq(deduped_cnt, 99)
+  assert_eq(deduped_cnt, 100)
 
   // Unsubscribe paused viewer + 99 active viewers -> upstream still held by last viewer.
   let upstream_unsubs : Array[@relay.UpstreamAction] = []

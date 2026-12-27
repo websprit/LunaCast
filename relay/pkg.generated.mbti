@@ -249,7 +249,7 @@ pub fn RelayEngine::drain_peer(Self, PeerId, UInt64, Int32, (PacerOp) -> Unit) -
 pub fn RelayEngine::export_muted_tracks(Self) -> Array[@wire.FullTrackName]
 pub fn RelayEngine::external_peer_count(Self) -> Int32
 pub fn RelayEngine::find_track(Self, @wire.FullTrackName) -> TrackId?
-pub fn RelayEngine::for_each_cached_keyframe(Self, @wire.FullTrackName, now_ms? : UInt64, (FastObjectRef) -> Unit) -> Int32
+pub fn RelayEngine::for_each_cached_keyframe(Self, @wire.FullTrackName, now_ms? : UInt64, data_history? : Bool, (FastObjectRef) -> Unit) -> Int32
 pub fn RelayEngine::handle_fetch(Self, PeerId, UInt64, @wire.FullTrackName, @wire.LocationFilter, descending? : Bool, now_ms? : UInt64, params? : Array[@wire.MessageParam], inherit_sub_req_id? : UInt64?, @buffer.Buffer) -> FetchResult
 pub fn RelayEngine::has_active_subs(Self, @wire.FullTrackName) -> Bool
 pub fn RelayEngine::has_namespace_publisher(Self, @wire.TrackNamespace, PeerId) -> Bool
@@ -293,6 +293,7 @@ pub fn RelayEngine::stats(Self) -> RelayStats
 pub fn RelayEngine::subscribe(Self, PeerId, UInt64, @wire.FullTrackName, params? : Array[@wire.MessageParam], now_ms? : UInt64, kind_hint? : TrackKind, require_bound? : Bool, on_upstream? : (UpstreamAction) -> Unit) -> SubscribeResult
 pub fn RelayEngine::subscribe_namespace(Self, PeerId, UInt64, @wire.TrackNamespace, (NamespaceNotify) -> Unit) -> Bool
 pub fn RelayEngine::subscribe_tracks(Self, PeerId, UInt64, @wire.TrackNamespace, params? : Array[@wire.MessageParam], now_ms? : UInt64, on_downstream? : (DownstreamControl) -> Unit) -> SubscribeResult
+pub fn RelayEngine::subscribed_tracks(Self, @wire.TrackNamespace, Int32) -> Array[@wire.FullTrackName]
 pub fn RelayEngine::subscription_active_max_lid(Self, PeerId, UInt64, TrackId) -> Byte
 pub fn RelayEngine::subscription_track(Self, PeerId, UInt64) -> @wire.FullTrackName?
 pub fn RelayEngine::track_cache_bytes(Self, TrackId) -> Int64?

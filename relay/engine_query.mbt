@@ -413,15 +413,8 @@ pub fn RelayEngine::rebind_subscription_track(
   new_hub.subs.push(binding)
   sub_peer.subs[ref_idx] = { req_id, track_id: new_tid, }
 
-  // Release old upstream pull if no active unpaused subscribers remain on `old_hub`.
-  let mut old_has_active = false
-  for i = 0; i < old_hub.subs.length(); i = i + 1 {
-    if !old_hub.subs[i].paused {
-      old_has_active = true
-      break
-    }
-  }
-  if !old_has_active && old_hub.upstream_subscribed {
+  // A paused viewer still owns a reference to the old upstream request.
+  if old_hub.subs.is_empty() && old_hub.upstream_subscribed {
     old_hub.upstream_subscribed = false
     if old_hub.publisher_peer.is_valid() {
       on_upstream(
@@ -433,17 +426,15 @@ pub fn RelayEngine::rebind_subscription_track(
       )
     }
   }
-  if !binding.paused {
-    ignore(
-      self.sync_upstream_subscription(
-        new_tid,
-        new_hub,
-        peer,
-        binding.raw_filter,
-        on_upstream,
-      ),
-    )
-  }
+  ignore(
+    self.sync_upstream_subscription(
+      new_tid,
+      new_hub,
+      peer,
+      binding.raw_filter,
+      on_upstream,
+    ),
+  )
   true
 }
 

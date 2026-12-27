@@ -171,6 +171,8 @@ pub let loc_filter_relative_start : UInt64
 
 pub let lunacast_audio_track : KeyValuePair
 
+pub let lunacast_data_track : KeyValuePair
+
 pub let max_full_track_name_bytes : Int32
 
 pub let max_goaway_uri_bytes : Int32

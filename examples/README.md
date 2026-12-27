@@ -36,3 +36,27 @@ BOB_JWT="$BOB_JWT" "$CLI" fetch \
   --ns lunacast/v1/room/demo --track catalog --start-group 1 --end-group 1 --framing raw
 wait "$PUB_PID"
 ```
+
+### Capture a short data file
+
+In the same room, start Bob first and immediately publish three lines as Alice. `cmp` exits with status zero when all three arrive byte for byte. `--hold-ms` keeps the publisher connected after EOF. The replay window is bounded by cache size and lifetime. For longer transfers, wait for all subscription confirmations before writing to the publisher’s standard input.
+
+```sh
+(
+  set -eu
+  dir=$(mktemp -d)
+  trap 'rm "$dir/src" "$dir/dst" 2>/dev/null || true; rmdir "$dir"' EXIT
+  printf 'head\nbody\ntail\n' > "$dir/src"
+  BOB_JWT="$BOB_JWT" "$CLI" subscribe \
+    --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT \
+    --ns room/demo/alice --track sample --framing line --media-kind data \
+    --output "$dir/dst" --max-objects 3 --timeout-ms 5000 &
+  sub_pid=$!
+  ALICE_JWT="$ALICE_JWT" "$CLI" publish \
+    --addr "$ADDR" --insecure-dev-cert --token-env ALICE_JWT \
+    --ns room/demo/alice --track sample --framing line --media-kind data \
+    --input "$dir/src" --hold-ms 1800 --data-replay-ms 5000
+  wait "$sub_pid"
+  cmp "$dir/src" "$dir/dst"
+)
+```

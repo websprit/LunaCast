@@ -31,7 +31,10 @@
           "status": "implemented",
           "bound_tests": [
             "client/client_e2e_test.mbt::MoqtClient E2E plaintext",
-            "scripts/imquic_control.mbtx::multi"
+            "scripts/imquic_control.mbtx::multi",
+            "server/pull_lifecycle_wbtest.mbt::first object and upstream response",
+            "cmd/lunacast-cli/subscribe_order_wbtest.mbt::a short prefix cannot be satisfied",
+            "relay/initial_replay_test.mbt::finite data captures start"
           ]
         },
         {
@@ -43,7 +46,11 @@
             "scripts/imquic_control.mbtx::missing",
             "scripts/imquic_control.mbtx::multi-missing",
             "scripts/imquic_control.mbtx::recovery",
-            "scripts/imquic_control.mbtx::multi-recovery"
+            "scripts/imquic_control.mbtx::multi-recovery",
+            "server/ws_publisher_wbtest.mbt::QMUX namespace owner receives",
+            "server/pull_lifecycle_wbtest.mbt::paused request cannot be acknowledged",
+            "scripts/imquic_control.mbtx::stale-late",
+            "scripts/imquic_control.mbtx::multi-stale-late"
           ]
         },
         {
@@ -54,7 +61,11 @@
             "server/peer_rendezvous_wbtest.mbt::a matching announcement during rendezvous",
             "server/peer_rendezvous_wbtest.mbt::QMUX waits for an announced publisher",
             "scripts/imquic_control.mbtx::late",
-            "scripts/imquic_control.mbtx::multi-late"
+            "scripts/imquic_control.mbtx::multi-late",
+            "server/pull_lifecycle_wbtest.mbt::explicit rendezvous timeout",
+            "server/pull_lifecycle_wbtest.mbt::each viewer deadline",
+            "scripts/imquic_control.mbtx::wrong-first",
+            "scripts/imquic_control.mbtx::multi-wrong-first"
           ]
         },
         {
@@ -66,7 +77,28 @@
             "server/l2_subscription_wbtest.mbt::sibling refusal distinguishes exhausted upstream credit",
             "scripts/imquic_control.mbtx::owners",
             "scripts/imquic_control.mbtx::multi-owners",
-            "scripts/imquic_control.mbtx::multi-local-owners"
+            "scripts/imquic_control.mbtx::multi-local-owners",
+            "server/pull_lifecycle_wbtest.mbt::announcement arriving after first upstream",
+            "scripts/imquic_control.mbtx::additional",
+            "scripts/imquic_control.mbtx::multi-additional"
+          ]
+        },
+        {
+          "feature": "Bounded replay across workers with per-object expiry",
+          "section": "§10.3",
+          "status": "implemented",
+          "bound_tests": [
+            "relay/initial_replay_test.mbt::does not renew an expired sibling",
+            "server/l2_replay_wbtest.mbt::cached L2 objects keep their age"
+          ]
+        },
+        {
+          "feature": "GOAWAY with draft-23 framing by default",
+          "section": "§9.2",
+          "status": "implemented",
+          "bound_tests": [
+            "server/drain_compat_wbtest.mbt::legacy drain requires opt-in",
+            "server/drain_compat_wbtest.mbt::legacy GOAWAY option is off"
           ]
         },
         {

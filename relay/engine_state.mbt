@@ -153,6 +153,7 @@ pub(all) struct TrackStats {
 /// Staged replay slice cursor allowing arbitrarily large cached keyframes (e.g. 200 KiB..1 MiB)
 /// to stream into a 128 KiB-bounded `PeerPacer` across multiple drain cycles without overflow.
 priv struct StagedReplay {
+  arrival_ms : UInt64
   group_id : UInt64
   subgroup_id : UInt64
   object_id : UInt64

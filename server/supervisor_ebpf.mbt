@@ -100,7 +100,7 @@ async fn run_multiprocess_cluster_ebpf(
       )
     })
 
-    let cancel_h = @process.graceful_cancel(timeout=cfg.drain_grace_ms)
+    let cancel_h = worker_graceful_cancel(cfg.drain_grace_ms)
     let spawn_ebpf_slot = async fn(
       w : Int32,
       bind_udp : String,
@@ -125,6 +125,7 @@ async fn run_multiprocess_cluster_ebpf(
         "--cluster=\{w_cluster}",
         "--mesh-sni=\{cfg.mesh_sni}",
         "--drain-grace-ms=\{cfg.drain_grace_ms}",
+        "--imquic-legacy-goaway=\{cfg.imquic_legacy_goaway}",
       ]
       append_worker_tail_args(cfg, w, fallback_pub_addr, child_args)
       let (pipe_in, pipe_writer) = @process.write_to_process()

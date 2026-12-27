@@ -225,13 +225,13 @@ async test "delayed L2 notifications cannot restore a withdrawn namespace or rem
     group.spawn_bg(no_wait=true, () => {
       receiver.run_l2_loop_server(dst, listener, _ => ())
     })
-    assert_true(src.pending_ns_announces.try_put(gone))
-    assert_true(src.pending_ns_announces.try_put(live))
+    assert_true(src.pending_ns_announces.try_put((gone, None)))
+    assert_true(src.pending_ns_announces.try_put((live, None)))
     assert_true(src.pending_ns_withdraws.try_put(live))
     sender.drain_l2_changes(src)
     // A final message on the same authenticated stream acts as a barrier.
     sender.local_published_ns[lease_key(final_ns)] = final_ns
-    assert_true(src.pending_ns_announces.try_put(final_ns))
+    assert_true(src.pending_ns_announces.try_put((final_ns, None)))
     sender.drain_l2_changes(src)
     for _ in 0..<200 {
       if receiver.has_any_sibling_ns(final_ns) {

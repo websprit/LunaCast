@@ -4,7 +4,7 @@
 
 ## 构建并验证服务端
 
-在包含子模块的 Git 仓库根目录操作。准备好 [MoonBit 工具链](https://www.moonbitlang.com/download/)、本机 C 编译器和 `nm`。默认服务端链接 [driver/moon.pkg](../driver/moon.pkg) 中列出的五个 C 文件。纯 MoonBit 构建排除这五个文件，使用固定版本的 MoonQUIC 子模块，不修改原始源码。 0.2.5 的预编译 macOS 工具面向 arm64 和 macOS 26.0 及以上版本，采用临时签名，未公证。其他版本的 macOS 请用本机工具链从源码构建并验证兼容性。
+在包含子模块的 Git 仓库根目录操作。准备好 [MoonBit 工具链](https://www.moonbitlang.com/download/)、本机 C 编译器和 `nm`。默认服务端链接 [driver/moon.pkg](../driver/moon.pkg) 中列出的五个 C 文件。纯 MoonBit 构建排除这五个文件，使用固定版本的 MoonQUIC 子模块，不修改原始源码。 0.2.6 的预编译 macOS 工具面向 arm64 和 macOS 26.0 及以上版本，采用临时签名，未公证。其他版本的 macOS 请用本机工具链从源码构建并验证兼容性。 两种构建都保留常驻监督进程来回收和拉起异常退出的 Worker。Worker 0 负责节点目录和同机路由同步。
 
 ```sh
 git submodule update --init --recursive
@@ -13,27 +13,32 @@ moon version --all
 moon run --deny-warn scripts/check_toolchain.mbtx
 moon build --target native --release cmd/lunacast cmd/lunacast-cli
 moon run --deny-warn scripts/test_cli_capture.mbtx
+moon run --deny-warn scripts/test_cli_capture.mbtx -- --cluster
+moon run --target native --deny-warn scripts/test_cluster_process.mbtx
 moon run --deny-warn scripts/check_loc_allocations.mbtx
 moon run --deny-warn scripts/build_pure.mbtx
 moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure
 moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
+moon run --target native --deny-warn scripts/test_cluster_process.mbtx -- --bin-dir _build/pure/bin
 ```
 
 `CLI_CAPTURE_OK` 覆盖接收数量不足的文件传输和仅供实时订阅的音频轨道。文件订阅指定对象数量后，未能收齐就会返回错误。`CLI_CLUSTER_OK` 确认四个独立订阅端都收到了同一发布端发出的两帧数据。测试集群在本机回环运行，包含一个监督进程和四个 Worker。带身份认证的会话请参阅[会议指南](./meeting-guide.zh-CN.md)。
+
+`CLUSTER_PROCESSES_OK` 覆盖 1 和 4 个 Worker。用当前构建的 CLI 检查从文件直接发布、立即写入标准输入、延迟接入、等齐订阅后再发送、首组过期和逐字节比对。四 Worker 试验会短暂暂停测试集群自己的一个子进程。另用已发布的 0.2.5 客户端验证跨版本缓存有效期，向监督进程发送真实的 `SIGTERM`，逐个检查等待中的订阅端和收发中的客户端收到的 `GOAWAY`。
 
 `LOC_ALLOCATIONS_OK` 表示服务端的六个解析函数以及 FFI 中的相同路径和 `extract_loc_configs` 生成的 Native release C 代码中，除已识别的错误构造外，未发现直接调用 `moonbit_malloc` 的位置。此检查依赖编译器符号命名，找不到指定函数时会失败。检查范围不含传输层、对象存储和进程总内存。运行时测量见[性能指南](./performance.zh-CN.md)。
 
 ## 本地镜像与 Helm 配置
 
-Chart 中的镜像仓库名称是可配置的默认值，无法保证相应标签允许匿名拉取。可在本地构建镜像，也可使用节点有权访问的镜像仓库。示例沿用 Chart 的 `v0.2.5` 标签和 UID/GID 10001。Helm 命令仅在本地渲染 YAML，并开启两个可选工作负载供检查。
+Chart 中的镜像仓库名称是可配置的默认值，无法保证相应标签允许匿名拉取。可在本地构建镜像，也可使用节点有权访问的镜像仓库。示例沿用 Chart 的 `v0.2.6` 标签和 UID/GID 10001。Helm 命令仅在本地渲染 YAML，并开启两个可选工作负载供检查。
 
 ```sh
-docker build --target runtime -t local/lunacast:v0.2.5 .
-docker build --target recorder -t local/lunacast-recorder:v0.2.5 .
-docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.5 .
-docker run --rm --read-only --network none local/lunacast:v0.2.5 --version
-docker run --rm --read-only --network none local/lunacast-recorder:v0.2.5 --help
-docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.5 --help
+docker build --target runtime -t local/lunacast:v0.2.6 .
+docker build --target recorder -t local/lunacast-recorder:v0.2.6 .
+docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.6 .
+docker run --rm --read-only --network none local/lunacast:v0.2.6 --version
+docker run --rm --read-only --network none local/lunacast-recorder:v0.2.6 --help
+docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.6 --help
 helm lint deploy/helm/lunacast --strict
 helm template local deploy/helm/lunacast \
   --set image.repository=local/lunacast \
@@ -86,24 +91,34 @@ Linux 下，测试工具对外部客户端执行 `taskset -c <允许的首个 CP
 
 上游 `134ccba` 的[定时器清理](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/src/quic.c#L254-L260)存在竞态。最后一项报告成功后，还可能触发另一处竞态。[控制程序](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-interop-test.c#L389)每微秒轮询一次，可能在发布者的[就绪回调](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-interop-test.c#L492-L497)执行前移除发布者。定时器容差允许 Linux 合并这些唤醒。调度设置可降低风险，上游源码和二进制保持原样。用 `IMQUIC_SCHEDULING=native ./scripts/interop_phase5_imquic.sh --continuous` 单独记录系统默认调度下的对照结果。非 Linux 平台默认采用系统调度。
 
-从干净的递归检出执行 `--record-pair`。发布检查使用未修改的 Linux 原版控制程序，三份外部源码都必须位于固定提交且已跟踪文件没有修改。共两轮，每轮 20 个阶段。`_build/interop/<时间戳>-upstream/round-{1,2}/` 保存版本、LunaCast、CLI、三个 imquic 程序和实际加载的动态库的 SHA-256、调度方式、TAP、标准错误、退出码、媒体日志和指标。每个阶段独立记录结果，未运行的也有状态标记。非零退出、超时、TAP 缺项、子用例失败或 GLib 严重错误都会导致检查失败。各阶段均不重试。
+从干净的递归检出执行 `--record-pair`。发布检查使用未修改的 Linux 原版控制程序，三份外部源码都必须位于固定提交且已跟踪文件没有修改。共两轮，每轮 26 个阶段。`_build/interop/<时间戳>-upstream/round-{1,2}/` 保存版本、LunaCast、CLI、三个 imquic 程序和实际加载的动态库的 SHA-256、调度方式、TAP、标准错误、退出码、媒体日志和指标。每个阶段独立记录结果，未运行的也有状态标记。非零退出、超时、TAP 缺项、子用例失败或 GLib 严重错误都会导致检查失败。各阶段均不重试。
 
 每种传输还会单独连接新中继。第六项 `announce-subscribe` 要求发布者和订阅者都报告成功。第七项 `subscribe-before-announce` 要求控制程序发出订阅并收到响应。`.outcome` 文件记录响应结果和发布者是否已公告。没有可用发布者且未请求[等待发布者](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html#section-9.19.6)时，应立即返回错误。残留的发布者连接也可能导致超时。单独的 `late` 和 `multi-late` 阶段通过真实对象验证非零等待。
 
 两项恢复测试均强制终止已公告命名空间的 Raw QUIC 发布者，确认中继仍保留旧连接。单 Worker 测试先在该中继上运行 WebTransport 控制程序。两项测试随后都在原中继、原轨道上，由新 WebTransport 发布者向 Raw QUIC 订阅者发送时钟片段。检查 `prior.status`、`result.status` 和 `handoff.status`，核对强制退出、首个及后续对象的一致性和清理结果。最终只能保留旧连接，活跃轨道数必须归零。
 
-媒体收发测试先结束发布者并等待该进程退出。如果订阅者在 `PUBLISH_DONE` 后仍在运行，测试程序再结束订阅者。同时关闭两端时，上游发布者打印 `Bye!` 后仍可能执行回调。检查要求两端的最后一行均为 `Bye!`，即使对象完全一致，出现 GLib 错误也会判定失败。
+20 个交付阶段在媒体检查结束后先保存 `health-after`，再向测试中继发送 `SIGTERM`。每个仍在线的 imquic 端点都必须解析一次会话级 `GOAWAY`，正常退出且最后一行为 `Bye!`。此时仍在线的订阅端不能收到轨道结束通知或流重置。两个恢复阶段还要检查中继的清理指标，因此先关闭发布端，再结束仍在线的订阅端。无论载荷是否一致，GLib 严重错误、退出后回调和缺失证据都会导致检查失败。
 
-其他阶段核对带属性的子组、数据报和 WebTransport 两个方向。四 Worker 测试分别覆盖直接发布和命名空间公告后的拉流，同一份快照必须显示两个 Worker 收到对象、级联活跃、观察到首帧且四份缓存预算正确。CLI 用例验证缺失轨道和 6 个候选发布者。在 6 个发布者的场景中，测试程序会在公告后暂停匹配的发布者，等另外 5 个都记录到请求再恢复该进程，避免快速响应提前取消其他请求流。6 个发布者都必须记录到请求，只有匹配源可以发送数据。单独的流重置不算收到请求。详见 `owner.status` 和 `result.status`。[交付矩阵](./protocol-matrix.zh-CN.md#直播交付验证)列出各阶段名称。外部预置中继没有本地管理指标时，结果标为 `external-unverified`，不用于发布。
+[草案第 9.2 节](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html#section-9.2)的会话级 `GOAWAY` 只含新 URI 和超时。[imquic 原版解析器](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/src/moq.c#L3925-L3933)还读取旧的请求 ID。仅上述 20 个阶段显式设置 `--imquic-legacy-goaway=true`，见 `relay-options.txt` 和 `drain.status`。默认禁用。开启后仅当客户端在 SETUP 中唯一且精确地声明 `imquic 0.0.3/alpha` 时，中继在会话级通知末尾追加下一个服务端请求 ID。请求流、普通客户端和草案编解码器不变。
+
+其他阶段核对带属性的子组、数据报和 WebTransport 两个方向，逐一比对媒体对象的组号、子组号、对象号、优先级、长度、属性数量、交付方式和时钟片段。四 Worker 测试分别覆盖直接发布和命名空间公告后的拉流，同一份快照必须显示两个 Worker 收到对象、级联活跃、观察到首帧且四份缓存预算正确。CLI 用例验证缺失轨道和 6 个候选发布者。在 6 个发布者的场景中，测试程序会在公告后暂停匹配的发布者，等另外 5 个都记录到请求再恢复该进程，避免快速响应提前取消其他请求流。6 个发布者都必须记录到请求，只有匹配源可以发送数据。单独的流重置不算收到请求。详见 `owner.status` 和 `result.status`。[交付矩阵](./protocol-matrix.zh-CN.md#直播交付验证)列出各阶段名称。外部预置中继没有本地管理指标时，结果标为 `external-unverified`，不用于发布。
+
+单 Worker 与四 Worker 各增加三项。旧发布端被强制终止后，`stale-late` 先让订阅端等待 450 ms，再启动新源。`wrong-first` 先让同命名空间的其他轨道拒绝请求，再接入正确轨道。`additional` 先确认第一路已经交付，再接入第二个发布端。新源只应收到一次匹配请求，订阅端的前五个对象必须继续与原源一致。四 Worker 对应阶段带 `multi-` 前缀。 `missing` 和 `multi-missing` 各请求两次缺失轨道。等待 0 毫秒时要求错误 16。等待 700 毫秒时要求错误 2、经过时间足够且未创建输出文件，见 `expiry.status`。
 
 ### 系统默认调度对照
 
-在 Linux ARM64 上，原版控制程序即使输出了有效 TAP，仍可能记录 `GLib-CRITICAL` 或以 139 退出。使用同一份干净检出运行以下对照。单轮诊断可用 `--record`。
+原版控制程序可能在 TAP 输出完整后报告 GLib 错误，也可能中途因信号退出。在同一份干净检出中，下面三个命令依次用于原版严格检查、完整对照、只运行生命周期修补版。每条命令都执行两轮。
 
 ```sh
-moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native
+IMQUIC_SCHEDULING=native moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
+moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native-full
+moon run --deny-warn scripts/imquic_control.mbtx -- --lifecycle-pair
 ```
 
 对照测试临时构建一份应用了[生命周期补丁](./interop/imquic-134ccba-endpoint-lifecycle.patch)的控制程序，源码 Git 对象为 `f9d44d6ef9408fb1d9767cd0deb6622ee0c74464`。首个端点在事件循环中启动，读取结果前先解除回调，关闭连接后再在事件循环中释放客户端。共享库、用例顺序、期限、断言、媒体客户端和中继二进制均保持不变，原始目录也保持干净。
 
-CI 将两种控制程序各自的两轮默认调度记录保存在 `_build/interop-native/`，单独上传为 `imquic-native-<提交号>`。每轮先对共享中继连续执行 Raw QUIC 和 WebTransport，再分别对新中继执行。原版控制程序在默认调度下的失败会保留原始退出码并发出警告。修补版失败、证据缺失或中继异常退出都会导致对照检查失败。发布归档只采用原版 `--record-pair` 的两轮结果。
+Linux ARM64 保持系统默认调度，对两种控制程序各执行完整的两轮。每轮 26 个阶段、19 个控制进程、49 个顶层 TAP 用例。Linux x86-64 的 `--compare-native` 每轮只执行共享中继和两个独立中继的控制阶段，共 3 个阶段、4 个进程、28 项。各轮记录分别保存在 `_build/interop-native/`，`summary.txt` 中的 `passed` 表示实际结果，`reviewed` 表示证据符合对照要求。原版失败不会改写为通过。
+
+原版控制程序在对照中失败时，仅接受特定的 `g_source_destroy` 引用计数断言或已定位的离线故障栈。定时器异常前的 TAP 必须是预期成功序列的完整前缀，退出回调异常则要求包含末项且全部用例通过。每个阶段结束或主动排空前须验证中继健康。媒体错误、其他异常、证据缺失和修补版失败都会阻断对照。[独立复现方法](./interop/imquic-lifecycle.zh-CN.md)列出了栈帧与适用边界。
+
+发布包中的 `*-upstream/` 与 `arm64-batch/` 分别存放 x86-64 和 ARM64 原版批处理调度记录。两种架构都要求严格通过两轮。`x86_64-native/` 与 `arm64-native/` 分别保存默认调度的对照，解压后先看对应的 `summary.txt`。 两份批处理记录各自的 `process.log` 使用相同中继及 CLI 二进制，列出 20 个独立进程测试的结果。

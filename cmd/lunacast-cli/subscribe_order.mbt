@@ -1,12 +1,13 @@
 ///|
 priv struct SubscriptionOrder {
+  sequence : Bool
   pending : Array[@client.ReceivedObject]
   mut last_emitted : (UInt64, UInt64)?
 }
 
 ///|
-fn SubscriptionOrder::new() -> SubscriptionOrder {
-  { pending: [], last_emitted: None, }
+fn SubscriptionOrder::new(sequence~ : Bool = false) -> SubscriptionOrder {
+  { sequence, pending: [], last_emitted: None, }
 }
 
 ///|
@@ -33,6 +34,9 @@ fn SubscriptionOrder::take(
   }
   if batch.is_empty() {
     return batch
+  }
+  if self.sequence {
+    return self.take_sequence(batch, limit, finished)
   }
   if self.last_emitted is Some(last) &&
     (batch[0].group_id, batch[0].object_id) < last {
@@ -63,6 +67,82 @@ fn SubscriptionOrder::take(
   }
   if batch.last() is Some(obj) {
     self.last_emitted = Some((obj.group_id, obj.object_id))
+  }
+  batch
+}
+
+///|
+/// This private property describes the CLI's line, raw and len32 Data layout.
+/// External publishers may number groups arbitrarily. Only opt-in tracks
+/// can distinguish a missing prefix from a valid late join by numbering.
+let cli_data_sequence : @wire.KeyValuePair = BytesPair(
+  0x3C03UL, b"lunacast/groups/1",
+)
+
+///|
+fn CliOpts::publication_props(self : CliOpts) -> Array[@wire.KeyValuePair] {
+  if self.media_kind != @client.Data {
+    return []
+  }
+  let props : Array[@wire.KeyValuePair] = [
+    IntPair(@wire.prop_max_cache_duration, self.data_replay_ms),
+    @wire.lunacast_data_track,
+  ]
+  if self.framing != @client.AnnexB {
+    props.push(cli_data_sequence)
+  }
+  props
+}
+
+///|
+/// Emit only the contiguous prefix. The remaining budget is independent
+/// of the requested file size and cannot be defeated by an oversized frame.
+fn SubscriptionOrder::take_sequence(
+  self : SubscriptionOrder,
+  batch : Array[@client.ReceivedObject],
+  limit : Int32,
+  finished : Bool,
+) -> Array[@client.ReceivedObject] raise {
+  let mut next = match self.last_emitted {
+    None => 1UL
+    Some((group, _)) => group + 1UL
+  }
+  let mut end = 0
+  while end < batch.length() && end < limit {
+    let obj = batch[end]
+    if obj.group_id < next || obj.object_id != 0UL || obj.subgroup_id != 0UL {
+      raise Failure::Failure(
+        "incomplete file capture: invalid data sequence at group \{next}",
+      )
+    }
+    if obj.group_id != next {
+      break
+    }
+    end += 1
+    next += 1UL
+  }
+  if end < limit && end < batch.length() {
+    let mut free = 8 * 1024 * 1024
+    let mut overflow = batch.length() - end > 32
+    for obj in batch[end:] {
+      if overflow ||
+        obj.payload.length() > free ||
+        obj.properties.length() > free - obj.payload.length() {
+        overflow = true
+        break
+      }
+      free -= obj.payload.length() + obj.properties.length()
+    }
+    if finished || overflow {
+      raise Failure::Failure(
+        "incomplete file capture: missing data group \{next}",
+      )
+    }
+    self.pending.append(batch[end:])
+  }
+  batch.truncate(end)
+  if end > 0 {
+    self.last_emitted = Some((next - 1UL, 0UL))
   }
   batch
 }

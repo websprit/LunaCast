@@ -98,7 +98,7 @@ async fn handle_ws_qmux_session_core(
     transport=WebTransport,
     max_data_streams=256,
     max_request_streams=64,
-    implementation=b"lunacast-ws-qmux/0.2.5",
+    implementation=b"lunacast-ws-qmux/0.2.6",
   )
   let ctrl_sid = 3UL
   let mut next_srv_uni = 7UL
@@ -118,6 +118,11 @@ async fn handle_ws_qmux_session_core(
   let ws_pub_prefixes : Array[@wire.TrackNamespace] = []
 
   let wp : ActiveWsPeer = {
+    moqt,
+    auth: rt.auth,
+    upstream_pulls: [],
+    additional_tracks: Set([]),
+    next_srv_bidi: 1UL,
     peer_id,
     stream_grants,
     max_bitrate_bps: 0L,
@@ -161,53 +166,17 @@ async fn handle_ws_qmux_session_core(
         _ => ()
       }
     },
-    ns_fn: note => {
-      match note {
-        @relay.Announced(request_id~, suffix~, ..) =>
-          for entry in req_streams {
-            if entry.1 is SubNamespace(rid, _) && rid == request_id {
-              ignore(
-                moqt.send_namespace_msg(
-                  entry.0,
-                  @wire.ControlMsg::Namespace(suffix~, params=[]),
-                ),
-              )
-              break
-            }
-          }
-        @relay.Done(request_id~, suffix~, ..) =>
-          for entry in req_streams {
-            if entry.1 is SubNamespace(rid, _) && rid == request_id {
-              ignore(
-                moqt.send_namespace_msg(
-                  entry.0,
-                  @wire.ControlMsg::NamespaceDone(suffix~),
-                ),
-              )
-              break
-            }
-          }
-      }
-    },
+    ns_fn: note => ignore(send_local_namespace_event(moqt, req_streams, note)),
     ext_ns_fn: (ns, is_announce) => {
-      for entry in req_streams {
-        if entry.1 is SubNamespace(_, sub_prefix) &&
-          extract_ns_suffix(sub_prefix, ns) is Some(sfx) {
-          let msg = if is_announce {
-            @wire.ControlMsg::Namespace(suffix=sfx, params=[])
-          } else {
-            @wire.ControlMsg::NamespaceDone(suffix=sfx)
-          }
-          ignore(moqt.send_namespace_msg(entry.0, msg))
-        }
-      }
+      ignore(send_external_namespace_event(moqt, req_streams, ns, is_announce))
     },
     send_track_update_fn: fn(target_track, params) {
       if closed || kick_close_code is Some(_) {
         return false
       }
       for entry in req_streams {
-        if entry.1 is PubTrack(tr, _) && tr == target_track {
+        if entry.1 is (PubTrack(tr, _) | UpstreamSub(_, tr, _)) &&
+          tr == target_track {
           guard moqt.send_request_update(entry.0, params) is Some(_) else {
             return false
           }
@@ -237,6 +206,15 @@ async fn handle_ws_qmux_session_core(
     rt.admission.release(peer_id)
     let end_us = clock.now_us()
     let end_ms = (end_us / 1000L).reinterpret_as_uint64()
+    while !wp.upstream_pulls.is_empty() {
+      wp.fail_pull(
+        rt,
+        wp.upstream_pulls.remove(0),
+        end_us,
+        @wire.req_err_unavailable,
+        b"publisher disconnected",
+      )
+    }
     for sact in wp.switcher.clear(rt.dynacast, end_ms) {
       if sact is @sfu.Dynacast(dact) {
         rt.dispatch_dynacast_action(dact, end_us)
@@ -707,6 +685,7 @@ async fn handle_ws_qmux_session_core(
         }
       }
       moqt.on_timer(now_ms)
+      wp.tick_pulls(rt, now_us)
       if !pending_rv.is_empty() {
         let mut rvi = 0
         let mut rv_changed = false
@@ -743,12 +722,7 @@ async fn handle_ws_qmux_session_core(
             rv_changed = true
           } else if now_ms >= item.deadline_ms {
             ignore(pending_rv.remove(rvi))
-            let err_c = if item.is_cascade_wait {
-              @wire.req_err_does_not_exist
-            } else {
-              @wire.req_err_timeout
-            }
-            ignore(moqt.respond_error(item.stream_id, err_c))
+            ignore(moqt.respond_error(item.stream_id, item.timeout_code()))
             rv_changed = true
           } else {
             rvi += 1

@@ -17,6 +17,80 @@ fn capture_object(
 }
 
 ///|
+test "a zero publisher wait does not disable the receive timeout" {
+  let args = ["--addr=127.0.0.1:4433", "--timeout-ms=4500"]
+  assert_true(parse_cli_opts(args[:]) is Ok({ rendezvous_ms: None, .. }))
+  assert_true(
+    parse_cli_opts((args + ["--rendezvous-ms=0"])[:])
+    is Ok({ rendezvous_ms: Some(0UL), timeout_ms: 4500, .. }),
+  )
+  assert_true(
+    parse_cli_opts((args + ["--rendezvous-ms=30000"])[:])
+    is Ok({ rendezvous_ms: Some(30000UL), .. }),
+  )
+  assert_true(parse_cli_opts((args + ["--rendezvous-ms=30001"])[:]) is Err(_))
+}
+
+///|
+test "a short prefix cannot be satisfied by later numbered CLI data" {
+  let order = SubscriptionOrder::new(sequence=true)
+  let first = capture_object(1UL)
+  let second = capture_object(2UL)
+  let third = capture_object(3UL)
+  assert_true(order.take([third, second], remaining=Some(2)).is_empty())
+  assert_eq(order.take([first], remaining=Some(2)), [first, second])
+  let gap = SubscriptionOrder::new(sequence=true)
+  assert_eq(gap.take([first, third], remaining=Some(2)), [first])
+  let failed = try {
+    ignore(gap.take([], remaining=Some(1), finished=true))
+    false
+  } catch {
+    e => e.to_string().contains("missing data group 2")
+  }
+  assert_true(failed)
+  let duplicate = SubscriptionOrder::new(sequence=true)
+  let rejected = try {
+    ignore(duplicate.take([first, first], remaining=Some(2)))
+    false
+  } catch {
+    _ => true
+  }
+  assert_true(rejected)
+}
+
+///|
+test "only CLI data with one object per group declares a contiguous sequence" {
+  guard parse_cli_opts(["--addr=localhost:4433", "--framing=line"][:])
+    is Ok(opts) else {
+    fail("CLI options")
+  }
+  assert_true(opts.publication_props().contains(cli_data_sequence))
+  assert_true(opts.publication_props().contains(@wire.lunacast_data_track))
+  assert_true(
+    opts
+    .publication_props()
+    .contains(IntPair(@wire.prop_max_cache_duration, 5000UL)),
+  )
+  opts.framing = @client.AnnexB
+  assert_false(opts.publication_props().contains(cli_data_sequence))
+  opts.media_kind = @client.Video
+  assert_true(opts.publication_props().is_empty())
+  guard parse_cli_opts(["--addr=localhost:4433", "--data-replay-ms=0"][:])
+    is Ok(none) else {
+    fail("no-cache")
+  }
+  assert_true(
+    none
+    .publication_props()
+    .contains(IntPair(@wire.prop_max_cache_duration, 0UL)),
+  )
+  assert_true(
+    parse_cli_opts(["--addr=localhost:4433", "--data-replay-ms=60001"][:])
+    is Err(_),
+  )
+}
+
+///|
 test "finite file capture orders a fragmented middle frame across receive batches" {
   let order = SubscriptionOrder::new()
   let first = capture_object(1UL, payload=Bytes::make(15, b'A'))
@@ -111,7 +185,7 @@ test "an exhausted file limit never falls back to open-ended output" {
 
 ///|
 test "oversized capture flags cannot silently disable limits" {
-  for key in ["max-objects", "hold-ms", "timeout-ms"] {
+  for key in ["max-objects", "hold-ms", "timeout-ms", "rendezvous-ms"] {
     let args = ["--addr=127.0.0.1:4433", "--\{key}=4294967296"]
     assert_true(parse_cli_opts(args[:]) is Err(_))
   }

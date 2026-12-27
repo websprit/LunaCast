@@ -4,7 +4,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a [MoonBit](https://www.moonbitlang.com/) relay and selective forwarding unit (SFU) for Media over QUIC. Its Sans-I/O core runs on Native and Wasm-GC. The server routes named audio, video and data tracks for conferencing, live streaming and real-time applications.
 
-> **LunaCast `v0.2.5`** · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast `v0.2.6`** · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
 >
 > Install the [Mooncakes module](https://mooncakes.io/docs/websprit/lunacast) for library use. Linux x86-64 and macOS arm64 release archives contain the default tools in `bin/`, the portable server and CLI in `pure/`, and browser files in `web/`. The prebuilt Apple silicon tools require macOS 26.0 or later. See the [source build guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) for other systems with a native C toolchain. Download the complete set of assets to one directory and run `shasum -a 256 -c SHA256SUMS.txt` to verify them.
 
@@ -90,9 +90,13 @@ The portable build needs `nm` and writes to `_build/pure/bin/` without changing 
 
 Run [`./scripts/test_cli_e2e.sh`](https://github.com/websprit/LunaCast/blob/main/scripts/test_cli_e2e.sh) from the repository root with Bash, Python 3 and `shasum` available. The script starts a local relay, sends three objects on the `data` track in the `cli/plain/test` namespace and compares the subscriber’s output with the original input using SHA-256. It also checks encrypted delivery and cached retrieval. A successful run ends with `ALL_CLI_E2E_PASSED`.
 
-To capture a fixed number of objects, run `lunacast-cli subscribe --output <path> --max-objects <N>` with a positive count. The CLI reorders up to 32 objects or 8 MiB of payloads and properties across QUIC streams. After `PUBLISH_DONE`, it waits for outstanding streams within the idle timeout. With `--timeout-ms 0`, live reception has no idle timeout. The initial subscription and the wait for late streams still have five-second limits.
+To capture a fixed number of objects, run `lunacast-cli subscribe --output <path> --max-objects <N>` with a positive count. This requests an ascending range from the beginning. The CLI reorders up to 32 objects or 8 MiB of payloads and properties across QUIC streams. After `PUBLISH_DONE`, it waits for outstanding streams within the idle timeout. With `--timeout-ms 0`, live reception has no idle timeout. The initial subscription and the wait for late streams still have five-second limits. Use `--rendezvous-ms` to set the publisher wait independently from 0 to 30000 ms. Zero retains a network response timeout and requests an immediate answer for a missing track (error 16). A positive wait that expires returns error 2. The default follows the initial subscription timeout.
 
 A short capture, an interrupted subscription, a subgroup reset or an object that precedes already written data causes a nonzero exit. The partial file remains available. Standard output and open-ended subscriptions still emit each receive batch immediately.
+
+For a short data file, start subscribers first and publish with `--media-kind data --input <path>`. The publisher advertises a 5 s replay window by default. Set `--data-replay-ms 0` to disable caching. A finite capture of CLI data with line, raw or len32 framing must start at group 1, object 0 and be contiguous. A later group cannot silently replace the first one.
+
+Replay is bounded by time, the shared cache budget, the track limit (1 MiB by default) and the cross-worker snapshot (256 chunks). For a longer transfer, keep `publish --input -` open, wait for every subscriber to create a distinct, previously absent output file, then write the first byte. Use an explicit readiness message across hosts and a deadline. Check the exit codes and compare the files.
 
 For `publish --framing len32`, each big-endian length precedes a payload of at most 16 MiB. A truncated header or payload, or a length above the limit, ends the publication with a nonzero exit and a byte offset on stderr. Complete frames may already have reached subscribers.
 
@@ -170,7 +174,7 @@ Wait for `LUNACAST_READY` before continuing. The server generates a development 
 
 ## Architecture Overview
 
-See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.5` engineering blueprint.
+See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.6` engineering blueprint.
 
 ![LunaCast v0.2 Panoramic Architecture](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
@@ -234,7 +238,7 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 - [x] **Phase 0 — Bootstrap**: Repository setup, architectural boundaries, and bilingual blueprints.
 - [x] **Phase 1 — Transport benchmarks** cover packet protection and the `moonquic` + `moontls` stack in `bench/phase1_probe`.
 - [x] **Phase 2 — WebTransport over HTTP/3** includes `webtransport_h3`, `driver`, `cid`, `bench/wt_echo`, UDP benchmarks and headless Chrome tests.
-- [x] **Phase 3 — Sans-I/O MOQT core** implements `moqt/{wire,session}` (draft-23), `loc` (draft-05) and `msf` (draft-02) with 100k fuzz cases. CI runs seven original `meetecho/imquic` cases per transport (Raw QUIC and WebTransport), both individually and continuously, and verifies object contents on direct publication, on-demand pulls and recovery. Each release round covers 20 stages. Linux tests use single-CPU batch scheduling for external clients and 50 ms of timer slack for the control program. CI also records default scheduling separately, comparing the original controller with a lifecycle fix. The original can still encounter GLib errors or exit 139 under default scheduling. See the [reproduction guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) and [two recorded rounds](https://github.com/websprit/LunaCast/releases/download/0.2.5/lunacast-0.2.5-imquic.zip).
+- [x] **Phase 3 — Sans-I/O MOQT core** implements `moqt/{wire,session}` (draft-23), `loc` (draft-05) and `msf` (draft-02) with 100k fuzz cases. CI runs seven original `meetecho/imquic` cases per transport (Raw QUIC and WebTransport), both individually and continuously, and verifies object contents on direct publication, on-demand pulls and recovery. The two release rounds each have 26 stages on Linux x86-64 and ARM64. External programs use single-CPU batch scheduling and the control program uses 50 ms timer slack. ARM64 also runs two full rounds per controller under default scheduling. The original can still encounter GLib errors or signals. The lifecycle fix and the original have separate verdicts. See the [reproduction guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) and [two recorded rounds](https://github.com/websprit/LunaCast/releases/download/0.2.6/lunacast-0.2.6-imquic.zip).
 - [x] **Phase 4 — MoQ Relay Engine**: Implemented zero-copy `RelayEngine`, a per-worker 64 MiB default LRU `TrackCache` / `FETCH`, and two-level `PeerPacer` shedding (`bench/phase4_relay_bench`).
 - [x] **Phase 5 — Multi-Process Cluster & Cascading**: Implemented `cluster` (`etcd`/`redis`/`gossip`/`standalone`), L2 32B Loopback TCP + L3 Raw QUIC mTLS cascade, `SIGKILL` survival, and `GOAWAY` drain (`bench/lunacast_bench`, `bpf/`).
 - [x] **Phase 6 — SFU Layer, Browser Wasm-GC SDK & Deploy Manifests**: Implemented `sfu/`, `wasm_sdk/` (`web/lunacast_wasm.wasm`), `web/` WebTransport + WS `QMUX-v1` + WebCodecs stage, HS256/EdDSA/JWK JWT auth, Room Admin APIs + SSRF-safe HMAC Webhooks, and K8s/systemd manifests.

@@ -2,14 +2,34 @@
 /// The first successful authenticated ACK owns the stream. Until then
 /// errors are per-candidate, never a negative answer for the entire node.
 priv struct SiblingCandidates {
-  mut selected : (@socket.Tcp, Bytes)?
+  mut selected : (@socket.Tcp, Array[@wire.KeyValuePair])?
   mut error : UInt64
   mut local_ready : Bool
+  mut authoritative : Bool
 }
 
 ///|
 fn SiblingCandidates::reject(self : SiblingCandidates, code : UInt64) -> Unit {
   self.error = aggregate_pull_error(self.error, code)
+}
+
+///|
+/// Treat a malformed grant as a failure of this candidate. Falling back to
+/// an empty property list would silently reset MAX_CACHE_DURATION.
+fn decode_sibling_properties(raw : Bytes) -> Array[@wire.KeyValuePair]? {
+  let props = @wire.decode_kvps(raw[:], @wire.err_malformed_message) catch {
+    _ => return None
+  }
+  let mut seen_limit = false
+  for prop in props {
+    if prop.key() == @wire.prop_max_cache_duration {
+      if seen_limit {
+        return None
+      }
+      seen_limit = true
+    }
+  }
+  Some(props)
 }
 
 ///|
@@ -48,6 +68,9 @@ async fn WorkerRuntime::probe_sibling_track(
       return false
     }
     if ack.flags != b'\x01' {
+      if ack.group_id == @wire.req_err_does_not_exist {
+        candidates.authoritative = true
+      }
       candidates.reject(
         if ack.flags == b'\x00' && ack.group_id == 0UL {
           @wire.req_err_does_not_exist
@@ -60,7 +83,11 @@ async fn WorkerRuntime::probe_sibling_track(
     if candidates.local_ready || candidates.selected is Some(_) {
       return false
     }
-    candidates.selected = Some((tcp, props))
+    guard decode_sibling_properties(props) is Some(properties) else {
+      candidates.reject(@wire.req_err_internal_error)
+      return false
+    }
+    candidates.selected = Some((tcp, properties))
     retained = true
     true
   }) catch {
@@ -82,11 +109,16 @@ async fn WorkerRuntime::probe_sibling_track(
 fn sibling_request_frame(
   track : @wire.FullTrackName,
   slot_id : UInt32,
+  history : Bool,
 ) -> Bytes raise {
   let req_body = @cascade.encode_track_name_body(track)
   let req_hdr : @cascade.LoopHeader = {
     op: @cascade.loop_op_sub_track,
-    flags: b'\x00',
+    flags: if history {
+      loop_flag_data_history
+    } else {
+      b'\x00'
+    },
     track_slot: slot_id,
     group_id: 0UL,
     subgroup_id: 0U,
@@ -110,43 +142,71 @@ async fn WorkerRuntime::select_sibling_source(
   owner_slot : Byte,
   slot_id : UInt32,
   track : @wire.FullTrackName,
-  local_req : UInt64?,
+  local_req : UInt64,
 ) -> Unit {
   let owners = self.sibling_fetch_owners(track)
   // The HRW worker for an L3 route need not hold a namespace announcement.
   if !owners.contains(owner_slot) {
     owners.push(owner_slot)
   }
-  guard (Some(sibling_request_frame(track, slot_id)) catch { _ => None })
+  guard (Some(
+      sibling_request_frame(track, slot_id, self.needs_initial_range(track)),
+    ) catch {
+      _ => None
+    })
     is Some(request) else {
     candidates.reject(@wire.req_err_internal_error)
     return
   }
+  let key = @relay.encode_track_key(track)
+  let changed : @async.Queue[Unit] = @async.Queue(kind=Blocking(1))
+  self.selecting_sources[key] = (track, changed)
+  defer self.selecting_sources.remove(key)
   @async.with_task_group(group => {
-    for slot in owners {
-      group.spawn_bg(() => {
-        if self.probe_sibling_track(candidates, slot, slot_id, request) {
-          group.return_immediately(())
+    let queried : Set[Byte] = Set([])
+    let launch = fn(slots : Array[Byte]) {
+      for slot in slots {
+        if queried.contains(slot) {
+          continue
         }
-      })
-    }
-    if local_req is Some(req) {
-      group.spawn_bg(() => {
-        let outcome = match
-          self.subscribe_sibling(track, req, ctx.clock.now_us()) {
-          Ok(None) => Ok(())
-          Ok(Some(q)) =>
-            queue_get_timeout(q, 2700).unwrap_or(Err(@wire.req_err_timeout))
-          Err(code) => Err(code)
-        }
-        match outcome {
-          Ok(_) => {
-            candidates.local_ready = true
+        queried.insert(slot)
+        group.spawn_bg(() => {
+          if self.probe_sibling_track(candidates, slot, slot_id, request) {
             group.return_immediately(())
           }
-          Err(code) => candidates.reject(code)
-        }
-      })
+        })
+      }
+      let here = self.cfg.worker_slot
+      if !queried.contains(here) &&
+        self.relay.has_namespace_publisher(track.track_ns, self.loop_sub_peer) {
+        queried.insert(here)
+        group.spawn_bg(() => {
+          match self.wait_for_sibling_owner(ctx, track, local_req) {
+            Ok(_) => {
+              candidates.local_ready = true
+              group.return_immediately(())
+            }
+            Err(code) => {
+              if code == @wire.req_err_does_not_exist {
+                candidates.authoritative = true
+              }
+              candidates.reject(code)
+            }
+          }
+        })
+      }
     }
+    launch(owners)
+    // A silent old owner must not hide a later announcement on another
+    // worker. The listener is cancelled when all probes have completed.
+    group.spawn_bg(no_wait=true, () => {
+      while !self.stop_flag {
+        changed.get()
+        if self.relay.is_publisher_bound(track) {
+          group.return_immediately(())
+        }
+        launch(self.sibling_fetch_owners(track))
+      }
+    })
   })
 }

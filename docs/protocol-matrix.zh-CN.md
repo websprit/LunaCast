@@ -21,7 +21,10 @@
 | 路径 | 阶段 | 通过条件 |
 | --- | --- | --- |
 | 直接 PUBLISH | `multi` | 直接发布的对象跨 Worker 送达，载荷和顺序符合预期。 |
-| 命名空间公告 | `missing`、`multi-missing`、`recovery`、`multi-recovery` | 轨道不存在时返回错误码 16 且不输出字节。原发布者被强制终止后，在同一中继上由新发布者交付首个及后续对象。 |
+| 命名空间公告 | `missing`、`multi-missing`、`recovery`、`multi-recovery` | 缺轨且不等待时返回 16，显式等待到期返回 2，均不输出字节。原发布者被强制终止后，在同一中继上由新发布者交付首个及后续对象。 |
 | 等待中的订阅 | `late`、`multi-late` | CLI 在公告前已连接，并在非零等待期限内收到前两个片段。 |
 | 多发布者 | `owners`、`multi-owners`、`multi-local-owners` | 6 个发布者公告相同命名空间，仅匹配源发送数据。单元测试另行区分流额度耗尽与轨道不存在。 |
 | 跨 Worker 拉流 | `multi-announce`、`multi-wt-pub`、`multi-wt-sub` | 两个 Worker 都观察到对象。区分上游确认与首帧到达，核对字节和顺序，并覆盖 WebTransport 发布与订阅两个方向。 |
+| 等待和交接 | `stale-late`、`wrong-first` 及对应的 `multi-` 阶段 | 旧源强退或同命名空间中只有其他轨道时，等待正确的新源并核对前两个对象。 |
+| 持续交付 | `additional`、`multi-additional` | 第二名公告者收到一次匹配请求，原源的前五个对象连续交付。 |
+| 跨 Worker 文件 | `scripts/test_cluster_process.mbtx` | 直接文件、立即写入、延迟接入和确认后再发送逐字节核对，另测首组过期、缓存期限和进程信号。 |

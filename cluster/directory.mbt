@@ -593,40 +593,26 @@ pub fn ClusterStateStore::lookup_sub_namespaces(
   now_ms : UInt64,
 ) -> Array[@wire.TrackNamespace] {
   let out : Array[@wire.TrackNamespace] = []
-  for i = 0; i < self.routes.length(); i = i + 1 {
-    let rt = self.routes[i]
-    if rt.origin_node == exclude_node {
+  let unusable : Set[UInt16] = Set([])
+  for node in self.nodes {
+    if node.status == Dead ||
+      (node.lease_until_ms > 0UL && node.lease_until_ms <= now_ms) {
+      unusable.insert(node.node_id)
+    }
+  }
+  // A snapshot may include many origins for one prefix. Retain insertion
+  // order and full tuple equality without rescanning the result per route.
+  let seen : Set[Array[Bytes]] = Set([])
+  for rt in self.routes {
+    if rt.origin_node == exclude_node ||
+      (rt.lease_until_ms > 0UL && rt.lease_until_ms <= now_ms) ||
+      unusable.contains(rt.origin_node) ||
+      !namespace_is_prefix(sub_prefix, rt.namespace_prefix) ||
+      seen.contains(rt.namespace_prefix.parts) {
       continue
     }
-    if rt.lease_until_ms > 0UL && rt.lease_until_ms <= now_ms {
-      continue
-    }
-    let mut node_unusable = false
-    for j = 0; j < self.nodes.length(); j = j + 1 {
-      let nd = self.nodes[j]
-      if nd.node_id == rt.origin_node {
-        if nd.status == Dead ||
-          (nd.lease_until_ms > 0UL && nd.lease_until_ms <= now_ms) {
-          node_unusable = true
-        }
-        break
-      }
-    }
-    if node_unusable {
-      continue
-    }
-    if namespace_is_prefix(sub_prefix, rt.namespace_prefix) {
-      let mut dup = false
-      for k = 0; k < out.length(); k = k + 1 {
-        if out[k] == rt.namespace_prefix {
-          dup = true
-          break
-        }
-      }
-      if !dup {
-        out.push(rt.namespace_prefix)
-      }
-    }
+    seen.insert(rt.namespace_prefix.parts)
+    out.push(rt.namespace_prefix)
   }
   out
 }

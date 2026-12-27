@@ -364,6 +364,13 @@ pub let lunacast_audio_track : KeyValuePair = BytesPair(
 )
 
 ///|
+/// Application-specific declaration for a bounded, replayable data track.
+/// A positive MAX_CACHE_DURATION is required to enable history.
+pub let lunacast_data_track : KeyValuePair = BytesPair(
+  0x3C01UL, b"lunacast/data",
+)
+
+///|
 pub let prop_subgroup_delivery_timeout : UInt64 = 0x06UL
 
 ///|

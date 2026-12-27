@@ -396,7 +396,8 @@ pub async fn PureCidRouter::run(
       while !should_stop() {
         @async.sleep(15)
       }
-      close_all()
+      // Cancel both blocked receivers before their owning scope closes the sockets.
+      group.return_immediately(())
     })
 
     // Return-path coroutine: Worker -> ret_sock -> verify source + MAC -> pub_sock.sendto(client)

@@ -1004,7 +1004,7 @@ test "Stage A2: PeerPacer cross-track L2 respects priority (never kills speaker)
 }
 
 ///|
-test "Phase 7: rebind_subscription_track enforces same-namespace confinement and emits upstream switch actions" {
+test "Phase 7: same-namespace rebind reuses the already established paused pull" {
   let eng = @relay.RelayEngine::new()
   let up_peer = eng.add_peer().unwrap()
   let sub_peer = eng.add_peer().unwrap()
@@ -1016,7 +1016,7 @@ test "Phase 7: rebind_subscription_track enforces same-namespace confinement and
 
   assert_true(eng.publish_namespace(up_peer, ns_a, _ => ()))
   assert_true(eng.publish_namespace(up_peer, ns_b, _ => ()))
-  // Seed `tr_180` & `tr_other_room` as namespace-backed upstream tracks (not locally bound).
+  // The two paused requests must establish upstream availability as well.
   let sub_probe = eng.add_peer().unwrap()
   assert_true(
     eng.subscribe(sub_probe, 10UL, tr_180, params=[
@@ -1047,8 +1047,7 @@ test "Phase 7: rebind_subscription_track enforces same-namespace confinement and
   assert_false(eng.rebind_subscription_track(sub_peer, 1UL, tr_other_room))
   assert_eq(eng.subscription_track(sub_peer, 1UL), Some(tr_720))
 
-  // B2: Same-namespace rebind (`tr_720` -> `tr_180`) MUST emit BOTH `UnsubscribeUpstream(tr_720)`
-  // and `SubscribeUpstream(tr_180)`!
+  // Release the previous pull and reuse the one for the paused viewer.
   let mut saw_unsub_720 = false
   let mut saw_sub_180 = false
   assert_true(
@@ -1062,7 +1061,7 @@ test "Phase 7: rebind_subscription_track enforces same-namespace confinement and
     }),
   )
   assert_true(saw_unsub_720)
-  assert_true(saw_sub_180)
+  assert_false(saw_sub_180)
   assert_eq(eng.subscription_track(sub_peer, 1UL), Some(tr_180))
 }
 

@@ -1,0 +1,585 @@
+----
+import {
+  "moonbitlang/async@0.22.11",
+  "moonbitlang/async@0.22.11/fs",
+  "moonbitlang/async@0.22.11/process",
+  "moonbitlang/async@0.22.11/shell",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+  "websprit/lunacast@0.2.5/client",
+  "websprit/lunacast@0.2.5/moqt/wire",
+}
+----
+
+// Exercise this checkout's actual executables on loopback. The independently
+// installed client is deliberately pinned to the previous public release.
+// Never signal an existing service or a PID supplied by the caller.
+
+///|
+priv struct Cluster {
+  server : @process.Process
+  bin : String
+  addr : String
+  admin : String
+  dir : String
+  workers : Int32
+}
+
+///|
+async fn start(
+  group : @async.TaskGroup[Unit],
+  bin : String,
+  dir : String,
+  workers : Int32,
+) -> Cluster {
+  @fs.mkdir(dir, recursive=true)
+  let log = dir + "/server.log"
+  let server = @process.spawn(
+    group,
+    bin,
+    [
+      "--workers=\{workers}",
+      "--dispatch=pure",
+      "--listen=127.0.0.1:0",
+      "--admin-http=127.0.0.1:0",
+      "--allow-unauthenticated=true",
+      "--server-mode=relay",
+      "--drain-grace-ms=900",
+    ],
+    stdout=@process.redirect_to_file(log),
+    stderr=@process.redirect_to_file(dir + "/server.err"),
+    extra_env={ "LUNACAST_ADMIN_TOKEN": "local-signal-test-\{@async.now()}" },
+    cancel_handler=@process.graceful_cancel(timeout=2500),
+    no_wait=true,
+  )
+  for _ in 0..<240 {
+    @async.sleep(20)
+    guard server.try_wait() is None else {
+      fail(@fs.read_file(dir + "/server.err").text())
+    }
+    if @fs.exists(log) {
+      let mut addr = ""
+      let mut admin = ""
+      for line in @fs.read_file(log).text().split("\n") {
+        for field in line.split(" ") {
+          if field.has_prefix("listen=127.0.0.1:") {
+            addr = field[7:].to_owned()
+          }
+          if field.has_prefix("admin=127.0.0.1:") {
+            admin = field[6:].to_owned()
+          }
+        }
+      }
+      if addr != "" && admin != "" {
+        return { server, bin, addr, admin, dir, workers, }
+      }
+    }
+  }
+  fail("Local relay failed to report bound sockets")
+}
+
+///|
+async fn Cluster::metrics(self : Cluster) -> String {
+  let p = @shell.Cmd("curl", [
+    "-fsS",
+    "--max-time",
+    "2",
+    "--noproxy",
+    "*",
+    "http://" + self.admin + "/metrics",
+  ]).output()
+  p.check()
+  p.stdout()
+}
+
+///|
+async fn Cluster::signal_worker(self : Cluster, signal : String) -> Unit {
+  assert_true(self.server.try_wait() is None && self.workers == 4)
+  let parent = self.server.pid.to_string()
+  for line in @fs.read_file(self.dir + "/server.log").text().split("\n") {
+    guard line.has_prefix("LUNACAST_READY mode=multiprocess ") else { continue }
+    for field in line.split(" ") {
+      guard field.has_prefix("worker_pids=") else { continue }
+      let all = field[12:].split(",").to_array()
+      assert_eq(all.length(), 4)
+      let pid = all[1].to_owned()
+      let id = @string.parse_int(pid)
+      assert_true(id > 1 && id.to_string() == pid)
+      let info = @shell.Cmd("ps", ["-ww", "-p", pid, "-o", "ppid=,command="]).output()
+      info.check()
+      let cmd = info.stdout().trim()
+      guard cmd.has_prefix(parent + " ") &&
+        cmd.contains("--worker-slot=1 ") &&
+        cmd.contains("--role=worker ") &&
+        cmd.contains(self.bin) else {
+        fail("Worker identity does not match the private test relay")
+      }
+      assert_eq(@process.run("kill", [signal, pid]), 0)
+      return
+    }
+  }
+  fail("No worker PID list")
+}
+
+///|
+async fn Cluster::file(
+  self : Cluster,
+  group : @async.TaskGroup[Unit],
+  cli : String,
+  mode : String,
+) -> Unit {
+  let framing = if mode.contains("len32") {
+    "len32"
+  } else if mode == "raw-file" {
+    "raw"
+  } else {
+    "line"
+  }
+  let count = if framing == "raw" {
+    1
+  } else if framing == "len32" {
+    48
+  } else {
+    32
+  }
+  let flags = [
+    "--addr",
+    self.addr,
+    "--insecure-dev-cert",
+    "--ns",
+    "cli/archive",
+    "--track",
+    "y",
+    "--media-kind",
+    "data",
+    "--framing",
+    framing,
+  ]
+  let input = self.dir + "/source"
+  let source = StringBuilder()
+  for i in 1..<=count {
+    if framing == "len32" {
+      // 10-byte ASCII payloads, more groups than the reorder window.
+      source.write_string("\u0000\u0000\u0000\nobject-\{100+i}")
+    } else if framing == "raw" {
+      source.write_string("raw\u0000single\u0000chunk")
+    } else {
+      source.write_string("object-\{i}\n")
+    }
+  }
+  let data = source.to_string()
+  @fs.write_file(input, data)
+  let readers : Array[@process.Process] = []
+  let dest = self.dir + "/viewer-"
+  for i in 0..<4 {
+    let file = dest + i.to_string()
+    readers.push(
+      @process.spawn(
+        group,
+        cli,
+        [
+          "subscribe",
+          "--output",
+          file,
+          "--max-objects",
+          count.to_string(),
+          "--timeout-ms",
+          "8000",
+        ] +
+        flags,
+        stdout=@process.redirect_to_file(file + ".stdout"),
+        stderr=@process.redirect_to_file(file + ".err"),
+      ),
+    )
+  }
+  // One subscriber on each worker. A blind fixed sleep wouldn't prove that
+  // the intended L2 path was exercised.
+  let mut ready = false
+  for _ in 0..<70 {
+    let found = self
+      .metrics()
+      .split("\n")
+      .filter(l => {
+        l.has_prefix("lunacast_active_peers{") &&
+        l.has_suffix(if self.workers == 4 { "} 1" } else { "} 4" })
+      })
+      .count()
+    if found == self.workers {
+      ready = true
+      break
+    }
+    @async.sleep(60)
+  }
+  guard ready else { fail("Missing pending viewers on individual workers") }
+  for reader in readers {
+    assert_true(reader.try_wait() is None)
+  }
+  let (pipe, writer) = @process.write_to_process()
+  defer writer.close()
+  let delay = mode.has_prefix("delayed")
+  let direct = mode.has_suffix("file")
+  let after = mode == "paused-confirmed"
+  let pause = if delay || after { 180 } else { 0 }
+  let mut stopped = false
+  defer @async.protect_from_cancel(() => {
+    if stopped && self.server.try_wait() is None {
+      self.signal_worker("-CONT")
+    }
+  })
+  if delay {
+    stopped = true
+    self.signal_worker("-STOP")
+  }
+  let args = [
+      "publish",
+      "--input",
+      if direct {
+        input
+      } else {
+        "-"
+      },
+      "--hold-ms",
+      "1800",
+    ] +
+    flags
+  let publisher = @process.spawn(
+    group,
+    cli,
+    args,
+    stdin=pipe,
+    stdout=@process.redirect_to_file(self.dir + "/publisher.out"),
+    stderr=@process.redirect_to_file(self.dir + "/publisher.err"),
+  )
+  if mode.has_suffix("stdin") {
+    writer.write(data)
+    writer.close()
+  }
+  if delay {
+    @async.sleep(pause)
+    self.signal_worker("-CONT")
+    stopped = false
+  }
+  if mode.has_suffix("confirmed") {
+    for i in 0..<4 {
+      let file = dest + i.to_string()
+      for _ in 0..<400 {
+        if @fs.exists(file) {
+          break
+        }
+        @async.sleep(10)
+      }
+      assert_true(@fs.exists(file))
+    }
+    if after {
+      stopped = true
+      self.signal_worker("-STOP")
+    }
+    writer.write(data)
+    writer.close()
+    if after {
+      @async.sleep(pause)
+      self.signal_worker("-CONT")
+      stopped = false
+    }
+  }
+  for i, reader in readers {
+    let file = dest + i.to_string()
+    guard reader.wait() == 0 else {
+      fail("Viewer \{i}: " + @fs.read_file(file + ".err").text())
+    }
+    assert_eq(@fs.read_file(file).binary(), @fs.read_file(input).binary())
+    assert_true(@fs.read_file(file + ".stdout").binary().is_empty())
+  }
+  assert_eq(publisher.wait(), 0)
+  println(
+    "CLUSTER_FILE workers=\{self.workers} mode=\{mode} pause_ms=\{pause} objects=\{count} exact=4/4",
+  )
+}
+
+///|
+async fn pump(clients : Array[@client.MoqtClient], ms : Int64) -> Unit {
+  let end = @async.now() + ms
+  while @async.now() < end {
+    for c in clients {
+      if !c.is_closed() {
+        c.pump_once(wait_ms=1)
+      }
+    }
+    @async.sleep(1)
+  }
+}
+
+///|
+async fn Cluster::replay(self : Cluster, ttl : UInt64) -> Unit {
+  let cfg = @client.MoqtClientConfig::new(
+    self.addr,
+    insecure_dev_cert=true,
+    high_throughput=true,
+  )
+  let p = @client.MoqtClient::connect(cfg)
+  defer p.close()
+  assert_true(p.wait_established())
+  let tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"cli", b"retention"], },
+    name: b"video",
+  }
+  let limit = @wire.KeyValuePair::IntPair(@wire.prop_max_cache_duration, ttl)
+  assert_true(
+    p.publish_track_with_props(tr, 0UL, [limit], media_kind=Video) is Some(_),
+  )
+  for _ in 0..<200 {
+    if p.pub_ok_count() == 1 {
+      break
+    }
+    p.pump_once(wait_ms=10)
+  }
+  assert_eq(p.pub_ok_count(), 1)
+  let props = @client.build_loc_properties(Video, 10000UL, true)
+  p.send_subgroup_object(0UL, 1UL, 0UL, props[:], b"old"[:])
+  let mut ingested = false
+  for _ in 0..<50 {
+    pump([p], 30L)
+    if self
+      .metrics()
+      .split("\n")
+      .any(l => {
+        l.has_prefix("lunacast_objects_in_total{") && l.has_suffix("} 1")
+      }) {
+      ingested = true
+      break
+    }
+  }
+  guard ingested else { fail("Missing first object counter") }
+  pump([p], 400L)
+  let viewers : Array[@client.MoqtClient] = []
+  defer (for c in viewers {
+    c.close()
+  })
+  for _ in 0..<8 {
+    let c = @client.MoqtClient::connect(cfg)
+    viewers.push(c)
+    assert_true(c.wait_established())
+    assert_true(c.subscribe_track(tr, rendezvous_timeout_ms=4000UL))
+  }
+  let all = [p] + viewers
+  for _ in 0..<50 {
+    if viewers.all(c => c.sub_ok_count() == 1) {
+      break
+    }
+    pump(all, 50L)
+  }
+  pump(all, 280L)
+  for c in viewers {
+    assert_eq(c.sub_ok_count(), 1)
+    assert_true(c.last_track_properties().contains(limit))
+    let seen = c.take_received_objects()
+    if ttl > 400UL {
+      assert_eq(seen.length(), 1)
+      assert_true(seen[0].group_id == 1UL && seen[0].payload == b"old")
+    } else {
+      assert_true(seen.is_empty())
+    }
+  }
+  let fresh = @client.build_loc_properties(Video, 20000UL, true)
+  p.send_subgroup_object(0UL, 2UL, 0UL, fresh[:], b"fresh"[:])
+  pump(all, 480L)
+  for c in viewers {
+    let received = c.take_received_objects()
+    assert_eq(received.length(), 1)
+    assert_true(received[0].group_id == 2UL && received[0].payload == b"fresh")
+  }
+  println(
+    "CLUSTER_TTL workers=\{self.workers} ttl_ms=\{ttl} replay=\{ttl>400UL} fresh=8/8",
+  )
+}
+
+///|
+async fn Cluster::terminate(self : Cluster, live : Bool) -> Unit {
+  let cfg = @client.MoqtClientConfig::new(
+    self.addr,
+    insecure_dev_cert=true,
+    high_throughput=true,
+  )
+  let tr : @wire.FullTrackName = {
+    track_ns: { parts: [b"cli", b"shutdown"], },
+    name: b"data",
+  }
+  let clients : Array[@client.MoqtClient] = []
+  defer (for c in clients {
+    c.close()
+  })
+  for _ in 0..<4 {
+    let c = @client.MoqtClient::connect(cfg)
+    clients.push(c)
+    assert_true(c.wait_established())
+    assert_true(c.subscribe_capture(tr, rendezvous_timeout_ms=9000UL))
+  }
+  if live {
+    let p = @client.MoqtClient::connect(cfg)
+    clients.push(p)
+    assert_true(p.wait_established())
+    assert_true(
+      p.publish_track_with_props(tr, 0UL, [], media_kind=Data) is Some(_),
+    )
+    for _ in 0..<50 {
+      if p.pub_ok_count() == 1 && clients[:4].all(c => c.sub_ok_count() == 1) {
+        break
+      }
+      pump(clients, 50L)
+    }
+    assert_eq(p.pub_ok_count(), 1)
+    let props = @client.build_loc_properties(Data, 1000UL, true)
+    p.send_subgroup_object(0UL, 1UL, 0UL, props[:], b"before-stop"[:])
+    pump(clients, 780L)
+    for c in clients[:4] {
+      assert_eq(c.sub_ok_count(), 1)
+      assert_true(
+        c.take_received_objects().any(o => o.payload == b"before-stop"),
+      )
+    }
+  } else {
+    pump(clients, 300L)
+  }
+  for c in clients {
+    assert_true(
+      !c.is_closed() && c.goaway_uri() is None && c.last_req_error() is None,
+    )
+  }
+  assert_true(self.server.try_wait() is None)
+  assert_eq(@process.run("kill", ["-TERM", self.server.pid.to_string()]), 0)
+  for _ in 0..<80 {
+    pump(clients, 50L)
+    if self.server.try_wait() is Some(_) &&
+      clients.all(c => c.goaway_uri() is Some(_)) {
+      break
+    }
+  }
+  assert_true(self.server.try_wait() is Some(0 | -15))
+  for c in clients {
+    assert_true(c.goaway_uri() is Some(_))
+    // Stopping the node must not masquerade as a publisher ending a
+    // live track, even when a sibling socket closes before its reader.
+    assert_eq(c.publish_done_count(), 0)
+  }
+  println(
+    "CLUSTER_TERM workers=\{self.workers} live=\{live} goaway=\{clients.length()}/\{clients.length()}",
+  )
+}
+
+///|
+/// A later payload must not satisfy --max-objects 1 after group 1 expires.
+async fn Cluster::expired_prefix(
+  self : Cluster,
+  group : @async.TaskGroup[Unit],
+  cli : String,
+) -> Unit {
+  let out = self.dir + "/capture"
+  let flags = [
+    "--addr",
+    self.addr,
+    "--insecure-dev-cert",
+    "--ns",
+    "cli",
+    "--track",
+    "past",
+    "--media-kind",
+    "data",
+    "--framing",
+    "line",
+  ]
+  let (pipe, writer) = @process.write_to_process()
+  defer writer.close()
+  let publisher = @process.spawn(
+    group,
+    cli,
+    ["publish", "--input", "-", "--data-replay-ms", "100", "--hold-ms", "2200"] +
+    flags,
+    stdin=pipe,
+    stdout=@process.redirect_to_file(self.dir + "/pub.log"),
+    stderr=@process.redirect_to_file(self.dir + "/pub.err"),
+  )
+  writer.write("first\n")
+  let mut ingested = false
+  for _ in 0..<60 {
+    if self
+      .metrics()
+      .split("\n")
+      .any(l => {
+        l.has_prefix("lunacast_objects_in_total{") && l.has_suffix("} 1")
+      }) {
+      ingested = true
+      break
+    }
+    @async.sleep(50)
+  }
+  guard ingested else { fail("No initial CLI group") }
+  @async.sleep(310)
+  let sub = @process.spawn(
+    group,
+    cli,
+    ["subscribe", "--output", out, "--max-objects", "1", "--timeout-ms", "2500"] +
+    flags,
+    stdout=@process.redirect_to_file(out + ".stdout"),
+    stderr=@process.redirect_to_file(out + ".err"),
+  )
+  for _ in 0..<220 {
+    if @fs.exists(out) {
+      break
+    }
+    @async.sleep(12)
+  }
+  guard @fs.exists(out) && sub.try_wait() is None else {
+    fail("No subscriber confirmation")
+  }
+  writer.write("second\nthird\n")
+  writer.close()
+  let rc = sub.wait()
+  let err = @fs.read_file(out + ".err").text()
+  guard rc == 1 &&
+    err.contains("missing data group 1") &&
+    @fs.read_file(out).binary().is_empty() else {
+    fail("Unexpected suffix capture exit=\{rc} " + err)
+  }
+  assert_eq(publisher.wait(), 0)
+  println("CLUSTER_PREFIX workers=\{self.workers} gap_rejected=true bytes=0")
+}
+
+///|
+async fn main {
+  let root = "_build/native/release/build/websprit/lunacast/cmd/"
+  let (bin, cli) = match @env.args() {
+    [_] =>
+      (root + "lunacast/lunacast.exe", root + "lunacast-cli/lunacast-cli.exe")
+    [_, "--bin-dir", dir] => (dir + "/lunacast", dir + "/lunacast-cli")
+    _ => fail("Expected no arguments or --bin-dir DIR")
+  }
+  let tmp = @fs.tmpdir(prefix="lunacast-process-")
+  defer @fs.rmdir(tmp, recursive=true)
+  for n in [1, 4] {
+    let cases = [
+      "file", "stdin", "live", "idle", "expiry", "retained", "prefix",
+    ]
+    if n == 4 {
+      cases.append([
+        "delayed-file", "delayed-len32-file", "raw-file", "delayed-stdin", "delayed-confirmed",
+        "paused-confirmed",
+      ])
+    }
+    for mode in cases {
+      println("PROCESS_CHECK workers=\{n} mode=\{mode}")
+      @async.with_timeout(18000, () => {
+        @async.with_task_group(group => {
+          let cluster = start(group, bin, tmp + "/\{n}-\{mode}", n)
+          match mode {
+            "prefix" => cluster.expired_prefix(group, cli)
+            "live" | "idle" => cluster.terminate(mode == "live")
+            "expiry" | "retained" =>
+              cluster.replay(if mode == "expiry" { 100UL } else { 5000UL })
+            _ => cluster.file(group, cli, mode)
+          }
+        })
+      })
+    }
+  }
+  println("CLUSTER_PROCESSES_OK")
+}

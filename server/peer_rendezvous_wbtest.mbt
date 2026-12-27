@@ -70,7 +70,7 @@ test "a matching announcement during rendezvous starts a pull before a concrete 
 ///|
 /// Exercise the QMUX reader, wakeups and writer with a real MOQT client SETUP.
 /// The publisher appears only after the adapter has parked the subscription.
-async test "QMUX waits for an announced publisher and forwards its actual response" {
+async test "QMUX waits for an announced publisher and retains the explicit deadline on refusal" {
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
   for available in [true, false] {
     let rt = fetch_test_worker(b'\x00')
@@ -161,7 +161,7 @@ async test "QMUX waits for an announced publisher and forwards its actual respon
       assert_true(
         @wire.decode_control_msg(replies[0][:])
         is Some((RequestError(error_code~, ..), _)) &&
-        error_code == @wire.req_err_does_not_exist,
+        error_code == @wire.req_err_timeout,
       )
       assert_true(setup_times.is_empty())
     }

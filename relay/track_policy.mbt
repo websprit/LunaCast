@@ -23,6 +23,16 @@ fn publication_policy(
       }
     }
   }
+  if kind != Audio &&
+    effective == Some(Windowed) &&
+    props.contains(@wire.lunacast_data_track) &&
+    props.any(p => {
+      p is IntPair(key, ms) && key == @wire.prop_max_cache_duration && ms > 0UL
+    }) &&
+    !is_system_lunacast_namespace(track.track_ns) &&
+    !is_event_timeline_name(track.name) {
+    return (Data, effective)
+  }
   (kind, effective)
 }
 
@@ -85,4 +95,11 @@ fn RelayEngine::apply_live_audio_hint(
   props.push(IntPair(@wire.prop_max_cache_duration, 0UL))
   props.push(@wire.lunacast_audio_track)
   hub.track_properties = props
+}
+
+///|
+fn TrackHub::has_data_window(self : TrackHub) -> Bool {
+  self.kind == Data &&
+  self.cache.mode() == Windowed &&
+  self.track_properties.contains(@wire.lunacast_data_track)
 }

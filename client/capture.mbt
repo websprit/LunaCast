@@ -10,6 +10,33 @@ priv struct Capture {
 }
 
 ///|
+/// Preserve explicit cache limits and unknown application properties. Only
+/// publishers that declare Data opt into a short replay window.
+fn publication_properties(
+  kind : MediaKind?,
+  input : Array[@wire.KeyValuePair],
+) -> Array[@wire.KeyValuePair] {
+  if kind == Some(Audio) {
+    let props = input.filter(p => {
+      p.key() != @wire.prop_max_cache_duration &&
+      p.key() != @wire.lunacast_audio_track.key()
+    })
+    props.push(IntPair(@wire.prop_max_cache_duration, 0UL))
+    props.push(@wire.lunacast_audio_track)
+    return props
+  }
+  if kind != Some(Data) ||
+    input.any(p => {
+      p.key() == @wire.lunacast_data_track.key() ||
+      p.key() == @wire.prop_max_cache_duration
+    }) {
+    return input
+  }
+  input +
+  [IntPair(@wire.prop_max_cache_duration, 5000UL), @wire.lunacast_data_track]
+}
+
+///|
 /// Subscribe on a fresh, dedicated connection for a finite file capture.
 /// After success this connection accepts no further local requests.
 pub fn MoqtClient::subscribe_capture(
@@ -18,7 +45,28 @@ pub fn MoqtClient::subscribe_capture(
   rendezvous_timeout_ms~ : UInt64 = 0UL,
 ) -> Bool {
   let sid = self.next_bidi_sid
-  guard sid == 0UL && self.subscribe_track(track, rendezvous_timeout_ms~) else {
+  // Request the available prefix explicitly. Keep ordinary live subscriptions
+  // at the current group and keep the original publisher's group IDs.
+  let params : Array[@wire.MessageParam] = [
+    { ptype: @wire.param_group_order, value: U8(@wire.group_order_ascending), },
+    {
+      ptype: @wire.param_location_filter,
+      value: LocFilter({
+        filter_type: @wire.loc_filter_absolute_start,
+        start_group: 0UL,
+        start_object: 0UL,
+        end_group_delta: 0UL,
+        end_object: 0UL,
+      }),
+    },
+  ]
+  if rendezvous_timeout_ms > 0UL {
+    params.push({
+      ptype: @wire.param_rendezvous_timeout,
+      value: VarInt(rendezvous_timeout_ms),
+    })
+  }
+  guard sid == 0UL && self.subscribe_track_with_params(track, params) is Some(_) else {
     return false
   }
   self.capture = Some({

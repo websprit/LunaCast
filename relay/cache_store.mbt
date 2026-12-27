@@ -479,7 +479,7 @@ pub fn TrackCache::is_object_expired(
 ) -> Bool {
   self.max_cache_duration_ms > 0UL &&
   now_ms > arrival_ms &&
-  now_ms - arrival_ms > self.max_cache_duration_ms
+  now_ms - arrival_ms >= self.max_cache_duration_ms
 }
 
 ///|
@@ -736,13 +736,10 @@ pub fn TrackCache::is_group_complete(
   self : TrackCache,
   group_id : UInt64,
 ) -> Bool {
-  for i = 0; i < self.groups.length(); i = i + 1 {
-    let g = self.groups.get(i)
-    if g.group_id == group_id {
-      return g.complete
-    }
-  }
-  false
+  let i = self.groups.lower_bound(group_id)
+  i < self.groups.length() &&
+  self.groups.get(i).group_id == group_id &&
+  self.groups.get(i).complete
 }
 
 ///|

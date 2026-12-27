@@ -69,6 +69,7 @@ fn fail_upstream_pull(
   relay : @relay.RelayEngine,
   now_us : Int64,
   find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
+  ws_peers~ : Map[@relay.PeerId, ActiveWsPeer],
   details~ : Array[@wire.KeyValuePair] = [],
   on_ws_pull_err~ : (
     @relay.PeerId,
@@ -78,7 +79,7 @@ fn fail_upstream_pull(
     Array[@wire.KeyValuePair],
   ) -> Unit = (_, _, _, _, _) => (),
 ) -> Unit {
-  pull.cancel_remaining(now_us, find_conn_by_peer)
+  pull.cancel_remaining(now_us, find_conn_by_peer, ws_peers)
   let (error_code, reason) = if pull.routes.refusal !=
     @wire.req_err_does_not_exist &&
     error_code == @wire.req_err_does_not_exist {
@@ -86,6 +87,7 @@ fn fail_upstream_pull(
   } else {
     (error_code, reason)
   }
+  pull.expire_waiters(relay, now_us, find_conn_by_peer, ws_peers)
   for w in pull.waiters {
     let (w_peer, w_sid) = (w.peer, w.stream)
     guard relay.subscription_track(w_peer, w.request) == Some(pull.track) &&
@@ -93,6 +95,10 @@ fn fail_upstream_pull(
       continue
     }
     if w.complete_sibling(Err(error_code)) {
+      continue
+    }
+    let elapsed = (now_us / 1000L).reinterpret_as_uint64()
+    if w.retry is Some(state) && state.requeue(error_code, elapsed) {
       continue
     }
     if find_conn_by_peer(w_peer) is Some((w_conn, w_sess)) {
@@ -481,29 +487,29 @@ fn dispatch_upstream_action(
   find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   relay : @relay.RelayEngine,
   ws_peers~ : Map[@relay.PeerId, ActiveWsPeer],
-  on_opened_pull~ : (ActivePeerConn, UInt64) -> Unit = (_, _) => (),
+  on_opened_pull~ : (UpstreamPull) -> Unit = _ => (),
   on_open_failed~ : () -> Unit = () => (),
 ) -> Unit {
   match uact {
     @relay.SubscribeUpstream(peer=up_peer, track_id=tid, track=utr, filter~) => {
       let mut started = None
       let open = fn(peer : @relay.PeerId) {
-        guard find_conn_by_peer(peer) is Some((conn, sess)) &&
-          !conn.closed &&
-          sess.is_active() else {
+        guard pull_endpoint(peer, now_us, find_conn_by_peer, ws_peers)
+          is Some(conn) else {
           return false
         }
-        if conn.find_inflight_pull(tid) is Some(existing) {
-          on_opened_pull(conn, existing)
-          return true
+        for existing in conn.upstream_pulls {
+          if existing.track_id == tid && !existing.additional {
+            on_opened_pull(existing)
+            return true
+          }
         }
         let skipped = if peer == up_peer { None } else { Some(up_peer) }
-        guard conn.start_pull(sess, tid, utr, filter, now_us, now_ms, skipped?)
-          is Some(pull) else {
+        guard conn.start_pull(tid, utr, filter, now_ms, skipped?) is Some(pull) else {
           return false
         }
         started = Some(pull)
-        on_opened_pull(conn, pull.srv_bsid)
+        on_opened_pull(pull)
         true
       }
       // A disconnected owner or exhausted QUIC stream credit cannot
@@ -511,34 +517,31 @@ fn dispatch_upstream_action(
       if !open(up_peer) && !relay.retry_pending_pull(tid, up_peer, [], open) {
         on_open_failed()
       } else if started is Some(pull) {
-        pull.ask_publishers(relay, now_us, find_conn_by_peer)
+        pull.ask_publishers(relay, now_us, find_conn_by_peer, ws_peers)
       }
     }
     @relay.UnsubscribeUpstream(peer=up_peer, track_id=tid, ..) =>
-      if find_conn_by_peer(up_peer) is Some((up_conn, up_sess)) {
-        let mut i = 0
-        while i < up_conn.upstream_pulls.length() {
-          if up_conn.upstream_pulls[i].track_id == tid {
-            let pull = up_conn.upstream_pulls.remove(i)
-            pull.cancel_remaining(now_us, find_conn_by_peer)
-            ignore(up_conn.moqt.cancel_request(pull.srv_bsid))
-            up_conn.flush_moqt(up_sess, now_us)
+      if pull_endpoint(up_peer, now_us, find_conn_by_peer, ws_peers)
+        is Some(owner) {
+        for i, pull in owner.upstream_pulls {
+          if pull.track_id == tid && !pull.additional {
+            ignore(owner.upstream_pulls.remove(i))
+            pull.cancel_remaining(now_us, find_conn_by_peer, ws_peers)
+            ignore(owner.moqt.cancel_request(pull.srv_bsid))
+            (owner.flush)()
             return
           }
-          i += 1
         }
-        let mut j = 0
-        while j < up_conn.req_streams.length() {
-          if up_conn.req_streams[j].1 is UpstreamSub(utid, _, rx_alias) &&
-            utid == tid {
-            let bsid = up_conn.req_streams[j].0
-            ignore(up_conn.remove_req_stream(bsid))
+        for entry in owner.req_streams {
+          if entry.1 is UpstreamSub(utid, _, rx_alias) && utid == tid {
+            ignore(
+              retire_request(owner.req_streams, owner.stream_grants, entry.0),
+            )
             relay.unregister_publisher(up_peer, rx_alias)
-            ignore(up_conn.moqt.cancel_request(bsid))
-            up_conn.flush_moqt(up_sess, now_us)
+            ignore(owner.moqt.cancel_request(entry.0))
+            (owner.flush)()
             return
           }
-          j += 1
         }
       }
     @relay.RequestNewGroupUpstream(
@@ -593,41 +596,15 @@ fn deliver_ns_notify_to_peer(
   find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   on_ws_ns~ : (@relay.NamespaceNotify) -> Unit = _ => (),
 ) -> Unit {
-  match note {
-    @relay.Announced(peer~, request_id~, suffix~) =>
-      if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
-        for entry in target_conn.req_streams {
-          if entry.1 is SubNamespace(rid, _) && rid == request_id {
-            ignore(
-              target_conn.moqt.send_namespace_msg(
-                entry.0,
-                @wire.ControlMsg::Namespace(suffix~, params=[]),
-              ),
-            )
-            target_conn.flush_moqt(target_sess, now_us)
-            break
-          }
-        }
-      } else {
-        on_ws_ns(note)
-      }
-    @relay.Done(peer~, request_id~, suffix~) =>
-      if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
-        for entry in target_conn.req_streams {
-          if entry.1 is SubNamespace(rid, _) && rid == request_id {
-            ignore(
-              target_conn.moqt.send_namespace_msg(
-                entry.0,
-                @wire.ControlMsg::NamespaceDone(suffix~),
-              ),
-            )
-            target_conn.flush_moqt(target_sess, now_us)
-            break
-          }
-        }
-      } else {
-        on_ws_ns(note)
-      }
+  let peer = match note {
+    Announced(peer~, ..) | Done(peer~, ..) => peer
+  }
+  if find_conn_by_peer(peer) is Some((pc, sess)) {
+    if send_local_namespace_event(pc.moqt, pc.req_streams, note) {
+      pc.flush_moqt(sess, now_us)
+    }
+  } else {
+    on_ws_ns(note)
   }
 }
 
@@ -773,6 +750,7 @@ fn ActivePeerConn::fail_all_upstream_pulls(
     }
     fail_upstream_pull(
       pull,
+      ws_peers=self.ws_peers,
       @wire.req_err_internal_error,
       b"upstream publisher disconnected",
       relay,
@@ -807,6 +785,16 @@ fn ActivePeerConn::tick_upstream_pulls(
   let mut closed_any = false
   while i < self.upstream_pulls.length() {
     let pending = self.upstream_pulls[i]
+    if pending.routes.primary == self.peer_id {
+      pending.expire_waiters(relay, now_us, find_conn_by_peer, self.ws_peers)
+      if pending.orphaned(relay) {
+        ignore(self.upstream_pulls.remove(i))
+        ignore(self.moqt.cancel_request(pending.srv_bsid))
+        pending.cancel_remaining(now_us, find_conn_by_peer, self.ws_peers)
+        closed_any = true
+        continue
+      }
+    }
     if now_ms >= pending.routes.retry_ms &&
       self.retry_pull(pending, relay, now_us, find_conn_by_peer, silent=true) {
       ignore(self.upstream_pulls.remove(i))
@@ -818,6 +806,7 @@ fn ActivePeerConn::tick_upstream_pulls(
       closed_any = true
       fail_upstream_pull(
         pull,
+        ws_peers=self.ws_peers,
         @wire.req_err_timeout,
         b"upstream subscribe timed out",
         relay,
@@ -914,12 +903,8 @@ fn ActivePeerConn::tick_rendezvous(
       }
     } else if now_ms >= rv.deadline_ms {
       ignore(self.pending_rendezvous.remove(idx))
-      let err_code = if rv.is_cascade_wait {
-        @wire.req_err_does_not_exist
-      } else {
-        @wire.req_err_timeout
-      }
-      let reason = if rv.is_cascade_wait {
+      let err_code = rv.timeout_code()
+      let reason = if err_code == @wire.req_err_does_not_exist {
         b"upstream cascade track unavailable"
       } else {
         b"rendezvous timeout"
@@ -928,37 +913,6 @@ fn ActivePeerConn::tick_rendezvous(
       changed = true
     } else {
       idx += 1
-    }
-  }
-  if changed {
-    self.flush_moqt(sess, now_us)
-  }
-}
-
-///|
-/// Immediately reject any cascade-wait `PendingRendezvous` for `track` when an L3 upstream node
-/// explicitly replies `REQUEST_ERROR`.
-fn ActivePeerConn::fail_cascade_wait(
-  self : ActivePeerConn,
-  sess : @driver.QuicPeer,
-  track : @wire.FullTrackName,
-  error_code : UInt64,
-  reason : Bytes,
-  now_us : Int64,
-) -> Unit {
-  if self.closed || self.pending_rendezvous.is_empty() {
-    return
-  }
-  let mut changed = false
-  let mut i = 0
-  while i < self.pending_rendezvous.length() {
-    let rv = self.pending_rendezvous[i]
-    if rv.track == track && rv.is_cascade_wait {
-      ignore(self.pending_rendezvous.remove(i))
-      ignore(self.moqt.respond_error(rv.stream_id, error_code, reason~))
-      changed = true
-    } else {
-      i += 1
     }
   }
   if changed {

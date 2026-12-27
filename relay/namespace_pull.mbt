@@ -98,7 +98,8 @@ fn RelayEngine::find_upstream_publisher(
 }
 
 ///|
-/// Ensure an upstream `SUBSCRIBE` is active when at least one non-paused subscriber exists.
+/// A paused viewer must still learn whether a track exists. Establish the
+/// shared upstream request and gate data on each downstream binding.
 fn RelayEngine::sync_upstream_subscription(
   self : RelayEngine,
   tid : TrackId,
@@ -107,14 +108,7 @@ fn RelayEngine::sync_upstream_subscription(
   preferred_filter : @wire.LocationFilter,
   on_upstream : (UpstreamAction) -> Unit,
 ) -> Bool {
-  let mut has_active_sub = false
-  for i = 0; i < hub.subs.length(); i = i + 1 {
-    if !hub.subs[i].paused && !hub.subs[i].sfu_congestion_paused {
-      has_active_sub = true
-      break
-    }
-  }
-  if !has_active_sub {
+  if hub.subs.is_empty() {
     return false
   }
   if hub.publisher_bound || hub.upstream_subscribed {
@@ -138,4 +132,29 @@ fn RelayEngine::sync_upstream_subscription(
     )
   }
   false
+}
+
+///|
+/// Established demand under an announced prefix (§7.7). Return one track
+/// per aggregate subscription and stop at the caller's admission limit.
+pub fn RelayEngine::subscribed_tracks(
+  self : RelayEngine,
+  prefix : @wire.TrackNamespace,
+  limit : Int32,
+) -> Array[@wire.FullTrackName] {
+  let tracks = []
+  for _, tid in self.track_index {
+    if tracks.length() >= limit {
+      break
+    }
+    if self.tracks.get(tid.key) is Some(hub) &&
+      hub.publisher_bound &&
+      !hub.subs.is_empty() &&
+      namespace_has_prefix(hub.full_name.track_ns, prefix) &&
+      !is_system_lunacast_namespace(hub.full_name.track_ns) &&
+      !self.is_track_muted(hub.full_name) {
+      tracks.push(hub.full_name)
+    }
+  }
+  tracks
 }

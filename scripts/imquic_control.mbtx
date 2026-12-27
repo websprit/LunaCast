@@ -22,6 +22,8 @@ let release_stages : Array[String] = [
   "isolated", "continuous", "fresh-raw", "fresh-wt", "recovery", "sg", "dg", "wt",
   "multi", "multi-announce", "multi-wt-pub", "multi-wt-sub", "late", "multi-late",
   "missing", "multi-missing", "owners", "multi-owners", "multi-local-owners", "multi-recovery",
+  "stale-late", "multi-stale-late", "wrong-first", "multi-wrong-first", "additional",
+  "multi-additional",
 ]
 
 ///|
@@ -64,6 +66,66 @@ fn verdict(code : Int32, tap_ok : Bool, diagnostics : String) -> Int32 {
 }
 
 ///|
+/// Only save known symbol/line pairs from an offline backtrace. Never put
+/// core files, process memory, addresses or environment variables in a run.
+fn stack_signature(bt : String) -> String {
+  if !bt.contains("Program terminated with signal SIGSEGV") &&
+    !bt.contains("Program terminated with signal SIGBUS") {
+    return ""
+  }
+  for line in bt.split("\n") {
+    if line.has_prefix("#0 ") {
+      if line.contains("imquic_moq_interop_publish_namespace_accepted (") &&
+        line.has_suffix("moq-interop-test.c:602") {
+        return "imquic_moq_interop_publish_namespace_accepted moq-interop-test.c:602"
+      }
+      if line.contains("imquic_moq_interop_ready (") &&
+        line.has_suffix("moq-interop-test.c:497") {
+        return "imquic_moq_interop_ready moq-interop-test.c:497"
+      }
+    }
+    if line.has_prefix("#") &&
+      line.contains("imquic_quic_next_step (") &&
+      line.has_suffix("quic.c:256") {
+      return "imquic_quic_next_step quic.c:256"
+    }
+  }
+  ""
+}
+
+///|
+/// Enable this only in a disposable Linux environment with private, local
+/// core files. prlimit changes only the dump limit of the child. No debugger
+/// is attached to the live process and scheduling is unchanged.
+async fn trace_failure(exe : String, tmp : String, base : String) -> Unit {
+  for file in @fs.readdir(tmp) {
+    if file == "core" || file.has_prefix("core.") {
+      let result = @shell.Cmd("gdb", [
+        "-q",
+        "-nx",
+        "-batch",
+        "-iex",
+        "set auto-load off",
+        "-iex",
+        "set debuginfod enabled off",
+        "-iex",
+        "set print frame-arguments none",
+        exe,
+        tmp + "/" + file,
+        "-ex",
+        "bt 16",
+      ]).output(timeout_ms=16000)
+      if result.exit_code() == 0 {
+        let found = stack_signature(result.stdout())
+        if !found.is_empty() {
+          @fs.write_file(base + ".stack", found + "\n")
+        }
+      }
+    }
+  }
+}
+
+///|
 async fn run_case(
   exe : String,
   prefix : String,
@@ -81,18 +143,43 @@ async fn run_case(
   }
   let stdout = @process.redirect_to_file(base + ".tap")
   let stderr = @process.redirect_to_file(base + ".stderr")
+  let trace = cpu == "native" &&
+    @env.get_env_var("IMQUIC_NATIVE_BACKTRACE") == Some("1") &&
+    exe.has_prefix("/") &&
+    @fs.exists("/proc/sys/kernel/core_pattern") &&
+    ["core", "core.%p"].contains(
+      @fs.read_file("/proc/sys/kernel/core_pattern").text().trim().to_owned(),
+    )
+  let tmp = if trace { @fs.tmpdir(prefix="lunacast-trace-") } else { "" }
+  defer (if trace { @fs.rmdir(tmp, recursive=true) })
   let status = @async.with_timeout_opt(
     if selected is Some(_) {
       20000
     } else {
       90000
     },
-    () => @process.run(program, flags, extra_env=vars, stdout~, stderr~),
+    () => {
+      if trace {
+        @process.run(
+          "prlimit",
+          ["--core=134217728", "--", exe],
+          cwd=tmp,
+          extra_env=vars,
+          stdout~,
+          stderr~,
+        )
+      } else {
+        @process.run(program, flags, extra_env=vars, stdout~, stderr~)
+      }
+    },
   )
   let code = match status {
     Some(n) if n < 0 => 128 - n
     Some(n) => n
     None => 124
+  }
+  if trace && (code == 135 || code == 139) {
+    trace_failure(exe, tmp, base)
   }
   let tap = @fs.read_file(base + ".tap").text()
   let passed = verified_tap(tap, expected)
@@ -190,6 +277,11 @@ fn verified_tap(tap : String, expected : Array[String]) -> Bool {
   if !valid_tap(tap, expected) || verdict(0, true, tap) != 0 {
     return false
   }
+  check_subscriptions(tap, expected)
+}
+
+///|
+fn check_subscriptions(tap : String, expected : Array[String]) -> Bool {
   if expected.contains("announce-subscribe") {
     let sub = case_detail(tap, "announce-subscribe")
     if !sub.contains(" - publisher accepted subscribe\n") ||
@@ -383,6 +475,31 @@ async fn provenance(
     }
   }
   let linux = read_command("uname", ["-s"]) == "Linux"
+  if linux {
+    if strict && @env.get_env_var("LD_PRELOAD").unwrap_or("") != "" {
+      fail("Unexpected interposition on an upstream input")
+    }
+    // chrt prints its own PID. Do not mistake a different probe process
+    // for a changed scheduling policy in the final provenance comparison.
+    for item in read_command("chrt", ["-p", "0"]).split("\n") {
+      guard item.split_once("current scheduling ") is Some((_, field)) else {
+        fail("Could not identify the inherited Linux scheduler")
+      }
+      info.push("native.scheduling." + field.to_owned())
+    }
+    for line in read_command("cat", ["/proc/self/status"]).split("\n") {
+      if line.has_prefix("Cpus_allowed_list:") {
+        info.push("native." + line.to_owned())
+      }
+    }
+    info.push(
+      "native.timerslack_ns=" +
+      read_command("cat", ["/proc/self/timerslack_ns"]),
+    )
+    info.push(
+      "glib=" + read_command("pkg-config", ["--modversion", "glib-2.0"]),
+    )
+  }
   if strict &&
     (!linux || runner_kind(blob) != "upstream" || !prefix.contains("/.libs/")) {
     fail("Release evidence requires the original Linux build")
@@ -503,16 +620,20 @@ async fn lose_publisher(
   dir : String,
   cpu : String,
   admin : String,
+  single_prefix~ : Bool = false,
 ) -> Unit {
   let (command, flags) = launch_args(cpu, prefix + "pub")
   let prior = @process.spawn(
     group,
     command,
     flags +
-    [
-      "-r", "127.0.0.1", "-R", port, "-q", "-M", "23", "-n", "moq-test", "-n", "interop",
-      "-N", "test-track", "-D", "subgroup",
-    ],
+    ["-r", "127.0.0.1", "-R", port, "-q", "-M", "23"] +
+    (if single_prefix {
+      ["-n", "interop", "-N", "video"]
+    } else {
+      ["-n", "moq-test", "-n", "interop", "-N", "test-track"]
+    }) +
+    ["-D", "subgroup"],
     stdout=@process.redirect_to_file(dir + "/prior.out"),
     stderr=@process.redirect_to_file(dir + "/prior.err"),
   )
@@ -550,14 +671,24 @@ async fn lose_publisher(
 }
 
 ///|
+fn uses_relay_drain(stage : String) -> Bool {
+  // Recovery keeps a live relay for post-handover metrics.
+  ![
+    "isolated", "continuous", "fresh-raw", "fresh-wt", "recovery", "multi-recovery",
+  ].contains(stage)
+}
+
+///|
 async fn run_stage(
   prefix : String,
   dir : String,
   stage : String,
   cpu : String,
+  controller_prefix : String,
 ) -> Bool {
   let multi = stage == "multi" || stage.has_prefix("multi-")
   let key = if multi { "IMQUIC_MULTI_HOST" } else { "IMQUIC_SINGLE_HOST" }
+  let drain = uses_relay_drain(stage)
   let remote = @env.get_env_var(key)
   @async.with_task_group(group => {
     let (host, port, admin, server) = if remote is Some(host) {
@@ -573,6 +704,12 @@ async fn run_stage(
           "--dispatch=pure",
           "--allow-unauthenticated=true",
           "--node-cache-mib=\{cache}",
+          "--imquic-legacy-goaway=\{drain}",
+          if drain {
+            "--drain-grace-ms=1000"
+          } else {
+            "--drain-grace-ms=3000"
+          },
           "--listen=127.0.0.1:0",
           "--admin-http=127.0.0.1:0",
         ],
@@ -608,13 +745,61 @@ async fn run_stage(
       ("127.0.0.1", port, admin, Some(relay))
     }
     defer (if server is Some(s) { s.cancel() })
-    let controller = prefix + "interop-test"
+    let controller = controller_prefix + "interop-test"
+    let health = async fn(s : @process.Process) {
+      guard s.try_wait() is None &&
+        @process.run(
+          "curl",
+          ["-fsS", "--noproxy", "*", "--max-time", "2", admin + "/healthz"],
+          stdout=@process.redirect_to_file(dir + "/health-after"),
+        ) ==
+        0 &&
+        s.try_wait() is None &&
+        @fs.read_file(dir + "/health-after")
+        .text()
+        .contains("\"status\":\"healthy\"") else {
+        fail("Unhealthy relay after " + stage)
+      }
+    }
     let deliver = async fn() {
-      @process.run("moon", [
+      if drain && server is Some(_) {
+        @fs.write_file(
+          dir + "/relay-options.txt",
+          "--imquic-legacy-goaway=true\n--drain-grace-ms=1000\n",
+        )
+      }
+      let args = [
         "run", "--deny-warn", "scripts/imquic_media.mbtx", "--", dir, prefix, stage,
         host, port, admin, cpu,
-      ]) ==
-      0
+      ]
+      guard server is Some(s) && drain else {
+        return @process.run("moon", args) == 0
+      }
+      // Once delivery has completed, exercise a real relay-initiated drain.
+      // Only this parent can signal its own relay. The child must observe
+      // GOAWAY on every active endpoint and verify the original process logs.
+      let marker = dir + "/viewer-finished"
+      guard !@fs.exists(marker) else { fail("Existing completion marker") }
+      let media = @process.spawn(group, "moon", args, extra_env={
+        "LUNACAST_INTEROP_DRAIN": "1",
+      })
+      while !@fs.exists(marker) {
+        guard media.try_wait() is None && s.try_wait() is None else {
+          fail("Unexpected exit before client completion")
+        }
+        @async.sleep(20)
+      }
+      health(s)
+      guard @process.run("kill", ["-TERM", s.pid.to_string()]) == 0 else {
+        fail("Failed to request local relay drain")
+      }
+      let exit = @async.with_timeout_opt(5000, () => s.wait()).unwrap_or(124)
+      let code = media.wait()
+      @fs.write_file(
+        dir + "/drain.status",
+        "signal=SIGTERM relay=\{exit} media=\{code}\n",
+      )
+      (exit == 0 || exit == -15) && code == 0
     }
     let ok = match stage {
       "isolated" | "continuous" => {
@@ -627,6 +812,10 @@ async fn run_stage(
         control(controller, host, port, dir, true, cpu, transports=[protocol]) ==
         0
       }
+      "stale-late" | "multi-stale-late" => {
+        lose_publisher(group, prefix, port, dir, cpu, admin, single_prefix=true)
+        deliver()
+      }
       "multi-recovery" => {
         lose_publisher(group, prefix, port, dir, cpu, admin)
         deliver()
@@ -638,15 +827,16 @@ async fn run_stage(
         ])
         let after = read_metrics(admin)
         @fs.write_file(dir + "/after.metrics", after + "\n")
+        let delivered = deliver()
         code == 0 &&
         has_metric(after, "subscribe_setup_duration_ms_count", 1) &&
         has_metric(after, "objects_in_total", 0) &&
-        deliver()
+        delivered
       }
       _ => deliver()
     }
-    if server is Some(s) && s.try_wait() is Some(_) {
-      fail("Unexpected relay exit in " + stage)
+    if server is Some(s) && !drain {
+      health(s)
     }
     ok
   })
@@ -660,6 +850,7 @@ async fn suite(
   root : String,
   stages : Array[String],
   cpu : String,
+  controller_prefix? : String,
 ) -> Bool {
   if !@fs.exists(root) {
     @fs.mkdir(root, recursive=true)
@@ -684,7 +875,7 @@ async fn suite(
     }
     let (passed, why) = try {
       let result = @async.with_timeout(120000, () => {
-        run_stage(prefix, dir, stage, cpu)
+        run_stage(prefix, dir, stage, cpu, controller_prefix.unwrap_or(prefix))
       })
       (result, "")
     } catch {
@@ -750,12 +941,196 @@ async fn comparison_controller(
 }
 
 ///|
-/// The unmodified native comparison is diagnostic. A missing log, relay
-/// failure, or failed comparison controller still fails the job.
+/// Record the external failure independently of protocol assertions. A stray
+/// GLib error, a TAP failure, a signal without diagnostic evidence or a
+/// missing log is never interchangeable with the known upstream timer race.
+fn timer_diagnostic(text : String) -> Bool {
+  let mut found = false
+  for line in text.split("\n") {
+    if line.contains("GLib-ERROR") {
+      return false
+    }
+    if line.contains("GLib-CRITICAL") {
+      if !line.contains(
+          "g_source_destroy: assertion 'g_atomic_int_get (&source->ref_count) > 0' failed",
+        ) {
+        return false
+      }
+      found = true
+    }
+  }
+  found
+}
+
+///|
+fn known_endpoint_failure(
+  status : String,
+  tap : String,
+  stderr : String,
+  expected : Array[String],
+  stack~ : String = "",
+) -> Bool {
+  let diagnostic = stderr + "\n" + tap
+  if tap.contains("not ok ") || tap.contains("Bail out!") {
+    return false
+  }
+  let timer = timer_diagnostic(diagnostic)
+  if status.has_suffix(" exit=0 tap_ok=true verdict=1\n") {
+    return timer && verified_tap(tap, expected)
+  }
+  if !timer {
+    // An unrelated diagnostic is never covered by the stack match.
+    guard verdict(0, true, diagnostic) == 0 else { return false }
+    if stack ==
+      "imquic_moq_interop_publish_namespace_accepted moq-interop-test.c:602\n" ||
+      stack == "imquic_moq_interop_ready moq-interop-test.c:497\n" {
+      return expected.contains("subscribe-before-announce") &&
+        status.has_suffix(" exit=139 tap_ok=true verdict=139\n") &&
+        verified_tap(tap, expected)
+    }
+    guard stack == "imquic_quic_next_step quic.c:256\n" else { return false }
+  }
+  // A timer may race even on the first client. Require the full plan and
+  // an exact, successful prefix for every case that had time to complete.
+  let mut passed = 0
+  let mut plan = false
+  for line in tap.split("\n") {
+    if line.has_prefix("1..") {
+      if plan || line != "1..\{expected.length()}" {
+        return false
+      }
+      plan = true
+    }
+    if line.has_prefix("ok ") {
+      if passed >= expected.length() ||
+        line != "ok \{passed+1} - \{expected[passed]}" {
+        return false
+      }
+      passed += 1
+    }
+  }
+  let complete = passed == expected.length()
+  plan &&
+  check_subscriptions(tap, expected[:passed].to_owned()) &&
+  [135, 139].any(n => {
+    status.has_suffix(" exit=\{n} tap_ok=\{complete} verdict=\{n}\n")
+  })
+}
+
+///|
+fn expected_controls(stage : String) -> Array[(String, Array[String])] {
+  let controls = []
+  for transport in ["raw", "wt"] {
+    if stage == "isolated" {
+      for name in cases {
+        controls.push((transport + "-" + name, [name]))
+      }
+    } else if stage == "continuous" ||
+      stage == "fresh-" + transport ||
+      (stage == "recovery" && transport == "wt") {
+      controls.push((transport + "-continuous", cases))
+    }
+  }
+  controls
+}
+
+///|
+/// For reference runs, allow only a demonstrated stock-controller race.
+/// Both the strict --record-pair and every corrected run reject it. Never
+/// turn a failure into a successful stage or overwrite its raw verdict.
+async fn audit_native_stage(
+  base : String,
+  stage : String,
+  allow_reference : Bool,
+) -> (Bool, Int32, Int32, Int32, Int32) {
+  let dir = base + "/" + stage
+  let result = @fs.read_file(dir + ".status").text()
+  let clean = result == "\{stage} passed=true\n"
+  let mut valid = clean ||
+    (allow_reference && result == "\{stage} passed=false\n")
+  if !@fs.exists(dir + "/health-after") ||
+    !@fs.read_file(dir + "/health-after")
+    .text()
+    .contains("\"status\":\"healthy\"") {
+    valid = false
+  }
+  if uses_relay_drain(stage) {
+    let drain = @fs.read_file(dir + "/drain.status").text()
+    if (
+        drain != "signal=SIGTERM relay=0 media=0\n" &&
+        drain != "signal=SIGTERM relay=-15 media=0\n"
+      ) ||
+      !@fs.read_file(dir + "/relay-options.txt")
+      .text()
+      .contains("--imquic-legacy-goaway=true") {
+      valid = false
+    }
+  }
+  let mut failures = 0
+  let mut checks = 0
+  let mut passed = 0
+  let controls = expected_controls(stage)
+  for (name, expected) in controls {
+    let path = dir + "/" + name
+    let status = @fs.read_file(path + ".status").text()
+    let tap = @fs.read_file(path + ".tap").text()
+    let stderr = @fs.read_file(path + ".stderr").text()
+    if expected.contains("subscribe-before-announce") &&
+      !@fs.exists(path + ".outcome") {
+      valid = false
+    }
+    checks += expected.length()
+    passed += tap.split("\n").filter(s => s.has_prefix("ok ")).count()
+    if status == "\{path} exit=0 tap_ok=true verdict=0\n" {
+      if !verified_tap(tap, expected) || verdict(0, true, stderr) != 0 {
+        valid = false
+      }
+    } else {
+      failures += 1
+      let stack = if @fs.exists(path + ".stack") {
+        @fs.read_file(path + ".stack").text()
+      } else {
+        ""
+      }
+      if !allow_reference ||
+        !status.has_prefix(path + " ") ||
+        !known_endpoint_failure(status, tap, stderr, expected, stack~) {
+        valid = false
+      }
+    }
+  }
+  if clean != (failures == 0) {
+    valid = false
+  }
+  // The recovery stage includes a control process AND actual media.
+  if stage == "recovery" {
+    let after = @fs.read_file(dir + "/after.metrics").text()
+    if !has_metric(after, "objects_in_total", 0) ||
+      (
+        failures == 0 &&
+        !has_metric(after, "subscribe_setup_duration_ms_count", 1)
+      ) {
+      valid = false
+    }
+  }
+  if controls.is_empty() || stage == "recovery" {
+    let media = @fs.read_file(dir + "/result.status").text()
+    if !media.has_prefix(stage + " ") ||
+      !media.contains(" exact=true ") ||
+      !media.has_suffix(" passed=true\n") {
+      valid = false
+    }
+  }
+  (valid, controls.length(), failures, passed, checks)
+}
+
+///|
 async fn compare_native(
   examples : String,
   original : String,
   meta : Array[String],
+  full : Bool,
+  fixed_only : Bool,
 ) -> Unit {
   let root = "_build/interop-native/\{@env.now()}"
   guard !@fs.exists(root) else { fail("Existing evidence " + root) }
@@ -764,52 +1139,86 @@ async fn compare_native(
   let work = @fs.tmpdir(prefix="lunacast-imquic-")
   defer @fs.rmdir(work, recursive=true)
   let companion = comparison_controller(examples, work, root)
-  let stages = ["continuous", "fresh-raw", "fresh-wt"]
-  let runs = ["continuous/raw", "continuous/wt", "fresh-raw/raw", "fresh-wt/wt"]
+  let stages = if full {
+    release_stages
+  } else {
+    ["continuous", "fresh-raw", "fresh-wt"]
+  }
   let mut valid = true
   let summary : Array[String] = []
-  for (name, prefix) in [("upstream", original), ("lifecycle-patch", companion)] {
+  let controllers = if fixed_only {
+    [("lifecycle-patch", companion)]
+  } else {
+    [("upstream", original), ("lifecycle-patch", companion)]
+  }
+  for (name, prefix) in controllers {
     for round in 1..<=2 {
       let base = root + "/\{name}/round-\{round}"
-      let ok = suite(prefix, base, stages, "native")
-      let result = "runner=\{name} round=\{round} passed=\{ok}"
-      summary.push(result)
-      @fs.write_file(root + "/summary.txt", summary.join("\n") + "\n")
-      let mut failed_controller = false
-      for run in runs {
-        let path = base + "/" + run + "-continuous"
-        for ext in [".status", ".stderr", ".tap", ".outcome"] {
-          if !@fs.exists(path + ext) {
-            valid = false
+      // Only the control executable varies. The shared library and the pub
+      // and sub examples stay byte-for-byte identical in all four runs.
+      let ok = suite(original, base, stages, "native", controller_prefix=prefix)
+      let mut successes = 0
+      let mut clean = 0
+      let mut total = 0
+      let mut assertions = 0
+      let mut checks = 0
+      let mut inspected = true
+      for stage in stages {
+        let result = @fs.read_file(base + "/" + stage + ".status").text()
+        if result == "\{stage} passed=true\n" {
+          successes += 1
+        }
+        let (accepted, n, failed, tap_ok, plan) = audit_native_stage(
+          base,
+          stage,
+          name == "upstream",
+        ) catch {
+          e => {
+            eprintln("Missing native evidence for \{stage}: \{e}")
+            (false, 0, 0, 0, 0)
           }
         }
-        if @fs.exists(path + ".status") &&
-          !@fs.read_file(path + ".status").text().has_suffix(" verdict=0\n") {
-          failed_controller = true
+        if !accepted {
+          inspected = false
+          eprintln("Inspect \{base}/\{stage}")
         }
+        clean += n - failed
+        total += n
+        assertions += tap_ok
+        checks += plan
       }
-      for stage in stages {
-        let status = @fs.read_file(base + "/" + stage + ".status").text()
-        if status != "\{stage} passed=true\n" &&
-          status != "\{stage} passed=false\n" {
-          valid = false
-        }
-      }
-      if !ok && name == "upstream" && failed_controller {
-        println(
-          "::warning::Default scheduler comparison \{result}, inspect \{base}",
-        )
-      } else if !ok || failed_controller {
+      if !inspected ||
+        ok != (successes == stages.length()) ||
+        (name != "upstream" && !ok) {
         valid = false
+      }
+      let result = "runner=\{name} round=\{round} passed=\{ok} stages=\{successes}/\{stages.length()} processes=\{clean}/\{total} tap=\{assertions}/\{checks} reviewed=\{inspected}"
+      summary.push(result)
+      @fs.write_file(root + "/summary.txt", summary.join("\n") + "\n")
+      println(result)
+      if !ok && name == "upstream" && inspected {
+        println(
+          "::warning::Stock imquic failed under the default scheduler. Endpoint diagnostic in \{base}.",
+        )
       }
     }
   }
   guard valid else { fail("Inspect " + root) }
-  println("IMQUIC_COMPARISON_RECORDED " + root)
+  println(
+    (if fixed_only {
+      "IMQUIC_LIFECYCLE_OK "
+    } else {
+      "IMQUIC_COMPARISON_RECORDED "
+    }) +
+    root,
+  )
 }
 
 ///|
-async fn record(strict : Bool, compare : Bool) -> Unit {
+async fn record(mode : String) -> Unit {
+  @env.unset_env_var("LUNACAST_INTEROP_DRAIN")
+  let strict = mode != "--record"
+  let fixed_only = mode == "--lifecycle-pair"
   guard @env.get_env_var("IMQUIC_EXAMPLES_DIR") is Some(examples) &&
     examples.has_prefix("/") else {
     fail(
@@ -824,8 +1233,14 @@ async fn record(strict : Bool, compare : Bool) -> Unit {
   ]).run()
   let prefix = clients(examples)
   let (runner, meta) = provenance(examples, prefix, strict)
-  if compare {
-    compare_native(examples, prefix, meta)
+  if mode.has_prefix("--compare-native") || fixed_only {
+    compare_native(
+      examples,
+      prefix,
+      meta,
+      mode != "--compare-native",
+      fixed_only,
+    )
     guard provenance(examples, prefix, strict) == (runner, meta) else {
       fail("Original inputs changed during comparison")
     }
@@ -856,8 +1271,16 @@ async fn record(strict : Bool, compare : Bool) -> Unit {
 ///|
 async fn main {
   let args = @env.args()
-  if args is [_, "--record" | "--record-pair" | "--compare-native"] {
-    record(args[1] != "--record", args[1] == "--compare-native")
+  if args
+    is [
+      _,
+      "--record"
+      | "--record-pair"
+      | "--compare-native"
+      | "--compare-native-full"
+      | "--lifecycle-pair",
+    ] {
+    record(args[1])
     return
   }
   if args is [_, "--suite", _] || args is [_, "--suite", _, "--continuous"] {
@@ -919,6 +1342,47 @@ async fn main {
         fail("malformed TAP accepted")
       }
     }
+    let diagnostic = "GLib-CRITICAL **: g_source_destroy: assertion 'g_atomic_int_get (&source->ref_count) > 0' failed"
+    let accepted_timer = "x exit=0 tap_ok=true verdict=1\n"
+    let simple = "1..1\nok 1 - setup-only\n"
+    let single = ["setup-only"]
+    guard known_endpoint_failure(accepted_timer, simple, diagnostic, single) &&
+      !known_endpoint_failure(
+        accepted_timer, simple, "GLib-CRITICAL: other", single,
+      ) &&
+      !known_endpoint_failure(
+        accepted_timer,
+        simple + "not ok 1",
+        diagnostic,
+        single,
+      ) &&
+      !known_endpoint_failure(
+        "x exit=139 tap_ok=false verdict=139\n", "1..1\n", "", single,
+      ) &&
+      !known_endpoint_failure(accepted_timer, "", diagnostic, single) &&
+      known_endpoint_failure(
+        "x exit=139 tap_ok=false verdict=139\n", "1..1\n", diagnostic, single,
+      ) &&
+      !known_endpoint_failure(
+        "x exit=139 tap_ok=true verdict=139\n", "1..1\n", diagnostic, single,
+      ) &&
+      !known_endpoint_failure(
+        "x exit=139 tap_ok=false verdict=139\n",
+        "1..2\nok 1 - announce-subscribe\n",
+        diagnostic,
+        ["announce-subscribe", "subscribe-before-announce"],
+      ) &&
+      !known_endpoint_failure(
+        accepted_timer,
+        simple,
+        diagnostic + "\nGLib-CRITICAL: other",
+        single,
+      ) &&
+      release_stages.filter(uses_relay_drain).length() == 20 &&
+      expected_controls("isolated").length() == 14 &&
+      expected_controls("recovery").length() == 1 else {
+      fail("Invalid reference classification")
+    }
     let root = @fs.tmpdir(prefix="lunacast-tap-")
     defer @fs.rmdir(root, recursive=true)
     let mut tap = "1..\{cases.length()}\n"
@@ -929,6 +1393,32 @@ async fn main {
     let early = "# Subtests: subscribe-before-announce\n    ok 2 - subscriber subscribed to track\n"
     let rejected = "    ok 3 - subscriber received error to subscription\n"
     let verbose = accepted + early + rejected
+    let callback = stack_signature(
+        "Program terminated with signal SIGSEGV\n#0  imquic_moq_interop_publish_namespace_accepted (conn=...) at moq-interop-test.c:602\n",
+      ) +
+      "\n"
+    let isolated = ["subscribe-before-announce"]
+    let signal = "x exit=139 tap_ok=true verdict=139\n"
+    let report = "1..1\n" +
+      early +
+      rejected +
+      "ok 1 - subscribe-before-announce\n"
+    guard known_endpoint_failure(signal, report, "", isolated, stack=callback) &&
+      !known_endpoint_failure(signal, report, "", isolated) &&
+      !known_endpoint_failure(signal, simple, "", single, stack=callback) &&
+      !known_endpoint_failure(
+        signal,
+        report,
+        "GLib-ERROR",
+        isolated,
+        stack=callback,
+      ) &&
+      !known_endpoint_failure(signal, "1..1\n", "", isolated, stack=callback) &&
+      stack_signature(
+        "Program terminated with signal SIGSEGV\n#0 unknown function",
+      ).is_empty() else {
+      fail("Invalid endpoint backtrace classification")
+    }
     let (plain, argv) = control_args("native", "/a b/c")
     let (batch, flags) = control_args("2", "/a b/c")
     guard plain == "/a b/c" &&

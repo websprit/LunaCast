@@ -36,16 +36,29 @@ fn objects(body : String, sent : Bool) -> (Array[String], Array[String]) {
       l.contains("status=NORMAL_OBJECT") &&
       !(l.contains("payload=0 bytes") && l.contains("eos=1")) {
       let fields : Array[String] = []
+      let mut subgroup = ""
+      let mut priority = ""
       for token in l.split(", ") {
         if token.has_prefix("group=") ||
           token.has_prefix("id=") ||
           token.has_prefix("payload=") ||
-          token.has_prefix("properties=") ||
-          token.has_prefix("delivery=") {
+          token.has_prefix("properties=") {
           fields.push(token.to_owned())
+        } else if token.has_prefix("delivery=") {
+          fields.push(subgroup)
+          fields.push(priority)
+          fields.push(token.to_owned())
+        } else if token.split_once(" ") is Some((value, _)) {
+          // The demo logs different (first, end) callback flags on
+          // each side. Only the subgroup ID and priority are on the wire.
+          if value.has_prefix("subgroup=") {
+            subgroup = value.to_owned()
+          } else if value.has_prefix("priority=") {
+            priority = value.to_owned()
+          }
         }
       }
-      if fields.length() == 5 {
+      if fields.length() == 7 && !subgroup.is_empty() && !priority.is_empty() {
         keys.push(fields.join("/"))
       } else {
         keys.push(if sent { "invalid source" } else { "invalid receiver" })
@@ -261,6 +274,22 @@ fn self_test() -> Unit raise {
     !clean_exit("GLib-ERROR\n" + final_log, "") else {
     fail("Incomplete or late endpoint callbacks must fail the run")
   }
+  let good = "[moq-pub/1] Got a GOAWAY: (null) (timeout=10000ms)\n"
+  guard saw_goaway(good + final_log) &&
+    !saw_goaway(good + good + final_log) &&
+    !saw_goaway("Broken GOAWAY\n" + final_log) &&
+    !saw_goaway("Error parsing MoQ message\n" + good) else {
+    fail("Expected exactly one parsed GOAWAY")
+  }
+  guard clean_viewer_drain(good + final_log) &&
+    !clean_viewer_drain(
+      good + "Subscription via ID 0 is done, using 1 streams\n" + final_log,
+    ) &&
+    !clean_viewer_drain(
+      "Stream 7 has been reset by the peer\n" + good + final_log,
+    ) else {
+    fail("A node shutdown must not terminate a live publication")
+  }
   let request = "[moq-pub/1] Incoming subscribe for 'interop--video' (ID 1)"
   let cancelled = "Got RESET_STREAM for unknown STREAM 1: 1 (Cancelled)"
   let ready = [request, request, "", request, request, request]
@@ -277,7 +306,7 @@ fn self_test() -> Unit raise {
       "Cannot release the matching publisher before the other requests arrive",
     )
   }
-  let common = "group=0, id=1, payload=2 bytes, properties=0, delivery=OBJECT_DATAGRAM, status=NORMAL_OBJECT, eos=0\n"
+  let common = "group=0, subgroup=0 (first=1), id=1, priority=0 (omitted), payload=2 bytes, properties=0, delivery=OBJECT_DATAGRAM, status=NORMAL_OBJECT, eos=0\n"
   let sent = "  -- 2026-01-01 01:02:03\nSent object: x, " + common
   let rx = "Incoming object: x, " + common + "  -- 03\n"
   let source = sent + sent + sent
@@ -287,10 +316,32 @@ fn self_test() -> Unit raise {
     !validate(source, sub, "sg").1 &&
     !validate(source, sub.replace(old="03", new="00"), "dg").1 &&
     !validate(source, sub.replace(old="id=1", new="id=3"), "dg").1 &&
+    !validate(source, sub.replace(old="subgroup=0", new="subgroup=2"), "dg").1 &&
+    !validate(source, sub.replace(old="priority=0", new="priority=3"), "dg").1 &&
     !validate(source, sub + rx, "dg").1 &&
     !validate(source, "Subscription 0 accepted", "recovery").1 &&
     !validate(source, "", "recovery").1 else {
     fail("Object verification failed")
+  }
+  let first = "  -- 2026-01-01 01:02:03\nSent object: x, group=0, subgroup=0 (first=1), id=0, priority=0 (omitted), payload=17 bytes, properties=0, delivery=STREAM_HEADER_SUBGROUP, status=NORMAL_OBJECT, eos=0\n"
+  let five = first + sent + sent + sent + sent
+  let head = "2026-01-01 01:02:\n03\n"
+  let all = head + "03\n03\n03\n"
+  guard continuing_delivery(five, head, all, 1) &&
+    !continuing_delivery(
+      five.replace(old="priority=", new="missing="),
+      head,
+      all,
+      1,
+    ) &&
+    !continuing_delivery(five, "", all, 1) &&
+    !continuing_delivery(five, all, all, 1) &&
+    !continuing_delivery(five, "00", all, 1) &&
+    !continuing_delivery(five, head, all + "03\n", 1) &&
+    !continuing_delivery(five, head, all, 2) &&
+    !continuing_delivery(five, head, all, 0) &&
+    !continuing_delivery(source, head, all, 1) else {
+    fail("A new announcement must not interrupt or duplicate the live stream")
   }
   let cleanup = "lunacast_active_peers{} 1\nlunacast_active_tracks{} 0\n" +
     "lunacast_subscribe_setup_duration_ms_count{} 2\nlunacast_upstream_setup_duration_ms_count{} 2\n" +
@@ -375,12 +426,33 @@ fn other_publishers_requested(
 fn cli_delivery(source : String, data : String) -> Bool {
   let (meta, parts) = objects(source, true)
   meta.length() >= 2 &&
+  !meta.contains("invalid source") &&
   parts.length() == meta.length() &&
   meta[0].contains("/id=0/") &&
   meta[1].contains("/id=1/") &&
   parts[0].length() == 17 &&
   parts[1].length() == 2 &&
   data == parts[0] + "\n" + parts[1] + "\n"
+}
+
+///|
+/// Compare the captured prefix, the final output and a single completed
+/// publisher log per process. Keep I/O outside the verdict.
+fn continuing_delivery(
+  source : String,
+  before : String,
+  data : String,
+  second_requests : Int32,
+) -> Bool {
+  let (meta, parts) = objects(source, true)
+  second_requests == 1 &&
+  meta.length() >= 5 &&
+  !meta.contains("invalid source") &&
+  parts.length() == meta.length() &&
+  !before.is_empty() &&
+  data.has_prefix(before) &&
+  data.length() > before.length() &&
+  data == parts[:5].to_owned().join("\n") + "\n"
 }
 
 ///|
@@ -395,13 +467,30 @@ async fn check_rendezvous(
 ) -> Bool {
   let late = mode.has_suffix("late")
   let missing = mode.has_suffix("missing")
-  let count = if mode.has_suffix("owners") { 6 } else { 1 }
-  let owner = if mode == "multi-local-owners" { 3 } else { count }
+  let wrong = mode.has_suffix("wrong-first")
+  let additional = mode.has_suffix("additional")
+  let stale = mode.has_suffix("stale-late")
+  let count = if mode.has_suffix("owners") {
+    6
+  } else if wrong || additional {
+    2
+  } else {
+    1
+  }
+  let owner = if mode == "multi-local-owners" {
+    3
+  } else if additional {
+    1
+  } else {
+    count
+  }
+  let workers = if mode.has_prefix("multi-") { 4 } else { 1 }
   let target = if missing { "absent" } else { "video" }
   let data_path = dir + "/frames.txt"
   let client = "_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe"
   @async.with_task_group(group => {
-    let subscribe = async fn() {
+    let subscribe = async fn(expiry : Bool) {
+      let stem = if expiry { dir + "/expiry" } else { dir + "/sub" }
       @process.spawn(
         group,
         client,
@@ -415,19 +504,45 @@ async fn check_rendezvous(
           "--track",
           target,
           "--max-objects",
-          "2",
+          if additional {
+            "5"
+          } else {
+            "2"
+          },
           "--timeout-ms",
           "4000",
+          "--rendezvous-ms",
+          if expiry {
+            "700"
+          } else if missing {
+            "0"
+          } else {
+            "4000"
+          },
           "--framing",
           "line",
+          // Use the live stdout path for a continuing stream. Finite
+          // external files intentionally buffer a reorder window until EOF.
           "--output",
-          data_path,
+          if additional {
+            "-"
+          } else if expiry {
+            stem + ".frames"
+          } else {
+            data_path
+          },
         ],
-        stdout=@process.redirect_to_file(dir + "/sub.out"),
-        stderr=@process.redirect_to_file(dir + "/sub.err"),
+        stdout=@process.redirect_to_file(
+          if additional {
+            data_path
+          } else {
+            stem + ".out"
+          },
+        ),
+        stderr=@process.redirect_to_file(stem + ".err"),
       )
     }
-    let first = if late { Some(subscribe()) } else { None }
+    let mut first = if late { Some(subscribe(false)) } else { None }
     if first is Some(viewer) {
       let path = dir + "/pending.metrics"
       @async.sleep(450)
@@ -438,19 +553,54 @@ async fn check_rendezvous(
           stdout=@process.redirect_to_file(path),
         ) ==
         0 &&
-        @fs.read_file(path)
-        .text()
-        .split("\n")
-        .any(line => {
-          line.has_prefix("lunacast_active_peers{") && line.has_suffix("} 1")
-        }) else {
+        metric(@fs.read_file(path).text(), "active_peers", workers~) ==
+        (if stale { 2 } else { 1 }) else {
         fail("Missing live subscriber before announcement")
       }
     }
-    let pubs = []
+    let pubs : Array[@process.Process] = []
     let exe = prefix + "pub"
+    let mut before = ""
+    let tag = "Incoming subscribe for 'interop--" + target + "'"
     for i in 1..<=count {
-      let track = if i == owner { "video" } else { "other-" + i.to_string() }
+      if i == 2 && (wrong || additional) {
+        // First force a real negative reply, or establish actual traffic
+        // on the first source, before admitting a second announcement.
+        @async.sleep(250)
+        let viewer = subscribe(false)
+        first = Some(viewer)
+        for _ in 0..<100 {
+          let asked = @fs.read_file(dir + "/pub-1.out").text().contains(tag)
+          if additional && @fs.exists(data_path) {
+            before = @fs.read_file(data_path).text()
+          }
+          if asked && (!additional || !before.is_empty()) {
+            break
+          }
+          @async.sleep(20)
+        }
+        if wrong {
+          @async.sleep(450)
+        }
+        guard viewer.try_wait() is None &&
+          pubs[0].try_wait() is None &&
+          @fs.read_file(dir + "/pub-1.out").text().contains(tag) &&
+          (if wrong { !@fs.exists(data_path) } else { !before.is_empty() }) else {
+          fail("No matching first-source condition before second announcement")
+        }
+        if additional {
+          @fs.write_file(dir + "/before-second.frames", before)
+        }
+        @fs.write_file(
+          dir + "/before-second.status",
+          "first_requested=true receiving=\{additional} bytes=\{before.length()}\n",
+        )
+      }
+      let track = if i == owner || additional {
+        "video"
+      } else {
+        "other-" + i.to_string()
+      }
       let args = [
         "-r", host, "-R", port, "-q", "-M", "23", "-n", "interop", "-N", track, "-D",
         "subgroup",
@@ -484,12 +634,27 @@ async fn check_rendezvous(
       }
       guard ready else { fail("Publisher failed to announce: " + path) }
     }
+    if additional {
+      guard first is Some(sub) else { fail("No viewer") }
+      for _ in 0..<100 {
+        if @fs.read_file(dir + "/pub-2.out").text().contains(tag) {
+          break
+        }
+        @async.sleep(15)
+      }
+      guard sub.try_wait() is None &&
+        @fs.read_file(dir + "/pub-2.out").text().contains(tag) else {
+        fail(
+          "Additional publisher did not receive a subscription during live delivery",
+        )
+      }
+    }
     let viewer = match first {
       Some(p) => p
       None => {
         @async.sleep(250)
         if count == 1 {
-          subscribe()
+          subscribe(false)
         } else {
           // Delay only the matching publisher in this fan-out fixture. It
           // has already announced. Resume as soon as the other five have
@@ -506,7 +671,7 @@ async fn check_rendezvous(
               fail("Failed to resume the matching publisher")
             }
           })
-          let pending = subscribe()
+          let pending = subscribe(false)
           let observed = @async.with_timeout_opt(1500, () => {
             while pending.try_wait() is None && winner.try_wait() is None {
               let logs = []
@@ -535,16 +700,50 @@ async fn check_rendezvous(
     if code == 124 {
       viewer.cancel()
     }
+    if missing {
+      // Issue both wire requests. No wait produces DOES_NOT_EXIST. A
+      // positive wait must survive a negative upstream response until its
+      // own deadline, with no bytes or placeholder SUBSCRIBE_OK.
+      let start = @async.now()
+      let expiry = subscribe(true)
+      let status = @async.with_timeout_opt(6500, () => expiry.wait()).unwrap_or(
+        124,
+      )
+      let elapsed = @async.now() - start
+      let denied = @fs.read_file(dir + "/expiry.err")
+        .text()
+        .contains("SUBSCRIBE rejected with MOQT error code 2\n")
+      let empty = !@fs.exists(dir + "/expiry.frames")
+      @fs.write_file(
+        dir + "/expiry.status",
+        "exit=\{status} elapsed_ms=\{elapsed} timeout=\{denied} unopened=\{empty}\n",
+      )
+      guard status == 1 && elapsed >= 700L && denied && empty else {
+        fail("Wrong explicit rendezvous timeout")
+      }
+    }
     let mut clean = true
-    for p in pubs {
-      if p.try_wait() is Some(_) ||
-        @process.run("kill", ["-TERM", p.pid.to_string()]) != 0 {
-        clean = false
+    let drain = admin != "-" &&
+      @env.get_env_var("LUNACAST_INTEROP_DRAIN") == Some("1")
+    if drain {
+      for p in pubs {
+        if p.try_wait() is Some(_) {
+          clean = false
+        }
+      }
+      @fs.write_file(dir + "/viewer-finished", "subscriber=\{code}\n")
+    } else {
+      for p in pubs {
+        if p.try_wait() is Some(_) ||
+          @process.run("kill", ["-TERM", p.pid.to_string()]) != 0 {
+          clean = false
+        }
       }
     }
     let mut requested = 0
     let mut senders = 0
     let mut expected = ""
+    let mut second_requests = 0
     for i, p in pubs {
       let exit = @async.with_timeout_opt(4000, () => p.wait()).unwrap_or(124)
       if exit == 124 {
@@ -554,10 +753,15 @@ async fn check_rendezvous(
       let log = @fs.read_file(path + ".out").text()
       let diagnostic = @fs.read_file(path + ".err").text()
       @fs.write_file(path + ".status", "exit=\{exit}\n")
-      if exit != 0 || !clean_exit(log, diagnostic) {
+      if exit != 0 ||
+        !clean_exit(log, diagnostic) ||
+        (drain && !saw_goaway(log)) {
         clean = false
       }
-      if log.contains("Incoming subscribe for 'interop--" + target + "'") {
+      if additional && i == 1 {
+        second_requests = log.split(tag).count() - 1
+      }
+      if log.contains(tag) {
         requested += 1
       }
       if log.contains("Sent object:") {
@@ -573,7 +777,14 @@ async fn check_rendezvous(
       ""
     }
     let err = @fs.read_file(dir + "/sub.err").text()
-    let exact = if missing {
+    let exact = if additional {
+      let valid = continuing_delivery(expected, before, data, second_requests)
+      @fs.write_file(
+        dir + "/delivery.status",
+        "second_requests=\{second_requests} prefix=\{data.has_prefix(before)} bytes=\{data.length()} valid=\{valid}\n",
+      )
+      code == 0 && valid
+    } else if missing {
       code == 1 &&
       err.contains("SUBSCRIBE rejected with MOQT error code 16") &&
       data.is_empty() &&
@@ -604,6 +815,20 @@ async fn finish_client(child : @process.Process) -> Int32 {
 ///|
 /// A callback after the endpoint has shut down is a teardown failure
 /// even if all payloads matched and the client returned zero.
+fn saw_goaway(output : String) -> Bool {
+  output.split("Got a GOAWAY:").count() == 2 &&
+  !output.contains("Broken GOAWAY") &&
+  !output.contains("Error parsing MoQ message")
+}
+
+///|
+fn clean_viewer_drain(log : String) -> Bool {
+  saw_goaway(log) &&
+  !log.contains("is done, using") &&
+  !log.contains("has been reset by the peer")
+}
+
+///|
 fn clean_exit(output : String, diagnostic : String) -> Bool {
   finished(output) && glib_ok(output, diagnostic)
 }
@@ -634,7 +859,9 @@ async fn main {
   }
   if mode.has_suffix("late") ||
     mode.has_suffix("missing") ||
-    mode.has_suffix("owners") {
+    mode.has_suffix("owners") ||
+    mode.has_suffix("wrong-first") ||
+    mode.has_suffix("additional") {
     if !check_rendezvous(dir, prefix, mode, host, port, admin, cpu) {
       @env.exit(1)
     }
@@ -724,13 +951,26 @@ async fn main {
       }
     }
     let active = subscriber.try_wait() is None && publisher.try_wait() is None
-    // Let the publisher finish before a viewer teardown can cancel its
-    // request stream. PUBLISH_DONE may also stop the subscriber by itself.
-    let p = finish_client(publisher)
-    let s = finish_client(subscriber)
+    let drain = admin != "-" &&
+      !recovery &&
+      @env.get_env_var("LUNACAST_INTEROP_DRAIN") == Some("1")
+    let (p, s) = if drain {
+      @fs.write_file(dir + "/viewer-finished", "active=\{active}\n")
+      (
+        @async.with_timeout_opt(4000, () => publisher.wait()).unwrap_or(124),
+        @async.with_timeout_opt(4000, () => subscriber.wait()).unwrap_or(124),
+      )
+    } else {
+      // Recovery requires a live relay after publisher retirement. Close
+      // in order so a subscriber cannot cancel a finishing publication.
+      let first = finish_client(publisher)
+      (first, finish_client(subscriber))
+    }
     let sent = @fs.read_file(dir + "/pub.out").text()
     let received = @fs.read_file(sub_path).text()
-    let closed = finished(sent) && finished(received)
+    let closed = finished(sent) &&
+      finished(received) &&
+      (!drain || (saw_goaway(sent) && clean_viewer_drain(received)))
     let clean = glib_ok(sent, @fs.read_file(dir + "/pub.err").text()) &&
       glib_ok(received, @fs.read_file(dir + "/sub.err").text())
     let (n, equal) = validate(sent, received, mode)

@@ -3,7 +3,7 @@
 /// and mounted secret-file loader (`server/config_parse.mbt`).
 
 ///|
-pub let version_string : String = "lunacast 0.2.5 (draft-ietf-moq-transport-23)"
+pub let version_string : String = "lunacast 0.2.6 (draft-ietf-moq-transport-23)"
 
 ///|
 fn parse_u32_simple(s : StringView) -> Int32? {
@@ -176,6 +176,7 @@ pub fn parse_cli_args(
     "",
   )
   let mut drain_grace_ms = base.drain_grace_ms
+  let mut imquic_legacy_goaway = base.imquic_legacy_goaway
   let mut cluster_kind = base.cluster_kind
   let mut cluster_endpoints = base.cluster_endpoints
   let mut gossip_listen_udp = base.gossip_listen_udp
@@ -619,6 +620,12 @@ pub fn parse_cli_args(
         } else {
           return Err("--admin-token-file must not be empty")
         }
+      "imquic-legacy-goaway" =>
+        match val {
+          "true" => imquic_legacy_goaway = true
+          "false" => imquic_legacy_goaway = false
+          _ => return Err("--imquic-legacy-goaway must be true or false")
+        }
       "drain-grace-ms" =>
         match parse_u32_simple(val) {
           Some(ms) if ms >= 0 && ms <= 300_000 => drain_grace_ms = ms
@@ -862,6 +869,7 @@ pub fn parse_cli_args(
     metrics_token: "",
     metrics_token_file,
     drain_grace_ms,
+    imquic_legacy_goaway,
     cluster_kind,
     cluster_endpoints,
     gossip_listen_udp,

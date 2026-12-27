@@ -42,7 +42,7 @@ priv struct ActiveL3Pull {
 priv struct WorkerRunCtx {
   dir : &@cluster.ClusterDirectory
   clock : @driver.MonotonicClock
-  pending_ns_announces : @async.Queue[@wire.TrackNamespace]
+  pending_ns_announces : @async.Queue[(@wire.TrackNamespace, @relay.PeerId?)]
   pending_ns_withdraws : @async.Queue[@wire.TrackNamespace]
   mut bound_quic_addr : @socket.Addr?
   mut bound_mesh_addr : @socket.Addr?
@@ -222,7 +222,9 @@ struct WorkerRuntime {
   mesh_sess_refs : Map[Bytes, @driver.QuicPeer]
   mesh_peer_to_cid : Map[@relay.PeerId, Bytes]
   loop_pulls : @cascade.LoopPullTable
+  selecting_sources : Map[Bytes, (@wire.FullTrackName, @async.Queue[Unit])]
   active_l2_pulls : Map[Bytes, ActiveL2Pull]
+  shutdown_l2_aliases : Array[UInt64]
   sibling_fetches : SiblingFetchLimits
   active_l3_pulls : Map[Bytes, ActiveL3Pull]
   route_leases : RouteLeases
@@ -230,6 +232,7 @@ struct WorkerRuntime {
   cascade_tree : CascadeTreeState
   pending_loop_reqs : @async.Queue[(Byte, UInt32, @wire.FullTrackName)]
   sibling_loops : Array[(Byte, String)]
+  mut namespace_cursor : Int32
   sibling_ns_owners : Map[Bytes, (@wire.TrackNamespace, Array[Byte])]
   // Track the publication instance separately from a user's token generation.
   local_room_tracks : Map[RoomTrackKey, (@relay.PeerId, Int64)]
@@ -374,7 +377,9 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     mesh_sess_refs: Map([]),
     mesh_peer_to_cid: Map([]),
     loop_pulls: @cascade.LoopPullTable::new(),
+    selecting_sources: Map([]),
     active_l2_pulls: Map([]),
+    shutdown_l2_aliases: [],
     sibling_fetches: SiblingFetchLimits::new(),
     active_l3_pulls: Map([]),
     route_leases: RouteLeases::new(),
@@ -382,6 +387,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     cascade_tree: CascadeTreeState::new(),
     pending_loop_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
     sibling_loops,
+    namespace_cursor: 0,
     sibling_ns_owners: Map([]),
     local_room_tracks: Map([]),
     publication_seq: @async.now() * 1000L,
@@ -639,13 +645,12 @@ fn WorkerRuntime::query_external_ns_suffixes(
   now_ms : UInt64,
 ) -> Array[@wire.TrackNamespace] {
   let out : Array[@wire.TrackNamespace] = []
+  let seen : Set[Array[Bytes]] = Set([])
   let push_unique = fn(sfx : @wire.TrackNamespace) -> Unit {
-    for existing in out {
-      if existing == sfx {
-        return
-      }
+    if !seen.contains(sfx.parts) {
+      seen.insert(sfx.parts)
+      out.push(sfx)
     }
-    out.push(sfx)
   }
   for _, entry in self.sibling_ns_owners {
     if extract_ns_suffix(sub_prefix, entry.0) is Some(sfx) {
@@ -676,9 +681,10 @@ fn WorkerRuntime::fanout_external_ns_event(
   now_us : Int64,
 ) -> Unit {
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-  // Never emit `NAMESPACE_DONE` if any local, sibling, or remote source still publishes `ns`!
+  // Coalesce only external sources here. Each watch merges them with
+  // its own local publishers, excluding the observer itself.
   if !is_announce {
-    if self.has_remaining_local_ns(ns) || self.has_any_sibling_ns(ns) {
+    if self.has_any_sibling_ns(ns) {
       return
     }
     let rem = ctx.dir.lookup_sub_namespaces(
@@ -691,9 +697,6 @@ fn WorkerRuntime::fanout_external_ns_event(
         return
       }
     }
-  } else if self.has_remaining_local_ns(ns) {
-    // Already announced by local publisher.
-    return
   }
 
   let emit_on_map = fn(
@@ -704,21 +707,7 @@ fn WorkerRuntime::fanout_external_ns_event(
       if pc.closed {
         continue
       }
-      let mut sent_any = false
-      for entry in pc.req_streams {
-        if entry.1 is SubNamespace(_, sub_prefix) &&
-          extract_ns_suffix(sub_prefix, ns) is Some(sfx) {
-          let msg = if is_announce {
-            @wire.ControlMsg::Namespace(suffix=sfx, params=[])
-          } else {
-            @wire.ControlMsg::NamespaceDone(suffix=sfx)
-          }
-          if pc.moqt.send_namespace_msg(entry.0, msg) {
-            sent_any = true
-          }
-        }
-      }
-      if sent_any {
+      if send_external_namespace_event(pc.moqt, pc.req_streams, ns, is_announce) {
         if sess_map.get(cid) is Some(s) {
           pc.flush_moqt(s, now_us)
         }
@@ -772,7 +761,12 @@ pub fn WorkerRuntime::trigger_local_goaway(
   let mut notified = 0
   for cid, pconn in self.conns {
     if self.sess_refs.get(cid) is Some(sess) {
-      pconn.send_graceful_drain(sess, new_uri, now_us)
+      pconn.send_graceful_drain(
+        sess,
+        new_uri,
+        now_us,
+        legacy_goaway=self.cfg.imquic_legacy_goaway,
+      )
       notified += 1
     }
   }
@@ -880,38 +874,5 @@ fn WorkerRuntime::remove_local_ns_if_unused(
     self.route_leases.dirty = true
     self.local_published_ns.remove(key)
     ignore(withdraw_q.try_put(ns) catch { _ => false })
-  }
-}
-
-///|
-fn WorkerRuntime::fail_all_cascade_waits(
-  self : WorkerRuntime,
-  ctx : WorkerRunCtx,
-  tr : @wire.FullTrackName,
-  code : UInt64,
-  reason : Bytes,
-) -> Unit {
-  let now_us = ctx.clock.now_us()
-  for cid, pc in self.conns {
-    if self.sess_refs.get(cid) is Some(s) {
-      pc.fail_cascade_wait(s, tr, code, reason, now_us)
-    }
-  }
-  for cid, pc in self.mesh_conns {
-    if self.mesh_sess_refs.get(cid) is Some(s) {
-      pc.fail_cascade_wait(s, tr, code, reason, now_us)
-    }
-  }
-  for _, wp in self.ws_peers {
-    let mut i = 0
-    while i < wp.pending_rendezvous.length() {
-      let rv = wp.pending_rendezvous[i]
-      if rv.is_cascade_wait && rv.track == tr {
-        ignore(wp.pending_rendezvous.remove(i))
-        (wp.cascade_err_fn)(rv.stream_id, code, reason)
-      } else {
-        i += 1
-      }
-    }
   }
 }

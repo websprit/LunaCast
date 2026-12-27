@@ -70,6 +70,7 @@ struct LunaCastConfig {
   metrics_token : String
   metrics_token_file : String
   drain_grace_ms : Int32
+  imquic_legacy_goaway : Bool
   cluster_kind : DirectoryKind
   cluster_endpoints : Array[String]
   gossip_listen_udp : String
@@ -493,6 +494,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     metrics_token: "",
     metrics_token_file: "",
     drain_grace_ms: 3000,
+    imquic_legacy_goaway: false,
     cluster_kind: StandaloneDir,
     cluster_endpoints: [],
     gossip_listen_udp: "127.0.0.1:0",
@@ -581,6 +583,7 @@ pub fn LunaCastConfig::with_overrides(
   enable_debug_http? : Bool,
   admin_token? : String,
   drain_grace_ms? : Int32,
+  imquic_legacy_goaway? : Bool,
   cluster_kind? : DirectoryKind,
   cluster_endpoints? : Array[String],
   gossip_listen_udp? : String,
@@ -746,6 +749,9 @@ pub fn LunaCastConfig::with_overrides(
     metrics_token: self.metrics_token,
     metrics_token_file: self.metrics_token_file,
     drain_grace_ms: dg,
+    imquic_legacy_goaway: imquic_legacy_goaway.unwrap_or(
+      self.imquic_legacy_goaway,
+    ),
     cluster_kind: cluster_kind.unwrap_or(self.cluster_kind),
     cluster_endpoints: match cluster_endpoints {
       Some(a) => a.copy()

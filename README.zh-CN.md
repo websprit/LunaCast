@@ -4,7 +4,7 @@
 
 **LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **LunaCast `v0.2.5`** · [最新发布版本及下载](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast `v0.2.6`** · [最新发布版本及下载](https://github.com/websprit/LunaCast/releases/latest)
 >
 > 作为库使用时可安装 [Mooncakes 模块](https://mooncakes.io/docs/websprit/lunacast)。Linux x86-64 和 macOS arm64 的发布压缩包在 `bin/` 提供默认工具，在 `pure/` 提供纯 MoonBit 版服务端和 CLI，在 `web/` 提供浏览器文件。 预编译的 Apple 芯片版本要求 macOS 26.0 或更高版本。其他系统可参考[源码构建说明](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)，需具备本机 C 工具链。下载后可用 `shasum -a 256 -c SHA256SUMS.txt` 核对同一目录中的全部附件。
 
@@ -90,9 +90,13 @@ moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
 
 准备好 Bash、Python 3 和 `shasum` 后，在仓库根目录运行 [`./scripts/test_cli_e2e.sh`](https://github.com/websprit/LunaCast/blob/main/scripts/test_cli_e2e.sh)。脚本会启动本地中继，在 `cli/plain/test` 命名空间的 `data` 轨道上发送 3 个对象，并比较订阅端输出与原始输入的 SHA-256。脚本还会检查加密传输和缓存回取。全部通过时，最后一行显示 `ALL_CLI_E2E_PASSED`。
 
-要将指定数量的对象写入文件，请使用 `lunacast-cli subscribe --output <path> --max-objects <N>`，其中 N 为正整数。CLI 按组 ID 和对象 ID 对不同 QUIC 流收到的对象排序，最多缓冲 32 个对象，载荷与属性合计不超过 8 MiB。收到 `PUBLISH_DONE` 后，CLI 会在空闲超时期限内等待迟到的流。`--timeout-ms 0` 关闭实时接收的空闲超时，初次订阅和结束后等待迟到流的期限仍为 5 秒。
+要将指定数量的对象写入文件，请使用 `lunacast-cli subscribe --output <path> --max-objects <N>`，其中 N 为正整数。该请求从起点按升序订阅。CLI 按组 ID 和对象 ID 对不同 QUIC 流收到的对象排序，最多缓冲 32 个对象，载荷与属性合计不超过 8 MiB。收到 `PUBLISH_DONE` 后，CLI 会在空闲超时期限内等待迟到的流。`--timeout-ms 0` 关闭实时接收的空闲超时，初次订阅和结束后等待迟到流的期限仍为 5 秒。 用 `--rendezvous-ms` 单独控制等待发布者的时长，范围 0 到 30000 毫秒。设为 0 后仍有网络应答超时，缺轨时立即返回错误 16。正数等待到期则返回错误 2。默认跟随初始订阅超时时长。
 
 接收数量不足、订阅中断、检测到子组重置或迟到对象应排在已写入数据之前时，命令返回非零状态并保留部分文件。标准输出和未指定数量的订阅仍会立即输出每批数据。
+
+短数据文件可以先启动订阅端，再用 `--media-kind data --input <文件路径>` 直接发布。发布端默认声明 5 秒回放窗口，可用 `--data-replay-ms 0` 禁用缓存。对于 CLI 按 line、raw 或 len32 分帧的数据，定量文件接收要求从第 1 组第 0 个对象开始且组号连续。后续组不能悄悄顶替首组。
+
+回放受有效期、共享缓存预算、单轨容量（默认 1 MiB）和跨 Worker 快照（256 个分片）限制。传输较长文件时，保持 `publish --input -` 的输入打开，等每个订阅端分别创建事先不存在的独立输出文件，再写入首字节。跨主机时应显式回传就绪信号并设置等待上限。结束后核对退出码和文件内容。
 
 使用 `publish --framing len32` 时，每帧以大端长度开头，载荷最多为 16 MiB。帧头或载荷截断、长度超限都会结束发布，命令返回非零状态并在标准错误中报告字节偏移。此前的完整帧可能已经交付。
 
@@ -170,7 +174,7 @@ SERVER_PID=$!
 
 ## 架构总览
 
-完整 `v0.2.5` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
+完整 `v0.2.6` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
 
 ![LunaCast v0.2 全景架构图](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
@@ -234,7 +238,7 @@ SERVER_PID=$!
 - [x] **Phase 0 — 项目初始化**：仓库搭建、四层包边界定义与中英文架构蓝图。
 - [x] **Phase 1 — 传输层基准**通过 `bench/phase1_probe` 测量包保护和 `moonquic` + `moontls` 协议栈。
 - [x] **Phase 2 — WebTransport over HTTP/3** 包含 `webtransport_h3`、`driver`、`cid`、`bench/wt_echo`、UDP 基准与无头 Chrome 测试。
-- [x] **Phase 3 — Sans-I/O MOQT 协议核**　实现 `moqt/{wire,session}`（draft-23）、`loc`（draft-05）和 `msf`（draft-02），覆盖 10 万组变异测试。原版 `meetecho/imquic` 在 Raw QUIC 和 WebTransport 上各有 7 项控制用例。CI 分别验证逐例和连续执行，并在直接发布、按需拉流和故障恢复中核对对象内容。每轮发布验证包含 20 个阶段。Linux 测试对外部客户端使用单核批处理调度，并为控制程序设置 50 ms 的定时器容差。CI 另存系统默认调度下原版控制程序与生命周期修补版的对照记录。原版在默认调度下仍可能出现 GLib 错误或退出码 139。详见[复现方法](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)和[两轮原始记录](https://github.com/websprit/LunaCast/releases/download/0.2.5/lunacast-0.2.5-imquic.zip)。
+- [x] **Phase 3 — Sans-I/O MOQT 协议核**　实现 `moqt/{wire,session}`（draft-23）、`loc`（draft-05）和 `msf`（draft-02），覆盖 10 万组变异测试。原版 `meetecho/imquic` 在 Raw QUIC 和 WebTransport 上各有 7 项控制用例。CI 分别验证逐例和连续执行，并在直接发布、按需拉流和故障恢复中核对对象内容。Linux x86-64 和 ARM64 各执行两轮发布验证，每轮 26 个阶段。外部程序使用单核批处理调度，控制程序另设 50 ms 的定时器容差。ARM64 在系统默认调度下还会对两种控制程序各执行两轮完整测试。原版仍可能出现 GLib 错误或因信号退出，原版与生命周期修补版分别判定。详见[复现方法](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)和[两轮原始记录](https://github.com/websprit/LunaCast/releases/download/0.2.6/lunacast-0.2.6-imquic.zip)。
 - [x] **Phase 4 — MoQ Relay 转发引擎**：实现零拷贝 `RelayEngine`、每个 Worker 默认 64 MiB 的 LRU `TrackCache` / `FETCH` 与两级 `PeerPacer` 拥塞裁剪（`bench/phase4_relay_bench`）。
 - [x] **Phase 5 — 多进程集群与跨机级联**：实现 `cluster`（`etcd`/`redis`/`gossip`/`standalone`）、L2 32B 回环 + L3 Raw QUIC mTLS 级联、中途 `SIGKILL` 自愈与 `GOAWAY` 排空（`bench/lunacast_bench`、`bpf/`）。
 - [x] **Phase 6 — SFU 会议层、浏览器 Wasm-GC SDK 与部署清单**：实现 `sfu/`、`wasm_sdk/`（`web/lunacast_wasm.wasm`）、`web/` WebTransport + WS `QMUX-v1` + WebCodecs 舞台、HS256/EdDSA/JWK JWT 鉴权、房间管理 API + 防 SSRF 签名 Webhook 及 K8s/systemd 清单。

@@ -509,7 +509,7 @@ fn MoqtClient::alloc_bidi_sid(self : MoqtClient) -> UInt64? {
 
 ///|
 /// When media_kind is Audio, announce zero replay duration even for a
-/// custom track name. A declaration also constrains media_object_properties.
+/// custom track name. Explicit data tracks opt into bounded startup replay.
 pub fn MoqtClient::publish_track_with_props(
   self : MoqtClient,
   track : @wire.FullTrackName,
@@ -518,17 +518,7 @@ pub fn MoqtClient::publish_track_with_props(
   params~ : Array[@wire.MessageParam] = [],
   media_kind? : MediaKind,
 ) -> UInt64? {
-  let track_properties = if media_kind == Some(Audio) {
-    let props = track_properties.filter(p => {
-      p.key() != @wire.prop_max_cache_duration &&
-      p.key() != @wire.lunacast_audio_track.key()
-    })
-    props.push(IntPair(@wire.prop_max_cache_duration, 0UL))
-    props.push(@wire.lunacast_audio_track)
-    props
-  } else {
-    track_properties
-  }
+  let track_properties = publication_properties(media_kind, track_properties)
   guard self.alloc_bidi_sid() is Some(bsid) else { return None }
   let req_id = self.moqt.next_request_id()
   let ok = self.moqt.send_request(

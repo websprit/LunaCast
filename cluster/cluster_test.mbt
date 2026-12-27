@@ -277,6 +277,53 @@ async test "EtcdDirectory syncs nodes, routes, and drain state over live HTTP et
 }
 
 ///|
+test "namespace snapshots coalesce live owners and preserve tuple boundaries" {
+  let store = @cluster.ClusterStateStore::new(local_node=1)
+  let add = fn(
+    node : UInt16,
+    ns : @wire.TrackNamespace,
+    expiry : UInt64,
+  ) raise {
+    assert_true(
+      store.upsert_route({
+        namespace_prefix: ns,
+        origin_node: node,
+        hop_path: [node],
+        hop_count: b'\x00',
+        revision: 1UL,
+        lease_until_ms: expiry,
+        route_cost: 1U,
+        origin_epoch: 1UL,
+      }),
+    )
+  }
+  let prefix = mk_ns([b"conf"])
+  let a = mk_ns([b"conf", b"a", b"bc"])
+  let b = mk_ns([b"conf", b"ab", b"c"])
+  add(1, mk_ns([b"conf", b"self"]), 0UL)
+  add(2, a, 400UL)
+  add(3, a, 800UL)
+  add(2, b, 0UL)
+  add(2, mk_ns([b"other"]), 0UL)
+  add(4, mk_ns([b"conf", b"expired"]), 0UL)
+  assert_true(
+    store.upsert_node({
+      node_id: 4,
+      public_uri: "https://localhost",
+      mesh_addr: "127.0.0.1:4433",
+      worker_count: b'\x01',
+      status: Healthy,
+      revision: 1UL,
+      lease_until_ms: 200UL,
+      node_epoch: 1UL,
+    }),
+  )
+  assert_eq(store.lookup_sub_namespaces(prefix, 1, 200UL), [a, b])
+  assert_eq(store.lookup_sub_namespaces(prefix, 1, 400UL), [a, b])
+  assert_eq(store.lookup_sub_namespaces(prefix, 1, 800UL), [b])
+}
+
+///|
 async test "RedisDirectory syncs over live TCP RESP2 server using AUTH + SCAN + MGET" {
   let store_kv : Map[String, Bytes] = Map([])
   let mut saw_scan = false

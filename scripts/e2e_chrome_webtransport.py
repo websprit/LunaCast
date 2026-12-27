@@ -10,7 +10,7 @@ transport). Runs three live browser suites against MoonBit release binaries:
   2. Phase 5 `cmd/lunacast`: RFC 8941 `wt.protocol === "moqt-23"` subprotocol negotiation,
      `Origin` allowlist enforcement, MOQT `SETUP (0x2F00)` handshake, live Chrome Publisher ->
      LunaCast -> Chrome Subscriber `PUBLISH` / `SUBSCRIBE` / `SUBGROUP` media delivery, and
-     authenticated `POST /drain` -> simultaneous `wt.draining` (`0x78ae` Capsule) + `GOAWAY`.
+     authenticated `POST /drain` and a four-worker SIGTERM -> `wt.draining` + `GOAWAY` on both peers.
   3. Phase 6 `web/` + `wasm_sdk` (`web/lunacast_wasm.wasm`): instantiates the real MoonBit
      `wasm-gc` binary in Chrome via `WebAssembly.instantiateStreaming`, runs `LunaCastSession`
      over BOTH WebTransport and WebSocket `QMUX-v1` (`/ws`), verifies server-synthesized MSF
@@ -452,9 +452,10 @@ MOQT_CHROME_HTML_TEMPLATE = """<!DOCTYPE html>
     }
     state.details.publish = 'REQUEST_OK';
 
-    // 3. Subscriber sends SUBSCRIBE (0x03): request_id=0, track=['chrome','e2e']/'cam', params=0.
+    // Allow the route announcement to reach sibling workers after PUBLISH.
     const subBidi = await subWt.createBidirectionalStream();
-    const subReqBody = [...vi64(0), ...encodeFullTrack(['chrome', 'e2e'], 'cam'), ...vi64(0)];
+    const wait = __WAIT_FOR_ROUTE__ ? [...vi64(1), ...vi64(0x04), ...vi64(3500)] : vi64(0);
+    const subReqBody = [...vi64(0), ...encodeFullTrack(['chrome', 'e2e'], 'cam'), ...wait];
     const subReqWriter = subBidi.writable.getWriter();
     await subReqWriter.write(frameCtrl(0x03, subReqBody));
     const subReqReader = subBidi.readable.getReader();
@@ -497,21 +498,28 @@ MOQT_CHROME_HTML_TEMPLATE = """<!DOCTYPE html>
     }
     state.details.mediaForwarded = rxTail;
 
-    // Signal Python harness to trigger authenticated `POST /drain`!
-    const drainPromise = (subWt.draining ? subWt.draining.then(() => 'DRAIN_CAPSULE_OK') : Promise.resolve('NO_DRAINING_API'));
-    state.phase = 'awaiting_drain';
-
-    const [drainSig, goawayMsg] = await Promise.all([
-      drainPromise,
-      readOneCtrlMsg(subCtrlReader, subCarry),
-    ]);
-    if (goawayMsg.type !== 0x10) {
-      throw new Error('expected GOAWAY (0x10), got 0x' + goawayMsg.type.toString(16));
+    // Observe the capsule and the independent MOQT control stream on both
+    // established sessions before asking the parent to initiate shutdown.
+    async function observeDrain(wt, reader, carry) {
+      const [capsule, msg] = await Promise.all([
+        wt.draining ? wt.draining.then(() => 'DRAIN_CAPSULE_OK') : 'NO_DRAINING_API',
+        readOneCtrlMsg(reader, carry),
+      ]);
+      if (msg.type !== 0x10) throw new Error('expected GOAWAY');
+      const [size, header] = readVi64(msg.body, 0);
+      const end = header + size;
+      const [timeout, width] = readVi64(msg.body, end);
+      if (end + width !== msg.body.length) throw new Error('unexpected draft-23 GOAWAY field');
+      return { capsule, uri: dec.decode(msg.body.slice(header, end)), timeout };
     }
-    const uriLen = readVi64(goawayMsg.body, 0);
-    const goawayUri = dec.decode(goawayMsg.body.slice(uriLen[1], uriLen[1] + uriLen[0]));
-    state.details.drainSignal = drainSig;
-    state.details.goawayUri = goawayUri;
+    const both = Promise.all([
+      observeDrain(pubWt, pubCtrlReader, pubCarry),
+      observeDrain(subWt, subCtrlReader, subCarry),
+    ]);
+    state.phase = 'awaiting_drain';
+    const [publisher, subscriber] = await both;
+    state.details.publisherDrain = publisher;
+    state.details.subscriberDrain = subscriber;
 
     pubWt.close();
     subWt.close();
@@ -536,7 +544,9 @@ class TestServer(NamedTuple):
     admin_token: str
 
 
-def run_suite_lunacast_moqt(chrome_bin: str, server: TestServer) -> None:
+def run_suite_lunacast_moqt(
+    chrome_bin: str, server: TestServer, supervisor: subprocess.Popen | None = None
+) -> None:
     host, qport, aport, hport, admin_tok = server
     cdp: CdpPipeSession | None = None
     httpd: http.server.HTTPServer | None = None
@@ -558,6 +568,7 @@ def run_suite_lunacast_moqt(chrome_bin: str, server: TestServer) -> None:
 
         html_bytes = (
             MOQT_CHROME_HTML_TEMPLATE.replace("__CERT_HASH_ARRAY__", json.dumps(cert_bytes))
+            .replace("__WAIT_FOR_ROUTE__", json.dumps(supervisor is not None))
             .replace("__QUIC_HOST__", host)
             .replace("__QUIC_PORT__", str(qport))
             .encode("utf-8")
@@ -594,18 +605,24 @@ def run_suite_lunacast_moqt(chrome_bin: str, server: TestServer) -> None:
         if state is None:
             raise RuntimeError("Suite 2 timed out waiting for media delivery in Chrome")
 
-        # 3. Issue authenticated `POST /drain` and verify Chrome receives BOTH `wt.draining` + `GOAWAY`!
-        drain_req = urllib.request.Request(
-            f"http://127.0.0.1:{aport}/drain",
-            data=json.dumps({"new_session_uri": "https://edge2.example.com/moq"}).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {admin_tok}",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(drain_req, timeout=2.0) as dresp:
-            assert dresp.status == 200
+        expected_uri = ""
+        if supervisor is not None:
+            if supervisor.poll() is not None:
+                raise RuntimeError("Local supervisor exited before SIGTERM")
+            supervisor.send_signal(signal.SIGTERM)
+        else:
+            expected_uri = "https://edge2.example.com/moq"
+            drain_req = urllib.request.Request(
+                f"http://127.0.0.1:{aport}/drain",
+                data=json.dumps({"new_session_uri": expected_uri}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {admin_tok}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(drain_req, timeout=2.0) as dresp:
+                assert dresp.status == 200
 
         deadline = time.monotonic() + 10.0
         final_state = None
@@ -622,8 +639,17 @@ def run_suite_lunacast_moqt(chrome_bin: str, server: TestServer) -> None:
         assert details.get("pubProtocol") == "moqt-23", details
         assert details.get("subProtocol") == "moqt-23", details
         assert details.get("mediaForwarded") == "CHROME_MOQT23_LIVE_FRAME", details
-        assert details.get("goawayUri") == "https://edge2.example.com/moq", details
-        assert details.get("drainSignal") in ("DRAIN_CAPSULE_OK", "NO_DRAINING_API"), details
+        for key in ("publisherDrain", "subscriberDrain"):
+            observed = details[key]
+            assert observed["uri"] == expected_uri, details
+            assert observed["timeout"] == 10000, details
+            assert observed["capsule"] in ("DRAIN_CAPSULE_OK", "NO_DRAINING_API"), details
+        if supervisor is not None:
+            if supervisor.wait(timeout=6) not in (0, -signal.SIGTERM):
+                raise RuntimeError("Four-worker supervisor failed to drain")
+            details["trigger"] = "SIGTERM"
+        else:
+            details["trigger"] = "POST /drain"
         print("CHROME_SUITE2_LUNACAST_MOQT23_OK", json.dumps(details))
     finally:
         if cdp is not None:
@@ -903,7 +929,7 @@ def run_suite_web_wasm_sdk(chrome_bin: str, server: TestServer) -> None:
             httpd.server_close()
 
 
-def start_local_server() -> tuple[subprocess.Popen, TestServer]:
+def start_local_server(workers: int = 1) -> tuple[subprocess.Popen, TestServer]:
     lc_bin = ROOT_DIR / "_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
     qport, aport, hport = pick_free_ports(3)
     admin_tok = secrets.token_hex(24)
@@ -915,7 +941,8 @@ def start_local_server() -> tuple[subprocess.Popen, TestServer]:
         [
             str(lc_bin),
             "--role=standalone",
-            "--workers=1",
+            f"--workers={workers}",
+            "--dispatch=pure",
             "--allow-unauthenticated=true",
             f"--listen=127.0.0.1:{qport}",
             f"--admin-http=127.0.0.1:{aport}",
@@ -960,6 +987,11 @@ def main() -> int:
             suite(chrome_bin, server)
         finally:
             terminate_proc(srv)
+    srv, server = start_local_server(workers=4)
+    try:
+        run_suite_lunacast_moqt(chrome_bin, server, supervisor=srv)
+    finally:
+        terminate_proc(srv)
     print("ALL_CHROME_WEBTRANSPORT_E2E_PASSED")
     return 0
 

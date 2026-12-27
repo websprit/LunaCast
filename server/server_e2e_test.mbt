@@ -859,6 +859,17 @@ async test "TrackStatus returns LARGEST_OBJECT, cross-node SUBSCRIBE_NAMESPACE d
       ),
     )
 
+    // A delayed directory delta must not repeat the snapshot. The direct
+    // track also owns this route until its request is closed.
+    assert_true(pub1.cancel_request_stream(ns_bsid))
+    assert_true(pub1.cancel_request_stream(0UL))
+    for _k = 0; _k < 150 && watcher2.ns_done().is_empty(); _k = _k + 1 {
+      pub1.pump_once(wait_ms=2)
+      watcher2.pump_once(wait_ms=10)
+    }
+    assert_eq(watcher2.ns_announced(), [{ parts: [b"alice"], }])
+    assert_eq(watcher2.ns_done(), [{ parts: [b"alice"], }])
+
     // 5. Verify dedicated `--role=router` (`run_standalone_router`) + `--role=worker` split deployment!
     let mut rtr_pub : @socket.Addr? = None
     let mut rtr_ret : @socket.Addr? = None
@@ -913,7 +924,6 @@ async test "TrackStatus returns LARGEST_OBJECT, cross-node SUBSCRIBE_NAMESPACE d
     w_rt.stop()
     rtr_task.cancel()
 
-    ignore(ns_bsid)
     pub1.close()
     obs1.close()
     watcher2.close()

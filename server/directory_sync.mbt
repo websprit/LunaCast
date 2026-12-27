@@ -151,10 +151,19 @@ async fn WorkerRuntime::drain_l2_changes(
         0
       },
     )
-    guard ns_opt is Some(ns) else { break }
+    guard ns_opt is Some((ns, owner)) else { break }
     if self.local_published_ns.contains(lease_key(ns)) &&
       encode_ns_body(ns) is Some(nb) {
-      self.broadcast_to_siblings(@cascade.loop_op_pub_ns, nb[:])
+      if owner is Some(peer) {
+        let data = announcement_body(peer, nb)
+        self.broadcast_to_siblings(
+          loop_op_announce_owner,
+          data[:],
+          track_slot=peer.key.idx.reinterpret_as_uint(),
+        )
+      } else {
+        self.broadcast_to_siblings(@cascade.loop_op_pub_ns, nb[:])
+      }
     }
   }
   let room_start = ctx.clock.now_us()
@@ -373,6 +382,9 @@ async fn WorkerRuntime::run_directory_sync_loop(
         _ => sync_ok = false
       }
       self.set_directory_ready(sync_ok)
+      if sync_ok {
+        self.reconcile_namespace_watches(ctx, ctx.clock.now_us())
+      }
       if wake {
         self.wake_all_rendezvous(ctx, sync_now_us)
       }

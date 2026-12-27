@@ -36,3 +36,27 @@ BOB_JWT="$BOB_JWT" "$CLI" fetch \
   --ns lunacast/v1/room/demo --track catalog --start-group 1 --end-group 1 --framing raw
 wait "$PUB_PID"
 ```
+
+### 接收短数据文件
+
+在同一房间先启动 Bob，随即以 Alice 的身份直接发布三行数据。三行内容逐字节一致时，`cmp` 返回零。`--hold-ms` 让发布者读完文件后继续保持连接。回放窗口受缓存容量和有效期限制。传输更长的文件时，等所有订阅确认后再向发布者的标准输入写入数据。
+
+```sh
+(
+  set -eu
+  dir=$(mktemp -d)
+  trap 'rm "$dir/src" "$dir/dst" 2>/dev/null || true; rmdir "$dir"' EXIT
+  printf 'head\nbody\ntail\n' > "$dir/src"
+  BOB_JWT="$BOB_JWT" "$CLI" subscribe \
+    --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT \
+    --ns room/demo/alice --track sample --framing line --media-kind data \
+    --output "$dir/dst" --max-objects 3 --timeout-ms 5000 &
+  sub_pid=$!
+  ALICE_JWT="$ALICE_JWT" "$CLI" publish \
+    --addr "$ADDR" --insecure-dev-cert --token-env ALICE_JWT \
+    --ns room/demo/alice --track sample --framing line --media-kind data \
+    --input "$dir/src" --hold-ms 1800 --data-replay-ms 5000
+  wait "$sub_pid"
+  cmp "$dir/src" "$dir/dst"
+)
+```

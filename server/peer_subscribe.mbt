@@ -93,7 +93,7 @@ fn SubscriptionPeer::subscribe(
     !relay.is_publisher_bound(track) &&
     on_local_sub_miss(track)
 
-  let mut last_opened_pull : (ActivePeerConn, UInt64)? = None
+  let mut last_opened_pull : UpstreamPull? = None
   let mut upstream_open_failed = false
   let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
     dispatch_upstream_action(
@@ -103,7 +103,7 @@ fn SubscriptionPeer::subscribe(
       find_conn_by_peer,
       relay,
       ws_peers=self.ws_peers,
-      on_opened_pull=(c, sid) => last_opened_pull = Some((c, sid)),
+      on_opened_pull=pull => last_opened_pull = Some(pull),
       on_open_failed=() => upstream_open_failed = true,
     )
   }
@@ -153,7 +153,7 @@ fn SubscriptionPeer::subscribe(
         Some(p) => Some(p)
         None =>
           if !relay.is_publisher_bound(track) {
-            find_inflight_pull_by_track(tid)
+            pending_pull(tid, find_inflight_pull_by_track, self.ws_peers)
           } else {
             None
           }
@@ -167,6 +167,17 @@ fn SubscriptionPeer::subscribe(
             include_props: inc_props,
             started_ms,
             sibling: None,
+            retry: self.retry_subscription(
+              stream_id,
+              request_id,
+              track,
+              params,
+              if allow_rendezvous_hold {
+                now_ms
+              } else {
+                started_ms
+              },
+            ),
           }) {
           ignore(
             retire_request(self.req_streams, self.stream_grants, stream_id),
@@ -242,18 +253,11 @@ fn hold_subscription(
   created_ms : UInt64,
   is_cascade_wait : Bool,
 ) -> Bool {
-  let mut timeout = 0UL
-  for param in params {
-    if param.ptype == @wire.param_rendezvous_timeout &&
-      param.value is @wire.VarInt(ms) {
-      timeout = UInt64::min(ms, 30_000UL)
-    }
-  }
-  if timeout == 0UL {
-    if !is_cascade_wait {
-      return false
-    }
-    timeout = 5_000UL
+  guard new_subscription_wait(
+      stream_id, request_id, track, params, created_ms, is_cascade_wait,
+    )
+    is Some(item) else {
+    return false
   }
   if queue.length() >= max_rendezvous_per_conn {
     ignore(
@@ -264,17 +268,20 @@ fn hold_subscription(
       ),
     )
   } else {
-    queue.push({
-      stream_id,
-      request_id,
-      track,
-      params,
-      created_ms,
-      deadline_ms: created_ms + timeout,
-      is_cascade_wait,
-    })
+    queue.push(item)
   }
   true
+}
+
+///|
+/// The reason for holding a request and its wire timeout are independent.
+/// An implicit lookup of an unknown track still reports DOES_NOT_EXIST.
+fn PendingRendezvous::timeout_code(self : PendingRendezvous) -> UInt64 {
+  if self.explicit_wait {
+    @wire.req_err_timeout
+  } else {
+    @wire.req_err_does_not_exist
+  }
 }
 
 ///|
@@ -293,7 +300,7 @@ fn PendingRendezvous::ready(
   if relay.is_publisher_bound(self.track) {
     return true
   }
-  if self.is_cascade_wait {
+  if self.is_cascade_wait || now_ms < self.retry_ms {
     return false
   }
   if miss(self.track) {

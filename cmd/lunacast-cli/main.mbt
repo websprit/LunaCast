@@ -23,7 +23,7 @@ fn cli_help() -> String {
   "  --token <jwt>                   MOQT Authorization JWT (prefer --token-env/--token-file)\n" +
   "  --token-env <VAR>               Read MOQT JWT from environment variable\n" +
   "  --token-file <path>             Read MOQT JWT from file\n" +
-  "  --framing len32|annexb|line|raw Framing mode (publish: len32|annexb|line; sub: len32|raw|line)\n" +
+  "  --framing len32|annexb|line|raw Framing mode (raw publishes one object per input chunk)\n" +
   "  --media-kind video|audio|data   Media kind for LOC-05 properties & SFrame AAD\n" +
   "  --sframe-room <room>            Enable RFC 9605 SFrame E2EE for room\n" +
   "  --sframe-passphrase-env <VAR>   Read SFrame passphrase from environment variable\n" +
@@ -34,6 +34,8 @@ fn cli_help() -> String {
   "  --max-objects <N>               Stop subscribe after N objects (0 = until EOF/timeout)\n" +
   "                                  A file requires N objects (reorder up to 32 / 8 MiB)\n" +
   "  --timeout-ms <N>                Idle timeout in ms (default: 5000, 0 disables live idle timeout)\n" +
+  "  --rendezvous-ms <N>             Publisher wait (default follows timeout, 0 disables, max 30000)\n" +
+  "  --data-replay-ms <N>            Data replay lifetime (default 5000, max 60000, 0 disables cache)\n" +
   "  --publish-wait-ms <N>           Retry a busy track for up to N ms (default 0, max 120000)\n" +
   "  --hold-ms <N>                   Hold publisher session open after EOF (default: 400)\n" +
   "  --start-group <N>               FETCH start group (default: 0)\n" +
@@ -65,7 +67,9 @@ priv struct CliOpts {
   mut output_path : String
   mut max_objects : Int32
   mut timeout_ms : Int32
+  mut rendezvous_ms : UInt64?
   mut hold_ms : Int32
+  mut data_replay_ms : UInt64
   mut publish_wait_ms : Int32
   mut start_group : UInt64
   mut end_group : UInt64
@@ -139,7 +143,9 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
     output_path: "-",
     max_objects: 0,
     timeout_ms: 5_000,
+    rendezvous_ms: None,
     hold_ms: 400,
+    data_replay_ms: 5000UL,
     publish_wait_ms: 0,
     start_group: 0UL,
     end_group: 0UL,
@@ -224,6 +230,16 @@ fn parse_cli_opts(args : ArrayView[String]) -> Result[CliOpts, String] {
           Some(v) if v <= 0x7FFF_FFFFUL => opts.timeout_ms = v.to_int()
           _ => return Err("invalid --timeout-ms: \{val}")
         }
+      "rendezvous-ms" =>
+        match parse_u64_flag(val[:]) {
+          Some(ms) if ms <= 30_000UL => opts.rendezvous_ms = Some(ms)
+          _ => return Err("invalid --rendezvous-ms: \{val}")
+        }
+      "data-replay-ms" =>
+        match parse_u64_flag(val[:]) {
+          Some(ms) if ms <= 60_000UL => opts.data_replay_ms = ms
+          _ => return Err("invalid --data-replay-ms: \{val}")
+        }
       "publish-wait-ms" =>
         match parse_u64_flag(val[:]) {
           Some(v) if v <= 120_000UL => opts.publish_wait_ms = v.to_int()
@@ -297,7 +313,7 @@ async fn build_client_config(opts : CliOpts) -> @client.MoqtClientConfig {
     insecure_dev_cert=opts.insecure_dev_cert,
     auth_jwt=jwt_bytes,
     high_throughput=true,
-    implementation=b"lunacast-cli/0.2.5",
+    implementation=b"lunacast-cli/0.2.6",
   )
 }
 
@@ -404,7 +420,7 @@ async fn open_publication(
     guard cli.publish_track_with_props(
         track,
         0UL,
-        [],
+        opts.publication_props(),
         media_kind=opts.media_kind,
       )
       is Some(sid) else {
@@ -556,7 +572,8 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
     raise Failure::Failure("MOQT handshake failed")
   }
   let wait_ms = if opts.timeout_ms > 0 { opts.timeout_ms } else { 5000 }
-  let rdv_ms = wait_ms.to_uint64()
+  let rdv_ms = opts.rendezvous_ms.unwrap_or(wait_ms.to_uint64())
+  let ack_wait = Int64::max(wait_ms.to_int64(), rdv_ms.reinterpret_as_int64())
   let finite_file = opts.output_path != "-" && opts.max_objects > 0
   let sent = if finite_file {
     cli.subscribe_capture(track, rendezvous_timeout_ms=rdv_ms)
@@ -570,7 +587,7 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
   while cli.sub_ok_count() == 0 &&
         !cli.is_closed() &&
         !cli.capture_interrupted() &&
-        @async.now() - started < wait_ms.to_int64() + 200L {
+        @async.now() - started < ack_wait + 200L {
     cli.pump_once(wait_ms=10)
     if cli.last_req_error() is Some(code) {
       raise Failure::Failure("SUBSCRIBE rejected with MOQT error code \{code}")
@@ -591,7 +608,10 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
     )
   }
   defer (if out_file is Some(f) { f.close() })
-  let order = SubscriptionOrder::new()
+  let order = SubscriptionOrder::new(
+    sequence=finite_file &&
+      cli.last_track_properties().contains(cli_data_sequence),
+  )
   let mut rx_count = 0
   let mut last_object_ms = @async.now()
   let mut saw_done = false

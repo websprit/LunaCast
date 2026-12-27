@@ -450,18 +450,7 @@ pub async fn run_multiprocess_cluster(
   let procs : Array[@process.Process] = Array(capacity=num_w)
   let mut cluster_live = false
   let mut router_draining = false
-  let mut stop_router = false
-  defer {
-    router_draining = true
-    router.set_draining(true)
-    for p in procs {
-      p.cancel()
-    }
-    stop_router = true
-    sup_ctrl_srv.close()
-  }
-
-  @async.with_task_group(group => {
+  with_cid_router(router, cfg.listen_udp, (group, pub_addr, ret_addr) => {
     group.spawn_bg(no_wait=true, () => {
       sup_ctrl_srv.run_forever(
         (conn, _peer) => {
@@ -505,27 +494,8 @@ pub async fn run_multiprocess_cluster(
       )
     })
 
-    let mut pub_addr_opt : @socket.Addr? = None
-    let mut ret_addr_opt : @socket.Addr? = None
-    group.spawn_bg(no_wait=true, () => {
-      router.run(
-        public_bind_addr=cfg.listen_udp,
-        return_bind_addr="127.0.0.1:0",
-        on_ready=(paddr, raddr) => {
-          pub_addr_opt = Some(paddr)
-          ret_addr_opt = Some(raddr)
-        },
-        should_stop=() => stop_router || should_stop(),
-      )
-    })
-    while pub_addr_opt is None || ret_addr_opt is None {
-      @async.sleep(2)
-    }
-    let pub_addr = pub_addr_opt.unwrap()
-    let ret_addr = ret_addr_opt.unwrap()
-
     let pids : Array[Int32] = Array(capacity=num_w)
-    let cancel_h = @process.graceful_cancel(timeout=cfg.drain_grace_ms)
+    let cancel_h = worker_graceful_cancel(cfg.drain_grace_ms)
     let spawn_slot = async fn(w : Int32) -> @process.Process {
       let w_cluster = if w == 0 {
         cluster_kind_flag(cfg.cluster_kind)
@@ -546,6 +516,7 @@ pub async fn run_multiprocess_cluster(
         "--cluster=\{w_cluster}",
         "--mesh-sni=\{cfg.mesh_sni}",
         "--drain-grace-ms=\{cfg.drain_grace_ms}",
+        "--imquic-legacy-goaway=\{cfg.imquic_legacy_goaway}",
       ]
       append_worker_tail_args(cfg, w, pub_addr.to_string(), child_args)
       let (pipe_in, pipe_writer) = @process.write_to_process()
@@ -627,7 +598,7 @@ pub async fn run_multiprocess_cluster(
           router.set_worker_alive(w.to_byte(), false)
           worker_udp_slots[w] = None
           worker_loop_slots[w] = None
-          if !router_draining && !stop_router && !should_stop() {
+          if !router_draining && !should_stop() {
             @async.sleep(50)
             if (Some(spawn_slot(w)) catch { _ => None }) is Some(restarted) {
               procs[w] = restarted
@@ -664,5 +635,50 @@ pub async fn run_multiprocess_cluster(
       }
       @async.sleep(25)
     }
+  })
+}
+
+///|
+/// A worker starts its drain after receiving SIGTERM. Allow it to finish
+/// flushing and reap it before the hard deadline, even for a zero grace time.
+fn worker_graceful_cancel(grace_ms : Int32) -> @process.CancellationHandler {
+  @process.graceful_cancel(timeout=grace_ms + 500)
+}
+
+///|
+/// Close admission before reaping the inner group. The router must keep
+/// forwarding authenticated traffic in both directions while workers send
+/// GOAWAY and DRAIN. The outer group's stop flag runs on every exit path.
+async fn with_cid_router(
+  router : @cascade.PureCidRouter,
+  listen : String,
+  serve : async (@async.TaskGroup[Unit], @socket.Addr, @socket.Addr) -> Unit,
+) -> Unit {
+  @async.with_task_group(outer => {
+    let mut stop = false
+    defer {
+      stop = true
+    }
+    let mut addresses : (@socket.Addr, @socket.Addr)? = None
+    outer.spawn_bg(no_wait=true, () => {
+      @async.protect_from_cancel(() => {
+        router.run(
+          public_bind_addr=listen,
+          return_bind_addr="127.0.0.1:0",
+          on_ready=(pub_addr, ret_addr) => {
+            addresses = Some((pub_addr, ret_addr))
+          },
+          should_stop=() => stop,
+        )
+      })
+    })
+    while addresses is None {
+      @async.sleep(2)
+    }
+    let (pub_addr, ret_addr) = addresses.unwrap()
+    @async.with_task_group(workers => {
+      defer router.set_draining(true)
+      serve(workers, pub_addr, ret_addr)
+    })
   })
 }

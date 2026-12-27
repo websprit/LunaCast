@@ -103,6 +103,7 @@ jobs:
           ./scripts/test_cli_e2e.sh
           moon run --deny-warn scripts/test_cli_capture.mbtx
           moon run --deny-warn scripts/test_cli_capture.mbtx -- --cluster
+          moon run --target native --deny-warn scripts/test_cluster_process.mbtx
           moon run --deny-warn scripts/check_loc_allocations.mbtx
           ./scripts/build_ffi.sh
           python3 sdk/python/tests/test_python_sdk.py -v
@@ -152,9 +153,21 @@ jobs:
         run: ./scripts/bench_phase5_cluster.sh
 
   imquic:
-    name: Original imquic, two complete rounds
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    name: imquic on ${{ matrix.arch }}, original and native runs
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            suffix: ''
+            comparison: --compare-native
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            suffix: '-arm64'
+            comparison: --compare-native-full
+    timeout-minutes: 50
     permissions:
       contents: read
     steps:
@@ -184,7 +197,7 @@ jobs:
       - name: Install test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential automake autoconf libtool libtool-bin cmake pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux patch
+          sudo apt-get install -y --no-install-recommends build-essential automake autoconf libtool libtool-bin cmake pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux patch gdb
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
       - name: Compile the pinned examples and shared library
@@ -200,13 +213,20 @@ jobs:
           IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
           IMQUIC_SCHEDULING: batch
         run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          ulimit -c 0
           moon update
           moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
+      - name: Exercise cold files, cache expiry and process signals on the same binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          moon run --target native --deny-warn scripts/test_cluster_process.mbtx | tee _build/interop/process.log
       - name: Preserve both rounds including failures
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: imquic-${{ github.sha }}
+          name: imquic${{ matrix.suffix }}-${{ github.sha }}
           path: _build/interop/
           retention-days: 14
           if-no-files-found: error
@@ -215,14 +235,27 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
+          IMQUIC_NATIVE_BACKTRACE: '1'
         run: |
-          ulimit -c 0
-          moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native
+          # Only the controller can opt in to an offline, disposable trace.
+          ulimit -Sc 0
+          moon run --deny-warn scripts/imquic_control.mbtx -- "${{ matrix.comparison }}"
+      - name: Report original and corrected results independently
+        if: always()
+        run: |
+          {
+            echo "### Default scheduling on ${{ matrix.arch }}"
+            echo 'The original controller and the lifecycle patch use the same unmodified shared library.'
+            echo 'A failed reference run remains failed even when the corrected controller passes.'
+            echo '~~~'
+            cat _build/interop-native/*/summary.txt
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve default scheduling results separately
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: imquic-native-${{ github.sha }}
+          name: imquic-native${{ matrix.suffix }}-${{ github.sha }}
           path: _build/interop-native/
           retention-days: 14
           if-no-files-found: error
@@ -245,6 +278,7 @@ jobs:
           moon run --deny-warn scripts/build_pure.mbtx
           moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure
           moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
+          moon run --target native --deny-warn scripts/test_cluster_process.mbtx -- --bin-dir _build/pure/bin
 
   validation-image:
     name: Check Docker validation inputs and offline SDK install

@@ -196,6 +196,9 @@ pub async fn WorkerRuntime::run(
 
   // Graceful OS `SIGTERM` / cancellation handler: mark draining in directory even on cancel!
   defer @async.protect_from_cancel(() => {
+    // All transport writers have exited. Retire the L2 aliases whose
+    // owners disappeared with the node, without queuing application frames.
+    self.release_shutdown_aliases()
     self.close_l2_ctrl_conns()
     let now_us = ctx.clock.now_us()
     let now_ms = (now_us / 1000L).reinterpret_as_uint64()
@@ -413,6 +416,7 @@ pub async fn WorkerRuntime::run(
       },
       should_stop=() => self.stop_flag,
       on_shutdown=now_us => {
+        self.stop_flag = true
         if single_ebpf_opt is Some(st) {
           st.set_draining(true)
         }
@@ -575,7 +579,9 @@ pub async fn WorkerRuntime::run(
               ctx.pending_ns_withdraws,
             )
           },
-          on_local_ns_published=ns => self.notify_local_publish(ctx, ns),
+          on_local_ns_published=ns => {
+            self.notify_local_publish(ctx, ns, owner=pc.peer_id)
+          },
           on_local_ns_unpublished=ns => {
             self.remove_local_ns_if_unused(ns, ctx.pending_ns_withdraws)
           },

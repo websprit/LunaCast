@@ -21,7 +21,10 @@ Each row identifies an independent check in [the recorded Linux suite](./build-a
 | Path | Stage | Required observation |
 | --- | --- | --- |
 | Direct PUBLISH | `multi` | A direct source sends the expected payload and object sequence across workers. |
-| Namespace announcement | `missing`, `multi-missing`, `recovery`, `multi-recovery` | A nonexistent track returns code 16 and no bytes. After the publisher is killed, a new publisher on the same relay supplies the first and subsequent objects. |
+| Namespace announcement | `missing`, `multi-missing`, `recovery`, `multi-recovery` | A missing track returns 16 without a wait and 2 after an explicit wait expires. Both return no bytes. After the publisher is killed, a new publisher on the same relay supplies the first and subsequent objects. |
 | Waiting subscriber | `late`, `multi-late` | The CLI is connected before the announcement and receives the first two fragments within a positive wait. |
 | Multiple publishers | `owners`, `multi-owners`, `multi-local-owners` | Six publishers announce the same namespace. Only the matching source sends data. Unit tests distinguish exhausted stream credit from a missing track. |
 | Cross-worker pull | `multi-announce`, `multi-wt-pub`, `multi-wt-sub` | Both worker slots observe objects. The checks distinguish upstream confirmation from first-frame arrival, verify bytes and ordering and cover both WebTransport directions. |
+| Handover | `stale-late`, `wrong-first` and their `multi-` stages | After an abrupt loss or a rejection for a different track in the namespace, wait for the correct source and compare the first two objects. |
+| Continuing delivery | `additional`, `multi-additional` | The second announcer receives one matching request while the first five objects come from the selected source. |
+| Cross-worker files | `scripts/test_cluster_process.mbtx` | Compare direct files, immediate writes, delayed attachment and confirmed starts byte for byte. Exercise a missing prefix, cache expiry and process signals. |

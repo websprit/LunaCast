@@ -4,6 +4,11 @@
 
 ///|
 priv struct ActiveWsPeer {
+  moqt : @session.MoqtSession
+  auth : AuthVerifier
+  upstream_pulls : Array[UpstreamPull]
+  additional_tracks : Set[Bytes]
+  mut next_srv_bidi : UInt64
   peer_id : @relay.PeerId
   stream_grants : Array[StreamAuthGrant]
   mut max_bitrate_bps : Int64
@@ -59,6 +64,7 @@ fn WorkerRuntime::deliver_pull_ok_any(
   tprops : Array[@wire.KeyValuePair],
 ) -> Bool {
   if self.ws_peers.get(peer) is Some(wp) {
+    (wp.wake_rx_fn)()
     (wp.pull_waiter_ok_fn)(sid, alias_id, ok_params, tprops)
   } else {
     false
@@ -76,6 +82,7 @@ fn WorkerRuntime::deliver_pull_err_any(
 ) -> Unit {
   if self.ws_peers.get(peer) is Some(wp) {
     (wp.pull_waiter_err_fn)(sid, code, reason, details)
+    (wp.wake_rx_fn)()
   }
 }
 
@@ -267,6 +274,44 @@ async fn dispatch_ws_moqt_events(
 
   for ev in events {
     match ev {
+      @session.ResponseReceived(stream_id~, msg~) =>
+        match msg {
+          @wire.ControlMsg::SubscribeOk(
+            track_alias~,
+            params~,
+            track_properties~,
+          ) =>
+            wp
+            .pull_endpoint()
+            .accept_pull(
+              stream_id,
+              track_alias,
+              params,
+              track_properties,
+              rt.relay,
+              cur_us,
+              find_conn,
+              rt.ws_peers,
+              (peer, sid, alias_id, p, props) => {
+                rt.deliver_pull_ok_any(peer, sid, alias_id, p, props)
+              },
+              (peer, sid, code, msg, details) => {
+                rt.deliver_pull_err_any(peer, sid, code, msg, details)
+              },
+              ms => rt.observe_sub_setup_ms(ms),
+              ms => rt.observe_upstream_setup_ms(ms),
+            )
+          @wire.ControlMsg::RequestError(error_code~, reason~, details~, ..) =>
+            wp.end_pending_pull(
+              rt,
+              stream_id,
+              cur_us,
+              code=error_code,
+              reason~,
+              details~,
+            )
+          _ => ()
+        }
       @session.RequestReceived(stream_id~, msg~) =>
         match msg {
           @wire.ControlMsg::Publish(track~, track_alias~, track_properties~, ..) =>
@@ -354,7 +399,8 @@ async fn dispatch_ws_moqt_events(
                 wp.published_prefixes.push(prefix)
                 wp.req_streams.push((stream_id, PubNamespace(prefix)))
                 ignore(moqt.respond_ok(stream_id))
-                rt.notify_local_publish(ctx, prefix)
+                wp.pull_endpoint().match_announcement(rt.relay, prefix, cur_ms)
+                rt.notify_local_publish(ctx, prefix, owner=wp.peer_id)
               } else {
                 ignore(
                   moqt.respond_error(stream_id, @wire.req_err_does_not_exist),
@@ -474,38 +520,16 @@ async fn dispatch_ws_moqt_events(
               if rt.relay.subscribe_namespace(wp.peer_id, request_id, prefix, n => {
                   init_notes.push(n)
                 }) {
+                let watch = NamespaceWatch::new(prefix)
                 wp.req_streams.push(
-                  (stream_id, SubNamespace(request_id, prefix)),
+                  (stream_id, SubNamespace(request_id, watch)),
                 )
-                ignore(moqt.respond_ok(stream_id))
-                for n in init_notes {
-                  if n is @relay.Announced(suffix~, ..) {
-                    ignore(
-                      moqt.send_namespace_msg(
-                        stream_id,
-                        @wire.ControlMsg::Namespace(suffix~, params=[]),
-                      ),
-                    )
-                  }
-                }
-                for
-                  ext_sfx in rt.query_external_ns_suffixes(ctx, prefix, cur_ms) {
-                  let mut seen = false
-                  for n in init_notes {
-                    if n is @relay.Announced(suffix~, ..) && suffix == ext_sfx {
-                      seen = true
-                      break
-                    }
-                  }
-                  if !seen {
-                    ignore(
-                      moqt.send_namespace_msg(
-                        stream_id,
-                        @wire.ControlMsg::Namespace(suffix=ext_sfx, params=[]),
-                      ),
-                    )
-                  }
-                }
+                watch.begin(
+                  moqt,
+                  stream_id,
+                  init_notes,
+                  rt.query_external_ns_suffixes(ctx, prefix, cur_ms),
+                )
               } else {
                 ignore(
                   moqt.respond_error(stream_id, @wire.req_err_excessive_load),
@@ -595,7 +619,8 @@ async fn dispatch_ws_moqt_events(
         let mut i = 0
         while i < wp.req_streams.length() {
           if wp.req_streams[i].0 == stream_id &&
-            wp.req_streams[i].1 is PubTrack(tr, alias_id) {
+            wp.req_streams[i].1
+            is (PubTrack(tr, alias_id) | UpstreamSub(_, tr, alias_id)) {
             ignore(retire_request(wp.req_streams, wp.stream_grants, stream_id))
             remove_ws_track_once(wp.published_tracks, tr)
             rt.relay.unregister_publisher(
@@ -623,12 +648,14 @@ async fn dispatch_ws_moqt_events(
         msg=@wire.ControlMsg::PublishStateNotify(params~),
       ) =>
         for item in wp.req_streams {
-          if item.0 == stream_id && item.1 is PubTrack(tr, _) {
+          if item.0 == stream_id &&
+            item.1 is (PubTrack(tr, _) | UpstreamSub(_, tr, _)) {
             rt.relay.on_upstream_publish_state_notify(tr, params, deliver_dc)
             break
           }
         }
       @session.RequestClosed(stream_id~, ..) => {
+        wp.end_pending_pull(rt, stream_id, cur_us)
         let mut rvi = 0
         while rvi < pending_rv.length() {
           if pending_rv[rvi].stream_id == stream_id {
@@ -648,9 +675,11 @@ async fn dispatch_ws_moqt_events(
                   on_upstream=handle_upstream,
                 ),
               )
-            SubNamespace(rid, pfx) =>
-              ignore(rt.relay.unsubscribe_namespace(wp.peer_id, rid, pfx))
-            PubTrack(tr, alias_id) => {
+            SubNamespace(rid, watch) =>
+              ignore(
+                rt.relay.unsubscribe_namespace(wp.peer_id, rid, watch.prefix),
+              )
+            PubTrack(tr, alias_id) | UpstreamSub(_, tr, alias_id) => {
               remove_ws_track_once(wp.published_tracks, tr)
               rt.relay.unregister_publisher(
                 wp.peer_id,
@@ -667,6 +696,7 @@ async fn dispatch_ws_moqt_events(
               }
             }
             PubNamespace(pfx) => {
+              wp.additional_tracks.clear()
               remove_ws_ns_once(wp.published_prefixes, pfx)
               ignore(rt.relay.unpublish_namespace(wp.peer_id, pfx, deliver_ns))
               rt.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
@@ -776,16 +806,22 @@ fn WorkerRuntime::notify_local_publish(
   self : WorkerRuntime,
   ctx : WorkerRunCtx,
   ns : @wire.TrackNamespace,
+  owner? : @relay.PeerId,
 ) -> Unit {
+  self.new_subscription_source(ns)
   self.wake_all_rendezvous(ctx, ctx.clock.now_us())
   let key = lease_key(ns)
-  if self.local_published_ns.contains(key) ||
-    self.local_published_ns.length() >= @cluster.default_max_routes {
+  if self.local_published_ns.contains(key) {
+    // A second track or publisher may now satisfy an existing lookup.
+    ignore(ctx.pending_ns_announces.try_put((ns, owner)) catch { _ => false })
+    return
+  }
+  if self.local_published_ns.length() >= @cluster.default_max_routes {
     return
   }
   self.route_leases.dirty = true
   self.local_published_ns[key] = ns
-  ignore(ctx.pending_ns_announces.try_put(ns) catch { _ => false })
+  ignore(ctx.pending_ns_announces.try_put((ns, owner)) catch { _ => false })
 }
 
 ///|

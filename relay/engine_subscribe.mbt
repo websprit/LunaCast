@@ -271,6 +271,17 @@ fn pump_staged_replays(
       break
     }
     let sr = binding.staged_replays[binding.staged_head]
+    if sr.next_offset == 0 && cache.is_object_expired(sr.arrival_ms, now_ms) {
+      binding.staged_head += 1
+      if binding.staged_head == binding.staged_replays.length() {
+        binding.staged_replays.clear()
+        binding.staged_head = 0
+        if sub_peer.staged_replay_subs > 0 {
+          sub_peer.staged_replay_subs -= 1
+        }
+      }
+      continue
+    }
     let total = sr.payload.length()
     let rem = total - sr.next_offset
     let take = if rem <= late_join_slice_bytes {
@@ -498,28 +509,20 @@ pub fn RelayEngine::subscribe(
   hub.subs.push(binding)
   sub_peer.subs.push({ req_id, track_id: tid, })
 
-  // Upstream aggregation: only pull when !paused, and deduplicate across multiple viewers.
-  let mut upstream_deduped = false
-  if !parsed.paused {
-    if had_active && (hub.publisher_bound || hub.upstream_subscribed) {
-      upstream_deduped = true
-      self.upstream_dedup_hits += 1UL
-    } else {
-      let already = self.sync_upstream_subscription(
-        tid,
-        hub,
-        peer,
-        parsed.raw_filter,
-        on_upstream,
-      )
-      if already && had_active {
-        upstream_deduped = true
-        self.upstream_dedup_hits += 1UL
-      }
-    }
-    if parsed.new_group_request is Some(ngr) {
-      maybe_forward_new_group_request(tid, hub, ngr, on_upstream)
-    }
+  // PAUSED suppresses downstream objects, not upstream establishment.
+  let upstream_deduped = self.sync_upstream_subscription(
+      tid,
+      hub,
+      peer,
+      parsed.raw_filter,
+      on_upstream,
+    ) &&
+    had_active
+  if upstream_deduped {
+    self.upstream_dedup_hits += 1UL
+  }
+  if !parsed.paused && parsed.new_group_request is Some(ngr) {
+    maybe_forward_new_group_request(tid, hub, ngr, on_upstream)
   }
 
   // Late-Join cache replay (skipped when subscriber explicitly uses `FILL_PARAMETERS (0x23)`
@@ -562,6 +565,7 @@ pub fn RelayEngine::subscribe(
           sub_peer.staged_replay_subs += 1
         }
         binding.staged_replays.push({
+          arrival_ms: cached.arrival_ms,
           group_id: cached.group_id,
           subgroup_id: cached.subgroup_id,
           object_id: cached.object_id,
@@ -614,7 +618,8 @@ pub fn RelayEngine::subscribe(
         }
       }
     }
-    if hub.cache.mode() == Windowed {
+    if hub.cache.mode() == Windowed &&
+      (!hub.has_data_window() || parsed.range.has_start) {
       ignore(
         hub.cache.query_range(
           parsed.range,
@@ -724,57 +729,57 @@ pub fn RelayEngine::has_active_subs(
 }
 
 ///|
-/// Read-only zero-decode iteration over the latest cached keyframe group of `track`
-/// (replaces creating a temporary peer + re-encoding/re-decoding MOQT streams for L2 cascade).
+/// Visit the newest keyframe group. A bounded data publisher can also
+/// supply the initial range for a finite capture over a sibling connection.
+/// Refuse TTL-limited replay when a legacy caller supplies no clock.
 pub fn RelayEngine::for_each_cached_keyframe(
   self : RelayEngine,
   track : @wire.FullTrackName,
-  now_ms~ : UInt64 = 0UL,
+  now_ms? : UInt64,
+  data_history~ : Bool = false,
   f : (FastObjectRef) -> Unit,
 ) -> Int32 {
   guard self.find_track(track) is Some(tid) else { return 0 }
   guard self.tracks.get(tid.key) is Some(hub) else { return 0 }
-  if !hub.cache.has_keyframe() {
+  if now_ms is None && hub.cache.max_cache_duration_ms() != 0UL {
     return 0
   }
-  let mut count = 0
-  ignore(
-    hub.cache.each_latest_keyframe_group(
-      fn(cached) {
-        count += 1
-        let fast_obj : FastObjectRef = {
-          track_id: tid,
-          delivery: if cached.is_datagram {
-            @wire.Datagram
-          } else {
-            @wire.Subgroup
-          },
-          group_id: cached.group_id,
-          subgroup_id: cached.subgroup_id,
-          object_id: cached.object_id,
-          priority: cached.priority,
-          default_priority: false,
-          status: @wire.obj_status_normal,
-          subgroup_first_object: cached.subgroup_first_object,
-          subgroup_end_of_group: false,
-          meta: cached.meta,
-          raw_props: cached.raw_props[:],
-          payload_len: cached.payload.length(),
-          offset: 0,
-          payload: cached.payload[:],
-          arrival_ms: now_ms,
-        }
-        f(fast_obj)
+  let now_ms = now_ms.unwrap_or(0UL)
+  let replay = fn(cached : CachedObject) {
+    let fast_obj : FastObjectRef = {
+      track_id: tid,
+      delivery: if cached.is_datagram {
+        @wire.Datagram
+      } else {
+        @wire.Subgroup
       },
-      now_ms~,
-    ),
-  )
-  count
+      group_id: cached.group_id,
+      subgroup_id: cached.subgroup_id,
+      object_id: cached.object_id,
+      priority: cached.priority,
+      default_priority: false,
+      status: @wire.obj_status_normal,
+      subgroup_first_object: cached.subgroup_first_object,
+      subgroup_end_of_group: hub.cache.is_group_complete(cached.group_id),
+      meta: cached.meta,
+      raw_props: cached.raw_props[:],
+      payload_len: cached.payload.length(),
+      offset: 0,
+      payload: cached.payload[:],
+      arrival_ms: cached.arrival_ms,
+    }
+    f(fast_obj)
+  }
+  if data_history && hub.has_data_window() {
+    hub.cache.query_range(ResolvedRange::all(), false, replay, now_ms~)
+  } else {
+    hub.cache.each_latest_keyframe_group(replay, now_ms~)
+  }
 }
 
 ///|
 /// Apply `REQUEST_UPDATE` to an active subscription, enforcing strict `uint8` parameter typing,
-/// lazy upstream pull on `PAUSED: 1 -> 0`, and §11.3.2 Subgroup stream reset on `PAUSED: 0 -> 1`.
+/// shared upstream pull on `PAUSED: 1 -> 0`, and §11.3.2 Subgroup stream reset on `PAUSED: 0 -> 1`.
 pub fn RelayEngine::update_subscription(
   self : RelayEngine,
   peer : PeerId,
