@@ -8,7 +8,20 @@ const HEIGHT = 360;
 const TARGET_FPS = 15;
 const GOP_FRAMES = 20;
 
-async function detectCodecProfile() {
+const DEFAULT_STRINGS = {
+  videoBlobFallbackLabel: "WebP/JPEG Frame Fallback",
+  videoIdleReady: "Ready — starting live MOQT video...",
+  videoBannerCongestion: "CONGESTION: SHEDDING P-FRAMES (HOLDING IDR)",
+  videoBannerTamper: "SFRAME E2EE BLOCKED CORRUPTED FRAME",
+  videoOverlayCleartext: "CLEARTEXT",
+  webcamUnavailableErr: "Webcam API (getUserMedia) is unavailable in this browser context",
+};
+
+function defaultTranslate(key) {
+  return DEFAULT_STRINGS[key] || key;
+}
+
+async function detectCodecProfile(t = defaultTranslate) {
   if (typeof VideoEncoder === "function" && typeof VideoDecoder === "function") {
     const candidates = [
       {
@@ -59,7 +72,7 @@ async function detectCodecProfile() {
       }
     }
   }
-  return { mode: "blob", label: "WebP/JPEG Frame Fallback" };
+  return { mode: "blob", label: t("videoBlobFallbackLabel") };
 }
 
 export class LiveVideoPipeline {
@@ -70,6 +83,7 @@ export class LiveVideoPipeline {
     getCongestion,
     onStats,
     onPacketVisual,
+    t = defaultTranslate,
   }) {
     this.sandbox = sandbox;
     this.pubCanvas = pubCanvas;
@@ -79,6 +93,9 @@ export class LiveVideoPipeline {
     this.getCongestion = getCongestion;
     this.onStats = onStats;
     this.onPacketVisual = onPacketVisual;
+    this.t = t;
+    this.isIdle = true;
+    this.lastBannerKey = null;
 
     this.profile = null;
     this.encoder = null;
@@ -115,14 +132,29 @@ export class LiveVideoPipeline {
   }
 
   async init() {
-    this.profile = await detectCodecProfile();
+    this.profile = await detectCodecProfile(this.t);
     this.lastDecodedMeta.codec = this.profile.label;
     if (this.profile.mode === "webcodecs") {
       this._setupCodecs();
     }
     this._drawSyntheticSource(0);
-    this._drawSubscriberIdle("Ready — starting live MOQT video...");
+    this.isIdle = true;
+    this._drawSubscriberIdle(this.t("videoIdleReady"));
     return this.profile;
+  }
+
+  refreshLanguage(t) {
+    this.t = t || defaultTranslate;
+    if (this.profile && this.profile.mode === "blob") {
+      this.profile.label = this.t("videoBlobFallbackLabel");
+      this.lastDecodedMeta.codec = this.profile.label;
+    }
+    if (this.isIdle) {
+      this._drawSubscriberIdle(this.t("videoIdleReady"));
+    } else if (!this.running) {
+      this._drawSubscriberOverlay(this.lastBannerKey ? this.t(this.lastBannerKey) : "");
+    }
+    this._emitStats();
   }
 
   _setupCodecs() {
@@ -138,6 +170,8 @@ export class LiveVideoPipeline {
           this.sendStartByTs.delete(ts);
           this.lastDecodedMeta.latencyMs = Math.max(0.1, performance.now() - t0);
         }
+        this.isIdle = false;
+        this.lastBannerKey = null;
         this.subCtx.drawImage(frame, 0, 0, this.subCanvas.width, this.subCanvas.height);
         this._drawSubscriberOverlay();
         frame.close();
@@ -242,14 +276,16 @@ export class LiveVideoPipeline {
     if (res.dropped) {
       this.awaitingDecoderKeyframe = true;
       this.lastDecodedMeta.droppedInRow += 1;
-      this._drawSubscriberOverlay("CONGESTION: SHEDDING P-FRAMES (HOLDING IDR)");
+      this.lastBannerKey = "videoBannerCongestion";
+      this._drawSubscriberOverlay(this.t("videoBannerCongestion"));
       this._emitStats();
       return;
     }
     if (res.e2eeError || !res.decryptedBytes) {
       this.awaitingDecoderKeyframe = true;
       this.forceKeyframeNext = true;
-      this._drawSubscriberOverlay("SFRAME E2EE BLOCKED CORRUPTED FRAME");
+      this.lastBannerKey = "videoBannerTamper";
+      this._drawSubscriberOverlay(this.t("videoBannerTamper"));
       this._emitStats();
       return;
     }
@@ -289,6 +325,8 @@ export class LiveVideoPipeline {
         this.sendStartByTs.delete(tsUs);
         this.lastDecodedMeta.latencyMs = Math.max(0.1, performance.now() - t0);
       }
+      this.isIdle = false;
+      this.lastBannerKey = null;
       this.subCtx.drawImage(bmp, 0, 0, this.subCanvas.width, this.subCanvas.height);
       bmp.close();
       this._drawSubscriberOverlay();
@@ -391,14 +429,14 @@ export class LiveVideoPipeline {
     const w = this.subCanvas.width;
     const h = this.subCanvas.height;
 
-    // Bottom status bar painted onto decoded output
-    ctx.fillStyle = "rgba(6, 10, 19, 0.78)";
+    // Bottom status bar painted onto decoded output (opaque so language refresh never ghosts)
+    ctx.fillStyle = "#060a13";
     ctx.fillRect(0, h - 32, w, 32);
     ctx.fillStyle = "#e2e8f0";
-    ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, "PingFang SC", "Microsoft YaHei", monospace';
     const lockTag = this.sandbox.e2eeEnabled
       ? `SFRAME E${this.sandbox.getE2eeState().epoch}`
-      : "CLEARTEXT";
+      : this.t("videoOverlayCleartext");
     const kindTag = this.lastDecodedMeta.lastIsKeyframe ? "IDR" : "P";
     ctx.fillText(
       `RX ${this.lastDecodedMeta.codec} · ${kindTag} ${(this.lastDecodedMeta.lastFrameBytes / 1024).toFixed(1)} KB · ${this.lastDecodedMeta.kbps} kbps · ${this.lastDecodedMeta.latencyMs.toFixed(1)} ms · ${lockTag}`,
@@ -407,10 +445,10 @@ export class LiveVideoPipeline {
     );
 
     if (bannerText) {
-      ctx.fillStyle = "rgba(185, 28, 28, 0.88)";
+      ctx.fillStyle = "#b91c1c";
       ctx.fillRect(0, 10, w, 28);
       ctx.fillStyle = "#ffffff";
-      ctx.font = "700 12px ui-monospace, monospace";
+      ctx.font = '700 12px ui-monospace, "PingFang SC", "Microsoft YaHei", monospace';
       ctx.fillText(bannerText, 14, 29);
     }
   }
@@ -500,7 +538,7 @@ export class LiveVideoPipeline {
 
   async enableWebcam() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error("Webcam API (getUserMedia) is unavailable in this browser context");
+      throw new Error(this.t("webcamUnavailableErr"));
     }
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { width: { ideal: WIDTH }, height: { ideal: HEIGHT }, frameRate: { ideal: TARGET_FPS } },

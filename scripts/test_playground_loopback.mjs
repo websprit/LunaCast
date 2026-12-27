@@ -12,9 +12,17 @@ import {
   encodeVi64,
   decodeVi64,
 } from "../web/playground_loopback.js";
+import {
+  DICT,
+  SUPPORTED_LANGS,
+  createTranslator,
+  detectInitialLang,
+  normalizeLang,
+} from "../web/playground_i18n.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const wasmPath = join(here, "..", "web", "lunacast_wasm.wasm");
+const playgroundHtmlPath = join(here, "..", "web", "playground.html");
 
 test("MOQT draft-23 vi64 varint round-trip across boundary sizes", () => {
   for (const v of [0n, 1n, 0x7fn, 0x80n, 0x2f00n, 0x3fffn, 0x4000n, 0x1fffffn, 0x0fffffffn]) {
@@ -168,4 +176,77 @@ test("PlaygroundSandbox exercises real Wasm-GC MOQT, LOC-05, MSF, SFrame E2EE, E
   } finally {
     sandbox.close();
   }
+});
+
+test("Playground i18n has full EN/zh-CN key parity, valid HTML hooks, and clean language detection", async () => {
+  assert.deepEqual(SUPPORTED_LANGS, ["en", "zh-CN"]);
+  const enKeys = Object.keys(DICT.en).sort();
+  const zhKeys = Object.keys(DICT["zh-CN"]).sort();
+  assert.deepEqual(zhKeys, enKeys, "en and zh-CN i18n dictionaries must expose identical keys");
+
+  for (const key of enKeys) {
+    assert.equal(
+      typeof DICT["zh-CN"][key],
+      typeof DICT.en[key],
+      `Mismatched entry type for i18n key '${key}'`,
+    );
+    if (typeof DICT.en[key] === "string") {
+      assert.ok(DICT.en[key].length > 0, `Empty EN string for '${key}'`);
+      assert.ok(DICT["zh-CN"][key].length > 0, `Empty zh-CN string for '${key}'`);
+    } else if (Array.isArray(DICT.en[key])) {
+      assert.ok(Array.isArray(DICT["zh-CN"][key]), `Expected segment array for zh-CN '${key}'`);
+      assert.ok(DICT["zh-CN"][key].length > 0, `Empty segment array for zh-CN '${key}'`);
+    }
+  }
+
+  // Every data-i18n* attribute in web/playground.html must map to an existing key in both locales
+  const html = await readFile(playgroundHtmlPath, "utf8");
+  const matches = [...html.matchAll(/data-i18n(?:-(?:rich|aria|href))?="([^"]+)"/g)];
+  assert.ok(matches.length >= 40, `Expected >= 40 data-i18n attributes, found ${matches.length}`);
+  for (const m of matches) {
+    const key = m[1];
+    assert.ok(key in DICT.en, `HTML references unknown EN i18n key '${key}'`);
+    assert.ok(key in DICT["zh-CN"], `HTML references unknown zh-CN i18n key '${key}'`);
+  }
+
+  // Verify doc links point to zh-CN translations in Chinese mode
+  assert.match(DICT["zh-CN"].navArchitectureHref, /architecture\.zh-CN\.md$/);
+  assert.match(DICT["zh-CN"].navMeetingGuideHref, /meeting-guide\.zh-CN\.md$/);
+
+  // Verify language detection priority: query param > stored preference > browser language > en
+  assert.equal(normalizeLang("zh"), "zh-CN");
+  assert.equal(normalizeLang("zh-Hans-CN"), "zh-CN");
+  assert.equal(normalizeLang("en-US"), "en");
+  assert.equal(normalizeLang("fr"), null);
+
+  assert.equal(
+    detectInitialLang({ search: "?lang=zh", stored: "en", browserLang: "en-US" }),
+    "zh-CN",
+  );
+  assert.equal(
+    detectInitialLang({ search: "?lang=en", stored: "zh-CN", browserLang: "zh-CN" }),
+    "en",
+  );
+  assert.equal(
+    detectInitialLang({ search: "", stored: "zh-CN", browserLang: "en-US" }),
+    "zh-CN",
+  );
+  assert.equal(
+    detectInitialLang({ search: "", stored: null, browserLang: "zh-CN" }),
+    "zh-CN",
+  );
+  assert.equal(
+    detectInitialLang({ search: "", stored: null, browserLang: "en-US" }),
+    "en",
+  );
+  assert.equal(
+    detectInitialLang({ search: "", stored: null, browserLang: "ja-JP" }),
+    "en",
+  );
+
+  // Verify translator dynamic formatters produce non-empty strings
+  const tZh = createTranslator("zh-CN");
+  assert.match(tZh("wasmReady", { ms: 42 }), /42 ms/);
+  assert.match(tZh("e2eeOn", { epoch: 2, fp: "deadbeef" }), /Epoch 2/);
+  assert.match(tZh("videoTelemetryActive", { frames: 12, codec: "H.264", e2eeEnabled: true }), /12/);
 });
