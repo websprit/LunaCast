@@ -748,7 +748,6 @@ pub async fn run_quic_udp_server(
         }
       }
     }
-    close_srv()
   }
 
   let tx_wake = @async.Queue(kind=Unbounded)

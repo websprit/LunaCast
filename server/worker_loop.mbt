@@ -213,24 +213,10 @@ pub async fn WorkerRuntime::run(
   })
 
   @async.with_task_group(group => {
-    // Watchdog to close auxiliary listeners on stop.
-    group.spawn_bg(no_wait=true, () => {
-      while !self.stop_flag {
-        @async.sleep(20)
-      }
-      loop_srv.close()
-      if admin_srv_opt is Some(asrv) {
-        asrv.close()
-      }
-      if ws_srv_opt is Some(wsrv) {
-        wsrv.close()
-      }
-      if ws_tls_srv_opt is Some(tsrv) {
-        tsrv.close()
-      }
-    })
-
     // Coroutine A: Level 2 Intra-Node Loopback TCP Server.
+    // All auxiliary listeners (`loop_srv`, `admin_srv_opt`, `ws_srv_opt`, `ws_tls_srv_opt`)
+    // are closed via outer `defer` ONLY after `with_task_group` cancels every `no_wait` task,
+    // ensuring Windows IOCP `CancelIoEx` always runs on a valid socket handle.
     group.spawn_bg(no_wait=true, () => {
       self.run_l2_loop_server(ctx, loop_srv, on_drain_triggered)
     })

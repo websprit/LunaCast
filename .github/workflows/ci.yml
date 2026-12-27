@@ -465,6 +465,7 @@ jobs:
   windows-verify:
     name: Verify Full Native & E2E (windows-latest)
     runs-on: windows-latest
+    timeout-minutes: 25
     defaults:
       run:
         shell: pwsh

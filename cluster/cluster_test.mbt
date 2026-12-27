@@ -143,6 +143,7 @@ async test "StandaloneDirectory lifecycle, lease expiry, and GOAWAY migration UR
 async test "EtcdDirectory syncs nodes, routes, and drain state over live HTTP etcd v3 gateway" {
   let kv_map : Map[String, Bytes] = Map([])
   let srv = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer srv.close()
   let port = srv.addr.port()
 
   @async.with_task_group(group => {
@@ -272,7 +273,6 @@ async test "EtcdDirectory syncs nodes, routes, and drain state over live HTTP et
       .length(),
       0,
     )
-    srv.close()
   })
 }
 
@@ -329,6 +329,7 @@ async test "RedisDirectory syncs over live TCP RESP2 server using AUTH + SCAN + 
   let mut saw_scan = false
   let mut saw_auth = false
   let tcp_srv = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer tcp_srv.close()
   let port = tcp_srv.addr.port()
 
   @async.with_task_group(group => {
@@ -483,7 +484,6 @@ async test "RedisDirectory syncs over live TCP RESP2 server using AUTH + SCAN + 
 
     r1_raw.close()
     r2_raw.close()
-    tcp_srv.close()
   })
 }
 
@@ -730,6 +730,7 @@ async test "EtcdDirectory re-grants lease when keepalive returns expired TTL=0" 
   let mut grant_calls = 0
   let mut keepalive_calls = 0
   let srv = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer srv.close()
   let port = srv.addr.port()
 
   @async.with_task_group(group => {
@@ -774,13 +775,13 @@ async test "EtcdDirectory re-grants lease when keepalive returns expired TTL=0" 
     d.register_or_renew_node(nd, ttl_ms=10_000UL, now_ms=200UL)
     assert_eq(keepalive_calls, 1)
     assert_eq(grant_calls, 2)
-    srv.close()
   })
 }
 
 ///|
 async test "RedisDirectory preserves live cache entries when SCAN hits safety cap without cursor=0" {
   let tcp_srv = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer tcp_srv.close()
   let port = tcp_srv.addr.port()
 
   @async.with_task_group(group => {
@@ -842,7 +843,6 @@ async test "RedisDirectory preserves live cache entries when SCAN hits safety ca
     assert_false(r.policy_snapshot_complete())
     assert_true(r.get_node(11, now_ms=200UL) is Some(_))
     r_raw.close()
-    tcp_srv.close()
   })
 }
 
@@ -915,6 +915,7 @@ async test "regression: Gossip 64-packet out-of-order anti-replay window and con
 
   // 2. Concurrent coroutines sharing a single `RedisDirectory` serialize TCP frames without corruption!
   let tcp_srv = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer tcp_srv.close()
   let port = tcp_srv.addr.port()
   @async.with_task_group(group => {
     group.spawn_bg(no_wait=true, () => {
@@ -980,7 +981,6 @@ async test "regression: Gossip 64-packet out-of-order anti-replay window and con
       }
     })
     r_raw.close()
-    tcp_srv.close()
   })
 }
 
@@ -1607,9 +1607,10 @@ async test "Phase 2.2: StaticGossipDirectory resets SeqWindow on HMAC-verified n
 
 ///|
 async test "Phase 2.2: RedisDirectory tracks incomplete SCAN recovery and bumps full_resync_count" {
+  let tcp_srv = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer tcp_srv.close()
+  let port = tcp_srv.addr.port()
   @async.with_task_group(group => {
-    let tcp_srv = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
-    let port = tcp_srv.addr.port()
     let scan_calls : Ref[Int32] = Ref(0)
     group.spawn_bg(no_wait=true, () => {
       tcp_srv.run_forever(
@@ -1664,6 +1665,5 @@ async test "Phase 2.2: RedisDirectory tracks incomplete SCAN recovery and bumps 
     assert_eq(r.full_resync_count(), 1UL)
     assert_true(r.policy_snapshot_complete())
     r_raw.close()
-    tcp_srv.close()
   })
 }
