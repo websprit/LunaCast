@@ -99,6 +99,14 @@ test("PlaygroundSandbox exercises real Wasm-GC MOQT, LOC-05, MSF, SFrame E2EE, E
     assert.equal(postRot.events[0].e2eeError, null);
     assert.equal(postRot.events[0].decryptedText, "E2EE-EPOCH-1");
 
+    // 7b. Post-compromise passphrase rotation (epoch 1 -> 2)
+    const pcs = await sandbox.rotatePassphrase("rotated-pcs-passphrase");
+    assert.equal(pcs.epoch, 2);
+    assert.notEqual(pcs.fingerprintHex, rotated.fingerprintHex);
+    const postPcs = await sandbox.sendVideoFrame({ isKeyframe: true, label: "E2EE-EPOCH-2" });
+    assert.equal(postPcs.events[0].e2eeError, null);
+    assert.equal(postPcs.events[0].decryptedText, "E2EE-EPOCH-2");
+
     // 8. Custom AI Agent EventTimeline message
     const evRes = await sandbox.sendEventTimeline({
       role: "assistant",

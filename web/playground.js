@@ -25,6 +25,7 @@ const els = {
   btnSendAudio: $("btnSendAudio"),
   e2eePassphrase: $("e2eePassphrase"),
   btnToggleE2ee: $("btnToggleE2ee"),
+  btnApplyPassphrase: $("btnApplyPassphrase"),
   btnRotateEpoch: $("btnRotateEpoch"),
   btnTamper: $("btnTamper"),
   btnReplay: $("btnReplay"),
@@ -189,6 +190,8 @@ function renderStats() {
 
   els.btnToggleE2ee.textContent = e2ee.enabled ? "Disable SFrame E2EE" : "Enable SFrame E2EE";
   els.btnToggleE2ee.setAttribute("aria-pressed", String(e2ee.enabled));
+  const passDraft = els.e2eePassphrase.value.trim();
+  els.btnApplyPassphrase.disabled = !e2ee.enabled || !passDraft || passDraft === sandbox.passphrase;
   els.btnRotateEpoch.disabled = !e2ee.enabled;
   els.btnTamper.disabled = !e2ee.enabled;
   els.btnReplay.disabled = !e2ee.enabled;
@@ -407,6 +410,10 @@ function wireControls() {
     announce("Sent Opus audio frame");
   });
 
+  els.e2eePassphrase.addEventListener("input", () => {
+    renderStats();
+  });
+
   els.btnToggleE2ee.addEventListener("click", async () => {
     const next = !sandbox.e2eeEnabled;
     const pass = els.e2eePassphrase.value.trim() || "luna-demo-sframe-2026";
@@ -421,6 +428,20 @@ function wireControls() {
       );
     } finally {
       els.btnToggleE2ee.disabled = false;
+    }
+  });
+
+  els.btnApplyPassphrase.addEventListener("click", async () => {
+    const pass = els.e2eePassphrase.value.trim();
+    if (!pass) return;
+    els.btnApplyPassphrase.disabled = true;
+    try {
+      const st = await sandbox.rotatePassphrase(pass);
+      spawnPacket(`PCS E${st.epoch}`, "#c084fc", false);
+      renderStats();
+      announce(`Applied new passphrase at epoch ${st.epoch}, fingerprint ${st.fingerprintHex}`);
+    } finally {
+      renderStats();
     }
   });
 

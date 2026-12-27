@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="no-referrer">
   <title>Interactive Wasm-GC Playground | LunaCast MOQT draft-23</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1220'/%3E%3Cpath d='M40 16a18 18 0 1 0 10 32 14 14 0 1 1-10-32Z' fill='%2360a5fa'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./playground.css">
 </head>
 <body>
@@ -23,7 +24,7 @@
           <li><a href="https://github.com/websprit/LunaCast" target="_blank" rel="noopener">GitHub</a></li>
           <li><a href="https://mooncakes.io/docs/websprit/lunacast" target="_blank" rel="noopener">Mooncakes.io</a></li>
           <li><a href="https://github.com/websprit/LunaCast/blob/main/docs/architecture.md" target="_blank" rel="noopener">Architecture</a></li>
-          <li><a href="./meeting.html">Meeting Client</a></li>
+          <li><a href="https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md" target="_blank" rel="noopener">Meeting Guide</a></li>
         </ul>
       </nav>
     </div>
@@ -170,6 +171,7 @@
 
               <div class="control-row">
                 <button id="btnToggleE2ee" type="button" class="btn" aria-pressed="false">Enable SFrame E2EE</button>
+                <button id="btnApplyPassphrase" type="button" class="btn secondary" disabled>Apply New Passphrase</button>
                 <button id="btnRotateEpoch" type="button" class="btn secondary" disabled>Rotate Epoch (HKDF Ratchet)</button>
               </div>
 

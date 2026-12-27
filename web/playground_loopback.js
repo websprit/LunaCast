@@ -665,6 +665,30 @@ export class PlaygroundSandbox {
     };
   }
 
+  async rotatePassphrase(newPassphrase) {
+    if (!this.e2eeEnabled || !this.pubE2ee || !this.subE2ee) {
+      throw new Error("Enable RFC 9605 SFrame E2EE before rotating passphrase");
+    }
+    const clean = String(newPassphrase || "").trim();
+    if (!clean) throw new Error("Passphrase must not be empty");
+    this.passphrase = clean;
+    const nextEpoch = await this.pubE2ee.rotatePassphrase(clean, { graceMs: 10_000 });
+    await this.subE2ee.rotatePassphrase(clean, { graceMs: 10_000 });
+    this.pubVideoEnc = this.pubE2ee.createStreamEncryptor(this.publisherUid, "video");
+    this.pubAudioEnc = this.pubE2ee.createStreamEncryptor(this.publisherUid, "audio");
+    this.lastEncryptedVideoWire = null;
+    this.lastEncryptedVideoMeta = null;
+    await this.sendEventTimeline({
+      eventType: E2EE_EPOCH_EVENT_TYPE,
+      epoch: nextEpoch,
+      scheme: "sframe",
+      key_delivery: "passphrase-pcs",
+      fingerprint: this.pubE2ee.fingerprintHex,
+      grace_ms: 10_000,
+    });
+    return this.getE2eeState();
+  }
+
   async rotateEpoch() {
     if (!this.e2eeEnabled || !this.pubE2ee || !this.subE2ee) {
       throw new Error("Enable RFC 9605 SFrame E2EE before rotating epochs");
