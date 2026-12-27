@@ -701,7 +701,7 @@ async fn run_record(o : RecOpts) -> Bool {
 
 ///|
 async fn main {
-  @signal.set_global_cancellation_signals([SIGINT, SIGTERM])
+  @signal.set_global_cancellation_signals([SIGINT, SIGTERM, SIGBREAK])
   let raw_args = @env.args()
   if raw_args.length() < 2 || raw_args[1] == "--help" || raw_args[1] == "-h" {
     println(recorder_help())

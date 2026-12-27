@@ -8,6 +8,16 @@
 extern "C" {
 #endif
 
+#if defined(_WIN32) || defined(_WIN64)
+#if defined(LC_BUILD_DLL)
+#define LC_API __declspec(dllexport)
+#else
+#define LC_API
+#endif
+#else
+#define LC_API
+#endif
+
 /* Status codes returned by `lc_*` synchronous core functions. */
 #define LC_OK                 0
 #define LC_ERR_INVALID_ARG   -1
@@ -39,15 +49,15 @@ typedef struct lc_loc_meta {
 } lc_loc_meta_t;
 
 /* Return static version string ("lunacast-core/0.2.8"). */
-const char *lc_version(void);
+LC_API const char *lc_version(void);
 
 /* Idempotent explicit initialization (also invoked automatically on first call). */
-void lc_core_init(void);
+LC_API void lc_core_init(void);
 
 /* MOQT / QUIC 62-bit variable-length integer codec.
  * Returns encoded byte length (1..8) on success, or negative LC_ERR_*. */
-int32_t lc_varint_encode(uint64_t val, uint8_t *out_buf, size_t out_cap);
-int32_t lc_varint_decode(
+LC_API int32_t lc_varint_encode(uint64_t val, uint8_t *out_buf, size_t out_cap);
+LC_API int32_t lc_varint_decode(
     const uint8_t *in_buf,
     size_t in_len,
     uint64_t *out_val,
@@ -57,7 +67,7 @@ int32_t lc_varint_decode(
  * `audio_level_byte`: < 0 omits 0x0C; 0..255 encodes RFC 6464 V-bit + 7-bit dBov.
  * `spatial_lid`: < 0 writes 1-byte marking; 0..255 writes 2-byte SVC marking [b0, LID].
  * Returns encoded byte count >= 0, or negative LC_ERR_*. */
-int32_t lc_loc_encode_properties(
+LC_API int32_t lc_loc_encode_properties(
     uint64_t timescale,
     uint64_t timestamp,
     int32_t include_video_marking,
@@ -68,12 +78,12 @@ int32_t lc_loc_encode_properties(
     uint8_t *out_buf,
     size_t out_cap);
 
-int32_t lc_loc_decode_properties(
+LC_API int32_t lc_loc_decode_properties(
     const uint8_t *in_buf,
     size_t in_len,
     lc_loc_meta_t *out_meta);
 
-int32_t lc_loc_pack_private_0a(
+LC_API int32_t lc_loc_pack_private_0a(
     const uint8_t *priv_kvps,
     size_t priv_len,
     const uint8_t *media_payload,
@@ -81,7 +91,7 @@ int32_t lc_loc_pack_private_0a(
     uint8_t *out_buf,
     size_t out_cap);
 
-int32_t lc_loc_unpack_private_0a(
+LC_API int32_t lc_loc_unpack_private_0a(
     const uint8_t *plaintext,
     size_t plain_len,
     lc_loc_meta_t *out_meta,
@@ -92,44 +102,44 @@ int32_t lc_loc_unpack_private_0a(
  * `lc_msf_validate_catalog`: returns LC_OK (0) when valid, or negative LC_ERR_* (writing
  * first violation message into `err_buf` if non-NULL).
  * `lc_msf_count_event_timeline_records`: returns record count >= 0, or negative LC_ERR_*. */
-int32_t lc_msf_validate_catalog(
+LC_API int32_t lc_msf_validate_catalog(
     const char *catalog_json,
     size_t json_len,
     int32_t allow_inline_track_base_key,
     char *err_buf,
     size_t err_cap);
 
-int32_t lc_msf_count_event_timeline_records(
+LC_API int32_t lc_msf_count_event_timeline_records(
     const char *timeline_json,
     size_t json_len);
 
 /* Handle-based RFC 9605 / RFC 10079 RoomSFrameKeyring & Stream Encryptor C ABI. */
-int32_t lc_sframe_keyring_create_passphrase(
+LC_API int32_t lc_sframe_keyring_create_passphrase(
     const char *room_id,
     const char *passphrase,
     uint16_t suite_id,
     uint32_t epoch);
 
-int32_t lc_sframe_keyring_create_raw_secret(
+LC_API int32_t lc_sframe_keyring_create_raw_secret(
     const char *room_id,
     const uint8_t *raw_secret,
     size_t secret_len,
     uint16_t suite_id,
     uint32_t epoch);
 
-int32_t lc_sframe_keyring_rotate_ratchet(
+LC_API int32_t lc_sframe_keyring_rotate_ratchet(
     int32_t keyring_handle,
     uint32_t steps,
     uint64_t now_ms,
     uint64_t grace_ms);
 
-int32_t lc_sframe_encryptor_create(
+LC_API int32_t lc_sframe_encryptor_create(
     int32_t keyring_handle,
     const char *publisher_uid,
     const char *media_kind,
     uint64_t kid);
 
-int32_t lc_sframe_encryptor_seal(
+LC_API int32_t lc_sframe_encryptor_seal(
     int32_t enc_handle,
     uint64_t group_id,
     uint64_t object_id,
@@ -139,7 +149,7 @@ int32_t lc_sframe_encryptor_seal(
     uint8_t *out_buf,
     size_t out_cap);
 
-int32_t lc_sframe_keyring_open(
+LC_API int32_t lc_sframe_keyring_open(
     int32_t keyring_handle,
     const char *publisher_uid,
     const char *media_kind,
@@ -152,11 +162,11 @@ int32_t lc_sframe_keyring_open(
     uint8_t *out_buf,
     size_t out_cap);
 
-int32_t lc_sframe_encryptor_free(int32_t enc_handle);
-int32_t lc_sframe_keyring_free(int32_t keyring_handle);
+LC_API int32_t lc_sframe_encryptor_free(int32_t enc_handle);
+LC_API int32_t lc_sframe_keyring_free(int32_t keyring_handle);
 
 /* Handle-based IETF `moq-secure-objects` C ABI. */
-int32_t lc_secure_objects_create(
+LC_API int32_t lc_secure_objects_create(
     uint16_t suite_id,
     const uint8_t *track_base_key,
     size_t key_len,
@@ -166,7 +176,7 @@ int32_t lc_secure_objects_create(
     size_t name_len,
     uint64_t kid);
 
-int32_t lc_secure_objects_seal(
+LC_API int32_t lc_secure_objects_seal(
     int32_t so_handle,
     uint64_t group_id,
     uint64_t object_id,
@@ -177,7 +187,7 @@ int32_t lc_secure_objects_seal(
     uint8_t *out_buf,
     size_t out_cap);
 
-int32_t lc_secure_objects_open(
+LC_API int32_t lc_secure_objects_open(
     int32_t so_handle,
     uint64_t group_id,
     uint64_t object_id,
@@ -188,7 +198,7 @@ int32_t lc_secure_objects_open(
     uint8_t *out_buf,
     size_t out_cap);
 
-int32_t lc_secure_objects_free(int32_t so_handle);
+LC_API int32_t lc_secure_objects_free(int32_t so_handle);
 
 #ifdef __cplusplus
 }

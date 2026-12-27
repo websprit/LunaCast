@@ -2,6 +2,8 @@ import {
   "moonbitlang/core/bench",
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/io",
   "moonbitlang/async/socket",
   "moonbitstack/mooncrypt/asn1",
   "moonbitstack/mooncrypt/hash/sha2",
@@ -25,6 +27,7 @@ import {
 
 import {
   "moonbitlang/core/env",
+  "moonbitlang/async/tls" @async_tls,
 } for "wbtest"
 
 supported_targets = "native"

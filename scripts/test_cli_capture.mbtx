@@ -15,9 +15,11 @@ async fn endpoint(log : String) -> String {
   for _ in 0..<150 {
     @async.sleep(40)
     if @fs.exists(log) {
-      for field in @fs.read_file(log).text().split(" ") {
-        if field.has_prefix("listen=127.0.0.1:") {
-          return field[7:].to_owned()
+      for line in @fs.read_file(log).text().split("\n") {
+        for field in line.trim(chars="\r").split(" ") {
+          if field.has_prefix("listen=127.0.0.1:") {
+            return field[7:].trim(chars=" \t\r\n").to_owned()
+          }
         }
       }
     }
@@ -209,7 +211,7 @@ async fn check_cache(
       guard bytes.is_empty() &&
         r.exit_code() != 0 &&
         (r.stdout() + r.stderr()).contains(
-          "FETCH rejected with MOQT error code 3\n",
+          "FETCH rejected with MOQT error code 3",
         ) else {
         fail("Unexpected audio FETCH result: " + r.stdout() + r.stderr())
       }
@@ -255,7 +257,7 @@ async fn check_cluster_fetch(tmp : String, cli : String, addr : String) -> Unit 
     )
     guard r.exit_code() != 0 &&
       (r.stdout() + r.stderr()).contains(
-        "FETCH rejected with MOQT error code 16\n",
+        "FETCH rejected with MOQT error code 16",
       ) &&
       @fs.read_file(dest).binary().is_empty() else {
       fail("An absent track must return DOES_NOT_EXIST")
@@ -348,9 +350,11 @@ async fn wait_cli_counts(
   let mut admin = ""
   // The supervisor and the workers can write their ready lines in either order.
   for _ in 0..<50 {
-    for field in @fs.read_file(relay_log).text().split(" ") {
-      if field.has_prefix("admin=127.0.0.1:") {
-        admin = field[6:].to_owned()
+    for line in @fs.read_file(relay_log).text().split("\n") {
+      for field in line.trim(chars="\r").split(" ") {
+        if field.has_prefix("admin=127.0.0.1:") {
+          admin = field[6:].trim(chars=" \t\r\n").to_owned()
+        }
       }
     }
     if !admin.is_empty() {
@@ -369,7 +373,8 @@ async fn wait_cli_counts(
     guard result.exit_code() == 0 else { fail("Cannot read local metrics") }
     let mut seen_peers = false
     let mut seen_tracks = false
-    for line in result.stdout().split("\n") {
+    for raw_line in result.stdout().split("\n") {
+      let line = raw_line.trim(chars="\r")
       if line.has_prefix("lunacast_active_peers{") &&
         line.has_suffix("} \{peers}") {
         seen_peers = true

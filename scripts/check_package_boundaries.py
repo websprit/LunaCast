@@ -101,7 +101,7 @@ ALLOWED_LOCAL_DEPS: dict[str, set[str]] = {
     "cmd/lunacast": {"cascade", "server"},
     "cmd/lunacast-cli": {"client", "loc", "moqt/wire", "msf"},
     "cmd/lunacast-recorder": {"archive", "client", "loc", "moqt/wire", "msf", "sframe"},
-    "cmd/lunacast-rtmp-ingest": {"client", "loc", "moqt/wire", "msf", "rtmp"},
+    "cmd/lunacast-rtmp-ingest": {"client", "driver", "loc", "moqt/wire", "msf", "rtmp"},
     "ffi": {"loc", "moqt/wire", "msf", "sframe"},
     # Layer 4 — Test harness & benchmark/probe tools (never in production closure)
     "testkit": {"client", "moqt/wire"},

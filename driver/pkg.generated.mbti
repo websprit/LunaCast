@@ -2,6 +2,7 @@
 package "websprit/lunacast/driver"
 
 import {
+  "moonbitlang/async/io",
   "moonbitlang/async/socket",
   "moonbitlang/core/debug",
   "moonbitstack/moontls/tls",
@@ -49,6 +50,8 @@ pub fn generate_ephemeral_cert(host? : String, valid_days? : Int32) -> ServerCer
 pub fn generate_ephemeral_mesh_cert(host? : String, extra_dns? : Array[String], extra_ips? : Array[Bytes], valid_days? : Int32) -> ServerCert raise
 
 pub fn generate_mesh_mtls_cert(BytesView, host? : String, extra_dns? : Array[String], extra_ips? : Array[Bytes], valid_days? : Int32) -> ServerCert raise
+
+pub fn generate_self_signed_tls_pem(host? : String, valid_days? : Int32) -> (String, String) raise
 
 pub fn maybe_queue_client_keepalive(@conn.Client, Int64, interval_us? : Int64) -> Bool
 
@@ -205,6 +208,13 @@ type ServerStreamAlloc
 pub fn ServerStreamAlloc::new(is_uni? : Bool, initial_max_streams? : UInt64) -> Self
 pub fn ServerStreamAlloc::try_open(Self) -> UInt64?
 pub fn ServerStreamAlloc::update_max_streams(Self, UInt64) -> Unit
+
+type TlsServerStream
+pub async fn TlsServerStream::accept(@socket.Tcp, cert_file~ : String, key_file~ : String) -> Self
+pub fn TlsServerStream::close(Self) -> Unit
+pub async fn TlsServerStream::shutdown(Self) -> Unit
+pub impl @io.Reader for TlsServerStream
+pub impl @io.Writer for TlsServerStream
 
 // Type aliases
 

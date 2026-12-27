@@ -11,17 +11,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify-core:
-    name: Verify Core & Release (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            jobs: 4
-          - os: macos-15
-            jobs: 3
+  verify-core-linux:
+    name: Verify Core & Release (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -30,7 +22,6 @@ jobs:
           submodules: true
 
       - name: Install Linux eBPF build dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev linux-libc-dev
@@ -87,21 +78,17 @@ jobs:
 
       - name: Run Native & Wasm-GC unit test suites
         run: |
-          moon test --target native -j ${{ matrix.jobs }}
+          moon test --target native -j 4
           moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 
       - name: Test optimized Native and Wasm-GC builds
         run: |
-          moon test --target native --release -j ${{ matrix.jobs }}
+          moon test --target native --release -j 4
           moon test --target wasm-gc --release . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 
-  verify-integration:
-    name: Verify Integrations & E2E (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15]
+  verify-integration-linux:
+    name: Verify Integrations & E2E (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -110,7 +97,6 @@ jobs:
           submodules: true
 
       - name: Install Linux Redis test dependency
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y redis-server
@@ -166,7 +152,6 @@ jobs:
           SOAK_SECONDS=2 ./scripts/bench_chaos_k8s.sh --skip-k8s
 
       - name: Verify Python sdist, wheel and offline imports
-        if: runner.os == 'Linux'
         run: |
           python3 -m venv "$RUNNER_TEMP/sdk-build"
           PYTHON="$RUNNER_TEMP/sdk-build/bin/python"
@@ -175,7 +160,6 @@ jobs:
           moon run --deny-warn scripts/check_python_package.mbtx -- "$RUNNER_TEMP/sdk-dist" "$PYTHON"
 
       - name: Verify late joins across Redis route expiry and restart
-        if: runner.os == 'Linux'
         env:
           LUNACAST_TEST_REDIS: "1"
         run: moon test --target native server/route_redis_test.mbt
@@ -196,6 +180,78 @@ jobs:
 
       - name: Run Phase 5 4-Worker SIGKILL survival & live QUIC RSS verification
         run: ./scripts/bench_phase5_cluster.sh
+
+  # Strictly single-concurrency macOS runner: combines Core + Release + Integration/E2E
+  # in one macos-15 VM so only 1 macOS slot is ever requested (avoiding dual-slot queue timeouts)
+  # while reusing compiled `_build/` artifacts across core and integration steps.
+  verify-macos:
+    name: Verify Core & E2E (macos-15)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - name: Install MoonBit toolchain
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          "$HOME/.moon/bin/moon" version --all
+
+      - name: Update Mooncakes registry
+        run: moon update
+
+      - name: Check compiler version, boundaries, formatting, and dual-target checks
+        run: |
+          moon run --deny-warn scripts/check_toolchain.mbtx
+          python3 scripts/check_package_boundaries.py
+          python3 scripts/check_deploy_manifests.py
+          python3 scripts/check_protocol_matrix.py
+          moon fmt --check
+          moon check --target native --deny-warn
+          moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+          ./scripts/build_web_wasm.sh
+          moon info --target native
+          git diff --exit-code -- '*.mbti'
+
+      - name: Build and verify eBPF bytecode selftest
+        run: |
+          make -C bpf selftest
+          make -C bpf clean
+
+      - name: Run Native & Wasm-GC test suites (debug & release)
+        run: |
+          moon test --target native -j 3
+          moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+          moon test --target native --release -j 3
+          moon test --target wasm-gc --release . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+
+      - name: Run CLI, Cluster, FFI, SDK, and Chrome WebTransport E2E
+        run: |
+          node scripts/test_sframe_webcrypto.mjs
+          node --test scripts/test_playground_loopback.mjs
+          node --test scripts/test_meeting_security.mjs
+          moon build --target native --release cmd/lunacast
+          python3 scripts/test_meeting_issuer.py -v
+          python3 scripts/test_demo_startup.py
+          ./scripts/test_cli_e2e.sh
+          moon run --deny-warn scripts/test_cli_capture.mbtx
+          moon run --deny-warn scripts/test_cli_capture.mbtx -- --cluster
+          moon run --target native --deny-warn scripts/test_cluster_process.mbtx
+          ./scripts/build_ffi.sh
+          python3 sdk/python/tests/test_python_sdk.py -v
+          node --test sdk/ts/test/*.test.mjs
+          ./examples/05_ai_voice_agent_demo.sh --smoke-check
+          ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
+          ./scripts/interop_phase2_chrome.sh
+          python3 scripts/e2e_chrome_invites.py
+          LUNACAST_E2E_LOOPBACK_WORKERS=4 LUNACAST_E2E_PUBLICATION_TIMEOUT=1 python3 scripts/e2e_chrome_meeting.py
+          moon build --target native --release bench/udp_netem_proxy
+          moon run --deny-warn scripts/test_room_rejoin.mbtx
+          RUNS=1 SOAK_SECONDS=3 ./scripts/bench_phase4_relay.sh
+          ./scripts/bench_phase5_cluster.sh
 
   imquic-build:
     name: Build pinned imquic (${{ matrix.arch }})
@@ -407,8 +463,11 @@ jobs:
       - run: docker build --target validation-smoke .
 
   windows-verify:
-    name: Windows Core Check & Dual-Target Tests
+    name: Verify Full Native & E2E (windows-latest)
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -416,7 +475,6 @@ jobs:
           submodules: true
 
       - name: Install MoonBit toolchain
-        shell: pwsh
         run: |
           Set-ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
           irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
@@ -426,19 +484,67 @@ jobs:
         run: |
           moon version --all
           node --version
+          python --version
 
       - name: Update Mooncakes registry
         run: moon update
 
-      # Each PowerShell step reports its own exit code to Actions.
-      - name: Check Native on Windows
-        run: moon check --target native --deny-warn
+      - name: Check toolchain, formatting, and dual-target builds
+        run: |
+          moon run --deny-warn scripts/check_toolchain.mbtx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check_package_boundaries.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check_deploy_manifests.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          moon fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          moon check --target native --deny-warn
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Check Wasm-GC on Windows
-        run: moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+      - name: Test all 30 packages on Windows (Native) & 11 Sans-I/O packages (Wasm-GC)
+        run: |
+          moon test --target native -j 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          moon test --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Test 11 Sans-I/O packages on Windows (Native)
-        run: moon test --target native --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+      - name: Build all 4 Windows release binaries and run CLI smoke checks
+        run: |
+          moon build --target native --release cmd/lunacast cmd/lunacast-cli cmd/lunacast-recorder cmd/lunacast-rtmp-ingest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = "_build\native\release\build\websprit\lunacast\cmd"
+          & "$root\lunacast\lunacast.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($bin in @("lunacast", "lunacast-cli", "lunacast-recorder", "lunacast-rtmp-ingest")) {
+            & "$root\$bin\$bin.exe" --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
-      - name: Test 11 Sans-I/O packages on Windows (Wasm-GC)
-        run: moon test --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+      - name: Run Windows single-worker & 4-worker cluster QUIC/MOQT E2E
+        run: |
+          moon run --deny-warn scripts/test_cli_capture.mbtx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          moon run --deny-warn scripts/test_cli_capture.mbtx -- --cluster
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Wasm-GC SDK and run browser/WebCrypto/TS SDK checks on Windows
+        run: |
+          moon build --target wasm-gc --release wasm_sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wasm = Get-ChildItem -Path "_build\wasm-gc\release\build" -Recurse -Filter "wasm_sdk.wasm" | Select-Object -First 1
+          if (-not $wasm) { throw "wasm_sdk.wasm not found" }
+          Copy-Item -Force $wasm.FullName "web\lunacast_wasm.wasm"
+          node scripts/test_sframe_webcrypto.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test scripts/test_playground_loopback.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test scripts/test_meeting_security.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test (Get-ChildItem "sdk\ts\test\*.test.mjs").FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and verify Windows C ABI core (liblunacast_core.lib & lunacast_core.dll)
+        run: pwsh -File scripts/build_ffi.ps1

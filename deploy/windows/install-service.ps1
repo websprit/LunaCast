@@ -1,5 +1,5 @@
-# Experimental Windows Server service registration template for LunaCast
-# Verified primary production targets are Linux and macOS; adapt once MSVC native CI is enabled.
+# Windows Server service registration template for LunaCast (`--dispatch=pure`)
+# For production SCM lifecycle (CTRL_BREAK_EVENT graceful drain), wrap with NSSM or WinSW.
 #Requires -RunAsAdministrator
 
 param(

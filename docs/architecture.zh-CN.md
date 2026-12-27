@@ -10,7 +10,7 @@
 > 1. **协议范围**。使用 MOQT draft-23、MSF draft-02 和 LOC draft-05。
 > 2. **媒体转发**。控制消息单独校验，驱动复用每个连接的事件缓冲区，并用只读切片传递媒体。
 > 3. **内存预算**。每个活跃连接的 RSS 增量目标低于 64 KiB，默认禁用音频缓存，单连接队列上限为 128 KiB。
-> 4. **原生部署**。LunaCast 以单个二进制文件交付，支持在物理服务器、虚拟机和 Kubernetes 中运行，主要面向 **Linux 和 macOS**。**Windows** 支持仍处于实验阶段。
+> 4. **原生部署**。LunaCast 以单个二进制文件交付，支持在 **Linux、macOS 和 Windows** 的物理服务器、虚拟机与 Kubernetes 中运行。
 
 ### Native 构建方式
 
@@ -226,16 +226,16 @@ flowchart TD
 
 <a id="platform-support"></a>
 
-### 5.2 Linux / macOS 主力目标与 Windows 扩展槽位
+### 5.2 跨平台原生支持（Linux、macOS 与 Windows）
 
-| 维度 | Linux（主力生产：实体机 / VM / K8s） | macOS（主力开发 / 边缘轻节点） | Windows（实验性支持） |
+| 维度 | Linux（主力生产：实体机 / VM / K8s） | macOS（开发 / 边缘轻节点） | Windows（原生 MSVC / IOCP） |
 | --- | --- | --- | --- |
 | **构建链 / I/O 引擎** | `moonc native` + GCC/Clang / `epoll` | `moonc native` + Apple Clang / `kqueue` | `moonc native` + **MSVC** / `IOCP` |
-| **单端口分流** | 两种构建默认使用 `--dispatch=pure` 用户态 CID 路由。标准版在内核支持且具备相应权限时可用 `--dispatch=ebpf`，设置 `--ebpf-fallback=true` 可允许回退。 | 用户态 CID 路由 | 用户态 CID 路由（实验性） |
+| **单端口分流** | 两种构建默认使用 `--dispatch=pure` 用户态 CID 路由。标准版在内核支持且具备相应权限时可用 `--dispatch=ebpf`，设置 `--ebpf-fallback=true` 可允许回退。 | 用户态 CID 路由 | 用户态 CID 路由（`--dispatch=pure`） |
 | **单核极简部署** | `workers = 1` 单进程直绑 UDP（0 路由跳） | `workers = 1` 单进程直绑 UDP（0 路由跳） | `workers = 1` 单进程直绑 UDP（0 路由跳） |
 | **同机跨 Worker 通道** | `127.0.0.1` Loopback TCP（32B 定长直通） | `127.0.0.1` Loopback TCP（32B 定长直通） | `127.0.0.1` Loopback TCP（32B 定长直通） |
 
-Windows CI 分别检查 Native 和 Wasm-GC。`moonbitlang/async@0.22.11` 的 Windows 后端缺少 TCP 服务端 TLS 支持。在 Windows 上配置原生 WSS 或 RTMPS 会在绑定端口前报错，即使显式允许明文也不会降级。这两种协议可以使用 TLS 代理转发到本机回环监听器。QUIC 使用独立的 TLS 实现。
+Windows CI 覆盖全部 30 个包的 Native 与 Wasm-GC 测试、构建全部 4 个 `.exe` 发行二进制、运行单 Worker 与 4-Worker `--cluster` QUIC/MOQT 端到端测试，并构建 Windows C ABI（`liblunacast_core.lib` / `lunacast_core.dll`）。原生 WSS（`--ws-listen`）与 RTMPS（`lunacast-rtmp-ingest`）通过纯 MoonBit TLS 1.3/1.2（`driver/tls_server.mbt`，基于 `moontls`）在 Linux、macOS 与 Windows 上提供完全一致的零 OpenSSL 服务端实现；全部 4 个二进制均注册 `SIGBREAK`（`CTRL_BREAK_EVENT`）以支持 Windows 协作式优雅排空。
 
 ---
 
@@ -359,7 +359,7 @@ LunaCast/
 │   ├── grafana/                      # 开箱即用 Grafana Dashboard（lunacast-overview.json，覆盖 26 组 Prometheus 指标）
 │   ├── k8s/                          # hostNetwork + PDB + Graceful Drain 清单与 monitoring/{servicemonitor,prometheusrule}.yaml
 │   ├── systemd/                      # Linux 实体机 / VM 模板与内核 UDP 调优脚本
-│   └── windows/                      # 实验性的 Windows Server 服务模板
+│   └── windows/                      # Windows Server 服务模板（--dispatch=pure，IOCP）
 ├── cid/                              # 已完成：私有两级 8B 路由 CID 编解码（32-bit Nonce、v1/v2 0-RTT、Native + Wasm）
 ├── webtransport_h3/                  # 已完成：L2b WebTransport over HTTP/3（draft-17 + 动态流控信用、Native + Wasm）
 ├── moqt/                             # 已完成：L3 draft-23 Sans-I/O 核（vi64、Range Filters 0x25-0x29、预 SETUP 缓冲、Native + Wasm）

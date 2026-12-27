@@ -1,6 +1,8 @@
 ///|
 async test "archive: .moqa lossless round-trip, incremental mediatimeline DVR seek, and 0600 files" {
-  let path = "/tmp/lunacast_test_archive.moqa"
+  let tmp_dir = @fs.tmpdir(prefix="lunacast-archive-")
+  defer @fs.rmdir(tmp_dir, recursive=true)
+  let path = "\{tmp_dir}/lunacast_test_archive.moqa"
   let w = @archive.MoqaFileWriter::create(path)
   let p0 = Buffer()
   @loc.encode_loc_properties(
@@ -186,7 +188,9 @@ async test "archive: S3 SSRF guard, SigV4 determinism, and streaming Multipart U
   )
 
   // 3. Local HTTP S3 Multipart Upload E2E (3 parts across a 3 KiB file with part_bytes=1024).
-  let tmp_path = "/tmp/lunacast_s3_mp_test.bin"
+  let tmp_dir = @fs.tmpdir(prefix="lunacast-s3-mp-")
+  defer @fs.rmdir(tmp_dir, recursive=true)
+  let tmp_path = "\{tmp_dir}/lunacast_s3_mp_test.bin"
   let payload_3k = Bytes::make(2500, b'\x7A')
   let f = @fs.open(
     tmp_path,

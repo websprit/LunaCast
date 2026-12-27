@@ -162,16 +162,16 @@ static void lc_read_loc_meta(lc_loc_meta_t *out_meta) {
   out_meta->audio_level_dbov  = mbt_lc_out_i32(3);
 }
 
-const char *lc_version(void) {
+LC_API const char *lc_version(void) {
   return "lunacast-core/0.2.8";
 }
 
-void lc_core_init(void) {
+LC_API void lc_core_init(void) {
   lc_lock_enter();
   lc_lock_leave();
 }
 
-int32_t lc_varint_encode(uint64_t val, uint8_t *out_buf, size_t out_cap) {
+LC_API int32_t lc_varint_encode(uint64_t val, uint8_t *out_buf, size_t out_cap) {
   lc_lock_enter();
   int32_t rc = mbt_lc_varint_encode(val);
   if (rc >= 0) rc = lc_copy_out(out_buf, out_cap);
@@ -179,7 +179,7 @@ int32_t lc_varint_encode(uint64_t val, uint8_t *out_buf, size_t out_cap) {
   return rc;
 }
 
-int32_t lc_varint_decode(
+LC_API int32_t lc_varint_decode(
     const uint8_t *in_buf,
     size_t in_len,
     uint64_t *out_val,
@@ -201,7 +201,7 @@ int32_t lc_varint_decode(
   return used;
 }
 
-int32_t lc_loc_encode_properties(
+LC_API int32_t lc_loc_encode_properties(
     uint64_t timescale,
     uint64_t timestamp,
     int32_t include_video_marking,
@@ -225,7 +225,7 @@ int32_t lc_loc_encode_properties(
   return rc;
 }
 
-int32_t lc_loc_decode_properties(
+LC_API int32_t lc_loc_decode_properties(
     const uint8_t *in_buf,
     size_t in_len,
     lc_loc_meta_t *out_meta) {
@@ -241,7 +241,7 @@ int32_t lc_loc_decode_properties(
   return rc;
 }
 
-int32_t lc_loc_pack_private_0a(
+LC_API int32_t lc_loc_pack_private_0a(
     const uint8_t *priv_kvps,
     size_t priv_len,
     const uint8_t *media_payload,
@@ -264,7 +264,7 @@ int32_t lc_loc_pack_private_0a(
   return rc;
 }
 
-int32_t lc_loc_unpack_private_0a(
+LC_API int32_t lc_loc_unpack_private_0a(
     const uint8_t *plaintext,
     size_t plain_len,
     lc_loc_meta_t *out_meta,
@@ -285,7 +285,7 @@ int32_t lc_loc_unpack_private_0a(
   return rc;
 }
 
-int32_t lc_msf_validate_catalog(
+LC_API int32_t lc_msf_validate_catalog(
     const char *catalog_json,
     size_t json_len,
     int32_t allow_inline_track_base_key,
@@ -317,7 +317,7 @@ int32_t lc_msf_validate_catalog(
   return rc;
 }
 
-int32_t lc_msf_count_event_timeline_records(
+LC_API int32_t lc_msf_count_event_timeline_records(
     const char *timeline_json,
     size_t json_len) {
   if (timeline_json == NULL || json_len == 0) return LC_ERR_INVALID_ARG;
@@ -331,7 +331,7 @@ int32_t lc_msf_count_event_timeline_records(
   return rc;
 }
 
-int32_t lc_sframe_keyring_create_passphrase(
+LC_API int32_t lc_sframe_keyring_create_passphrase(
     const char *room_id,
     const char *passphrase,
     uint16_t suite_id,
@@ -348,7 +348,7 @@ int32_t lc_sframe_keyring_create_passphrase(
   return h;
 }
 
-int32_t lc_sframe_keyring_create_raw_secret(
+LC_API int32_t lc_sframe_keyring_create_raw_secret(
     const char *room_id,
     const uint8_t *raw_secret,
     size_t secret_len,
@@ -366,7 +366,7 @@ int32_t lc_sframe_keyring_create_raw_secret(
   return h;
 }
 
-int32_t lc_sframe_keyring_rotate_ratchet(
+LC_API int32_t lc_sframe_keyring_rotate_ratchet(
     int32_t keyring_handle,
     uint32_t steps,
     uint64_t now_ms,
@@ -377,7 +377,7 @@ int32_t lc_sframe_keyring_rotate_ratchet(
   return rc;
 }
 
-int32_t lc_sframe_encryptor_create(
+LC_API int32_t lc_sframe_encryptor_create(
     int32_t keyring_handle,
     const char *publisher_uid,
     const char *media_kind,
@@ -394,7 +394,7 @@ int32_t lc_sframe_encryptor_create(
   return h;
 }
 
-int32_t lc_sframe_encryptor_seal(
+LC_API int32_t lc_sframe_encryptor_seal(
     int32_t enc_handle,
     uint64_t group_id,
     uint64_t object_id,
@@ -415,7 +415,7 @@ int32_t lc_sframe_encryptor_seal(
   return rc;
 }
 
-int32_t lc_sframe_keyring_open(
+LC_API int32_t lc_sframe_keyring_open(
     int32_t keyring_handle,
     const char *publisher_uid,
     const char *media_kind,
@@ -445,21 +445,21 @@ int32_t lc_sframe_keyring_open(
   return rc;
 }
 
-int32_t lc_sframe_encryptor_free(int32_t enc_handle) {
+LC_API int32_t lc_sframe_encryptor_free(int32_t enc_handle) {
   lc_lock_enter();
   int32_t rc = mbt_lc_sframe_encryptor_free(enc_handle);
   lc_lock_leave();
   return rc;
 }
 
-int32_t lc_sframe_keyring_free(int32_t keyring_handle) {
+LC_API int32_t lc_sframe_keyring_free(int32_t keyring_handle) {
   lc_lock_enter();
   int32_t rc = mbt_lc_sframe_keyring_free(keyring_handle);
   lc_lock_leave();
   return rc;
 }
 
-int32_t lc_secure_objects_create(
+LC_API int32_t lc_secure_objects_create(
     uint16_t suite_id,
     const uint8_t *track_base_key,
     size_t key_len,
@@ -486,7 +486,7 @@ int32_t lc_secure_objects_create(
   return h;
 }
 
-int32_t lc_secure_objects_seal(
+LC_API int32_t lc_secure_objects_seal(
     int32_t so_handle,
     uint64_t group_id,
     uint64_t object_id,
@@ -512,7 +512,7 @@ int32_t lc_secure_objects_seal(
   return rc;
 }
 
-int32_t lc_secure_objects_open(
+LC_API int32_t lc_secure_objects_open(
     int32_t so_handle,
     uint64_t group_id,
     uint64_t object_id,
@@ -538,7 +538,7 @@ int32_t lc_secure_objects_open(
   return rc;
 }
 
-int32_t lc_secure_objects_free(int32_t so_handle) {
+LC_API int32_t lc_secure_objects_free(int32_t so_handle) {
   lc_lock_enter();
   int32_t rc = mbt_lc_secure_objects_free(so_handle);
   lc_lock_leave();

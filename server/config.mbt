@@ -294,7 +294,7 @@ fn validate_ws_tls(
   }
   if !listen.is_empty() && !cert.is_empty() && !tls_available {
     return Err(
-      "Native WSS requires server TLS, which is unavailable on Windows",
+      "Native WSS requires server TLS, which is unavailable on this platform",
     )
   }
   Ok(())

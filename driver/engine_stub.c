@@ -130,11 +130,13 @@ static int credentials(listener *l, const char *host, int port, int cc,
 }
 #endif
 
+MOONBIT_FFI_EXPORT
 uint64_t lc_open(int32_t id, moonbit_bytes_t addr, int32_t port, int32_t cc,
                  moonbit_bytes_t cert, moonbit_bytes_t key) {
   listener *l = calloc(1, sizeof *l);
   if (!l) return 0;
 #ifdef _WIN32
+  (void)id; (void)addr; (void)port; (void)cc; (void)cert; (void)key;
   snprintf(l->err, sizeof l->err, "QUIC plugins are unsupported on Windows");
 #else
   const char *names[] = { "msquic", "quiche", "picoquic" };
@@ -168,23 +170,28 @@ done:
   return (uintptr_t)l;
 }
 
+MOONBIT_FFI_EXPORT
 int32_t lc_port(uint64_t handle) { return L->server ? L->api->port(L->server) : 0; }
+MOONBIT_FFI_EXPORT
 moonbit_bytes_t lc_error(uint64_t handle) {
   L->err[sizeof L->err - 1] = 0;
   size_t n = strlen(L->err);
-  moonbit_bytes_t bytes = moonbit_make_bytes_raw(n);
+  moonbit_bytes_t bytes = moonbit_make_bytes_raw((int32_t)n);
   if (n) memcpy(bytes, L->err, n);
   return bytes;
 }
 
+MOONBIT_FFI_EXPORT
 int32_t lc_reload(uint64_t handle, moonbit_bytes_t cert, moonbit_bytes_t key) {
 #ifndef _WIN32
   return credentials(L, NULL, 0, 0, cert, key);
 #else
+  (void)handle; (void)cert; (void)key;
   return 0;
 #endif
 }
 
+MOONBIT_FFI_EXPORT
 int32_t lc_poll(uint64_t handle, int64_t now) {
   L->budget = 32u << 20;
   if (L->api->poll(L->server, now, emit, L) || L->failed) return -1;
@@ -201,10 +208,15 @@ int32_t lc_poll(uint64_t handle, int64_t now) {
   }
   return L->failed ? -1 : 0;
 }
+MOONBIT_FFI_EXPORT
 int32_t lc_kind(uint64_t handle) { return L->head ? L->head->kind : 0; }
+MOONBIT_FFI_EXPORT
 uint64_t lc_conn(uint64_t handle) { return L->head->conn; }
+MOONBIT_FFI_EXPORT
 uint64_t lc_stream(uint64_t handle) { return L->head->stream; }
+MOONBIT_FFI_EXPORT
 uint64_t lc_code(uint64_t handle) { return L->head->code; }
+MOONBIT_FFI_EXPORT
 moonbit_bytes_t lc_pop(uint64_t handle) {
   event *e = L->head;
   moonbit_bytes_t data = e->data;
@@ -213,16 +225,20 @@ moonbit_bytes_t lc_pop(uint64_t handle) {
   free(e);
   return data;
 }
+MOONBIT_FFI_EXPORT
 int32_t lc_send(uint64_t handle, int32_t op, uint64_t conn, uint64_t stream,
                 uint64_t code, moonbit_bytes_t bytes) {
   return L->api->send(L->server, op, conn, stream, code, bytes, Moonbit_array_length(bytes));
 }
+MOONBIT_FFI_EXPORT
 uint64_t lc_buffered(uint64_t handle, uint64_t conn, uint64_t stream) {
   return L->api->buffered(L->server, conn, stream);
 }
+MOONBIT_FFI_EXPORT
 uint64_t lc_stat(uint64_t handle, uint64_t conn, int32_t key) {
   return L->api->stat ? L->api->stat(L->server, conn, key) : 0;
 }
+MOONBIT_FFI_EXPORT
 void lc_dispose(uint64_t handle) {
   if (L->server) L->api->destroy(L->server);
   while (L->head) moonbit_decref(lc_pop(handle));

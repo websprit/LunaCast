@@ -10,7 +10,7 @@ English | [简体中文](./architecture.zh-CN.md)
 > 1. **Protocol scope**. Use MOQT draft-23, MSF draft-02 and LOC draft-05.
 > 2. **Forwarding**. Validate control messages separately, reuse the driver's per-connection event buffer and pass media via read-only slices.
 > 3. **Memory budgets**. Target an RSS increase below 64 KiB per active connection, disable audio caching by default and bound the per-connection queue at 128 KiB.
-> 4. **Native deployment**. LunaCast ships as a single binary for **Linux and macOS** on physical servers, virtual machines and Kubernetes. **Windows** support is experimental.
+> 4. **Native deployment**. LunaCast ships as a single binary for **Linux, macOS and Windows** on physical servers, virtual machines and Kubernetes.
 
 ### Native build profiles
 
@@ -226,16 +226,16 @@ flowchart TD
 
 <a id="platform-support"></a>
 
-### 5.2 Linux / macOS Primary Targets & Windows Extension Slot
+### 5.2 Cross-Platform Native Support (Linux, macOS & Windows)
 
-| Dimension | Linux (Primary Production: Bare Metal / VM / K8s) | macOS (Primary Dev / Edge Node) | Windows (Experimental) |
+| Dimension | Linux (Primary Production: Bare Metal / VM / K8s) | macOS (Dev / Edge Node) | Windows (Native MSVC / IOCP) |
 | --- | --- | --- | --- |
 | **Toolchain / I/O Engine** | `moonc native` + GCC/Clang / `epoll` | `moonc native` + Apple Clang / `kqueue` | `moonc native` + **MSVC** / `IOCP` |
-| **Single-port dispatch** | Both builds default to `--dispatch=pure` with the user-space CID router. The standard build can use `--dispatch=ebpf` with kernel support and privileges. Set `--ebpf-fallback=true` to permit fallback. | User-space CID router | User-space CID router (experimental) |
+| **Single-port dispatch** | Both builds default to `--dispatch=pure` with the user-space CID router. The standard build can use `--dispatch=ebpf` with kernel support and privileges. Set `--ebpf-fallback=true` to permit fallback. | User-space CID router | User-space CID router (`--dispatch=pure`) |
 | **Single-Core Minimal Mode** | `workers = 1` binds UDP directly (0 dispatch hops) | `workers = 1` binds UDP directly (0 dispatch hops) | `workers = 1` binds UDP directly (0 dispatch hops) |
 | **Intra-Node Inter-Worker Link** | `127.0.0.1` Loopback TCP (32B fixed pass-through) | `127.0.0.1` Loopback TCP (32B fixed pass-through) | `127.0.0.1` Loopback TCP (32B fixed pass-through) |
 
-Windows CI checks Native and Wasm-GC separately. The Windows backend of `moonbitlang/async@0.22.11` lacks server-side TLS for TCP. Configuring native WSS or RTMPS on Windows fails before binding, even if plaintext has been explicitly allowed. Use a TLS proxy with a loopback listener for those protocols. QUIC uses a separate TLS implementation.
+Windows CI runs the full Native and Wasm-GC test suites across all 30 packages, builds all four `.exe` release binaries, runs single-worker and 4-worker `--cluster` QUIC/MOQT E2E tests, and builds the Windows C ABI (`liblunacast_core.lib` / `lunacast_core.dll`). Native WSS (`--ws-listen`) and RTMPS (`lunacast-rtmp-ingest`) terminate TLS 1.3/1.2 in pure MoonBit (`driver/tls_server.mbt` on `moontls`) identically on Linux, macOS and Windows with zero OpenSSL server dependency. All four binaries also register `SIGBREAK` (`CTRL_BREAK_EVENT`) for cooperative Windows graceful drain.
 
 ---
 
@@ -359,7 +359,7 @@ LunaCast/
 │   ├── grafana/                      # Ready-to-import Grafana Dashboard (lunacast-overview.json, 26 Prometheus metrics)
 │   ├── k8s/                          # hostNetwork + PDB + Graceful Drain manifests + monitoring/{servicemonitor,prometheusrule}.yaml
 │   ├── systemd/                      # Linux bare-metal / VM units and sysctl UDP tuning
-│   └── windows/                      # Experimental Windows Server service templates
+│   └── windows/                      # Windows Server service templates (--dispatch=pure, IOCP)
 ├── cid/                              # Done: Private two-level 8B routing CID codec (32-bit Nonce, v1/v2 0-RTT, Native + Wasm)
 ├── webtransport_h3/                  # Done: L2b WebTransport over HTTP/3 (draft-17 + dynamic flow-control credits, Native + Wasm)
 ├── moqt/                             # Done: L3 draft-23 Sans-I/O core (vi64, Range Filters 0x25-0x29, pre-SETUP buffer, Native + Wasm)

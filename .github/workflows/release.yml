@@ -35,6 +35,9 @@ jobs:
           - os: macos-15
             target: darwin-arm64
             upload_web_bundle: false
+          - os: windows-latest
+            target: windows-amd64
+            upload_web_bundle: false
 
     steps:
       - name: Checkout repository
@@ -42,8 +45,9 @@ jobs:
         with:
           submodules: true
 
-      - name: Validate and resolve release tag
-        id: meta
+      - name: Validate and resolve release tag (Unix)
+        id: meta_unix
+        if: runner.os != 'Windows'
         env:
           RAW_TAG: ${{ inputs.tag }}
         run: |
@@ -53,24 +57,47 @@ jobs:
           fi
           echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
 
+      - name: Validate and resolve release tag (Windows)
+        id: meta_win
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RAW_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:RAW_TAG -notmatch '^[A-Za-z0-9._-]+$') {
+            throw "Invalid release tag: '$env:RAW_TAG'"
+          }
+          echo "tag=$env:RAW_TAG" >> $env:GITHUB_OUTPUT
+
       - name: Install Linux native build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends binutils libssl-dev pkg-config
 
-      - name: Install MoonBit toolchain
+      - name: Install MoonBit toolchain (Unix)
+        if: runner.os != 'Windows'
         run: |
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
           "$HOME/.moon/bin/moon" version --all
 
+      - name: Install MoonBit toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
+          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
+          echo "$HOME\.moon\bin" >> $env:GITHUB_PATH
+          & "$HOME\.moon\bin\moon.exe" version --all
+
       - name: Update Mooncakes registry
         run: moon update
 
-      - name: Build release binaries and Wasm-GC browser SDK
+      - name: Build release binaries and Wasm-GC browser SDK (Unix)
+        if: runner.os != 'Windows'
         env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_TAG: ${{ steps.meta_unix.outputs.tag }}
         run: |
           moon run --deny-warn scripts/check_toolchain.mbtx
           python3 scripts/check_package_boundaries.py
@@ -79,9 +106,33 @@ jobs:
           moon run --deny-warn scripts/build_pure.mbtx
           moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure
 
-      - name: Package release archive
+      - name: Build release binaries and Wasm-GC browser SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_TAG: ${{ steps.meta_win.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          moon run --deny-warn scripts/check_toolchain.mbtx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check_package_boundaries.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          moon build --target wasm-gc --release wasm_sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wasm = Get-ChildItem -Path "_build\wasm-gc\release\build" -Recurse -Filter "wasm_sdk.wasm" | Select-Object -First 1
+          if (-not $wasm) { throw "wasm_sdk.wasm not found" }
+          Copy-Item -Force $wasm.FullName "web\lunacast_wasm.wasm"
+          moon build --target native --release cmd/lunacast cmd/lunacast-cli cmd/lunacast-recorder cmd/lunacast-rtmp-ingest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          moon run --deny-warn scripts/test_cli_capture.mbtx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          moon run --deny-warn scripts/test_cli_capture.mbtx -- --cluster
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        env:
+          TAG: ${{ steps.meta_unix.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           STAGE="dist/lunacast-${TAG}-${TARGET}"
@@ -117,6 +168,30 @@ jobs:
             tar -C dist -czf "release-assets/lunacast-web-wasm-${TAG}.tar.gz" "lunacast-web-wasm-${TAG}"
           fi
           ls -lh release-assets/
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta_win.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "dist\lunacast-$env:TAG-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\web", "$stage\examples", "$stage\deploy\windows", "release-assets" | Out-Null
+          $binRoot = "_build\native\release\build\websprit\lunacast\cmd"
+          foreach ($bin in @("lunacast", "lunacast-cli", "lunacast-recorder", "lunacast-rtmp-ingest")) {
+            $dst = "$stage\bin\$bin.exe"
+            Copy-Item -Force "$binRoot\$bin\$bin.exe" $dst
+            & $dst --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "$dst --help failed" }
+          }
+          Copy-Item -Force web\*.html, web\*.css, web\*.js, web\lunacast_wasm.wasm "$stage\web\"
+          Copy-Item -Force examples\meeting_dev_server.py "$stage\examples\"
+          Copy-Item -Force deploy\windows\README.md, deploy\windows\install-service.ps1 "$stage\deploy\windows\"
+          Copy-Item -Force README.md, README.zh-CN.md, LICENSE, NOTICE "$stage\"
+          Compress-Archive -Path $stage -DestinationPath "release-assets\lunacast-$env:TAG-$env:TARGET.zip" -Force
+          Get-ChildItem release-assets
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7

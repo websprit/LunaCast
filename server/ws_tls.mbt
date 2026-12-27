@@ -1,6 +1,7 @@
 ///|
 /// Native TLS WebSocket (`WSS`) + Public Read-Only `/certificate.sha256` Server (`server/ws_tls.mbt`):
-/// - Terminates TLS directly via `@tls.Tls::server` using `--tls-cert-file` / `--tls-key-file`
+/// - Terminates TLS 1.3 / TLS 1.2 directly via pure-MoonBit `@driver.TlsServerStream` using
+///   `--tls-cert-file` / `--tls-key-file` (identical across Linux, macOS, and Windows)
 /// - Serves read-only `GET /certificate.sha256` (with CORS) so browsers can fetch the QUIC
 ///   WebTransport certificate hash over HTTPS without exposing loopback-only Admin HTTP routes
 /// - Upgrades `GET /ws` and `GET /` to RFC 6455 binary WebSocket (`QMUX-v1`) using single-frame
@@ -213,8 +214,8 @@ fn find_crlf_crlf(data : BytesView) -> Int32 {
 
 ///|
 /// Bounded incremental HTTP/1.1 header reader preventing remote OOM & Slowloris DoS.
-async fn tls_read_http1_head_bounded(
-  tls_conn : @tls.Tls,
+async fn[S : @io.Reader] tls_read_http1_head_bounded(
+  tls_conn : S,
   max_bytes~ : Int32 = max_ws_http_head_bytes,
   timeout_ms~ : Int64 = 5_000L,
 ) -> HttpHeadReadResult {
@@ -227,7 +228,7 @@ async fn tls_read_http1_head_bounded(
       return HeadClosed
     }
     let read_opt = @async.with_timeout_opt(rem_ms, () => {
-      tls_conn.read(scratch, offset=0, max_len=1024)
+      @io.Reader::read(tls_conn, scratch, offset=0, max_len=1024)
     }) catch {
       _ => None
     }
@@ -262,20 +263,23 @@ async fn tls_read_http1_head_bounded(
 }
 
 ///|
-priv struct TlsBufferedRx {
-  conn : @tls.Tls
+priv struct TlsBufferedRx[S] {
+  conn : S
   mut leftover : Bytes
   mut off : Int32
 }
 
 ///|
-async fn TlsBufferedRx::read_exact(self : TlsBufferedRx, n : Int32) -> Bytes? {
+async fn[S : @io.Reader] TlsBufferedRx::read_exact(
+  self : TlsBufferedRx[S],
+  n : Int32,
+) -> Bytes? {
   if n <= 0 {
     return Some(b"")
   }
   let avail = self.leftover.length() - self.off
   if avail <= 0 {
-    return Some(self.conn.read_exactly(n)) catch { _ => None }
+    return Some(@io.Reader::read_exactly(self.conn, n)) catch { _ => None }
   }
   if avail >= n {
     let out = self.leftover[self.off:self.off + n].to_owned()
@@ -287,7 +291,9 @@ async fn TlsBufferedRx::read_exact(self : TlsBufferedRx, n : Int32) -> Bytes? {
     return Some(out)
   }
   let need = n - avail
-  let tail_opt = Some(self.conn.read_exactly(need)) catch { _ => None }
+  let tail_opt = Some(@io.Reader::read_exactly(self.conn, need)) catch {
+    _ => None
+  }
   guard tail_opt is Some(tail) else { return None }
   let buf = Buffer(capacity=n)
   buf.write_bytesview(self.leftover[self.off:])
@@ -405,23 +411,23 @@ fn parse_http1_head(raw : String) -> (String, String, Map[String, String])? {
 }
 
 ///|
-async fn tls_write_serialized(
-  tls_conn : @tls.Tls,
+async fn[S : @io.Writer] tls_write_serialized(
+  tls_conn : S,
   tx_lock : @async.Semaphore,
   data : BytesView,
 ) -> Bool {
   tx_lock.acquire()
   defer tx_lock.release()
-  let ok = @async.with_timeout_opt(3000, () => tls_conn.write(data)) catch {
+  let ok = @async.with_timeout_opt(3000, () => @io.Writer::write(tls_conn, data)) catch {
     _ => None
   }
   ok is Some(_)
 }
 
 ///|
-async fn tls_read_ws_message(
-  rx : TlsBufferedRx,
-  tls_conn : @tls.Tls,
+async fn[S : @io.Reader + @io.Writer] tls_read_ws_message(
+  rx : TlsBufferedRx[S],
+  tls_conn : S,
   tx_lock : @async.Semaphore,
   pong_q : @async.Queue[Unit],
 ) -> WsRxEvent {
@@ -536,32 +542,18 @@ async fn tls_read_ws_message(
 }
 
 ///|
-// The Windows backend of moonbitlang/async supports TLS clients only.
-#cfg(platform="windows")
-let wss_accept : (async (@socket.Tcp, String, String) -> @tls.Tls?)? = None
-
-///|
-#cfg(not(platform="windows"))
-let wss_accept : (async (@socket.Tcp, String, String) -> @tls.Tls?)? = Some(
+let wss_accept : (async (@socket.Tcp, String, String) -> @driver.TlsServerStream?)? = Some(
   accept_wss_tls,
 )
 
 ///|
-#cfg(not(platform="windows"))
-#warnings("-alert_internal")
 async fn accept_wss_tls(
   tcp : @socket.Tcp,
   cert_file : String,
   key_file : String,
-) -> @tls.Tls? {
+) -> @driver.TlsServerStream? {
   @async.with_timeout_opt(5000, () => {
-    @tls.Tls::server(
-      tcp,
-      private_key_file=key_file,
-      private_key_type=PEM,
-      certificate_file=cert_file,
-      certificate_type=PEM,
-    )
+    @driver.TlsServerStream::accept(tcp, cert_file~, key_file~)
   }) catch {
     _ => None
   }
@@ -584,7 +576,8 @@ async fn handle_tls_ws_conn(
     HeadOk(h, rem) => (h, rem)
     HeadTooLarge => {
       ignore(
-        tls_conn.write(
+        @io.Writer::write(
+          tls_conn,
           b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"[:],
         ) catch {
           _ => ()
@@ -596,7 +589,8 @@ async fn handle_tls_ws_conn(
   }
   guard parse_http1_head(head_str) is Some((meth, raw_path, hdrs)) else {
     ignore(
-      tls_conn.write(
+      @io.Writer::write(
+        tls_conn,
         b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"[:],
       ) catch {
         _ => ()
@@ -607,7 +601,8 @@ async fn handle_tls_ws_conn(
   let clean_path = strip_query_string(raw_path)
   if has_unsafe_http_path(clean_path) {
     ignore(
-      tls_conn.write(
+      @io.Writer::write(
+        tls_conn,
         b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"[:],
       ) catch {
         _ => ()
@@ -628,7 +623,7 @@ async fn handle_tls_ws_conn(
     if meth == "OPTIONS" {
       let resp = "HTTP/1.1 204 No Content\r\n\{cors_hdr}Connection: close\r\n\r\n"
       ignore(
-        tls_conn.write(@cluster.string_to_utf8_bytes(resp)[:]) catch {
+        @io.Writer::write(tls_conn, @cluster.string_to_utf8_bytes(resp)[:]) catch {
           _ => ()
         },
       )
@@ -639,17 +634,18 @@ async fn handle_tls_ws_conn(
       let body_b = @cluster.string_to_utf8_bytes(body)
       let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n\{cors_hdr}Content-Length: \{body_b.length()}\r\nConnection: close\r\n\r\n"
       ignore(
-        tls_conn.write(@cluster.string_to_utf8_bytes(resp)[:]) catch {
+        @io.Writer::write(tls_conn, @cluster.string_to_utf8_bytes(resp)[:]) catch {
           _ => ()
         },
       )
       if meth == "GET" {
-        ignore(tls_conn.write(body_b[:]) catch { _ => () })
+        ignore(@io.Writer::write(tls_conn, body_b[:]) catch { _ => () })
       }
       return
     }
     ignore(
-      tls_conn.write(
+      @io.Writer::write(
+        tls_conn,
         b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n"[:],
       ) catch {
         _ => ()
@@ -661,7 +657,10 @@ async fn handle_tls_ws_conn(
   // Keep the browser listener independent of all management routes.
   if raw_path != "/ws" || meth != "GET" {
     ignore(
-      tls_conn.write(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"[:]) catch {
+      @io.Writer::write(
+        tls_conn,
+        b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"[:],
+      ) catch {
         _ => ()
       },
     )
@@ -669,7 +668,10 @@ async fn handle_tls_ws_conn(
   }
   if !is_ws_origin_allowed_raw(rt.cfg, origin_opt) {
     ignore(
-      tls_conn.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"[:]) catch {
+      @io.Writer::write(
+        tls_conn,
+        b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"[:],
+      ) catch {
         _ => ()
       },
     )
@@ -679,7 +681,8 @@ async fn handle_tls_ws_conn(
     rt.active_ws_conns >= max_ws_concurrent_conns ||
     rt.at_client_limit() {
     ignore(
-      tls_conn.write(
+      @io.Writer::write(
+        tls_conn,
         b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"[:],
       ) catch {
         _ => ()
@@ -706,7 +709,8 @@ async fn handle_tls_ws_conn(
     key_opt is Some(sec_key) &&
     is_valid_rfc6455_ws_key(sec_key) else {
     ignore(
-      tls_conn.write(
+      @io.Writer::write(
+        tls_conn,
         b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"[:],
       ) catch {
         _ => ()
@@ -724,13 +728,17 @@ async fn handle_tls_ws_conn(
 
   let hs_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \{accept_key}\r\n\r\n"
   let hs_ok = @async.with_timeout_opt(3000, () => {
-    tls_conn.write(@cluster.string_to_utf8_bytes(hs_resp)[:])
+    @io.Writer::write(tls_conn, @cluster.string_to_utf8_bytes(hs_resp)[:])
   }) catch {
     _ => None
   }
   guard hs_ok is Some(_) else { return }
 
-  let rx : TlsBufferedRx = { conn: tls_conn, leftover: leftover_rx, off: 0, }
+  let rx : TlsBufferedRx[@driver.TlsServerStream] = {
+    conn: tls_conn,
+    leftover: leftover_rx,
+    off: 0,
+  }
   let tx_lock = @async.Semaphore(1)
   let pong_q : @async.Queue[Unit] = @async.Queue(kind=Blocking(1))
   let adapter : WsTransportAdapter = {

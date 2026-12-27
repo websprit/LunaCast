@@ -17,6 +17,9 @@
 #endif
 
 #include <errno.h>
+#ifndef ENOTSUP
+#define ENOTSUP 129
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>

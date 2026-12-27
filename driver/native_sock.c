@@ -22,6 +22,17 @@ static void lunacast_init_stdio_buffering(void) {
 #include <sys/socket.h>
 #endif
 
+static inline uint16_t lunacast_be16(const void *p) {
+  const uint8_t *b = (const uint8_t *)p;
+  return (uint16_t)(((uint16_t)b[0] << 8) | (uint16_t)b[1]);
+}
+
+static inline uint32_t lunacast_be32(const void *p) {
+  const uint8_t *b = (const uint8_t *)p;
+  return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+         ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+}
+
 static inline uint64_t lunacast_splitmix64(uint64_t x) {
   uint64_t z = x + 0x9E3779B97F4A7C15ULL;
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -64,8 +75,8 @@ uint64_t lunacast_addr_hash64(const void *addr_ptr) {
   const struct sockaddr *sa = (const struct sockaddr *)addr_ptr;
   if (sa->sa_family == AF_INET) {
     const struct sockaddr_in *ia = (const struct sockaddr_in *)sa;
-    uint64_t ip = (uint64_t)ntohl(ia->sin_addr.s_addr);
-    uint64_t port = (uint64_t)ntohs(ia->sin_port);
+    uint64_t ip = (uint64_t)lunacast_be32(&ia->sin_addr.s_addr);
+    uint64_t port = (uint64_t)lunacast_be16(&ia->sin_port);
     return lunacast_splitmix64((ip << 16) | port);
   }
   if (sa->sa_family == AF_INET6) {
@@ -75,7 +86,7 @@ uint64_t lunacast_addr_hash64(const void *addr_ptr) {
     memcpy(&hi, ia6->sin6_addr.s6_addr, 8);
     memcpy(&lo, ia6->sin6_addr.s6_addr + 8, 8);
     uint64_t meta = ((uint64_t)ia6->sin6_scope_id << 16) |
-                    (uint64_t)ntohs(ia6->sin6_port);
+                    (uint64_t)lunacast_be16(&ia6->sin6_port);
     uint64_t h = lunacast_splitmix64(hi ^ 0xA5A55A5AC3C33C3CULL);
     h = lunacast_splitmix64(h ^ lo);
     return lunacast_splitmix64(h ^ meta);

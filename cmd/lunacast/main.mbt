@@ -22,7 +22,7 @@ fn format_pids(pids : ArrayView[Int32]) -> String {
 
 ///|
 async fn main {
-  @signal.set_global_cancellation_signals([SIGINT, SIGTERM])
+  @signal.set_global_cancellation_signals([SIGINT, SIGTERM, SIGBREAK])
   let raw_args = @env.args()
   let exe_path = if raw_args.length() > 0 { raw_args[0] } else { "lunacast" }
   if raw_args.length() >= 2 && raw_args[1] == "token" {

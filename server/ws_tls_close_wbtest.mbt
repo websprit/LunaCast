@@ -1,8 +1,10 @@
 ///|
 /// Read the server's short control frames. A QMux setup frame may be queued
 /// before the pong, so account for independent binary frames as well.
-#cfg(not(platform="windows"))
-async fn read_wss_control(rx : TlsBufferedRx, expected : Byte) -> Bytes {
+async fn[S : @io.Reader] read_wss_control(
+  rx : TlsBufferedRx[S],
+  expected : Byte,
+) -> Bytes {
   for _ in 0..<8 {
     guard rx.read_exact(2) is Some(hdr) else {
       fail("Missing WSS control frame")
@@ -26,21 +28,16 @@ async fn read_wss_control(rx : TlsBufferedRx, expected : Byte) -> Bytes {
 }
 
 ///|
-#cfg(not(platform="windows"))
 async test "WSS upgrade, ping and normal close reclaim the peer and connection slot" {
   let tmp = @fs.tmpdir(prefix="lunacast-wss-test-")
   defer @fs.rmdir(tmp, recursive=true)
   let cert = tmp + "/local.pem"
   let key = tmp + "/local.key"
-  let code = @process.run(
-    "openssl",
-    [
-      "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
-      "-addext", "subjectAltName=DNS:localhost", "-keyout", key, "-out", cert,
-    ],
-    stderr=@process.redirect_to_file(tmp + "/openssl.log"),
+  let (cert_pem, key_pem) = @driver.generate_self_signed_tls_pem(
+    host="localhost",
   )
-  guard code == 0 else { fail("Cannot create loopback certificate") }
+  @fs.write_file(cert, cert_pem)
+  @fs.write_file(key, key_pem)
   let rt = WorkerRuntime::new(
     LunaCastConfig::default().with_overrides(allow_unauthenticated=true),
   )
@@ -71,7 +68,7 @@ async test "WSS upgrade, ping and normal close reclaim the peer and connection s
       assert_true(
         response.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
       )
-      let rx : TlsBufferedRx = { conn: client, leftover, off: 0, }
+      let rx : TlsBufferedRx[@tls.Tls] = { conn: client, leftover, off: 0, }
       assert_eq(read_wss_control(rx, b'\x8A'), b"ok")
       assert_eq(rt.active_ws_conns, 1)
       assert_eq(rt.relay.external_peer_count(), 1)

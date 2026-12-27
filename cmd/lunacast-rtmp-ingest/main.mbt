@@ -220,7 +220,7 @@ fn IngestOpts::validate_listener(
   let has_tls = !o.tls_cert_file.is_empty()
   if has_tls && !tls_available {
     return Err(
-      "Native RTMPS requires server TLS, which is unavailable on Windows",
+      "Native RTMPS requires server TLS, which is unavailable on this platform",
     )
   }
   if !has_tls && !is_loopback_bind(o.rtmp_listen) && !o.allow_insecure_rtmp {
@@ -712,32 +712,18 @@ async fn[S : @io.Reader + @io.Writer] handle_rtmp_stream(
 }
 
 ///|
-// The Windows backend of moonbitlang/async supports TLS clients only.
-#cfg(platform="windows")
-let rtmps_accept : (async (@socket.Tcp, String, String) -> @tls.Tls?)? = None
-
-///|
-#cfg(not(platform="windows"))
-let rtmps_accept : (async (@socket.Tcp, String, String) -> @tls.Tls?)? = Some(
+let rtmps_accept : (async (@socket.Tcp, String, String) -> @driver.TlsServerStream?)? = Some(
   accept_rtmps_tls,
 )
 
 ///|
-#cfg(not(platform="windows"))
-#warnings("-alert_internal")
 async fn accept_rtmps_tls(
   tcp : @socket.Tcp,
   cert_file : String,
   key_file : String,
-) -> @tls.Tls? {
+) -> @driver.TlsServerStream? {
   @async.with_timeout_opt(5_000, () => {
-    @tls.Tls::server(
-      tcp,
-      private_key_file=key_file,
-      private_key_type=PEM,
-      certificate_file=cert_file,
-      certificate_type=PEM,
-    )
+    @driver.TlsServerStream::accept(tcp, cert_file~, key_file~)
   }) catch {
     _ => None
   }
@@ -809,7 +795,7 @@ async fn run_ingest_server(o : IngestOpts) -> Unit {
 
 ///|
 async fn main {
-  @signal.set_global_cancellation_signals([SIGINT, SIGTERM])
+  @signal.set_global_cancellation_signals([SIGINT, SIGTERM, SIGBREAK])
   let raw_args = @env.args()
   if raw_args.length() >= 2 && (raw_args[1] == "--help" || raw_args[1] == "-h") {
     println(ingest_help())

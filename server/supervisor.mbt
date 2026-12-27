@@ -34,7 +34,8 @@ fn cluster_kind_flag(kind : DirectoryKind) -> String {
 fn build_child_non_secret_env(cfg : LunaCastConfig) -> Map[String, String] {
   let safe_os_vars = [
     "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "TZ", "LANG", "LC_ALL", "USER", "LOGNAME",
-    "SYSTEMROOT", "WINDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA",
+    "LOCALAPPDATA", "SSL_CERT_FILE", "SSL_CERT_DIR",
   ]
   let env : Map[String, String] = Map([])
   env["LUNACAST_AUTH_ISSUER"] = cfg.auth_issuer
