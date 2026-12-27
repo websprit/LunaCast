@@ -123,6 +123,28 @@ test("PlaygroundSandbox exercises real Wasm-GC MOQT, LOC-05, MSF, SFrame E2EE, E
     assert.equal(barge.events[0].type, "SubgroupAborted");
     assert.equal(barge.events[0].code, 0x10n);
     assert.equal(sandbox.stats.subgroupsAborted, 1);
+
+    // 10. MSF draft-02 interactive Catalog ops: delta add, GZIP 0x78=1 snapshot, strict validator reject, delta remove
+    const added = await sandbox.pushCatalogDeltaAddSimulcast();
+    assert.equal(added.added, true);
+    assert.equal(sandbox.catalogTracks.length, 4);
+    assert.ok(sandbox.catalogTracks.some((t) => t.name === "video-1080p"));
+
+    const gz = await sandbox.pushGzipCatalogSnapshot();
+    assert.equal(gz.ok, true);
+    assert.ok(gz.gzipBytes < gz.rawBytes, `Expected GZIP shrinkage: ${gz.rawBytes} -> ${gz.gzipBytes}`);
+    assert.equal(sandbox.catalogTracks.length, 4);
+
+    const bad = await sandbox.pushMalformedCatalogTest();
+    assert.equal(bad.rejected, true);
+    assert.equal(bad.activeTrackCount, 4);
+    assert.equal(sandbox.stats.catalogInvalidRejected, 1);
+
+    const removed = await sandbox.pushCatalogDeltaRemoveSimulcast();
+    assert.equal(removed.removed, true);
+    assert.equal(sandbox.catalogTracks.length, 3);
+    assert.equal(sandbox.stats.catalogDeltasApplied, 2);
+
     assert.ok(sandbox.wireLog.length > 10);
   } finally {
     sandbox.close();

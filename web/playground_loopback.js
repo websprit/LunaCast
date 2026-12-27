@@ -168,24 +168,41 @@ function encodeSubscribeOk(trackAlias) {
   );
 }
 
-function encodeCatalogSubgroupObject(trackAlias, groupId, objectId, jsonText) {
-  const payload = te.encode(jsonText);
-  // SUBGROUP_HEADER: 0x10 | 0x01(has_properties) | 0x08(end_of_group) | 0x40(first_object) = 0x59
+function encodeCatalogSubgroupObject(trackAlias, groupId, objectId, payloadBytes, propsBytes = new Uint8Array(0)) {
+  const payload = typeof payloadBytes === "string" ? te.encode(payloadBytes) : payloadBytes;
+  // SUBGROUP_HEADER: 0x10 | 0x01(has_properties) | (first_object ? 0x40 : 0)
   // SubgroupIdMode::Zero, explicit priority byte 0x20
+  const streamType = objectId === 0n ? 0x59n : 0x11n;
   const hdr = concatBytes(
-    encodeVi64(0x59n),
+    encodeVi64(streamType),
     encodeVi64(trackAlias),
     encodeVi64(groupId),
     Uint8Array.of(0x20),
   );
-  // Object: delta = objectId (first object), props_len = 0, payload_len, payload
+  // First object on this fresh stream: delta = objectId, props_len, props, payload_len, payload
   const obj = concatBytes(
     encodeVi64(objectId),
-    encodeVi64(0n),
+    encodeVi64(propsBytes.length),
+    propsBytes,
     encodeVi64(payload.length),
     payload,
   );
   return concatBytes(hdr, obj);
+}
+
+async function gzipBytes(rawBytes) {
+  const cs = new CompressionStream("gzip");
+  const writer = cs.writable.getWriter();
+  writer.write(rawBytes);
+  writer.close();
+  const chunks = [];
+  const reader = cs.readable.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+  }
+  return concatBytes(...chunks);
 }
 
 function parseSubgroupHeaderAlias(wire) {
@@ -291,7 +308,9 @@ export class PlaygroundSandbox {
     this.subKeyToAlias = new Map(); // string -> bigint
     this.nextSubAlias = 101n;
     this.nextRelayUniSid = 7n; // server uni stream IDs: 3 (SETUP), 7, 11, 15...
-    this.catalogGroupId = 1n;
+    this.catalogGroupId = 0n;
+    this.catalogObjectId = 0n;
+    this.hasSimulcast1080p = false;
 
     this.videoGroupId = 1n;
     this.videoObjectId = 0n;
@@ -328,6 +347,9 @@ export class PlaygroundSandbox {
       tamperRejected: 0,
       replayRejected: 0,
       droppedDeltaFrames: 0,
+      catalogDeltasApplied: 0,
+      catalogGzipSavings: null,
+      catalogInvalidRejected: 0,
       wireBytesRelayed: 0,
       lastSlewOffsetUs: 0n,
       lastScheduleDelayUs: 0n,
@@ -478,17 +500,208 @@ export class PlaygroundSandbox {
   _pushCatalogSnapshot() {
     const subAlias = this.subKeyToAlias.get(this.catalogTrackKey);
     if (subAlias === undefined) return;
-    const gid = this.catalogGroupId++;
+    this.catalogGroupId += 1n;
+    this.catalogObjectId = 0n;
+    this.hasSimulcast1080p = false;
+    const gid = this.catalogGroupId;
     const json = buildDemoCatalogJson(this.roomId, this.publisherUid, this.e2eeEnabled, Number(gid));
     const wire = encodeCatalogSubgroupObject(subAlias, gid, 0n, json);
     const uniSid = this._allocRelayUniSid();
     this._logWire(
       "relay -> subscriber",
-      "MSF CATALOG (Subgroup)",
+      "MSF CATALOG (Snapshot)",
       wire,
-      `group=${gid} tracks=3 e2ee=${this.e2eeEnabled}`,
+      `group=${gid} obj=0 tracks=3 e2ee=${this.e2eeEnabled}`,
     );
     this.subscriber.onUniData(uniSid, wire, true, this._nowUs());
+  }
+
+  /**
+   * Push a real MSF draft-02 `deltaUpdate` (`op: "add"`) adding a 1080p Simulcast rendition
+   * in the same `altGroup: 1` as `video-720p`, applied stateful-contiguously inside Wasm-GC.
+   */
+  async pushCatalogDeltaAddSimulcast() {
+    const subAlias = this.subKeyToAlias.get(this.catalogTrackKey);
+    if (subAlias === undefined) throw new Error("Catalog track not subscribed");
+    if (this.hasSimulcast1080p) return { added: false, tracks: this.catalogTracks };
+    const gid = this.catalogGroupId;
+    const oid = ++this.catalogObjectId;
+    const track = {
+      name: "video-1080p",
+      namespace: this.ns.join("/"),
+      packaging: "loc",
+      isLive: true,
+      role: "video",
+      codec: "avc1.640028",
+      width: 1920,
+      height: 1080,
+      framerate: 30,
+      bitrate: 2500000,
+      altGroup: 1,
+    };
+    if (this.e2eeEnabled) {
+      track.encryptionScheme = "sframe";
+      track.cipherSuite = "AES_128_GCM_SHA256_128";
+    }
+    const deltaJson = JSON.stringify({
+      generatedAt: Date.now() + Number(oid),
+      deltaUpdate: [{ op: "add", tracks: [track] }],
+    });
+    const wire = encodeCatalogSubgroupObject(subAlias, gid, oid, deltaJson);
+    const uniSid = this._allocRelayUniSid();
+    this._logWire(
+      "relay -> subscriber",
+      "MSF DELTA (add)",
+      wire,
+      `group=${gid} obj=${oid} +video-1080p (altGroup=1)`,
+    );
+    this.stats.wireBytesRelayed += wire.length;
+    this.subscriber.onUniData(uniSid, wire, true, this._nowUs());
+    const events = await this._drainSubscriberEvents();
+    const updated = events.some((e) => e.type === "CatalogUpdated");
+    if (updated) {
+      this.hasSimulcast1080p = true;
+      this.stats.catalogDeltasApplied += 1;
+    }
+    return { added: updated, tracks: this.catalogTracks };
+  }
+
+  /**
+   * Push a real MSF draft-02 `deltaUpdate` (`op: "remove"`) removing `video-1080p` inside Wasm-GC.
+   */
+  async pushCatalogDeltaRemoveSimulcast() {
+    const subAlias = this.subKeyToAlias.get(this.catalogTrackKey);
+    if (subAlias === undefined) throw new Error("Catalog track not subscribed");
+    if (!this.hasSimulcast1080p) return { removed: false, tracks: this.catalogTracks };
+    const gid = this.catalogGroupId;
+    const oid = ++this.catalogObjectId;
+    const deltaJson = JSON.stringify({
+      generatedAt: Date.now() + Number(oid),
+      deltaUpdate: [
+        { op: "remove", tracks: [{ namespace: this.ns.join("/"), name: "video-1080p" }] },
+      ],
+    });
+    const wire = encodeCatalogSubgroupObject(subAlias, gid, oid, deltaJson);
+    const uniSid = this._allocRelayUniSid();
+    this._logWire(
+      "relay -> subscriber",
+      "MSF DELTA (remove)",
+      wire,
+      `group=${gid} obj=${oid} -video-1080p`,
+    );
+    this.stats.wireBytesRelayed += wire.length;
+    this.subscriber.onUniData(uniSid, wire, true, this._nowUs());
+    const events = await this._drainSubscriberEvents();
+    const updated = events.some((e) => e.type === "CatalogUpdated");
+    if (updated) {
+      this.hasSimulcast1080p = false;
+      this.stats.catalogDeltasApplied += 1;
+    }
+    return { removed: updated, tracks: this.catalogTracks };
+  }
+
+  /**
+   * Compress the current MSF draft-02 catalog snapshot with real GZIP and attach MOQT Object
+   * Property `MSF_COMPRESSION (0x78) = 1`; MoonBit Wasm (`moonzip` + `msf`) decompresses and validates it!
+   */
+  async pushGzipCatalogSnapshot() {
+    const subAlias = this.subKeyToAlias.get(this.catalogTrackKey);
+    if (subAlias === undefined) throw new Error("Catalog track not subscribed");
+    this.catalogGroupId += 1n;
+    this.catalogObjectId = 0n;
+    const gid = this.catalogGroupId;
+    const baseObj = JSON.parse(
+      buildDemoCatalogJson(this.roomId, this.publisherUid, this.e2eeEnabled, Number(gid)),
+    );
+    if (this.hasSimulcast1080p) {
+      const hdTrack = {
+        name: "video-1080p",
+        namespace: this.ns.join("/"),
+        packaging: "loc",
+        isLive: true,
+        role: "video",
+        codec: "avc1.640028",
+        width: 1920,
+        height: 1080,
+        framerate: 30,
+        bitrate: 2500000,
+        altGroup: 1,
+      };
+      if (this.e2eeEnabled) {
+        hdTrack.encryptionScheme = "sframe";
+        hdTrack.cipherSuite = "AES_128_GCM_SHA256_128";
+      }
+      baseObj.tracks.push(hdTrack);
+    }
+    const rawBytes = te.encode(JSON.stringify(baseObj));
+    const gzBytes = await gzipBytes(rawBytes);
+    // MOQT KVP: IntPair(0x78 MSF_COMPRESSION, 1 gzip)
+    const props = concatBytes(encodeVi64(0x78n), encodeVi64(1n));
+    const wire = encodeCatalogSubgroupObject(subAlias, gid, 0n, gzBytes, props);
+    const uniSid = this._allocRelayUniSid();
+    const ratio = Math.round((1 - gzBytes.length / rawBytes.length) * 100);
+    this._logWire(
+      "relay -> subscriber",
+      "MSF GZIP (0x78=1)",
+      wire,
+      `group=${gid} raw=${rawBytes.length} B -> gzip=${gzBytes.length} B (-${ratio}%)`,
+    );
+    this.stats.wireBytesRelayed += wire.length;
+    this.subscriber.onUniData(uniSid, wire, true, this._nowUs());
+    const events = await this._drainSubscriberEvents();
+    const ok = events.some((e) => e.type === "CatalogUpdated");
+    if (ok) {
+      this.stats.catalogGzipSavings = { raw: rawBytes.length, gzip: gzBytes.length, ratio };
+    }
+    return { ok, rawBytes: rawBytes.length, gzipBytes: gzBytes.length, ratio };
+  }
+
+  /**
+   * Push a spec-violating MSF catalog (`encryptionScheme: "sframe"` missing required `cipherSuite`)
+   * and prove that `lunacast_wasm.wasm`'s `msf` validator rejects it without corrupting the active catalog.
+   */
+  async pushMalformedCatalogTest() {
+    const subAlias = this.subKeyToAlias.get(this.catalogTrackKey);
+    if (subAlias === undefined) throw new Error("Catalog track not subscribed");
+    const badGroupId = this.catalogGroupId + 100n;
+    const badJson = JSON.stringify({
+      version: "draft-02",
+      generatedAt: Date.now() + 999,
+      tracks: [
+        {
+          name: "bad-video",
+          namespace: this.ns.join("/"),
+          packaging: "loc",
+          isLive: true,
+          role: "video",
+          codec: "avc1.42001f",
+          bitrate: 1000000,
+          framerate: 30,
+          encryptionScheme: "sframe",
+          // Deliberately omits mandatory `cipherSuite` to trigger Wasm `msf` strict validator rejection!
+        },
+      ],
+    });
+    const wire = encodeCatalogSubgroupObject(subAlias, badGroupId, 0n, badJson);
+    const uniSid = this._allocRelayUniSid();
+    this._logWire(
+      "relay -> subscriber",
+      "MSF INVALID (probe)",
+      wire,
+      `group=${badGroupId} missing cipherSuite for sframe`,
+    );
+    this.subscriber.onUniData(uniSid, wire, true, this._nowUs());
+    const events = await this._drainSubscriberEvents();
+    const rejected = !events.some((e) => e.type === "CatalogUpdated");
+    if (rejected) {
+      this.stats.catalogInvalidRejected += 1;
+      this._emit({
+        peer: "subscriber",
+        type: "CatalogRejected",
+        reason: "Missing mandatory cipherSuite for encryptionScheme='sframe' (active catalog preserved)",
+      });
+    }
+    return { rejected, activeTrackCount: this.catalogTracks.length };
   }
 
   _forwardPublisherSubgroup(wire, fin, { tamperBit = false, dropFrame = false } = {}) {

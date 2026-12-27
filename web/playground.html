@@ -234,10 +234,25 @@
           <div role="tabpanel" id="panel-catalog" aria-labelledby="tab-catalog" hidden="until-found">
             <div class="panel-body">
               <p class="field-hint">
-                Automatically decoded and strictly validated inside <code>lunacast_wasm.wasm</code>
-                (<code>msf/validator.mbt</code>) whenever the room catalog updates (e.g., toggling E2EE adds
-                <code>encryptionScheme: "sframe"</code> and <code>cipherSuite</code>).
+                Exercise real <strong>MSF draft-02</strong> <code>deltaUpdate</code> add/remove operations,
+                <strong>GZIP (<code>0x78=1</code>)</strong> compressed snapshots decoded by MoonBit <code>moonzip</code>,
+                and strict schema validation inside <code>lunacast_wasm.wasm</code>.
               </p>
+
+              <div class="control-row">
+                <button id="btnCatalogAdd1080p" type="button" class="btn">Delta Add: video-1080p (altGroup 1)</button>
+                <button id="btnCatalogRemove1080p" type="button" class="btn secondary" disabled>Delta Remove: video-1080p</button>
+              </div>
+
+              <div class="control-row">
+                <button id="btnCatalogGzip" type="button" class="btn secondary">Push GZIP Snapshot (0x78 = 1)</button>
+                <button id="btnCatalogInvalid" type="button" class="btn danger">Test Validator Reject (Invalid SFrame)</button>
+              </div>
+
+              <p id="catalogStatusNote" class="field-hint">
+                Deltas applied: 0 · Validator rejects: 0 · GZIP: not tested yet
+              </p>
+
               <div class="table-scroll">
                 <table class="data-table">
                   <caption>Subscriber Wasm-GC Decoded MSF Room Tracks</caption>

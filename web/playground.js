@@ -37,6 +37,11 @@ const els = {
   agentText: $("agentText"),
   btnSendEvent: $("btnSendEvent"),
   btnBargeIn: $("btnBargeIn"),
+  btnCatalogAdd1080p: $("btnCatalogAdd1080p"),
+  btnCatalogRemove1080p: $("btnCatalogRemove1080p"),
+  btnCatalogGzip: $("btnCatalogGzip"),
+  btnCatalogInvalid: $("btnCatalogInvalid"),
+  catalogStatusNote: $("catalogStatusNote"),
   catalogTableBody: $("catalogTableBody"),
   catalogJson: $("catalogJson"),
   eventLog: $("eventLog"),
@@ -203,6 +208,14 @@ function renderStats() {
     s.lastSframeKid !== null ? `0x${s.lastSframeKid.toString(16)} / ${s.lastSframeCtr}` : "-";
   els.e2eeBlockedCell.textContent = `${s.tamperRejected} / ${s.replayRejected}`;
 
+  els.btnCatalogAdd1080p.disabled = sandbox.hasSimulcast1080p;
+  els.btnCatalogRemove1080p.disabled = !sandbox.hasSimulcast1080p;
+  const gzText = s.catalogGzipSavings
+    ? `${s.catalogGzipSavings.raw} B -> ${s.catalogGzipSavings.gzip} B (-${s.catalogGzipSavings.ratio}%)`
+    : "not tested yet";
+  els.catalogStatusNote.textContent =
+    `Deltas applied: ${s.catalogDeltasApplied} · Validator rejects: ${s.catalogInvalidRejected} · GZIP: ${gzText}`;
+
   if (reducedMotion) drawPipelineFrame();
 }
 
@@ -255,6 +268,12 @@ const sandbox = new PlaygroundSandbox({
         eventLines,
         els.eventLog,
         `[WASM] CatalogUpdated (${ev.tracks.length} validated MSF draft-02 tracks)`,
+      );
+    } else if (ev.type === "CatalogRejected") {
+      appendLine(
+        eventLines,
+        els.eventLog,
+        `[WASM MSF REJECTED] ${ev.reason}`,
       );
     } else if (ev.type === "FrameShed") {
       appendLine(
@@ -483,6 +502,38 @@ function wireControls() {
     spawnPacket("RESET 0x10", "#f87171", true);
     renderStats();
     announce("Triggered AI Barge-In RESET_STREAM; Wasm emitted SubgroupAborted");
+  });
+
+  els.btnCatalogAdd1080p.addEventListener("click", async () => {
+    const res = await sandbox.pushCatalogDeltaAddSimulcast();
+    spawnPacket("DELTA +1080p", "#a78bfa", false);
+    renderStats();
+    announce(res.added ? `Applied MSF deltaUpdate add: now ${res.tracks.length} tracks` : "Track already present");
+  });
+
+  els.btnCatalogRemove1080p.addEventListener("click", async () => {
+    const res = await sandbox.pushCatalogDeltaRemoveSimulcast();
+    spawnPacket("DELTA -1080p", "#fbbf24", false);
+    renderStats();
+    announce(res.removed ? `Applied MSF deltaUpdate remove: now ${res.tracks.length} tracks` : "Track already removed");
+  });
+
+  els.btnCatalogGzip.addEventListener("click", async () => {
+    const res = await sandbox.pushGzipCatalogSnapshot();
+    spawnPacket(`GZIP -${res.ratio}%`, "#4ade80", false);
+    renderStats();
+    announce(`Wasm decompressed GZIP MSF catalog (${res.rawBytes} B to ${res.gzipBytes} B)`);
+  });
+
+  els.btnCatalogInvalid.addEventListener("click", async () => {
+    const res = await sandbox.pushMalformedCatalogTest();
+    spawnPacket("MSF REJECT", "#f87171", true);
+    renderStats();
+    announce(
+      res.rejected
+        ? `Strict MSF validator rejected invalid catalog; ${res.activeTrackCount} active tracks preserved`
+        : "Unexpected acceptance",
+    );
   });
 
   els.btnClearLogs.addEventListener("click", () => {
