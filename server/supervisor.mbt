@@ -73,7 +73,6 @@ fn build_child_stdin_secrets(
   slot : Int32,
 ) -> Bytes {
   let sb = StringBuilder(capacity=1536)
-  sb.write_string("LOCAL_L2_SECRET_HEX=\{encode_hex_bytes(local_l2_key[:])}\n")
   sb.write_string(
     "PUBLIC_CERT_SUBSEED_HEX=\{encode_hex_bytes(pub_cert_subseed[:])}\n",
   )
@@ -119,6 +118,9 @@ fn build_child_stdin_secrets(
       "AUTH_JWT_SECRET_HEX=\{encode_hex_bytes(cfg.auth_jwt_secret[:])}\n",
     )
   }
+  // Write a required field last. A short pipe write must not silently omit
+  // optional credentials that the parent intended to pass to this worker.
+  sb.write_string("LOCAL_L2_SECRET_HEX=\{encode_hex_bytes(local_l2_key[:])}\n")
   @cluster.string_to_utf8_bytes(sb.to_string())
 }
 

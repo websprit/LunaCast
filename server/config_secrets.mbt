@@ -16,6 +16,30 @@ async fn read_trimmed_secret_file(path : String) -> Result[String, String] {
 pub async fn LunaCastConfig::resolve_secret_files(
   self : LunaCastConfig,
 ) -> Result[LunaCastConfig, String] {
+  let pipe = if self.secrets_from_stdin {
+    let stdin_opt = @async.with_timeout_opt(3000, () => @stdio.stdin.read_all()) catch {
+      _ => None
+    }
+    guard stdin_opt is Some(data) else {
+      return Err("timed out reading supervisor secrets from stdin pipe")
+    }
+    let text = data.text() catch {
+      _ => return Err("malformed UTF-8 in supervisor stdin secret pipe")
+    }
+    Some(text)
+  } else {
+    None
+  }
+  self.resolve_secret_inputs(pipe)
+}
+
+///|
+/// Keep the pipe reader separate from parsing so all sources share the
+/// same validation and file precedence in workers and standalone servers.
+async fn LunaCastConfig::resolve_secret_inputs(
+  self : LunaCastConfig,
+  pipe : String?,
+) -> Result[LunaCastConfig, String] {
   let mut cluster_secret = self.cluster_secret
   let mut local_l2_secret = self.local_l2_secret
   let mut etcd_token = self.etcd_token
@@ -31,114 +55,68 @@ pub async fn LunaCastConfig::resolve_secret_files(
   let mut mesh_cert_subseed = self.mesh_cert_subseed
   let mut mesh_leaf_cert_der = self.mesh_leaf_cert_der
   let mut mesh_ca_cert_der = self.mesh_ca_cert_der
-  if self.secrets_from_stdin {
-    let stdin_opt = @async.with_timeout_opt(3000, () => @stdio.stdin.read_all()) catch {
-      _ => None
-    }
-    guard stdin_opt is Some(data) else {
-      return Err("timed out reading supervisor secrets from stdin pipe")
-    }
-    let text = data.text() catch {
-      _ => return Err("malformed UTF-8 in supervisor stdin secret pipe")
-    }
+  if pipe is Some(text) {
+    let seen : Set[String] = Set([])
     for raw_line in text.split("\n") {
       let line = trim_ascii_whitespace(raw_line.to_owned())
       if line.is_empty() {
         continue
       }
-      let mut eq = -1
-      let mut idx = 0
-      for ch in line {
-        if ch == '=' {
-          eq = idx
-          break
-        }
-        idx += 1
+      // Never echo input, including an unrecognised key, in an error.
+      guard line.split_once("=") is Some((name, value)) &&
+        decode_hex_bytes(value) is Some(b) else {
+        return Err("invalid supervisor secret record")
       }
-      if eq <= 0 {
-        continue
+      let k = name.to_owned()
+      guard !seen.contains(k) else {
+        return Err("duplicate supervisor secret record")
       }
-      let k = line[0:eq].to_owned()
-      let v = line[eq + 1:]
+      seen.insert(k)
       match k {
-        "CLUSTER_SECRET_HEX" =>
-          match decode_hex_bytes(v) {
-            Some(b) if b.length() >= 16 => cluster_secret = b
-            _ => return Err("invalid stdin CLUSTER_SECRET_HEX")
+        "CLUSTER_SECRET_HEX" if b.length() >= 16 => cluster_secret = b
+        "CID_SUBKEY_HEX" if b.length() >= 16 => cid_subkey = b
+        "LOCAL_L2_SECRET_HEX" if b.length() >= 16 => local_l2_secret = b
+        "PUBLIC_CERT_SUBSEED_HEX" if b.length() == 32 => public_cert_subseed = b
+        "MESH_CERT_SUBSEED_HEX" if b.length() == 32 => mesh_cert_subseed = b
+        "MESH_LEAF_CERT_HEX" => mesh_leaf_cert_der = b
+        "MESH_CA_CERT_HEX" => mesh_ca_cert_der = b
+        "WEBHOOK_SECRET_HEX" if b.length() >= 16 => webhook_secret = b
+        "AUTH_JWT_SECRET_HEX" if b.length() >= 32 => auth_jwt_secret = b
+        "ADMIN_TOKEN_HEX"
+        | "METRICS_TOKEN_HEX"
+        | "REDIS_PASSWORD_HEX"
+        | "ETCD_TOKEN_HEX" => {
+          let token = @cluster.decode_utf8_strict(b[:]) catch {
+            _ => return Err("invalid UTF-8 in supervisor credential")
           }
-        "CID_SUBKEY_HEX" =>
-          match decode_hex_bytes(v) {
-            Some(b) if b.length() >= 16 => cid_subkey = b
-            _ => return Err("invalid stdin CID_SUBKEY_HEX")
-          }
-        "LOCAL_L2_SECRET_HEX" =>
-          match decode_hex_bytes(v) {
-            Some(b) if b.length() >= 16 => local_l2_secret = b
-            _ => return Err("invalid stdin LOCAL_L2_SECRET_HEX")
-          }
-        "PUBLIC_CERT_SUBSEED_HEX" =>
-          match decode_hex_bytes(v) {
-            Some(b) if b.length() == 32 => public_cert_subseed = b
-            _ => return Err("invalid stdin PUBLIC_CERT_SUBSEED_HEX")
-          }
-        "MESH_CERT_SUBSEED_HEX" =>
-          match decode_hex_bytes(v) {
-            Some(b) if b.length() == 32 => mesh_cert_subseed = b
-            _ => return Err("invalid stdin MESH_CERT_SUBSEED_HEX")
-          }
-        "MESH_LEAF_CERT_HEX" =>
-          match decode_hex_bytes(v) {
-            Some(b) if !b.is_empty() => mesh_leaf_cert_der = b
-            _ => return Err("invalid stdin MESH_LEAF_CERT_HEX")
-          }
-        "MESH_CA_CERT_HEX" =>
-          match decode_hex_bytes(v) {
-            Some(b) if !b.is_empty() => mesh_ca_cert_der = b
-            _ => return Err("invalid stdin MESH_CA_CERT_HEX")
-          }
-        "ADMIN_TOKEN_HEX" =>
-          match decode_hex_bytes(v) {
-            Some(b) =>
-              match
-                (Some(@cluster.decode_utf8_strict(b[:])) catch { _ => None }) {
-                Some(s) if s.length() >= 16 => admin_token = s
-                _ => return Err("invalid stdin ADMIN_TOKEN_HEX")
-              }
-            None => return Err("invalid stdin ADMIN_TOKEN_HEX")
-          }
-        "METRICS_TOKEN_HEX" => {
-          guard decode_hex_bytes(v) is Some(b) else {
-            return Err("invalid stdin METRICS_TOKEN_HEX")
-          }
-          metrics_token = @cluster.decode_utf8_strict(b[:]) catch {
-            _ => return Err("invalid stdin METRICS_TOKEN_HEX")
+          match k {
+            "ADMIN_TOKEN_HEX" if token.length() >= 16 => admin_token = token
+            "METRICS_TOKEN_HEX" if token.length() >= 32 => metrics_token = token
+            "REDIS_PASSWORD_HEX" => redis_password = token
+            "ETCD_TOKEN_HEX" => etcd_token = token
+            _ => return Err("short supervisor token")
           }
         }
-        "REDIS_PASSWORD_HEX" =>
-          if decode_hex_bytes(v) is Some(b) {
-            if (Some(@cluster.decode_utf8_strict(b[:])) catch { _ => None })
-              is Some(s) {
-              redis_password = s
-            }
-          }
-        "ETCD_TOKEN_HEX" =>
-          if decode_hex_bytes(v) is Some(b) {
-            if (Some(@cluster.decode_utf8_strict(b[:])) catch { _ => None })
-              is Some(s) {
-              etcd_token = s
-            }
-          }
-        "WEBHOOK_SECRET_HEX" =>
-          if decode_hex_bytes(v) is Some(b) {
-            webhook_secret = b
-          }
-        "AUTH_JWT_SECRET_HEX" =>
-          if decode_hex_bytes(v) is Some(b) && b.length() >= 32 {
-            auth_jwt_secret = b
-          } else {
-            return Err("invalid stdin AUTH_JWT_SECRET_HEX")
-          }
-        _ => ()
+        _ => return Err("invalid supervisor secret record")
+      }
+    }
+    if seen.is_empty() {
+      return Err("empty supervisor secret pipe")
+    }
+    if self.role == Worker {
+      let required = [
+        "LOCAL_L2_SECRET_HEX", "PUBLIC_CERT_SUBSEED_HEX", "MESH_CERT_SUBSEED_HEX",
+        "MESH_LEAF_CERT_HEX", "MESH_CA_CERT_HEX",
+      ]
+      if self.worker_slot == b'\x00' {
+        required.push("CLUSTER_SECRET_HEX")
+        required.push("ADMIN_TOKEN_HEX")
+      } else {
+        required.push("CID_SUBKEY_HEX")
+      }
+      if !text.has_suffix("\n") ||
+        !required.iter().all(key => seen.contains(key)) {
+        return Err("incomplete supervisor secret pipe")
       }
     }
   }
