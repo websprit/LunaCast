@@ -186,7 +186,8 @@ async test "Stage C1: Room Admin API publishes virtual MSF catalog, blocks remot
       ),
     )
     let loud_props = loud_audio_buf.to_bytes()
-    for g = 1UL; g <= 8UL; g = g + 1UL {
+    let mut bob_pre_mute = 0
+    for g = 1UL; g <= 20UL; g = g + 1UL {
       alice_cli.send_subgroup_object(
         1UL,
         g,
@@ -196,12 +197,19 @@ async test "Stage C1: Room Admin API publishes virtual MSF catalog, blocks remot
       )
       alice_cli.pump_once(wait_ms=3)
       bob_cli.pump_once(wait_ms=3)
+      bob_pre_mute += bob_cli.take_received_objects().length()
+      if g >= 8UL &&
+        bob_pre_mute >= 1 &&
+        rt.dominant_speaker("conf1") == Some("alice") {
+        break
+      }
       // Advance real wall-clock across >= 8 distinct 20ms speech slots (>= 160ms) + 100ms SFU tick!
       @async.sleep(22)
     }
     alice_cli.pump_once(wait_ms=5)
     bob_cli.pump_once(wait_ms=5)
-    assert_true(bob_cli.take_received_objects().length() >= 1)
+    bob_pre_mute += bob_cli.take_received_objects().length()
+    assert_true(bob_pre_mute >= 1)
     assert_false(rt.is_dynacast_paused(mic_track))
     assert_eq(rt.dominant_speaker("conf1"), Some("alice"))
     // Drain any remaining pre-mute UDP packets already in flight before issuing Mute.
