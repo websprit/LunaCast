@@ -12,12 +12,13 @@ test("a packed SDK works in an offline project outside the repository", async t 
   t.after(() => rm(cwd, { recursive: true, force: true }));
   // CI builds the runtime before testing. No lifecycle script can repair
   // missing files or reach back into the repository at install time.
+  const npmShell = process.platform === "win32";
   const file = execFileSync("npm", [
     "pack", "--offline", "--silent", "--ignore-scripts", "--pack-destination", cwd,
-  ], { cwd: sdk, encoding: "utf8" }).trim();
+  ], { cwd: sdk, encoding: "utf8", shell: npmShell }).trim();
   assert.match(file, /^lunacast-client-.*\.tgz$/);
   execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit",
-    "--no-fund", "--no-save", join(cwd, file)], { cwd });
+    "--no-fund", "--no-save", join(cwd, file)], { cwd, shell: npmShell });
   const installed = join(cwd, "node_modules/@lunacast/client");
   const manifest = JSON.parse(await readFile(join(installed, "package.json"), "utf8"));
   assert.equal(manifest.license, "Apache-2.0");

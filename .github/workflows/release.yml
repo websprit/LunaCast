@@ -122,6 +122,8 @@ jobs:
           $wasm = Get-ChildItem -Path "_build\wasm-gc\release\build" -Recurse -Filter "wasm_sdk.wasm" | Select-Object -First 1
           if (-not $wasm) { throw "wasm_sdk.wasm not found" }
           Copy-Item -Force $wasm.FullName "web\lunacast_wasm.wasm"
+          moon run --target native --deny-warn scripts/stage_sdk.mbtx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           moon build --target native --release cmd/lunacast cmd/lunacast-cli cmd/lunacast-recorder cmd/lunacast-rtmp-ingest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           moon run --deny-warn scripts/test_cli_capture.mbtx

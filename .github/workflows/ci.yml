@@ -538,6 +538,8 @@ jobs:
           $wasm = Get-ChildItem -Path "_build\wasm-gc\release\build" -Recurse -Filter "wasm_sdk.wasm" | Select-Object -First 1
           if (-not $wasm) { throw "wasm_sdk.wasm not found" }
           Copy-Item -Force $wasm.FullName "web\lunacast_wasm.wasm"
+          moon run --target native --deny-warn scripts/stage_sdk.mbtx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/test_sframe_webcrypto.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test scripts/test_playground_loopback.mjs
