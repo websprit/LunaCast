@@ -4,7 +4,7 @@ English | [简体中文](./build-and-interop.zh-CN.md)
 
 ## Build and verify the server
 
-Start in a recursive Git checkout. Use `moonc` 1.0.0-rc3 or newer from the [MoonBit toolchain](https://www.moonbitlang.com/download/), a native C compiler and `nm`. The default server links the five driver stubs listed in [driver/moon.pkg](../driver/moon.pkg). The portable build omits them, uses the pinned MoonQUIC submodule and leaves the source tree unchanged. The 0.2.7 macOS binaries target arm64 on macOS 26.0 or later. They use ad hoc signing and have no notarization. For an older macOS version, build with a local toolchain and verify compatibility. Both builds keep the resident supervisor for worker restarts and cleanup. Worker 0 owns the directory and sibling route updates.
+Start in a recursive Git checkout. Use `moonc` 1.0.0-rc3 or newer from the [MoonBit toolchain](https://www.moonbitlang.com/download/), a native C compiler and `nm`. The default server links the five driver stubs listed in [driver/moon.pkg](../driver/moon.pkg). The portable build omits them, uses the pinned MoonQUIC submodule and leaves the source tree unchanged. The 0.2.8 macOS binaries target arm64 on macOS 15.0 or later. They use ad hoc signing and have no notarization. For an older macOS version, build with a local toolchain and verify compatibility. Both builds keep the resident supervisor for worker restarts and cleanup. Worker 0 owns the directory and sibling route updates.
 
 ```sh
 git submodule update --init --recursive
@@ -30,15 +30,15 @@ moon run --target native --deny-warn scripts/test_cluster_process.mbtx -- --bin-
 
 ## Local images and Helm overrides
 
-The chart's registry names are configurable defaults. Anonymous access to those tags is not guaranteed. Build the images locally or use a registry your nodes can reach. The examples use the chart's `v0.2.7` tag and UID/GID 10001. The Helm command renders YAML locally and enables both optional workloads for inspection.
+The chart's registry names are configurable defaults. Anonymous access to those tags is not guaranteed. Build the images locally or use a registry your nodes can reach. The examples use the chart's `v0.2.8` tag and UID/GID 10001. The Helm command renders YAML locally and enables both optional workloads for inspection.
 
 ```sh
-docker build --target runtime -t local/lunacast:v0.2.7 .
-docker build --target recorder -t local/lunacast-recorder:v0.2.7 .
-docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.7 .
-docker run --rm --read-only --network none local/lunacast:v0.2.7 --version
-docker run --rm --read-only --network none local/lunacast-recorder:v0.2.7 --help
-docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.7 --help
+docker build --target runtime -t local/lunacast:v0.2.8 .
+docker build --target recorder -t local/lunacast-recorder:v0.2.8 .
+docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.8 .
+docker run --rm --read-only --network none local/lunacast:v0.2.8 --version
+docker run --rm --read-only --network none local/lunacast-recorder:v0.2.8 --help
+docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.8 --help
 helm lint deploy/helm/lunacast --strict
 helm template local deploy/helm/lunacast \
   --set image.repository=local/lunacast \

@@ -130,6 +130,7 @@ jobs:
       - name: Check browser, meeting and relay integrations
         run: |
           node scripts/test_sframe_webcrypto.mjs
+          node --test scripts/test_playground_loopback.mjs
           node --test scripts/test_meeting_security.mjs
           moon build --target native --release cmd/lunacast
           python3 scripts/test_meeting_issuer.py -v
@@ -405,10 +406,9 @@ jobs:
           submodules: true
       - run: docker build --target validation-smoke .
 
-  windows-compile-probe:
-    name: Windows Compile Probe (non-blocking)
+  windows-verify:
+    name: Windows Core Check & Dual-Target Tests
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -422,8 +422,10 @@ jobs:
           irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
           echo "$HOME\.moon\bin" >> $env:GITHUB_PATH
 
-      - name: Print MoonBit versions
-        run: moon version --all
+      - name: Print toolchain versions
+        run: |
+          moon version --all
+          node --version
 
       - name: Update Mooncakes registry
         run: moon update
@@ -434,3 +436,9 @@ jobs:
 
       - name: Check Wasm-GC on Windows
         run: moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+
+      - name: Test 11 Sans-I/O packages on Windows (Native)
+        run: moon test --target native --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+
+      - name: Test 11 Sans-I/O packages on Windows (Wasm-GC)
+        run: moon test --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk

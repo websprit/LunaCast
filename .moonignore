@@ -37,6 +37,7 @@
 !/*/**/moon.pkg
 !/*/**/*.mbt
 !/*/**/pkg.generated.mbti
+!/*/**/README.mbt.md
 
 # Native stubs and the two headers they include.
 !/driver/ebpf_reuseport.c

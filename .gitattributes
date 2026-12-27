@@ -1,0 +1,7 @@
+# Generated MoonBit interfaces and compiled Wasm artifacts
+*.mbti linguist-generated=true
+web/lunacast_wasm.wasm linguist-generated=true
+
+# Benchmark data and rendered diagrams
+docs/benchmarks/*.csv linguist-generated=true
+docs/architecture-overview.svg linguist-generated=true

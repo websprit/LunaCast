@@ -4,7 +4,7 @@
 
 ## 构建并验证服务端
 
-在包含子模块的 Git 仓库根目录操作。准备好包含 `moonc` 1.0.0-rc3 或更新版本的 [MoonBit 工具链](https://www.moonbitlang.com/download/)、本机 C 编译器和 `nm`。默认服务端链接 [driver/moon.pkg](../driver/moon.pkg) 中列出的五个 C 文件。纯 MoonBit 构建排除这五个文件，使用固定版本的 MoonQUIC 子模块，不修改原始源码。 0.2.7 的预编译 macOS 工具面向 arm64 和 macOS 26.0 及以上版本，采用临时签名，未公证。其他版本的 macOS 请用本机工具链从源码构建并验证兼容性。 两种构建都保留常驻监督进程来回收和拉起异常退出的 Worker。Worker 0 负责节点目录和同机路由同步。
+在包含子模块的 Git 仓库根目录操作。准备好包含 `moonc` 1.0.0-rc3 或更新版本的 [MoonBit 工具链](https://www.moonbitlang.com/download/)、本机 C 编译器和 `nm`。默认服务端链接 [driver/moon.pkg](../driver/moon.pkg) 中列出的五个 C 文件。纯 MoonBit 构建排除这五个文件，使用固定版本的 MoonQUIC 子模块，不修改原始源码。 0.2.8 的预编译 macOS 工具面向 arm64 和 macOS 15.0 及以上版本，采用临时签名，未公证。其他版本的 macOS 请用本机工具链从源码构建并验证兼容性。 两种构建都保留常驻监督进程来回收和拉起异常退出的 Worker。Worker 0 负责节点目录和同机路由同步。
 
 ```sh
 git submodule update --init --recursive
@@ -30,15 +30,15 @@ moon run --target native --deny-warn scripts/test_cluster_process.mbtx -- --bin-
 
 ## 本地镜像与 Helm 配置
 
-Chart 中的镜像仓库名称是可配置的默认值，无法保证相应标签允许匿名拉取。可在本地构建镜像，也可使用节点有权访问的镜像仓库。示例沿用 Chart 的 `v0.2.7` 标签和 UID/GID 10001。Helm 命令仅在本地渲染 YAML，并开启两个可选工作负载供检查。
+Chart 中的镜像仓库名称是可配置的默认值，无法保证相应标签允许匿名拉取。可在本地构建镜像，也可使用节点有权访问的镜像仓库。示例沿用 Chart 的 `v0.2.8` 标签和 UID/GID 10001。Helm 命令仅在本地渲染 YAML，并开启两个可选工作负载供检查。
 
 ```sh
-docker build --target runtime -t local/lunacast:v0.2.7 .
-docker build --target recorder -t local/lunacast-recorder:v0.2.7 .
-docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.7 .
-docker run --rm --read-only --network none local/lunacast:v0.2.7 --version
-docker run --rm --read-only --network none local/lunacast-recorder:v0.2.7 --help
-docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.7 --help
+docker build --target runtime -t local/lunacast:v0.2.8 .
+docker build --target recorder -t local/lunacast-recorder:v0.2.8 .
+docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.8 .
+docker run --rm --read-only --network none local/lunacast:v0.2.8 --version
+docker run --rm --read-only --network none local/lunacast-recorder:v0.2.8 --help
+docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.8 --help
 helm lint deploy/helm/lunacast --strict
 helm template local deploy/helm/lunacast \
   --set image.repository=local/lunacast \

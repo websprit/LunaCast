@@ -1,0 +1,72 @@
+name: Deploy Wasm-GC Playground to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'wasm_sdk/**'
+      - 'moqt/**'
+      - 'loc/**'
+      - 'msf/**'
+      - 'sframe/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build & Deploy Wasm-GC Playground
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - name: Install MoonBit toolchain
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          "$HOME/.moon/bin/moon" version --all
+
+      - name: Update Mooncakes registry and build Wasm-GC SDK
+        run: |
+          moon update
+          ./scripts/build_web_wasm.sh
+
+      - name: Verify Wasm-GC loopback sandbox with Node.js
+        run: node --test scripts/test_playground_loopback.mjs
+
+      - name: Stage static GitHub Pages bundle
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          cp web/*.html web/*.css web/*.js web/lunacast_wasm.wasm _site/
+          cp web/index.html _site/simulcast.html
+          cp web/playground.html _site/index.html
+          touch _site/.nojekyll
+          ls -lh _site/
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

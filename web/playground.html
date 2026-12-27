@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Interactive Wasm-GC Playground | LunaCast MOQT draft-23</title>
+  <link rel="stylesheet" href="./playground.css">
+</head>
+<body>
+  <a href="#main-heading" class="skip-link visually-hidden">Skip to playground</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <span class="brand-mark">LunaCast</span>
+        <span id="wasmStatusPill" class="pill">Loading lunacast_wasm.wasm...</span>
+        <span id="e2eeStatusPill" class="pill">E2EE: Off</span>
+      </div>
+      <nav class="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="https://github.com/websprit/LunaCast" target="_blank" rel="noopener">GitHub</a></li>
+          <li><a href="https://mooncakes.io/docs/websprit/lunacast" target="_blank" rel="noopener">Mooncakes.io</a></li>
+          <li><a href="https://github.com/websprit/LunaCast/blob/main/docs/architecture.md" target="_blank" rel="noopener">Architecture</a></li>
+          <li><a href="./meeting.html">Meeting Client</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-main">
+    <section class="hero" aria-labelledby="main-heading">
+      <div class="hero-copy">
+        <h1 id="main-heading" tabindex="-1">Zero-Server MoonBit Wasm-GC MOQT Playground</h1>
+        <p>
+          Two live <code>WasmLunaClient</code> instances compiled from pure MoonBit
+          (<code>moqt/wire</code> + <code>moqt/session</code> + <code>loc</code> + <code>msf</code> + <code>SlewClock</code>)
+          exchange real <strong>IETF MOQT draft-23</strong> wire frames directly inside your browser —
+          paired with <strong>RFC 9605 SFrame</strong> WebCrypto E2EE and zero backend servers.
+        </p>
+        <div class="hero-badges">
+          <span class="pill ok">MoonBit wasm-gc (0 host imports)</span>
+          <span class="pill">MOQT draft-23</span>
+          <span class="pill">LOC draft-05</span>
+          <span class="pill">MSF draft-02</span>
+          <span class="pill">RFC 9605 SFrame</span>
+        </div>
+      </div>
+      <div class="canvas-frame">
+        <canvas
+          id="pipelineCanvas"
+          class="pipeline-canvas"
+          width="640"
+          height="280"
+          role="img"
+          aria-label="Live data flow animation from MoonBit Wasm Publisher through zero-knowledge MOQT Relay to MoonBit Wasm Subscriber"
+        ></canvas>
+        <p id="canvasCaption" class="canvas-caption">
+          Publisher Wasm-GC -&gt; Loopback MOQT Relay (alias remapping) -&gt; Subscriber Wasm-GC
+        </p>
+      </div>
+    </section>
+
+    <div id="liveAnnouncer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+
+    <section aria-label="Live telemetry counters">
+      <div class="metrics-grid">
+        <div class="metric-card">
+          <div class="metric-label">MOQT Handshake</div>
+          <div id="mHandshake" class="metric-value">Starting...</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Video TX / RX</div>
+          <div id="mVideo" class="metric-value">0 / 0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Audio TX / RX</div>
+          <div id="mAudio" class="metric-value">0 / 0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">E2EE Decrypted / Blocked</div>
+          <div id="mE2ee" class="metric-value">0 / 0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">SlewClock Offset</div>
+          <div id="mClock" class="metric-value">0 us</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Barge-In Resets</div>
+          <div id="mAborts" class="metric-value">0</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="workspace-grid">
+      <section class="card" aria-labelledby="labsHeading">
+        <h2 id="labsHeading">Interactive Protocol Labs</h2>
+        <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Protocol labs">
+          <button type="button" role="tab" id="tab-media" aria-selected="true" focusgroupstart tabindex="0">
+            Media &amp; LOC-05
+          </button>
+          <button type="button" role="tab" id="tab-e2ee" aria-selected="false" tabindex="-1">
+            RFC 9605 SFrame E2EE
+          </button>
+          <button type="button" role="tab" id="tab-agent" aria-selected="false" tabindex="-1">
+            AI Events &amp; Barge-In
+          </button>
+          <button type="button" role="tab" id="tab-catalog" aria-selected="false" tabindex="-1">
+            MSF draft-02 Catalog
+          </button>
+        </div>
+
+        <div class="tab-panels">
+          <div role="tabpanel" id="panel-media" aria-labelledby="tab-media">
+            <div class="panel-body">
+              <p class="field-hint">
+                Every click encodes a real MOQT <code>SUBGROUP_HEADER</code> + <strong>LOC-05</strong> object inside the
+                Publisher Wasm instance, remaps the <code>TrackAlias</code> in the relay, and decodes + schedules it via
+                the Subscriber Wasm <code>SlewClock</code>.
+              </p>
+
+              <div class="control-row">
+                <button id="btnSendKeyframe" type="button" class="btn">Send Video Keyframe (IDR)</button>
+                <button id="btnSendDelta" type="button" class="btn secondary">Send Video Delta (P-Frame)</button>
+                <button id="btnAutoStream" type="button" class="btn secondary" aria-pressed="false">Start Auto-Stream (2 fps)</button>
+              </div>
+
+              <label class="checkbox-row" for="chkCongestion">
+                <input id="chkCongestion" type="checkbox">
+                Simulate Relay Congestion (shed non-keyframe delta frames, preserve keyframes)
+              </label>
+
+              <div class="field">
+                <label for="audioDbov">Audio Frame Level (RFC 6464 dBov: <span id="audioDbovVal">-18</span> dBov)</label>
+                <p id="audioDbovHint" class="field-hint">
+                  Lower dBov means louder speech. When SFrame E2EE is enabled, LunaCast omits cleartext LOC audio levels for metadata privacy.
+                </p>
+                <input id="audioDbov" type="range" min="0" max="127" value="18" aria-describedby="audioDbovHint">
+              </div>
+
+              <div class="control-row">
+                <button id="btnSendAudio" type="button" class="btn secondary">Send Opus Audio Frame</button>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-e2ee" aria-labelledby="tab-e2ee" hidden="until-found">
+            <div class="panel-body">
+              <p class="field-hint">
+                Executes real <strong>RFC 9605 SFrame</strong> (<code>AES_128_GCM_SHA256_128</code>) via WebCrypto.
+                The room passphrase stays strictly in local memory — the relay forwards opaque ciphertext only.
+              </p>
+
+              <div class="field">
+                <label for="e2eePassphrase">Local Room Passphrase (PBKDF2 100k -&gt; HKDF Room Keyring)</label>
+                <p id="passHint" class="field-hint">
+                  Never transmitted over MOQT or to any server. Changing it derives a new 8-hex-digit public fingerprint.
+                </p>
+                <input
+                  id="e2eePassphrase"
+                  type="text"
+                  value="luna-demo-sframe-2026"
+                  aria-describedby="passHint"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                >
+              </div>
+
+              <div class="control-row">
+                <button id="btnToggleE2ee" type="button" class="btn" aria-pressed="false">Enable SFrame E2EE</button>
+                <button id="btnRotateEpoch" type="button" class="btn secondary" disabled>Rotate Epoch (HKDF Ratchet)</button>
+              </div>
+
+              <div class="control-row">
+                <button id="btnTamper" type="button" class="btn danger" disabled>Inject 1-Bit Ciphertext Tamper</button>
+                <button id="btnReplay" type="button" class="btn danger" disabled>Simulate Replay Attack</button>
+              </div>
+
+              <div class="table-scroll">
+                <table class="data-table">
+                  <caption>Active RFC 9605 SFrame Keyring State</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Cipher Suite</th>
+                      <th scope="col">Epoch</th>
+                      <th scope="col">Fingerprint</th>
+                      <th scope="col">Last KID / CTR</th>
+                      <th scope="col">Tamper / Replay Blocked</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td id="e2eeSuiteCell">none</td>
+                      <td id="e2eeEpochCell">0</td>
+                      <td><code id="e2eeFpCell">disabled</code></td>
+                      <td><code id="e2eeKidCtrCell">-</code></td>
+                      <td id="e2eeBlockedCell">0 / 0</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden="until-found">
+            <div class="panel-body">
+              <p class="field-hint">
+                Test real <strong>MSF draft-02 <code>eventtimeline</code></strong> JSON publishing and low-latency
+                <strong>AI Voice Agent Barge-In</strong> via QUIC <code>RESET_STREAM (0x10)</code>, firing Wasm's
+                <code>SubgroupAborted</code> event immediately.
+              </p>
+
+              <div class="field">
+                <label for="agentText">AI Agent Event Payload (<code>agent-events</code> track)</label>
+                <input
+                  id="agentText"
+                  type="text"
+                  value="Assistant speaking: Welcome to LunaCast MOQT draft-23!"
+                  spellcheck="false"
+                >
+              </div>
+
+              <div class="control-row">
+                <button id="btnSendEvent" type="button" class="btn">Publish EventTimeline Record</button>
+                <button id="btnBargeIn" type="button" class="btn danger">Trigger Barge-In RESET_STREAM (0x10)</button>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-catalog" aria-labelledby="tab-catalog" hidden="until-found">
+            <div class="panel-body">
+              <p class="field-hint">
+                Automatically decoded and strictly validated inside <code>lunacast_wasm.wasm</code>
+                (<code>msf/validator.mbt</code>) whenever the room catalog updates (e.g., toggling E2EE adds
+                <code>encryptionScheme: "sframe"</code> and <code>cipherSuite</code>).
+              </p>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <caption>Subscriber Wasm-GC Decoded MSF Room Tracks</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Track</th>
+                      <th scope="col">Packaging</th>
+                      <th scope="col">Role</th>
+                      <th scope="col">Codec / Event</th>
+                      <th scope="col">Encryption</th>
+                    </tr>
+                  </thead>
+                  <tbody id="catalogTableBody">
+                    <tr><td colspan="5">Waiting for MSF Catalog...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <pre id="catalogJson" class="code-block compact" role="region" aria-label="Decoded MSF Catalog JSON" tabindex="0"><code>[]</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="inspectorHeading">
+        <div class="inspector-header">
+          <h2 id="inspectorHeading">Live Wire Hex &amp; Wasm Event Log</h2>
+          <button id="btnClearLogs" type="button" class="btn secondary">Clear Logs</button>
+        </div>
+
+        <h3 id="eventLogHeading">Decoded Subscriber Wasm-GC Events</h3>
+        <pre id="eventLog" class="code-block compact" role="region" aria-labelledby="eventLogHeading" tabindex="0"><code>Initializing Wasm-GC runtime...</code></pre>
+
+        <h3 id="wireLogHeading">MOQT draft-23 Wire Frames (Hex)</h3>
+        <pre id="wireLog" class="code-block" role="region" aria-labelledby="wireLogHeading" tabindex="0"><code>Waiting for SETUP (0x2F00)...</code></pre>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>LunaCast · Pure MoonBit Media over QUIC (<code>draft-ietf-moq-transport-23</code>) · Apache-2.0</span>
+      <span>
+        100% client-side execution via <a href="./lunacast_wasm.wasm">lunacast_wasm.wasm</a> + WebCrypto
+      </span>
+    </div>
+  </footer>
+
+  <script type="module" src="./playground.js"></script>
+</body>
+</html>

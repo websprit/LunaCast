@@ -653,6 +653,7 @@ def _pump_bidirectional_nonblocking(
     c_shut_sent = False
     ssl_read_wants_write = False
     ssl_write_wants_read = False
+    ssl_write_wants_write = False
     is_ssl_client = isinstance(client_sock, ssl.SSLSocket)
     last_activity = time.monotonic()
 
@@ -689,8 +690,17 @@ def _pump_bidirectional_nonblocking(
             c_ev = 0
             u_ev = 0
 
-            want_client_read = (not c_eof and len(c2u) < MAX_BUF) or ssl_write_wants_read
-            want_client_write = (bool(u2c or pending_tls_chunk) and not ssl_write_wants_read) or ssl_read_wants_write
+            # Never issue SSL_read while a partial SSL_write retry is still pending:
+            # OpenSSL requires retrying SSL_write with the exact pending buffer first.
+            tls_write_blocked = is_ssl_client and bool(pending_tls_chunk)
+            want_client_read = (
+                (not c_eof and len(c2u) < MAX_BUF and not tls_write_blocked)
+                or ssl_write_wants_read
+            )
+            want_client_write = (
+                (bool(u2c or pending_tls_chunk) and not ssl_write_wants_read)
+                or ssl_read_wants_write
+            )
             if want_client_read and not ssl_read_wants_write:
                 c_ev |= selectors.EVENT_READ
             if want_client_write:
@@ -710,6 +720,7 @@ def _pump_bidirectional_nonblocking(
             has_ssl_pending = (
                 is_ssl_client
                 and not c_eof
+                and not tls_write_blocked
                 and len(c2u) < MAX_BUF
                 and not ssl_read_wants_write
                 and client_sock.pending() > 0
@@ -719,17 +730,47 @@ def _pump_bidirectional_nonblocking(
             c_ready = ready_objs.get(client_sock, 0)
             u_ready = ready_objs.get(upstream, 0)
 
-            if c_ready & selectors.EVENT_WRITE:
-                ssl_read_wants_write = False
-            if c_ready & selectors.EVENT_READ:
-                ssl_write_wants_read = False
-
-            # 1. Read from client_sock (including any decrypted records already buffered inside OpenSSL).
+            # 1. Retry any pending TLS write BEFORE attempting SSL_read so OpenSSL's
+            #    pending write buffer is always retired cleanly without interleaving.
             if (
+                is_ssl_client
+                and pending_tls_chunk
+                and (
+                    (not ssl_write_wants_read and (c_ready & selectors.EVENT_WRITE))
+                    or (ssl_write_wants_read and (c_ready & selectors.EVENT_READ))
+                )
+            ):
+                ssl_write_wants_read = False
+                ssl_write_wants_write = False
+                try:
+                    sent = client_sock.send(pending_tls_chunk)
+                    if sent >= len(pending_tls_chunk):
+                        pending_tls_chunk = b""
+                    elif sent > 0:
+                        pending_tls_chunk = pending_tls_chunk[sent:]
+                        ssl_write_wants_write = True
+                    if sent > 0:
+                        last_activity = time.monotonic()
+                except (BlockingIOError, ssl.SSLWantWriteError):
+                    ssl_write_wants_write = True
+                except ssl.SSLWantReadError:
+                    ssl_write_wants_read = True
+                except (OSError, ssl.SSLError, ValueError):
+                    return
+
+            # 2. Read from client_sock (including any decrypted records already buffered inside OpenSSL).
+            can_read_client = (
                 not c_eof
                 and len(c2u) < MAX_BUF
-                and (has_ssl_pending or (c_ready & selectors.EVENT_READ) or (c_ready & selectors.EVENT_WRITE))
-            ):
+                and not (is_ssl_client and bool(pending_tls_chunk))
+                and (
+                    has_ssl_pending
+                    or (not ssl_read_wants_write and (c_ready & selectors.EVENT_READ))
+                    or (ssl_read_wants_write and (c_ready & selectors.EVENT_WRITE))
+                )
+            )
+            if can_read_client:
+                ssl_read_wants_write = False
                 while len(c2u) < MAX_BUF:
                     try:
                         chunk = client_sock.recv(32768)
@@ -749,7 +790,7 @@ def _pump_bidirectional_nonblocking(
                         c_eof = True
                         break
 
-            # 2. Read from plain TCP upstream.
+            # 3. Read from plain TCP upstream.
             if not u_eof and len(u2c) < MAX_BUF and (u_ready & selectors.EVENT_READ):
                 try:
                     chunk = upstream.recv(32768)
@@ -763,7 +804,7 @@ def _pump_bidirectional_nonblocking(
                 except OSError:
                     u_eof = True
 
-            # 3. Flush c2u -> plain TCP upstream (strictly gated on EVENT_WRITE or freshly read bytes).
+            # 4. Flush c2u -> plain TCP upstream.
             if c2u and ((u_ready & selectors.EVENT_WRITE) or (c_ready & selectors.EVENT_READ) or has_ssl_pending):
                 try:
                     sent = upstream.send(c2u)
@@ -782,38 +823,45 @@ def _pump_bidirectional_nonblocking(
                 except OSError:
                     pass
 
-            # 4. Flush u2c -> client_sock with frozen TLS slice (never mutating buffer across SSLWantWriteError).
-            if (pending_tls_chunk or u2c) and ((c_ready & selectors.EVENT_WRITE) or (c_ready & selectors.EVENT_READ) or (u_ready & selectors.EVENT_READ)):
-                if is_ssl_client:
-                    if not pending_tls_chunk and u2c:
-                        take = min(len(u2c), 16384)
-                        pending_tls_chunk = bytes(u2c[:take])
-                        del u2c[:take]
-                    if pending_tls_chunk:
-                        try:
-                            sent = client_sock.send(pending_tls_chunk)
-                            if sent >= len(pending_tls_chunk):
-                                pending_tls_chunk = b""
-                            elif sent > 0:
-                                pending_tls_chunk = pending_tls_chunk[sent:]
-                            if sent > 0:
-                                last_activity = time.monotonic()
-                        except (BlockingIOError, ssl.SSLWantWriteError):
-                            pass
-                        except ssl.SSLWantReadError:
-                            ssl_write_wants_read = True
-                        except (OSError, ssl.SSLError, ValueError):
-                            return
-                else:
+            # 5. Flush u2c -> client_sock with frozen TLS slice (never mutating buffer across SSLWantWriteError).
+            if is_ssl_client:
+                can_start_tls_write = (
+                    not pending_tls_chunk
+                    and bool(u2c)
+                    and not ssl_read_wants_write
+                    and not ssl_write_wants_read
+                    and not ssl_write_wants_write
+                    and ((c_ready & selectors.EVENT_WRITE) or (u_ready & selectors.EVENT_READ))
+                )
+                if can_start_tls_write:
+                    take = min(len(u2c), 16384)
+                    pending_tls_chunk = bytes(u2c[:take])
+                    del u2c[:take]
                     try:
-                        sent = client_sock.send(u2c)
+                        sent = client_sock.send(pending_tls_chunk)
+                        if sent >= len(pending_tls_chunk):
+                            pending_tls_chunk = b""
+                        elif sent > 0:
+                            pending_tls_chunk = pending_tls_chunk[sent:]
+                            ssl_write_wants_write = True
                         if sent > 0:
-                            del u2c[:sent]
                             last_activity = time.monotonic()
-                    except BlockingIOError:
-                        pass
-                    except OSError:
+                    except (BlockingIOError, ssl.SSLWantWriteError):
+                        ssl_write_wants_write = True
+                    except ssl.SSLWantReadError:
+                        ssl_write_wants_read = True
+                    except (OSError, ssl.SSLError, ValueError):
                         return
+            elif u2c and ((c_ready & selectors.EVENT_WRITE) or (u_ready & selectors.EVENT_READ)):
+                try:
+                    sent = client_sock.send(u2c)
+                    if sent > 0:
+                        del u2c[:sent]
+                        last_activity = time.monotonic()
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    return
 
 
 class MeetingDevHandler(http.server.SimpleHTTPRequestHandler):

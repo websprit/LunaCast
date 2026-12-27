@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag matching moon.mod (e.g. 0.2.7)'
+        description: 'Release tag matching moon.mod (e.g. 0.2.8)'
         required: true
         type: string
       prerelease:
@@ -32,7 +32,7 @@ jobs:
           - os: ubuntu-24.04
             target: linux-amd64
             upload_web_bundle: true
-          - os: macos-26
+          - os: macos-15
             target: darwin-arm64
             upload_web_bundle: false
 
@@ -103,7 +103,7 @@ jobs:
             fi
             "$exe" --help >/dev/null
           done
-          cp web/*.html web/*.js web/lunacast_wasm.wasm "${STAGE}/web/"
+          cp web/*.html web/*.css web/*.js web/lunacast_wasm.wasm "${STAGE}/web/"
           cp examples/meeting_dev_server.py "${STAGE}/examples/"
           cp README.md README.zh-CN.md LICENSE NOTICE "${STAGE}/"
           mkdir -p release-assets
@@ -112,7 +112,7 @@ jobs:
           if [ "${{ matrix.upload_web_bundle }}" = "true" ]; then
             WEB_STAGE="dist/lunacast-web-wasm-${TAG}"
             mkdir -p "${WEB_STAGE}"
-            cp web/*.html web/*.js web/lunacast_wasm.wasm "${WEB_STAGE}/"
+            cp web/*.html web/*.css web/*.js web/lunacast_wasm.wasm "${WEB_STAGE}/"
             cp LICENSE NOTICE "${WEB_STAGE}/"
             tar -C dist -czf "release-assets/lunacast-web-wasm-${TAG}.tar.gz" "lunacast-web-wasm-${TAG}"
           fi

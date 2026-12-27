@@ -1,12 +1,17 @@
 # LunaCast
 
+[![CI](https://github.com/websprit/LunaCast/actions/workflows/ci.yml/badge.svg)](https://github.com/websprit/LunaCast/actions/workflows/ci.yml)
+[![Mooncakes](https://img.shields.io/badge/mooncakes.io-websprit%2Flunacast-0ea5e9)](https://mooncakes.io/docs/websprit/lunacast)
+[![Live Playground](https://img.shields.io/badge/Wasm--GC-Live_Playground-22c55e)](https://websprit.github.io/LunaCast/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/websprit/LunaCast/blob/main/LICENSE)
+
 English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a [MoonBit](https://www.moonbitlang.com/) relay and selective forwarding unit (SFU) for Media over QUIC. Its Sans-I/O core runs on Native and Wasm-GC. The server routes named audio, video and data tracks for conferencing, live streaming and real-time applications.
 
-> **LunaCast `v0.2.7`** · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast `v0.2.8`** · [Interactive Wasm-GC Playground](https://websprit.github.io/LunaCast/) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
 >
-> Install the [Mooncakes module](https://mooncakes.io/docs/websprit/lunacast) for library use. Linux x86-64 and macOS arm64 release archives contain the default tools in `bin/`, the portable server and CLI in `pure/`, and browser files in `web/`. The prebuilt Apple silicon tools require macOS 26.0 or later. See the [source build guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) for other systems with a native C toolchain. Download the complete set of assets to one directory and run `shasum -a 256 -c SHA256SUMS.txt` to verify them.
+> Try the zero-server [Interactive Wasm-GC Playground](https://websprit.github.io/LunaCast/) in your browser, or install the [Mooncakes module](https://mooncakes.io/docs/websprit/lunacast) for library use. Linux x86-64 and macOS arm64 release archives contain the default tools in `bin/`, the portable server and CLI in `pure/`, and browser files in `web/`. The prebuilt Apple silicon tools require macOS 15.0 or later. See the [source build guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) for other systems with a native C toolchain. Download the complete set of assets to one directory and run `shasum -a 256 -c SHA256SUMS.txt` to verify them.
 
 ---
 
@@ -193,7 +198,7 @@ Wait for `LUNACAST_READY` before continuing. The server generates a development 
 
 ## Architecture Overview
 
-See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.7` engineering blueprint.
+See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.8` engineering blueprint.
 
 ![LunaCast v0.2 Panoramic Architecture](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
@@ -244,7 +249,7 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 | `moqt/{wire,session}/`, `loc/`, `msf/`, `sframe/` | MOQT `draft-23` wire codecs, session & §8.8 Token Alias FSM, LOC `0x0B` fast metadata, MSF `draft-02` catalog + GZIP, IETF `RFC 9605` / `RFC 10079` SFrame E2EE | Native, Wasm-GC |
 | `relay/` | Zero-copy `RelayEngine`, TTL + $O(1)$ LRU `TrackCache`, two-level `PeerPacer`, atomic `altGroup` track rebinding | Native, Wasm-GC |
 | `sfu/` | `ActiveSpeakerObserver`, `DynacastController`, water-filling `PeerBandwidthAllocator`, `SimulcastSwitcher`, `RoomManager` | Native, Wasm-GC |
-| `wasm_sdk/` & `web/` | Scalar-ABI `foreign_library` SDK (`LunaClient`, `EventTimeline`, `SubgroupAborted`, 500 ppm `SlewClock`) & zero-bundler `meeting.html` / `watch.html` (H.264/H.265 + AAC-LC/Opus) | Wasm-GC / Browser |
+| `wasm_sdk/` & `web/` | Scalar-ABI `foreign_library` SDK (`LunaClient`, `EventTimeline`, `SubgroupAborted`, 500 ppm `SlewClock`) & zero-bundler `playground.html` / `meeting.html` / `watch.html` (H.264/H.265 + AAC-LC/Opus) | Wasm-GC / Browser |
 | `driver/`, `cluster/`, `cascade/`, `server/` | UDP QUIC/mTLS driver, `etcd`/`redis`/`gossip`/`standalone` directory, L1/L2/L3 + 3-tier tree cascade, JWT auth (`e2ee-ctrl` admin guard), WS `QMUX-v1`, Room HTTP/Webhooks & `agent.dispatch` | Native |
 | `client/`, `archive/`, `rtmp/`, `ffi/`, `sdk/` | Layer-2 Native QUIC client, `.moqa`/CMAF/S3 SigV4 archive, pure MoonBit RTMP/FLV demuxer, pure sync C ABI (`liblunacast_core`), Python `asyncio` & `@lunacast/client` TS SDKs | Native / Polyglot |
 | `cmd/{lunacast,lunacast-cli,lunacast-recorder,lunacast-rtmp-ingest}/` | Isolated production binaries: core server (`lunacast`), FFmpeg/AI pipe & sidecar CLI (`lunacast-cli`), compliance recorder/VOD replay (`lunacast-recorder`), zero-transcode RTMP/RTMPS ingest (`lunacast-rtmp-ingest`) | Native |
@@ -257,7 +262,7 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 - [x] **Phase 0 — Bootstrap**: Repository setup, architectural boundaries, and bilingual blueprints.
 - [x] **Phase 1 — Transport benchmarks** cover packet protection and the `moonquic` + `moontls` stack in `bench/phase1_probe`.
 - [x] **Phase 2 — WebTransport over HTTP/3** includes `webtransport_h3`, `driver`, `cid`, `bench/wt_echo`, UDP benchmarks and headless Chrome tests.
-- [x] **Phase 3 — Sans-I/O MOQT core** implements `moqt/{wire,session}` (draft-23), `loc` (draft-05) and `msf` (draft-02) with 100k fuzz cases. CI runs seven `imquic` cases per transport (Raw QUIC and WebTransport), both individually and continuously, and verifies object contents on direct publication, on-demand pulls and recovery against our pinned [`websprit/imquic`](https://github.com/websprit/imquic/tree/lunacast-interop) fork of `meetecho/imquic` `134ccba` (which adds only GLib event-loop and shutdown lifecycle synchronization; protocol codecs, deadlines and TAP assertions are unchanged). On both Linux x86-64 and ARM64, CI runs two 26-stage release rounds under batch scheduling and two full 26-stage rounds under default Linux scheduling. Any failed round blocks release, including a crash or GLib critical error after a complete TAP report. See the [reproduction guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) and [recorded rounds](https://github.com/websprit/LunaCast/releases/download/0.2.7/lunacast-0.2.7-imquic.zip).
+- [x] **Phase 3 — Sans-I/O MOQT core** implements `moqt/{wire,session}` (draft-23), `loc` (draft-05) and `msf` (draft-02) with 100k fuzz cases. CI runs seven `imquic` cases per transport (Raw QUIC and WebTransport), both individually and continuously, and verifies object contents on direct publication, on-demand pulls and recovery against our pinned [`websprit/imquic`](https://github.com/websprit/imquic/tree/lunacast-interop) fork of `meetecho/imquic` `134ccba` (which adds only GLib event-loop and shutdown lifecycle synchronization; protocol codecs, deadlines and TAP assertions are unchanged). On both Linux x86-64 and ARM64, CI runs two 26-stage release rounds under batch scheduling and two full 26-stage rounds under default Linux scheduling. Any failed round blocks release, including a crash or GLib critical error after a complete TAP report. See the [reproduction guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) and [recorded rounds](https://github.com/websprit/LunaCast/releases/download/0.2.8/lunacast-0.2.8-imquic.zip).
 - [x] **Phase 4 — MoQ Relay Engine**: Implemented zero-copy `RelayEngine`, a per-worker 64 MiB default LRU `TrackCache` / `FETCH`, and two-level `PeerPacer` shedding (`bench/phase4_relay_bench`).
 - [x] **Phase 5 — Multi-Process Cluster & Cascading**: Implemented `cluster` (`etcd`/`redis`/`gossip`/`standalone`), L2 32B Loopback TCP + L3 Raw QUIC mTLS cascade, `SIGKILL` survival, and `GOAWAY` drain (`bench/lunacast_bench`, `bpf/`).
 - [x] **Phase 6 — SFU Layer, Browser Wasm-GC SDK & Deploy Manifests**: Implemented `sfu/`, `wasm_sdk/` (`web/lunacast_wasm.wasm`), `web/` WebTransport + WS `QMUX-v1` + WebCodecs stage, HS256/EdDSA/JWK JWT auth, Room Admin APIs + SSRF-safe HMAC Webhooks, and K8s/systemd manifests.

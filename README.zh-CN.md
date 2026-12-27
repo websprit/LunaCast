@@ -1,12 +1,17 @@
 # LunaCast
 
+[![CI](https://github.com/websprit/LunaCast/actions/workflows/ci.yml/badge.svg)](https://github.com/websprit/LunaCast/actions/workflows/ci.yml)
+[![Mooncakes](https://img.shields.io/badge/mooncakes.io-websprit%2Flunacast-0ea5e9)](https://mooncakes.io/docs/websprit/lunacast)
+[![Live Playground](https://img.shields.io/badge/Wasm--GC-Live_Playground-22c55e)](https://websprit.github.io/LunaCast/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/websprit/LunaCast/blob/main/LICENSE)
+
 [English](./README.md) | 简体中文
 
 **LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **LunaCast `v0.2.7`** · [最新发布版本及下载](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast `v0.2.8`** · [在线 Wasm-GC 交互沙盒](https://websprit.github.io/LunaCast/) · [最新发布版本及下载](https://github.com/websprit/LunaCast/releases/latest)
 >
-> 作为库使用时可安装 [Mooncakes 模块](https://mooncakes.io/docs/websprit/lunacast)。Linux x86-64 和 macOS arm64 的发布压缩包在 `bin/` 提供默认工具，在 `pure/` 提供纯 MoonBit 版服务端和 CLI，在 `web/` 提供浏览器文件。 预编译的 Apple 芯片版本要求 macOS 26.0 或更高版本。其他系统可参考[源码构建说明](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)，需具备本机 C 工具链。下载后可用 `shasum -a 256 -c SHA256SUMS.txt` 核对同一目录中的全部附件。
+> 可直接在浏览器体验免后端[在线 Wasm-GC 交互沙盒](https://websprit.github.io/LunaCast/)，或作为库安装 [Mooncakes 模块](https://mooncakes.io/docs/websprit/lunacast)。Linux x86-64 和 macOS arm64 的发布压缩包在 `bin/` 提供默认工具，在 `pure/` 提供纯 MoonBit 版服务端和 CLI，在 `web/` 提供浏览器文件。预编译的 Apple 芯片版本要求 macOS 15.0 或更高版本。其他系统可参考[源码构建说明](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)，需具备本机 C 工具链。下载后可用 `shasum -a 256 -c SHA256SUMS.txt` 核对同一目录中的全部附件。
 
 ---
 
@@ -193,7 +198,7 @@ SERVER_PID=$!
 
 ## 架构总览
 
-完整 `v0.2.7` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
+完整 `v0.2.8` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
 
 ![LunaCast v0.2 全景架构图](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
@@ -244,7 +249,7 @@ SERVER_PID=$!
 | `moqt/{wire,session}/`、`loc/`、`msf/`、`sframe/` | MOQT `draft-23` 编解码、会话与 §8.8 Token Alias 状态机、LOC `0x0B` 元数据、MSF `draft-02` 目录与 GZIP、IETF `RFC 9605`/`10079` SFrame E2EE | Native、Wasm-GC |
 | `relay/` | 零拷贝 `RelayEngine`、TTL + $O(1)$ LRU `TrackCache`、两级 `PeerPacer`、原子 `altGroup` 跨轨重绑定 | Native、Wasm-GC |
 | `sfu/` | `ActiveSpeakerObserver`、`DynacastController`、横向水注 `PeerBandwidthAllocator`、`SimulcastSwitcher`、`RoomManager` | Native、Wasm-GC |
-| `wasm_sdk/` 与 `web/` | 标量 ABI `foreign_library` SDK（`LunaClient`、`EventTimeline`、`SubgroupAborted`、500 ppm `SlewClock`）及零打包 `meeting.html` / `watch.html`（H.264/H.265 + AAC-LC/Opus） | Wasm-GC / Browser |
+| `wasm_sdk/` 与 `web/` | 标量 ABI `foreign_library` SDK（`LunaClient`、`EventTimeline`、`SubgroupAborted`、500 ppm `SlewClock`）及零打包 `playground.html` / `meeting.html` / `watch.html`（H.264/H.265 + AAC-LC/Opus） | Wasm-GC / Browser |
 | `driver/`、`cluster/`、`cascade/`、`server/` | UDP QUIC/mTLS 驱动、`etcd`/`redis`/`gossip`/`standalone` 目录、L1/L2/L3 与三级树状级联、JWT 鉴权（`e2ee-ctrl` 管理员红线）、WS `QMUX-v1`、房间 API/Webhook 与 `agent.dispatch` | Native |
 | `client/`、`archive/`、`rtmp/`、`ffi/`、`sdk/` | Layer-2 Native QUIC 客户端、`.moqa`/CMAF/S3 SigV4 归档、纯 MoonBit RTMP/FLV 解复用、纯同步 C ABI（`liblunacast_core`）、Python `asyncio` 与 `@lunacast/client` TS SDK | Native / 多语言 |
 | `cmd/{lunacast,lunacast-cli,lunacast-recorder,lunacast-rtmp-ingest}/` | 闭包严格隔离的四路生产二进制：核心服务（`lunacast`）、管道与 Sidecar CLI（`lunacast-cli`）、合规录制/DVR 回放（`lunacast-recorder`）、零转码 RTMP/RTMPS 推流网关（`lunacast-rtmp-ingest`） | Native |
@@ -257,7 +262,7 @@ SERVER_PID=$!
 - [x] **Phase 0 — 项目初始化**：仓库搭建、四层包边界定义与中英文架构蓝图。
 - [x] **Phase 1 — 传输层基准**通过 `bench/phase1_probe` 测量包保护和 `moonquic` + `moontls` 协议栈。
 - [x] **Phase 2 — WebTransport over HTTP/3** 包含 `webtransport_h3`、`driver`、`cid`、`bench/wt_echo`、UDP 基准与无头 Chrome 测试。
-- [x] **Phase 3 — Sans-I/O MOQT 协议核**　实现 `moqt/{wire,session}`（draft-23）、`loc`（draft-05）和 `msf`（draft-02），覆盖 10 万组变异测试。CI 使用固定版本的 [`websprit/imquic`](https://github.com/websprit/imquic/tree/lunacast-interop)（基于 `meetecho/imquic` `134ccba` 仅合入 GLib 事件循环与关闭生命周期同步修复，协议编解码、时限与 TAP 断言完全不变），在 Raw QUIC 和 WebTransport 上分别执行 7 项控制用例的逐例与连续测试，并在直接发布、按需拉流与故障恢复中核对对象内容。Linux x86-64 和 ARM64 各执行两轮 26 阶段批处理调度验证，以及两轮完整的 26 阶段系统默认调度验证。任一轮失败都会阻止发布，包括 TAP 全部通过后的崩溃或 GLib 严重错误。详见[复现方法](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)和[实测记录](https://github.com/websprit/LunaCast/releases/download/0.2.7/lunacast-0.2.7-imquic.zip)。
+- [x] **Phase 3 — Sans-I/O MOQT 协议核**　实现 `moqt/{wire,session}`（draft-23）、`loc`（draft-05）和 `msf`（draft-02），覆盖 10 万组变异测试。CI 使用固定版本的 [`websprit/imquic`](https://github.com/websprit/imquic/tree/lunacast-interop)（基于 `meetecho/imquic` `134ccba` 仅合入 GLib 事件循环与关闭生命周期同步修复，协议编解码、时限与 TAP 断言完全不变），在 Raw QUIC 和 WebTransport 上分别执行 7 项控制用例的逐例与连续测试，并在直接发布、按需拉流与故障恢复中核对对象内容。Linux x86-64 和 ARM64 各执行两轮 26 阶段批处理调度验证，以及两轮完整的 26 阶段系统默认调度验证。任一轮失败都会阻止发布，包括 TAP 全部通过后的崩溃或 GLib 严重错误。详见[复现方法](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)和[实测记录](https://github.com/websprit/LunaCast/releases/download/0.2.8/lunacast-0.2.8-imquic.zip)。
 - [x] **Phase 4 — MoQ Relay 转发引擎**：实现零拷贝 `RelayEngine`、每个 Worker 默认 64 MiB 的 LRU `TrackCache` / `FETCH` 与两级 `PeerPacer` 拥塞裁剪（`bench/phase4_relay_bench`）。
 - [x] **Phase 5 — 多进程集群与跨机级联**：实现 `cluster`（`etcd`/`redis`/`gossip`/`standalone`）、L2 32B 回环 + L3 Raw QUIC mTLS 级联、中途 `SIGKILL` 自愈与 `GOAWAY` 排空（`bench/lunacast_bench`、`bpf/`）。
 - [x] **Phase 6 — SFU 会议层、浏览器 Wasm-GC SDK 与部署清单**：实现 `sfu/`、`wasm_sdk/`（`web/lunacast_wasm.wasm`）、`web/` WebTransport + WS `QMUX-v1` + WebCodecs 舞台、HS256/EdDSA/JWK JWT 鉴权、房间管理 API + 防 SSRF 签名 Webhook 及 K8s/systemd 清单。

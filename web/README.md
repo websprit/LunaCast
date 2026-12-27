@@ -8,6 +8,7 @@ Zero-bundler browser client directly powered by the compiled MoonBit Wasm-GC SDK
 
 ## Pages
 
+- [`playground.html`](./playground.html) + [`playground.js`](./playground.js) + [`playground_loopback.js`](./playground_loopback.js): Zero-server interactive Wasm-GC sandbox wiring two real `WasmLunaClient` instances (Publisher & Subscriber) over an in-browser MOQT `draft-23` loopback relay with live LOC-05 framing, MSF `draft-02` catalog decoding, RFC 9605 SFrame E2EE (epoch ratchet, tamper & replay rejection), `EventTimeline`, and AI Barge-In `RESET_STREAM` (`SubgroupAborted`). Deployed live via GitHub Pages at `https://websprit.github.io/LunaCast/`.
 - [`meeting.html`](./meeting.html) uses the same-origin issuer and [`meeting_security.js`](./meeting_security.js). In production, personal invitations bind the room and UID. Protected meetings require the independent media key before capture. The development controls are disabled.
 - [`watch.html`](./watch.html): Standalone live broadcast player for OBS RTMP/RTMPS -> MOQT streams (`cmd/lunacast-rtmp-ingest`), dynamically configuring `VideoDecoder` (H.264/H.265) and `AudioDecoder` (`mp4a.40.2` AAC-LC with `audioConfig` or `opus`) from MSF Catalog over WebTransport or WS `QMUX-v1`.
 - [`index.html`](./index.html) + [`app.js`](./app.js): Low-level Simulcast & bandwidth-cap diagnostic stage (`./examples/03_browser_simulcast_demo.sh`).

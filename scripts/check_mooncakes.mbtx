@@ -43,6 +43,7 @@ fn publish_file(path : String) -> Bool {
     _ =>
       path.has_suffix(".mbt") ||
       path.has_suffix(".mbti") ||
+      path.has_suffix("/README.mbt.md") ||
       path.has_suffix("/moon.pkg") ||
       (path.has_prefix("driver/") && path.has_suffix(".c"))
   }
@@ -91,6 +92,19 @@ async fn check_source_links(src : String) -> Unit {
       if url == repo + "releases/latest" ||
         url == evidence ||
         url.has_prefix(repo + "actions/runs/") {
+        continue
+      }
+      if url.has_prefix(repo + "actions/workflows/") {
+        let rest = url[(repo + "actions/workflows/").length():]
+        let wf = match rest.split_once("/") {
+          Some((name, _)) => name
+          None => rest
+        }
+        guard !wf.is_empty() &&
+          !wf.contains("..") &&
+          @fs.exists(src + "/.github/workflows/" + wf.to_owned()) else {
+          fail("Unresolved workflow link in \{name}: \{url}")
+        }
         continue
       }
       if !url.has_prefix(repo) && !url.has_prefix(raw) {
