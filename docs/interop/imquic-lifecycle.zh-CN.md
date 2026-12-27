@@ -67,3 +67,11 @@ main
 [控制程序补丁](./imquic-134ccba-endpoint-lifecycle.patch)将端点启动、解除回调与释放放在事件循环上执行。原版发布和订阅示例也曾在启动时报告 `g_source_destroy` 引用计数断言。`--compare-native-full` 在临时目录里另行构建[修补后的媒体示例](./imquic-134ccba-media-lifecycle.patch)，关闭时持有连接引用，在事件循环上启动和释放端点。原版源码和程序保持不变，两组共用同一动态库、用例、时限和断言。请核对 `versions.txt` 和 `companion.txt` 中的散列。修补版通过只能证明该配置的结果。公开记录不包含内存转储和环境变量。
 
 一次四 Worker WebTransport 测试中，订阅端在 `Bye!` 之后还输出了 `Connection closed`。该上游版本的 [`imquic_deinit`](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/src/imquic.c#L65-L71) 释放协议状态时没有等待事件循环结束。两个媒体对照程序在释放最后一个端点后，由应用主线程调用[循环停止函数](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/src/loop.c#L149-L154)，等待事件线程退出。该函数是此版本的内部接口。对照仍加载原版动态库，结束行之后出现回调会导致检查失败。
+
+## 仅修补动态库的对照
+
+[动态库补丁](./imquic-134ccba-loop-lifecycle.patch)在所属 [GLib 上下文](https://docs.gtk.org/glib/method.MainContext.invoke.html)上注册套接字并启动 QUIC。关闭时在同一上下文移除套接字，等待正在分发的回调结束，在应用释放协议状态前等待循环线程退出。通知新连接、会话就绪和命名空间已接受之前都会检查端点是否正在关闭。控制、发布和订阅程序逐字节复用原版可执行文件。
+
+[原版控制程序](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-interop-test.c#L94-L102)在调用 `imquic_shutdown_endpoint` 之前就从自己的表中移除了连接，动态库无法保护此前的操作。在 Debian ARM64 上单独运行 `subscribe-before-announce` 时，即使应用了动态库补丁，也曾在 TAP 报告成功之后于 `moq-interop-test.c:602` 崩溃。上文的控制程序补丁会先在所属线程上解除回调，再释放相关状态。定位问题时应区分这两层。
+
+运行 `moon run --deny-warn scripts/imquic_control.mbtx -- --library-pair` 可单独对修补库执行两轮完整测试。改用 `--compare-native-full` 可同时独立运行原版和修补示例。请对照 `versions.txt`、`companion.txt` 和 `library.txt` 中的程序与库散列。发布检查要求所有组的两轮均通过，已定位的调用栈也不会豁免失败。

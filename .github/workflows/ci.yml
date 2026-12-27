@@ -85,6 +85,14 @@ jobs:
         run: |
           moon test --target native -j 2
           moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+
+      - name: Test optimized Native and Wasm-GC builds
+        run: |
+          moon test --target native --release -j 2
+          moon test --target wasm-gc --release . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+
+      - name: Check browser, meeting and relay integrations
+        run: |
           node scripts/test_sframe_webcrypto.mjs
           node --test scripts/test_meeting_security.mjs
           moon build --target native --release cmd/lunacast
@@ -167,7 +175,7 @@ jobs:
             arch: aarch64
             suffix: '-arm64'
             comparison: --compare-native-full
-    timeout-minutes: 50
+    timeout-minutes: 65
     permissions:
       contents: read
     steps:
@@ -231,7 +239,7 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      - name: Compare original and corrected clients under default scheduling
+      - name: Require clean upstream and comparison runs under default scheduling
         if: ${{ !cancelled() }}
         env:
           IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
@@ -245,8 +253,9 @@ jobs:
         run: |
           {
             echo "### Default scheduling on ${{ matrix.arch }}"
-            echo 'Both builds use the same unmodified shared library. The full ARM64 comparison also covers the publisher and subscriber.'
-            echo 'A failed reference run remains failed even when the corrected clients pass.'
+            echo 'Upstream uses the original programs and library. The lifecycle patch changes only the programs.'
+            echo 'ARM64 also tests the original executables with a library that starts endpoints on the event loop.'
+            echo 'Every recorded round must pass independently.'
             echo '~~~'
             cat _build/interop-native/*/summary.txt
             echo '~~~'

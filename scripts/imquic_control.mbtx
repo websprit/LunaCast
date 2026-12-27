@@ -403,19 +403,13 @@ async fn digest(path : String) -> String {
 }
 
 ///|
-async fn linked_library(
-  binary : String,
-  examples : String,
-  strict : Bool,
-) -> String {
+async fn linked_library(binary : String, expected? : String) -> String {
   for line in read_command("ldd", [binary]).split("\n") {
     if line.trim().has_prefix("libimquic.so") &&
       line.split_once(" => ") is Some((_, dest)) &&
       dest.split_once(" (") is Some((lib, _)) {
       let real = read_command("realpath", [lib.to_owned()])
-      if strict &&
-        real !=
-        read_command("realpath", [examples + "/../src/.libs/libimquic.so"]) {
+      if expected is Some(path) && real != read_command("realpath", [path]) {
         fail("Unexpected imquic library for " + binary)
       }
       return real
@@ -514,7 +508,12 @@ async fn provenance(
     }
     info.push("sha256." + name + "=" + digest(binary))
     if linux {
-      let real = linked_library(binary, examples, strict)
+      let expected = if strict {
+        Some(examples + "/../src/.libs/libimquic.so")
+      } else {
+        None
+      }
+      let real = linked_library(binary, expected?)
       info.push("sha256." + name + ".libimquic=" + digest(real))
     }
   }
@@ -985,7 +984,10 @@ async fn comparison_clients(
       }
     }
     @shell.Cmd("cc", args).run()
-    let lib = linked_library(exe, examples, true)
+    let lib = linked_library(
+      exe,
+      expected=examples + "/../src/.libs/libimquic.so",
+    )
     info.push("sha256." + name + "=" + digest(exe))
     info.push("sha256." + name + ".libimquic=" + digest(lib))
   }
@@ -1178,12 +1180,103 @@ async fn audit_native_stage(
 }
 
 ///|
+/// Build a private copy of the configured shared library. Keep the original
+/// executables, compile flags, version object and picoquic/picotls inputs.
+async fn build_loop_library(examples : String, work : String) -> String {
+  let dir = work + "/library"
+  @fs.mkdir(dir)
+  let source = read_command("realpath", [examples + "/.."])
+  @shell.Cmd("cp", ["-a", source + "/src", source + "/libtool", dir]).run()
+  let change = read_command("realpath", [
+    "docs/interop/imquic-134ccba-loop-lifecycle.patch",
+  ])
+  @shell.Cmd(
+    "git",
+    ["apply", "--unidiff-zero", "--whitespace=error", change],
+    cwd=dir,
+  ).run()
+  for
+    (file, expected) in [
+      ("imquic.c", "07f5004efb24167b840a06ea6fbb72659dbb0fbc"),
+      ("internal/loop.h", "4747c39584b12fd25db8c0098948a7cd5ecabe77"),
+      ("loop.c", "a95e1f5ab961812d9e42f10d8ceb7deff7f1b312"),
+      ("moq.c", "f05b758d271596441eb29a932430d07114b840c7"),
+      ("network.c", "8394ea2736e6207bf6c70b973dc311244f74508b"),
+    ] {
+    guard read_command("git", ["hash-object", dir + "/src/" + file]) == expected else {
+      fail("Unexpected loop library source " + file)
+    }
+  }
+  // Do not regenerate configure outputs or a new build timestamp. Force
+  // all modified translation units even on low-resolution filesystems.
+  @shell.Cmd("make", [
+    "-C",
+    dir + "/src",
+    "-j2",
+    "-o",
+    "Makefile",
+    "-o",
+    "version.c",
+    "-W",
+    "imquic.c",
+    "-W",
+    "loop.c",
+    "-W",
+    "moq.c",
+    "-W",
+    "network.c",
+    "libimquic.la",
+  ]).run()
+  dir + "/src/.libs"
+}
+
+///|
+fn library_inputs_match(
+  original : Array[String],
+  name : String,
+  binary : String,
+  library : String,
+) -> Bool {
+  let key = "sha256." + name
+  original.contains(key + "=" + binary) &&
+  original.any(field => field.has_prefix(key + ".libimquic=")) &&
+  !original.contains(key + ".libimquic=" + library)
+}
+
+///|
+/// Check the loader selection before and after the library-only comparison.
+/// A recompiled client or a fall-through to the stock library invalidates it.
+async fn library_manifest(
+  original : Array[String],
+  prefix : String,
+  dir : String,
+) -> String {
+  let lib = read_command("realpath", [dir + "/libimquic.so"])
+  let hash = digest(lib)
+  let info = [
+    "runner=loop-library",
+    "sha256.patch=" + digest("docs/interop/imquic-134ccba-loop-lifecycle.patch"),
+  ]
+  for name in ["interop-test", "pub", "sub"] {
+    let exe = prefix + name
+    let binary = digest(exe)
+    ignore(linked_library(exe, expected=lib))
+    guard library_inputs_match(original, name, binary, hash) else {
+      fail("Unexpected library-only comparison for " + name)
+    }
+    info.push("sha256." + name + "=" + binary)
+    info.push("sha256." + name + ".libimquic=" + hash)
+  }
+  info.join("\n") + "\n"
+}
+
+///|
 async fn compare_native(
   examples : String,
   original : String,
   meta : Array[String],
   full : Bool,
-  fixed_only : Bool,
+  mode : String,
 ) -> Unit {
   let root = "_build/interop-native/\{@env.now()}"
   guard !@fs.exists(root) else { fail("Existing evidence " + root) }
@@ -1191,7 +1284,18 @@ async fn compare_native(
   @fs.write_file(root + "/versions.txt", meta.join("\n") + "\n")
   let work = @fs.tmpdir(prefix="lunacast-imquic-")
   defer @fs.rmdir(work, recursive=true)
-  let companion = comparison_clients(examples, work, root, full)
+  let variants : Array[(String, String)] = []
+  if mode.has_prefix("--compare-native") {
+    variants.push(("upstream", original))
+  }
+  if mode != "--library-pair" {
+    variants.push(
+      ("lifecycle-patch", comparison_clients(examples, work, root, full)),
+    )
+  }
+  if full && mode != "--lifecycle-pair" {
+    variants.push(("loop-library", original))
+  }
   let stages = if full {
     release_stages
   } else {
@@ -1199,12 +1303,17 @@ async fn compare_native(
   }
   let mut valid = true
   let summary : Array[String] = []
-  let variants = if fixed_only {
-    [("lifecycle-patch", companion)]
-  } else {
-    [("upstream", original), ("lifecycle-patch", companion)]
-  }
+  let stock_path = @env.get_env_var("LD_LIBRARY_PATH").unwrap_or("")
   for (name, prefix) in variants {
+    defer @env.set_env_var("LD_LIBRARY_PATH", stock_path)
+    let lib = if name == "loop-library" {
+      let dir = build_loop_library(examples, work)
+      @env.set_env_var("LD_LIBRARY_PATH", dir + ":" + stock_path)
+      @fs.write_file(root + "/library.txt", library_manifest(meta, prefix, dir))
+      Some(dir)
+    } else {
+      None
+    }
     for round in 1..<=2 {
       let base = root + "/\{name}/round-\{round}"
       // Never mix executables between the original and comparison rounds.
@@ -1239,9 +1348,11 @@ async fn compare_native(
         assertions += tap_ok
         checks += plan
       }
-      if !inspected ||
-        ok != (successes == stages.length()) ||
-        (name != "upstream" && !ok) {
+      if !ok ||
+        !inspected ||
+        successes != stages.length() ||
+        clean != total ||
+        assertions != checks {
         valid = false
       }
       let result = "runner=\{name} round=\{round} passed=\{ok} stages=\{successes}/\{stages.length()} processes=\{clean}/\{total} tap=\{assertions}/\{checks} reviewed=\{inspected}"
@@ -1250,27 +1361,29 @@ async fn compare_native(
       println(result)
       if !ok && name == "upstream" && inspected {
         println(
-          "::warning::Stock imquic failed under the default scheduler. Endpoint diagnostic in \{base}.",
+          "::error::Stock imquic failed under the default scheduler. Endpoint diagnostic in \{base}.",
         )
       }
     }
+    if lib is Some(dir) &&
+      library_manifest(meta, prefix, dir) !=
+      @fs.read_file(root + "/library.txt").text() {
+      fail("The comparison library changed during the run")
+    }
   }
   guard valid else { fail("Inspect " + root) }
-  println(
-    (if fixed_only {
-      "IMQUIC_LIFECYCLE_OK "
-    } else {
-      "IMQUIC_COMPARISON_RECORDED "
-    }) +
-    root,
-  )
+  let label = match mode {
+    "--lifecycle-pair" => "IMQUIC_LIFECYCLE_OK "
+    "--library-pair" => "IMQUIC_LIBRARY_OK "
+    _ => "IMQUIC_COMPARISON_RECORDED "
+  }
+  println(label + root)
 }
 
 ///|
 async fn record(mode : String) -> Unit {
   @env.unset_env_var("LUNACAST_INTEROP_DRAIN")
   let strict = mode != "--record"
-  let fixed_only = mode == "--lifecycle-pair"
   guard @env.get_env_var("IMQUIC_EXAMPLES_DIR") is Some(examples) &&
     examples.has_prefix("/") else {
     fail(
@@ -1285,14 +1398,10 @@ async fn record(mode : String) -> Unit {
   ]).run()
   let prefix = clients(examples)
   let (runner, meta) = provenance(examples, prefix, strict)
-  if mode.has_prefix("--compare-native") || fixed_only {
-    compare_native(
-      examples,
-      prefix,
-      meta,
-      mode != "--compare-native",
-      fixed_only,
-    )
+  if mode.has_prefix("--compare-native") ||
+    mode == "--lifecycle-pair" ||
+    mode == "--library-pair" {
+    compare_native(examples, prefix, meta, mode != "--compare-native", mode)
     guard provenance(examples, prefix, strict) == (runner, meta) else {
       fail("Original inputs changed during comparison")
     }
@@ -1330,7 +1439,8 @@ async fn main {
       | "--record-pair"
       | "--compare-native"
       | "--compare-native-full"
-      | "--lifecycle-pair",
+      | "--lifecycle-pair"
+      | "--library-pair",
     ] {
     record(args[1])
     return
@@ -1393,6 +1503,14 @@ async fn main {
       if valid_tap(bad, one) {
         fail("malformed TAP accepted")
       }
+    }
+    let stock = ["sha256.pub=client", "sha256.pub.libimquic=stock"]
+    guard library_inputs_match(stock, "pub", "client", "patched") &&
+      !library_inputs_match(stock, "pub", "other", "patched") &&
+      !library_inputs_match(stock, "pub", "client", "stock") &&
+      !library_inputs_match(stock, "sub", "client", "patched") &&
+      !library_inputs_match(["sha256.pub=client"], "pub", "client", "patched") else {
+      fail("A library comparison must change the library alone")
     }
     let publisher = "ddaf08ef83fcf1aa3b6c1fc1d53d32c177786a4b"
     guard comparison_source("pub", publisher) &&

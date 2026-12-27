@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag matching moon.mod (e.g. 0.2.6)'
+        description: 'Release tag matching moon.mod (e.g. 0.2.7)'
         required: true
         type: string
       prerelease:
@@ -162,6 +162,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          set -euo pipefail
           test "$GITHUB_REF" = refs/heads/main
           grep -Fxq "version = \"$TAG\"" moon.mod
           run_id="$(gh run list --workflow ci.yml --event push --branch main --commit "$GITHUB_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
@@ -280,19 +281,36 @@ jobs:
             grep -Fxq 'native.scheduling.priority: 0' "$root/versions.txt"
             grep -Fxq 'native.scheduling.policy: SCHED_OTHER' "$root/versions.txt"
             clients=(interop-test)
+            runners=(upstream lifecycle-patch)
+            manifests=("$root/versions.txt" "$root/companion.txt")
+            stages=(continuous fresh-raw fresh-wt)
             grep -Fxq 'runner_blob=e2af88b985e3d0e7542570b565f0907426fab3f5' "$root/versions.txt"
             grep -Fxq 'runner_blob=f9d44d6ef9408fb1d9767cd0deb6622ee0c74464' "$root/companion.txt"
             if [[ "$comparison" == arm64-native ]]; then
               clients+=(pub sub)
+              runners+=(loop-library)
+              manifests+=("$root/library.txt")
+              stages+=(isolated "${media[@]}")
+              grep -Fxq 'runner=loop-library' "$root/library.txt"
+              patch_hash=$(sha256sum "$GITHUB_WORKSPACE/docs/interop/imquic-134ccba-loop-lifecycle.patch" | cut -d' ' -f1)
+              grep -Fxq "sha256.patch=$patch_hash" "$root/library.txt"
+              test "$(grep -F '.libimquic=' "$root/library.txt" | cut -d= -f2 | sort -u | wc -l)" -eq 1
               grep -Fxq 'header_blob=8bbe16a14a2179658023a9697549252f5aae52b2' "$root/companion.txt"
               grep -Fxq 'pub_blob=ddaf08ef83fcf1aa3b6c1fc1d53d32c177786a4b' "$root/companion.txt"
               grep -Fxq 'sub_blob=d5279a7d26896eb67a45bc3f7a83fd5caf0d351c' "$root/companion.txt"
             fi
             for client in "${clients[@]}"; do
-              for manifest in "$root/versions.txt" "$root/companion.txt"; do
+              for manifest in "${manifests[@]}"; do
                 grep -Eq "^sha256[.]$client=[0-9a-f]{64}$" "$manifest"
                 grep -Eq "^sha256[.]$client[.]libimquic=[0-9a-f]{64}$" "$manifest"
               done
+              if [[ "$comparison" == arm64-native ]]; then
+                cmp <(grep -F "sha256.$client=" "$root/versions.txt") <(grep -F "sha256.$client=" "$root/library.txt")
+                if cmp -s <(grep -F "sha256.$client.libimquic=" "$root/versions.txt") <(grep -F "sha256.$client.libimquic=" "$root/library.txt"); then
+                  echo "Missing library change for $client" >&2
+                  exit 1
+                fi
+              fi
               cmp <(grep -F "sha256.$client.libimquic=" "$root/versions.txt") <(grep -F "sha256.$client.libimquic=" "$root/companion.txt")
               if cmp -s <(grep -F "sha256.$client=" "$root/versions.txt") <(grep -F "sha256.$client=" "$root/companion.txt"); then
                 echo "Missing comparison build for $client" >&2
@@ -306,11 +324,29 @@ jobs:
             else
               grep -Eq '^platform=Linux .* x86_64$' "$root/versions.txt"
             fi
+            test "$(wc -l < "$root/summary.txt")" -eq "$((2 * ${#runners[@]}))"
             for n in 1 2; do
-              grep -Eq "^runner=upstream round=$n passed=(true|false) .* reviewed=true$" "$root/summary.txt"
-              grep -Fxq "runner=lifecycle-patch round=$n passed=true $totals reviewed=true" "$root/summary.txt"
-              for runner in upstream lifecycle-patch; do
-                grep -Fxq native "$root/$runner/round-$n/scheduling.txt"
+              for runner in "${runners[@]}"; do
+                grep -Fxq "runner=$runner round=$n passed=true $totals reviewed=true" "$root/summary.txt"
+                dir="$root/$runner/round-$n"
+                grep -Fxq native "$dir/scheduling.txt"
+                for stage in "${stages[@]}"; do
+                  grep -Fxq "$stage passed=true" "$dir/$stage.status"
+                  grep -Fq '"status":"healthy"' "$dir/$stage/health-after"
+                done
+                for transport in raw wt; do
+                  for stage in continuous "fresh-$transport"; do
+                    base="$dir/$stage/$transport-continuous"
+                    grep -Eq "/$transport-continuous exit=0 tap_ok=true verdict=0$" "$base.status"
+                    test -f "$base.stderr"
+                    test "$(grep -c '^ok ' "$base.tap")" -eq 7
+                    grep -Fxq '1..7' "$base.tap"
+                    if grep -Eq 'GLib-(CRITICAL|ERROR)|^[[:space:]]*not ok |^Bail out!' "$base.tap" "$base.stderr"; then
+                      echo "Invalid diagnostics in $base" >&2
+                      exit 1
+                    fi
+                  done
+                done
                 if [[ "$comparison" == arm64-native ]]; then
                   for stage in recovery multi-recovery; do
                     verify_retirement "$root/$runner/round-$n/$stage"

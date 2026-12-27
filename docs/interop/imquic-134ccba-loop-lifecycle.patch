@@ -1,0 +1,113 @@
+Optional library change for imquic at 134ccba28182456d3a2ee999b3b73733da76f2cb.
+https://github.com/meetecho/imquic/tree/134ccba28182456d3a2ee999b3b73733da76f2cb/src
+
+Synchronize socket attachment and detachment with the owning GLib context.
+Skip new session and namespace callbacks once shutdown begins. Join the
+event loop before the application thread frees protocol state. The examples,
+protocol messages, deadlines and TAP assertions remain unchanged. Apply with
+git apply --unidiff-zero in a temporary copy of the configured build.
+
+MIT License
+
+Copyright (c) 2024-2026 Meetecho
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+diff --git a/src/imquic.c b/src/imquic.c
+index 41c77f19506a264758df38c8c7b4198496bb3a92..07f5004efb24167b840a06ea6fbb72659dbb0fbc 100644
+--- a/src/imquic.c
++++ b/src/imquic.c
+@@ -66 +66,4 @@ void imquic_deinit(void) {
+-	g_atomic_int_set(&initialized, IMQUIC_UNINITIALIZED);
++	if(!g_atomic_int_compare_and_exchange(&initialized, IMQUIC_INITIALIZED, IMQUIC_UNINITIALIZED))
++		return;
++	/* The application thread must join the loop before dismantling protocol state. */
++	imquic_loop_deinit();
+@@ -423,3 +426 @@ void imquic_start_endpoint(imquic_endpoint *endpoint) {
+-		imquic_loop_poll_endpoint(endpoint);
+-		/* Start the QUIC stack */
+-		imquic_network_endpoint_start(endpoint);
++		imquic_loop_update_endpoint(endpoint, TRUE);
+diff --git a/src/internal/loop.h b/src/internal/loop.h
+index e9e6721111dffe9ab54bd43ba730eaaeb95512b4..4747c39584b12fd25db8c0098948a7cd5ecabe77 100644
+--- a/src/internal/loop.h
++++ b/src/internal/loop.h
+@@ -41,0 +42,2 @@ typedef struct imquic_source {
++/*! \brief Start or detach an endpoint on its owning context. */
++void imquic_loop_update_endpoint(void *e, gboolean start);
+diff --git a/src/loop.c b/src/loop.c
+index 2b42c1076790e4836bcdc53843637e81088540d1..a95e1f5ab961812d9e42f10d8ceb7deff7f1b312 100644
+--- a/src/loop.c
++++ b/src/loop.c
+@@ -156,0 +157,28 @@ void imquic_loop_deinit(void) {
++typedef struct imquic_endpoint_update {
++	imquic_network_endpoint *endpoint;
++	gboolean start;
++	GAsyncQueue *done;
++} imquic_endpoint_update;
++
++static gboolean imquic_loop_update_cb(gpointer data) {
++	imquic_endpoint_update *req = data;
++	if(req->start) {
++		imquic_loop_poll_endpoint(req->endpoint);
++		imquic_network_endpoint_start(req->endpoint);
++	} else {
++		/* Finish any receive callback before the caller releases its client. */
++		g_source_destroy((GSource *)req->endpoint->source);
++	}
++	g_async_queue_push(req->done, req->endpoint);
++	return G_SOURCE_REMOVE;
++}
++
++void imquic_loop_update_endpoint(void *e, gboolean start) {
++	/* An immediate wakeup must not run before next_step stores its timer.
++	 * invoke() runs inline when a callback starts the second endpoint. */
++	imquic_endpoint_update req = { e, start, g_async_queue_new() };
++	g_main_context_invoke(ctx, imquic_loop_update_cb, &req);
++	g_async_queue_pop(req.done);
++	g_async_queue_unref(req.done);
++}
++
+diff --git a/src/moq.c b/src/moq.c
+index 3fe8e7a2c917932145a578535dd76a92ea56188e..f05b758d271596441eb29a932430d07114b840c7 100644
+--- a/src/moq.c
++++ b/src/moq.c
+@@ -200,0 +201,6 @@ static void imquic_moq_handle_pending_streams(imquic_connection *conn) {
++/* Do not begin a new application handshake or confirm a namespace after
++ * shutdown has started. The connection-gone notification still runs. */
++static gboolean imquic_moq_endpoint_active(imquic_connection *conn) {
++	return conn->socket && !g_atomic_int_get(&conn->socket->shutting);
++}
++
+@@ -248 +254 @@ void imquic_moq_new_connection(imquic_connection *conn, void *user_data) {
+-	if(conn->socket && conn->socket->callbacks.moq.new_connection)
++	if(imquic_moq_endpoint_active(conn) && conn->socket->callbacks.moq.new_connection)
+@@ -2586 +2592 @@ size_t imquic_moq_parse_setup(imquic_moq_context *moq, uint8_t *bytes, size_t bl
+-		if(moq->conn->socket && moq->conn->socket->callbacks.moq.moq_ready)
++		if(imquic_moq_endpoint_active(moq->conn) && moq->conn->socket->callbacks.moq.moq_ready)
+@@ -2680 +2686 @@ size_t imquic_moq_parse_request_ok(imquic_moq_context *moq, imquic_moq_stream *m
+-			if(moq->conn->socket && moq->conn->socket->callbacks.moq.publish_namespace_accepted)
++			if(imquic_moq_endpoint_active(moq->conn) && moq->conn->socket->callbacks.moq.publish_namespace_accepted)
+diff --git a/src/network.c b/src/network.c
+index 44dfa71059a2b9bfab56aa0825597f4e29e21868..8394ea2736e6207bf6c70b973dc311244f74508b 100644
+--- a/src/network.c
++++ b/src/network.c
+@@ -190 +190 @@ void imquic_network_endpoint_shutdown(imquic_network_endpoint *ne) {
+-	g_source_destroy((GSource *)ne->source);
++	imquic_loop_update_endpoint(ne, FALSE);
