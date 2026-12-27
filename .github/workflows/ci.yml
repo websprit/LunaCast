@@ -213,8 +213,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          repository: meetecho/imquic
-          ref: 134ccba28182456d3a2ee999b3b73733da76f2cb
+          repository: websprit/imquic
+          ref: 464ff893f0e603609ea4bb50bf1b6670ee558e55
           path: _build/lab/imquic
           persist-credentials: false
       - uses: actions/checkout@v5
@@ -312,75 +312,20 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  imquic-native-x86_64:
-    name: imquic native (x86_64)
+  imquic-native:
+    name: imquic native (${{ matrix.arch }})
     needs: imquic-build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: imquic-lab-x86_64-${{ github.sha }}
-          path: _build
-      - name: Unpack compiled imquic lab
-        run: |
-          tar --no-same-owner -xzf _build/imquic-lab.tar.gz -C _build
-          rm -f _build/imquic-lab.tar.gz
-      - name: Install runtime tools and MoonBit
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential libtool libtool-bin pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux patch gdb
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
-      - name: Require clean upstream and comparison runs under default scheduling
-        env:
-          IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
-          IMQUIC_NATIVE_BACKTRACE: '1'
-        run: |
-          test "$(uname -m)" = "x86_64"
-          ulimit -Sc 0
-          moon update
-          moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native
-      - name: Report original and corrected results independently
-        if: always()
-        run: |
-          {
-            echo "### Default scheduling on x86_64"
-            echo 'Upstream uses the original programs and library. The lifecycle patch changes only the programs.'
-            echo 'Every recorded round must pass independently.'
-            echo '~~~'
-            cat _build/interop-native/*/summary.txt
-            echo '~~~'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Preserve default scheduling results separately
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: imquic-native-${{ github.sha }}
-          path: _build/interop-native/
-          retention-days: 14
-          if-no-files-found: error
-
-  imquic-native-arm64:
-    name: imquic native (aarch64, ${{ matrix.variant }})
-    needs: imquic-build
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - variant: upstream
-            flag: --upstream-pair
-          - variant: lifecycle-patch
-            flag: --lifecycle-pair
-          - variant: loop-library
-            flag: --library-pair
+          - os: ubuntu-24.04
+            arch: x86_64
+            suffix: ''
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            suffix: '-arm64'
     timeout-minutes: 25
     permissions:
       contents: read
@@ -391,7 +336,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: imquic-lab-aarch64-${{ github.sha }}
+          name: imquic-lab-${{ matrix.arch }}-${{ github.sha }}
           path: _build
       - name: Unpack compiled imquic lab
         run: |
@@ -400,24 +345,24 @@ jobs:
       - name: Install runtime tools and MoonBit
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential libtool libtool-bin pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux patch gdb
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux gdb
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
-      - name: Require clean ${{ matrix.variant }} runs under default scheduling
+      - name: Require two clean 26-stage rounds under default scheduling
         env:
           IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
           IMQUIC_NATIVE_BACKTRACE: '1'
         run: |
-          test "$(uname -m)" = "aarch64"
+          test "$(uname -m)" = "${{ matrix.arch }}"
           ulimit -Sc 0
           moon update
-          moon run --deny-warn scripts/imquic_control.mbtx -- "${{ matrix.flag }}"
-      - name: Report ${{ matrix.variant }} results
+          moon run --deny-warn scripts/imquic_control.mbtx -- --native-pair
+      - name: Report default scheduling results
         if: always()
         run: |
           {
-            echo "### Default scheduling on aarch64 (${{ matrix.variant }})"
-            echo 'Every recorded round must pass independently.'
+            echo "### Default scheduling on ${{ matrix.arch }} (websprit/imquic)"
+            echo 'Every recorded round must pass all 26 stages independently with zero GLib errors.'
             echo '~~~'
             cat _build/interop-native/*/summary.txt
             echo '~~~'
@@ -426,7 +371,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: imquic-native-arm64-${{ matrix.variant }}-${{ github.sha }}
+          name: imquic-native${{ matrix.suffix }}-${{ github.sha }}
           path: _build/interop-native/
           retention-days: 14
           if-no-files-found: error

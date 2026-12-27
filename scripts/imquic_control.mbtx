@@ -445,28 +445,53 @@ async fn provenance(
       "_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe",
     ),
   ]
+  let mut imquic_rev = ""
   for
     (name, dir, wanted) in [
-      ("imquic", examples + "/..", "134ccba28182456d3a2ee999b3b73733da76f2cb"),
+      (
+        "imquic",
+        examples + "/..",
+        [
+          "134ccba28182456d3a2ee999b3b73733da76f2cb", "464ff893f0e603609ea4bb50bf1b6670ee558e55",
+        ],
+      ),
       (
         "picoquic",
         examples + "/../picoquic",
-        "55c3553324cec2a93c5910957b9fd1bc03e49f60",
+        ["55c3553324cec2a93c5910957b9fd1bc03e49f60"],
       ),
       (
         "picotls",
         examples + "/../../picotls",
-        "e446233b4100ebcdec60901c05bfb7f4cd369c5d",
+        ["e446233b4100ebcdec60901c05bfb7f4cd369c5d"],
       ),
     ] {
     let actual = revision(dir)
+    if name == "imquic" {
+      imquic_rev = actual
+    }
     let dirty = read_command("git", [
       "-C", dir, "status", "--porcelain", "--untracked-files=no",
     ])
     info.push(name + "=" + actual)
     info.push(name + ".tracked_clean=" + dirty.is_empty().to_string())
-    if strict && (!dirty.is_empty() || actual != wanted) {
+    if strict && (!dirty.is_empty() || !wanted.contains(actual)) {
       fail("Expected clean pinned " + name)
+    }
+  }
+  let fork = imquic_rev == "464ff893f0e603609ea4bb50bf1b6670ee558e55"
+  if fork {
+    for
+      (field, file) in [
+        ("header", "moq-demo-lifecycle.h"),
+        ("pub", "moq-pub.c"),
+        ("sub", "moq-sub.c"),
+      ] {
+      let item = read_command("git", ["-C", examples, "hash-object", file])
+      guard comparison_source(field, item) else {
+        fail("Unexpected fork source for " + field)
+      }
+      info.push(field + "_blob=" + item)
     }
   }
   let linux = read_command("uname", ["-s"]) == "Linux"
@@ -495,9 +520,14 @@ async fn provenance(
       "glib=" + read_command("pkg-config", ["--modversion", "glib-2.0"]),
     )
   }
+  let expected_runner = if fork { "lifecycle-patch" } else { "upstream" }
   if strict &&
-    (!linux || runner_kind(blob) != "upstream" || !prefix.contains("/.libs/")) {
-    fail("Release evidence requires the original Linux build")
+    (
+      !linux ||
+      runner_kind(blob) != expected_runner ||
+      !prefix.contains("/.libs/")
+    ) {
+    fail("Release evidence requires the pinned Linux build")
   }
   for name in ["interop-test", "pub", "sub"] {
     let path = prefix + name
@@ -1274,6 +1304,7 @@ async fn library_manifest(
 async fn compare_native(
   examples : String,
   original : String,
+  runner : String,
   meta : Array[String],
   full : Bool,
   mode : String,
@@ -1285,16 +1316,20 @@ async fn compare_native(
   let work = @fs.tmpdir(prefix="lunacast-imquic-")
   defer @fs.rmdir(work, recursive=true)
   let variants : Array[(String, String)] = []
-  if mode.has_prefix("--compare-native") || mode == "--upstream-pair" {
-    variants.push(("upstream", original))
-  }
-  if mode != "--library-pair" && mode != "--upstream-pair" {
-    variants.push(
-      ("lifecycle-patch", comparison_clients(examples, work, root, full)),
-    )
-  }
-  if full && mode != "--lifecycle-pair" && mode != "--upstream-pair" {
-    variants.push(("loop-library", original))
+  if mode == "--native-pair" {
+    variants.push((runner, original))
+  } else {
+    if mode.has_prefix("--compare-native") || mode == "--upstream-pair" {
+      variants.push(("upstream", original))
+    }
+    if mode != "--library-pair" && mode != "--upstream-pair" {
+      variants.push(
+        ("lifecycle-patch", comparison_clients(examples, work, root, full)),
+      )
+    }
+    if full && mode != "--lifecycle-pair" && mode != "--upstream-pair" {
+      variants.push(("loop-library", original))
+    }
   }
   let stages = if full {
     release_stages
@@ -1373,6 +1408,7 @@ async fn compare_native(
   }
   guard valid else { fail("Inspect " + root) }
   let label = match mode {
+    "--native-pair" => "IMQUIC_NATIVE_OK "
     "--upstream-pair" => "IMQUIC_UPSTREAM_OK "
     "--lifecycle-pair" => "IMQUIC_LIFECYCLE_OK "
     "--library-pair" => "IMQUIC_LIBRARY_OK "
@@ -1400,10 +1436,18 @@ async fn record(mode : String) -> Unit {
   let prefix = clients(examples)
   let (runner, meta) = provenance(examples, prefix, strict)
   if mode.has_prefix("--compare-native") ||
+    mode == "--native-pair" ||
     mode == "--upstream-pair" ||
     mode == "--lifecycle-pair" ||
     mode == "--library-pair" {
-    compare_native(examples, prefix, meta, mode != "--compare-native", mode)
+    compare_native(
+      examples,
+      prefix,
+      runner,
+      meta,
+      mode != "--compare-native",
+      mode,
+    )
     guard provenance(examples, prefix, strict) == (runner, meta) else {
       fail("Original inputs changed during comparison")
     }
@@ -1441,6 +1485,7 @@ async fn main {
       | "--record-pair"
       | "--compare-native"
       | "--compare-native-full"
+      | "--native-pair"
       | "--upstream-pair"
       | "--lifecycle-pair"
       | "--library-pair",

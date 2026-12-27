@@ -170,31 +170,7 @@ jobs:
           gh run download "$run_id" --name "imquic-$GITHUB_SHA" --dir evidence
           gh run download "$run_id" --name "imquic-arm64-$GITHUB_SHA" --dir evidence/arm64-batch
           gh run download "$run_id" --name "imquic-native-$GITHUB_SHA" --dir evidence/x86_64-native
-          gh run download "$run_id" --name "imquic-native-arm64-upstream-$GITHUB_SHA" --dir evidence/arm64-native-parts/upstream
-          gh run download "$run_id" --name "imquic-native-arm64-lifecycle-patch-$GITHUB_SHA" --dir evidence/arm64-native-parts/lifecycle-patch
-          gh run download "$run_id" --name "imquic-native-arm64-loop-library-$GITHUB_SHA" --dir evidence/arm64-native-parts/loop-library
-          mkdir -p evidence/arm64-native/merged
-          up_roots=(evidence/arm64-native-parts/upstream/*)
-          lc_roots=(evidence/arm64-native-parts/lifecycle-patch/*)
-          lib_roots=(evidence/arm64-native-parts/loop-library/*)
-          test "${#up_roots[@]}" -eq 1
-          test "${#lc_roots[@]}" -eq 1
-          test "${#lib_roots[@]}" -eq 1
-          up_root="${up_roots[0]}"
-          lc_root="${lc_roots[0]}"
-          lib_root="${lib_roots[0]}"
-          for part in "$lc_root" "$lib_root"; do
-            cmp <(grep -Ev '^sha256\.lunacast(-cli)?=' "$up_root/versions.txt") \
-                <(grep -Ev '^sha256\.lunacast(-cli)?=' "$part/versions.txt")
-          done
-          cp "$up_root/versions.txt" evidence/arm64-native/merged/versions.txt
-          cp "$lc_root/companion.txt" evidence/arm64-native/merged/companion.txt
-          cp "$lib_root/library.txt" evidence/arm64-native/merged/library.txt
-          cp -a "$up_root/upstream" evidence/arm64-native/merged/upstream
-          cp -a "$lc_root/lifecycle-patch" evidence/arm64-native/merged/lifecycle-patch
-          cp -a "$lib_root/loop-library" evidence/arm64-native/merged/loop-library
-          cat "$up_root/summary.txt" "$lc_root/summary.txt" "$lib_root/summary.txt" > evidence/arm64-native/merged/summary.txt
-          rm -rf evidence/arm64-native-parts
+          gh run download "$run_id" --name "imquic-native-arm64-$GITHUB_SHA" --dir evidence/arm64-native
           cd evidence
           verify_retirement() {
             test "$#" -eq 1
@@ -226,10 +202,12 @@ jobs:
               grep -Fxq "CLUSTER_TTL workers=$n ttl_ms=5000 replay=true fresh=8/8" process.log
             done
             for round in round-1 round-2; do
-              grep -Fxq "lunacast=$GITHUB_SHA" *-upstream/"$round"/versions.txt
-              grep -Fxq 'runner=upstream' *-upstream/"$round"/versions.txt
-              grep -Eq '^control\.timerslack_ns=[1-9][0-9]*$' *-upstream/"$round"/scheduling.txt
-              outcomes=(*-upstream/"$round"/*/*.outcome)
+              grep -Fxq "lunacast=$GITHUB_SHA" *-lifecycle-patch/"$round"/versions.txt
+              grep -Fxq 'imquic=464ff893f0e603609ea4bb50bf1b6670ee558e55' *-lifecycle-patch/"$round"/versions.txt
+              grep -Fxq 'imquic.tracked_clean=true' *-lifecycle-patch/"$round"/versions.txt
+              grep -Fxq 'runner=lifecycle-patch' *-lifecycle-patch/"$round"/versions.txt
+              grep -Eq '^control\.timerslack_ns=[1-9][0-9]*$' *-lifecycle-patch/"$round"/scheduling.txt
+              outcomes=(*-lifecycle-patch/"$round"/*/*.outcome)
               test "${#outcomes[@]}" -eq 7
               for outcome in "${outcomes[@]}"; do
                 grep -Eq '^subscription=(error|ok)$' "$outcome"
@@ -238,44 +216,44 @@ jobs:
               streams=(recovery multi-recovery sg dg wt multi multi-announce multi-wt-pub multi-wt-sub)
               media=("${streams[@]}" late multi-late missing multi-missing owners multi-owners multi-local-owners stale-late multi-stale-late wrong-first multi-wrong-first additional multi-additional)
               for stage in isolated continuous fresh-raw fresh-wt "${media[@]}"; do
-                grep -Fxq "$stage passed=true" *-upstream/"$round"/"$stage.status"
-                grep -Fq '"status":"healthy"' *-upstream/"$round"/"$stage"/health-after
+                grep -Fxq "$stage passed=true" *-lifecycle-patch/"$round"/"$stage.status"
+                grep -Fq '"status":"healthy"' *-lifecycle-patch/"$round"/"$stage"/health-after
               done
               for stage in "${media[@]}"; do
                 if [[ "$stage" != *recovery ]]; then
-                  grep -Eq '^signal=SIGTERM relay=(-15|0) media=0$' *-upstream/"$round"/"$stage"/drain.status
-                  grep -Fxq -- '--imquic-legacy-goaway=true' *-upstream/"$round"/"$stage"/relay-options.txt
+                  grep -Eq '^signal=SIGTERM relay=(-15|0) media=0$' *-lifecycle-patch/"$round"/"$stage"/drain.status
+                  grep -Fxq -- '--imquic-legacy-goaway=true' *-lifecycle-patch/"$round"/"$stage"/relay-options.txt
                 fi
-                grep -Eq "^$stage .*exact=true .*passed=true$" *-upstream/"$round"/"$stage"/result.status
+                grep -Eq "^$stage .*exact=true .*passed=true$" *-lifecycle-patch/"$round"/"$stage"/result.status
               done
               for stage in "${streams[@]}"; do
-                grep -Eq '^.+ closed=true glib_ok=true passed=true$' *-upstream/"$round"/"$stage"/result.status
+                grep -Eq '^.+ closed=true glib_ok=true passed=true$' *-lifecycle-patch/"$round"/"$stage"/result.status
                 for role in pub sub; do
-                  test "$(tail -n 1 *-upstream/"$round"/"$stage"/"$role.out")" = 'Bye!'
+                  test "$(tail -n 1 *-lifecycle-patch/"$round"/"$stage"/"$role.out")" = 'Bye!'
                   if [[ "$stage" != *recovery ]]; then
-                    test "$(grep -Fc 'Got a GOAWAY:' *-upstream/"$round"/"$stage"/"$role.out")" = 1
+                    test "$(grep -Fc 'Got a GOAWAY:' *-lifecycle-patch/"$round"/"$stage"/"$role.out")" = 1
                   fi
                 done
-                if [[ "$stage" != *recovery ]] && grep -Eq 'is done, using|has been reset by the peer|No such subscription' *-upstream/"$round"/"$stage"/{pub,sub}.out; then
+                if [[ "$stage" != *recovery ]] && grep -Eq 'is done, using|has been reset by the peer|No such subscription' *-lifecycle-patch/"$round"/"$stage"/{pub,sub}.out; then
                   echo "An active media stream was terminated during $stage shutdown" >&2
                   exit 1
                 fi
               done
               for stage in missing multi-missing; do
-                grep -Fq 'SUBSCRIBE rejected with MOQT error code 16' *-upstream/"$round"/"$stage"/sub.err
-                grep -Eq '^exit=1 elapsed_ms=([7-9][0-9]{2}|[1-9][0-9]{3,}) timeout=true unopened=true$' *-upstream/"$round"/"$stage"/expiry.status
+                grep -Fq 'SUBSCRIBE rejected with MOQT error code 16' *-lifecycle-patch/"$round"/"$stage"/sub.err
+                grep -Eq '^exit=1 elapsed_ms=([7-9][0-9]{2}|[1-9][0-9]{3,}) timeout=true unopened=true$' *-lifecycle-patch/"$round"/"$stage"/expiry.status
               done
               for stage in owners multi-owners multi-local-owners; do
                 owner=6
                 if [[ "$stage" == multi-local-owners ]]; then owner=3; fi
-                grep -Fxq "owner=$owner others_requested=true" *-upstream/"$round"/"$stage"/owner.status
-                grep -Fxq "$stage publishers=6 requested=6 senders=1 sub=0 exact=true clean=true passed=true" *-upstream/"$round"/"$stage"/result.status
+                grep -Fxq "owner=$owner others_requested=true" *-lifecycle-patch/"$round"/"$stage"/owner.status
+                grep -Fxq "$stage publishers=6 requested=6 senders=1 sub=0 exact=true clean=true passed=true" *-lifecycle-patch/"$round"/"$stage"/result.status
               done
               for stage in stale-late multi-stale-late; do
-                grep -Fxq 'injected=SIGKILL exit=-9 retained=true' *-upstream/"$round"/"$stage"/prior.status
+                grep -Fxq 'injected=SIGKILL exit=-9 retained=true' *-lifecycle-patch/"$round"/"$stage"/prior.status
               done
               for stage in additional multi-additional; do
-                dir=(*-upstream/"$round"/"$stage")
+                dir=(*-lifecycle-patch/"$round"/"$stage")
                 test "${#dir[@]}" -eq 1
                 prefix=$(wc -c < "${dir[0]}/before-second.frames" | tr -d ' ')
                 total=$(wc -c < "${dir[0]}/frames.txt" | tr -d ' ')
@@ -287,10 +265,10 @@ jobs:
                 grep -Fxq "second_requests=1 prefix=true bytes=$total valid=true" "${dir[0]}/delivery.status"
               done
               for stage in wrong-first multi-wrong-first; do
-                grep -Fxq 'first_requested=true receiving=false bytes=0' *-upstream/"$round"/"$stage"/before-second.status
+                grep -Fxq 'first_requested=true receiving=false bytes=0' *-lifecycle-patch/"$round"/"$stage"/before-second.status
               done
               for stage in recovery multi-recovery; do
-                verify_retirement *-upstream/"$round"/"$stage"
+                verify_retirement *-lifecycle-patch/"$round"/"$stage"
               done
             done
             popd >/dev/null
@@ -300,82 +278,49 @@ jobs:
             test "${#roots[@]}" -eq 1
             root="${roots[0]}"
             grep -Fxq "lunacast=$GITHUB_SHA" "$root/versions.txt"
-            grep -Fxq 'runner=upstream' "$root/versions.txt"
-            grep -Fxq 'runner=lifecycle-patch' "$root/companion.txt"
+            grep -Fxq 'imquic=464ff893f0e603609ea4bb50bf1b6670ee558e55' "$root/versions.txt"
+            grep -Fxq 'imquic.tracked_clean=true' "$root/versions.txt"
+            grep -Fxq 'runner=lifecycle-patch' "$root/versions.txt"
             grep -Fxq 'native.scheduling.priority: 0' "$root/versions.txt"
             grep -Fxq 'native.scheduling.policy: SCHED_OTHER' "$root/versions.txt"
-            clients=(interop-test)
-            runners=(upstream lifecycle-patch)
-            manifests=("$root/versions.txt" "$root/companion.txt")
-            stages=(continuous fresh-raw fresh-wt)
-            grep -Fxq 'runner_blob=e2af88b985e3d0e7542570b565f0907426fab3f5' "$root/versions.txt"
-            grep -Fxq 'runner_blob=f9d44d6ef9408fb1d9767cd0deb6622ee0c74464' "$root/companion.txt"
-            if [[ "$comparison" == arm64-native ]]; then
-              clients+=(pub sub)
-              runners+=(loop-library)
-              manifests+=("$root/library.txt")
-              stages+=(isolated "${media[@]}")
-              grep -Fxq 'runner=loop-library' "$root/library.txt"
-              patch_hash=$(sha256sum "$GITHUB_WORKSPACE/docs/interop/imquic-134ccba-loop-lifecycle.patch" | cut -d' ' -f1)
-              grep -Fxq "sha256.patch=$patch_hash" "$root/library.txt"
-              test "$(grep -F '.libimquic=' "$root/library.txt" | cut -d= -f2 | sort -u | wc -l)" -eq 1
-              grep -Fxq 'header_blob=8bbe16a14a2179658023a9697549252f5aae52b2' "$root/companion.txt"
-              grep -Fxq 'pub_blob=ddaf08ef83fcf1aa3b6c1fc1d53d32c177786a4b' "$root/companion.txt"
-              grep -Fxq 'sub_blob=d5279a7d26896eb67a45bc3f7a83fd5caf0d351c' "$root/companion.txt"
-            fi
-            for client in "${clients[@]}"; do
-              for manifest in "${manifests[@]}"; do
-                grep -Eq "^sha256[.]$client=[0-9a-f]{64}$" "$manifest"
-                grep -Eq "^sha256[.]$client[.]libimquic=[0-9a-f]{64}$" "$manifest"
-              done
-              if [[ "$comparison" == arm64-native ]]; then
-                cmp <(grep -F "sha256.$client=" "$root/versions.txt") <(grep -F "sha256.$client=" "$root/library.txt")
-                if cmp -s <(grep -F "sha256.$client.libimquic=" "$root/versions.txt") <(grep -F "sha256.$client.libimquic=" "$root/library.txt"); then
-                  echo "Missing library change for $client" >&2
-                  exit 1
-                fi
-              fi
-              cmp <(grep -F "sha256.$client.libimquic=" "$root/versions.txt") <(grep -F "sha256.$client.libimquic=" "$root/companion.txt")
-              if cmp -s <(grep -F "sha256.$client=" "$root/versions.txt") <(grep -F "sha256.$client=" "$root/companion.txt"); then
-                echo "Missing comparison build for $client" >&2
-                exit 1
-              fi
+            grep -Fxq 'runner_blob=f9d44d6ef9408fb1d9767cd0deb6622ee0c74464' "$root/versions.txt"
+            grep -Fxq 'header_blob=8bbe16a14a2179658023a9697549252f5aae52b2' "$root/versions.txt"
+            grep -Fxq 'pub_blob=ddaf08ef83fcf1aa3b6c1fc1d53d32c177786a4b' "$root/versions.txt"
+            grep -Fxq 'sub_blob=d5279a7d26896eb67a45bc3f7a83fd5caf0d351c' "$root/versions.txt"
+            for client in interop-test pub sub; do
+              grep -Eq "^sha256[.]$client=[0-9a-f]{64}$" "$root/versions.txt"
+              grep -Eq "^sha256[.]$client[.]libimquic=[0-9a-f]{64}$" "$root/versions.txt"
             done
-            totals='stages=3/3 processes=4/4 tap=28/28'
             if [[ "$comparison" == arm64-native ]]; then
-              totals='stages=26/26 processes=19/19 tap=49/49'
               grep -Eq '^platform=Linux .* aarch64$' "$root/versions.txt"
             else
               grep -Eq '^platform=Linux .* x86_64$' "$root/versions.txt"
             fi
-            test "$(wc -l < "$root/summary.txt")" -eq "$((2 * ${#runners[@]}))"
+            totals='stages=26/26 processes=19/19 tap=49/49'
+            test "$(wc -l < "$root/summary.txt")" -eq 2
             for n in 1 2; do
-              for runner in "${runners[@]}"; do
-                grep -Fxq "runner=$runner round=$n passed=true $totals reviewed=true" "$root/summary.txt"
-                dir="$root/$runner/round-$n"
-                grep -Fxq native "$dir/scheduling.txt"
-                for stage in "${stages[@]}"; do
-                  grep -Fxq "$stage passed=true" "$dir/$stage.status"
-                  grep -Fq '"status":"healthy"' "$dir/$stage/health-after"
+              grep -Fxq "runner=lifecycle-patch round=$n passed=true $totals reviewed=true" "$root/summary.txt"
+              dir="$root/lifecycle-patch/round-$n"
+              grep -Fxq native "$dir/scheduling.txt"
+              for stage in isolated continuous fresh-raw fresh-wt "${media[@]}"; do
+                grep -Fxq "$stage passed=true" "$dir/$stage.status"
+                grep -Fq '"status":"healthy"' "$dir/$stage/health-after"
+              done
+              for transport in raw wt; do
+                for stage in continuous "fresh-$transport"; do
+                  base="$dir/$stage/$transport-continuous"
+                  grep -Eq "/$transport-continuous exit=0 tap_ok=true verdict=0$" "$base.status"
+                  test -f "$base.stderr"
+                  test "$(grep -c '^ok ' "$base.tap")" -eq 7
+                  grep -Fxq '1..7' "$base.tap"
+                  if grep -Eq 'GLib-(CRITICAL|ERROR)|^[[:space:]]*not ok |^Bail out!' "$base.tap" "$base.stderr"; then
+                    echo "Invalid diagnostics in $base" >&2
+                    exit 1
+                  fi
                 done
-                for transport in raw wt; do
-                  for stage in continuous "fresh-$transport"; do
-                    base="$dir/$stage/$transport-continuous"
-                    grep -Eq "/$transport-continuous exit=0 tap_ok=true verdict=0$" "$base.status"
-                    test -f "$base.stderr"
-                    test "$(grep -c '^ok ' "$base.tap")" -eq 7
-                    grep -Fxq '1..7' "$base.tap"
-                    if grep -Eq 'GLib-(CRITICAL|ERROR)|^[[:space:]]*not ok |^Bail out!' "$base.tap" "$base.stderr"; then
-                      echo "Invalid diagnostics in $base" >&2
-                      exit 1
-                    fi
-                  done
-                done
-                if [[ "$comparison" == arm64-native ]]; then
-                  for stage in recovery multi-recovery; do
-                    verify_retirement "$root/$runner/round-$n/$stage"
-                  done
-                fi
+              done
+              for stage in recovery multi-recovery; do
+                verify_retirement "$dir/$stage"
               done
             done
           done

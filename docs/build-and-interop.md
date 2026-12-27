@@ -61,8 +61,8 @@ The following revisions were exercised in an isolated Debian 12 ARM64 environmen
 
 ```sh
 LAB=$(mktemp -d)
-git clone https://github.com/meetecho/imquic.git "$LAB/imquic"
-git -C "$LAB/imquic" checkout --detach 134ccba28182456d3a2ee999b3b73733da76f2cb
+git clone https://github.com/websprit/imquic.git "$LAB/imquic"
+git -C "$LAB/imquic" checkout --detach 464ff893f0e603609ea4bb50bf1b6670ee558e55
 git clone https://github.com/private-octopus/picoquic.git "$LAB/imquic/picoquic"
 git -C "$LAB/imquic/picoquic" checkout --detach 55c3553324cec2a93c5910957b9fd1bc03e49f60
 git clone https://github.com/h2o/picotls.git "$LAB/picotls"
@@ -83,6 +83,7 @@ export IMQUIC_EXAMPLES_DIR="$LAB/imquic/examples"
 ./scripts/interop_phase5_imquic.sh
 ./scripts/interop_phase5_imquic.sh --continuous
 moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
+moon run --deny-warn scripts/imquic_control.mbtx -- --native-pair
 ```
 
 The default runs a new process per case, seven each on Raw QUIC and WebTransport. `--continuous` runs all seven in one process per transport. Both modes use the same relay for Raw followed by WebTransport. The local examples disable certificate verification for loopback development certificates.
@@ -111,6 +112,7 @@ The original controller can report a GLib error or crash during startup or after
 
 ```sh
 IMQUIC_SCHEDULING=native moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
+moon run --deny-warn scripts/imquic_control.mbtx -- --native-pair
 moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native-full
 moon run --deny-warn scripts/imquic_control.mbtx -- --lifecycle-pair
 moon run --deny-warn scripts/imquic_control.mbtx -- --library-pair

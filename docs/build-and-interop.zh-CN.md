@@ -61,8 +61,8 @@ docker run --rm lunacast-validation:local bash scripts/test_validation_pod.sh
 
 ```sh
 LAB=$(mktemp -d)
-git clone https://github.com/meetecho/imquic.git "$LAB/imquic"
-git -C "$LAB/imquic" checkout --detach 134ccba28182456d3a2ee999b3b73733da76f2cb
+git clone https://github.com/websprit/imquic.git "$LAB/imquic"
+git -C "$LAB/imquic" checkout --detach 464ff893f0e603609ea4bb50bf1b6670ee558e55
 git clone https://github.com/private-octopus/picoquic.git "$LAB/imquic/picoquic"
 git -C "$LAB/imquic/picoquic" checkout --detach 55c3553324cec2a93c5910957b9fd1bc03e49f60
 git clone https://github.com/h2o/picotls.git "$LAB/picotls"
@@ -83,6 +83,7 @@ export IMQUIC_EXAMPLES_DIR="$LAB/imquic/examples"
 ./scripts/interop_phase5_imquic.sh
 ./scripts/interop_phase5_imquic.sh --continuous
 moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
+moon run --deny-warn scripts/imquic_control.mbtx -- --native-pair
 ```
 
 默认模式为每个用例启动独立进程，Raw QUIC 和 WebTransport 各七项。`--continuous` 为每种传输各启动一个进程，在其中连续运行七项。两种模式都对同一中继先测 Raw，再测 WebTransport。测试使用开发证书，外部示例仅在回环测试中关闭证书验证。
@@ -111,6 +112,7 @@ Linux 下，测试工具对外部客户端执行 `taskset -c <允许的首个 CP
 
 ```sh
 IMQUIC_SCHEDULING=native moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
+moon run --deny-warn scripts/imquic_control.mbtx -- --native-pair
 moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native-full
 moon run --deny-warn scripts/imquic_control.mbtx -- --lifecycle-pair
 moon run --deny-warn scripts/imquic_control.mbtx -- --library-pair
