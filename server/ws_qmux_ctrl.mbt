@@ -825,6 +825,37 @@ fn WorkerRuntime::notify_local_publish(
 }
 
 ///|
+/// QUIC and QMUX share the relay's last-subscriber and last-publisher
+/// callbacks. During node shutdown, retire the routing state without racing
+/// the final GOAWAY with a reset, PUBLISH_DONE, or namespace withdrawal.
+/// An administrative drain alone leaves existing sessions usable.
+fn WorkerRuntime::remove_transport_peer(
+  self : WorkerRuntime,
+  peer : @relay.PeerId,
+  now_us : Int64,
+) -> Unit {
+  let shutdown = self.stop_flag
+  ignore(
+    self.relay.remove_peer(
+      peer,
+      on_upstream=action => {
+        dispatch_upstream_action(
+          action,
+          now_us,
+          (now_us / 1000L).reinterpret_as_uint64(),
+          pid => self.find_conn_by_peer(pid),
+          self.relay,
+          ws_peers=self.ws_peers,
+          shutdown~,
+        )
+      },
+      on_notify=note => if !shutdown { self.deliver_ns_any(note, now_us) },
+      on_downstream=dc => if !shutdown { self.deliver_dc_any(dc, now_us) },
+    ),
+  )
+}
+
+///|
 fn WorkerRuntime::cleanup_dead_peer(
   self : WorkerRuntime,
   ctx : WorkerRunCtx,
@@ -852,23 +883,8 @@ fn WorkerRuntime::cleanup_dead_peer(
     reason,
     details,
   ) => self.deliver_pull_err_any(peer, sid, code, reason, details))
-  ignore(
-    self.relay.remove_peer(
-      pc.peer_id,
-      on_upstream=action => {
-        dispatch_upstream_action(
-          action,
-          now_us,
-          now_ms,
-          find_conn,
-          self.relay,
-          ws_peers=self.ws_peers,
-        )
-      },
-      on_notify=note => self.deliver_ns_any(note, now_us),
-      on_downstream=dc => self.deliver_dc_any(dc, now_us),
-    ),
-  )
+  self.remove_transport_peer(pc.peer_id, now_us)
+  self.close_disconnected_pull_sinks(pc.req_streams)
   for pfx in pc.published_prefixes {
     self.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
   }

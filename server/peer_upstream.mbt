@@ -489,6 +489,7 @@ fn dispatch_upstream_action(
   ws_peers~ : Map[@relay.PeerId, ActiveWsPeer],
   on_opened_pull~ : (UpstreamPull) -> Unit = _ => (),
   on_open_failed~ : () -> Unit = () => (),
+  shutdown~ : Bool = false,
 ) -> Unit {
   match uact {
     @relay.SubscribeUpstream(peer=up_peer, track_id=tid, track=utr, filter~) => {
@@ -526,9 +527,16 @@ fn dispatch_upstream_action(
         for i, pull in owner.upstream_pulls {
           if pull.track_id == tid && !pull.additional {
             ignore(owner.upstream_pulls.remove(i))
-            pull.cancel_remaining(now_us, find_conn_by_peer, ws_peers)
-            ignore(owner.moqt.cancel_request(pull.srv_bsid))
-            (owner.flush)()
+            pull.cancel_remaining(
+              now_us,
+              find_conn_by_peer,
+              ws_peers,
+              shutdown~,
+            )
+            if !shutdown {
+              ignore(owner.moqt.cancel_request(pull.srv_bsid))
+              (owner.flush)()
+            }
             return
           }
         }
@@ -538,8 +546,12 @@ fn dispatch_upstream_action(
               retire_request(owner.req_streams, owner.stream_grants, entry.0),
             )
             relay.unregister_publisher(up_peer, rx_alias)
-            ignore(owner.moqt.cancel_request(entry.0))
-            (owner.flush)()
+            // The worker's transport is sending GOAWAY during shutdown.
+            // Retire local state without racing it with RESET_STREAM.
+            if !shutdown {
+              ignore(owner.moqt.cancel_request(entry.0))
+              (owner.flush)()
+            }
             return
           }
         }

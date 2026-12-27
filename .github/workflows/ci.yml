@@ -231,7 +231,7 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      - name: Compare original and corrected controller under default scheduling
+      - name: Compare original and corrected clients under default scheduling
         if: ${{ !cancelled() }}
         env:
           IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
@@ -245,8 +245,8 @@ jobs:
         run: |
           {
             echo "### Default scheduling on ${{ matrix.arch }}"
-            echo 'The original controller and the lifecycle patch use the same unmodified shared library.'
-            echo 'A failed reference run remains failed even when the corrected controller passes.'
+            echo 'Both builds use the same unmodified shared library. The full ARM64 comparison also covers the publisher and subscriber.'
+            echo 'A failed reference run remains failed even when the corrected clients pass.'
             echo '~~~'
             cat _build/interop-native/*/summary.txt
             echo '~~~'

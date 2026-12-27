@@ -65,6 +65,7 @@ fn WorkerRuntime::release_sibling_subscription(
   self : WorkerRuntime,
   req : UInt64,
   now_us : Int64,
+  cancelled~ : Bool = false,
 ) -> Unit {
   ignore(
     self.relay.unsubscribe(self.loop_sub_peer, req, on_upstream=action => {
@@ -75,6 +76,7 @@ fn WorkerRuntime::release_sibling_subscription(
         peer => self.find_conn_by_peer(peer),
         self.relay,
         ws_peers=self.ws_peers,
+        shutdown=self.stop_flag || cancelled,
       )
     }),
   )

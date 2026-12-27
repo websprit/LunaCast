@@ -64,4 +64,6 @@ main
 
 在隔离的 Linux 测试环境中，如果 `core_pattern` 为 `core` 或 `core.%p`，可安装 GDB 和 util-linux 并为对照命令设置 `IMQUIC_NATIVE_BACKTRACE=1`。脚本只对控制进程设置 128 MiB 的转储上限，结束后离线读取，公开证据中只写匹配的函数和行号。临时目录随即删除。若系统不支持或未能获得有效堆栈，未知信号仍会阻断检查。
 
-[控制程序补丁](./imquic-134ccba-endpoint-lifecycle.patch)将启动、解除回调与释放放在事件循环中执行。`--compare-native-full` 在临时目录构建对照程序，保留未修改的上游、相同的动态库、媒体端、用例、超时和断言。核对 `versions.txt` 和 `companion.txt` 中的散列值。修补版通过只能说明该对照配置通过。不要把崩溃转储或环境变量上传到公开记录。
+[控制程序补丁](./imquic-134ccba-endpoint-lifecycle.patch)将端点启动、解除回调与释放放在事件循环上执行。原版发布和订阅示例也曾在启动时报告 `g_source_destroy` 引用计数断言。`--compare-native-full` 在临时目录里另行构建[修补后的媒体示例](./imquic-134ccba-media-lifecycle.patch)，关闭时持有连接引用，在事件循环上启动和释放端点。原版源码和程序保持不变，两组共用同一动态库、用例、时限和断言。请核对 `versions.txt` 和 `companion.txt` 中的散列。修补版通过只能证明该配置的结果。公开记录不包含内存转储和环境变量。
+
+一次四 Worker WebTransport 测试中，订阅端在 `Bye!` 之后还输出了 `Connection closed`。该上游版本的 [`imquic_deinit`](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/src/imquic.c#L65-L71) 释放协议状态时没有等待事件循环结束。两个媒体对照程序在释放最后一个端点后，由应用主线程调用[循环停止函数](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/src/loop.c#L149-L154)，等待事件线程退出。该函数是此版本的内部接口。对照仍加载原版动态库，结束行之后出现回调会导致检查失败。

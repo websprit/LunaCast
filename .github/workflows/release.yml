@@ -171,6 +171,21 @@ jobs:
           gh run download "$run_id" --name "imquic-native-$GITHUB_SHA" --dir evidence/x86_64-native
           gh run download "$run_id" --name "imquic-native-arm64-$GITHUB_SHA" --dir evidence/arm64-native
           cd evidence
+          verify_retirement() {
+            test "$#" -eq 1
+            local dir="$1" n side
+            grep -Fxq 'injected=SIGKILL exit=-9 retained=true' "$dir/prior.status"
+            grep -Eq '^objects=[1-9][0-9]* group_end=[0-9]+ retired=true$' "$dir/handoff.status"
+            n=$(cut -d' ' -f1 "$dir/handoff.status" | cut -d= -f2)
+            test "$n" -ge 3
+            grep -Fxq "settled=$n released=true callbacks=true notified=true" "$dir/retirement.status"
+            test -s "$dir/publisher.metrics"
+            test -s "$dir/cleanup.metrics"
+            test "$(grep -Ec 'Subscription via ID 0 is done, using [1-9][0-9]* streams: status [34] [(]' "$dir/sub.out")" -eq 1
+            for side in pub sub; do
+              test "$(grep -Fc 'MoQ connection gone' "$dir/$side.out")" -eq 1
+            done
+          }
           for platform in . arm64-batch; do
             pushd "$platform" >/dev/null
             grep -Fxq CLUSTER_PROCESSES_OK process.log
@@ -216,8 +231,8 @@ jobs:
                     test "$(grep -Fc 'Got a GOAWAY:' *-upstream/"$round"/"$stage"/"$role.out")" = 1
                   fi
                 done
-                if [[ "$stage" != *recovery ]] && grep -Eq 'is done, using|has been reset by the peer' *-upstream/"$round"/"$stage"/sub.out; then
-                  echo "An active subscriber was terminated during $stage shutdown" >&2
+                if [[ "$stage" != *recovery ]] && grep -Eq 'is done, using|has been reset by the peer|No such subscription' *-upstream/"$round"/"$stage"/{pub,sub}.out; then
+                  echo "An active media stream was terminated during $stage shutdown" >&2
                   exit 1
                 fi
               done
@@ -239,7 +254,8 @@ jobs:
                 test "${#dir[@]}" -eq 1
                 prefix=$(wc -c < "${dir[0]}/before-second.frames" | tr -d ' ')
                 total=$(wc -c < "${dir[0]}/frames.txt" | tr -d ' ')
-                test "$prefix" -gt 0
+                test "$prefix" -ge 21
+                test "$(wc -l < "${dir[0]}/before-second.frames")" -ge 2
                 test "$total" -gt "$prefix"
                 head -c "$prefix" "${dir[0]}/frames.txt" | cmp "${dir[0]}/before-second.frames" -
                 grep -Fxq "first_requested=true receiving=true bytes=$prefix" "${dir[0]}/before-second.status"
@@ -249,8 +265,7 @@ jobs:
                 grep -Fxq 'first_requested=true receiving=false bytes=0' *-upstream/"$round"/"$stage"/before-second.status
               done
               for stage in recovery multi-recovery; do
-                grep -Fxq 'injected=SIGKILL exit=-9 retained=true' *-upstream/"$round"/"$stage"/prior.status
-                grep -Eq '^objects=[1-9][0-9]* group_end=[0-9]+ retired=true$' *-upstream/"$round"/"$stage"/handoff.status
+                verify_retirement *-upstream/"$round"/"$stage"
               done
             done
             popd >/dev/null
@@ -264,7 +279,26 @@ jobs:
             grep -Fxq 'runner=lifecycle-patch' "$root/companion.txt"
             grep -Fxq 'native.scheduling.priority: 0' "$root/versions.txt"
             grep -Fxq 'native.scheduling.policy: SCHED_OTHER' "$root/versions.txt"
-            cmp <(grep '^sha256.interop-test.libimquic=' "$root/versions.txt") <(grep '^sha256.interop-test.libimquic=' "$root/companion.txt")
+            clients=(interop-test)
+            grep -Fxq 'runner_blob=e2af88b985e3d0e7542570b565f0907426fab3f5' "$root/versions.txt"
+            grep -Fxq 'runner_blob=f9d44d6ef9408fb1d9767cd0deb6622ee0c74464' "$root/companion.txt"
+            if [[ "$comparison" == arm64-native ]]; then
+              clients+=(pub sub)
+              grep -Fxq 'header_blob=8bbe16a14a2179658023a9697549252f5aae52b2' "$root/companion.txt"
+              grep -Fxq 'pub_blob=ddaf08ef83fcf1aa3b6c1fc1d53d32c177786a4b' "$root/companion.txt"
+              grep -Fxq 'sub_blob=d5279a7d26896eb67a45bc3f7a83fd5caf0d351c' "$root/companion.txt"
+            fi
+            for client in "${clients[@]}"; do
+              for manifest in "$root/versions.txt" "$root/companion.txt"; do
+                grep -Eq "^sha256[.]$client=[0-9a-f]{64}$" "$manifest"
+                grep -Eq "^sha256[.]$client[.]libimquic=[0-9a-f]{64}$" "$manifest"
+              done
+              cmp <(grep -F "sha256.$client.libimquic=" "$root/versions.txt") <(grep -F "sha256.$client.libimquic=" "$root/companion.txt")
+              if cmp -s <(grep -F "sha256.$client=" "$root/versions.txt") <(grep -F "sha256.$client=" "$root/companion.txt"); then
+                echo "Missing comparison build for $client" >&2
+                exit 1
+              fi
+            done
             totals='stages=3/3 processes=4/4 tap=28/28'
             if [[ "$comparison" == arm64-native ]]; then
               totals='stages=26/26 processes=19/19 tap=49/49'
@@ -277,6 +311,11 @@ jobs:
               grep -Fxq "runner=lifecycle-patch round=$n passed=true $totals reviewed=true" "$root/summary.txt"
               for runner in upstream lifecycle-patch; do
                 grep -Fxq native "$root/$runner/round-$n/scheduling.txt"
+                if [[ "$comparison" == arm64-native ]]; then
+                  for stage in recovery multi-recovery; do
+                    verify_retirement "$root/$runner/round-$n/$stage"
+                  done
+                fi
               done
             done
           done

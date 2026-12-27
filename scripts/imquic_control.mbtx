@@ -4,6 +4,7 @@ import {
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
   "moonbitlang/async/shell",
+  "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/env",
   "moonbitlang/core/string",
 }
@@ -644,9 +645,9 @@ async fn lose_publisher(
     if prior.try_wait() is Some(_) {
       break
     }
-    if @fs.read_file(dir + "/prior.out")
-      .text()
-      .contains("Publish Namespace '0' accepted") {
+    if startup_log(dir + "/prior.out").contains(
+        "Publish Namespace '0' accepted",
+      ) {
       ready = true
       break
     }
@@ -671,6 +672,17 @@ async fn lose_publisher(
 }
 
 ///|
+/// Relay and publisher logs can grow between the size query and the read.
+async fn startup_log(path : String) -> String {
+  let file = @fs.open(path, mode=ReadOnly)
+  defer file.close()
+  let size = file.size()
+  guard size > 0L && size <= 2_147_483_647L else { return "" }
+  let bytes = file.read_exactly_at(size.to_int(), position=0L)
+  @utf8.decode(bytes[:])
+}
+
+///|
 fn uses_relay_drain(stage : String) -> Bool {
   // Recovery keeps a live relay for post-handover metrics.
   ![
@@ -684,7 +696,6 @@ async fn run_stage(
   dir : String,
   stage : String,
   cpu : String,
-  controller_prefix : String,
 ) -> Bool {
   let multi = stage == "multi" || stage.has_prefix("multi-")
   let key = if multi { "IMQUIC_MULTI_HOST" } else { "IMQUIC_SINGLE_HOST" }
@@ -723,7 +734,7 @@ async fn run_stage(
         if relay.try_wait() is Some(_) {
           break
         }
-        guard endpoint_ports(@fs.read_file(dir + "/relay.out").text())
+        guard endpoint_ports(startup_log(dir + "/relay.out"))
           is Some((port, http)) else {
           continue
         }
@@ -745,7 +756,7 @@ async fn run_stage(
       ("127.0.0.1", port, admin, Some(relay))
     }
     defer (if server is Some(s) { s.cancel() })
-    let controller = controller_prefix + "interop-test"
+    let controller = prefix + "interop-test"
     let health = async fn(s : @process.Process) {
       guard s.try_wait() is None &&
         @process.run(
@@ -850,7 +861,6 @@ async fn suite(
   root : String,
   stages : Array[String],
   cpu : String,
-  controller_prefix? : String,
 ) -> Bool {
   if !@fs.exists(root) {
     @fs.mkdir(root, recursive=true)
@@ -875,7 +885,7 @@ async fn suite(
     }
     let (passed, why) = try {
       let result = @async.with_timeout(120000, () => {
-        run_stage(prefix, dir, stage, cpu, controller_prefix.unwrap_or(prefix))
+        run_stage(prefix, dir, stage, cpu)
       })
       (result, "")
     } catch {
@@ -892,51 +902,94 @@ async fn suite(
 }
 
 ///|
-/// Build only the comparison executable. Keep the original source tree, client
-/// binaries and shared library intact and record the loaded library separately.
-async fn comparison_controller(
+fn comparison_source(name : String, blob : String) -> Bool {
+  match name {
+    "interop-test" => runner_kind(blob) == "lifecycle-patch"
+    "pub" => blob == "ddaf08ef83fcf1aa3b6c1fc1d53d32c177786a4b"
+    "sub" => blob == "d5279a7d26896eb67a45bc3f7a83fd5caf0d351c"
+    "header" => blob == "8bbe16a14a2179658023a9697549252f5aae52b2"
+    _ => false
+  }
+}
+
+///|
+/// Build only the requested comparison programs. Verify each patched source
+/// before compiling and each loaded library against the original build.
+async fn comparison_clients(
   examples : String,
   work : String,
   root : String,
+  full : Bool,
 ) -> String {
-  let source = work + "/moq-interop-test.c"
+  let scratch = work + "/examples"
+  @fs.mkdir(scratch)
   let prefix = work + "/imquic-moq-"
-  let exe = prefix + "interop-test"
-  let change = "docs/interop/imquic-134ccba-endpoint-lifecycle.patch"
-  let original = examples + "/moq-interop-test.c"
-  @shell.Cmd("patch", ["-s", "-f", "--fuzz=0", "-o", source, original, change]).run()
-  let blob = read_command("git", ["hash-object", source])
-  guard runner_kind(blob) == "lifecycle-patch" else {
-    fail("Unexpected comparison source")
+  let names = if full {
+    ["interop-test", "pub", "sub"]
+  } else {
+    ["interop-test"]
   }
-  let objects = examples + "/imquic_moq_interop_test"
-  let example_headers = "-I" + examples
-  let libdir = "-L\{examples}/../src/.libs"
-  let options = objects + "-moq-interop-test-options.o"
-  let utils = objects + "-moq-utils.o"
-  let headers = "-I\{examples}/../src"
-  let args = [
-    "-Wall", "-g", "-O2", headers, example_headers, "-o", exe, source, options, utils,
-    libdir, "-limquic",
-  ]
-  let flags = read_command("pkg-config", ["--cflags", "--libs", "glib-2.0"])
-  for flag in flags.split(" ") {
-    if !flag.is_empty() {
-      args.push(flag.to_owned())
+  for name in names {
+    let file = "/moq-" + name + ".c"
+    @fs.write_file(scratch + file, @fs.read_file(examples + file).text())
+  }
+  let patches = if full { ["endpoint", "media"] } else { ["endpoint"] }
+  for kind in patches {
+    let path = "docs/interop/imquic-134ccba-\{kind}-lifecycle.patch"
+    let change = read_command("realpath", [path])
+    @shell.Cmd(
+      "git",
+      ["apply", "--unidiff-zero", "--whitespace=error", change],
+      cwd=work,
+    ).run()
+  }
+  let info = ["runner=lifecycle-patch"]
+  if full {
+    let header = read_command("git", [
+      "hash-object",
+      scratch + "/moq-demo-lifecycle.h",
+    ])
+    guard comparison_source("header", header) else {
+      fail("Unexpected comparison header")
     }
+    info.push("header_blob=" + header)
   }
-  @shell.Cmd("cc", args).run()
-  let lib = linked_library(exe, examples, true)
-  @fs.write_file(
-    root + "/companion.txt",
-    [
-      "runner=" + runner_kind(blob),
-      "runner_blob=" + blob,
-      "sha256.interop-test=" + digest(exe),
-      "sha256.interop-test.libimquic=" + digest(lib),
-    ].join("\n") +
-    "\n",
-  )
+  let flags = read_command("pkg-config", ["--cflags", "--libs", "glib-2.0"])
+  for name in names {
+    let exe = prefix + name
+    let source = scratch + "/moq-" + name + ".c"
+    let blob = read_command("git", ["hash-object", source])
+    guard comparison_source(name, blob) else {
+      fail("Unexpected comparison source for " + name)
+    }
+    let field = if name == "interop-test" { "runner" } else { name }
+    info.push(field + "_blob=" + blob)
+    let objects = examples + "/imquic_moq_" + name.replace(old="-", new="_")
+    let args = [
+      "-Wall",
+      "-g",
+      "-O2",
+      "-I\{examples}/../src",
+      "-I" + examples,
+      "-o",
+      exe,
+      source,
+      objects + "-moq-" + name + "-options.o",
+      objects + "-moq-utils.o",
+      "-L\{examples}/../src/.libs",
+      "-limquic",
+    ]
+    for flag in flags.split(" ") {
+      if !flag.is_empty() {
+        args.push(flag.to_owned())
+      }
+    }
+    @shell.Cmd("cc", args).run()
+    let lib = linked_library(exe, examples, true)
+    info.push("sha256." + name + "=" + digest(exe))
+    info.push("sha256." + name + ".libimquic=" + digest(lib))
+  }
+  @fs.write_file(root + "/companion.txt", info.join("\n") + "\n")
   prefix
 }
 
@@ -1138,7 +1191,7 @@ async fn compare_native(
   @fs.write_file(root + "/versions.txt", meta.join("\n") + "\n")
   let work = @fs.tmpdir(prefix="lunacast-imquic-")
   defer @fs.rmdir(work, recursive=true)
-  let companion = comparison_controller(examples, work, root)
+  let companion = comparison_clients(examples, work, root, full)
   let stages = if full {
     release_stages
   } else {
@@ -1146,17 +1199,16 @@ async fn compare_native(
   }
   let mut valid = true
   let summary : Array[String] = []
-  let controllers = if fixed_only {
+  let variants = if fixed_only {
     [("lifecycle-patch", companion)]
   } else {
     [("upstream", original), ("lifecycle-patch", companion)]
   }
-  for (name, prefix) in controllers {
+  for (name, prefix) in variants {
     for round in 1..<=2 {
       let base = root + "/\{name}/round-\{round}"
-      // Only the control executable varies. The shared library and the pub
-      // and sub examples stay byte-for-byte identical in all four runs.
-      let ok = suite(original, base, stages, "native", controller_prefix=prefix)
+      // Never mix executables between the original and comparison rounds.
+      let ok = suite(prefix, base, stages, "native")
       let mut successes = 0
       let mut clean = 0
       let mut total = 0
@@ -1341,6 +1393,16 @@ async fn main {
       if valid_tap(bad, one) {
         fail("malformed TAP accepted")
       }
+    }
+    let publisher = "ddaf08ef83fcf1aa3b6c1fc1d53d32c177786a4b"
+    guard comparison_source("pub", publisher) &&
+      !comparison_source("sub", publisher) &&
+      !comparison_source("header", publisher) &&
+      !comparison_source("pub", "c9e4ff78cb8ab6360f9d829dbe0ffaf5e6ec015c") &&
+      !comparison_source(
+        "interop-test", "e2af88b985e3d0e7542570b565f0907426fab3f5",
+      ) else {
+      fail("The comparison must use each pinned source in its assigned role")
     }
     let diagnostic = "GLib-CRITICAL **: g_source_destroy: assertion 'g_atomic_int_get (&source->ref_count) > 0' failed"
     let accepted_timer = "x exit=0 tap_ok=true verdict=1\n"

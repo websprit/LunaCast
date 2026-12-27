@@ -11,6 +11,16 @@
 let loop_op_publish_done : Byte = b'\x19'
 
 ///|
+/// A sibling can lose the loopback socket just before this worker receives
+/// SIGTERM. Allow either end a bounded, cancellable window to distinguish
+/// node shutdown from an ordinary lost pull. Framed endings bypass it.
+async fn WorkerRuntime::settle_sibling_disconnect(self : WorkerRuntime) -> Unit {
+  if !self.stop_flag && !@async.is_being_cancelled() {
+    @async.sleep(20)
+  }
+}
+
+///|
 fn encode_ns_body(ns : @wire.TrackNamespace) -> Bytes? {
   Some(@cascade.encode_track_name_body({ track_ns: ns, name: b"_", })) catch {
     _ => None
@@ -44,6 +54,15 @@ fn enqueue_sink_ctrl_frame(sink : SiblingSubSink, frame : Bytes) -> Unit {
 }
 
 ///|
+fn SiblingSubSink::finish(self : SiblingSubSink, status : UInt64) -> Unit {
+  if self.active {
+    self.active = false
+    self.final_status = Some(status)
+    enqueue_sink_ctrl_frame(self, b"")
+  }
+}
+
+///|
 /// Immediately tear down any active L2 sibling sinks serving `tr_name` once its local publisher
 /// disappears, eliminating zombie sibling pulls when an origin worker loses its publisher.
 fn WorkerRuntime::close_sibling_sinks_for_track(
@@ -57,10 +76,27 @@ fn WorkerRuntime::close_sibling_sinks_for_track(
   let tkey = @relay.encode_track_key(tr_name)
   guard self.sibling_sinks.get(tkey) is Some(bucket) else { return }
   for sink in bucket {
-    if sink.active {
-      sink.active = false
-      sink.final_status = Some(status_code)
-      enqueue_sink_ctrl_frame(sink, b"")
+    sink.finish(status_code)
+  }
+}
+
+///|
+/// A namespace publisher that accepted our SUBSCRIBE is recorded in
+/// req_streams, not published_tracks. A transport close can overtake its
+/// PUBLISH_DONE. After remove_peer, end only pulls without a replacement.
+fn WorkerRuntime::close_disconnected_pull_sinks(
+  self : WorkerRuntime,
+  streams : Array[(UInt64, SubStreamKind)],
+) -> Unit {
+  if self.sibling_sinks.is_empty() {
+    return
+  }
+  for entry in streams {
+    if entry.1 is UpstreamSub(_, track, _) {
+      self.close_sibling_sinks_for_track(
+        track,
+        status_code=@wire.pub_done_going_away,
+      )
     }
   }
 }
@@ -470,7 +506,11 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         None
       }
       defer (if req is Some(id) {
-        self.release_sibling_subscription(id, ctx.clock.now_us())
+        self.release_sibling_subscription(
+          id,
+          ctx.clock.now_us(),
+          cancelled=@async.is_being_cancelled(),
+        )
       })
       let has_owner = self.relay.has_namespace_publisher(
         tr.track_ns,
@@ -530,17 +570,29 @@ async fn WorkerRuntime::handle_l2_loop_conn(
       }
 
       self.refresh_l2_track_dynacast(tr, ctx.clock.now_us())
-      let ack_ok = Some(conn.write(ack_wire)) catch { _ => None }
-      if ack_ok is None {
-        return
-      }
-      if !snapshot.is_empty() {
-        let limit = loop_cache_limit(self.relay.track_properties_by_name(tr))
-        write_sibling_snapshot(conn, ctx.clock, hdr.track_slot, snapshot, limit) catch {
-          _ => return
+      try {
+        conn.write(ack_wire)
+        if !snapshot.is_empty() {
+          let limit = loop_cache_limit(self.relay.track_properties_by_name(tr))
+          write_sibling_snapshot(
+            conn,
+            ctx.clock,
+            hdr.track_slot,
+            snapshot,
+            limit,
+          )
+          snapshot.clear()
         }
-        snapshot.clear()
+      } catch {
+        _ => {
+          if sink.active && req is Some(_) {
+            sink.active = false
+            self.settle_sibling_disconnect()
+          }
+          return
+        }
       }
+      let mut disconnected = false
       @async.with_task_group(sg => {
         sg.spawn_bg(no_wait=true, () => {
           while !self.stop_flag && sink.active {
@@ -555,8 +607,11 @@ async fn WorkerRuntime::handle_l2_loop_conn(
                   break
                 }
               None => {
-                sink.active = false
-                enqueue_sink_ctrl_frame(sink, b"")
+                if sink.active {
+                  disconnected = true
+                  sink.active = false
+                  enqueue_sink_ctrl_frame(sink, b"")
+                }
                 break
               }
             }
@@ -589,12 +644,27 @@ async fn WorkerRuntime::handle_l2_loop_conn(
             }
             let w_ok = Some(conn.write(frame_bytes)) catch { _ => None }
             if w_ok is None {
-              sink.active = false
+              if sink.active {
+                disconnected = true
+                sink.active = false
+              }
               break
             }
+          } else if sink.active &&
+            !self.stop_flag &&
+            self.relay.find_track(tr) is None {
+            // Alias reuse can retire the hub without a request-stream event.
+            // On the existing idle tick, end only this acknowledged sink.
+            // Silence alone or a replacement publisher keeps the hub alive.
+            sink.finish(@wire.pub_done_track_ended)
           }
         }
       })
+      // The sink is already inactive. Only the upstream reference needs to
+      // survive until we know whether to send an unsubscribe to the publisher.
+      if disconnected && req is Some(_) {
+        self.settle_sibling_disconnect()
+      }
       return
     }
   }
@@ -733,11 +803,8 @@ async fn WorkerRuntime::pull_track_from_sibling(
     while !self.stop_flag {
       let f_opt = Some(@cascade.read_loop_frame(tcp)) catch { _ => None }
       guard f_opt is Some((fhdr, fprops, fpay)) else {
-        // An unframed EOF may precede our own SIGTERM when the supervisor
-        // signals sibling processes. Give cancellation one transport tick.
-        // Explicit PUBLISH_DONE always takes the immediate path below.
         status_code = @wire.pub_done_going_away
-        @async.sleep(20)
+        self.settle_sibling_disconnect()
         break
       }
       if fhdr.track_slot != slot_id {

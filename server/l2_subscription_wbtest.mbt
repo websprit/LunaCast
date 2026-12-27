@@ -1,4 +1,167 @@
 ///|
+test "shutdown clears pending sibling requests on every publisher without sending resets" {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  let track = repair_test_track
+  for stopping in [false, true] {
+    let rt = fetch_test_worker(b'\x00')
+    let sources = []
+    for cid in [b"first", b"second"] {
+      let source = RepairTestPeer::new(rt.relay, cert)
+      let publisher = source.pc.peer_id
+      rt.peer_to_cid[publisher] = cid
+      rt.conns[cid] = source.pc
+      rt.sess_refs[cid] = source.sess
+      assert_true(
+        rt.relay.publish_namespace(publisher, track.track_ns, _ => ()),
+      )
+      sources.push(source)
+    }
+    let reply = rt.subscribe_sibling(track, 7UL, 10000L).unwrap().unwrap()
+    assert_true(reply.try_get() is None)
+    for source in sources {
+      assert_eq(source.pc.upstream_pulls.length(), 1)
+      assert_eq(source.pc.moqt.open_request_streams(), 1)
+    }
+    if stopping {
+      rt.stop()
+    }
+    rt.release_sibling_subscription(7UL, 13000L)
+    for source in sources {
+      assert_true(source.pc.upstream_pulls.is_empty())
+      assert_eq(
+        source.pc.moqt.open_request_streams(),
+        if stopping {
+          1
+        } else {
+          0
+        },
+      )
+    }
+    assert_true(rt.relay.find_track(track) is None)
+  }
+}
+
+///|
+fn live_sibling_pull_fixture(
+  cert : @driver.ServerCert,
+) -> (WorkerRuntime, RepairTestPeer, UInt64) raise {
+  let rt = fetch_test_worker(b'\x01')
+  let source = RepairTestPeer::new(rt.relay, cert)
+  let owner = source.pc.peer_id
+  rt.peer_to_cid[owner] = b"source"
+  rt.conns[b"source"] = source.pc
+  rt.sess_refs[b"source"] = source.sess
+  let track = repair_test_track
+  assert_true(rt.relay.publish_namespace(owner, track.track_ns, _ => ()))
+  let result = rt.subscribe_sibling(track, 8UL, 10000L).unwrap().unwrap()
+  let sid = source.pc.upstream_pulls[0].srv_bsid
+  let ok = @wire.encode_control_msg(
+    SubscribeOk(track_alias=8UL, params=[], track_properties=[]),
+  )
+  source.pc.moqt.on_bidi_stream_data(sid, ok[:], false)
+  source.pull_dispatch(rt.relay, [source], 12UL, [])
+  assert_true(result.try_get() is Some(Ok(_)))
+  (rt, source, sid)
+}
+
+///|
+test "node shutdown releases L2 pulls without resetting a draining publisher" {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  for mode in ["stop", "cancel", "admin"] {
+    let stopping = mode != "admin"
+    let (rt, source, sid) = live_sibling_pull_fixture(cert)
+    let track = repair_test_track
+    let before = source.pc.moqt.open_request_streams()
+    assert_true(before > 0)
+    if mode == "stop" {
+      rt.stop()
+    }
+    ignore(rt.trigger_local_goaway("", 13000L))
+    rt.release_sibling_subscription(8UL, 14000L, cancelled=mode == "cancel")
+    assert_eq(
+      source.pc.moqt.open_request_streams(),
+      if stopping {
+        before
+      } else {
+        before - 1
+      },
+    )
+    assert_false(rt.relay.is_publisher_bound(track))
+    assert_false(source.pc.req_streams.any(entry => entry.0 == sid))
+  }
+}
+
+///|
+async test "an L2 EOF before owner shutdown must not reset the publisher" {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  for mode in ["stop after EOF", "cancel after EOF", "EOF", "unsubscribe"] {
+    let (owner, source, sid) = live_sibling_pull_fixture(cert)
+    let before = source.pc.moqt.open_request_streams()
+    let listener = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+    defer listener.close()
+    @async.with_timeout(3000, () => {
+      @async.with_task_group(group => {
+        group.spawn_bg(no_wait=true, () => {
+          owner.run_l2_loop_server(new_mirror_ctx(), listener, _ => ())
+        })
+        let tcp = @socket.Tcp::connect(listener.addr)
+        let sink = {
+          defer tcp.close()
+          assert_eq(
+            @cascade.perform_loop_client_handshake(
+              tcp,
+              b'\x02',
+              effective_l2_secret(owner.cfg)[:],
+            ),
+            b'\x01',
+          )
+          tcp.write(sibling_request_frame(repair_test_track, 9U, false))
+          let (ack, _, _) = @cascade.read_loop_frame(tcp)
+          assert_eq(ack.flags, b'\x01')
+          // Only the remote viewer now owns the upstream request.
+          owner.release_sibling_subscription(8UL, 14000L)
+          assert_eq(source.pc.moqt.open_request_streams(), before)
+          let key = @relay.encode_track_key(repair_test_track)
+          let active = owner.sibling_sinks[key][0]
+          assert_true(active.active)
+          if mode == "unsubscribe" {
+            tcp.write(
+              encode_l2_ctrl_frame(@cascade.loop_op_unsub_track, 9U, b""[:]).unwrap(),
+            )
+          }
+          active
+        }
+        // Wait for the owner to observe the peer's close before signalling
+        // the owner. No assumption about how long the TCP handshake takes.
+        while sink.active {
+          @async.sleep(1)
+        }
+        if mode == "stop after EOF" {
+          owner.stop()
+        } else if mode == "cancel after EOF" {
+          group.return_immediately(())
+        }
+        while owner.sibling_sink_count != 0 {
+          @async.sleep(1)
+        }
+      })
+    })
+    let shutting_down = mode == "stop after EOF" || mode == "cancel after EOF"
+    assert_eq(
+      source.pc.moqt.open_request_streams(),
+      if shutting_down {
+        before
+      } else {
+        before - 1
+      },
+    )
+    assert_eq(owner.sibling_sink_count, 0)
+    assert_false(owner.relay.is_publisher_bound(repair_test_track))
+    assert_false(source.pc.req_streams.any(entry => entry.0 == sid))
+  }
+}
+
+///|
 test "sibling viewers share the publisher response and release the last upstream alias" {
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
   for mode in ["ok", "missing", "disconnect", "timeout", "cancel"] {
@@ -85,6 +248,52 @@ test "sibling viewers share the publisher response and release the last upstream
     assert_false(rt.relay.is_publisher_bound(tr))
     assert_true(rt.relay.find_track(tr) is None)
   }
+}
+
+///|
+async test "a sibling stream cannot outlive a retired track after alias reuse" {
+  let owner = fetch_test_worker(b'\x01')
+  let peer = owner.relay.add_peer().unwrap()
+  let track = repair_test_track
+  let next = { ..track, name: b"next", }
+  assert_true(owner.relay.register_publisher(peer, track, 5UL) is Some(_))
+  let listener = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer listener.close()
+  @async.with_timeout(3000, () => {
+    @async.with_task_group(group => {
+      group.spawn_bg(no_wait=true, () => {
+        owner.run_l2_loop_server(new_mirror_ctx(), listener, _ => ())
+      })
+      let tcp = @socket.Tcp::connect(listener.addr)
+      defer tcp.close()
+      assert_eq(
+        @cascade.perform_loop_client_handshake(
+          tcp,
+          b'\x02',
+          effective_l2_secret(owner.cfg)[:],
+        ),
+        b'\x01',
+      )
+      tcp.write(sibling_request_frame(track, 9U, false))
+      let (ack, _, _) = @cascade.read_loop_frame(tcp)
+      assert_eq(ack.flags, b'\x01')
+      // A silent live publisher must survive a full idle interval.
+      @async.sleep(320)
+      assert_eq(owner.sibling_sink_count, 1)
+      // The engine unbinds the old alias without a peer PUBLISH_DONE.
+      assert_true(owner.relay.register_publisher(peer, next, 5UL) is Some(_))
+      assert_true(owner.relay.find_track(track) is None)
+      let (done, _, value) = @cascade.read_loop_frame(tcp)
+      assert_eq(done.op, loop_op_publish_done)
+      assert_eq(done.track_slot, 9U)
+      assert_eq(
+        @wire.decode_varint(value[:]),
+        Some((@wire.pub_done_track_ended, value.length())),
+      )
+      assert_true(owner.relay.is_publisher_bound(next))
+    })
+  })
+  assert_eq(owner.sibling_sink_count, 0)
 }
 
 ///|

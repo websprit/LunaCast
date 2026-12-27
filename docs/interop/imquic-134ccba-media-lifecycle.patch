@@ -1,0 +1,153 @@
+Optional change to the imquic MoQ demos at 134ccba28182456d3a2ee999b3b73733da76f2cb.
+https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-pub.c
+https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-sub.c
+
+Start and release endpoints on the imquic event loop. Keep the connection
+alive while closing it from the application thread, then join the event
+loop before global cleanup. The imquic library,
+demo payloads and peer negotiation stay unchanged. Apply with
+git apply --unidiff-zero in a disposable checkout of the specified revision.
+
+MIT License
+
+Copyright (c) 2024-2026 Meetecho
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+diff --git a/examples/moq-demo-lifecycle.h b/examples/moq-demo-lifecycle.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bbe16a14a2179658023a9697549252f5aae52b2
+--- /dev/null
++++ b/examples/moq-demo-lifecycle.h
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: MIT
++ * Shared by the single-endpoint MoQ publisher and subscriber demos.
++ * The first QUIC timer and its callbacks belong to the same loop.
++ */
++#ifndef IMQUIC_DEMO_LIFECYCLE_H
++#define IMQUIC_DEMO_LIFECYCLE_H
++
++#include <stdlib.h>
++#include <imquic/imquic.h>
++
++/* Exported by this revision (src/internal/loop.h). Its imquic_deinit()
++ * frees protocol state without stopping or joining the loop thread. */
++extern void imquic_loop_deinit(void);
++
++typedef struct demo_endpoint_call {
++	imquic_endpoint *endpoint;
++	imquic_connection *closing;
++	void (*action)(struct demo_endpoint_call *);
++	GAsyncQueue *done;
++} demo_endpoint_call;
++
++static gboolean demo_call_on_loop(void *data) {
++	demo_endpoint_call *call = data;
++	call->action(call);
++	g_async_queue_push(call->done, call);
++	return G_SOURCE_REMOVE;
++}
++
++/* Only call from the application thread. Do not wait on the loop itself. */
++static void demo_invoke(demo_endpoint_call *call, void (*action)(demo_endpoint_call *)) {
++	call->action = action;
++	call->done = g_async_queue_new();
++	if(imquic_schedule_timer(0, demo_call_on_loop, call) == NULL ||
++			g_async_queue_timeout_pop(call->done, 3 * G_USEC_PER_SEC) != call) {
++		g_printerr("Endpoint event loop did not respond\n");
++		exit(1);
++	}
++	g_async_queue_unref(call->done);
++}
++
++static void demo_start(demo_endpoint_call *call) {
++	imquic_start_endpoint(call->endpoint);
++}
++
++static void demo_release(demo_endpoint_call *call) {
++	imquic_shutdown_endpoint(call->endpoint);
++	if(call->closing != NULL)
++		imquic_connection_unref(call->closing);
++}
++
++/* imquic_close_connection waits for network work. Keep the connection
++ * alive across that wait. Serialize endpoint release with its callbacks. */
++static void demo_finish(demo_endpoint_call *call, void (*prepare)(demo_endpoint_call *)) {
++	demo_invoke(call, prepare);
++	if(call->closing != NULL)
++		imquic_close_connection(call->closing, 0, NULL);
++	demo_invoke(call, demo_release);
++	/* Only the main thread may join, after the last endpoint is gone. */
++	imquic_loop_deinit();
++}
++
++#endif
+diff --git a/examples/moq-pub.c b/examples/moq-pub.c
+index c9e4ff78cb8ab6360f9d829dbe0ffaf5e6ec015c..ddaf08ef83fcf1aa3b6c1fc1d53d32c177786a4b 100644
+--- a/examples/moq-pub.c
++++ b/examples/moq-pub.c
+@@ -521,0 +522,14 @@ static void imquic_demo_send_data(char *text, gboolean first, gboolean last) {
++#include "moq-demo-lifecycle.h"
++
++static void demo_prepare_close(demo_endpoint_call *call) {
++	if(moq_conn == NULL)
++		return;
++	call->closing = moq_conn;
++	imquic_connection_ref(call->closing);
++	/* We're done, check if we need to send a PUBLISH_DONE and/or an PUBLISH_NAMESPACE_DONE */
++	if(g_atomic_int_get(&started) && !g_atomic_int_get(&done_sent))
++		imquic_moq_publish_done(moq_conn, moq_request_id, IMQUIC_MOQ_PUBDONE_SUBSCRIPTION_ENDED, "Publisher left");
++	if(!options.publish)
++		imquic_moq_publish_namespace_done(moq_conn, moq_tns_request_id);
++}
++
+@@ -752 +766,2 @@ int main(int argc, char *argv[]) {
+-	imquic_start_endpoint(client);
++	demo_endpoint_call lifecycle = { .endpoint = client };
++	demo_invoke(&lifecycle, demo_start);
+@@ -809,5 +823,0 @@ int main(int argc, char *argv[]) {
+-	/* We're done, check if we need to send a PUBLISH_DONE and/or an PUBLISH_NAMESPACE_DONE */
+-	if(g_atomic_int_get(&started) && !g_atomic_int_get(&done_sent))
+-		imquic_moq_publish_done(moq_conn, moq_request_id, IMQUIC_MOQ_PUBDONE_SUBSCRIPTION_ENDED, "Publisher left");
+-	if(!options.publish)
+-		imquic_moq_publish_namespace_done(moq_conn, moq_tns_request_id);
+@@ -815 +825 @@ int main(int argc, char *argv[]) {
+-	imquic_shutdown_endpoint(client);
++	demo_finish(&lifecycle, demo_prepare_close);
+diff --git a/examples/moq-sub.c b/examples/moq-sub.c
+index f58fbdc32539001eef14f9b29bea381d5125d080..d5279a7d26896eb67a45bc3f7a83fd5caf0d351c 100644
+--- a/examples/moq-sub.c
++++ b/examples/moq-sub.c
+@@ -776,0 +777,9 @@ static void imquic_demo_connection_gone(imquic_connection *conn, uint64_t error_
++#include "moq-demo-lifecycle.h"
++
++static void demo_prepare_close(demo_endpoint_call *call) {
++	if(moq_conn == NULL)
++		return;
++	call->closing = moq_conn;
++	imquic_connection_ref(call->closing);
++}
++
+@@ -1092 +1101,2 @@ int main(int argc, char *argv[]) {
+-	imquic_start_endpoint(client);
++	demo_endpoint_call lifecycle = { .endpoint = client };
++	demo_invoke(&lifecycle, demo_start);
+@@ -1178 +1188 @@ int main(int argc, char *argv[]) {
+-	imquic_shutdown_endpoint(client);
++	demo_finish(&lifecycle, demo_prepare_close);

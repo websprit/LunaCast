@@ -91,23 +91,23 @@ Linux 下，测试工具对外部客户端执行 `taskset -c <允许的首个 CP
 
 上游 `134ccba` 的[定时器清理](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/src/quic.c#L254-L260)存在竞态。最后一项报告成功后，还可能触发另一处竞态。[控制程序](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-interop-test.c#L389)每微秒轮询一次，可能在发布者的[就绪回调](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/examples/moq-interop-test.c#L492-L497)执行前移除发布者。定时器容差允许 Linux 合并这些唤醒。调度设置可降低风险，上游源码和二进制保持原样。用 `IMQUIC_SCHEDULING=native ./scripts/interop_phase5_imquic.sh --continuous` 单独记录系统默认调度下的对照结果。非 Linux 平台默认采用系统调度。
 
-从干净的递归检出执行 `--record-pair`。发布检查使用未修改的 Linux 原版控制程序，三份外部源码都必须位于固定提交且已跟踪文件没有修改。共两轮，每轮 26 个阶段。`_build/interop/<时间戳>-upstream/round-{1,2}/` 保存版本、LunaCast、CLI、三个 imquic 程序和实际加载的动态库的 SHA-256、调度方式、TAP、标准错误、退出码、媒体日志和指标。每个阶段独立记录结果，未运行的也有状态标记。非零退出、超时、TAP 缺项、子用例失败或 GLib 严重错误都会导致检查失败。各阶段均不重试。
+从干净的递归检出执行 `--record-pair`。发布检查使用未修改的 Linux 原版控制程序、发布端和订阅端，三份外部源码都必须位于固定提交且已跟踪文件没有修改。共两轮，每轮 26 个阶段。`_build/interop/<时间戳>-upstream/round-{1,2}/` 保存版本、LunaCast、CLI、三个 imquic 程序和实际加载的动态库的 SHA-256、调度方式、TAP、标准错误、退出码、媒体日志和指标。每个阶段独立记录结果，未运行的也有状态标记。非零退出、超时、TAP 缺项、子用例失败或 GLib 严重错误都会导致检查失败。各阶段均不重试。
 
 每种传输还会单独连接新中继。第六项 `announce-subscribe` 要求发布者和订阅者都报告成功。第七项 `subscribe-before-announce` 要求控制程序发出订阅并收到响应。`.outcome` 文件记录响应结果和发布者是否已公告。没有可用发布者且未请求[等待发布者](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html#section-9.19.6)时，应立即返回错误。残留的发布者连接也可能导致超时。单独的 `late` 和 `multi-late` 阶段通过真实对象验证非零等待。
 
-两项恢复测试均强制终止已公告命名空间的 Raw QUIC 发布者，确认中继仍保留旧连接。单 Worker 测试先在该中继上运行 WebTransport 控制程序。两项测试随后都在原中继、原轨道上，由新 WebTransport 发布者向 Raw QUIC 订阅者发送时钟片段。检查 `prior.status`、`result.status` 和 `handoff.status`，核对强制退出、首个及后续对象的一致性和清理结果。最终只能保留旧连接，活跃轨道数必须归零。
+两项恢复测试均强制终止已公告命名空间的 Raw QUIC 发布者，确认中继仍保留旧连接。单 Worker 测试先在该中继上运行 WebTransport 控制程序。新 WebTransport 发布者与 Raw QUIC 订阅者随后在原中继、原轨道上交换时钟片段。再收到一次完整时钟更新且收发内容连续 200 毫秒一致、不再变化后，测试程序只停止发布者。订阅者必须收到一次 `PUBLISH_DONE` 并自行退出。两端各自必须恰好报告一次断连。
 
-20 个交付阶段在媒体检查结束后先保存 `health-after`，再向测试中继发送 `SIGTERM`。每个仍在线的 imquic 端点都必须解析一次会话级 `GOAWAY`，正常退出且最后一行为 `Bye!`。此时仍在线的订阅端不能收到轨道结束通知或流重置。两个恢复阶段还要检查中继的清理指标，因此先关闭发布端，再结束仍在线的订阅端。无论载荷是否一致，GLib 严重错误、退出后回调和缺失证据都会导致检查失败。
+检查 `prior.status`、`retirement.status`、`handoff.status` 和 `cleanup.metrics`。最终只能保留旧连接，活跃轨道和级联拉流数必须归零。其余 20 个交付阶段保存 `health-after` 后向中继发送 `SIGTERM`。每个在线端点都必须解析一次会话级 `GOAWAY`，正常退出且最后一行为 `Bye!`。节点排空时，活跃媒体流和请求流要保持到端点退出。发布端和订阅端都不能报告流重置、订阅丢失或轨道结束。正常运行时最后一名订阅者退订仍会取消上游请求。无论载荷是否一致，GLib 严重错误、退出后回调和缺失证据都会导致媒体检查失败。
 
 [草案第 9.2 节](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html#section-9.2)的会话级 `GOAWAY` 只含新 URI 和超时。[imquic 原版解析器](https://github.com/meetecho/imquic/blob/134ccba28182456d3a2ee999b3b73733da76f2cb/src/moq.c#L3925-L3933)还读取旧的请求 ID。仅上述 20 个阶段显式设置 `--imquic-legacy-goaway=true`，见 `relay-options.txt` 和 `drain.status`。默认禁用。开启后仅当客户端在 SETUP 中唯一且精确地声明 `imquic 0.0.3/alpha` 时，中继在会话级通知末尾追加下一个服务端请求 ID。请求流、普通客户端和草案编解码器不变。
 
 其他阶段核对带属性的子组、数据报和 WebTransport 两个方向，逐一比对媒体对象的组号、子组号、对象号、优先级、长度、属性数量、交付方式和时钟片段。四 Worker 测试分别覆盖直接发布和命名空间公告后的拉流，同一份快照必须显示两个 Worker 收到对象、级联活跃、观察到首帧且四份缓存预算正确。CLI 用例验证缺失轨道和 6 个候选发布者。在 6 个发布者的场景中，测试程序会在公告后暂停匹配的发布者，等另外 5 个都记录到请求再恢复该进程，避免快速响应提前取消其他请求流。6 个发布者都必须记录到请求，只有匹配源可以发送数据。单独的流重置不算收到请求。详见 `owner.status` 和 `result.status`。[交付矩阵](./protocol-matrix.zh-CN.md#直播交付验证)列出各阶段名称。外部预置中继没有本地管理指标时，结果标为 `external-unverified`，不用于发布。
 
-单 Worker 与四 Worker 各增加三项。旧发布端被强制终止后，`stale-late` 先让订阅端等待 450 ms，再启动新源。`wrong-first` 先让同命名空间的其他轨道拒绝请求，再接入正确轨道。`additional` 先确认第一路已经交付，再接入第二个发布端。新源只应收到一次匹配请求，订阅端的前五个对象必须继续与原源一致。四 Worker 对应阶段带 `multi-` 前缀。 `missing` 和 `multi-missing` 各请求两次缺失轨道。等待 0 毫秒时要求错误 16。等待 700 毫秒时要求错误 2、经过时间足够且未创建输出文件，见 `expiry.status`。
+单 Worker 与四 Worker 各增加三项。旧发布端被强制终止后，`stale-late` 先让订阅端等待 450 ms，再启动新源。`wrong-first` 先让同命名空间的其他轨道拒绝请求，再接入正确轨道。`additional` 先确认第一路已经交付，再接入第二个发布端。第二次公告前按当时的文件长度读取快照，其中至少要有两个完整的时钟片段，且快照必须与最终输出的开头逐字节一致。新源只应收到一次匹配请求，订阅端的前五个对象必须继续与原源一致。四 Worker 对应阶段带 `multi-` 前缀。 `missing` 和 `multi-missing` 各请求两次缺失轨道。等待 0 毫秒时要求错误 16。等待 700 毫秒时要求错误 2、经过时间足够且未创建输出文件，见 `expiry.status`。
 
 ### 系统默认调度对照
 
-原版控制程序可能在 TAP 输出完整后报告 GLib 错误，也可能中途因信号退出。在同一份干净检出中，下面三个命令依次用于原版严格检查、完整对照、只运行生命周期修补版。每条命令都执行两轮。
+原版控制程序可能在 TAP 输出完整后报告 GLib 错误，也可能中途因信号退出。原版发布和订阅示例在启动时也可能触发定时器断言。下列命令依次用于原版严格检查两轮、完整对照、仅运行两轮修补版。
 
 ```sh
 IMQUIC_SCHEDULING=native moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
@@ -115,9 +115,9 @@ moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native-full
 moon run --deny-warn scripts/imquic_control.mbtx -- --lifecycle-pair
 ```
 
-对照测试临时构建一份应用了[生命周期补丁](./interop/imquic-134ccba-endpoint-lifecycle.patch)的控制程序，源码 Git 对象为 `f9d44d6ef9408fb1d9767cd0deb6622ee0c74464`。首个端点在事件循环中启动，读取结果前先解除回调，关闭连接后再在事件循环中释放客户端。共享库、用例顺序、期限、断言、媒体客户端和中继二进制均保持不变，原始目录也保持干净。
+[控制程序补丁](./interop/imquic-134ccba-endpoint-lifecycle.patch)在事件循环上启动端点并解除回调。完整对照还会应用[发布和订阅示例补丁](./interop/imquic-134ccba-media-lifecycle.patch)，在所属事件循环上启动和释放端点，关闭连接期间持有引用。只在临时目录编译对照程序。两组共用未修改的 imquic 共享库、相同的中继二进制、用例、时限和断言。可在 `versions.txt` 和 `companion.txt` 中核对源码与二进制散列。
 
-Linux ARM64 保持系统默认调度，对两种控制程序各执行完整的两轮。每轮 26 个阶段、19 个控制进程、49 个顶层 TAP 用例。Linux x86-64 的 `--compare-native` 每轮只执行共享中继和两个独立中继的控制阶段，共 3 个阶段、4 个进程、28 项。各轮记录分别保存在 `_build/interop-native/`，`summary.txt` 中的 `passed` 表示实际结果，`reviewed` 表示证据符合对照要求。原版失败不会改写为通过。
+Linux ARM64 保持系统默认调度，对两组客户端各执行完整的两轮。每轮 26 个阶段、19 个控制进程、49 个顶层 TAP 用例。Linux x86-64 的 `--compare-native` 每轮只执行共享中继和两个独立中继的控制阶段，共 3 个阶段、4 个进程、28 项。各轮记录分别保存在 `_build/interop-native/`，`summary.txt` 中的 `passed` 表示实际结果，`reviewed` 表示证据符合对照要求。原版失败不会改写为通过。
 
 原版控制程序在对照中失败时，仅接受特定的 `g_source_destroy` 引用计数断言或已定位的离线故障栈。定时器异常前的 TAP 必须是预期成功序列的完整前缀，退出回调异常则要求包含末项且全部用例通过。每个阶段结束或主动排空前须验证中继健康。媒体错误、其他异常、证据缺失和修补版失败都会阻断对照。[独立复现方法](./interop/imquic-lifecycle.zh-CN.md)列出了栈帧与适用边界。
 

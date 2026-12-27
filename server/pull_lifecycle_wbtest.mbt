@@ -1,20 +1,11 @@
 ///|
-test "paused request cannot be acknowledged before upstream establishment" {
-  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
-  let relay = @relay.RelayEngine::new()
-  let owner = RepairTestPeer::new(relay, cert)
-  let viewer = RepairTestPeer::new(relay, cert)
-  let samples = []
-  assert_true(
-    relay.publish_namespace(owner.pc.peer_id, repair_test_track.track_ns, _ => {
-      ()
-    }),
-  )
-  let body = @wire.encode_control_msg(
-    Subscribe(request_id=0UL, track=repair_test_track, params=[
-      { ptype: @wire.param_paused, value: U8(b'\x01'), },
-    ]),
-  )
+fn RepairTestPeer::submit_subscription(
+  viewer : RepairTestPeer,
+  owner : RepairTestPeer,
+  relay : @relay.RelayEngine,
+  body : Bytes,
+  samples : Array[UInt64],
+) -> Unit raise {
   viewer.client.write(0UL, body, fin=false)
   for pkt in viewer.client.poll_out(90000L) {
     viewer.endpoint.recv(
@@ -33,13 +24,38 @@ test "paused request cannot be acknowledged before upstream establishment" {
     find_conn_by_peer=p => repair_test_find([owner, viewer], p),
     on_sub_ok_ms=ms => samples.push(ms),
   )
-  let reply = fn(now : Int64) -> Bytes raise {
-    while viewer.endpoint.poll_out(now) is Some((pkt, _)) {
-      viewer.client.recv(pkt, now)
-    }
-    viewer.client.read(0UL)
+}
+
+///|
+fn RepairTestPeer::read_subscription_reply(
+  viewer : RepairTestPeer,
+  now : Int64,
+) -> Bytes raise {
+  while viewer.endpoint.poll_out(now) is Some((pkt, _)) {
+    viewer.client.recv(pkt, now)
   }
-  let ack = !reply(102000L).is_empty()
+  viewer.client.read(0UL)
+}
+
+///|
+test "paused request cannot be acknowledged before upstream establishment" {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  let relay = @relay.RelayEngine::new()
+  let owner = RepairTestPeer::new(relay, cert)
+  let viewer = RepairTestPeer::new(relay, cert)
+  let samples = []
+  assert_true(
+    relay.publish_namespace(owner.pc.peer_id, repair_test_track.track_ns, _ => {
+      ()
+    }),
+  )
+  let body = @wire.encode_control_msg(
+    Subscribe(request_id=0UL, track=repair_test_track, params=[
+      { ptype: @wire.param_paused, value: U8(b'\x01'), },
+    ]),
+  )
+  viewer.submit_subscription(owner, relay, body, samples)
+  let ack = !viewer.read_subscription_reply(102000L).is_empty()
   let n = owner.pc.upstream_pulls.length()
   let bound = relay.is_publisher_bound(repair_test_track)
   assert_true(!ack && n == 1 && !bound && samples.is_empty())
@@ -51,7 +67,7 @@ test "paused request cannot be acknowledged before upstream establishment" {
   owner.pull_dispatch(relay, [owner, viewer], 125UL, samples)
   assert_true(relay.is_publisher_bound(repair_test_track))
   assert_eq(samples, [25UL])
-  let wire = reply(127000L)
+  let wire = viewer.read_subscription_reply(127000L)
   assert_true(@wire.decode_control_msg(wire[:]) is Some((SubscribeOk(..), _)))
   assert_eq(relay.active_unpaused_subscribers(repair_test_track), 0)
   assert_true(
@@ -326,6 +342,62 @@ test "shared pull observes each viewer deadline including an ACK on the boundary
 }
 
 ///|
+test "local peer cleanup during shutdown cannot race GOAWAY in either direction" {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  for source_left in [true, false] {
+    for stopping in [false, true] {
+      let (rt, source, sid) = live_sibling_pull_fixture(cert)
+      let viewer = RepairTestPeer::new(rt.relay, cert)
+      let track = repair_test_track
+      rt.peer_to_cid[viewer.pc.peer_id] = b"viewer"
+      rt.conns[b"viewer"] = viewer.pc
+      rt.sess_refs[b"viewer"] = viewer.sess
+      let body = @wire.encode_control_msg(
+        Subscribe(request_id=0UL, track~, params=[]),
+      )
+      viewer.submit_subscription(source, rt.relay, body, [])
+      let ack = viewer.read_subscription_reply(102000L)
+      assert_true(
+        @wire.decode_control_msg(ack[:]) is Some((SubscribeOk(..), _)),
+      )
+      rt.release_sibling_subscription(8UL, 110000L)
+      let before = source.pc.moqt.open_request_streams()
+      assert_true(before > 0)
+      assert_true(rt.relay.is_publisher_bound(track))
+      if stopping {
+        rt.stop()
+      }
+      assert_eq(rt.trigger_local_goaway("", 120000L), 2)
+      let gone = if source_left { source.pc } else { viewer.pc }
+      rt.peer_to_cid.remove(gone.peer_id)
+      rt.cleanup_dead_peer(new_mirror_ctx(), gone, 130000L)
+      assert_true(rt.relay.peer_stats(gone.peer_id) is None)
+      assert_false(rt.relay.is_publisher_bound(track))
+      if source_left {
+        let message = viewer.read_subscription_reply(132000L)
+        if stopping {
+          assert_true(message.is_empty())
+        } else {
+          assert_true(
+            @wire.decode_control_msg(message[:]) is Some((PublishDone(..), _)),
+          )
+        }
+      } else {
+        assert_false(source.pc.req_streams.any(entry => entry.0 == sid))
+        assert_eq(
+          source.pc.moqt.open_request_streams(),
+          if stopping {
+            before
+          } else {
+            before - 1
+          },
+        )
+      }
+    }
+  }
+}
+
+///|
 test "last viewer timeout immediately releases all pending candidates" {
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
   let relay = @relay.RelayEngine::new()
@@ -375,4 +447,58 @@ test "L2 announcement matches preserve slot generation and reject malformed addr
   @wire.write_varint(excessive, 0x100000000UL)
   excessive.write_byte(b'\x00')
   assert_true(decode_announcement(73U, excessive.to_bytes()[:]) is None)
+}
+
+///|
+test "an upstream connection loss ends its L2 sinks even without PUBLISH_DONE" {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  for replaced in [false, true] {
+    let rt = fetch_test_worker(b'\x01')
+    let source = RepairTestPeer::new(rt.relay, cert)
+    let pc = source.pc
+    let owner = pc.peer_id
+    rt.peer_to_cid[owner] = b"source"
+    rt.conns[b"source"] = pc
+    rt.sess_refs[b"source"] = source.sess
+    let track = repair_test_track
+    assert_true(rt.relay.publish_namespace(owner, track.track_ns, _ => ()))
+    let reply = rt.subscribe_sibling(track, 1UL, 10000L).unwrap().unwrap()
+    let sid = pc.upstream_pulls[0].srv_bsid
+    let raw = @wire.encode_control_msg(
+      SubscribeOk(track_alias=5UL, params=[], track_properties=[]),
+    )
+    pc.moqt.on_bidi_stream_data(sid, raw[:], false)
+    source.pull_dispatch(rt.relay, [source], 18UL, [])
+    assert_true(reply.try_get() is Some(Ok(_)))
+    assert_true(pc.req_streams.any(entry => entry.1 is UpstreamSub(_, _, 5UL)))
+    assert_true(pc.published_tracks.is_empty())
+    let sink : SiblingSubSink = {
+      peer_slot: b'\x02',
+      track_slot: 1U,
+      tx_queue: @async.Queue(kind=Blocking(4)),
+      queued_frames: 1,
+      active: true,
+      final_status: None,
+    }
+    assert_true(sink.tx_queue.try_put(b"last object"))
+    rt.sibling_sinks[@relay.encode_track_key(track)] = [sink]
+    rt.sibling_sink_count = 1
+    if replaced {
+      let next = rt.relay.add_peer().unwrap()
+      assert_true(rt.relay.register_publisher(next, track, 8UL) is Some(_))
+    }
+    rt.peer_to_cid.remove(owner)
+    rt.cleanup_dead_peer(new_mirror_ctx(), pc, 100_000L)
+    assert_eq(rt.relay.is_publisher_bound(track), replaced)
+    assert_eq(sink.active, replaced)
+    assert_eq(sink.tx_queue.try_get(), Some(b"last object"))
+    if replaced {
+      assert_eq(sink.final_status, None)
+      assert_eq(sink.tx_queue.try_get(), None)
+    } else {
+      assert_eq(sink.final_status, Some(@wire.pub_done_going_away))
+      assert_eq(sink.tx_queue.try_get(), Some(b""))
+      assert_eq(sink.tx_queue.try_get(), None)
+    }
+  }
 }

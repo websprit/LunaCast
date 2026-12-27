@@ -193,7 +193,7 @@ flowchart TD
 - Worker 0 按命名空间合并本机发布者，在最后一个发布者离开后撤销路由。默认租期 10 秒，约每 3.33 秒续租。写入确认后才记为成功，普通路由写入失败时按 200 毫秒至 2 秒退避重试。
 - 同一节点的 Worker 需运行相同版本。除即时增量外，各 Worker 每 3 秒发送一次分块的所有权快照（L2 操作码 `0x17`），Worker 0 同时接收各进程的 L3 拉流需求。接收端只应用完整快照，10 秒没有更新则移除该 Worker 的所有权。Worker 0 每 5 秒及同伴重启后刷新远端目录镜像。
 - 独立 `FETCH` 先在接入 Worker 鉴权。发布者在同机其他 Worker 时，按完整命名空间及其上级公告查找持有者，通过一次性双向认证的回环连接发送查询（操作码 `0x18`）。不转发令牌，不创建实时订阅。持有者按原请求 ID、位置范围、排序、过滤和有效期读取缓存。返回前再次检查授权与静音状态。每个对端最多同时发起 4 个查询，每个 Worker 的入站和出站查询各限 16 个，每次最多 2 MiB、2 秒。
-- 精确视频补帧优先使用接入端的本地缓存。持有者返回结果时，原订阅和发布者须仍然有效，且不能达到 500 毫秒的补帧时限。实时级联结束时，持有者先发完已排队的对象，再转发 `PUBLISH_DONE` 终止状态（操作码 `0x19`）。 整个节点停机时，Worker 保留 L2 发布者别名，直到发完 `GOAWAY`。若连接突然关闭且没有终止帧，接收端会留出一个 20 毫秒的时钟周期处理同时到达的停机信号。收到明确的 `PUBLISH_DONE` 时仍立即处理。
+- 精确视频补帧优先使用接入端的本地缓存。持有者返回结果时，原订阅和发布者须仍然有效，且不能达到 500 毫秒的补帧时限。实时级联结束时，持有者先发完已排队的对象，再转发 `PUBLISH_DONE` 终止状态（操作码 `0x19`）。若上游发布者在发送结束通知前断连，持有者会检查已确认的订阅请求，只结束没有替代发布者的级联转发。复用别名也可能移除旧轨道。转发端在现有的 250 毫秒空闲检查时核对轨道是否仍存在，静默本身不会令订阅结束。整个节点停机时，Worker 保留 L2 发布者别名，直到发完 `GOAWAY`。若级联连接突然中断且没有终止帧，两端均留出 20 毫秒处理同时到达的停机信号。持有者立即停止向该连接排入对象，在这段时间内保留上游引用，避免在发送 `GOAWAY` 前重置发布者的请求。收到明确的 `PUBLISH_DONE` 或 `UNSUB_TRACK` 时立即处理。
 - 三级级联最多跟踪 256 个聚合前缀。首次公告及路径变更按先进先出顺序共享令牌桶，续租和撤销各自独立调度。本地发布者优先。实际容量还受后端写入延迟限制。
 - 通过 `lunacast_route_leases` 查看普通和级联路由的待处理、有效及已过期数量，结合 `lunacast_route_write_failures_total` 识别写入失败。指标反映 Worker 最后一次确认的状态，目录丢失数据后，指标与实际状态之间可能存在短暂差异。
 - `server/directory_sync.mbt` 负责心跳和增量同步，`route_leases.mbt` 管理普通路由，`route_owners.mbt` 处理同机所有权，`route_mirror.mbt` 刷新远端镜像。L2 控制写入超时为 250 毫秒，连接与握手共用 1 秒。一次性的撤权、静音、房间和排空广播可绕过连接失败后的 500 毫秒退避。Worker 重启后若回放失败，下次按最新策略和房间状态重试。
@@ -326,7 +326,7 @@ Windows CI 分别检查 Native 和 Wasm-GC。`moonbitlang/async@0.22.11` 的 Win
    - **禁止设置易触发 Linux CFS 调度冻结的 CPU `limits`**，使用 `requests.cpu` 配合独占核/Static CPU Manager 保障确定性低抖动。
 2. **零中断滚动升级（Make-Before-Break Graceful Drain）**：
    - K8s 配置 `PodDisruptionBudget`、`service-headless.yaml`、动态 `--node-id-from-hostname` / `LUNACAST_NODE_ID` 节点身份、分离 `/livez` + `/readyz`（排空期回 `503`）与充足 `terminationGracePeriodSeconds`；
-   - 收到 `SIGTERM` → Worker 0 立刻通过 `ClusterDirectory` 将节点标为 `Draining`（拒接新 Initial）→ 所有 Worker 向在线连接下发 MOQT **`GOAWAY(new_session_uri)`** + WebTransport **`DRAIN_WEBTRANSPORT_SESSION (0x78ae)`**，触发客户端 `SessionDraining` 事件以便业务侧平滑重连至健康节点。 监督进程先停止接纳新连接，保留已有连接的双向路由，等 Worker 排空并被回收后再结束 UDP 路由。子进程的强制终止上限为排空宽限期加 500 ms。 旧版 imquic 可按[互操作指南](./build-and-interop.zh-CN.md)显式启用会话级 GOAWAY 兼容选项。
+   - 收到 `SIGTERM` → Worker 0 立刻通过 `ClusterDirectory` 将节点标为 `Draining`（拒接新 Initial）→ 所有 Worker 向在线连接下发 MOQT **`GOAWAY(new_session_uri)`** + WebTransport **`DRAIN_WEBTRANSPORT_SESSION (0x78ae)`**，触发客户端 `SessionDraining` 事件以便业务侧平滑重连至健康节点。 监督进程先停止接纳新连接，保留已有连接的双向路由，等 Worker 排空并被回收后再结束 UDP 路由。子进程的强制终止上限为排空宽限期加 500 ms。节点停机期间，若本地 QUIC 或 QMUX 对端退出，中继会释放订阅，避免向正在接收 `GOAWAY` 的对端额外发送流重置或终止通知。仅通过管理接口排空时，正常的退订和发布结束通知仍会送达。 旧版 imquic 可按[互操作指南](./build-and-interop.zh-CN.md)显式启用会话级 GOAWAY 兼容选项。
 3. **多实体机 / 多 VM 混合组网**：
    - 双地址分离：`--public-uri`（`public_uri`，外部客户端公网接入 URI）与 `--mesh-advertise`（`mesh_advertise` / `NodeRecord.mesh_addr`，内网高速跨机级联）；
    - `ClusterDirectory`（Seam 5）提供四种零第三方依赖可插拔 Adapter（`EtcdDirectory`、`RedisDirectory`、`StaticGossipDirectory` 256-bit `HMAC-SHA256`、`StandaloneDirectory`），在同步命名空间路由的同时全局复制集群治理策略（按房间 `"room/<room_id>/<uid>"` 隔离的 Max-Semilattice `SubjectRevocation` 踢人作废世代——跨节点重启持久化、不误伤其他房间同名 `uid`，目录写入失败显式返回 `503` / `cluster_synced: false` + 支持 `@role:<role>` 通配的 LWW `TrackMuteRecord` 轨道静音）。

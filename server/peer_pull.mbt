@@ -229,6 +229,7 @@ fn UpstreamPull::cancel_remaining(
   now_us : Int64,
   find : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
   sockets : Map[@relay.PeerId, ActiveWsPeer],
+  shutdown~ : Bool = false,
 ) -> Unit {
   for peer, sid in self.routes.active {
     guard pull_endpoint(peer, now_us, find, sockets) is Some(other) else {
@@ -237,8 +238,10 @@ fn UpstreamPull::cancel_remaining(
     for i, record in other.upstream_pulls {
       if record.srv_bsid == sid && record.track_id == self.track_id {
         ignore(other.upstream_pulls.remove(i))
-        ignore(other.moqt.cancel_request(sid))
-        (other.flush)()
+        if !shutdown {
+          ignore(other.moqt.cancel_request(sid))
+          (other.flush)()
+        }
         break
       }
     }

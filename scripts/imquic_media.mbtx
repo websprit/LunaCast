@@ -3,6 +3,7 @@ import {
   "moonbitlang/async",
   "moonbitlang/async/fs",
   "moonbitlang/async/process",
+  "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/env",
   "moonbitlang/core/string",
 }
@@ -269,6 +270,10 @@ fn self_test() -> Unit raise {
   let final_log = "Shutting down client\nBye!\n"
   guard clean_exit(final_log, "") &&
     !clean_exit(final_log + "Stream 1 has been reset by the peer\n", "") &&
+    !clean_exit(
+      final_log + "[moq-sub/1] Connection closed: 0 (no reason)\n",
+      "",
+    ) &&
     !clean_exit("Stopping publisher, please wait...\n", "") &&
     !clean_exit(final_log, "GLib-CRITICAL: g_hash_table_lookup") &&
     !clean_exit("GLib-ERROR\n" + final_log, "") else {
@@ -281,12 +286,18 @@ fn self_test() -> Unit raise {
     !saw_goaway("Error parsing MoQ message\n" + good) else {
     fail("Expected exactly one parsed GOAWAY")
   }
-  guard clean_viewer_drain(good + final_log) &&
-    !clean_viewer_drain(
+  guard clean_media_drain(good + final_log) &&
+    !clean_media_drain(
       good + "Subscription via ID 0 is done, using 1 streams\n" + final_log,
     ) &&
-    !clean_viewer_drain(
+    !clean_media_drain(
       "Stream 7 has been reset by the peer\n" + good + final_log,
+    ) &&
+    !clean_media_drain(
+      good + "[moq-pub/1] Stream 1 has been reset by the peer\n" + final_log,
+    ) &&
+    !clean_media_drain(
+      good + "No such subscription '0' served by this connection\n" + final_log,
     ) else {
     fail("A node shutdown must not terminate a live publication")
   }
@@ -335,6 +346,9 @@ fn self_test() -> Unit raise {
       1,
     ) &&
     !continuing_delivery(five, "", all, 1) &&
+    !continuing_delivery(five, "2026-01-01 01:02:\n", all, 1) &&
+    !continuing_delivery(five, head + "0", all, 1) &&
+    !continuing_delivery(five, "4026-01-01 01:02:\n03\n", all, 1) &&
     !continuing_delivery(five, all, all, 1) &&
     !continuing_delivery(five, "00", all, 1) &&
     !continuing_delivery(five, head, all + "03\n", 1) &&
@@ -346,6 +360,31 @@ fn self_test() -> Unit raise {
   let cleanup = "lunacast_active_peers{} 1\nlunacast_active_tracks{} 0\n" +
     "lunacast_subscribe_setup_duration_ms_count{} 2\nlunacast_upstream_setup_duration_ms_count{} 2\n" +
     "lunacast_objects_in_total{} 4\nlunacast_objects_fanned_out_total{} 4\n"
+  let done = "Subscription via ID 0 is done, using 1 streams: status 3 (Publisher left)\n"
+  guard recovery_done(done + final_log) &&
+    recovery_done(done.replace(old="status 3", new="status 4")) &&
+    !recovery_done(done.replace(old="status 3", new="status 1")) &&
+    !recovery_done(done.replace(old="1 streams", new="0 streams")) &&
+    !recovery_done(done + "Stopping subscriber, please wait...") &&
+    !recovery_done(done + done) &&
+    !recovery_done(final_log) else {
+    fail("The relay must end a recovered subscription before the viewer exits")
+  }
+  let gone = "MoQ connection gone\n"
+  guard disconnected(gone + final_log) &&
+    !disconnected(final_log) &&
+    !disconnected(gone + gone + final_log) &&
+    !disconnected(gone) &&
+    publisher_retired(cleanup, false) &&
+    publisher_retired(cleanup.replace(old="peers{} 1", new="peers{} 2"), false) &&
+    !publisher_retired(cleanup.replace(old="peers{} 1", new="peers{} 3"), false) &&
+    !publisher_retired(
+      cleanup.replace(old="tracks{} 0", new="tracks{} 1"),
+      false,
+    ) &&
+    !publisher_retired(cleanup, true) else {
+    fail("A zero exit without publisher retirement is not a clean handoff")
+  }
   guard recovery_ok(cleanup, delivered=4) &&
     !recovery_ok(cleanup) &&
     !recovery_ok(cleanup, delivered=3) &&
@@ -436,6 +475,55 @@ fn cli_delivery(source : String, data : String) -> Bool {
 }
 
 ///|
+/// Capture an append-only file at one byte length. An EOF probe on a growing
+/// regular file can otherwise combine different writes in the same snapshot.
+async fn read_prefix(file : @fs.File, size : Int64) -> String {
+  guard size >= 0L && size <= 2_147_483_647L else {
+    fail("Invalid interop capture length")
+  }
+  if size == 0L {
+    return ""
+  }
+  let bytes = file.read_exactly_at(size.to_int(), position=0L)
+  @utf8.decode(bytes[:])
+}
+
+///|
+async fn live_log(path : String) -> String {
+  let file = @fs.open(path, mode=ReadOnly)
+  defer file.close()
+  read_prefix(file, file.size())
+}
+
+///|
+async fn check_snapshot() -> Unit {
+  let tmp = @fs.tmpdir(prefix="lunacast-clock-")
+  defer @fs.rmdir(tmp, recursive=true)
+  let path = tmp + "/frames.txt"
+  let head = "2026-12-27 03:56:\n"
+  @fs.write_file(path, head)
+  let file = @fs.open(path, mode=ReadOnly)
+  defer file.close()
+  let initial = file.size()
+  @fs.write_file(path, "46\n", append=true, create_mode=OpenExisting)
+  let first = file.size()
+  @fs.write_file(path, "47\n", append=true, create_mode=OpenExisting)
+  assert_eq(read_prefix(file, 0L), "")
+  assert_eq(read_prefix(file, initial), head)
+  assert_eq(read_prefix(file, first), head + "46\n")
+  assert_eq(live_log(path), head + "46\n47\n")
+}
+
+///|
+fn complete_clock_prefix(data : String) -> Bool {
+  data.has_suffix("\n") &&
+  data.split_once("\n") is Some((date, rest)) &&
+  date.length() == 17 &&
+  rest.split_once("\n") is Some((seconds, _)) &&
+  seconds.length() == 2
+}
+
+///|
 /// Compare the captured prefix, the final output and a single completed
 /// publisher log per process. Keep I/O outside the verdict.
 fn continuing_delivery(
@@ -449,7 +537,7 @@ fn continuing_delivery(
   meta.length() >= 5 &&
   !meta.contains("invalid source") &&
   parts.length() == meta.length() &&
-  !before.is_empty() &&
+  complete_clock_prefix(before) &&
   data.has_prefix(before) &&
   data.length() > before.length() &&
   data == parts[:5].to_owned().join("\n") + "\n"
@@ -570,11 +658,11 @@ async fn check_rendezvous(
         let viewer = subscribe(false)
         first = Some(viewer)
         for _ in 0..<100 {
-          let asked = @fs.read_file(dir + "/pub-1.out").text().contains(tag)
+          let asked = live_log(dir + "/pub-1.out").contains(tag)
           if additional && @fs.exists(data_path) {
-            before = @fs.read_file(data_path).text()
+            before = live_log(data_path)
           }
-          if asked && (!additional || !before.is_empty()) {
+          if asked && (!additional || complete_clock_prefix(before)) {
             break
           }
           @async.sleep(20)
@@ -584,8 +672,12 @@ async fn check_rendezvous(
         }
         guard viewer.try_wait() is None &&
           pubs[0].try_wait() is None &&
-          @fs.read_file(dir + "/pub-1.out").text().contains(tag) &&
-          (if wrong { !@fs.exists(data_path) } else { !before.is_empty() }) else {
+          live_log(dir + "/pub-1.out").contains(tag) &&
+          (if wrong {
+            !@fs.exists(data_path)
+          } else {
+            complete_clock_prefix(before)
+          }) else {
           fail("No matching first-source condition before second announcement")
         }
         if additional {
@@ -625,9 +717,7 @@ async fn check_rendezvous(
         if publisher.try_wait() is Some(_) {
           break
         }
-        if @fs.read_file(path + ".out")
-          .text()
-          .contains("Publish Namespace '0' accepted") {
+        if live_log(path + ".out").contains("Publish Namespace '0' accepted") {
           ready = true
           break
         }
@@ -637,13 +727,12 @@ async fn check_rendezvous(
     if additional {
       guard first is Some(sub) else { fail("No viewer") }
       for _ in 0..<100 {
-        if @fs.read_file(dir + "/pub-2.out").text().contains(tag) {
+        if live_log(dir + "/pub-2.out").contains(tag) {
           break
         }
         @async.sleep(15)
       }
-      guard sub.try_wait() is None &&
-        @fs.read_file(dir + "/pub-2.out").text().contains(tag) else {
+      guard sub.try_wait() is None && live_log(dir + "/pub-2.out").contains(tag) else {
         fail(
           "Additional publisher did not receive a subscription during live delivery",
         )
@@ -676,7 +765,7 @@ async fn check_rendezvous(
             while pending.try_wait() is None && winner.try_wait() is None {
               let logs = []
               for i in 1..<=count {
-                logs.push(@fs.read_file(dir + "/pub-\{i}.out").text())
+                logs.push(live_log(dir + "/pub-\{i}.out"))
               }
               if other_publishers_requested(logs, owner, target) {
                 return true
@@ -801,6 +890,88 @@ async fn check_rendezvous(
 }
 
 ///|
+fn publisher_retired(body : String, multi : Bool) -> Bool {
+  let workers = if multi { 4 } else { 1 }
+  // The SIGKILL'ed connection is still live. PUBLISH_DONE may already have
+  // caused the subscriber to leave on its own.
+  let peers = metric(body, "active_peers", workers~)
+  (peers == 1 || peers == 2) &&
+  metric(body, "active_tracks", workers~) == 0 &&
+  (!multi || metric(body, "cascade_active_pulls", workers~) == 0)
+}
+
+///|
+/// The demo exits by itself on PUBLISH_DONE. An explicit end and an abrupt
+/// publisher disconnect can race, but neither may strand the subscriber.
+fn recovery_done(log : String) -> Bool {
+  let notice = "Subscription via ID 0 is done, using "
+  let mut seen = false
+  for line in log.split("\n") {
+    guard line.split_once(notice) is Some((_, detail)) else { continue }
+    guard !seen &&
+      detail.split_once(" streams: status ") is Some((count, status)) &&
+      (@string.parse_int(count) catch { _ => 0 }) > 0 &&
+      (status.has_prefix("3 (") || status.has_prefix("4 (")) else {
+      return false
+    }
+    seen = true
+  }
+  seen && !log.contains("Stopping subscriber, please wait...")
+}
+
+///|
+fn disconnected(log : String) -> Bool {
+  finished(log) && log.split("MoQ connection gone").count() == 2
+}
+
+///|
+/// Observe a complete clock tick, then a quiet interval inside the one-second
+/// publication period. Do not interrupt PUBLISH_DONE with a viewer reset.
+async fn settled_objects(dir : String, mode : String, before : Int32) -> Int32 {
+  // A minute boundary can produce two data objects in the same tick.
+  // Require matching complete logs throughout two 100 ms demo poll periods.
+  let mut last = 0
+  let mut stable = 0
+  for _ in 0..<70 {
+    @async.sleep(25)
+    let (n, exact) = validate(
+      live_log(dir + "/pub.out"),
+      live_log(dir + "/sub.out"),
+      mode,
+    )
+    if exact && n > before && last == n {
+      stable += 1
+      if stable >= 8 {
+        return n
+      }
+    } else {
+      stable = 0
+    }
+    last = if exact { n } else { 0 }
+  }
+  0
+}
+
+///|
+async fn observe_retirement(dir : String, admin : String, multi : Bool) -> Bool {
+  let path = dir + "/publisher.metrics"
+  // Sibling workers report metrics once per second.
+  for _ in 0..<30 {
+    if @process.run(
+        "curl",
+        ["--noproxy", "*", "-fsS", "--max-time", "2", admin + "/metrics"],
+        stdout=@process.redirect_to_file(path),
+      ) ==
+      0 &&
+      publisher_retired(@fs.read_file(path).text(), multi) {
+      return true
+    }
+    @async.sleep(100)
+  }
+  false
+}
+
+///|
 async fn finish_client(child : @process.Process) -> Int32 {
   if child.try_wait() is Some(exit) {
     return exit
@@ -822,10 +993,11 @@ fn saw_goaway(output : String) -> Bool {
 }
 
 ///|
-fn clean_viewer_drain(log : String) -> Bool {
+fn clean_media_drain(log : String) -> Bool {
   saw_goaway(log) &&
   !log.contains("is done, using") &&
-  !log.contains("has been reset by the peer")
+  !log.contains("has been reset by the peer") &&
+  !log.contains("No such subscription")
 }
 
 ///|
@@ -850,6 +1022,7 @@ async fn main {
   let args = @env.args()
   if args.length() == 2 && args[1] == "--self-test" {
     self_test()
+    check_snapshot()
     return
   }
   guard args is [_, dir, prefix, mode, host, port, admin, cpu] else {
@@ -943,13 +1116,20 @@ async fn main {
     // Stop directly after another complete clock tick, away from the
     // publication boundary. Validate the entire final logs after both exits.
     let sub_path = dir + "/sub.out"
-    let before = objects(@fs.read_file(sub_path).text(), false).0.length()
-    for _ in 0..<70 {
-      @async.sleep(25)
-      if objects(@fs.read_file(sub_path).text(), false).0.length() > before {
-        break
+    let before = objects(live_log(sub_path), false).0.length()
+    let local_recovery = recovery && admin != "-"
+    let settled = if local_recovery {
+      settled_objects(dir, mode, before)
+    } else {
+      for _ in 0..<70 {
+        @async.sleep(25)
+        if objects(live_log(sub_path), false).0.length() > before {
+          break
+        }
       }
+      0
     }
+    let mut released = !local_recovery
     let active = subscriber.try_wait() is None && publisher.try_wait() is None
     let drain = admin != "-" &&
       !recovery &&
@@ -961,16 +1141,26 @@ async fn main {
         @async.with_timeout_opt(4000, () => subscriber.wait()).unwrap_or(124),
       )
     } else {
-      // Recovery requires a live relay after publisher retirement. Close
-      // in order so a subscriber cannot cancel a finishing publication.
       let first = finish_client(publisher)
-      (first, finish_client(subscriber))
+      if local_recovery {
+        // A signal to the viewer would conceal an orphaned L2 pull and can
+        // interrupt shutdown after the PUBLISH_DONE callback already fired.
+        released = observe_retirement(dir, admin, multi)
+        (
+          first,
+          @async.with_timeout_opt(5000, () => subscriber.wait()).unwrap_or(124),
+        )
+      } else {
+        (first, finish_client(subscriber))
+      }
     }
     let sent = @fs.read_file(dir + "/pub.out").text()
     let received = @fs.read_file(sub_path).text()
+    let callbacks = disconnected(sent) && disconnected(received)
+    let notified = recovery_done(received)
     let closed = finished(sent) &&
       finished(received) &&
-      (!drain || (saw_goaway(sent) && clean_viewer_drain(received)))
+      (!drain || (clean_media_drain(sent) && clean_media_drain(received)))
     let clean = glib_ok(sent, @fs.read_file(dir + "/pub.err").text()) &&
       glib_ok(received, @fs.read_file(dir + "/sub.err").text())
     let (n, equal) = validate(sent, received, mode)
@@ -1004,6 +1194,11 @@ async fn main {
       }
     }
     let passed = active &&
+      released &&
+      (
+        !local_recovery ||
+        (settled > 0 && settled == n && callbacks && notified)
+      ) &&
       retired &&
       accepted &&
       (
@@ -1035,6 +1230,10 @@ async fn main {
     }
     let result = "\{mode} active=\{active} pub=\{p} sub=\{s} objects=\{n} exact=\{equal} metrics=\{evidence} closed=\{closed} glib_ok=\{clean} passed=\{passed}"
     if recovery {
+      @fs.write_file(
+        dir + "/retirement.status",
+        "settled=\{settled} released=\{released} callbacks=\{callbacks} notified=\{notified}\n",
+      )
       @fs.write_file(
         dir + "/handoff.status",
         "objects=\{n} group_end=\{endings} retired=\{retired}\n",

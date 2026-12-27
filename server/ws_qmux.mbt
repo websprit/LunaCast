@@ -221,25 +221,8 @@ async fn handle_ws_qmux_session_core(
       }
     }
     wp.bwe.clear()
-    let find_conn = fn(pid : @relay.PeerId) { rt.find_conn_by_peer(pid) }
-    let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
-      dispatch_upstream_action(
-        uact,
-        end_us,
-        end_ms,
-        find_conn,
-        rt.relay,
-        ws_peers=rt.ws_peers,
-      )
-    }
-    ignore(
-      rt.relay.remove_peer(
-        peer_id,
-        on_upstream=handle_upstream,
-        on_notify=note => rt.deliver_ns_any(note, end_us),
-        on_downstream=dc => rt.deliver_dc_any(dc, end_us),
-      ),
-    )
+    rt.remove_transport_peer(peer_id, end_us)
+    rt.close_disconnected_pull_sinks(req_streams)
     for pfx in ws_pub_prefixes {
       rt.remove_local_ns_if_unused(pfx, ctx.pending_ns_withdraws)
     }
