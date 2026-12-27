@@ -145,6 +145,25 @@ test("PlaygroundSandbox exercises real Wasm-GC MOQT, LOC-05, MSF, SFrame E2EE, E
     assert.equal(sandbox.catalogTracks.length, 3);
     assert.equal(sandbox.stats.catalogDeltasApplied, 2);
 
+    // 11. Binary WebCodecs H.264/VP8 bitstream round-trip (cleartext + E2EE + congestion shedding)
+    const fakeAnnexB = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xaa, 0xbb]);
+    const binEnc = await sandbox.sendEncodedVideoChunk({
+      bytes: fakeAnnexB,
+      isKeyframe: true,
+      codec: "avc1.42001e",
+    });
+    assert.equal(binEnc.dropped, false);
+    assert.equal(binEnc.e2eeError, null);
+    assert.deepEqual(Array.from(binEnc.decryptedBytes), Array.from(fakeAnnexB));
+
+    const binShed = await sandbox.sendEncodedVideoChunk({
+      bytes: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a]),
+      isKeyframe: false,
+      dropIfDelta: true,
+    });
+    assert.equal(binShed.dropped, true);
+    assert.equal(binShed.decryptedBytes, null);
+
     assert.ok(sandbox.wireLog.length > 10);
   } finally {
     sandbox.close();

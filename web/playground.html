@@ -94,6 +94,51 @@
       </div>
     </section>
 
+    <section class="card" aria-labelledby="videoStageHeading">
+      <div class="video-stage-header">
+        <h2 id="videoStageHeading">Live Video Stage (Real WebCodecs -> MoonBit Wasm-GC MOQT -> VideoDecoder)</h2>
+        <span id="videoCodecPill" class="pill">Detecting WebCodecs...</span>
+      </div>
+
+      <div class="video-toolbar">
+        <button id="btnVideoToggle" type="button" class="btn" aria-pressed="false">Start Live Video (15 fps)</button>
+        <button id="btnWebcamToggle" type="button" class="btn secondary" aria-pressed="false">Use Webcam</button>
+        <button id="btnVideoForceIdr" type="button" class="btn secondary">Force IDR Keyframe</button>
+        <span id="videoTelemetryText" class="field-hint">Encoded frames traverse real MOQT draft-23 Subgroup + LOC-05 inside lunacast_wasm.wasm</span>
+      </div>
+
+      <div class="video-grid">
+        <figure class="video-figure">
+          <canvas
+            id="pubVideoCanvas"
+            class="video-canvas"
+            width="640"
+            height="360"
+            role="img"
+            aria-label="Publisher live video input fed into WebCodecs VideoEncoder"
+          ></canvas>
+          <figcaption class="video-caption">
+            <span><strong>Publisher Input</strong> (<span id="pubSourceLabel">Synthetic Test Card</span> -&gt; WebCodecs <code>VideoEncoder</code>)</span>
+            <span id="pubVideoStat">640x360</span>
+          </figcaption>
+        </figure>
+        <figure class="video-figure">
+          <canvas
+            id="subVideoCanvas"
+            class="video-canvas"
+            width="640"
+            height="360"
+            role="img"
+            aria-label="Subscriber decoded live video output after MoonBit Wasm-GC MOQT and SFrame E2EE"
+          ></canvas>
+          <figcaption class="video-caption">
+            <span><strong>Subscriber Decoded Output</strong> (Wasm-GC MOQT/LOC -&gt; SFrame -&gt; <code>VideoDecoder</code>)</span>
+            <span id="subVideoStat">0 fps · 0 kbps</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
     <div class="workspace-grid">
       <section class="card" aria-labelledby="labsHeading">
         <h2 id="labsHeading">Interactive Protocol Labs</h2>

@@ -1,6 +1,7 @@
 // Browser UI controller for the Zero-Server LunaCast Wasm-GC Playground.
 
 import { PlaygroundSandbox } from "./playground_loopback.js";
+import { LiveVideoPipeline } from "./playground_video.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -10,6 +11,16 @@ const els = {
   liveAnnouncer: $("liveAnnouncer"),
   canvas: $("pipelineCanvas"),
   canvasCaption: $("canvasCaption"),
+  videoCodecPill: $("videoCodecPill"),
+  btnVideoToggle: $("btnVideoToggle"),
+  btnWebcamToggle: $("btnWebcamToggle"),
+  btnVideoForceIdr: $("btnVideoForceIdr"),
+  videoTelemetryText: $("videoTelemetryText"),
+  pubVideoCanvas: $("pubVideoCanvas"),
+  subVideoCanvas: $("subVideoCanvas"),
+  pubSourceLabel: $("pubSourceLabel"),
+  pubVideoStat: $("pubVideoStat"),
+  subVideoStat: $("subVideoStat"),
   mHandshake: $("mHandshake"),
   mVideo: $("mVideo"),
   mAudio: $("mAudio"),
@@ -54,6 +65,7 @@ const wireLines = [];
 const packets = [];
 let autoTimer = null;
 let autoTick = 0;
+let videoPipe = null;
 
 const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
 let reducedMotion = reducedMotionQuery.matches;
@@ -295,10 +307,14 @@ const sandbox = new PlaygroundSandbox({
           ev.schedule.kind === "RenderAt"
             ? `RenderAt(+${ev.schedule.delayUs}us)`
             : `DropLate(${ev.schedule.lateByUs}us)`;
+        const payloadSummary =
+          ev.decryptedText !== null
+            ? `"${ev.decryptedText}"`
+            : `[Video Bitstream ${ev.decryptedBytes ? ev.decryptedBytes.byteLength : ev.payload.byteLength} B]`;
         appendLine(
           eventLines,
           els.eventLog,
-          `[WASM RX] ${ev.track.name} g=${ev.groupId} o=${ev.objectId} kf=${ev.isKeyframe}${dbovInfo}${sfInfo} ${sched} -> "${ev.decryptedText}"`,
+          `[WASM RX] ${ev.track.name} g=${ev.groupId} o=${ev.objectId} kf=${ev.isKeyframe}${dbovInfo}${sfInfo} ${sched} -> ${payloadSummary}`,
         );
       }
     } else if (ev.type === "EventTimelineUpdated") {
@@ -369,6 +385,48 @@ function initTabs() {
 }
 
 function wireControls() {
+  els.btnVideoToggle.addEventListener("click", () => {
+    if (!videoPipe) return;
+    if (videoPipe.running) {
+      videoPipe.stop();
+      announce("Live video paused");
+    } else {
+      videoPipe.start();
+      announce("Live video started at 15 fps over MoonBit Wasm-GC MOQT");
+    }
+  });
+
+  els.btnWebcamToggle.addEventListener("click", async () => {
+    if (!videoPipe) return;
+    if (videoPipe.sourceMode === "webcam") {
+      videoPipe.disableWebcam();
+      announce("Switched back to synthetic test card video source");
+      return;
+    }
+    els.btnWebcamToggle.disabled = true;
+    try {
+      await videoPipe.enableWebcam();
+      announce("Live webcam streaming through MoonBit Wasm-GC MOQT");
+    } catch (err) {
+      appendLine(eventLines, els.eventLog, `[WEBCAM] ${String(err.message || err)}`);
+      announce("Webcam unavailable; staying on synthetic test card");
+    } finally {
+      els.btnWebcamToggle.disabled = false;
+    }
+  });
+
+  els.btnVideoForceIdr.addEventListener("click", async () => {
+    if (!videoPipe) return;
+    await videoPipe.requestKeyframe();
+    announce("Requested immediate WebCodecs IDR keyframe");
+  });
+
+  els.chkCongestion.addEventListener("change", () => {
+    if (!els.chkCongestion.checked && videoPipe && videoPipe.running) {
+      videoPipe.requestKeyframe();
+    }
+  });
+
   els.audioDbov.addEventListener("input", () => {
     els.audioDbovVal.textContent = `-${els.audioDbov.value}`;
   });
@@ -439,6 +497,7 @@ function wireControls() {
     els.btnToggleE2ee.disabled = true;
     try {
       const st = await sandbox.setE2eeEnabled(next, pass);
+      if (videoPipe) videoPipe.requestKeyframe();
       renderStats();
       announce(
         st.enabled
@@ -456,6 +515,7 @@ function wireControls() {
     els.btnApplyPassphrase.disabled = true;
     try {
       const st = await sandbox.rotatePassphrase(pass);
+      if (videoPipe) videoPipe.requestKeyframe();
       spawnPacket(`PCS E${st.epoch}`, "#c084fc", false);
       renderStats();
       announce(`Applied new passphrase at epoch ${st.epoch}, fingerprint ${st.fingerprintHex}`);
@@ -466,13 +526,18 @@ function wireControls() {
 
   els.btnRotateEpoch.addEventListener("click", async () => {
     const st = await sandbox.rotateEpoch();
+    if (videoPipe) videoPipe.requestKeyframe();
     spawnPacket(`EPOCH ${st.epoch}`, "#c084fc", false);
     renderStats();
     announce(`Rotated SFrame keyring to epoch ${st.epoch}, fingerprint ${st.fingerprintHex}`);
   });
 
   els.btnTamper.addEventListener("click", async () => {
-    await sandbox.sendVideoFrame({ isKeyframe: false, tamperBit: true });
+    if (videoPipe && videoPipe.running) {
+      await videoPipe.injectTamperNextFrame();
+    } else {
+      await sandbox.sendVideoFrame({ isKeyframe: false, tamperBit: true });
+    }
     spawnPacket("TAMPER!", "#f87171", false);
     renderStats();
     announce("Tampered ciphertext rejected by WebCrypto AES-GCM authentication");
@@ -555,11 +620,55 @@ async function boot() {
     const elapsed = Math.round(performance.now() - startMs);
     els.wasmStatusPill.textContent = `Wasm-GC Ready (${elapsed} ms)`;
     els.wasmStatusPill.className = "pill ok";
-    // Send one initial keyframe + audio frame so visitors immediately see live decoded telemetry
-    await sandbox.sendVideoFrame({ isKeyframe: true, label: "Welcome-IDR-Keyframe" });
+    // Send one initial audio frame and boot real WebCodecs live video stage
     await sandbox.sendAudioFrame({ dbov: 18, label: "Welcome-Opus-20ms" });
-    spawnPacket("IDR", "#60a5fa", false);
     spawnPacket("OPUS", "#4ade80", false);
+
+    videoPipe = new LiveVideoPipeline({
+      sandbox,
+      pubCanvas: els.pubVideoCanvas,
+      subCanvas: els.subVideoCanvas,
+      getCongestion: () => els.chkCongestion.checked,
+      onStats(st) {
+        els.videoCodecPill.textContent = st.running ? `${st.codec} · Live` : `${st.codec} · Paused`;
+        els.videoCodecPill.className = st.running ? "pill ok" : "pill";
+        els.btnVideoToggle.textContent = st.running ? "Pause Live Video" : "Start Live Video (15 fps)";
+        els.btnVideoToggle.setAttribute("aria-pressed", String(st.running));
+        els.btnWebcamToggle.textContent =
+          st.sourceMode === "webcam" ? "Use Synthetic Test Card" : "Use Webcam";
+        els.btnWebcamToggle.setAttribute("aria-pressed", String(st.sourceMode === "webcam"));
+        els.pubSourceLabel.textContent =
+          st.sourceMode === "webcam" ? "Live Webcam" : "Synthetic Test Card";
+        els.pubVideoStat.textContent = `640x360 · ${(st.lastFrameBytes / 1024).toFixed(1)} KB (${st.lastIsKeyframe ? "IDR" : "P"})`;
+        els.subVideoStat.textContent = `${st.fps} fps · ${st.kbps} kbps · ${st.latencyMs.toFixed(1)} ms`;
+        els.videoTelemetryText.textContent =
+          `Decoded ${st.decodedFrames} real frames via ${st.codec} -> MoonBit Wasm-GC MOQT${sandbox.e2eeEnabled ? " + RFC 9605 SFrame" : ""}`;
+        renderStats();
+      },
+      onPacketVisual(info) {
+        spawnPacket(
+          info.dropped
+            ? "SHED P"
+            : info.tampered
+              ? "TAMPER!"
+              : info.isKeyframe
+                ? info.e2ee
+                  ? "E2EE IDR"
+                  : "H264 IDR"
+                : info.e2ee
+                  ? "E2EE P"
+                  : "P-FRAME",
+          info.dropped || info.tampered ? "#f87171" : info.isKeyframe ? "#60a5fa" : "#38bdf8",
+          info.dropped,
+        );
+      },
+    });
+    await videoPipe.init();
+    if (reducedMotion) {
+      await videoPipe.captureAndSendOneFrame({ forceKeyframe: true });
+    } else {
+      videoPipe.start();
+    }
     renderStats();
     animationLoop();
   } catch (err) {

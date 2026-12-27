@@ -788,6 +788,7 @@ export class PlaygroundSandbox {
         }
 
         let decryptedText = null;
+        let decryptedBytes = null;
         let e2eeError = null;
         let sframeHeader = null;
         if (this.e2eeEnabled && this.subE2ee) {
@@ -804,7 +805,8 @@ export class PlaygroundSandbox {
               ev.isKeyframe,
             );
             this.stats.e2eeDecrypted += 1;
-            decryptedText = td.decode(plain);
+            decryptedBytes = plain;
+            decryptedText = this._isBinaryVideoStream ? null : td.decode(plain);
           } catch (err) {
             e2eeError = String(err.message || err);
             if (/replay/i.test(e2eeError)) {
@@ -814,7 +816,8 @@ export class PlaygroundSandbox {
             }
           }
         } else {
-          decryptedText = td.decode(ev.payload);
+          decryptedBytes = ev.payload;
+          decryptedText = this._isBinaryVideoStream ? null : td.decode(ev.payload);
         }
 
         const enriched = {
@@ -822,6 +825,7 @@ export class PlaygroundSandbox {
           ...ev,
           kind,
           decryptedText,
+          decryptedBytes,
           e2eeError,
           sframeHeader,
           clockOffsetUs: this.stats.lastSlewOffsetUs,
@@ -921,6 +925,72 @@ export class PlaygroundSandbox {
       grace_ms: 10_000,
     });
     return this.getE2eeState();
+  }
+
+  async sendEncodedVideoChunk({
+    bytes,
+    isKeyframe = true,
+    timestampUs = null,
+    tamperBit = false,
+    dropIfDelta = false,
+    codec = "avc1.42001e",
+    logWire = true,
+  }) {
+    if (isKeyframe) {
+      this.videoGroupId += 1n;
+      this.videoObjectId = 0n;
+    } else {
+      this.videoObjectId += 1n;
+    }
+    const gid = this.videoGroupId;
+    const oid = this.videoObjectId;
+    let payload = bytes;
+    if (this.e2eeEnabled && this.pubVideoEnc) {
+      payload = await this.pubVideoEnc(bytes, gid, oid, isKeyframe);
+      this.stats.e2eeEncrypted += 1;
+      if (!tamperBit && !(dropIfDelta && !isKeyframe)) {
+        this.lastEncryptedVideoWire = payload;
+        this.lastEncryptedVideoMeta = { groupId: gid, objectId: oid, isKeyframe };
+      }
+    }
+    const tsUs = timestampUs !== null ? BigInt(timestampUs) : this._nowUs();
+    const prevLog = this.onWireFrame;
+    if (!logWire) this.onWireFrame = null;
+    this._isBinaryVideoStream = true;
+    try {
+      this.publisher.publishLocFrame({
+        trackAlias: 1n,
+        groupId: gid,
+        objectId: oid,
+        payload,
+        timestampUs: tsUs,
+        isKeyframe,
+        endOfGroup: false,
+        priority: isKeyframe ? 0x40 : 0x90,
+        audioLevelDbov: null,
+        returnWire: false,
+      });
+      this.stats.videoTx += 1;
+      const shouldDrop = dropIfDelta && !isKeyframe;
+      this._pumpClientActions("publisher", this.publisher, { tamperBit, dropFrame: shouldDrop });
+      const events = await this._drainSubscriberEvents();
+      const mediaEv = events.find((e) => e.type === "MediaFrame") || null;
+      return {
+        groupId: gid,
+        objectId: oid,
+        isKeyframe,
+        codec,
+        encodedBytes: bytes.byteLength,
+        wirePayloadBytes: payload.byteLength,
+        dropped: shouldDrop,
+        mediaEvent: mediaEv,
+        decryptedBytes: mediaEv ? mediaEv.decryptedBytes : null,
+        e2eeError: mediaEv ? mediaEv.e2eeError : null,
+      };
+    } finally {
+      this._isBinaryVideoStream = false;
+      this.onWireFrame = prevLog;
+    }
   }
 
   async sendVideoFrame({ isKeyframe = true, tamperBit = false, dropIfDelta = false, label = "" } = {}) {
