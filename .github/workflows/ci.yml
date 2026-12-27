@@ -246,7 +246,7 @@ jobs:
       - name: Archive compiled imquic lab
         run: tar -czf _build/imquic-lab.tar.gz -C _build lab
       - name: Upload compiled imquic lab
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: imquic-lab-${{ matrix.arch }}-${{ github.sha }}
           path: _build/imquic-lab.tar.gz
@@ -275,7 +275,7 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: imquic-lab-${{ matrix.arch }}-${{ github.sha }}
           path: _build
@@ -305,7 +305,7 @@ jobs:
           moon run --target native --deny-warn scripts/test_cluster_process.mbtx | tee _build/interop/process.log
       - name: Preserve both rounds including failures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: imquic${{ matrix.suffix }}-${{ github.sha }}
           path: _build/interop/
@@ -334,7 +334,7 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: imquic-lab-${{ matrix.arch }}-${{ github.sha }}
           path: _build
@@ -369,7 +369,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve default scheduling results separately
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: imquic-native${{ matrix.suffix }}-${{ github.sha }}
           path: _build/interop-native/
