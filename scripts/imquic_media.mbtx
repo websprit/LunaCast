@@ -371,6 +371,21 @@ fn self_test() -> Unit raise {
     fail("The relay must end a recovered subscription before the viewer exits")
   }
   let gone = "MoQ connection gone\n"
+  // A matching clock is visible even while the socket source still owns an
+  // in-flight dispatch reference. Neither that nor a single poll is a fence.
+  let window = RecoveryWindow::new()
+  for i in 0..<12 {
+    guard !window.observe(4, true, if i == 11 { "do_sys_poll" } else { "0" }) else {
+      fail("Matching objects alone cannot retire the publisher")
+    }
+  }
+  guard !window.observe(4, true, "hrtimer_nanosleep") &&
+    !window.observe(4, true, "__arm64_sys_ppoll") &&
+    window.observe(4, true, "poll_schedule_timeout.constprop.0") &&
+    !window.observe(5, true, "do_poll.constprop.0") &&
+    !window.observe(5, false, "do_sys_poll") else {
+    fail("Require consecutive idle samples in the same complete clock tick")
+  }
   guard disconnected(gone + final_log) &&
     !disconnected(final_log) &&
     !disconnected(gone + gone + final_log) &&
@@ -925,13 +940,67 @@ fn disconnected(log : String) -> Bool {
 }
 
 ///|
-/// Observe a complete clock tick, then a quiet interval inside the one-second
-/// publication period. Do not interrupt PUBLISH_DONE with a viewer reset.
-async fn settled_objects(dir : String, mode : String, before : Int32) -> Int32 {
+/// The unmodified publisher destroys its socket source without joining the
+/// GLib loop. If dispatch still holds a reference, finalization (and QUIC
+/// close) can be deferred past exit. Observe only this child's loop thread.
+async fn publisher_wait_channel(tasks : String) -> String {
+  for tid in @fs.readdir(tasks) {
+    let base = tasks + "/" + tid
+    if @fs.read_file(base + "/comm").text().trim() == "imquic-loop" {
+      return base + "/wchan"
+    }
+  }
+  fail("Publisher has no imquic-loop thread")
+}
+
+///|
+struct RecoveryWindow {
+  mut last : Int32
+  mut stable : Int32
+  mut idle : Int32
+}
+
+///|
+fn RecoveryWindow::new() -> RecoveryWindow {
+  { last: 0, stable: 0, idle: 0, }
+}
+
+///|
+fn RecoveryWindow::observe(
+  self : RecoveryWindow,
+  n : Int32,
+  complete : Bool,
+  wait : String,
+) -> Bool {
+  if complete && n == self.last {
+    self.stable += 1
+  } else {
+    self.stable = 0
+    self.idle = 0
+  }
+  self.last = if complete { n } else { 0 }
+  self.idle = if complete && wait.contains("poll") { self.idle + 1 } else { 0 }
+  self.stable >= 8 && self.idle >= 2
+}
+
+///|
+/// Observe a complete clock tick and the event loop returning to poll.
+/// Never interrupt PUBLISH_DONE with a viewer reset.
+async fn settled_objects(
+  dir : String,
+  mode : String,
+  before : Int32,
+  pid : Int32,
+) -> Int32 {
   // A minute boundary can produce two data objects in the same tick.
   // Require matching complete logs throughout two 100 ms demo poll periods.
-  let mut last = 0
-  let mut stable = 0
+  let channel = if @fs.exists("/proc/self/task") {
+    Some(publisher_wait_channel("/proc/\{pid}/task"))
+  } else {
+    None
+  }
+  let window = RecoveryWindow::new()
+  let mut wait = ""
   for _ in 0..<70 {
     @async.sleep(25)
     let (n, exact) = validate(
@@ -939,17 +1008,22 @@ async fn settled_objects(dir : String, mode : String, before : Int32) -> Int32 {
       live_log(dir + "/sub.out"),
       mode,
     )
-    if exact && n > before && last == n {
-      stable += 1
-      if stable >= 8 {
-        return n
-      }
-    } else {
-      stable = 0
+    wait = match channel {
+      Some(path) => @fs.read_file(path).text().trim().to_owned()
+      None => "no-procfs"
     }
-    last = if exact { n } else { 0 }
+    if window.observe(n, exact && n > before, wait) ||
+      (channel is None && window.stable >= 8) {
+      @fs.write_file(
+        dir + "/quiescence.status",
+        "objects=\{n} wait=\{wait} idle=\{window.idle}\n",
+      )
+      return n
+    }
   }
-  0
+  fail(
+    "Publisher did not settle: wait=\{wait} stable=\{window.stable} idle=\{window.idle}",
+  )
 }
 
 ///|
@@ -1119,7 +1193,7 @@ async fn main {
     let before = objects(live_log(sub_path), false).0.length()
     let local_recovery = recovery && admin != "-"
     let settled = if local_recovery {
-      settled_objects(dir, mode, before)
+      settled_objects(dir, mode, before, publisher.pid)
     } else {
       for _ in 0..<70 {
         @async.sleep(25)
