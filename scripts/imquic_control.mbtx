@@ -1285,15 +1285,15 @@ async fn compare_native(
   let work = @fs.tmpdir(prefix="lunacast-imquic-")
   defer @fs.rmdir(work, recursive=true)
   let variants : Array[(String, String)] = []
-  if mode.has_prefix("--compare-native") {
+  if mode.has_prefix("--compare-native") || mode == "--upstream-pair" {
     variants.push(("upstream", original))
   }
-  if mode != "--library-pair" {
+  if mode != "--library-pair" && mode != "--upstream-pair" {
     variants.push(
       ("lifecycle-patch", comparison_clients(examples, work, root, full)),
     )
   }
-  if full && mode != "--lifecycle-pair" {
+  if full && mode != "--lifecycle-pair" && mode != "--upstream-pair" {
     variants.push(("loop-library", original))
   }
   let stages = if full {
@@ -1373,6 +1373,7 @@ async fn compare_native(
   }
   guard valid else { fail("Inspect " + root) }
   let label = match mode {
+    "--upstream-pair" => "IMQUIC_UPSTREAM_OK "
     "--lifecycle-pair" => "IMQUIC_LIFECYCLE_OK "
     "--library-pair" => "IMQUIC_LIBRARY_OK "
     _ => "IMQUIC_COMPARISON_RECORDED "
@@ -1399,6 +1400,7 @@ async fn record(mode : String) -> Unit {
   let prefix = clients(examples)
   let (runner, meta) = provenance(examples, prefix, strict)
   if mode.has_prefix("--compare-native") ||
+    mode == "--upstream-pair" ||
     mode == "--lifecycle-pair" ||
     mode == "--library-pair" {
     compare_native(examples, prefix, meta, mode != "--compare-native", mode)
@@ -1439,6 +1441,7 @@ async fn main {
       | "--record-pair"
       | "--compare-native"
       | "--compare-native-full"
+      | "--upstream-pair"
       | "--lifecycle-pair"
       | "--library-pair",
     ] {

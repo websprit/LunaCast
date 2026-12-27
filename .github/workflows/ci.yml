@@ -11,13 +11,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Verify (${{ matrix.os }})
+  verify-core:
+    name: Verify Core & Release (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26]
+        include:
+          - os: ubuntu-latest
+            jobs: 4
+          - os: macos-26
+            jobs: 3
 
     steps:
       - name: Checkout repository
@@ -29,7 +33,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev linux-libc-dev redis-server
+          sudo apt-get install -y clang llvm libbpf-dev libelf-dev zlib1g-dev linux-libc-dev
           sudo ln -sf /usr/include/$(uname -m)-linux-gnu/asm /usr/include/asm || true
 
       - name: Install MoonBit toolchain
@@ -83,13 +87,45 @@ jobs:
 
       - name: Run Native & Wasm-GC unit test suites
         run: |
-          moon test --target native -j 2
+          moon test --target native -j ${{ matrix.jobs }}
           moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 
       - name: Test optimized Native and Wasm-GC builds
         run: |
-          moon test --target native --release -j 2
+          moon test --target native --release -j ${{ matrix.jobs }}
           moon test --target wasm-gc --release . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+
+  verify-integration:
+    name: Verify Integrations & E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - name: Install Linux Redis test dependency
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+
+      - name: Install MoonBit toolchain
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          "$HOME/.moon/bin/moon" version --all
+
+      - name: Update Mooncakes registry
+        run: moon update
+
+      - name: Build Wasm-GC browser SDK
+        run: ./scripts/build_web_wasm.sh
 
       - name: Check browser, meeting and relay integrations
         run: |
@@ -160,8 +196,8 @@ jobs:
       - name: Run Phase 5 4-Worker SIGKILL survival & live QUIC RSS verification
         run: ./scripts/bench_phase5_cluster.sh
 
-  imquic:
-    name: imquic on ${{ matrix.arch }}, original and native runs
+  imquic-build:
+    name: Build pinned imquic (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -169,20 +205,12 @@ jobs:
         include:
           - os: ubuntu-24.04
             arch: x86_64
-            suffix: ''
-            comparison: --compare-native
           - os: ubuntu-24.04-arm
             arch: aarch64
-            suffix: '-arm64'
-            comparison: --compare-native-full
-    timeout-minutes: 65
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v5
-        with:
-          submodules: true
-          persist-credentials: false
       - uses: actions/checkout@v5
         with:
           repository: meetecho/imquic
@@ -202,20 +230,65 @@ jobs:
           path: _build/lab/picotls
           submodules: recursive
           persist-credentials: false
-      - name: Install test tools
+      - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential automake autoconf libtool libtool-bin cmake pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux patch gdb
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y --no-install-recommends build-essential automake autoconf libtool libtool-bin cmake pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev
       - name: Compile the pinned examples and shared library
         working-directory: _build/lab/imquic
         run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
           cmake -S picoquic -B picoquic -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DPICOQUIC_FETCH_PTLS=Y -DFETCHCONTENT_SOURCE_DIR_PICOTLS="$GITHUB_WORKSPACE/_build/lab/picotls" -DBUILD_TESTING=OFF
           cmake --build picoquic --parallel 4
           sh autogen.sh
           ./configure --enable-moq-examples
           make -j4
+      - name: Archive compiled imquic lab
+        run: tar -czf _build/imquic-lab.tar.gz -C _build lab
+      - name: Upload compiled imquic lab
+        uses: actions/upload-artifact@v4
+        with:
+          name: imquic-lab-${{ matrix.arch }}-${{ github.sha }}
+          path: _build/imquic-lab.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  imquic-batch:
+    name: imquic batch (${{ matrix.arch }})
+    needs: imquic-build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            suffix: ''
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            suffix: '-arm64'
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: imquic-lab-${{ matrix.arch }}-${{ github.sha }}
+          path: _build
+      - name: Unpack compiled imquic lab
+        run: |
+          tar --no-same-owner -xzf _build/imquic-lab.tar.gz -C _build
+          rm -f _build/imquic-lab.tar.gz
+      - name: Install runtime tools and MoonBit
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
       - name: Check shared and fresh relays, lost publisher, media and L2 metrics
         env:
           IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
@@ -239,22 +312,47 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  imquic-native-x86_64:
+    name: imquic native (x86_64)
+    needs: imquic-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: imquic-lab-x86_64-${{ github.sha }}
+          path: _build
+      - name: Unpack compiled imquic lab
+        run: |
+          tar --no-same-owner -xzf _build/imquic-lab.tar.gz -C _build
+          rm -f _build/imquic-lab.tar.gz
+      - name: Install runtime tools and MoonBit
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libtool libtool-bin pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux patch gdb
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
       - name: Require clean upstream and comparison runs under default scheduling
-        if: ${{ !cancelled() }}
         env:
           IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
           IMQUIC_NATIVE_BACKTRACE: '1'
         run: |
-          # Only the controller can opt in to an offline, disposable trace.
+          test "$(uname -m)" = "x86_64"
           ulimit -Sc 0
-          moon run --deny-warn scripts/imquic_control.mbtx -- "${{ matrix.comparison }}"
+          moon update
+          moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native
       - name: Report original and corrected results independently
         if: always()
         run: |
           {
-            echo "### Default scheduling on ${{ matrix.arch }}"
+            echo "### Default scheduling on x86_64"
             echo 'Upstream uses the original programs and library. The lifecycle patch changes only the programs.'
-            echo 'ARM64 also tests the original executables with a library that starts endpoints on the event loop.'
             echo 'Every recorded round must pass independently.'
             echo '~~~'
             cat _build/interop-native/*/summary.txt
@@ -264,7 +362,71 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: imquic-native${{ matrix.suffix }}-${{ github.sha }}
+          name: imquic-native-${{ github.sha }}
+          path: _build/interop-native/
+          retention-days: 14
+          if-no-files-found: error
+
+  imquic-native-arm64:
+    name: imquic native (aarch64, ${{ matrix.variant }})
+    needs: imquic-build
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: upstream
+            flag: --upstream-pair
+          - variant: lifecycle-patch
+            flag: --lifecycle-pair
+          - variant: loop-library
+            flag: --library-pair
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: imquic-lab-aarch64-${{ github.sha }}
+          path: _build
+      - name: Unpack compiled imquic lab
+        run: |
+          tar --no-same-owner -xzf _build/imquic-lab.tar.gz -C _build
+          rm -f _build/imquic-lab.tar.gz
+      - name: Install runtime tools and MoonBit
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libtool libtool-bin pkg-config libglib2.0-dev libjansson-dev libconfig-dev libmicrohttpd-dev libcurl4-openssl-dev libbrotli-dev libevent-dev zlib1g-dev libnghttp3-dev libssl-dev util-linux patch gdb
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Require clean ${{ matrix.variant }} runs under default scheduling
+        env:
+          IMQUIC_EXAMPLES_DIR: ${{ github.workspace }}/_build/lab/imquic/examples
+          IMQUIC_NATIVE_BACKTRACE: '1'
+        run: |
+          test "$(uname -m)" = "aarch64"
+          ulimit -Sc 0
+          moon update
+          moon run --deny-warn scripts/imquic_control.mbtx -- "${{ matrix.flag }}"
+      - name: Report ${{ matrix.variant }} results
+        if: always()
+        run: |
+          {
+            echo "### Default scheduling on aarch64 (${{ matrix.variant }})"
+            echo 'Every recorded round must pass independently.'
+            echo '~~~'
+            cat _build/interop-native/*/summary.txt
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve default scheduling results separately
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: imquic-native-arm64-${{ matrix.variant }}-${{ github.sha }}
           path: _build/interop-native/
           retention-days: 14
           if-no-files-found: error

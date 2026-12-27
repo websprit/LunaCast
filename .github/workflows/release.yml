@@ -170,7 +170,31 @@ jobs:
           gh run download "$run_id" --name "imquic-$GITHUB_SHA" --dir evidence
           gh run download "$run_id" --name "imquic-arm64-$GITHUB_SHA" --dir evidence/arm64-batch
           gh run download "$run_id" --name "imquic-native-$GITHUB_SHA" --dir evidence/x86_64-native
-          gh run download "$run_id" --name "imquic-native-arm64-$GITHUB_SHA" --dir evidence/arm64-native
+          gh run download "$run_id" --name "imquic-native-arm64-upstream-$GITHUB_SHA" --dir evidence/arm64-native-parts/upstream
+          gh run download "$run_id" --name "imquic-native-arm64-lifecycle-patch-$GITHUB_SHA" --dir evidence/arm64-native-parts/lifecycle-patch
+          gh run download "$run_id" --name "imquic-native-arm64-loop-library-$GITHUB_SHA" --dir evidence/arm64-native-parts/loop-library
+          mkdir -p evidence/arm64-native/merged
+          up_roots=(evidence/arm64-native-parts/upstream/*)
+          lc_roots=(evidence/arm64-native-parts/lifecycle-patch/*)
+          lib_roots=(evidence/arm64-native-parts/loop-library/*)
+          test "${#up_roots[@]}" -eq 1
+          test "${#lc_roots[@]}" -eq 1
+          test "${#lib_roots[@]}" -eq 1
+          up_root="${up_roots[0]}"
+          lc_root="${lc_roots[0]}"
+          lib_root="${lib_roots[0]}"
+          for part in "$lc_root" "$lib_root"; do
+            cmp <(grep -Ev '^sha256\.lunacast(-cli)?=' "$up_root/versions.txt") \
+                <(grep -Ev '^sha256\.lunacast(-cli)?=' "$part/versions.txt")
+          done
+          cp "$up_root/versions.txt" evidence/arm64-native/merged/versions.txt
+          cp "$lc_root/companion.txt" evidence/arm64-native/merged/companion.txt
+          cp "$lib_root/library.txt" evidence/arm64-native/merged/library.txt
+          cp -a "$up_root/upstream" evidence/arm64-native/merged/upstream
+          cp -a "$lc_root/lifecycle-patch" evidence/arm64-native/merged/lifecycle-patch
+          cp -a "$lib_root/loop-library" evidence/arm64-native/merged/loop-library
+          cat "$up_root/summary.txt" "$lc_root/summary.txt" "$lib_root/summary.txt" > evidence/arm64-native/merged/summary.txt
+          rm -rf evidence/arm64-native-parts
           cd evidence
           verify_retirement() {
             test "$#" -eq 1
