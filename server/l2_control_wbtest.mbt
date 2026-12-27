@@ -8,6 +8,7 @@ async test "L2 control evicts stalled writers, backs off, and releases the lock 
   let sender = WorkerRuntime::new(cfg)
   defer sender.close_l2_ctrl_conns()
   let listener = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer listener.close()
   let addr = listener.addr.to_string()
   let mut handshakes = 0
   let ping = encode_l2_ctrl_frame(@cascade.loop_op_ping, 0U, b""[:]).unwrap()
@@ -32,8 +33,17 @@ async test "L2 control evicts stalled writers, backs off, and releases the lock 
     })
     assert_true(sender.write_l2_ctrl_frames(addr, ping))
     assert_true(sender.l2_ctrl_conns.contains(addr))
-    let result = @async.with_timeout_opt(3000, () => {
-      sender.write_l2_ctrl_frames(addr, batch)
+    let result = @async.with_timeout_opt(5000, () => {
+      // Fill OS loopback send/receive buffers (Windows autotuning can buffer >16 MiB
+      // before applying backpressure) until the stalled write times out and evicts.
+      let mut ok = true
+      for _ in 0..<16 {
+        ok = sender.write_l2_ctrl_frames(addr, batch)
+        if !ok {
+          break
+        }
+      }
+      ok
     })
     assert_eq(result, Some(false))
     assert_false(sender.l2_ctrl_conns.contains(addr))
@@ -46,7 +56,9 @@ async test "L2 control evicts stalled writers, backs off, and releases the lock 
     assert_true(sender.write_l2_ctrl_frames(addr, ping))
     assert_eq(handshakes, 2)
     let cancelled = @async.with_timeout_opt(20, () => {
-      sender.write_l2_ctrl_frames(addr, batch)
+      while sender.write_l2_ctrl_frames(addr, batch) {
+        continue
+      }
     })
     assert_true(cancelled is None)
     assert_false(sender.l2_ctrl_conns.contains(addr))
@@ -68,6 +80,7 @@ async test "L2 control sends one-shot policy, room and drain broadcasts through 
   let sender = WorkerRuntime::new(cfg)
   defer sender.close_l2_ctrl_conns()
   let listener = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer listener.close()
   let addr = listener.addr.to_string()
   sender.register_sibling_loop(b'\x01', addr)
   let ping = encode_l2_ctrl_frame(@cascade.loop_op_ping, 0U, b""[:]).unwrap()
