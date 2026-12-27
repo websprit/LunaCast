@@ -115,15 +115,26 @@ fn WorkerRuntime::new_subscription_source(
   self : WorkerRuntime,
   prefix : @wire.TrackNamespace,
 ) -> Unit {
+  self.refresh_subscription_sources(ns => {
+    segments_has_prefix(prefix.parts, ns.parts)
+  })
+}
+
+///|
+/// Wake each pending lookup at most once, including when a snapshot repairs
+/// many missed announcements at the same time.
+fn WorkerRuntime::refresh_subscription_sources(
+  self : WorkerRuntime,
+  matches : (@wire.TrackNamespace) -> Bool,
+) -> Unit {
   for _, (track, changed) in self.selecting_sources {
-    if segments_has_prefix(prefix.parts, track.track_ns.parts) {
+    if matches(track.track_ns) {
       ignore(changed.try_put(()) catch { _ => false })
     }
   }
   let refresh = fn(queue : Array[PendingRendezvous]) {
     for wait in queue {
-      if wait.retry_ms != 0UL &&
-        segments_has_prefix(prefix.parts, wait.track.track_ns.parts) {
+      if wait.retry_ms != 0UL && matches(wait.track.track_ns) {
         wait.retry_ms = 0UL
       }
     }

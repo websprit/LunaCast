@@ -39,13 +39,10 @@ async fn WorkerRuntime::probe_sibling_track(
   self : WorkerRuntime,
   candidates : SiblingCandidates,
   slot : Byte,
+  address : String,
   slot_id : UInt32,
   request : Bytes,
 ) -> Bool {
-  guard self.lookup_sibling_addr(slot) is Some(address) else {
-    candidates.reject(@wire.req_err_unavailable)
-    return false
-  }
   let result = @async.with_timeout_opt(3000, () => {
     let tcp = @socket.Tcp::connect(@socket.Addr::parse(address[:]))
     let mut retained = false
@@ -60,19 +57,34 @@ async fn WorkerRuntime::probe_sibling_track(
       return false
     }
     tcp.write(request)
-    let (ack, props, _) = @cascade.read_loop_frame(tcp)
+    let (ack, props, body) = @cascade.read_loop_frame(tcp)
     guard ack.op == @cascade.loop_op_sub_track &&
       ack.track_slot == slot_id &&
       self.lookup_sibling_addr(slot) == Some(address) else {
       candidates.reject(@wire.req_err_unavailable)
       return false
     }
-    if ack.flags != b'\x01' {
+    // A grant can carry track properties. A refusal can carry a reason
+    // code. Neither carries media or borrows the request's history flag.
+    guard body.is_empty() &&
+      ack.object_id == 0U &&
+      ack.subgroup_id == 0U &&
+      ack.status_byte == b'\x00' &&
+      ack.priority == b'\x00' &&
+      ack.loc_flags16 == 0 &&
+      (
+        (ack.flags == b'\x00' && props.is_empty()) ||
+        (ack.flags == b'\x01' && ack.group_id == 0UL)
+      ) else {
+      candidates.reject(@wire.req_err_internal_error)
+      return false
+    }
+    if ack.flags == b'\x00' {
       if ack.group_id == @wire.req_err_does_not_exist {
         candidates.authoritative = true
       }
       candidates.reject(
-        if ack.flags == b'\x00' && ack.group_id == 0UL {
+        if ack.group_id == 0UL {
           @wire.req_err_does_not_exist
         } else {
           sibling_refusal(ack.group_id)
@@ -163,23 +175,35 @@ async fn WorkerRuntime::select_sibling_source(
   self.selecting_sources[key] = (track, changed)
   defer self.selecting_sources.remove(key)
   @async.with_task_group(group => {
-    let queried : Set[Byte] = Set([])
+    // A supervisor can replace a worker without changing its slot. Only
+    // suppress repeated announcements for the same endpoint. Cancel the old
+    // probe cooperatively so its reader still owns and closes its socket.
+    let probes : Map[Byte, (String, @async.Task[Unit])] = Map([])
+    let mut local_queried = false
     let launch = fn(slots : Array[Byte]) {
       for slot in slots {
-        if queried.contains(slot) {
+        guard self.lookup_sibling_addr(slot) is Some(address) else {
+          candidates.reject(@wire.req_err_unavailable)
           continue
         }
-        queried.insert(slot)
-        group.spawn_bg(() => {
-          if self.probe_sibling_track(candidates, slot, slot_id, request) {
+        if probes.get(slot) is Some((old, task)) {
+          if old == address {
+            continue
+          }
+          task.cancel()
+        }
+        let task = group.spawn(() => {
+          if self.probe_sibling_track(
+              candidates, slot, address, slot_id, request,
+            ) {
             group.return_immediately(())
           }
         })
+        probes[slot] = (address, task)
       }
-      let here = self.cfg.worker_slot
-      if !queried.contains(here) &&
+      if !local_queried &&
         self.relay.has_namespace_publisher(track.track_ns, self.loop_sub_peer) {
-        queried.insert(here)
+        local_queried = true
         group.spawn_bg(() => {
           match self.wait_for_sibling_owner(ctx, track, local_req) {
             Ok(_) => {

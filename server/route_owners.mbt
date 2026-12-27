@@ -236,6 +236,18 @@ fn WorkerRuntime::apply_owner_snapshot(
     }
   }
   if !wanted.is_empty() {
+    // Only new ownership remains in wanted. A renewal must neither launch
+    // duplicate probes nor reset unrelated subscribers' retry deadlines.
+    self.refresh_subscription_sources(ns => {
+      let parts = ns.parts.copy()
+      while !parts.is_empty() {
+        if wanted.contains(lease_key({ parts, })) {
+          return true
+        }
+        ignore(parts.pop())
+      }
+      false
+    })
     self.wake_all_rendezvous(ctx, now_us)
   }
 }
