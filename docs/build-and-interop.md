@@ -4,7 +4,7 @@ English | [简体中文](./build-and-interop.zh-CN.md)
 
 ## Build and verify the server
 
-Start in a recursive Git checkout. Use the [MoonBit toolchain](https://www.moonbitlang.com/download/), a native C compiler and `nm`. The default server links the five driver stubs listed in [driver/moon.pkg](../driver/moon.pkg). The portable build omits them, uses the pinned MoonQUIC submodule and leaves the source tree unchanged. The 0.2.6 macOS binaries target arm64 on macOS 26.0 or later. They use ad hoc signing and have no notarization. For an older macOS version, build with a local toolchain and verify compatibility. Both builds keep the resident supervisor for worker restarts and cleanup. Worker 0 owns the directory and sibling route updates.
+Start in a recursive Git checkout. Use `moonc` 1.0.0-rc3 or newer from the [MoonBit toolchain](https://www.moonbitlang.com/download/), a native C compiler and `nm`. The default server links the five driver stubs listed in [driver/moon.pkg](../driver/moon.pkg). The portable build omits them, uses the pinned MoonQUIC submodule and leaves the source tree unchanged. The 0.2.7 macOS binaries target arm64 on macOS 26.0 or later. They use ad hoc signing and have no notarization. For an older macOS version, build with a local toolchain and verify compatibility. Both builds keep the resident supervisor for worker restarts and cleanup. Worker 0 owns the directory and sibling route updates.
 
 ```sh
 git submodule update --init --recursive
@@ -24,21 +24,21 @@ moon run --target native --deny-warn scripts/test_cluster_process.mbtx -- --bin-
 
 `CLI_CAPTURE_OK` covers a short file transfer and a live-only audio track. An explicitly finite file subscription returns an error if the requested count cannot be delivered. `CLI_CLUSTER_OK` confirms that four independent subscribers received both frames from one publisher. The cluster runs on loopback with one supervisor and four workers. Use the [meeting guide](./meeting-guide.md) for authenticated sessions.
 
-`CLUSTER_PROCESSES_OK` covers one and four workers. The current CLI sends files directly, writes to stdin immediately or waits for confirmation. The checks compare bytes, delay attachment and expire the first group. The four-worker tests briefly suspend one of their own child processes. A published 0.2.5 client checks cache lifetime across versions. A real `SIGTERM` to the parent must deliver `GOAWAY` to every waiting subscriber and every active client.
+`CLUSTER_PROCESSES_OK` covers one and four workers. The current CLI sends files directly, writes to stdin immediately or waits for confirmation. The checks compare bytes, delay attachment and expire the first group. The four-worker tests briefly suspend one of their own child processes. A published 0.2.6 client checks cache lifetime across versions. A real `SIGTERM` to the parent must deliver `GOAWAY` to every waiting subscriber and every active client.
 
 `LOC_ALLOCATIONS_OK` covers six parser functions in the server and the same paths plus `extract_loc_configs` in the FFI library. The generated Native release C contains no direct `moonbit_malloc` call sites outside the recognized error constructors. The check depends on compiler symbol names and fails if it cannot locate them. The check excludes the transport, object storage and total process memory. Use the [performance guide](./performance.md) for runtime measurements.
 
 ## Local images and Helm overrides
 
-The chart's registry names are configurable defaults. Anonymous access to those tags is not guaranteed. Build the images locally or use a registry your nodes can reach. The examples use the chart's `v0.2.6` tag and UID/GID 10001. The Helm command renders YAML locally and enables both optional workloads for inspection.
+The chart's registry names are configurable defaults. Anonymous access to those tags is not guaranteed. Build the images locally or use a registry your nodes can reach. The examples use the chart's `v0.2.7` tag and UID/GID 10001. The Helm command renders YAML locally and enables both optional workloads for inspection.
 
 ```sh
-docker build --target runtime -t local/lunacast:v0.2.6 .
-docker build --target recorder -t local/lunacast-recorder:v0.2.6 .
-docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.6 .
-docker run --rm --read-only --network none local/lunacast:v0.2.6 --version
-docker run --rm --read-only --network none local/lunacast-recorder:v0.2.6 --help
-docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.6 --help
+docker build --target runtime -t local/lunacast:v0.2.7 .
+docker build --target recorder -t local/lunacast-recorder:v0.2.7 .
+docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.7 .
+docker run --rm --read-only --network none local/lunacast:v0.2.7 --version
+docker run --rm --read-only --network none local/lunacast-recorder:v0.2.7 --help
+docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.7 --help
 helm lint deploy/helm/lunacast --strict
 helm template local deploy/helm/lunacast \
   --set image.repository=local/lunacast \
@@ -107,18 +107,25 @@ Three more cases run with both one and four workers. In `stale-late`, the subscr
 
 ### Default scheduler comparison
 
-The original controller can report a GLib error after a complete TAP run or terminate on a signal during a test. Both media demos can also report a timer assertion at startup. Use the commands below for two strict original rounds, a full comparison or two rounds with the corrected clients alone.
+The original controller can report a GLib error or crash during startup or after printing the last TAP result. The following commands run the original build alone, compare all three configurations, or isolate one of the two changes.
 
 ```sh
 IMQUIC_SCHEDULING=native moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
 moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native-full
 moon run --deny-warn scripts/imquic_control.mbtx -- --lifecycle-pair
+moon run --deny-warn scripts/imquic_control.mbtx -- --library-pair
 ```
 
-The [controller patch](./interop/imquic-134ccba-endpoint-lifecycle.patch) starts endpoints and detaches callbacks on the event loop. The full comparison also applies a [publisher and subscriber patch](./interop/imquic-134ccba-media-lifecycle.patch) to start and release each endpoint on its loop and retain the connection while closing it. Only the comparison executables are built in a temporary directory. The unmodified imquic library, relay binaries, cases, deadlines and assertions are shared. Check the source and binary hashes in `versions.txt` and `companion.txt`.
+| Runner | Programs | Shared library | Evidence |
+| --- | --- | --- | --- |
+| `upstream` | Original controller, publisher and subscriber | Original | `versions.txt` |
+| `lifecycle-patch` | [Controller](./interop/imquic-134ccba-endpoint-lifecycle.patch) and [media examples](./interop/imquic-134ccba-media-lifecycle.patch) with synchronized startup and teardown | Original | `companion.txt` |
+| `loop-library` | The same three executables as `upstream`, checked by SHA-256 | [Endpoint lifecycle patch](./interop/imquic-134ccba-loop-lifecycle.patch) | `library.txt` |
 
-Linux ARM64 keeps the default scheduler and runs two full rounds per set of clients. Each round contains 26 stages, 19 control processes and 49 top-level TAP cases. On Linux x86-64, `--compare-native` covers the shared and two fresh relays only, with 3 stages, 4 processes and 28 cases per round. In `_build/interop-native/`, the `summary.txt` field `passed` reports the actual result and `reviewed` records whether the evidence meets the comparison criteria. Failed original runs stay failed.
+The script builds changes in a temporary directory using the configured upstream build. It checks the actual library selected by the Linux loader. Each run uses the same relay, cases, deadlines and assertions. The library can synchronize endpoint shutdown only after the application calls it. The original controller can remove its callback state earlier. Use the corrected examples to address that application race.
 
-A failed original controller requires the specific `g_source_destroy` reference-count assertion or a known offline stack signature. Timer errors require an exact successful TAP prefix. Callback crashes require all cases, including the final one, to have succeeded. The relay must be healthy after each stage or before a planned drain. Media failures, other errors, missing evidence and any failure of a corrected client block the comparison. See the [standalone reproduction and stack traces](./interop/imquic-lifecycle.md).
+Linux ARM64 runs each configuration twice under the inherited scheduler. Each round contains 26 stages, 19 control processes and 49 top-level TAP cases. On Linux x86-64, `--compare-native` tests the original and corrected controllers with the original library on shared and fresh relays, for 3 stages, 4 processes and 28 cases per round.
+
+Every round must pass. In `_build/interop-native/`, the `summary.txt` field `reviewed` describes the completeness of the diagnostics. Even a known stack trace with `reviewed=true` fails the command if `passed=false`. A nonzero exit, GLib critical error, incomplete TAP, media mismatch, unhealthy relay or missing evidence blocks release. See [reproduction and stack traces](./interop/imquic-lifecycle.md).
 
 In the release archive, `*-upstream/` and `arm64-batch/` contain the original x86-64 and ARM64 batch runs. Both architectures must pass both rounds strictly. The default-scheduler comparisons appear in `x86_64-native/` and `arm64-native/`. Start with each comparison's `summary.txt`. Each batch directory also includes `process.log` from 20 independent process scenarios using the same relay and CLI binaries.

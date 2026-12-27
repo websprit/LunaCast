@@ -4,7 +4,7 @@
 
 ## 构建并验证服务端
 
-在包含子模块的 Git 仓库根目录操作。准备好 [MoonBit 工具链](https://www.moonbitlang.com/download/)、本机 C 编译器和 `nm`。默认服务端链接 [driver/moon.pkg](../driver/moon.pkg) 中列出的五个 C 文件。纯 MoonBit 构建排除这五个文件，使用固定版本的 MoonQUIC 子模块，不修改原始源码。 0.2.6 的预编译 macOS 工具面向 arm64 和 macOS 26.0 及以上版本，采用临时签名，未公证。其他版本的 macOS 请用本机工具链从源码构建并验证兼容性。 两种构建都保留常驻监督进程来回收和拉起异常退出的 Worker。Worker 0 负责节点目录和同机路由同步。
+在包含子模块的 Git 仓库根目录操作。准备好包含 `moonc` 1.0.0-rc3 或更新版本的 [MoonBit 工具链](https://www.moonbitlang.com/download/)、本机 C 编译器和 `nm`。默认服务端链接 [driver/moon.pkg](../driver/moon.pkg) 中列出的五个 C 文件。纯 MoonBit 构建排除这五个文件，使用固定版本的 MoonQUIC 子模块，不修改原始源码。 0.2.7 的预编译 macOS 工具面向 arm64 和 macOS 26.0 及以上版本，采用临时签名，未公证。其他版本的 macOS 请用本机工具链从源码构建并验证兼容性。 两种构建都保留常驻监督进程来回收和拉起异常退出的 Worker。Worker 0 负责节点目录和同机路由同步。
 
 ```sh
 git submodule update --init --recursive
@@ -24,21 +24,21 @@ moon run --target native --deny-warn scripts/test_cluster_process.mbtx -- --bin-
 
 `CLI_CAPTURE_OK` 覆盖接收数量不足的文件传输和仅供实时订阅的音频轨道。文件订阅指定对象数量后，未能收齐就会返回错误。`CLI_CLUSTER_OK` 确认四个独立订阅端都收到了同一发布端发出的两帧数据。测试集群在本机回环运行，包含一个监督进程和四个 Worker。带身份认证的会话请参阅[会议指南](./meeting-guide.zh-CN.md)。
 
-`CLUSTER_PROCESSES_OK` 覆盖 1 和 4 个 Worker。用当前构建的 CLI 检查从文件直接发布、立即写入标准输入、延迟接入、等齐订阅后再发送、首组过期和逐字节比对。四 Worker 试验会短暂暂停测试集群自己的一个子进程。另用已发布的 0.2.5 客户端验证跨版本缓存有效期，向监督进程发送真实的 `SIGTERM`，逐个检查等待中的订阅端和收发中的客户端收到的 `GOAWAY`。
+`CLUSTER_PROCESSES_OK` 覆盖 1 和 4 个 Worker。用当前构建的 CLI 检查从文件直接发布、立即写入标准输入、延迟接入、等齐订阅后再发送、首组过期和逐字节比对。四 Worker 试验会短暂暂停测试集群自己的一个子进程。另用已发布的 0.2.6 客户端验证跨版本缓存有效期，向监督进程发送真实的 `SIGTERM`，逐个检查等待中的订阅端和收发中的客户端收到的 `GOAWAY`。
 
 `LOC_ALLOCATIONS_OK` 表示服务端的六个解析函数以及 FFI 中的相同路径和 `extract_loc_configs` 生成的 Native release C 代码中，除已识别的错误构造外，未发现直接调用 `moonbit_malloc` 的位置。此检查依赖编译器符号命名，找不到指定函数时会失败。检查范围不含传输层、对象存储和进程总内存。运行时测量见[性能指南](./performance.zh-CN.md)。
 
 ## 本地镜像与 Helm 配置
 
-Chart 中的镜像仓库名称是可配置的默认值，无法保证相应标签允许匿名拉取。可在本地构建镜像，也可使用节点有权访问的镜像仓库。示例沿用 Chart 的 `v0.2.6` 标签和 UID/GID 10001。Helm 命令仅在本地渲染 YAML，并开启两个可选工作负载供检查。
+Chart 中的镜像仓库名称是可配置的默认值，无法保证相应标签允许匿名拉取。可在本地构建镜像，也可使用节点有权访问的镜像仓库。示例沿用 Chart 的 `v0.2.7` 标签和 UID/GID 10001。Helm 命令仅在本地渲染 YAML，并开启两个可选工作负载供检查。
 
 ```sh
-docker build --target runtime -t local/lunacast:v0.2.6 .
-docker build --target recorder -t local/lunacast-recorder:v0.2.6 .
-docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.6 .
-docker run --rm --read-only --network none local/lunacast:v0.2.6 --version
-docker run --rm --read-only --network none local/lunacast-recorder:v0.2.6 --help
-docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.6 --help
+docker build --target runtime -t local/lunacast:v0.2.7 .
+docker build --target recorder -t local/lunacast-recorder:v0.2.7 .
+docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.7 .
+docker run --rm --read-only --network none local/lunacast:v0.2.7 --version
+docker run --rm --read-only --network none local/lunacast-recorder:v0.2.7 --help
+docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.7 --help
 helm lint deploy/helm/lunacast --strict
 helm template local deploy/helm/lunacast \
   --set image.repository=local/lunacast \
@@ -107,18 +107,25 @@ Linux 下，测试工具对外部客户端执行 `taskset -c <允许的首个 CP
 
 ### 系统默认调度对照
 
-原版控制程序可能在 TAP 输出完整后报告 GLib 错误，也可能中途因信号退出。原版发布和订阅示例在启动时也可能触发定时器断言。下列命令依次用于原版严格检查两轮、完整对照、仅运行两轮修补版。
+原版控制程序可能在启动时或打印最后一项 TAP 结果后报告 GLib 错误或崩溃。以下命令依次用于单独运行原版、比较全部三组、单独运行修补示例和单独运行修补库。
 
 ```sh
 IMQUIC_SCHEDULING=native moon run --deny-warn scripts/imquic_control.mbtx -- --record-pair
 moon run --deny-warn scripts/imquic_control.mbtx -- --compare-native-full
 moon run --deny-warn scripts/imquic_control.mbtx -- --lifecycle-pair
+moon run --deny-warn scripts/imquic_control.mbtx -- --library-pair
 ```
 
-[控制程序补丁](./interop/imquic-134ccba-endpoint-lifecycle.patch)在事件循环上启动端点并解除回调。完整对照还会应用[发布和订阅示例补丁](./interop/imquic-134ccba-media-lifecycle.patch)，在所属事件循环上启动和释放端点，关闭连接期间持有引用。只在临时目录编译对照程序。两组共用未修改的 imquic 共享库、相同的中继二进制、用例、时限和断言。可在 `versions.txt` 和 `companion.txt` 中核对源码与二进制散列。
+| 组别 | 程序 | 动态库 | 记录文件 |
+| --- | --- | --- | --- |
+| `upstream` | 原版控制、发布和订阅程序 | 原版 | `versions.txt` |
+| `lifecycle-patch` | 同步启动和退出的[控制程序](./interop/imquic-134ccba-endpoint-lifecycle.patch)与[媒体示例](./interop/imquic-134ccba-media-lifecycle.patch) | 原版 | `companion.txt` |
+| `loop-library` | 与 `upstream` 相同的三个可执行文件，逐一比对 SHA-256 | [端点生命周期补丁](./interop/imquic-134ccba-loop-lifecycle.patch) | `library.txt` |
 
-Linux ARM64 保持系统默认调度，对两组客户端各执行完整的两轮。每轮 26 个阶段、19 个控制进程、49 个顶层 TAP 用例。Linux x86-64 的 `--compare-native` 每轮只执行共享中继和两个独立中继的控制阶段，共 3 个阶段、4 个进程、28 项。各轮记录分别保存在 `_build/interop-native/`，`summary.txt` 中的 `passed` 表示实际结果，`reviewed` 表示证据符合对照要求。原版失败不会改写为通过。
+脚本在临时目录复用上游的构建配置，并核对 Linux 加载器实际选择的库。三组使用相同的中继、用例、时限和断言。动态库只能在应用发起关闭后同步端点的退出过程。原版控制程序可能提前移除回调所需的状态，这一应用层竞争由示例补丁处理。
 
-原版控制程序在对照中失败时，仅接受特定的 `g_source_destroy` 引用计数断言或已定位的离线故障栈。定时器异常前的 TAP 必须是预期成功序列的完整前缀，退出回调异常则要求包含末项且全部用例通过。每个阶段结束或主动排空前须验证中继健康。媒体错误、其他异常、证据缺失和修补版失败都会阻断对照。[独立复现方法](./interop/imquic-lifecycle.zh-CN.md)列出了栈帧与适用边界。
+Linux ARM64 保持系统默认调度，三组各执行两轮。每轮 26 个阶段、19 个控制进程、49 个顶层 TAP 用例。Linux x86-64 的 `--compare-native` 让原版和修补版控制程序使用原版库，对共享中继和新启动的中继进行检查，每轮共 3 个阶段、4 个进程、28 个用例。
 
-发布包中的 `*-upstream/` 与 `arm64-batch/` 分别存放 x86-64 和 ARM64 原版批处理调度记录。两种架构都要求严格通过两轮。`x86_64-native/` 与 `arm64-native/` 分别保存默认调度的对照，解压后先看对应的 `summary.txt`。 两份批处理记录各自的 `process.log` 使用相同中继及 CLI 二进制，列出 20 个独立进程测试的结果。
+每轮都必须通过。`_build/interop-native/` 下 `summary.txt` 中的 `reviewed` 表示诊断材料是否完整。即使是已定位的调用栈且 `reviewed=true`，只要 `passed=false`，命令就会失败。非零退出码、GLib 严重错误、TAP 不完整、媒体不匹配、中继异常或证据缺失都会阻止发布。详见[复现方法和调用栈](./interop/imquic-lifecycle.zh-CN.md)。
+
+发布包中的 `*-upstream/` 与 `arm64-batch/` 分别存放 x86-64 和 ARM64 原版批处理调度记录。两种架构都要求严格通过两轮。`x86_64-native/` 与 `arm64-native/` 分别保存默认调度的对照，解压后先看对应的 `summary.txt`。两份批处理记录各自的 `process.log` 使用相同中继及 CLI 二进制，列出 20 个独立进程测试的结果。

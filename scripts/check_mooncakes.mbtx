@@ -65,6 +65,22 @@ async fn check_source_links(src : String) -> Unit {
       "README.md", "README.zh-CN.md", "examples/README.md", "examples/README.zh-CN.md",
     ] {
     let text = @fs.read_file(src + "/" + name).text()
+    if !name.has_prefix("examples/") {
+      guard text.split_once("```sh\n") is Some((intro, shell)) &&
+        intro.contains("1.0.0-rc3") &&
+        shell.split_once("\n```") is Some((commands, result)) &&
+        commands.split("\n").to_array()
+        is [
+          "git clone --recurse-submodules https://github.com/websprit/LunaCast.git",
+          "cd LunaCast",
+          "moon update",
+          "moon run --deny-warn scripts/check_toolchain.mbtx",
+          "./scripts/test_cli_e2e.sh",
+        ] &&
+        result.contains("ALL_CLI_E2E_PASSED") else {
+        fail("Missing or incomplete first-run example in " + name)
+      }
+    }
     guard text.split_once("moon update") is Some((before, after)) &&
       !before.contains("scripts/check_package_boundaries.py") &&
       after.contains("scripts/check_package_boundaries.py") else {

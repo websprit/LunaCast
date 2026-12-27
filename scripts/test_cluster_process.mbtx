@@ -6,8 +6,8 @@ import {
   "moonbitlang/async@0.22.11/shell",
   "moonbitlang/core/env",
   "moonbitlang/core/string",
-  "websprit/lunacast@0.2.5/client",
-  "websprit/lunacast@0.2.5/moqt/wire",
+  "websprit/lunacast@0.2.6/client",
+  "websprit/lunacast@0.2.6/moqt/wire",
 }
 ----
 

@@ -33,7 +33,7 @@ fn supported(output : String) -> Bool {
     }
     match suffix {
       None => true
-      Some(tag) => tag.has_prefix("rc") && @string.parse_int(tag[2:]) >= 1
+      Some(tag) => tag.has_prefix("rc") && @string.parse_int(tag[2:]) >= 3
     }
   } catch {
     _ => false
@@ -42,10 +42,18 @@ fn supported(output : String) -> Bool {
 
 ///|
 async fn main {
-  for ok in ["v1.0.0-rc1", "1.0.0-rc2+abc (build)", "1.0.0", "1.1.0", "v2.0.0"] {
+  for
+    ok in [
+      "v1.0.0-rc3+59b6157b9 (2026-12-22)", "1.0.0-rc3", "1.0.0-rc4", "v1.0.0-rc10",
+      "1.0.0", "1.0.1", "1.1.0", "v2.0.0",
+    ] {
     guard supported(ok) else { fail("Rejected supported version " + ok) }
   }
-  for old in ["0.10.16", "1.0.0-rc0", "1.0.0-beta1", "", "unknown", "1.0"] {
+  for
+    old in [
+      "0.10.16", "1.0.0-rc0", "v1.0.0-rc1", "1.0.0-rc2+abc (build)", "v1.0.0-rc2",
+      "1.0.0-rc", "1.0.0-rc3x", "1.0.0-beta1", "", "unknown", "1.0",
+    ] {
     if supported(old) {
       fail("Accepted unsupported version " + old)
     }
@@ -54,7 +62,7 @@ async fn main {
   version.check()
   let value = (version.stdout() + version.stderr()).trim().to_owned()
   guard supported(value) else {
-    fail("LunaCast requires moonc >= 1.0.0-rc1. Found " + value)
+    fail("LunaCast requires moonc >= 1.0.0-rc3. Found " + value)
   }
   println("moonc " + value)
   if @env.get_env_var("RELEASE_TAG") is Some(tag) {

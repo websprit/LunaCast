@@ -4,9 +4,28 @@
 
 **LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **LunaCast `v0.2.6`** · [最新发布版本及下载](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast `v0.2.7`** · [最新发布版本及下载](https://github.com/websprit/LunaCast/releases/latest)
 >
 > 作为库使用时可安装 [Mooncakes 模块](https://mooncakes.io/docs/websprit/lunacast)。Linux x86-64 和 macOS arm64 的发布压缩包在 `bin/` 提供默认工具，在 `pure/` 提供纯 MoonBit 版服务端和 CLI，在 `web/` 提供浏览器文件。 预编译的 Apple 芯片版本要求 macOS 26.0 或更高版本。其他系统可参考[源码构建说明](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)，需具备本机 C 工具链。下载后可用 `shasum -a 256 -c SHA256SUMS.txt` 核对同一目录中的全部附件。
+
+---
+
+## 在本机发布和接收一条轨道
+
+在 Linux 或 macOS 上准备 [MoonBit](https://www.moonbitlang.com/download/)（`moonc` 1.0.0-rc3 或更新版本）、C 编译器、Git、Bash、Python 3 和 `shasum`。
+
+```sh
+git clone --recurse-submodules https://github.com/websprit/LunaCast.git
+cd LunaCast
+moon update
+moon run --deny-warn scripts/check_toolchain.mbtx
+./scripts/test_cli_e2e.sh
+```
+
+脚本会构建中继和 CLI，发布 3 个对象，按 SHA-256 核对订阅端收到的文件，再测试加密视频和缓存取回。全部通过时，最后一行显示 `ALL_CLI_E2E_PASSED`。
+
+- 默认 Native 驱动使用 5 个 C 文件提供加速和平台支持。执行 `moon run --deny-warn scripts/build_pure.mbtx` 可在构建时排除这 5 个文件。两种构建都需要 Native 运行时和 C 编译器。`--dispatch=pure` 用于运行时选择用户态分流。
+- `--workers=4` 共启动 5 个进程。Worker 0 协调目录，独立的监督进程负责重启故障 Worker。详见[进程模型](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
 
 ---
 
@@ -174,7 +193,7 @@ SERVER_PID=$!
 
 ## 架构总览
 
-完整 `v0.2.6` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
+完整 `v0.2.7` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
 
 ![LunaCast v0.2 全景架构图](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
@@ -238,7 +257,7 @@ SERVER_PID=$!
 - [x] **Phase 0 — 项目初始化**：仓库搭建、四层包边界定义与中英文架构蓝图。
 - [x] **Phase 1 — 传输层基准**通过 `bench/phase1_probe` 测量包保护和 `moonquic` + `moontls` 协议栈。
 - [x] **Phase 2 — WebTransport over HTTP/3** 包含 `webtransport_h3`、`driver`、`cid`、`bench/wt_echo`、UDP 基准与无头 Chrome 测试。
-- [x] **Phase 3 — Sans-I/O MOQT 协议核**　实现 `moqt/{wire,session}`（draft-23）、`loc`（draft-05）和 `msf`（draft-02），覆盖 10 万组变异测试。原版 `meetecho/imquic` 在 Raw QUIC 和 WebTransport 上各有 7 项控制用例。CI 分别验证逐例和连续执行，并在直接发布、按需拉流和故障恢复中核对对象内容。Linux x86-64 和 ARM64 各执行两轮发布验证，每轮 26 个阶段。外部程序使用单核批处理调度，控制程序另设 50 ms 的定时器容差。ARM64 在系统默认调度下还会对原版和修补版的控制、发布、订阅程序各执行两轮完整测试。原版仍可能出现 GLib 错误或因信号退出，原版与生命周期修补版分别判定。详见[复现方法](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)和[两轮原始记录](https://github.com/websprit/LunaCast/releases/download/0.2.6/lunacast-0.2.6-imquic.zip)。
+- [x] **Phase 3 — Sans-I/O MOQT 协议核**　实现 `moqt/{wire,session}`（draft-23）、`loc`（draft-05）和 `msf`（draft-02），覆盖 10 万组变异测试。原版 `meetecho/imquic` 在 Raw QUIC 和 WebTransport 上各有 7 项控制用例。CI 分别验证逐例和连续执行，并在直接发布、按需拉流和故障恢复中核对对象内容。Linux x86-64 和 ARM64 各执行两轮发布验证，每轮 26 个阶段。外部程序使用单核批处理调度，控制程序另设 50 ms 的定时器容差。在 Linux ARM64 默认调度下，原版、修补示例配原版库、原版可执行文件配修补库三组还会各跑两轮完整的 26 个阶段。任一轮失败都会阻止发布，包括 TAP 全部通过后进程崩溃的情况。详见[复现方法](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)和[两轮原始记录](https://github.com/websprit/LunaCast/releases/download/0.2.7/lunacast-0.2.7-imquic.zip)。
 - [x] **Phase 4 — MoQ Relay 转发引擎**：实现零拷贝 `RelayEngine`、每个 Worker 默认 64 MiB 的 LRU `TrackCache` / `FETCH` 与两级 `PeerPacer` 拥塞裁剪（`bench/phase4_relay_bench`）。
 - [x] **Phase 5 — 多进程集群与跨机级联**：实现 `cluster`（`etcd`/`redis`/`gossip`/`standalone`）、L2 32B 回环 + L3 Raw QUIC mTLS 级联、中途 `SIGKILL` 自愈与 `GOAWAY` 排空（`bench/lunacast_bench`、`bpf/`）。
 - [x] **Phase 6 — SFU 会议层、浏览器 Wasm-GC SDK 与部署清单**：实现 `sfu/`、`wasm_sdk/`（`web/lunacast_wasm.wasm`）、`web/` WebTransport + WS `QMUX-v1` + WebCodecs 舞台、HS256/EdDSA/JWK JWT 鉴权、房间管理 API + 防 SSRF 签名 Webhook 及 K8s/systemd 清单。
@@ -304,10 +323,14 @@ unset ALICE_JWT BOB_JWT E2EE_PASS VERIFY_KEY
 
 ## 全量验证与工具链要求
 
-请使用 **`moonc` 1.0.0-rc1 或更新版本**，支持 Linux（x86-64 或 arm64）和 macOS（Apple Silicon）。安装方法见 [MoonBit 工具链下载指南](https://www.moonbitlang.com/download/)。要复现仓库中的 `.mbti` 文件，请使用 `moon 0.1.20261218` 与 `moonc v1.0.0-rc3+59b6157b9`。rc2 工具链生成的文件头略有不同。检查脚本会单独读取编译器版本。
+请使用 **`moonc` 1.0.0-rc3 或更新版本**，支持 Linux（x86-64 或 arm64）和 macOS（Apple Silicon）。安装方法见 [MoonBit 工具链下载指南](https://www.moonbitlang.com/download/)。要复现仓库中的 `.mbti` 文件，请使用 `moon 0.1.20261218` 与 `moonc v1.0.0-rc3+59b6157b9`。rc2 工具链生成的文件头略有不同。检查脚本会单独读取编译器版本。
+
+运行下面的全量检查还需安装 Make、Clang、OpenSSL、curl 和 Chrome 或 Chromium。建议使用 Node.js 24 和 npm 运行 SDK 测试。测试会加载生成的 Wasm-GC 模块，并在临时项目中离线安装 npm 压缩包。Node.js 18 无法加载该模块。
 
 ```sh
 moon version --all
+node --version
+npm --version
 git submodule update --init --recursive
 moon update
 moon run --deny-warn scripts/check_toolchain.mbtx
@@ -320,6 +343,8 @@ moon check --target native --deny-warn
 moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 moon test --target native
 moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+moon test --target native --release -j 2
+moon test --target wasm-gc --release . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 node scripts/test_sframe_webcrypto.mjs
 ./scripts/interop_phase2_chrome.sh
 python3 scripts/e2e_chrome_invites.py
