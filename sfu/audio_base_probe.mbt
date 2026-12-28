@@ -66,6 +66,25 @@ fn AudioBaseProbe::matches(
 }
 
 ///|
+/// Audio alone may leave too little window for a 150 kbps temporal base.
+/// On a persistently long path allow the browser's 64 kbps encoder floor
+/// plus 25% headroom. End the smaller trial at 250 ms of extra delay
+/// or over 75% occupancy, before the general congestion thresholds.
+fn AudioBaseProbe::has_camera_room(
+  self : AudioBaseProbe,
+  sample : TransportCongestion,
+  room_bps : Int64,
+) -> Bool {
+  room_bps >= 150_000L ||
+  (
+    self.base_rtt_ms >= 600L &&
+    room_bps >= 80_000L &&
+    sample.rtt_ms - self.base_rtt_ms < 250L &&
+    sample.in_flight_bytes <= sample.cwnd_bytes * 3L / 4L
+  )
+}
+
+///|
 /// A BBR peer sending only audio can stay application-limited indefinitely.
 /// Test the window/RTT estimate independently of the current pacing rate.
 /// Protect audio during a queue surge, even if the old rate looks ample.
@@ -119,15 +138,14 @@ fn PeerBandwidthAllocator::try_audio_base(
   let window = self.effective_budget_bps({ ..sample, pacing_rate_bps: 0L, })
   // A long-RTT, audio-only BBR window may never grow to the nominal
   // simulcast rate. Give one small base a longer, stricter qualification
-  // period. Require room for a 150 kbps camera after audio, as for the
-  // temporal base. Never discount the JWT cost or the upgrade cushion.
+  // period. Never discount the JWT cost or the upgrade cushion.
   let room = window - audio_bps
   let limited = room < need
   let qualifying = !running && layer < 0
   let can_probe = if limited {
     sample.rtt_ms >= 200L &&
     sample.pacing_rate_bps > 0L &&
-    room >= 150_000L &&
+    probe.has_camera_room(sample, room) &&
     (
       sample.jwt_rate_cap_bps <= 0L ||
       sample.jwt_rate_cap_bps - audio_bps >= need

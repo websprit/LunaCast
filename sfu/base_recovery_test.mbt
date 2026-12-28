@@ -579,3 +579,118 @@ test "a high stable RTT, stale samples and a changed path do not latch an audio 
   }
   assert_eq(tick(13000UL, 900L, 3_000L, true), 0)
 }
+
+///|
+test "a small BBR window can carry a camera at its encoder floor on a stable long path" {
+  let (video, sparse) = long_rtt_pair()
+  let path = {
+    ..sparse,
+    rtt_ms: 900L,
+    cwnd_bytes: 19_800L,
+    in_flight_bytes: 4_950L,
+  }
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let tick = fn(i : Int32, sample, drains) {
+    bwe.allocate(
+      sample,
+      64_000L,
+      [video],
+      i.to_uint64() * 100UL,
+      probe_idle_base=true,
+      base_video_drains=drains,
+    )[0]
+  }
+  for i in 0..<10 {
+    assert_eq(tick(i, path, 0UL).layer_index, -1)
+  }
+  // 19,800 bytes / 900 ms at 85% leaves 85,600 bps after voice.
+  for i in 10..<36 {
+    let grant = tick(i, path, (i - 10).to_uint64())
+    assert_eq(grant.layer_index, 0)
+    assert_eq(grant.allocated_bps, 85_600L)
+  }
+  // Even recent drains cannot extend the trial above 75% occupancy.
+  assert_eq(
+    tick(36, { ..path, in_flight_bytes: 14_851L, }, 30UL).layer_index,
+    -1,
+  )
+}
+
+///|
+test "a small-window camera probe rejects a short path, a full window or a queue surge" {
+  let (video, sparse) = long_rtt_pair()
+  let path = {
+    ..sparse,
+    rtt_ms: 900L,
+    cwnd_bytes: 19_800L,
+    in_flight_bytes: 4_000L,
+  }
+  let check = fn(sample : @sfu.TransportCongestion, expect : Int32) raise {
+    let bwe = @sfu.PeerBandwidthAllocator::new()
+    let tick = fn(i : Int32, current) {
+      bwe.allocate(
+        current,
+        64_000L,
+        [video],
+        i.to_uint64() * 100UL,
+        probe_idle_base=true,
+      )[0].layer_index
+    }
+    for i in 0..<10 {
+      assert_eq(tick(i, sample), -1)
+    }
+    assert_eq(tick(10, sample), expect)
+    // A 300 ms increase still leaves over 80 kbps after voice. It must
+    // stop this smaller probe before the general RTT doubling threshold.
+    let queued = { ..path, rtt_ms: 1200L, cwnd_bytes: 26_000L, }
+    assert_eq(tick(11, queued), -1)
+  }
+  check(path, 0)
+  check(
+    { ..path, rtt_ms: 600L, cwnd_bytes: 13_000L, in_flight_bytes: 2000L, },
+    0,
+  )
+  check(
+    { ..path, rtt_ms: 599L, cwnd_bytes: 13_000L, in_flight_bytes: 2000L, },
+    -1,
+  )
+  // The two window sizes leave 80,001 and 79,993 bps after audio.
+  check({ ..path, cwnd_bytes: 19_059L, }, 0)
+  check({ ..path, cwnd_bytes: 19_058L, }, -1)
+  check({ ..path, in_flight_bytes: 4_951L, }, -1)
+  check({ ..path, jwt_rate_cap_bps: 563_999L, }, -1)
+  check({ ..path, pto_count: 1, }, -1)
+  check({ ..path, pacing_rate_bps: 70_000L, }, -1)
+}
+
+///|
+test "a temporary RTT rise cannot qualify a shorter path for a smaller camera budget" {
+  let (video, sparse) = long_rtt_pair()
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  for i in 0..<12 {
+    // The current RTT and remaining window qualify for a whole second,
+    // but the recent floor is still below 600 ms.
+    let sample = {
+      ..sparse,
+      rtt_ms: if i == 0 {
+        500L
+      } else {
+        680L
+      },
+      cwnd_bytes: if i == 0 {
+        11_000L
+      } else {
+        15_000L
+      },
+      in_flight_bytes: 2_000L,
+    }
+    let grant = bwe.allocate(
+        sample,
+        64_000L,
+        [video],
+        i.to_uint64() * 100UL,
+        probe_idle_base=true,
+      )[0]
+    assert_eq(grant.layer_index, -1)
+  }
+}
