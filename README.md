@@ -9,7 +9,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a [MoonBit](https://www.moonbitlang.com/) relay and selective forwarding unit (SFU) for Media over QUIC. Its Sans-I/O core runs on Native and Wasm-GC. The server routes named audio, video and data tracks for conferencing, live streaming and real-time applications.
 
-> **LunaCast source `v0.2.9`** · [Live playground](https://websprit.github.io/LunaCast/) · [MoonBit example](#relay-example) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast source `v0.2.10`** · [Live playground](https://websprit.github.io/LunaCast/) · [MoonBit example](#relay-example) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
 >
 > In a browser with WebCodecs, watch **Video TX / RX** in the playground. Turn on **Simulate Relay Congestion**. The relay forwards only video keyframes, so RX rises more slowly. Turn it off to resume normal playback. Both MoonBit Wasm-GC clients run locally with synthetic video. The example below uses a real QUIC connection.
 
@@ -72,7 +72,7 @@ Publish one object on the `events` track under `room/demo` and check that both s
 ```sh
 moon new relay_demo --user local --name relay_demo
 cd relay_demo
-moon add websprit/lunacast@0.2.9
+moon add websprit/lunacast@0.2.10
 mkdir demo
 cd demo
 ```
@@ -246,7 +246,7 @@ Wait for `LUNACAST_READY` before continuing. The server generates a development 
 
 ## Architecture Overview
 
-See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.9` engineering blueprint.
+See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.10` engineering blueprint.
 
 ![LunaCast v0.2 Panoramic Architecture](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
@@ -310,7 +310,7 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 - [x] **Phase 0 — Bootstrap**: Repository setup, architectural boundaries, and bilingual blueprints.
 - [x] **Phase 1 — Transport benchmarks** cover packet protection and the `moonquic` + `moontls` stack in `bench/phase1_probe`.
 - [x] **Phase 2 — WebTransport over HTTP/3** includes `webtransport_h3`, `driver`, `cid`, `bench/wt_echo`, UDP benchmarks and headless Chrome tests.
-- [x] **Phase 3 — Sans-I/O MOQT core** implements `moqt/{wire,session}` (draft-23), `loc` (draft-05) and `msf` (draft-02) with 100k fuzz cases. CI runs seven `imquic` cases per transport (Raw QUIC and WebTransport), both individually and continuously, and verifies object contents on direct publication, on-demand pulls and recovery against our pinned [`websprit/imquic`](https://github.com/websprit/imquic/tree/lunacast-interop) fork of `meetecho/imquic` `134ccba` (which adds only GLib event-loop and shutdown lifecycle synchronization; protocol codecs, deadlines and TAP assertions are unchanged). On both Linux x86-64 and ARM64, CI runs two 26-stage release rounds under batch scheduling and two full 26-stage rounds under default Linux scheduling. Any failed round blocks release, including a crash or GLib critical error after a complete TAP report. See the [reproduction guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) and [CI results for the 0.2.9 source](https://github.com/websprit/LunaCast/actions/runs/52193333785). For full logs, look for `lunacast-<version>-imquic.zip` in the [release assets](https://github.com/websprit/LunaCast/releases/latest) for that version.
+- [x] **Phase 3 — Sans-I/O MOQT core** implements `moqt/{wire,session}` (draft-23), `loc` (draft-05) and `msf` (draft-02) with 100k fuzz cases. CI runs seven `imquic` cases per transport (Raw QUIC and WebTransport), both individually and continuously, and verifies object contents on direct publication, on-demand pulls and recovery against our pinned [`websprit/imquic`](https://github.com/websprit/imquic/tree/lunacast-interop) fork of `meetecho/imquic` `134ccba` (which adds only GLib event-loop and shutdown lifecycle synchronization; protocol codecs, deadlines and TAP assertions are unchanged). On both Linux x86-64 and ARM64, CI runs two 26-stage release rounds under batch scheduling and two full 26-stage rounds under default Linux scheduling. Any failed round blocks release, including a crash or GLib critical error after a complete TAP report. See the [reproduction guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) and [interop test results for `ea86cca`](https://github.com/websprit/LunaCast/actions/runs/52204370195). For full logs, look for `lunacast-<version>-imquic.zip` in the [release assets](https://github.com/websprit/LunaCast/releases/latest) for that version.
 - [x] **Phase 4 — MoQ Relay Engine**: Implemented zero-copy `RelayEngine`, a per-worker 64 MiB default LRU `TrackCache` / `FETCH`, and two-level `PeerPacer` shedding (`bench/phase4_relay_bench`).
 - [x] **Phase 5 — Multi-Process Cluster & Cascading**: Implemented `cluster` (`etcd`/`redis`/`gossip`/`standalone`), L2 32B Loopback TCP + L3 Raw QUIC mTLS cascade, `SIGKILL` survival, and `GOAWAY` drain (`bench/lunacast_bench`, `bpf/`).
 - [x] **Phase 6 — SFU Layer, Browser Wasm-GC SDK & Deploy Manifests**: Implemented `sfu/`, `wasm_sdk/` (`web/lunacast_wasm.wasm`), `web/` WebTransport + WS `QMUX-v1` + WebCodecs stage, HS256/EdDSA/JWK JWT auth, Room Admin APIs + SSRF-safe HMAC Webhooks, and K8s/systemd manifests.
