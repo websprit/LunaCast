@@ -386,6 +386,7 @@ export class LunaCastSession {
     this.wtCtrlWriter = null;
     this.wtBidiWriters = new Map();
     this.wtBidiReaders = new Map();
+    this.wtControlReads = 0;
     this.wtUniReaders = new Map();
     this.rxUniFast = new Map();
     this.catalogStreamIds = new Set();
@@ -820,6 +821,7 @@ export class LunaCastSession {
             break;
           }
           if (!this.closed && this.client) {
+            if (value.byteLength) this.wtControlReads++;
             this.client.onBidiData(streamId, value, false);
             this.drainEvents();
             this.flushActions().catch(() => {});
@@ -1463,6 +1465,20 @@ export class LunaCastSession {
     const ok = this.client.unsubscribeTrack(streamId);
     await this.flushActions();
     return ok;
+  }
+
+  // Reaffirm the existing room catalog subscription without requesting
+  // media. Any control response proves the downstream path is still live.
+  // A local error, a reset or a pending write is not a missing response.
+  probeCatalog(streamId) {
+    const writer = this.wtBidiWriters.get(streamId);
+    if (this.closed || !writer || !this.catalogStreamIds.has(streamId) ||
+        !this.streamIdToAlias.has(streamId)) return null;
+    const before = this.wtControlReads;
+    let sent = false;
+    this.updatePause(streamId, false).then(ok => { sent = ok; }, () => {});
+    return () => sent && !this.closed && this.wtControlReads === before &&
+      this.wtBidiWriters.get(streamId) === writer && this.streamIdToAlias.has(streamId);
   }
 
   async updatePause(streamId, paused, requestKeyframe = false, requestedGroup = 0n) {

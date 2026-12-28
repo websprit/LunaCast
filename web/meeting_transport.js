@@ -20,6 +20,7 @@ export class AutoTransportHealth {
   reset(point = null) {
     this.history = point ? [point] : [];
     this.haveVideo = false;
+    this.unanswered = null;
     this.lastFrame = this.lastActive = point?.now;
   }
 
@@ -27,6 +28,10 @@ export class AutoTransportHealth {
     const last = this.history.at(-1);
     if (!last) return false;
     const frames = stats.decodedVideoFrames - last.video;
+    if (this.unanswered) {
+      return !this.unanswered() || frames > 0 || stats.rxVideoFrames > last.rx ||
+        stats.decodedAudioFrames > last.audio;
+    }
     return frames * 1000 >= MIN_VIDEO_FPS * Math.max(WARNING_MS, now - last.now);
   }
 
@@ -34,6 +39,7 @@ export class AutoTransportHealth {
   // WSS. The caller still needs a separate "switch" decision to adopt it.
   canPrepare(blocked) {
     const point = this.history.at(-1);
+    if (this.unanswered) return point.now - this.probedAt >= STALL_MS - PREPARE_LEAD_MS;
     const recent = this.history.findLast(p => point.now - p.now >= WARNING_MS);
     if (!recent) return false;
     const deadline = blocked || point.rx > recent.rx ? STALL_MS :
@@ -49,7 +55,7 @@ export class AutoTransportHealth {
     return this.history.length > 1 && this.lastActive < now;
   }
 
-  observe(now, cameras, stats, blocked = false) {
+  observe(now, cameras, stats, blocked = false, probe = null) {
     const {decodedVideoFrames: video, rxVideoFrames: rx, decodedAudioFrames: audio,
       e2eeAuthFailures: errors} = stats;
     const point = {now, cameras, video, rx, audio, errors};
@@ -61,11 +67,31 @@ export class AutoTransportHealth {
       this.reset(cameras ? point : null);
       return "ok";
     }
-    const active = blocked || video > previous.video || rx > previous.rx || audio > previous.audio;
-    if (active) this.lastActive = now;
+    const media = video > previous.video || rx > previous.rx || audio > previous.audio;
+    // A late reply or a returning frame ends this outage. Do not count
+    // the silent interval towards the next low-frame-rate decision.
+    if (this.unanswered && (media || !this.unanswered())) {
+      this.reset(point);
+      this.haveVideo = video > previous.video;
+      return "ok";
+    }
+    const active = blocked || media;
+    if (active) {
+      this.lastActive = now;
+      this.unanswered = null;
+    } else if (!this.unanswered && this.haveVideo && probe && now - this.lastActive >= WARNING_MS) {
+      // Only a previously playing camera qualifies. A catalog response
+      // returns to idle, so a quiet room never sends periodic probes.
+      this.unanswered = probe();
+      this.probedAt = now;
+      if (!this.unanswered) {
+        this.reset(point);
+        return "ok";
+      }
+    }
     // A short audio gap may accompany a stalled camera. Do not turn a
     // completely idle call into an outage when the first packet returns.
-    if (now - this.lastActive >= IDLE_MS) {
+    if (!this.unanswered && now - this.lastActive >= IDLE_MS) {
       this.reset(point);
       return "ok";
     }
@@ -78,6 +104,10 @@ export class AutoTransportHealth {
     const history = this.history;
     history.push(point);
     while (history.length > 1 && now - history[1].now >= LOW_RATE_MS) history.shift();
+    if (this.unanswered) {
+      if (now - this.probedAt >= STALL_MS) return "switch";
+      return this.canPrepare(blocked) ? "poor" : "ok";
+    }
     const recent = history.findLast(p => now - p.now >= WARNING_MS);
     if (!active || !recent || !slow(recent, point)) return "ok";
     // Video arriving without output or blocked writes give stronger
@@ -115,7 +145,7 @@ export async function prepareWebSocket({current, authorize, create, wsUrl}) {
 // Keep sampling the live call while preparing. Never publish or subscribe
 // on the replacement before the live call actually needs it.
 export function createAutoHandoff({
-  current, cameras, stats, wsUrl, authorize, create, adopt, status, now = () => performance.now(),
+  current, cameras, stats, wsUrl, authorize, create, adopt, status, probe, now = () => performance.now(),
 }) {
   const health = new AutoTransportHealth();
   let pending = null, stopped = false, retryAt = 0, nextWarmup = 0;
@@ -197,7 +227,7 @@ export function createAutoHandoff({
     const time = now();
     if (time < retryAt) return;
     const ids = cameras();
-    const state = health.observe(time, ids, stats, blocked);
+    const state = health.observe(time, ids, stats, blocked, probe);
     if (state === "ok") {
       if (pending && health.waitingForTraffic(time)) return;
       cancel();

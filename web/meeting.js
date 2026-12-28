@@ -2499,6 +2499,7 @@ function watchAutoTransport({sess, epoch, wsUrl, authorize, adopt}) {
   const current = () => session === sess && sessionEpoch === epoch;
   const monitor = createAutoHandoff({
     current, cameras: () => monitoredCameras(sess), stats, wsUrl, authorize,
+    probe: () => sess.probeCatalog(catalogStreamId),
     create: (token, draining) => new LunaCastSession({
       wasmUrl: "./lunacast_wasm.wasm", authJwt: token, liveMedia: true, targetBufferMs: 60,
       onEvent: ev => { if (ev.type === "Goaway") draining(); },

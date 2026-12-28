@@ -89,6 +89,7 @@ function fixture(t, mode, {
         return {
           readable: new ReadableStream({start(input) {
             peer.resetLastStream = () => input.error(new Error("stream reset"));
+            peer.replyOnLastStream = data => input.enqueue(data);
           }}),
           writable: new WritableStream({write() { peer.subscriptions++; }}),
         };
@@ -311,6 +312,48 @@ test("WebTransport control streams take priority over audio and video", async t 
   const {peer} = await subscriber(t);
   assert.equal(peer.setupOrder, 200);
   assert.equal(peer.requestOrder, 200);
+});
+
+test("catalog liveness requires a sent update on an accepted WT stream and ends on a reply", async t => {
+  const {session, peer, written, connect} = fixture(t, "wt");
+  const setup = await written;
+  peer.send(setup);
+  await connect;
+  const id = await session.subscribeRoomCatalog("demo");
+  assert.equal(session.probeCatalog(id), null);
+  peer.replyOnLastStream(Uint8Array.of(4, 2, 7, 0));
+  await nextTurn();
+  const missing = session.probeCatalog(id);
+  assert.equal(missing(), false);
+  await nextTurn();
+  assert.equal(missing(), true);
+  assert.equal(peer.subscriptions, 2);
+  peer.replyOnLastStream(Uint8Array.of(7, 1, 0));
+  await nextTurn();
+  assert.equal(missing(), false);
+  assert.equal(session.streamIdToAlias.get(id), 7n);
+  assert.equal(session.wtBidiWriters.size, 1);
+  const again = session.probeCatalog(id);
+  await nextTurn();
+  assert.equal(again(), true);
+  peer.resetLastStream();
+  await nextTurn();
+  assert.equal(again(), false);
+  assert.equal(session.probeCatalog(id), null);
+});
+
+test("catalog liveness ignores media subscriptions and failed local writes", async t => {
+  const {session, peer, sid} = await subscriber(t);
+  peer.replyOnLastStream(Uint8Array.of(4, 2, 7, 0));
+  await nextTurn();
+  assert.equal(session.probeCatalog(sid), null);
+  const id = await session.subscribeRoomCatalog("demo");
+  peer.replyOnLastStream(Uint8Array.of(4, 2, 9, 0));
+  await nextTurn();
+  t.mock.method(session.wtBidiWriters.get(id), "write", async () => { throw new Error("failed"); });
+  const missing = session.probeCatalog(id);
+  await nextTurn();
+  assert.equal(missing(), false);
 });
 
 test("WT refresh reports a failed write without poisoning the next subscription", async t => {

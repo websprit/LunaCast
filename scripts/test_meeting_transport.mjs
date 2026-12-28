@@ -181,12 +181,12 @@ test("leave and failed reauthorization never open a new transport", async () => 
   await assert.rejects(prepareWebSocket({...args, current: () => true}), /revoked/);
 });
 
-function handoff({authorize, connect} = {}) {
+function handoff({authorize, connect, probe} = {}) {
   let now = 0, cameras = "camera", active = true;
   const stats = {decodedVideoFrames: 0, rxVideoFrames: 0, decodedAudioFrames: 0, e2eeAuthFailures: 0};
   const events = [], adopted = [], sessions = [];
   const monitor = createAutoHandoff({
-    now: () => now, current: () => active, cameras: () => cameras, stats, wsUrl: "wss://example.test/ws",
+    now: () => now, current: () => active, cameras: () => cameras, stats, probe, wsUrl: "wss://example.test/ws",
     authorize: async signal => {
       events.push(["ticket", now]);
       return authorize ? authorize(signal) : {token: "fresh"};
@@ -220,6 +220,67 @@ function handoff({authorize, connect} = {}) {
   return {monitor, events, sessions, adopted, tick, stats,
     replace() { cameras = "other"; }, leave() { active = false; monitor.stop(); }};
 }
+
+test("complete silence needs a previously live camera and an unanswered catalog probe", async () => {
+  let probes = 0;
+  const h = handoff({probe: () => { probes++; return () => true; }});
+  for (let t = 3000; t < 4500; t += 500) h.tick(t, 0, 0, 0);
+  assert.equal(probes, 0);
+  for (let t = 4500; t <= 6500; t += 500) await h.tick(t, 0, 0, 0);
+  assert.equal(probes, 1);
+  assert.deepEqual(h.events, [["ticket", 6500], ["connect", 6500]]);
+  for (let t = 7000; t < 8500; t += 500) h.tick(t, 0, 0, 0);
+  assert.equal(h.adopted.length, 0);
+  h.tick(8500, 0, 0, 0);
+  assert.equal(h.adopted[0].session, h.sessions[0]);
+  assert.equal(probes, 1);
+});
+
+test("an answered or unavailable probe leaves an idle meeting alone", async () => {
+  for (const result of [null, () => false]) {
+    let probes = 0;
+    const h = handoff({probe: () => { probes++; return result; }});
+    for (let t = 3000; t <= 20000; t += 500) await h.tick(t, 0, 0, 0);
+    assert.equal(probes, 1);
+    assert.deepEqual(h.events, []);
+  }
+  const monitor = new AutoTransportHealth();
+  const stats = {decodedVideoFrames: 0, rxVideoFrames: 0, decodedAudioFrames: 0, e2eeAuthFailures: 0};
+  for (let t = 0; t <= 10000; t += 500) {
+    assert.equal(monitor.observe(t, "cam", stats, false, () => assert.fail("idle from join")), "ok");
+  }
+});
+
+test("an answer, resumed media or changed camera retires a speculative outage handoff", async () => {
+  for (const event of ["response", "media", "camera", "auth", "hide"]) {
+    let missing = true;
+    const h = handoff({probe: () => () => missing});
+    for (let t = 3000; t <= 8000; t += 500) await h.tick(t, 0, 0, 0);
+    assert.equal(h.sessions.length, 1);
+    if (event === "response") missing = false;
+    if (event === "camera") h.replace();
+    if (event === "auth") h.stats.e2eeAuthFailures++;
+    if (event === "hide") h.monitor.reset();
+    h.tick(8500, event === "media" ? 3 : 0, 0, 0);
+    assert.equal(h.adopted.length, 0);
+    assert.equal(h.sessions[0].closed, true);
+  }
+});
+
+test("a catalog response during asynchronous setup prevents late adoption", async () => {
+  const gate = Promise.withResolvers();
+  let missing = true;
+  const h = handoff({probe: () => () => missing, connect: () => gate.promise});
+  for (let t = 3000; t < 6500; t += 500) h.tick(t, 0, 0, 0);
+  const warming = h.tick(6500, 0, 0, 0);
+  await new Promise(resolve => setImmediate(resolve));
+  for (let t = 7000; t <= 8500; t += 500) h.tick(t, 0, 0, 0);
+  missing = false;
+  gate.resolve();
+  await warming;
+  assert.equal(h.adopted.length, 0);
+  assert.equal(h.sessions[0].closed, true);
+});
 
 test("Auto prepares an authorized backup during a freeze but waits for the switch threshold", async () => {
   const h = handoff();
