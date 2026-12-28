@@ -386,6 +386,31 @@ def poll_snapshot(
     raise RuntimeError(f"Timed out waiting for {desc}; last snapshot={last}")
 
 
+def verify_auto_camera_toggle(cdp, publisher, receiver):
+    """An intentional camera pause must not look like packet loss on an active call."""
+    cdp.call("Page.bringToFront", session_id=receiver)
+    toggle = "document.getElementById('btnToggleCam').click()"
+    snapshot = "window.__lunacastMeeting.snapshot()"
+    eval_await(cdp, publisher, toggle)
+    time.sleep(1.5)
+    start = cdp.eval_json(receiver, snapshot)
+    for _ in range(6):
+        time.sleep(3)
+        now = cdp.eval_json(receiver, snapshot)
+        badge = cdp.eval_json(receiver, "document.getElementById('badgeTransport').textContent")
+        if now["transport"] != "WebTransport" or "WebTransport (" not in badge:
+            raise RuntimeError("Auto misclassified a muted camera as a stalled connection")
+    if (now["stats"]["decodedVideoFrames"] != start["stats"]["decodedVideoFrames"]
+            or now["stats"]["decodedAudioFrames"] <= start["stats"]["decodedAudioFrames"] + 100):
+        raise RuntimeError("Expected an audio-only interval while the remote camera was off")
+    eval_await(cdp, publisher, toggle)
+    poll_snapshot(cdp, receiver, lambda s: (
+        s["transport"] == "WebTransport"
+        and s["stats"]["decodedVideoFrames"] > now["stats"]["decodedVideoFrames"] + 12
+    ), "Auto resuming the remote camera on the original transport", timeout=15.0)
+    print("[PASS] Auto kept WebTransport during an intentional camera pause and recovered video")
+
+
 def verify_auto_handoff(cdp, sid, original):
     """Freeze only the WT camera decoder. Keep the media and ticket endpoints real."""
     if original["transport"] != "WebTransport":
@@ -2166,6 +2191,7 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
                 eval_await(cdp, sid, "window.__lunacastMeeting.leave()")
             verify_group_call(cdp, web_port, access_code)
         else:
+            verify_auto_camera_toggle(cdp, alice_sid, bob_sid)
             verify_auto_handoff(cdp, bob_sid, rejoin_bob)
 
         # 4. Zero-downtime TLS certificate hot-reload via Let's Encrypt `live/` symlink retargeting!

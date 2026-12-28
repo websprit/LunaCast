@@ -32,6 +32,8 @@ The organizer controls membership locally. The issuer stores invitation and medi
 - **When switching**, Auto requests a new ticket and completes the WebSocket and MOQT handshakes before releasing the current call. If preparation fails, WebTransport stays active and Auto waits at least a minute before retrying. If WebTransport fails unexpectedly, Auto can instead reauthorize once over HTTPS and reconnect via WSS. A normal disconnect, server drain or explicit leave ends automatic recovery.
 - **After switching**, the room, identity, media key and mute settings stay the same. Media may pause briefly as tracks reconnect. Renewals stay on WSS. Leave and join again to retry WebTransport. Quality checks pause in the background and while presenting your screen. Idle calls and authentication errors do not count as poor video.
 
+When a participant turns off their camera, the meeting adds an empty `events-lc-camera-off` track to that participant’s room catalog entry, with a `-sframe` suffix in encrypted rooms. Auto ignores that camera until the entry disappears. The SFU and room members can see the status. It carries no media. Older senders that omit this signal may still trigger a switch during a long audio-only interval.
+
 ### Media features
 - **Zero-Copy Wasm-GC Data Path**: `lunacast_wasm.wasm` handles MOQT `draft-23` control/session state, ~20-byte LOC headers, MSF Catalog diffs, and `SlewClock`, while media payloads stream directly in JS without Wasm heap copies.
 - **Audio & Video Features**:

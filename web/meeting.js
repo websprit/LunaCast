@@ -174,6 +174,8 @@ let synthAudioTimer = null;
 let localVideoEncoders = [];
 let localAudioEncoder = null;
 let localPublishedStreams = []; // { streamId, alias, name, kind }
+const CAMERA_OFF = "events-lc-camera-off";
+const CAMERA_OFF_E2EE = CAMERA_OFF + "-sframe";
 let nextPublishAlias = 10n;
 const REPAIR_PRESETS = new Map([
   ["adaptive-repair", "full"],
@@ -1112,6 +1114,9 @@ async function reconcileCatalogTracks(activeSess, tracks) {
       encrypted: sframeEncrypted,
       cipherSuite: trSuite,
     });
+    // Presence in the authenticated publisher's catalog is the entire signal.
+    // There are no objects to subscribe to, decrypt, relay or play.
+    if (tr.name === CAMERA_OFF || tr.name === CAMERA_OFF_E2EE) continue;
 
     // Enforce room E2EE policy at signaling time on media tracks: never subscribe to cleartext
     // downgrade media tracks when SFrame E2EE is enabled (or encrypted tracks when local E2EE is off).
@@ -2420,12 +2425,45 @@ function scheduleCatalogResubscribe(targetSess, targetEpoch, roomId, delayMs = 6
   }, delayMs);
 }
 
+// Keep the camera publications and their SFrame counters intact while muted.
+// Serialize rapid toggles and never change the next session's publications.
+async function syncCameraOff() {
+  const sess = session, epoch = sessionEpoch;
+  if (!sess || sess.updatingCameraOff || !localVideoEncoders.length) return;
+  const name = activeE2eeCtx ? CAMERA_OFF_E2EE : CAMERA_OFF;
+  const current = () => session === sess && sessionEpoch === epoch && !sess.closed;
+  sess.updatingCameraOff = true;
+  try {
+    while (current()) {
+      const index = localPublishedStreams.findIndex(p => p.name === name);
+      if (camEnabled) {
+        if (index === -1) return;
+        const [pub] = localPublishedStreams.splice(index, 1);
+        await sess.unpublishTrack(pub.streamId, {timeoutMs: 5000});
+      } else {
+        if (index !== -1) return;
+        const alias = nextPublishAlias++;
+        await sess.publishTrack(["room", currentRoom, currentUid], name, alias, {
+          onAllocated: streamId => localPublishedStreams.push({streamId, alias, name, kind: "eventtimeline"}),
+        });
+        if (!camEnabled) return;
+      }
+    }
+  } catch {
+    if (current()) log("Camera status unavailable. Local camera controls still apply.");
+  } finally {
+    sess.updatingCameraOff = false;
+  }
+}
+
 function monitoredCameras(sess) {
   if (document.hidden || screenActive || screenBusy || screenStartTask ||
       typeof VideoDecoder === "undefined") return null;
   const ids = [];
+  const off = activeE2eeCtx ? CAMERA_OFF_E2EE : CAMERA_OFF;
   for (const sub of activeSubs.values()) {
     if (sub.kind === "video" && sub.streamId != null && sess.streamIdToAlias.has(sub.streamId) &&
+        !trackKeyToSubKind.has(`room/${currentRoom}/${sub.uid}/${off}`) &&
         !remoteParticipants.get(sub.uid)?.videoSlot?.unsupported) {
       ids.push(String(sub.streamId));
     }
@@ -3155,6 +3193,7 @@ async function joinMeeting(overrides = {}, resume = null) {
       $("badgeTransport").className = "pill";
       await startLocalMediaPublish(myEpoch, newSess, room, uid, videoMode, codecChoice, cameraOptions);
       if (sessionEpoch !== myEpoch || session !== newSess) return;
+      if (!camEnabled) void syncCameraOff();
       $("badgeTransport").textContent = badgeText;
       $("badgeTransport").className = "pill ok";
     }
@@ -3303,6 +3342,7 @@ $("btnToggleCam").addEventListener("click", () => {
     localMediaStream.getVideoTracks().forEach((t) => { t.enabled = camEnabled; });
   }
   syncControlButtons();
+  void syncCameraOff();
 });
 
 $("btnToggleScreen").addEventListener("click", () => {
