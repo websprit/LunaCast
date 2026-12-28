@@ -301,8 +301,10 @@ async function initLobbyDefaults() {
   }
   $("btnJoin").disabled = true;
   try {
+    // A shared portal can reach the issuer through a second site. Allow a
+    // slower first load while keeping the lobby locked until validation.
     const response = await fetch(new URL("./api/config", clean), {
-      cache: "no-store", mode: "same-origin", credentials: "omit", redirect: "error", signal: fetchTimeoutSignal(4000),
+      cache: "no-store", mode: "same-origin", credentials: "omit", redirect: "error", signal: fetchTimeoutSignal(12_000),
     });
     if (!response.ok) throw new Error("Meeting configuration unavailable.");
     const cfg = meetingConfig(await response.json(), clean.href);

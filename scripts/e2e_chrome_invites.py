@@ -130,6 +130,7 @@ def deployed_call(site, room, mode, wait_for_revocation, peer_site=None, both_pr
                 busy: document.querySelector('#btnJoin')?.disabled,
                 joined: document.querySelector('#meetingPanel')?.hidden === false,
                 devices: window.captureState,
+                decoded: window.decodedFrames,
                 visibility: document.visibilityState,
                 events: document.querySelector('#log')?.textContent.slice(0, 500),
             })""")
@@ -142,6 +143,19 @@ def deployed_call(site, room, mode, wait_for_revocation, peer_site=None, both_pr
             chrome.call("Page.bringToFront", session_id=sid)
             if not eval_await(chrome, sid, """(() => {
                 window.el = id => document.getElementById(id);
+                // The UI counts received objects before decryption. Require
+                // real WebCodecs output too, without retaining media frames.
+                window.decodedFrames = {AudioDecoder: 0, VideoDecoder: 0};
+                for (const name of Object.keys(window.decodedFrames)) {
+                    window[name] = class extends window[name] {
+                        constructor(init) {
+                            super({...init, output(frame) {
+                                window.decodedFrames[name]++;
+                                init.output(frame);
+                            }});
+                        }
+                    };
+                }
                 const capture = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
                 navigator.mediaDevices.getUserMedia = async options => {
                     window.captureState = "pending";
@@ -174,7 +188,8 @@ def deployed_call(site, room, mode, wait_for_revocation, peer_site=None, both_pr
 
         alice = join(first_page, "alice", first_code, mode)
         bob = join(second_page, "bob", second_code, "ws")
-        receiving = "Number(el('statVideoRx').textContent) > 0 && Number(el('statAudioRx').textContent) > 0"
+        receiving = ("Number(el('statVideoRx').textContent) > 0 && Number(el('statAudioRx').textContent) > 0"
+                     " && window.decodedFrames.VideoDecoder > 0 && window.decodedFrames.AudioDecoder > 0")
         wait(bob, receiving, "encrypted media from alice")
         if both_presenters:
             wait(alice, receiving, "encrypted media from bob")
@@ -184,7 +199,7 @@ def deployed_call(site, room, mode, wait_for_revocation, peer_site=None, both_pr
             raise RuntimeError("Viewer unexpectedly requested media or has publishing controls")
         for sid, role in [(alice, "presenter"), (bob, "second presenter" if both_presenters else "viewer")]:
             wt = chrome.eval_json(sid, "el('badgeTransport').textContent.startsWith('WebTransport')")
-            print(role, "WebTransport" if wt else "WSS")
+            print(role, "WebTransport" if wt else "WSS", chrome.eval_json(sid, "window.decodedFrames"))
         if wait_for_revocation:
             # The operator uses a separate SSH session. No administrative
             # credential or control endpoint belongs in the browser.
