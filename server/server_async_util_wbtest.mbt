@@ -48,3 +48,26 @@ async test "queue_get_timeout: handles buffered fast-path, zero timeout, and clo
   assert_eq(queue_get_timeout(q, 5), Some(99))
   assert_eq(queue_get_timeout(q, 5), None)
 }
+
+///|
+async test "L3 keeps an already received datagram when its read yields across the mesh tick" {
+  let server = @socket.UdpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  let client = @socket.UdpClient(server.addr)
+  defer client.close()
+  let buf = FixedArray::make(32, b'x')
+  server.sendto(b"media", client.addr)
+  let mut timer_won = false
+  let n = recv_mesh_datagram(() => {
+    let size = client.recv(buf)
+    // Pause after consuming bytes, before the read hands the length back.
+    @async.protect_from_cancel(() => @async.sleep(40))
+    timer_won = @async.is_being_cancelled()
+    size
+  })
+  assert_true(timer_won)
+  assert_eq(n, 5)
+  assert_eq(Bytes::from_array(buf[:n]), b"media")
+  // An empty poll must not replay the previous contents of the receive buffer.
+  assert_eq(recv_mesh_datagram(() => client.recv(buf)), 0)
+}

@@ -19,14 +19,15 @@
 
 ## 实机示例 · OCI 双节点级联会议
 
-**入会需邀请** · [入口 A · AMD64](https://138.2.113.196/meeting.html) · [入口 B · ARM64](https://138.2.117.197/meeting/)
+**入会需邀请** · [Server A · AMD64](https://138.2.113.196/meeting.html) · [Server B · ARM64](https://138.2.117.197/meeting/)
 
 1. 入会前，请组织者在同一房间邀请两名发言者，为每人分配独立的 UID 和个人邀请码。房间共用的媒体密钥通过另一个经过身份验证的渠道分发。邀请码和密钥都不要放进链接。
 2. 两人用不同设备在 Chrome 中分别打开入口 A 和 B，输入相同的房间号和媒体密钥，再填写各自的 UID 和邀请码。传输方式保留 **Auto**，允许使用麦克风和摄像头。入会后双方应能看到并听到对方。
 
-![两名发言者分别连接两台 OCI SFU。节点通过 WireGuard 同步轨道目录并按需拉取媒体，两个入口都由 AMD64 节点签票。](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.zh-CN.svg)
+![Server A（AMD64）与 Server B（ARM64）的 SFU 对等，通过 WireGuard 相互拉取媒体。邀请数据库和签票服务只在 A 上。](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.zh-CN.svg)
 
-浏览器优先通过 WebTransport 连接各自的 SFU，连接失败时回退到 WSS。两台 SFU 通过 Gossip 同步可见轨道目录，按订阅需求通过双向 TLS 认证的 QUIC 连接拉取媒体。双向通话时，运维人员可确认**两台节点**的 `lunacast_cascade_active_pulls` 均大于零。详见[邀请管理](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.zh-CN.md)和[双节点配置](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md#两台-sfu-接入同一场会议)。
+- **媒体转发不分主副。** 两台 SFU 都接入参会者，通过 Gossip 同步可见轨道目录，按订阅需求通过双向 TLS 认证的 QUIC 连接拉取媒体。双向通话时，[两台节点](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md#两台-sfu-接入同一场会议)的 `lunacast_cascade_bytes_total` 都应持续增长。
+- **仅 Server A 签票。** Server B 将[邀请验证](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.zh-CN.md)请求转发给 A。若 A 离线，两端都无法接受新成员入会或为现有成员续签，当前没有自动主备切换。
 
 ## 在本机发布和接收一条轨道
 

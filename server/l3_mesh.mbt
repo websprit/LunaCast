@@ -446,10 +446,8 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
         _ => ()
       }
     }
-    let rx_opt = @async.with_timeout_opt(10, () => udp_cli.recv(rbuf)) catch {
-      _ => None
-    }
-    if rx_opt is Some(n) && n > 0 {
+    let n = recv_mesh_datagram(() => udp_cli.recv(rbuf))
+    if n > 0 {
       let p = Bytes::from_array(rbuf[:n])
       activity.recv(p, link_clock.now_us()) catch {
         _ => ()
@@ -457,6 +455,15 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
       step(link_clock.now_us())
     }
   }
+}
+
+///|
+/// A socket read can yield after filling the buffer. Keep its length even if
+/// the 10 ms mesh tick wins the timeout race before the read returns.
+async fn recv_mesh_datagram(recv : async () -> Int32) -> Int32 {
+  let mut n = 0
+  ignore(@async.with_timeout_opt(10, () => n = recv()) catch { _ => None })
+  n
 }
 
 ///|

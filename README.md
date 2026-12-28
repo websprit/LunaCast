@@ -19,14 +19,15 @@ English | [简体中文](./README.zh-CN.md)
 
 ## Live meeting across two OCI servers
 
-**Invitation required** · [A · AMD64](https://138.2.113.196/meeting.html) · [B · ARM64](https://138.2.117.197/meeting/)
+**Invitation required** · [Server A · AMD64](https://138.2.113.196/meeting.html) · [Server B · ARM64](https://138.2.117.197/meeting/)
 
 1. Ask the organizer to invite two presenters to the same room before either joins. Each needs a unique UID and personal code. Share the room’s media key separately over an authenticated channel. Keep both secrets out of URLs.
 2. On two devices, open A and B in Chrome. Enter the same room ID and media key, then your own UID and code. Leave transport on **Auto** and allow microphone and camera access. Both presenters should see and hear each other.
 
-![Two browsers connect to separate OCI SFUs. The nodes exchange track catalogs and pull media on demand over WireGuard. AMD64 issues tickets for both sites.](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.svg)
+![Server A (AMD64) and Server B (ARM64) are peer SFUs. Each pulls media from the other over WireGuard. Only A holds invitations and issues tickets.](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.svg)
 
-Each browser connects to its own SFU over WebTransport, with WSS as a fallback. The SFUs share visible tracks via Gossip and pull subscribed media over QUIC with mutual TLS. During a two-way call, operators can confirm that `lunacast_cascade_active_pulls` is positive on **both** nodes. See [managing invitations](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.md) and [two-SFU setup](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md#two-sfus-in-one-meeting).
+- **Server A and Server B are peers for media.** Both SFUs serve participants, share visible track catalogs via Gossip and pull subscribed media over QUIC with mutual TLS. During a two-way call, check that `lunacast_cascade_bytes_total` increases on [both nodes](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md#two-sfus-in-one-meeting).
+- **Only Server A issues tickets.** Server B forwards [invitation checks](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.md) to A. If A goes offline, neither site can admit new participants or renew tickets. There is no automatic failover.
 
 ## Send a track over loopback
 

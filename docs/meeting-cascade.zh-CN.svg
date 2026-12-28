@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1104" height="418" viewBox="0 0 1104 418" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
   <title id="title">同一间会议室，两台 OCI SFU</title>
-  <desc id="desc">两名发言者从不同的 HTTPS 入口加入。两台 SFU 通过 WireGuard 同步轨道目录并按需拉取媒体，ARM64 入口向 AMD64 申请入会票据。</desc>
+  <desc id="desc">两名发言者从不同的 HTTPS 入口加入。两台 SFU 通过 WireGuard 同步轨道目录并按需拉取媒体，Server B（ARM64）向唯一签票节点 Server A（AMD64）申请入会票据。</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif; text-anchor: middle; }
     .h { font-size: 24px; font-weight: 700; }
@@ -25,14 +25,14 @@
     <text x="189" y="170" class="sub">回退到 WSS</text>
     <rect x="1" y="190" width="314" height="204" rx="16" fill="#fff" stroke="#225aaf" stroke-width="2"/>
     <path d="M2 206q0-15 15-15h282q15 0 15 15v38H2Z" fill="#225aaf"/>
-    <text x="158" y="226" class="h" fill="#fff">OCI · AMD64</text>
+    <text x="158" y="226" class="h" fill="#fff">Server A · AMD64</text>
     <g transform="translate(30 265)" stroke="#225aaf" stroke-width="2.3" fill="#eaf2ff">
       <rect width="40" height="15" rx="4"/><rect y="21" width="40" height="15" rx="4"/>
       <path d="M7 7.5h6m-6 21h6M26 7.5h6m-6 21h6" stroke-linecap="round"/>
     </g>
     <text x="190" y="291" class="h">LunaCast SFU</text>
     <path d="M2 322h312v56q0 15-15 15H17Q2 393 2 378Z" fill="#eaf2ff"/>
-    <text x="158" y="365" class="label" fill="#225aaf">签票服务与邀请数据库</text>
+    <text x="158" y="365" class="label" fill="#225aaf">唯一签票服务与邀请数据库</text>
   </g>
   <g transform="translate(764 0)">
     <rect x="1" y="23" width="314" height="86" rx="16" fill="#fff" stroke="#cfdae8" stroke-width="2"/>
@@ -49,17 +49,17 @@
     <text x="189" y="170" class="sub">回退到 WSS</text>
     <rect x="1" y="190" width="314" height="204" rx="16" fill="#fff" stroke="#097369" stroke-width="2"/>
     <path d="M2 206q0-15 15-15h282q15 0 15 15v38H2Z" fill="#097369"/>
-    <text x="158" y="226" class="h" fill="#fff">OCI · ARM64</text>
+    <text x="158" y="226" class="h" fill="#fff">Server B · ARM64</text>
     <g transform="translate(30 265)" stroke="#097369" stroke-width="2.3" fill="#e7f8f3">
       <rect width="40" height="15" rx="4"/><rect y="21" width="40" height="15" rx="4"/>
       <path d="M7 7.5h6m-6 21h6M26 7.5h6m-6 21h6" stroke-linecap="round"/>
     </g>
     <text x="190" y="291" class="h">LunaCast SFU</text>
     <path d="M2 322h312v56q0 15-15 15H17Q2 393 2 378Z" fill="#e7f8f3"/>
-    <text x="158" y="365" class="label" fill="#097369">入会签票代理</text>
+    <text x="158" y="365" class="label" fill="#097369">向 A 转发签票请求</text>
   </g>
-    <text x="552" y="57" class="h">同一间会议室</text>
-    <text x="552" y="88" class="sub">两个 HTTPS 入口均使用 443 端口</text>
+    <text x="552" y="57" class="h">OCI · 媒体转发不分主副</text>
+    <text x="552" y="88" class="sub">同一房间 · 两端均使用 HTTPS 443</text>
     <rect x="368" y="129" width="368" height="265" rx="16" fill="#e9eff8" stroke="#c5d2e4" stroke-width="1.5"/>
     <g transform="translate(461 146)" stroke="#284568" stroke-width="2.6" fill="none">
       <rect x="1" y="10" width="21" height="16" rx="3"/>

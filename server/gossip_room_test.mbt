@@ -64,16 +64,25 @@ async test "gossip SFUs discover both publishers, pull over L3 and retire only t
     let sid = alice.publish_track_with_props(mic(b"alice"), 1UL, []).unwrap()
     assert_true(bob.publish_track(mic(b"bob"), 1UL))
     let discovery = @async.now() + 5000L
-    while (!sees(left, "bob") || !sees(right, "alice")) &&
+    while (
+            alice.pub_ok_count() == 0 ||
+            bob.pub_ok_count() == 0 ||
+            !sees(left, "bob") ||
+            !sees(right, "alice")
+          ) &&
           @async.now() < discovery {
       alice.pump_once(wait_ms=5)
       bob.pump_once(wait_ms=5)
     }
+    assert_eq(alice.pub_ok_count(), 1)
+    assert_eq(bob.pub_ok_count(), 1)
     assert_true(sees(left, "alice") && sees(right, "bob"))
     assert_true(sees(left, "bob") && sees(right, "alice"))
     // Discovery alone must not create a media publisher or pull.
     assert_false(left.relay().is_publisher_bound(mic(b"bob")))
     assert_false(right.relay().is_publisher_bound(mic(b"alice")))
+    assert_eq(left.active_cascade_pull_count(), 0)
+    assert_eq(right.active_cascade_pull_count(), 0)
     assert_true(
       alice.subscribe_track(mic(b"bob"), rendezvous_timeout_ms=3000UL),
     )
@@ -88,6 +97,10 @@ async test "gossip SFUs discover both publishers, pull over L3 and retire only t
     }
     assert_eq(alice.sub_ok_count(), 1)
     assert_eq(bob.sub_ok_count(), 1)
+    assert_eq(left.active_cascade_pull_count(), 1)
+    assert_eq(right.active_cascade_pull_count(), 1)
+    assert_eq(left.relay().active_unpaused_subscribers(mic(b"alice")), 1)
+    assert_eq(right.relay().active_unpaused_subscribers(mic(b"bob")), 1)
     alice.send_subgroup_object(1UL, 1UL, 0UL, b""[:], b"from-alice"[:])
     bob.send_subgroup_object(1UL, 1UL, 0UL, b""[:], b"from-bob"[:])
     let mut got_a = false
@@ -107,7 +120,8 @@ async test "gossip SFUs discover both publishers, pull over L3 and retire only t
         }
       }
     }
-    assert_true(got_a && got_b)
+    assert_true(got_a, msg="Bob did not receive Alice's object over L3")
+    assert_true(got_b, msg="Alice did not receive Bob's object over L3")
     assert_true(alice.send_publish_done(sid))
     let retire = @async.now() + 5000L
     while (sees(right, "alice") || sees(left, "alice")) && @async.now() < retire {

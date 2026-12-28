@@ -172,11 +172,11 @@ Keep each node's authentication, origin, revocation file and admission limits. R
 --trusted-cert-files=/etc/lunacast/peer-mesh-ca.der
 ```
 
-Use the same cluster secret and separate node certificate seeds. Allow UDP 7946 and 4434 only between the two peers. Gossip authenticates metadata without encrypting it. Use one invitation database and sign tickets for each portal's own HTTPS origin and audience. Keep the signing key on the issuer. Admin HTTP stays on loopback.
+Use the same cluster secret and separate node certificate seeds. Allow UDP 7946 and 4434 only between the two peers. A stateful firewall must also allow replies from UDP 4434 to the initiating peer's ephemeral port. Gossip authenticates metadata without encrypting it. Use one invitation database and sign tickets for each portal's own HTTPS origin and audience. Keep the signing key on the issuer. Admin HTTP stays on loopback.
 
 This option defaults to off and requires one worker per node. Each publisher snapshot carries at most 64 visible track names and must fit in 5,992 bytes. Snapshots refresh every second and expire after five seconds without a refresh. Hidden publishers, recorders and administrative key-control tracks are excluded. Use a separate recording notification policy if recording is needed.
 
-Test with a disposable encrypted room and a presenter on each portal. Confirm audio and video in both directions, positive `lunacast_cascade_active_pulls` on both nodes, removal of a departing publisher and disconnection on both nodes after closing the room. One successful local kick does not confirm remote removal.
+Test with a disposable encrypted room and a presenter on each portal. Confirm audio and video in both directions. On each node, check that `lunacast_cascade_active_pulls` is positive **and** `lunacast_cascade_bytes_total` increases during the call. A pending pull can already count as active. Confirm that a departing publisher disappears and closing the room disconnects both sides. One successful local kick does not confirm remote removal.
 
 ### Local regression suite
 
