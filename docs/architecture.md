@@ -344,7 +344,7 @@ LunaCast/
 ├── vendor/moonquic/                  # Pinned transport for source builds
 ├── Dockerfile                        # Multi-stage non-root (UID 10001) production container build
 ├── AGENTS.md                         # Repository engineering & package-boundary rules
-├── .github/workflows/ci.yml          # Linux + macOS CI (boundaries, fmt, mbti, eBPF, Chrome E2E, cluster soak)
+├── .github/workflows/                # Linux and Windows CI, manual macOS checks, optional macOS release archive
 ├── .githooks/                        # Local pre-commit guard (boundaries + dual-target check + fmt + info)
 ├── docs/
 │   ├── architecture.{md,zh-CN.md}    # Architecture blueprint (English & Simplified Chinese)

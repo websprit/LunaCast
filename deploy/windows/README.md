@@ -1,7 +1,7 @@
 # Windows Server deployment templates
 
 > [!NOTE]
-> Windows (`windows-amd64`, MoonBit Native + MSVC + IOCP) is a full CI-verified target alongside [Linux and macOS](../../docs/architecture.md#platform-support), including native QUIC/WebTransport, pure-MoonBit TLS 1.3/1.2 WSS & RTMPS, multi-worker `--dispatch=pure` clustering, `SIGBREAK` graceful drain, and C ABI FFI (`liblunacast_core.lib` / `lunacast_core.dll`).
+> Windows (`windows-amd64`, MoonBit Native + MSVC + IOCP) and Linux run in CI on every push and pull request to `main`. [macOS verification](../../.github/workflows/macos.yml) runs on demand. Windows coverage includes native QUIC/WebTransport, pure-MoonBit TLS 1.3/1.2 WSS & RTMPS, multi-worker `--dispatch=pure` clustering, `SIGBREAK` graceful drain, and C ABI FFI (`liblunacast_core.lib` / `lunacast_core.dll`).
 
 ## Architectural Notes for Windows
 

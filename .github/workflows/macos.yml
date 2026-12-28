@@ -1,0 +1,81 @@
+name: Verify macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-macos:
+    name: Verify Core & E2E (macos-15)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - name: Install MoonBit toolchain
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          "$HOME/.moon/bin/moon" version --all
+
+      - name: Update Mooncakes registry
+        run: moon update
+
+      - name: Check compiler version, boundaries, formatting, and dual-target checks
+        run: |
+          moon run --deny-warn scripts/check_toolchain.mbtx
+          python3 scripts/check_package_boundaries.py
+          python3 scripts/check_deploy_manifests.py
+          python3 scripts/check_protocol_matrix.py
+          moon fmt --check
+          moon check --target native --deny-warn
+          moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+          ./scripts/build_web_wasm.sh
+          moon info --target native
+          git diff --exit-code -- '*.mbti'
+
+      - name: Build and verify eBPF bytecode selftest
+        run: |
+          make -C bpf selftest
+          make -C bpf clean
+
+      - name: Run Native & Wasm-GC test suites (debug & release)
+        run: |
+          moon test --target native -j 3
+          moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+          moon test --target native --release -j 3
+          moon test --target wasm-gc --release . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
+
+      - name: Run CLI, Cluster, FFI, SDK, and Chrome WebTransport E2E
+        run: |
+          node scripts/test_sframe_webcrypto.mjs
+          node --test scripts/test_playground_loopback.mjs
+          node --test scripts/test_meeting_security.mjs
+          moon build --target native --release cmd/lunacast
+          python3 scripts/test_meeting_issuer.py -v
+          python3 scripts/test_demo_startup.py
+          ./scripts/test_cli_e2e.sh
+          moon run --deny-warn scripts/test_cli_capture.mbtx
+          moon run --deny-warn scripts/test_cli_capture.mbtx -- --cluster
+          moon run --target native --deny-warn scripts/test_cluster_process.mbtx
+          ./scripts/build_ffi.sh
+          python3 sdk/python/tests/test_python_sdk.py -v
+          node --test sdk/ts/test/*.test.mjs
+          ./examples/05_ai_voice_agent_demo.sh --smoke-check
+          ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
+          ./scripts/interop_phase2_chrome.sh
+          python3 scripts/e2e_chrome_invites.py
+          LUNACAST_E2E_LOOPBACK_WORKERS=4 LUNACAST_E2E_PUBLICATION_TIMEOUT=1 python3 scripts/e2e_chrome_meeting.py
+          moon build --target native --release bench/udp_netem_proxy
+          moon run --deny-warn scripts/test_room_rejoin.mbtx
+          RUNS=1 SOAK_SECONDS=3 ./scripts/bench_phase4_relay.sh
+          ./scripts/bench_phase5_cluster.sh

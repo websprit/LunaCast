@@ -344,7 +344,7 @@ LunaCast/
 ├── vendor/moonquic/                  # 源码构建使用的固定传输库
 ├── Dockerfile                        # 多阶段非 root（UID 10001）生产容器构建文件
 ├── AGENTS.md                         # 仓库级工程规范与包边界铁律
-├── .github/workflows/ci.yml          # Linux + macOS 双端 CI（包边界、fmt、mbti、eBPF、Chrome E2E、压测）
+├── .github/workflows/                # Linux 和 Windows 自动检查，macOS 手动检查，发布时可选 macOS 附件
 ├── .githooks/                        # 本地 pre-commit 守卫（包边界 + 双端检查 + fmt + info）
 ├── docs/
 │   ├── architecture.{md,zh-CN.md}    # 架构蓝图（英文主版 / 简体中文版）

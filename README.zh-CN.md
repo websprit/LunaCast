@@ -32,6 +32,8 @@ moon run --deny-warn scripts/check_toolchain.mbtx
 - 默认 Native 驱动使用 5 个 C 文件提供加速和平台支持。执行 `moon run --deny-warn scripts/build_pure.mbtx` 可在构建时排除这 5 个文件。两种构建都需要 Native 运行时和 C 编译器。`--dispatch=pure` 用于运行时选择用户态分流。
 - `--workers=4` 共启动 5 个进程。Worker 0 协调目录，独立的监督进程负责重启故障 Worker。详见[进程模型](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
 
+推送到 `main` 或向该分支提交拉取请求时，CI 在 Linux 和 Windows 上运行。[macOS 检查](https://github.com/websprit/LunaCast/actions/workflows/macos.yml)可手动触发。[发布工作流](https://github.com/websprit/LunaCast/actions/workflows/release.yml)仅在勾选 `include_macos` 时构建 macOS arm64 压缩包。若所选版本没有 macOS 附件，可按上面的步骤从源码构建。
+
 ---
 
 ## 为什么做 LunaCast？

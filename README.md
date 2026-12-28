@@ -32,6 +32,8 @@ The script builds the relay and CLI, publishes three objects and compares the su
 - The default Native driver uses five C files for acceleration and platform support. Run `moon run --deny-warn scripts/build_pure.mbtx` to omit them. Both builds require the Native runtime and a C compiler. `--dispatch=pure` selects user-space routing at runtime.
 - `--workers=4` starts five processes. Worker 0 coordinates the directory and a separate supervisor restarts failed workers. See the [process model](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md).
 
+CI runs on Linux and Windows for pushes and pull requests to `main`. [Run the macOS checks](https://github.com/websprit/LunaCast/actions/workflows/macos.yml) manually. The [Release workflow](https://github.com/websprit/LunaCast/actions/workflows/release.yml) builds a macOS arm64 archive only when `include_macos` is selected. If a release has no macOS archive, follow the source build instructions above.
+
 ---
 
 ## Why LunaCast?

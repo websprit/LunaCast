@@ -12,6 +12,11 @@ on:
         required: false
         default: false
         type: boolean
+      include_macos:
+        description: 'Build the macOS arm64 archive and wait for it before publishing'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -23,21 +28,16 @@ concurrency:
 jobs:
   build:
     name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    # Pin Ubuntu to keep the Linux release compatible with baseline x86-64.
+    runs-on: >-
+      ${{ fromJSON('{"linux-amd64":"ubuntu-24.04","windows-amd64":"windows-latest","darwin-arm64":"macos-15"}')[matrix.target] }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # The rolling image can link startup objects that require x86-64-v3.
-          - os: ubuntu-24.04
-            target: linux-amd64
-            upload_web_bundle: true
-          - os: macos-15
-            target: darwin-arm64
-            upload_web_bundle: false
-          - os: windows-latest
-            target: windows-amd64
-            upload_web_bundle: false
+        target: >-
+          ${{ fromJSON(inputs.include_macos
+              && '["linux-amd64","windows-amd64","darwin-arm64"]'
+              || '["linux-amd64","windows-amd64"]') }}
 
     steps:
       - name: Checkout repository
@@ -162,7 +162,7 @@ jobs:
           mkdir -p release-assets
           tar -C dist -czf "release-assets/lunacast-${TAG}-${TARGET}.tar.gz" "lunacast-${TAG}-${TARGET}"
 
-          if [ "${{ matrix.upload_web_bundle }}" = "true" ]; then
+          if [[ "$TARGET" == linux-amd64 ]]; then
             WEB_STAGE="dist/lunacast-web-wasm-${TAG}"
             mkdir -p "${WEB_STAGE}"
             cp web/*.html web/*.css web/*.js web/lunacast_wasm.wasm "${WEB_STAGE}/"
