@@ -24,8 +24,15 @@ Use the [VM runbook](../deploy/meeting/README.md) to host a public invitation-on
 
 The organizer controls membership locally. The issuer stores invitation and media-key hashes in SQLite. Anyone holding a personal code may request a ticket under its identity. Use an authenticated account backend when you need device binding or individual sign-in.
 
+### Auto
+
+**Auto** tries WebTransport first. If it cannot open, the meeting tries WSS QMUX on the same server. On the shared ARM host the WebSocket endpoint is `/meeting/ws`. Selecting WebTransport or WebSocket manually disables automatic switching.
+
+- **During a call**, the badge shows `Video unstable` when the foreground page has an accepted camera subscription and decodes fewer than 3 camera frames per second. Auto checks three consecutive windows of at least 3 seconds. When only audio progresses, it allows five windows for video to start. A healthy window clears the warning.
+- **When switching**, Auto requests a new ticket and completes the WebSocket and MOQT handshakes before releasing the current call. If preparation fails, WebTransport stays active and Auto waits at least a minute before retrying. If WebTransport fails unexpectedly, Auto can instead reauthorize once over HTTPS and reconnect via WSS. A normal disconnect, server drain or explicit leave ends automatic recovery.
+- **After switching**, the room, identity, media key and mute settings stay the same. Media may pause briefly as tracks reconnect. Renewals stay on WSS. Leave and join again to retry WebTransport. Quality checks pause in the background and while presenting your screen. Idle calls and authentication errors do not count as poor video.
+
 ### Media features
-- **Dual Transport with Automatic Fallback**: Prefers **WebTransport over HTTP/3** (`moqt-23`) with automatic `/certificate.sha256` pinning; automatically falls back to **WSS `QMUX-v1`** (`/ws`) on browsers or corporate networks where UDP/WebTransport is unavailable (such as iOS Safari).
 - **Zero-Copy Wasm-GC Data Path**: `lunacast_wasm.wasm` handles MOQT `draft-23` control/session state, ~20-byte LOC headers, MSF Catalog diffs, and `SlewClock`, while media payloads stream directly in JS without Wasm heap copies.
 - **Audio & Video Features**:
   - Camera Simulcast (`360p+720p`, `360p+1080p`, `180p+360p`, or single layer), optional H.265/HEVC with automatic H.264 fallback.

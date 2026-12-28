@@ -912,6 +912,20 @@ pub fn PeerPacer::drain(
 }
 
 ///|
+/// Return the exact count of downstream data streams opened for `sub` (`PUBLISH_DONE` §9.9).
+pub fn PeerPacer::subscription_stream_count(
+  self : PeerPacer,
+  sub : SubKey,
+) -> UInt64 {
+  for wm in self.watermarks {
+    if wm.sub == sub {
+      return wm.opened_streams
+    }
+  }
+  0UL
+}
+
+///|
 /// Carry forward accumulated `opened_streams` onto a newly rebound `SubKey` during a seamless
 /// Simulcast `altGroup` track switch so `PUBLISH_DONE(stream_count)` stays exact (§9.9).
 pub fn PeerPacer::carry_opened_streams(

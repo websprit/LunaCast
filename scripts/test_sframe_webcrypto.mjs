@@ -14,6 +14,7 @@ import {
   sframeAeadSeal,
   sframeAeadOpen,
   SFrameContext,
+  SFrameReplayError,
   createRoomE2eeContext,
   createRoomE2eeContextFromRawSecret,
   createSecureObjectsContext,
@@ -199,7 +200,7 @@ await assert.rejects(
     bobCtx.decryptFrame(wire1, "alice", "video", 10n, 1n, false),
     bobCtx.decryptFrame(wire1, "alice", "video", 10n, 1n, false),
   ]),
-  /replay/,
+  SFrameReplayError,
 );
 // Mallory rotating 32 distinct valid KIDs MUST NOT evict Alice's per-publisher replay window!
 for (let mkid = 500n; mkid < 532n; mkid++) {
@@ -207,7 +208,7 @@ for (let mkid = 500n; mkid < 532n; mkid++) {
   const mw = await menc(Buffer.from("m"), mkid, 0n, true);
   await bobCtx.decryptFrame(mw, "mallory", "audio", mkid, 0n, true);
 }
-await assert.rejects(() => bobCtx.decryptFrame(wire0, "alice", "video", 10n, 0n, true), /replay/);
+await assert.rejects(() => bobCtx.decryptFrame(wire0, "alice", "video", 10n, 0n, true), SFrameReplayError);
 console.log("[PASS] Cross-language MoonBit <-> WebCrypto RoomSFrameKeyring bit-for-bit vectors & bucket isolation");
 
 // Cross-language MoonBit <-> WebCrypto Epoch Rotation (Path A ratchet, Path B passphrase/rawSecret,

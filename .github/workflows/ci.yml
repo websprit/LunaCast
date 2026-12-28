@@ -117,7 +117,7 @@ jobs:
         run: |
           node scripts/test_sframe_webcrypto.mjs
           node --test scripts/test_playground_loopback.mjs
-          node --test scripts/test_meeting_security.mjs
+          node --test scripts/test_meeting_security.mjs scripts/test_meeting_transport.mjs
           moon build --target native --release cmd/lunacast
           python3 scripts/test_meeting_issuer.py -v
           python3 scripts/test_demo_startup.py

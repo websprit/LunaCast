@@ -3,7 +3,7 @@
 Zero-bundler browser client directly powered by the compiled MoonBit Wasm-GC SDK (`web/lunacast_wasm.wasm`, built from [`wasm_sdk/`](../wasm_sdk/)):
 - **Single-source protocol core (`wasm-gc`)**: all MOQT `draft-23` framing/session state, LOC-05 `LocFastMeta`, MSF Catalog snapshot+delta decoding, and 500 ppm `SlewClock` / `SharedSyncPlayhead` execute inside `lunacast_wasm.wasm` (zero host imports)
 - **MOQT `draft-23` over WebTransport (HTTP/3 QUIC)** with automatic `/certificate.sha256` self-signed digest fetch
-- **Automatic WebSocket `QMUX-v1` (`/ws`) fallback** for corporate firewalls blocking UDP 443/4433
+- **Auto** in the meeting tries WSS if WebTransport cannot open. [Meeting transport checks](./meeting_transport.js) also detect persistent video stalls after joining and prepare a newly authorized WSS session before switching. [See thresholds and exclusions](../docs/meeting-guide.md#auto).
 - **WebCodecs H.264 / optional H.265 (`VideoEncoder` / `VideoDecoder`) & dynamic Opus / AAC-LC (`mp4a.40.2`) (`AudioEncoder` / `AudioDecoder`)** media stage with MSF Room Catalog subscription (`lunacast/v1/room/<id>/catalog`), Barge-In `AudioWorklet` flush (`SubgroupAborted`), and `E2eeEpochCoordinator` automatic epoch rotation
 
 ## Pages

@@ -296,6 +296,7 @@ pub fn RelayEngine::subscribe_tracks(Self, PeerId, UInt64, @wire.TrackNamespace,
 pub fn RelayEngine::subscribed_tracks(Self, @wire.TrackNamespace, Int32) -> Array[@wire.FullTrackName]
 pub fn RelayEngine::subscription_active_max_lid(Self, PeerId, UInt64, TrackId) -> Byte
 pub fn RelayEngine::subscription_track(Self, PeerId, UInt64) -> @wire.FullTrackName?
+pub fn RelayEngine::subscription_video_drains(Self, PeerId, UInt64, TrackId) -> UInt64
 pub fn RelayEngine::track_cache_bytes(Self, TrackId) -> Int64?
 pub fn RelayEngine::track_properties(Self, TrackId) -> Array[@wire.KeyValuePair]
 pub fn RelayEngine::track_properties_by_name(Self, @wire.FullTrackName) -> Array[@wire.KeyValuePair]

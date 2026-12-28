@@ -386,6 +386,39 @@ def poll_snapshot(
     raise RuntimeError(f"Timed out waiting for {desc}; last snapshot={last}")
 
 
+def verify_auto_handoff(cdp, sid, original):
+    """Freeze only the WT camera decoder. Keep the media and ticket endpoints real."""
+    if original["transport"] != "WebTransport":
+        raise RuntimeError("Auto fixture requires initial WebTransport")
+    cdp.call("Page.bringToFront", session_id=sid)
+    eval_await(cdp, sid, """
+      (() => {
+        document.getElementById('btnToggleMic').click();
+        document.getElementById('btnToggleCam').click();
+        const decode = VideoDecoder.prototype.decode;
+        VideoDecoder.prototype.decode = function(frame) {
+          if (window.__lunacastMeeting.snapshot().transport === 'WebTransport') return;
+          VideoDecoder.prototype.decode = decode;
+          return decode.call(this, frame);
+        };
+      })()
+    """)
+    resumed = poll_snapshot(cdp, sid, lambda s: (
+        s["joined"] and s["transport"] == "WS QMUX-v1" and s["publishedMedia"]
+        and s["stats"]["decodedVideoFrames"] >= 12 and s["stats"]["decodedAudioFrames"] >= 15
+    ), "Auto recovering encrypted audio and video via WSS", timeout=35.0)
+    if (resumed["uid"] != original["uid"] or resumed["room"] != original["room"]
+            or resumed["e2eeFingerprint"] != original["e2eeFingerprint"]
+            or resumed["e2eeEpoch"] != original["e2eeEpoch"]
+            or resumed["stats"]["e2eeAuthFailures"] or not resumed["stats"]["e2eeDecryptedFrames"]):
+        raise RuntimeError("Auto changed membership or failed media authentication")
+    if not cdp.eval_json(sid, """['btnToggleMic', 'btnToggleCam'].every(id =>
+        document.getElementById(id).getAttribute('aria-pressed') === 'false') &&
+        [...document.getElementById('localVideo').srcObject.getTracks()].every(t => !t.enabled)"""):
+        raise RuntimeError("Auto unmuted a media device during handoff")
+    print("[PASS] Auto switched a stalled WebTransport call to WSS with SFrame and both devices muted")
+
+
 def confirm_camera_inputs(published, submitted, layers):
     """Match encoded input to a rendition without guessing which reference frames got painted."""
     source = {}
@@ -2065,10 +2098,11 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
 
         # 3c. Now Bob rejoins with the matching E2EE passphrase -> full bidirectional RFC 9605 SFrame AV decode!
         eval_await(cdp, bob_sid, "window.__lunacastMeeting.leave()")
+        rejoin_mode = "wt" if remote else "auto"
         eval_await(
             cdp,
             bob_sid,
-            f'window.__lunacastMeeting.join({{ room: "standup", uid: "bob", mode: "wt", videoMode: "720p", accessCode: "{access_code}", e2eeKey: "{e2ee_secret}" }})',
+            f'window.__lunacastMeeting.join({{ room: "standup", uid: "bob", mode: "{rejoin_mode}", videoMode: "720p", accessCode: "{access_code}", e2eeKey: "{e2ee_secret}" }})',
         )
         rejoin_bob = poll_snapshot(
             cdp,
@@ -2131,6 +2165,8 @@ def main(*, signing_seed: str | None = None, netem_port: int | None = None,
             for sid in [alice_sid, bob_sid]:
                 eval_await(cdp, sid, "window.__lunacastMeeting.leave()")
             verify_group_call(cdp, web_port, access_code)
+        else:
+            verify_auto_handoff(cdp, bob_sid, rejoin_bob)
 
         # 4. Zero-downtime TLS certificate hot-reload via Let's Encrypt `live/` symlink retargeting!
         fp_before = fetch_tls_leaf_sha256("127.0.0.1", web_port)

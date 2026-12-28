@@ -125,6 +125,43 @@ test "relay integrates end-to-end with MoqtSession publisher and subscriber incl
 }
 
 ///|
+test "video drain feedback requires a complete stream on the same subscription" {
+  let relay = @relay.RelayEngine::new()
+  let src = relay.add_peer().unwrap()
+  let dst = relay.add_peer().unwrap()
+  for i, kind in [@relay.Video, @relay.Audio] {
+    let id = i.to_uint64()
+    let tr = mk_track([b"demo"], if i == 0 { b"video" } else { b"audio" })
+    let tid = relay.register_publisher(src, tr, id, kind~).unwrap()
+    assert_true(relay.subscribe(dst, id, tr) is Ok(..))
+    let drains = fn() { relay.subscription_video_drains(dst, id, tid) }
+    for group in [1UL, 2UL] {
+      let piece = mk_chunk(id, group, 0UL, 0UL, b"", b"data")
+      assert_eq(relay.on_object_chunk(src, piece, 10UL), 1)
+      relay.on_subgroup_finished(src, id, group, false, now_ms=10UL)
+      guard relay.poll_peer_next(dst, 10UL)
+        is SendSubgroupObject(stream_id~, prefix~, payload~, fin=true) else {
+        fail("expected subgroup with FIN")
+      }
+      assert_eq(drains(), 0UL)
+      relay.on_peer_stream_acked(
+        dst,
+        stream_id,
+        prefix.length() + payload.length() - 1,
+      )
+      assert_eq(drains(), 0UL)
+      if group == 1UL {
+        relay.on_peer_stream_evicted(dst, stream_id)
+      }
+      relay.on_peer_stream_acked(dst, stream_id, 1)
+      relay.on_peer_stream_acked(dst, stream_id, 1)
+      assert_eq(drains(), if i == 0 && group == 2UL { 1UL } else { 0UL })
+      assert_eq(relay.subscription_video_drains(dst, id + 9UL, tid), 0UL)
+    }
+  }
+}
+
+///|
 test "relay propagates upstream Subgroup RESET_STREAM to cache and downstream peers" {
   let relay = @relay.RelayEngine::new()
   let pub_p = relay.add_peer().unwrap()

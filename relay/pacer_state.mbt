@@ -83,6 +83,7 @@ priv struct SubWatermark {
   mut has_keyframe : Bool
   mut min_allowed_group : UInt64
   mut opened_streams : UInt64
+  mut drained_video_streams : UInt64
   /// Upper temporal-layer cap allowed for this subscription (RFC 9626 TID 0..7).
   /// Lowered on Level-1 shedding and only raised back on keyframe or `base_layer_sync` (`B=1`).
   mut active_max_tid : Byte
@@ -524,6 +525,7 @@ fn PeerPacer::get_or_add_watermark(
     has_keyframe: false,
     min_allowed_group: 0UL,
     opened_streams: 0UL,
+    drained_video_streams: 0UL,
     active_max_tid: b'\x07',
     target_max_tid: b'\x07',
     active_max_lid: b'\xFF',
@@ -622,20 +624,6 @@ pub fn PeerPacer::has_active_multi_chunk(
 }
 
 ///|
-/// Return the exact count of downstream data streams opened for `sub` (`PUBLISH_DONE` §9.9).
-pub fn PeerPacer::subscription_stream_count(
-  self : PeerPacer,
-  sub : SubKey,
-) -> UInt64 {
-  for i = 0; i < self.watermarks.length(); i = i + 1 {
-    if self.watermarks[i].sub == sub {
-      return self.watermarks[i].opened_streams
-    }
-  }
-  0UL
-}
-
-///|
 /// Reset group watermarks on a subscription when a new publisher rebinds the track from Group 0.
 pub fn PeerPacer::reset_track_watermarks(
   self : PeerPacer,
@@ -647,6 +635,7 @@ pub fn PeerPacer::reset_track_watermarks(
       self.watermarks[i].has_keyframe = false
       self.watermarks[i].latest_keyframe_group = 0UL
       self.watermarks[i].last_emitted_keyframe_group = 0UL
+      self.watermarks[i].drained_video_streams = 0UL
       self.watermarks[i].active_max_tid = self.watermarks[i].target_max_tid
       self.watermarks[i].active_max_lid = self.watermarks[i].target_max_lid
     }
@@ -879,6 +868,9 @@ pub fn PeerPacer::on_stream_acked(
         s.partial_ack_ms = self.last_sweep_ms
       }
       if s.finished && s.in_flight_bytes == 0 && s.ring.is_empty() {
+        if s.kind == Video && s.prev_last_piece && s.has_prev_oid {
+          s.wm.drained_video_streams += 1UL
+        }
         ignore(self.streams.remove(i))
       }
       return

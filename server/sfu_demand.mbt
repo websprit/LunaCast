@@ -93,6 +93,17 @@ fn WorkerRuntime::schedule_sfu_peer(
   if switcher.group_count() != before {
     dirty = true
   }
+  // Do not count the previous high rendition while a switch awaits its IDR.
+  let base_video_drains = if probe_idle_base &&
+    audio_reserved > 0L &&
+    demands.length() == 1 &&
+    !demands[0].layers.is_empty() &&
+    by_group.get(demands[0].alt_group) is Some((req, tid, tr)) &&
+    tr == demands[0].layers[0].track {
+    self.relay.subscription_video_drains(peer_id, req, tid)
+  } else {
+    0UL
+  }
   for
     alloc in bwe.allocate(
       congestion,
@@ -100,6 +111,7 @@ fn WorkerRuntime::schedule_sfu_peer(
       demands,
       now_ms,
       probe_idle_base~,
+      base_video_drains~,
     ) {
     let ag = alloc.alt_group
     guard by_group.get(ag) is Some((req_id, tid, tr)) else { continue }

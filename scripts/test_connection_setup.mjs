@@ -65,6 +65,7 @@ function fixture(t, mode, {
         this.ready = Promise.resolve();
         const done = Promise.withResolvers();
         this.closed = done.promise;
+        peer.failTransport = () => done.reject(new DOMException("network lost", "WebTransportError"));
         this.incomingUnidirectionalStreams = new ReadableStream({start(out) {
           out.enqueue(new ReadableStream({start(input) {
             peer.send = data => input.enqueue(data);
@@ -158,6 +159,22 @@ for (const mode of ["wt", "ws"]) {
     t.mock.timers.tick(8000);
     await assert.rejects(connect, /SETUP timed out/);
     assert.equal(peer.closed, true);
+  });
+}
+
+for (const end of ["network", "graceful", "leave"]) {
+  test("WT reports only unexpected transport failures for Auto: " + end, async t => {
+    const {session, peer, connect, written} = fixture(t, "wt");
+    const failures = [];
+    session.onClose = (_, detail) => failures.push(detail?.transportFailed);
+    const setup = await written;
+    peer.send(setup);
+    await connect;
+    if (end === "leave") session.close();
+    else if (end === "network") peer.failTransport();
+    else peer.close();
+    await nextTurn();
+    assert.deepEqual(failures, end === "leave" ? [] : [end === "network"]);
   });
 }
 

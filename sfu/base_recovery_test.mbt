@@ -115,3 +115,251 @@ test "base recovery keeps normal cooldown for other transports and competing tra
   check([video, multi], true)
   check([ladder], true)
 }
+
+///|
+fn recovery_ladder() -> @sfu.VideoTrackDemand {
+  let v = recovery_video()
+  let low = mk_tr([b"room", b"demo", b"sender"], b"video-180p-sframe")
+  {
+    ..v,
+    layers: [{ ..v.layers[0], track: low, bitrate_bps: 180_000L, }, v.layers[1]],
+  }
+}
+
+///|
+fn audio_only_delivery() -> @sfu.TransportCongestion {
+  // 320 ms encrypted two-party call. Audio keeps the connection non-idle
+  // but cannot supply a full video delivery-rate sample on its own.
+  {
+    pacing_rate_bps: 136_000L,
+    cwnd_bytes: 14_650L,
+    in_flight_bytes: 1_850L,
+    rtt_ms: 320L,
+    pto_count: 0,
+    jwt_rate_cap_bps: 0L,
+  }
+}
+
+///|
+test "BBR audio can restart one paused simulcast base without funding HD" {
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let video = recovery_ladder()
+  let sparse = audio_only_delivery()
+  let tick = fn(ms, sample) {
+    bwe.allocate(sample, 64_000L, [video], ms, probe_idle_base=true)[0]
+  }
+  let fast = @sfu.TransportCongestion::unconstrained(3_000_000L)
+  assert_eq(tick(100UL, fast).layer_index, 1)
+  assert_eq(tick(200UL, sparse).layer_index, -1)
+  assert_eq(tick(300UL, sparse).layer_index, -1)
+  assert_eq(tick(400UL, sparse).layer_index, -1)
+  let base = tick(500UL, sparse)
+  assert_eq(base.layer_index, 0)
+  assert_eq(base.target_track, Some(video.layers[0].track))
+  assert_eq(bwe.last_budget_bps(), 244_000L)
+  assert_false(tick(600UL, sparse).changed)
+  assert_eq(tick(700UL, fast).layer_index, 0)
+  assert_eq(tick(3200UL, fast).layer_index, 1)
+}
+
+///|
+test "audio recovery probe is short, backs off and stops on new pressure" {
+  let sparse = audio_only_delivery()
+  let video = recovery_ladder()
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let tick = fn(ms, sample) {
+    bwe.allocate(sample, 64_000L, [video], ms, probe_idle_base=true)[0].layer_index
+  }
+  let starts : Array[Int32] = []
+  let mut previous = -1
+  for i in 0..<160 {
+    let layer = tick(i.to_uint64() * 100UL, sparse)
+    if layer == 0 && previous < 0 {
+      starts.push(i)
+    }
+    if i == 23 {
+      assert_eq(layer, -1)
+    }
+    previous = layer
+  }
+  assert_true(starts.length() >= 3)
+  assert_true(starts[2] - starts[1] > starts[1] - starts[0])
+  for
+    bad in [
+      { ..sparse, pto_count: 1, },
+      { ..sparse, in_flight_bytes: 14_000L, },
+      { ..sparse, cwnd_bytes: 7_500L, },
+      { ..sparse, jwt_rate_cap_bps: 243_999L, },
+      { ..sparse, pacing_rate_bps: 70_000L, },
+    ] {
+    bwe.clear()
+    for i in 0..<5 {
+      ignore(tick(i.to_uint64() * 100UL, sparse))
+    }
+    assert_eq(tick(500UL, sparse), 0)
+    assert_eq(tick(600UL, bad), -1)
+    assert_eq(tick(700UL, sparse), -1)
+  }
+}
+
+///|
+test "ongoing video drains sustain a sparse base, stale feedback and real congestion cannot" {
+  let video = recovery_ladder()
+  let sparse = audio_only_delivery()
+  for loss in [false, true] {
+    let bwe = @sfu.PeerBandwidthAllocator::new()
+    let tick = fn(i : Int32, count, sample) {
+      bwe.allocate(
+        sample,
+        64_000L,
+        [video],
+        i.to_uint64() * 100UL,
+        probe_idle_base=true,
+        base_video_drains=count,
+      )[0].layer_index
+    }
+    for i in 0..<4 {
+      ignore(tick(i, 100UL, sparse))
+    }
+    for i in 4..<50 {
+      assert_eq(tick(i, (i + 100).to_uint64(), sparse), 0)
+    }
+    if loss {
+      assert_eq(tick(50, 154UL, { ..sparse, pto_count: 1, }), -1)
+    } else {
+      for i in 50..<60 {
+        ignore(tick(i, 149UL, sparse))
+      }
+      assert_eq(tick(60, 149UL, sparse), -1)
+    }
+  }
+}
+
+///|
+test "video feedback crosses a funded gain cycle and clears failed-probe backoff" {
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let sparse = audio_only_delivery()
+  let video = recovery_ladder()
+  let tick = fn(i : Int32, sample) {
+    bwe.allocate(
+      sample,
+      64_000L,
+      [video],
+      i.to_uint64() * 100UL,
+      probe_idle_base=true,
+      base_video_drains=(i * 2).to_uint64(),
+    )[0].layer_index
+  }
+  for i in 0..<3 {
+    ignore(tick(i, sparse))
+  }
+  for i in 3..<24 {
+    let rate = if i >= 7 && i < 16 { 600_000L } else { 136_000L }
+    assert_eq(tick(i, { ..sparse, pacing_rate_bps: rate, }), 0)
+  }
+  assert_eq(tick(24, { ..sparse, cwnd_bytes: 1_800L, }), -1)
+  assert_eq(tick(25, sparse), -1)
+  assert_eq(tick(26, sparse), -1)
+  assert_eq(tick(27, sparse), 0)
+}
+
+///|
+test "audio probes respect disabled transport, user cap, window, demand and identity" {
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let video = recovery_ladder()
+  let second = { ..video, alt_group: "second", }
+  let other = { ..video, layers: [recovery_video().layers[0]], }
+  let sparse = audio_only_delivery()
+  let tick = fn(ms, sample, demands, probe) {
+    bwe.allocate(sample, 64_000L, demands, ms, probe_idle_base=probe)
+  }
+  let stays_paused = fn(sample, demands, enabled) raise {
+    bwe.clear()
+    for i in 0..<10 {
+      let ms = i.to_uint64() * 100UL
+      for alloc in tick(ms, sample, demands, enabled) {
+        assert_eq(alloc.layer_index, -1)
+      }
+    }
+  }
+  for
+    sample in [
+      { ..sparse, jwt_rate_cap_bps: 243_999L, },
+      { ..sparse, cwnd_bytes: 7_500L, },
+      { ..sparse, in_flight_bytes: 11_500L, },
+      { ..sparse, pto_count: 1, },
+      { ..sparse, pacing_rate_bps: 70_000L, },
+      { ..sparse, rtt_ms: 0L, },
+      { ..sparse, in_flight_bytes: -1L, },
+    ] {
+    stays_paused(sample, [video], true)
+  }
+  stays_paused(sparse, [video], false)
+  stays_paused(sparse, [video, second], true)
+  stays_paused(sparse, [{ ..video, is_screen_share: true, }], true)
+  stays_paused(sparse, [{ ..video, layers: [video.layers[1]], }], true)
+  bwe.clear()
+  assert_eq(tick(1000UL, sparse, [video], true)[0].layer_index, -1)
+  assert_eq(tick(1100UL, sparse, [video], true)[0].layer_index, -1)
+  assert_eq(tick(1200UL, sparse, [other], true)[0].layer_index, -1)
+  assert_true(tick(1300UL, sparse, [], true).is_empty())
+  assert_eq(tick(1400UL, sparse, [other], true)[0].layer_index, -1)
+  assert_eq(tick(1500UL, sparse, [other], true)[0].layer_index, -1)
+  bwe.remove_group(video.alt_group)
+  assert_eq(tick(1600UL, sparse, [other], true)[0].layer_index, -1)
+}
+
+///|
+test "a delayed tick restarts the probe and equal prices never promote its layer" {
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let v = recovery_ladder()
+  let later = { ..v.layers[1], bitrate_bps: v.layers[0].bitrate_bps, }
+  let video = { ..v, layers: [v.layers[0], later], }
+  let tick = fn(t) {
+    bwe.allocate(
+      audio_only_delivery(),
+      64_000L,
+      [video],
+      t,
+      probe_idle_base=true,
+    )[0].layer_index
+  }
+  assert_eq(tick(0UL), -1)
+  assert_eq(tick(100UL), -1)
+  assert_eq(tick(700UL), -1)
+  assert_eq(tick(800UL), -1)
+  assert_eq(tick(900UL), 0)
+  assert_eq(tick(1000UL), 0)
+  assert_eq(tick(2000UL), -1)
+}
+
+///|
+test "the 360p base of a paused HD pair needs both window and rate headroom" {
+  let v = recovery_ladder()
+  let low = mk_tr([b"room", b"demo", b"sender"], b"video-360p-sframe")
+  let sample = {
+    ..audio_only_delivery(),
+    pacing_rate_bps: 390_000L,
+    cwnd_bytes: 35_672L,
+  }
+  let check = fn(price, sparse, expected) raise {
+    let base = { ..v.layers[0], track: low, bitrate_bps: price, }
+    let bwe = @sfu.PeerBandwidthAllocator::new()
+    let tick = fn(t, c) {
+      let video = { ..v, layers: [base, v.layers[1]], }
+      bwe.allocate(c, 64_000L, [video], t, probe_idle_base=true)[0].layer_index
+    }
+    assert_eq(
+      tick(100UL, @sfu.TransportCongestion::unconstrained(3_000_000L)),
+      1,
+    )
+    assert_eq(tick(200UL, sparse), -1)
+    assert_eq(tick(300UL, sparse), -1)
+    assert_eq(tick(400UL, sparse), -1)
+    assert_eq(tick(500UL, sparse), expected)
+  }
+  check(500_000L, sample, 0)
+  check(500_000L, { ..sample, cwnd_bytes: 20_000L, }, -1)
+  check(500_000L, { ..sample, jwt_rate_cap_bps: 563_999L, }, -1)
+  check(500_001L, sample, -1)
+}

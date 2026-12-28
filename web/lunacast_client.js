@@ -23,6 +23,9 @@ const MAX_UNI_IN_FLIGHT = 32;
 // at 72 and concurrent opens/writes at 32. Large payloads keep their slot.
 const MAX_UNI_FIN_LOANS = 40;
 const MAX_CLOSING_BYTES = 16 * 1024;
+// More than a typical long-haul RTT. No close progress in this interval
+// means the camera must treat even completed writes as backpressure.
+const FIN_PROGRESS_MS = 500;
 const AUDIO_HEADROOM = 7;
 const MAX_OPEN_FOR_PROBE = 4;
 // WebTransport schedules larger orders first. Keep the small control and
@@ -374,6 +377,7 @@ export class LunaCastSession {
     this.wasmMod = null;
     this.client = null;
     this.transportKind = null;
+    this.wtCloseRequested = false;
     this.negotiatedProtocol = "";
     this.wt = null;
     this.wtCtrlWriter = null;
@@ -399,6 +403,7 @@ export class LunaCastSession {
     this.openingSpare = false;
     this.spareBackoffUntil = 0;
     this.uniClosing = 0;
+    this.lastCloseProgress = -Infinity;
     this.uniQueue = [];
     this.uniIdleResolvers = [];
     this.pendingTransport = null;
@@ -528,13 +533,12 @@ export class LunaCastSession {
     this.transportKind = "webtransport";
     this.negotiatedProtocol = wt.protocol || MOQT_PROTO;
 
-    wt.closed
-      .then(() => {
-        if (!this.closed) this.close({ notify: true, reason: "WebTransport closed" });
-      })
-      .catch(() => {
-        if (!this.closed) this.close({ notify: true, reason: "WebTransport closed" });
-      });
+    // A resolved closed promise is an orderly shutdown. Only an unexpected
+    // rejection on a live transport is eligible for the meeting's fallback.
+    const finish = failed => this.close({
+      notify: true, reason: "WebTransport closed", transportFailed: failed && !this.wtCloseRequested,
+    });
+    wt.closed.then(() => finish(false), () => finish(true));
 
     // Pump incoming server-initiated unidirectional streams (control SETUP/GOAWAY + Subgroup data).
     (async () => {
@@ -941,8 +945,24 @@ export class LunaCastSession {
 
   get mediaSendOccupancy() {
     if (this.closed || this.transportKind !== "webtransport") return 0;
-    // Continue to charge every outstanding FIN to bitrate adaptation and FEC.
+    // Repair and parity have to leave room for every outstanding FIN.
     return this.uniQueue.length ? 1 : Math.min(1, this.uniInFlight / this._uniCapacity());
+  }
+
+  get hasMediaWriteBacklog() {
+    return this.uniQueue.length > 0 || this.uniInFlight - this.uniClosing > MAX_OPEN_FOR_PROBE;
+  }
+
+  cameraSendOccupancy(now = performance.now()) {
+    if (!this.liveMedia || this.closed || this.transportKind !== "webtransport" ||
+        this.hasMediaWriteBacklog || !this.uniClosing ||
+        now - this.lastCloseProgress >= FIN_PROGRESS_MS) return this.mediaSendOccupancy;
+    // Only small, fully written streams can borrow a slot. Charge one
+    // slot per four of those FINs while closes progress: even all 40
+    // cost 10 slots, just below the 11/32 busy threshold. Excess FINs,
+    // pending opens, writes and large frames always cost a full slot.
+    const loans = Math.min(this.uniClosing, MAX_UNI_FIN_LOANS);
+    return Math.min(1, (this.uniInFlight - loans * 0.75) / this._uniCapacity());
   }
 
   _freeUniSlots() {
@@ -953,7 +973,7 @@ export class LunaCastSession {
     // A control gate, a real write backlog or a full queue must still stop
     // capture. Reserve seven slots for audio, even when borrowing FIN slots.
     if (!this.liveMedia || this.closed || this.transportKind !== "webtransport" ||
-        this.uniQueue.length || this.uniInFlight - this.uniClosing > MAX_OPEN_FOR_PROBE) return 0;
+        this.hasMediaWriteBacklog) return 0;
     return Math.max(0, this._freeUniSlots() - AUDIO_HEADROOM);
   }
 
@@ -1068,10 +1088,12 @@ export class LunaCastSession {
         if (act.fin) {
           const closed = w.close();
           if (this.liveMedia && bytes <= MAX_CLOSING_BYTES) {
+            if (!this.uniClosing) this.lastCloseProgress = performance.now();
             this.uniClosing++;
             try {
               this._pumpUniQueue();
               await closed;
+              this.lastCloseProgress = performance.now();
             } finally {
               this.uniClosing--;
             }
@@ -1201,6 +1223,7 @@ export class LunaCastSession {
         }
       } else if (act.type === "CloseSession") {
         const code32 = Number(BigInt.asUintN(32, act.code));
+        this.wtCloseRequested = true;
         this.wt.close({ closeCode: code32, reason: act.reason });
       }
     } else if (this.transportKind === "ws" && this.qmux) {
@@ -1524,7 +1547,7 @@ export class LunaCastSession {
     return this.client ? this.client.clockOffsetUs() : 0n;
   }
 
-  close({ notify = false, reason = "" } = {}) {
+  close({ notify = false, reason = "", transportFailed = false } = {}) {
     if (this.closed) return;
     this.closed = true;
     this.publicationStop.abort();
@@ -1567,7 +1590,7 @@ export class LunaCastSession {
       this.client = null;
     }
     if (notify) {
-      try { this.onClose(reason); } catch {}
+      try { this.onClose(reason, {transportFailed}); } catch {}
     }
   }
 }

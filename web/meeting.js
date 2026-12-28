@@ -7,13 +7,14 @@
 
 import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
 import { createMeetingCleanup } from "./meeting_lifecycle.js";
+import { AutoTransportHealth, prepareWebSocket } from "./meeting_transport.js";
 import { cleanMeetingUrl, meetingConfig, meetingRequest, checkTicket,
   validateTicketTargets, renewalDelay } from "./meeting_security.js";
 import { AudioFrameOrder } from "./audio_reorder.js";
 import { MAX_VIDEO_DECODE_QUEUE, VideoFrameOrder, takeKeyframeSlot } from "./video_reorder.js";
 import { CameraResolution, CameraSendBudget, CameraWrites, CameraKeyBudget,
   applyCameraUpdate, cameraOpenRecovery, recoveryBitrate } from "./camera_send.js";
-import { createRoomE2eeContext, E2eeEpochCoordinator, isSFrameTrack } from "./e2ee_crypto.js";
+import { createRoomE2eeContext, E2eeEpochCoordinator, isSFrameTrack, SFrameReplayError } from "./e2ee_crypto.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -165,6 +166,7 @@ async function rotateE2eePassphrase(newPassphrase, { graceMs = 10_000 } = {}) {
 let portalConfig = null;
 let activePolicy = null;
 let renewalTimer = null;
+let stopAutoMonitor = null;
 
 let localMediaStream = null;
 let synthVideoTimer = null;
@@ -236,6 +238,7 @@ const stats = {
   e2eeEncryptedFrames: 0,
   e2eeDecryptedFrames: 0,
   e2eeAuthFailures: 0,
+  e2eeReplayDrops: 0,
   rxHiddenAudioLevelFrames: 0,
 };
 
@@ -252,6 +255,7 @@ function resetStats() {
   stats.e2eeEncryptedFrames = 0;
   stats.e2eeDecryptedFrames = 0;
   stats.e2eeAuthFailures = 0;
+  stats.e2eeReplayDrops = 0;
   stats.rxHiddenAudioLevelFrames = 0;
 }
 
@@ -1737,7 +1741,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     let lastCameraSendMs = null;
     const encodeCameraFrameAcrossLayers = (rawFrame) => {
       const now = performance.now();
-      const occupancy = activeSess.mediaSendOccupancy;
+      const occupancy = activeSess.cameraSendOccupancy(now);
       const scale = sendBudget.captureScale(
         occupancy, now, lastCameraSendMs, forceCameraKeyframe, localVideoEncoders, activeSess.cameraProbeSlots,
       );
@@ -2416,7 +2420,102 @@ function scheduleCatalogResubscribe(targetSess, targetEpoch, roomId, delayMs = 6
   }, delayMs);
 }
 
+function monitoredCameras(sess) {
+  if (document.hidden || screenActive || screenBusy || screenStartTask ||
+      typeof VideoDecoder === "undefined") return null;
+  const ids = [];
+  for (const sub of activeSubs.values()) {
+    if (sub.kind === "video" && sub.streamId != null && sess.streamIdToAlias.has(sub.streamId) &&
+        !remoteParticipants.get(sub.uid)?.videoSlot?.unsupported) {
+      ids.push(String(sub.streamId));
+    }
+  }
+  return ids.length ? ids.sort().join(",") : null;
+}
+
+function watchAutoTransport({sess, epoch, wsUrl, authorize, adopt}) {
+  const health = new AutoTransportHealth();
+  const badge = $("badgeTransport");
+  const normal = badge.textContent;
+  let stopped = false;
+  let switching = false;
+  let candidate = null;
+  let revision = 0;
+  let retryAt = 0;
+  const current = () => !stopped && session === sess && sessionEpoch === epoch && !sess.closed;
+  const status = text => {
+    if (current() && badge.textContent !== text) {
+      badge.textContent = text;
+      badge.className = text === normal ? "pill ok" : "pill warn";
+    }
+  };
+  const reset = () => {
+    revision++;
+    health.reset();
+    candidate?.close({notify: false});
+    status(normal);
+  };
+  const stop = () => {
+    stopped = true;
+    clearInterval(timer);
+    document.removeEventListener("visibilitychange", reset);
+    reset();
+  };
+  const switchToWs = async (now, cameras) => {
+    switching = true;
+    const start = revision;
+    const {e2eeAuthFailures} = stats;
+    const eligible = () => current() && start === revision && monitoredCameras(sess) === cameras &&
+      stats.e2eeAuthFailures === e2eeAuthFailures &&
+      !health.recoveredDuringSetup(performance.now(), stats);
+    status("WebTransport · Checking WebSocket…");
+    try {
+      const ready = await prepareWebSocket({
+        current: eligible, authorize, wsUrl,
+        create: token => {
+          candidate = new LunaCastSession({
+            wasmUrl: "./lunacast_wasm.wasm", authJwt: token, liveMedia: true, targetBufferMs: 60,
+            onEvent: ev => { if (ev.type === "Goaway") reset(); },
+          });
+          return candidate;
+        },
+      });
+      if (!ready || !eligible() || ready.session.closed) return;
+      candidate = null;
+      status("Auto · Switching to WebSocket…");
+      stop();
+      adopt({...ready, requestedAt: now});
+    } catch {
+      if (eligible()) {
+        retryAt = performance.now() + 60_000;
+        log("Auto could not prepare WebSocket. Staying on WebTransport.");
+        status("WebTransport · WebSocket unavailable");
+      }
+    } finally {
+      candidate?.close({notify: false});
+      candidate = null;
+      switching = false;
+      health.reset();
+      if (!retryAt) status(normal);
+    }
+  };
+  const timer = setInterval(() => {
+    if (!current() || switching) return;
+    const now = performance.now();
+    if (now < retryAt) return;
+    retryAt = 0;
+    const cameras = monitoredCameras(sess);
+    const state = health.observe(now, cameras, stats, sess.hasMediaWriteBacklog);
+    if (state === "switch") void switchToWs(now, cameras);
+    else status(state === "poor" ? "WebTransport · Video unstable" : normal);
+  }, 1000);
+  document.addEventListener("visibilitychange", reset);
+  return stop;
+}
+
 async function cleanupCurrentSessionResources() {
+  stopAutoMonitor?.();
+  stopAutoMonitor = null;
   if (renewalTimer !== null) { clearTimeout(renewalTimer); renewalTimer = null; }
   activePolicy = null;
   if (pendingSession && pendingSession !== session) {
@@ -2546,7 +2645,10 @@ async function joinMeeting(overrides = {}, resume = null) {
 
   $("btnJoin").disabled = true;
 
+  const prepared = resume?.prepared;
   let newSess = null;
+  let draining = false;
+  let reconnect = null;
   try {
     await runSerializedCleanup({joining: true});
     if (sessionEpoch !== myEpoch) return;
@@ -2557,8 +2659,8 @@ async function joinMeeting(overrides = {}, resume = null) {
     const {wtUrl, wsUrl, adminUrl, certSha256} = cfg;
     const serverCertHashBytes = certSha256 ? hexToCertBytes(certSha256) : null;
     const member = {room, uid, accessCode};
-    const requestedAt = performance.now();
-    const ticket = await mintMeetingTicket(cfg, member, maxBitrateBps);
+    const requestedAt = prepared?.requestedAt ?? performance.now();
+    const ticket = prepared?.ticket ?? await mintMeetingTicket(cfg, member, maxBitrateBps);
     if (sessionEpoch !== myEpoch) return;
     const policy = await checkTicket(cfg, ticket, member, e2eeKey, resume?.policy);
     if (sessionEpoch !== myEpoch) return;
@@ -2576,7 +2678,7 @@ async function joinMeeting(overrides = {}, resume = null) {
     camEnabled = policy.canPublish && (resume?.cam ?? true);
     forceCameraKeyframe = true;
     resetStats();
-    const nextE2eeCtx = e2eeKey ? await createRoomE2eeContext(room, e2eeKey) : null;
+    const nextE2eeCtx = resume?.context ?? (e2eeKey ? await createRoomE2eeContext(room, e2eeKey) : null);
     if (sessionEpoch !== myEpoch) return;
     activeE2eeCtx = nextE2eeCtx;
     activeE2eeCoordinator = nextE2eeCtx && !policy.requireE2ee
@@ -2592,7 +2694,7 @@ async function joinMeeting(overrides = {}, resume = null) {
         })
       : null;
 
-    newSess = new LunaCastSession({
+    newSess = prepared?.session ?? new LunaCastSession({
       wasmUrl: "./lunacast_wasm.wasm",
       authJwt: jwt,
       liveMedia: true,
@@ -2600,8 +2702,16 @@ async function joinMeeting(overrides = {}, resume = null) {
       // driving the shared clock. This is the SDK's scheduling margin.
       // The live decoder still draws available pictures immediately.
       targetBufferMs: mode === "ws" ? 60 : 240,
-      onClose: (reason) => {
-        if (session === newSess) {
+    });
+    Object.assign(newSess, {
+      onClose: (reason, {transportFailed} = {}) => {
+        if (sessionEpoch === myEpoch && session === newSess) {
+          if (transportFailed && !draining && reconnect && !document.hidden &&
+              !screenActive && !screenBusy && !screenStartTask) {
+            log("Auto lost WebTransport. Requesting a new ticket for WebSocket.");
+            reconnect();
+            return;
+          }
           const expectedAfterLeave = sessionEpoch + 1;
           leaveMeeting({ preserveError: true }).then(() => {
             if (sessionEpoch === expectedAfterLeave && session === null) {
@@ -2611,6 +2721,7 @@ async function joinMeeting(overrides = {}, resume = null) {
         }
       },
       onEvent: (ev) => {
+        if (ev.type === "Goaway") draining = true;
         if (session !== newSess) return;
         if (ev.type === "Connected") {
           log("MOQT draft-23 handshake established");
@@ -2649,6 +2760,7 @@ async function joinMeeting(overrides = {}, resume = null) {
             }
           }
         } else if (ev.type === "Goaway") {
+          stopAutoMonitor?.();
           log(`Server GOAWAY received (newUri=${ev.newSessionUri || "-"}, timeoutMs=${ev.timeoutMs})`);
         } else if (ev.type === "SubgroupAborted") {
           // Resetting a video stream must not interrupt the same user's audio.
@@ -2847,6 +2959,11 @@ async function joinMeeting(overrides = {}, resume = null) {
                   newSess.cameraRepair?.authenticated(evMeta, decRes.kid);
                   onReady({ ...evMeta, payload: decRes.plaintext, sframeKid: decRes.kid });
                 } catch (err) {
+                  if (session !== newSess || activeE2eeCtx !== e2eeNow) return;
+                  if (err instanceof SFrameReplayError) {
+                    stats.e2eeReplayDrops += 1;
+                    return;
+                  }
                   stats.e2eeAuthFailures += 1;
                   if (evMeta.slidingRecovered && newSess.slidingFec) {
                     newSess.slidingFec.stats.invalid++;
@@ -2924,7 +3041,7 @@ async function joinMeeting(overrides = {}, resume = null) {
 
     const deliver = newSess.onEvent;
     pendingSession = newSess;
-    const info = await newSess.connect({
+    const info = prepared?.info ?? await newSess.connect({
       mode,
       wtUrl,
       adminUrl,
@@ -2937,8 +3054,11 @@ async function joinMeeting(overrides = {}, resume = null) {
       return;
     }
 
+    if (newSess.closed) throw new Error("Transport closed before joining.");
     session = newSess;
     transportLabel = info.transport === "webtransport" ? "WebTransport" : "WS QMUX-v1";
+    const auto = mode === "auto" || resume?.auto;
+    const badgeText = `${transportLabel} (${info.protocol})` + (auto && info.transport === "ws" ? " · Auto" : "");
 
     const delayMs = overrides.repairMs ?? (REPAIR_PRESETS.has(preset) ? 100 : 0);
     if (delayMs && activeE2eeCtx && newSess.transportKind === "webtransport") {
@@ -3024,7 +3144,7 @@ async function joinMeeting(overrides = {}, resume = null) {
     syncE2eeBadgeAndControls();
     $("badgePeers").hidden = false;
     $("btnCopyInvite").hidden = false;
-    $("badgeTransport").textContent = `${transportLabel} (${info.protocol})`;
+    $("badgeTransport").textContent = badgeText;
     $("badgeTransport").className = "pill ok";
     updateParticipantCount();
     syncControlButtons();
@@ -3035,7 +3155,7 @@ async function joinMeeting(overrides = {}, resume = null) {
       $("badgeTransport").className = "pill";
       await startLocalMediaPublish(myEpoch, newSess, room, uid, videoMode, codecChoice, cameraOptions);
       if (sessionEpoch !== myEpoch || session !== newSess) return;
-      $("badgeTransport").textContent = `${transportLabel} (${info.protocol})`;
+      $("badgeTransport").textContent = badgeText;
       $("badgeTransport").className = "pill ok";
     }
     if (sessionEpoch !== myEpoch || session !== newSess) return;
@@ -3062,6 +3182,25 @@ async function joinMeeting(overrides = {}, resume = null) {
     }
     if (sessionEpoch !== myEpoch || session !== newSess) return;
 
+    // Reauthorize with the pinned portal before attempting a handoff. Stick
+    // to WS across renewals, until the participant leaves and rejoins.
+    const resumeOn = (mode, prepared) => {
+      void joinMeeting({...member, e2eeKey, e2eeHideAudioLevel, mode,
+        maxBitrateBps, videoMode: preset, codec: codecChoice},
+        {policy, mic: micEnabled, cam: camEnabled, auto, context: activeE2eeCtx, prepared});
+    };
+    if (mode === "auto" && info.transport === "webtransport" && wsUrl && !draining) {
+      reconnect = () => resumeOn("ws");
+      stopAutoMonitor = watchAutoTransport({
+        sess: newSess, epoch: myEpoch, wsUrl,
+        authorize: async () => {
+          const next = await mintMeetingTicket(cfg, member, maxBitrateBps);
+          await checkTicket(cfg, next, member, e2eeKey, policy);
+          return next;
+        },
+        adopt: ready => resumeOn("ws", ready),
+      });
+    }
     if (!cfg.development) {
       $("accessCodeInput").value = "";
       $("e2eeKeyInput").value = "";
@@ -3069,8 +3208,7 @@ async function joinMeeting(overrides = {}, resume = null) {
       // reauthorize the member before opening any new capture devices.
       renewalTimer = setTimeout(() => {
         if (sessionEpoch !== myEpoch || session !== newSess) return;
-        void joinMeeting({...member, e2eeKey, mode, videoMode: preset, codec: codecChoice},
-          {policy, mic: micEnabled, cam: camEnabled});
+        resumeOn(info.transport === "ws" ? "ws" : mode);
       }, renewalDelay(policy.expiresIn, performance.now() - requestedAt));
     }
     log(
@@ -3088,6 +3226,7 @@ async function joinMeeting(overrides = {}, resume = null) {
       showLobbyError(`Failed to join meeting: ${e.message}`);
     }
   } finally {
+    if (prepared && session !== prepared.session) prepared.session.close({notify: false});
     if (sessionEpoch === myEpoch) {
       $("btnJoin").disabled = false;
     }
@@ -3231,6 +3370,7 @@ if ($("e2eeHideAudioLevel")) {
 }
 
 window.addEventListener("beforeunload", () => {
+  stopAutoMonitor?.();
   if (session) session.close({ notify: false });
 });
 

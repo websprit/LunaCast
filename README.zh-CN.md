@@ -9,7 +9,7 @@
 
 **LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **LunaCast 源码 `v0.2.10`** · [在线体验](https://websprit.github.io/LunaCast/) · [实机级联会议](#live-meeting) · [MoonBit 库示例](#relay-example) · [最新发布及下载](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast 源码 `v0.2.11`** · [在线体验](https://websprit.github.io/LunaCast/) · [实机级联会议](#live-meeting) · [MoonBit 库示例](#relay-example) · [最新发布及下载](https://github.com/websprit/LunaCast/releases/latest)
 >
 > **在线体验无需邀请。** 用支持 WebCodecs 的浏览器打开体验页，观察“视频 发送 / 接收”计数。勾选“模拟中继拥塞”，中继只转发视频关键帧，接收计数会增长得更慢。取消勾选即可恢复流畅播放。两个 MoonBit Wasm-GC 客户端都在浏览器内收发合成画面。
 
@@ -23,6 +23,7 @@
 
 1. 入会前，请组织者在同一房间邀请两名发言者，为每人分配独立的 UID 和个人邀请码。房间共用的媒体密钥通过另一个经过身份验证的渠道分发。邀请码和密钥都不要放进链接。
 2. 两人用不同设备在 Chrome 中分别打开入口 A 和 B，输入相同的房间号和媒体密钥，再填写各自的 UID 和邀请码。传输方式保留 **Auto**，允许使用麦克风和摄像头。入会后双方应能看到并听到对方。
+3. 查看传输状态。视频持续卡顿时，[Auto](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md#auto) 可在同一台服务器上从 WebTransport 切到 WSS，切换时可能短暂停顿。手动选择协议后会固定使用该协议。
 
 ![Server A（AMD64）与 Server B（ARM64）的 SFU 对等，通过 WireGuard 相互拉取媒体。邀请数据库和签票服务只在 A 上。](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.zh-CN.svg)
 
@@ -86,7 +87,7 @@ moon run --deny-warn scripts/check_toolchain.mbtx
 ```sh
 moon new relay_demo --user local --name relay_demo
 cd relay_demo
-moon add websprit/lunacast@0.2.10
+moon add websprit/lunacast@0.2.11
 mkdir demo
 cd demo
 ```
@@ -260,7 +261,7 @@ SERVER_PID=$!
 
 ## 架构总览
 
-完整 `v0.2.10` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
+完整 `v0.2.11` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
 
 ![LunaCast v0.2 全景架构图](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 

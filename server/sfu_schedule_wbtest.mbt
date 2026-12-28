@@ -129,7 +129,7 @@ test "SFU per-tick ladder cache preserves the first subscription and each peer's
 }
 
 ///|
-test "BBR resumes one video track promptly after a transient pause with audio" {
+test "BBR resumes a paused camera with audio and requests one keyframe per restart" {
   // A remote publisher makes the keyframe request observable on the L2 queue.
   let rt = WorkerRuntime::new(
     LunaCastConfig::default().with_overrides(
@@ -156,7 +156,7 @@ test "BBR resumes one video track promptly after a transient pause with audio" {
   let switcher = @sfu.SimulcastSwitcher::new()
   let bwe = @sfu.PeerBandwidthAllocator::new()
   let mut now_us = 0L
-  let tick = fn(rate : Int64) {
+  let step = fn(sample : @sfu.TransportCongestion) {
     now_us += 100_000L
     ignore(
       rt.schedule_sfu_peer(
@@ -164,13 +164,16 @@ test "BBR resumes one video track promptly after a transient pause with audio" {
         streams,
         switcher,
         bwe,
-        @sfu.TransportCongestion::unconstrained(rate),
+        sample,
         Map([]),
         now_us,
         _ => (),
         probe_idle_base=true,
       ),
     )
+  }
+  let tick = fn(rate : Int64) {
+    step(@sfu.TransportCongestion::unconstrained(rate))
   }
   tick(500_000L)
   assert_eq(rt.relay.active_unpaused_subscribers(video), 1)
@@ -189,6 +192,40 @@ test "BBR resumes one video track promptly after a transient pause with audio" {
   }
   assert_eq(json_str_field(obj, "op"), "keyframe")
   assert_eq(json_str_field(obj, "track"), "video-720p-sframe")
+  assert_true(rt.pending_room_syncs.try_get() is None)
+
+  // A second pause leaves BBR sampling just audio. Keep the reservation
+  // throughout the bounded base-layer probe, including on fresh loss.
+  let sparse : @sfu.TransportCongestion = {
+    pacing_rate_bps: 136_000L,
+    cwnd_bytes: 14_650L,
+    in_flight_bytes: 1_850L,
+    rtt_ms: 320L,
+    pto_count: 0,
+    jwt_rate_cap_bps: 0L,
+  }
+  for _ in 0..<3 {
+    step(sparse)
+    assert_eq(rt.relay.active_unpaused_subscribers(video), 0)
+    assert_eq(rt.relay.active_unpaused_subscribers(audio), 1)
+    assert_true(rt.pending_room_syncs.try_get() is None)
+  }
+  for _ in 0..<4 {
+    step(sparse)
+    assert_eq(rt.relay.active_unpaused_subscribers(video), 1)
+    assert_eq(rt.relay.active_unpaused_subscribers(audio), 1)
+  }
+  let resumed = rt.pending_room_syncs.try_get().unwrap()
+  let next = @cluster.decode_utf8_strict(resumed[:])
+  guard @json.parse(next[:]) is Object(obj) else {
+    fail("expected probe keyframe request")
+  }
+  assert_eq(json_str_field(obj, "op"), "keyframe")
+  assert_eq(json_str_field(obj, "track"), "video-720p-sframe")
+  step({ ..sparse, pto_count: 1, })
+  step(sparse)
+  assert_eq(rt.relay.active_unpaused_subscribers(video), 0)
+  assert_eq(rt.relay.active_unpaused_subscribers(audio), 1)
   assert_true(rt.pending_room_syncs.try_get() is None)
 }
 

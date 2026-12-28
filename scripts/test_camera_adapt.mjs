@@ -174,6 +174,61 @@ function sender(t, open, options) {
   return session;
 }
 
+test("camera capture distinguishes high RTT from an open or write backlog", async t => {
+  const write = Promise.withResolvers(), close = Promise.withResolvers();
+  t.after(() => { write.resolve(); close.resolve(); });
+  const session = sender(t, async () => new WritableStream({
+    write: () => write.promise, close: () => close.promise,
+  }), {liveMedia: true});
+  for (let i = 0; i < 24; i++) {
+    await session.publishLocFrame({isAudio: true, payload: new Uint8Array(80)});
+  }
+  await nextTurn();
+  assert.equal(session.cameraSendOccupancy(), 24 / 32);
+  assert.equal(session.hasMediaWriteBacklog, true);
+  write.resolve();
+  await nextTurn();
+  assert.equal(session.uniClosing, 24);
+  assert.equal(session.hasMediaWriteBacklog, false);
+  assert.equal(session.mediaSendOccupancy, 24 / 32, "keep repair traffic conservative");
+  const budget = new CameraSendBudget();
+  const start = performance.now();
+  for (let i = 0; i < 9; i++) {
+    const now = start + 42 * i;
+    assert.equal(budget.captureScale(session.cameraSendOccupancy(now), now,
+      i ? now - 42 : null, false, [{}], session.cameraProbeSlots), 1);
+  }
+  assert.equal(session.cameraSendOccupancy(start + 1000), 24 / 32, "stalled FINs cost full slots");
+  close.resolve();
+  await session._waitForUniDrain();
+  assert.equal(session.cameraSendOccupancy(), 0);
+});
+
+test("mixed FINs and opens restore full pressure immediately on a real backlog", async t => {
+  const write = Promise.withResolvers(), close = Promise.withResolvers();
+  t.after(() => { write.resolve(); close.resolve(); });
+  let hold = false;
+  const session = sender(t, async () => new WritableStream({
+    write: () => hold ? write.promise : undefined, close: () => close.promise,
+  }), {liveMedia: true});
+  const send = () => session.publishLocFrame({isAudio: true, payload: new Uint8Array(80)});
+  for (let i = 0; i < 20; i++) await send();
+  await nextTurn();
+  hold = true;
+  for (let i = 0; i < 4; i++) await send();
+  await nextTurn();
+  assert.equal(session.cameraSendOccupancy(), 9 / 32);
+  await send();
+  await nextTurn();
+  assert.equal(session.cameraSendOccupancy(), 25 / 32);
+  assert.equal(session.cameraProbeSlots, 0);
+  write.resolve();
+  await nextTurn();
+  assert.equal(session.cameraSendOccupancy(), 6.25 / 32);
+  close.resolve();
+  await session._waitForUniDrain();
+});
+
 test("probe headroom distinguishes pending writes from a delayed FIN with an empty queue", async t => {
   const writing = Promise.withResolvers(), closing = Promise.withResolvers();
   t.after(() => { writing.resolve(); closing.resolve(); });
@@ -193,6 +248,7 @@ test("probe headroom distinguishes pending writes from a delayed FIN with an emp
   await nextTurn();
   assert.equal(session.uniClosing, 64);
   assert.equal(session.cameraProbeSlots, 1);
+  assert.equal(session.cameraSendOccupancy(), 1);
   await send();
   await nextTurn();
   assert.equal(session.uniClosing, 65);
@@ -212,10 +268,11 @@ test("a camera can make bounded progress while audio FINs remain unsettled", asy
   const publish = isAudio => session.publishLocFrame({payload: new Uint8Array(isAudio ? 80 : 900), isAudio});
   // 24 fps capture, 50 audio writes/s. All writes complete immediately,
   // but the FIN completions stay pending for almost a second.
+  const started = performance.now();
   for (let time = 0; time < 960; time += 2) {
     if (time % 20 === 0) await publish(true);
     if (time % 42 === 0) {
-      const scale = budget.captureScale(session.mediaSendOccupancy, time, frames.at(-1) ?? null,
+      const scale = budget.captureScale(session.cameraSendOccupancy(started + time), time, frames.at(-1) ?? null,
         false, [layer], session.cameraProbeSlots);
       if (scale) {
         assert.equal(scale, floor);
@@ -277,6 +334,7 @@ test("FIN loans are bounded, remain charged to drain, and respect a control gate
   for (let i = 0; i < 80; ++i) await send();
   assert.equal(session.cameraProbeSlots, 0);
   assert.equal(session.uniInFlight, 0);
+  assert.equal(session.cameraSendOccupancy(), 1, "control gate");
   gate.resolve();
   await nextTurn();
   assert.equal(session.uniClosing, 72);
@@ -307,6 +365,7 @@ test("large payloads, pending opens and unfinished writes never earn FIN loans",
     assert.equal(session.uniInFlight, 32, stage);
     assert.equal(session.uniClosing, 0, stage);
     assert.equal(session.uniQueue.length, 1, stage);
+    assert.equal(session.cameraSendOccupancy(), 1, stage);
     assert.equal(session.cameraProbeSlots, 0, stage);
     gate.resolve();
     await session._waitForUniDrain();

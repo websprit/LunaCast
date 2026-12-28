@@ -9,7 +9,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a [MoonBit](https://www.moonbitlang.com/) relay and selective forwarding unit (SFU) for Media over QUIC. Its Sans-I/O core runs on Native and Wasm-GC. The server routes named audio, video and data tracks for conferencing, live streaming and real-time applications.
 
-> **LunaCast source `v0.2.10`** · [Live playground](https://websprit.github.io/LunaCast/) · [Live meeting](#live-meeting) · [MoonBit example](#relay-example) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast source `v0.2.11`** · [Live playground](https://websprit.github.io/LunaCast/) · [Live meeting](#live-meeting) · [MoonBit example](#relay-example) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
 >
 > **No invitation needed.** In a browser with WebCodecs, watch **Video TX / RX** in the playground. Turn on **Simulate Relay Congestion**. The relay forwards only video keyframes, so RX rises more slowly. Turn it off to resume normal playback. Both MoonBit Wasm-GC clients run locally with synthetic video.
 
@@ -23,6 +23,7 @@ English | [简体中文](./README.zh-CN.md)
 
 1. Ask the organizer to invite two presenters to the same room before either joins. Each needs a unique UID and personal code. Share the room’s media key separately over an authenticated channel. Keep both secrets out of URLs.
 2. On two devices, open A and B in Chrome. Enter the same room ID and media key, then your own UID and code. Leave transport on **Auto** and allow microphone and camera access. Both presenters should see and hear each other.
+3. Check the transport badge. If video stays choppy, [Auto](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md#auto) can switch from WebTransport to WSS on the same server. A short pause is possible. Select a specific protocol to keep it fixed.
 
 ![Server A (AMD64) and Server B (ARM64) are peer SFUs. Each pulls media from the other over WireGuard. Only A holds invitations and issues tickets.](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.svg)
 
@@ -86,7 +87,7 @@ Publish one object on the `events` track under `room/demo` and check that both s
 ```sh
 moon new relay_demo --user local --name relay_demo
 cd relay_demo
-moon add websprit/lunacast@0.2.10
+moon add websprit/lunacast@0.2.11
 mkdir demo
 cd demo
 ```
@@ -260,7 +261,7 @@ Wait for `LUNACAST_READY` before continuing. The server generates a development 
 
 ## Architecture Overview
 
-See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.10` engineering blueprint.
+See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.11` engineering blueprint.
 
 ![LunaCast v0.2 Panoramic Architecture](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 

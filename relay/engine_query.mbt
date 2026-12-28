@@ -439,6 +439,24 @@ pub fn RelayEngine::rebind_subscription_track(
 }
 
 ///|
+/// Completed video streams whose data drained via transport feedback.
+/// This is scoped to the current track binding and never carried on switch.
+pub fn RelayEngine::subscription_video_drains(
+  self : RelayEngine,
+  peer : PeerId,
+  req_id : UInt64,
+  track_id : TrackId,
+) -> UInt64 {
+  guard self.peers.get(peer.key) is Some(sp) else { return 0UL }
+  for wm in sp.pacer.watermarks {
+    if wm.sub.req_id == req_id && wm.sub.track == track_id {
+      return wm.drained_video_streams
+    }
+  }
+  0UL
+}
+
+///|
 /// Dynamically adjust spatial (`LID`) and temporal (`TID`) layer ceilings for one subscription.
 pub fn RelayEngine::set_subscription_max_layers(
   self : RelayEngine,

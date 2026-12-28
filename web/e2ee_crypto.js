@@ -576,6 +576,10 @@ function concatBytes(a, b) {
   return out;
 }
 
+// Resubscribing can deliver cached frames a second time. Keep rejecting
+// them, while allowing the meeting to distinguish a replay from a bad key.
+export class SFrameReplayError extends Error {}
+
 class ReplayWindow128 {
   constructor() {
     this.initialized = false;
@@ -717,7 +721,7 @@ export class SFrameContext {
     const entry = this._recvKeys.get(kid);
     if (!entry) throw new Error(`Missing SFrame receive key for KID ${kid}`);
     if (this.antiReplay && entry.replay.isDuplicateOrTooOld(ctr)) {
-      throw new Error(`SFrame replay detected (KID=${kid}, CTR=${ctr})`);
+      throw new SFrameReplayError(`SFrame replay detected (KID=${kid}, CTR=${ctr})`);
     }
     const nonce = formSFrameNonce(entry.salt, ctr);
     const metaBytes = metadata ? asUint8View(metadata) : new Uint8Array(0);
@@ -727,7 +731,7 @@ export class SFrameContext {
     if (this.antiReplay) {
       if (entry.replay.isDuplicateOrTooOld(ctr)) {
         plaintext.fill(0);
-        throw new Error(`SFrame replay detected across concurrent unprotect (KID=${kid}, CTR=${ctr})`);
+        throw new SFrameReplayError(`SFrame replay detected across concurrent unprotect (KID=${kid}, CTR=${ctr})`);
       }
       entry.replay.commitAuthenticated(ctr);
     }
@@ -903,14 +907,14 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
     const cached = existingBucket ? existingBucket.get(streamKey) : undefined;
     if (!cached) return null;
     if (antiReplay && cached.replay.isDuplicateOrTooOld(ctr)) {
-      throw new Error(`SFrame replay detected (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
+      throw new SFrameReplayError(`SFrame replay detected (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
     }
     const nonce = formSFrameNonce(cached.salt, ctr);
     const plaintext = await aeadOpenWithPrepared(subtle, suite, cached.keyMat, nonce, aad, body);
     if (antiReplay) {
       if (cached.replay.isDuplicateOrTooOld(ctr)) {
         plaintext.fill(0);
-        throw new Error(`SFrame replay detected across concurrent decrypt (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
+        throw new SFrameReplayError(`SFrame replay detected across concurrent decrypt (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
       }
       cached.replay.commitAuthenticated(ctr);
     }
@@ -943,7 +947,7 @@ function buildRoomE2eeContextFromSlot(subtle, suite, roomId, roomIdBytes, antiRe
       if (antiReplay) {
         if (raced.replay.isDuplicateOrTooOld(ctr)) {
           plaintext.fill(0);
-          throw new Error(`SFrame replay detected across cold-path race (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
+          throw new SFrameReplayError(`SFrame replay detected across cold-path race (uid=${publisherUid}, KID=${kid}, CTR=${ctr})`);
         }
         raced.replay.commitAuthenticated(ctr);
       }

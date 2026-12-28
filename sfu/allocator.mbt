@@ -113,6 +113,7 @@ struct PeerBandwidthAllocator {
   cfg : AllocatorConfig
   track_states : Map[String, TrackAllocState]
   mut pending_base : (String, @wire.FullTrackName)?
+  mut audio_probe : AudioBaseProbe?
   mut last_budget_bps : Int64
 }
 
@@ -120,7 +121,13 @@ struct PeerBandwidthAllocator {
 pub fn PeerBandwidthAllocator::new(
   cfg~ : AllocatorConfig = AllocatorConfig::default(),
 ) -> PeerBandwidthAllocator {
-  { cfg, track_states: Map([]), pending_base: None, last_budget_bps: 0L, }
+  {
+    cfg,
+    track_states: Map([]),
+    pending_base: None,
+    audio_probe: None,
+    last_budget_bps: 0L,
+  }
 }
 
 ///|
@@ -136,6 +143,9 @@ pub fn PeerBandwidthAllocator::remove_group(
   alt_group : String,
 ) -> Unit {
   self.track_states.remove(alt_group)
+  if self.audio_probe is Some(probe) && probe.group == alt_group {
+    self.audio_probe = None
+  }
   if self.pending_base is Some((group, _)) && group == alt_group {
     self.pending_base = None
   }
@@ -145,6 +155,7 @@ pub fn PeerBandwidthAllocator::remove_group(
 pub fn PeerBandwidthAllocator::clear(self : PeerBandwidthAllocator) -> Unit {
   self.track_states.clear()
   self.pending_base = None
+  self.audio_probe = None
 }
 
 ///|
@@ -201,6 +212,10 @@ fn video_demand_comes_before(
 /// `probe_idle_base` permits the base layer of one idle video track to
 /// restart a delivery-rate estimator starved of application data. It also
 /// allows that track to resume at base after two healthy, funded ticks.
+/// With audio, a single camera can briefly probe a safe base layer even
+/// when the sparse audio delivery rate alone would keep video paused.
+/// `base_video_drains` counts completed streams on that base subscription.
+/// Without feedback a probe always ends at its original deadline.
 pub fn PeerBandwidthAllocator::allocate(
   self : PeerBandwidthAllocator,
   congestion : TransportCongestion,
@@ -208,12 +223,24 @@ pub fn PeerBandwidthAllocator::allocate(
   videos : Array[VideoTrackDemand],
   now_ms : UInt64,
   probe_idle_base~ : Bool = false,
+  base_video_drains~ : UInt64 = 0UL,
 ) -> Array[LayerAllocation] {
   let budget = self.effective_budget_bps(congestion)
   self.last_budget_bps = budget
   // Consume the previous sample even when the subscription disappears.
   let pending_base = self.pending_base
   self.pending_base = None
+  let audio_probe = probe_idle_base &&
+    audio_reserved_bps > 0L &&
+    videos.length() == 1 &&
+    !videos[0].is_screen_share &&
+    !videos[0].layers.is_empty() &&
+    videos[0].layers[0].bitrate_bps > 0L &&
+    // Include the 360p base of the default 720p and 1080p presets.
+    videos[0].layers[0].bitrate_bps <= 500_000L
+  if !audio_probe {
+    self.audio_probe = None
+  }
   // Step 1: Hard-reserve all audio tracks first (voice is NEVER starved!).
   let mut remaining = budget -
     (if audio_reserved_bps < 0L { 0L } else { audio_reserved_bps })
@@ -264,6 +291,7 @@ pub fn PeerBandwidthAllocator::allocate(
   }
 
   // Step 3: Horizontal Pass 1 — grant lowest layer (`index 0`) to as many tracks as budget allows.
+  let mut probing_base = false
   for idx in order {
     let v = videos[idx]
     if v.layers.is_empty() {
@@ -298,9 +326,27 @@ pub fn PeerBandwidthAllocator::allocate(
     } else {
       false
     }
-    if (!blocked || resume_base) && remaining >= need {
+    let funded = (!blocked || resume_base) && remaining >= need
+    // Keep sampling through a BBR gain cycle. A brief funded interval
+    // must not discard recent evidence of successful video delivery.
+    let probe = audio_probe &&
+      self.try_audio_base(
+        v,
+        congestion,
+        audio_reserved_bps,
+        need,
+        st.current_layer,
+        base_video_drains,
+        funded,
+        now_ms,
+      )
+    if funded {
       chosen[idx] = 0
       remaining -= base_bps
+    } else if probe {
+      chosen[idx] = 0
+      probing_base = true
+      self.last_budget_bps = budget.max(audio_reserved_bps + base_bps)
     } else if probe_idle_base &&
       !blocked &&
       audio_reserved_bps == 0L &&
@@ -320,7 +366,7 @@ pub fn PeerBandwidthAllocator::allocate(
       if window_budget >= need {
         chosen[idx] = 0
         self.last_budget_bps = base_bps
-        remaining = 0L
+        probing_base = true
       }
     }
   }
@@ -333,7 +379,11 @@ pub fn PeerBandwidthAllocator::allocate(
       max_layers = v.layers.length()
     }
   }
-  for target_l = 1; target_l < max_layers; target_l = target_l + 1 {
+  // A probe grants exactly the base, including when two advertised layers
+  // have the same bitrate and a promotion would cost zero.
+  for target_l = 1
+      !probing_base && target_l < max_layers
+      target_l = target_l + 1 {
     for idx in order {
       let v = videos[idx]
       if chosen[idx] != target_l - 1 || target_l >= v.layers.length() {
