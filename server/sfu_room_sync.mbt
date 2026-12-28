@@ -599,14 +599,11 @@ fn WorkerRuntime::tick_ws_sfu_subscribers(
   tick_cache : Map[@relay.TrackId, @sfu.VideoTrackDemand],
 ) -> Unit {
   for _, wp in self.ws_peers {
-    let ws_cong : @sfu.TransportCongestion = {
-      pacing_rate_bps: wp.est_bitrate_bps,
-      cwnd_bytes: 262_144L,
-      in_flight_bytes: wp.tx_in_flight_bytes,
-      rtt_ms: 20L,
-      pto_count: 0,
-      jwt_rate_cap_bps: wp.max_bitrate_bps,
-    }
+    let ws_cong = wp.delivery.sample(
+      now_us,
+      wp.tx_in_flight_bytes,
+      wp.max_bitrate_bps,
+    )
     ignore(
       self.schedule_sfu_peer(
         wp.peer_id,
@@ -617,6 +614,7 @@ fn WorkerRuntime::tick_ws_sfu_subscribers(
         tick_cache,
         now_us,
         act => self.apply_ws_switch_action(wp, act, now_us, ctx=Some(ctx)),
+        hold_video=wp.delivery.hold_video,
       ),
     )
   }

@@ -98,7 +98,7 @@ async fn handle_ws_qmux_session_core(
     transport=WebTransport,
     max_data_streams=256,
     max_request_streams=64,
-    implementation=b"lunacast-ws-qmux/0.2.12",
+    implementation=b"lunacast-ws-qmux/0.2.13",
   )
   let ctrl_sid = 3UL
   let mut next_srv_uni = 7UL
@@ -126,7 +126,7 @@ async fn handle_ws_qmux_session_core(
     peer_id,
     stream_grants,
     max_bitrate_bps: 0L,
-    est_bitrate_bps: 6_000_000L,
+    delivery: WsDelivery::new(),
     tx_in_flight_bytes: 0L,
     req_streams,
     pending_rendezvous: pending_rv,
@@ -582,25 +582,8 @@ async fn handle_ws_qmux_session_core(
         if item.ack_bytes > 0 {
           rt.relay.on_peer_stream_acked(peer_id, item.ack_psid, item.ack_bytes)
         }
-        // Dynamic EWMA bitrate estimation from real TCP socket backpressure (clamped 250 kbps .. 25 Mbps).
-        // Only down-adjust when real kernel send-buffer backpressure occurs (`tx_in_flight_bytes >= 32 KiB`
-        // or large >= 16 KiB slice blocked >= 4 ms) so ordinary coroutine scheduling jitter on tiny audio /
-        // P-frame writes never falsely collapses `est_bitrate_bps` on healthy LAN/loopback WS sessions!
-        if dt_us >= 4000L &&
-          (wp.tx_in_flight_bytes >= 32_768L || wlen >= 16_384L) {
-          let sample_bps = wlen * 8_000_000L / dt_us
-          let clamped = if sample_bps < 250_000L {
-            250_000L
-          } else if sample_bps > 25_000_000L {
-            25_000_000L
-          } else {
-            sample_bps
-          }
-          wp.est_bitrate_bps = (wp.est_bitrate_bps * 3L + clamped) / 4L
-        } else if wp.tx_in_flight_bytes < 16_384L &&
-          dt_us < 4000L &&
-          wp.est_bitrate_bps < 12_000_000L {
-          wp.est_bitrate_bps = wp.est_bitrate_bps + 250_000L
+        if rt.cfg.server_mode == Sfu {
+          wp.delivery.written(wlen, dt_us, wp.tx_in_flight_bytes)
         }
         if wp.tx_in_flight_bytes < max_ws_tx_in_flight_bytes / 2L {
           ignore(rx_q.try_put(WsRxEvent::Wake) catch { _ => false })
@@ -632,21 +615,31 @@ async fn handle_ws_qmux_session_core(
     // continuously draining `rx_q` with zero deadlock risk even under heavy inbound media bursts!
     ws_grp.spawn_bg(no_wait=true, () => {
       while !closed && !rt.stop_flag && !@async.is_being_cancelled() {
-        @async.sleep(5000)
+        @async.sleep(if rt.cfg.server_mode == Sfu { 250 } else { 5000 })
         if closed || rt.stop_flag || @async.is_being_cancelled() {
           break
         }
-        let cur_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
+        let start = clock.now_us()
+        let cur_ms = (start / 1000L).reinterpret_as_uint64()
         let probe = wp.probe_requested
-        wp.probe_requested = false
-        if cur_ms >= last_rx_ms + 25_000UL ||
+        let measure = moqt.state() == Established && wp.delivery.needs_ping()
+        if measure ||
+          cur_ms >= last_rx_ms + 25_000UL ||
           (probe && cur_ms >= last_rx_ms + 500UL) {
+          wp.probe_requested = false
+          if measure {
+            wp.delivery.ping(start)
+          }
           if !(ws.ping)() {
             closed = true
             ignore(rx_q.try_put(WsRxEvent::Closed) catch { _ => false })
             break
           }
-          last_rx_ms = (clock.now_us() / 1000L).reinterpret_as_uint64()
+          let done = clock.now_us()
+          if measure {
+            wp.delivery.pong(done)
+          }
+          last_rx_ms = (done / 1000L).reinterpret_as_uint64()
         }
       }
     })

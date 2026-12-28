@@ -184,6 +184,7 @@ test "audio metadata survives FIN until its transport credit drains" {
     fail("expected audio stream with FIN")
   }
   relay.on_peer_stream_acked(sub_peer, sid, prefix.length())
+  assert_eq(relay.peer_audio_drains(sub_peer), 0UL)
   assert_true(
     relay.peer_stream_info(sub_peer, sid)
     is Media(
@@ -195,6 +196,10 @@ test "audio metadata survives FIN until its transport credit drains" {
     ),
   )
   relay.on_peer_stream_acked(sub_peer, sid, payload.length())
+  assert_eq(relay.peer_audio_drains(sub_peer), 1UL)
+  relay.on_peer_stream_acked(sub_peer, sid, payload.length())
+  assert_eq(relay.peer_audio_drains(sub_peer), 1UL)
+  assert_eq(relay.peer_audio_drains(pub_peer), 0UL)
   assert_true(relay.peer_stream_info(sub_peer, sid) is Missing)
 }
 

@@ -74,6 +74,7 @@ fn WorkerRuntime::schedule_sfu_peer(
   now_us : Int64,
   apply_action : (@sfu.SwitchAction) -> Unit,
   probe_idle_base~ : Bool = false,
+  hold_video~ : Bool = false,
 ) -> Bool {
   let now_ms = (now_us / 1000L).reinterpret_as_uint64()
   let (audio_reserved, demands, by_group) = self.collect_sfu_demands(
@@ -112,6 +113,13 @@ fn WorkerRuntime::schedule_sfu_peer(
       now_ms,
       probe_idle_base~,
       base_video_drains~,
+      audio_drains=if probe_idle_base &&
+        audio_reserved == 64_000L &&
+        demands.length() == 1 {
+        self.relay.peer_audio_drains(peer_id)
+      } else {
+        0UL
+      },
     ) {
     let ag = alloc.alt_group
     guard by_group.get(ag) is Some((req_id, tid, tr)) else { continue }
@@ -122,7 +130,10 @@ fn WorkerRuntime::schedule_sfu_peer(
       alloc.max_lid,
       alloc.max_tid,
     )
-    let paused = alloc.layer_index < 0
+    // Keep a temporary delivery hold separate from layer affordability:
+    // resume the funded base on a timely pong without accumulating a
+    // new exponential layer-upgrade delay for every backed-up marker.
+    let paused = hold_video || alloc.layer_index < 0
     let changed = self.relay.set_subscription_congestion_paused(
       peer_id, req_id, tid, paused,
     )

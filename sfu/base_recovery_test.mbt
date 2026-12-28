@@ -383,6 +383,122 @@ fn long_rtt_pair() -> (@sfu.VideoTrackDemand, @sfu.TransportCongestion) {
 }
 
 ///|
+test "long RTT audio ACKs can bootstrap one BBR base below the nominal voice rate" {
+  let (video, sparse) = long_rtt_pair()
+  // An encrypted call with 1.2 s of emulated RTT bottomed out at this
+  // pacing rate even though packets kept arriving and the window was 32% full.
+  let path = {
+    ..sparse,
+    rtt_ms: 1177L,
+    pacing_rate_bps: 44_480L,
+    cwnd_bytes: 16_682L,
+    in_flight_bytes: 5_340L,
+  }
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let tick = fn(i : Int32, sample, count, frames) {
+    bwe.allocate(
+      sample,
+      64_000L,
+      [video],
+      i.to_uint64() * 100UL,
+      probe_idle_base=true,
+      audio_drains=count,
+      base_video_drains=frames,
+    )[0]
+  }
+  for i in 0..<40 {
+    // One burst or a large historical count is not continued delivery.
+    assert_eq(tick(i, path, 1000UL, 0UL).layer_index, -1)
+  }
+  for i in 40..<60 {
+    ignore(tick(i, path, 1000UL + (i - 39).to_uint64() * 4UL, 0UL))
+  }
+  let grant = tick(60, path, 1084UL, 0UL)
+  assert_eq(grant.layer_index, 0)
+  assert_eq(grant.max_tid, b'\x00')
+  assert_true(grant.allocated_bps > 0L && grant.allocated_bps <= 32_400L)
+  assert_true(bwe.last_budget_bps() <= 96_400L)
+  // Do not renew an exploratory trial from audio alone.
+  for i in 61..<101 {
+    ignore(tick(i, path, 1084UL + (i - 60).to_uint64() * 4UL, 0UL))
+  }
+  assert_eq(tick(101, path, 1248UL, 0UL).layer_index, -1)
+}
+
+///|
+test "voice feedback never bypasses window, delay, loss or authorization guards" {
+  let (video, sparse) = long_rtt_pair()
+  let path = {
+    ..sparse,
+    rtt_ms: 1200L,
+    pacing_rate_bps: 44_000L,
+    cwnd_bytes: 17_000L,
+    in_flight_bytes: 5_300L,
+  }
+  let check = fn(sample : @sfu.TransportCongestion, expected : Int32) raise {
+    let bwe = @sfu.PeerBandwidthAllocator::new()
+    for i in 0..<26 {
+      let grant = bwe.allocate(
+          sample,
+          64_000L,
+          [video],
+          i.to_uint64() * 100UL,
+          probe_idle_base=true,
+          audio_drains=(i * 4).to_uint64(),
+        )[0]
+      if i == 25 {
+        assert_eq(grant.layer_index, expected)
+      } else if expected < 0 {
+        assert_eq(grant.layer_index, -1)
+      }
+    }
+  }
+  check(path, 0)
+  check({ ..path, in_flight_bytes: 8_501L, }, -1)
+  check({ ..path, in_flight_bytes: 0L, }, -1)
+  check({ ..path, cwnd_bytes: 14_000L, }, -1)
+  check({ ..path, pto_count: 1, }, -1)
+  check({ ..path, jwt_rate_cap_bps: 563_999L, }, -1)
+  check({ ..path, pacing_rate_bps: 23_999L, }, -1)
+  check({ ..path, rtt_ms: 599L, }, -1)
+  for reason in ["delay", "pause", "full", "stale", "loss", "reset"] {
+    let bwe = @sfu.PeerBandwidthAllocator::new()
+    let tick = fn(i : Int32, current, count) {
+      bwe.allocate(
+        current,
+        64_000L,
+        [video],
+        i.to_uint64() * 100UL,
+        probe_idle_base=true,
+        audio_drains=count,
+        base_video_drains=(i * 3).to_uint64(),
+      )[0].layer_index
+    }
+    for i in 0..<36 {
+      let layer = tick(i, path, (4 * i).to_uint64())
+      if i >= 18 {
+        assert_eq(layer, 0)
+      }
+    }
+    let after = match reason {
+      "delay" =>
+        tick(36, { ..path, rtt_ms: 1450L, cwnd_bytes: 24_000L, }, 144UL)
+      "full" => tick(36, { ..path, in_flight_bytes: 12_751L, }, 144UL)
+      "stale" => tick(40, path, 160UL)
+      "loss" => tick(36, { ..path, pto_count: 1, }, 144UL)
+      "reset" => tick(36, path, 1UL)
+      _ => {
+        for i in 36..<39 {
+          ignore(tick(i, path, 140UL))
+        }
+        tick(39, path, 140UL)
+      }
+    }
+    assert_eq(after, -1)
+  }
+}
+
+///|
 test "an audio-limited long RTT call can restart a 360p camera below its nominal rate" {
   let (video, sparse) = long_rtt_pair()
   let bwe = @sfu.PeerBandwidthAllocator::new()

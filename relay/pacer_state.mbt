@@ -295,6 +295,7 @@ struct PeerPacer {
   mut enqueued_cnt : UInt64
   mut sent_objects_cnt : UInt64
   mut sent_bytes_cnt : UInt64
+  mut drained_audio_streams : UInt64
   mut l1_dropped_cnt : UInt64
   mut l2_resets_cnt : UInt64
   mut l2_dropped_cnt : UInt64
@@ -357,6 +358,7 @@ pub fn PeerPacer::new(
     enqueued_cnt: 0UL,
     sent_objects_cnt: 0UL,
     sent_bytes_cnt: 0UL,
+    drained_audio_streams: 0UL,
     l1_dropped_cnt: 0UL,
     l2_resets_cnt: 0UL,
     l2_dropped_cnt: 0UL,
@@ -870,6 +872,8 @@ pub fn PeerPacer::on_stream_acked(
       if s.finished && s.in_flight_bytes == 0 && s.ring.is_empty() {
         if s.kind == Video && s.prev_last_piece && s.has_prev_oid {
           s.wm.drained_video_streams += 1UL
+        } else if s.kind == Audio && s.prev_last_piece && s.has_prev_oid {
+          self.drained_audio_streams += 1UL
         }
         ignore(self.streams.remove(i))
       }

@@ -23,7 +23,7 @@ from lunacast import (  # noqa: E402
 class TestLunaCastPythonSdk(unittest.IsolatedAsyncioTestCase):
     def test_core_ffi_ctypes_primitives(self) -> None:
         ffi = CoreFfi()
-        self.assertEqual(ffi.version, "lunacast-core/0.2.12")
+        self.assertEqual(ffi.version, "lunacast-core/0.2.13")
 
         enc_v = ffi.encode_varint(15293)
         self.assertEqual(len(enc_v), 2)

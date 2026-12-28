@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AutoTransportHealth, prepareWebSocket } from "../web/meeting_transport.js";
+import { AutoTransportHealth, createAutoHandoff, prepareWebSocket } from "../web/meeting_transport.js";
 
 function call() {
   const monitor = new AutoTransportHealth();
@@ -179,6 +179,161 @@ test("leave and failed reauthorization never open a new transport", async () => 
   };
   assert.equal(await prepareWebSocket(args), undefined);
   await assert.rejects(prepareWebSocket({...args, current: () => true}), /revoked/);
+});
+
+function handoff({authorize, connect} = {}) {
+  let now = 0, cameras = "camera", active = true;
+  const stats = {decodedVideoFrames: 0, rxVideoFrames: 0, decodedAudioFrames: 0, e2eeAuthFailures: 0};
+  const events = [], adopted = [], sessions = [];
+  const monitor = createAutoHandoff({
+    now: () => now, current: () => active, cameras: () => cameras, stats, wsUrl: "wss://example.test/ws",
+    authorize: async signal => {
+      events.push(["ticket", now]);
+      return authorize ? authorize(signal) : {token: "fresh"};
+    },
+    create(token, draining) {
+      assert.equal(token, "fresh");
+      const session = {
+        draining, closed: false,
+        async connect() {
+          events.push(["connect", now]);
+          if (connect) await connect();
+          return {transport: "ws"};
+        },
+        close() { this.closed = true; },
+      };
+      sessions.push(session);
+      return session;
+    },
+    status: () => {},
+    adopt(ready) { events.push(["adopt", now]); adopted.push(ready); },
+  });
+  function tick(ms, video = 0, rx = 4, audio = 25) {
+    now = ms;
+    stats.decodedVideoFrames += video;
+    stats.rxVideoFrames += rx;
+    stats.decodedAudioFrames += audio;
+    return monitor.tick(false);
+  }
+  tick(0); tick(500, 10); tick(1000, 10);
+  tick(1500); tick(2000); tick(2500);
+  return {monitor, events, sessions, adopted, tick, stats,
+    replace() { cameras = "other"; }, leave() { active = false; monitor.stop(); }};
+}
+
+test("Auto prepares an authorized backup during a freeze but waits for the switch threshold", async () => {
+  const h = handoff();
+  await h.tick(3000);
+  assert.deepEqual(h.events, [["ticket", 3000], ["connect", 3000]]);
+  for (let t = 3500; t < 5000; t += 500) h.tick(t);
+  assert.equal(h.adopted.length, 0);
+  h.tick(5000);
+  assert.deepEqual(h.events.at(-1), ["adopt", 5000]);
+  assert.equal(h.adopted[0].requestedAt, 3000);
+  assert.equal(h.adopted[0].session, h.sessions[0]);
+  h.monitor.stop();
+  assert.equal(h.sessions[0].closed, false);
+});
+
+test("Auto discards a speculative session on recovery, camera changes, GOAWAY and leave", async () => {
+  for (const cancel of [
+    h => h.tick(3500, 15), h => { h.replace(); h.tick(3500); },
+    h => { h.stats.e2eeAuthFailures++; h.tick(3500); }, h => h.sessions[0].draining(),
+    h => h.monitor.reset(), h => h.leave(),
+  ]) {
+    const h = handoff();
+    await h.tick(3000);
+    cancel(h);
+    assert.equal(h.sessions[0].closed, true);
+    assert.equal(h.adopted.length, 0);
+  }
+});
+
+test("a transport failure reuses in-flight authorization and setup exactly once", async () => {
+  let finish;
+  const h = handoff({connect: () => new Promise(resolve => { finish = resolve; })});
+  const pending = h.tick(3000);
+  await new Promise(resolve => setImmediate(resolve));
+  h.monitor.lost();
+  finish();
+  await pending;
+  assert.deepEqual(h.events.map(e => e[0]), ["ticket", "connect", "adopt"]);
+  assert.equal(h.adopted[0].session, h.sessions[0]);
+});
+
+test("a cancelled authorization cannot create a socket or replace a newer attempt", async () => {
+  let release, cancelled;
+  const h = handoff({authorize: signal => {
+    cancelled = signal;
+    return new Promise(resolve => { release = resolve; });
+  }});
+  const pending = h.tick(3000);
+  h.monitor.reset();
+  assert.equal(cancelled.aborted, true);
+  release({token: "fresh"});
+  await pending;
+  assert.equal(h.sessions.length, 0);
+  assert.equal(h.adopted.length, 0);
+});
+
+test("a rejected warm-up never opens WSS and does not hammer the issuer", async () => {
+  const h = handoff({authorize: async () => { throw new Error("revoked"); }});
+  await h.tick(3000);
+  for (let t = 3500; t < 12000; t += 500) h.tick(t);
+  assert.deepEqual(h.events, [["ticket", 3000]]);
+});
+
+test("a single empty tick keeps the prepared connection, sustained silence releases it", async () => {
+  const h = handoff();
+  await h.tick(3000);
+  h.tick(3500, 0, 0, 0);
+  assert.equal(h.sessions[0].closed, false);
+  h.tick(4000); h.tick(4500); await h.tick(5000);
+  assert.equal(h.adopted[0].session, h.sessions[0]);
+  assert.equal(h.sessions.length, 1);
+
+  const silent = handoff();
+  await silent.tick(3000);
+  for (let t = 3500; t <= 6500; t += 500) silent.tick(t, 0, 0, 0);
+  assert.equal(silent.sessions[0].closed, true);
+  assert.equal(silent.adopted.length, 0);
+});
+
+test("a recovery while WSS is still connecting cancels even a confirmed handoff", async () => {
+  let release;
+  const h = handoff({connect: () => new Promise(resolve => { release = resolve; })});
+  const pending = h.tick(3000);
+  await new Promise(resolve => setImmediate(resolve));
+  for (let t = 3500; t <= 5000; t += 500) h.tick(t);
+  assert.equal(h.adopted.length, 0);
+  h.tick(5500, 16);
+  assert.equal(h.sessions[0].closed, true);
+  release();
+  await pending;
+  assert.equal(h.adopted.length, 0);
+});
+
+test("an immediate loss without a warm connection invokes the regular reconnect once", () => {
+  const h = handoff();
+  h.monitor.lost();
+  h.monitor.lost();
+  assert.deepEqual(h.adopted, [undefined]);
+});
+
+test("a dead WebTransport cannot strand the UI or retry a revoked ticket", async () => {
+  for (const action of ["hide", "denied", "leave"]) {
+    let reject, ended = 0;
+    const h = handoff({authorize: () => new Promise((_, fail) => { reject = fail; })});
+    const pending = h.tick(3000);
+    h.monitor.lost(() => ended++);
+    if (action === "hide") h.monitor.reset();
+    if (action === "leave") h.leave();
+    reject(new Error("revoked"));
+    await pending;
+    assert.equal(ended, action === "leave" ? 0 : 1);
+    assert.equal(h.adopted.length, 0);
+    assert.equal(h.sessions.length, 0);
+  }
 });
 
 test("prepare a backup only for a current ticket, and close it on cancellation or failure", async () => {

@@ -56,6 +56,27 @@ test("normal two-track confirmation and teardown", async t => {
   assert.equal(session.closed, false);
 });
 
+test("camera and microphone confirmations remain independent during handoff", async t => {
+  const {session, streams} = await fixture(t, ["delayed", "delayed", "delayed"]);
+  const accepted = [];
+  const requests = [["video-720p", 1n], ["video-360p", 0n], ["audio", 2n]].map(
+    async ([name, alias]) => {
+      const id = await session.publishConfirmedTrack(ns, name, alias);
+      accepted.push(name);
+      return id;
+    });
+  await turn();
+  assert.equal(streams.length, 3);
+  for (const i of [2, 0, 1]) {
+    streams[i].feed(ok());
+    await turn();
+  }
+  const ids = await Promise.all(requests);
+  assert.equal(new Set(ids).size, 3);
+  assert.deepEqual(accepted, ["audio", "video-720p", "video-360p"]);
+  assert.equal(session.publicationAcks.size, 0);
+});
+
 test("a prepared handoff can retire a live track while old media FINs are outstanding", async t => {
   const {session, streams} = await fixture(t, ["ok", "ok"]);
   const first = await session.publishConfirmedTrack(ns, "video", 1n);

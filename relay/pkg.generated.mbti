@@ -269,6 +269,7 @@ pub fn RelayEngine::on_subgroup_finished(Self, PeerId, UInt64, UInt64, Bool, sub
 pub fn RelayEngine::on_subgroup_header(Self, PeerId, @wire.SubgroupHeader, stream_id? : UInt64) -> Unit
 pub fn RelayEngine::on_upstream_publish_state_notify(Self, @wire.FullTrackName, Array[@wire.MessageParam], (DownstreamControl) -> Unit) -> Unit
 pub fn RelayEngine::on_upstream_stream_reset(Self, PeerId, UInt64, UInt64, UInt64, stream_id? : UInt64, code? : UInt64) -> Unit
+pub fn RelayEngine::peer_audio_drains(Self, PeerId) -> UInt64
 pub fn RelayEngine::peer_delivery_revision(Self, PeerId) -> UInt64
 pub fn RelayEngine::peer_stats(Self, PeerId) -> PacerStats?
 pub fn RelayEngine::peer_stream_info(Self, PeerId, UInt64) -> PeerStreamInfo

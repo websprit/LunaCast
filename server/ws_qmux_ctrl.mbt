@@ -12,7 +12,7 @@ priv struct ActiveWsPeer {
   peer_id : @relay.PeerId
   stream_grants : Array[StreamAuthGrant]
   mut max_bitrate_bps : Int64
-  mut est_bitrate_bps : Int64
+  delivery : WsDelivery
   mut tx_in_flight_bytes : Int64
   req_streams : Array[(UInt64, SubStreamKind)]
   pending_rendezvous : Array[PendingRendezvous]

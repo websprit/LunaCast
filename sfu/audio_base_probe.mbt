@@ -4,7 +4,9 @@
 priv struct AudioBaseProbe {
   group : String
   track : @wire.FullTrackName
-  mut ready_since : (UInt64, Bool)?
+  mut ready_since : (UInt64, BaseTrial)?
+  mut audio_drains : UInt64
+  mut audio_at : UInt64?
   mut sampled_at : UInt64
   mut base_rtt_ms : Int64
   mut delayed_since : UInt64?
@@ -19,6 +21,35 @@ priv enum AudioBaseDecision {
   UseBudget
   ProtectAudio
   ProbeBase(Int64)
+}
+
+///|
+#derive(Eq)
+priv enum BaseTrial {
+  FullWindow
+  SmallWindow
+  AudioClocked
+}
+
+///|
+/// Count completed audio streams, never bytes queued or a one-off ACK
+/// burst. An Opus sender normally supplies 3 completions in 60–120 ms.
+fn AudioBaseProbe::voice_moving(
+  self : AudioBaseProbe,
+  count : UInt64,
+  now_ms : UInt64,
+  reset : Bool,
+) -> Bool {
+  if reset || count < self.audio_drains {
+    self.audio_drains = count
+    self.audio_at = None
+    return false
+  }
+  if count - self.audio_drains >= 3UL {
+    self.audio_drains = count
+    self.audio_at = Some(now_ms)
+  }
+  self.audio_at is Some(t) && now_ms - t <= 300UL
 }
 
 ///|
@@ -66,22 +97,21 @@ fn AudioBaseProbe::matches(
 }
 
 ///|
-/// Audio alone may leave too little window for a 150 kbps temporal base.
-/// On a persistently long path allow the browser's 64 kbps encoder floor
-/// plus 25% headroom. End the smaller trial at 250 ms of extra delay
-/// or over 75% occupancy, before the general congestion thresholds.
-fn AudioBaseProbe::has_camera_room(
+/// Compare with the previous floor before aging it towards this sample.
+/// Smaller probes stop at 250 ms of extra delay or over 75% occupancy.
+fn AudioBaseProbe::long_path_clear(
   self : AudioBaseProbe,
   sample : TransportCongestion,
-  room_bps : Int64,
 ) -> Bool {
-  room_bps >= 150_000L ||
-  (
-    self.base_rtt_ms >= 600L &&
-    room_bps >= 80_000L &&
-    sample.rtt_ms - self.base_rtt_ms < 250L &&
-    sample.in_flight_bytes <= sample.cwnd_bytes * 3L / 4L
-  )
+  let floor = if self.base_rtt_ms == 0L {
+    sample.rtt_ms
+  } else {
+    self.base_rtt_ms
+  }
+  floor >= 600L &&
+  sample.rtt_ms >= 600L &&
+  sample.rtt_ms - floor < 250L &&
+  sample.in_flight_bytes <= sample.cwnd_bytes * 3L / 4L
 }
 
 ///|
@@ -96,6 +126,7 @@ fn PeerBandwidthAllocator::try_audio_base(
   need : Int64,
   layer : Int32,
   drains : UInt64,
+  audio_drains : UInt64,
   funded : Bool,
   now_ms : UInt64,
 ) -> AudioBaseDecision {
@@ -106,6 +137,8 @@ fn PeerBandwidthAllocator::try_audio_base(
         group: video.alt_group,
         track: video.layers[0].track,
         ready_since: None,
+        audio_drains,
+        audio_at: None,
         sampled_at: now_ms,
         base_rtt_ms: 0L,
         delayed_since: None,
@@ -124,9 +157,12 @@ fn PeerBandwidthAllocator::try_audio_base(
     probe.base_rtt_ms = 0L
     probe.delayed_since = None
   }
+  let long_clear = probe.long_path_clear(sample)
   let delayed = probe.queue_delay(sample, now_ms)
   probe.sampled_at = now_ms
-  if stale || delayed || drains < probe.drains || layer > 0 {
+  let reset = stale || delayed || drains < probe.drains || layer > 0
+  let voice_moving = probe.voice_moving(audio_drains, now_ms, reset)
+  if reset {
     probe.ready_since = None
     probe.until_ms = 0UL
     probe.drains = drains
@@ -142,29 +178,43 @@ fn PeerBandwidthAllocator::try_audio_base(
   let room = window - audio_bps
   let limited = room < need
   let qualifying = !running && layer < 0
-  let can_probe = if limited {
-    sample.rtt_ms >= 200L &&
-    sample.pacing_rate_bps > 0L &&
-    probe.has_camera_room(sample, room) &&
-    (
-      sample.jwt_rate_cap_bps <= 0L ||
-      sample.jwt_rate_cap_bps - audio_bps >= need
-    ) &&
-    (
-      !qualifying ||
-      (
-        sample.in_flight_bytes > 0L &&
-        sample.in_flight_bytes <= sample.cwnd_bytes / 4L
-      )
-    )
+  let normal = self.last_budget_bps >= audio_bps
+  let trial = if !limited && normal {
+    FullWindow
+  } else if normal &&
+    (room >= 150_000L || (long_clear && room >= 80_000L)) &&
+    (!qualifying || sample.in_flight_bytes <= sample.cwnd_bytes / 4L) {
+    SmallWindow
   } else {
-    !qualifying || sample.in_flight_bytes <= sample.cwnd_bytes / 2L
+    AudioClocked
+  }
+  // On an audio-only path BBR can measure below the voice reservation.
+  // Keep the entire reservation and try only the lowest temporal layer
+  // from the remaining BDP. Fresh voice ACKs must span the whole wait.
+  let can_probe = match trial {
+    FullWindow =>
+      !qualifying || sample.in_flight_bytes <= sample.cwnd_bytes / 2L
+    SmallWindow =>
+      sample.rtt_ms >= 200L &&
+      sample.pacing_rate_bps > 0L &&
+      (!qualifying || sample.in_flight_bytes > 0L)
+    AudioClocked =>
+      voice_moving &&
+      audio_bps == 64_000L &&
+      long_clear &&
+      sample.pacing_rate_bps >= 24_000L &&
+      room >= 24_000L &&
+      sample.in_flight_bytes > 0L &&
+      (!qualifying || sample.in_flight_bytes <= sample.cwnd_bytes / 2L)
   }
   guard sample.cwnd_bytes > 0L &&
     sample.rtt_ms > 0L &&
     sample.in_flight_bytes >= 0L &&
     !sample.congested() &&
-    self.last_budget_bps >= audio_bps &&
+    (
+      sample.jwt_rate_cap_bps <= 0L ||
+      sample.jwt_rate_cap_bps - audio_bps >= need
+    ) &&
     can_probe else {
     probe.ready_since = None
     probe.until_ms = 0UL
@@ -187,27 +237,35 @@ fn PeerBandwidthAllocator::try_audio_base(
     probe.ready_since = None
     return UseBudget
   }
-  let trial_bps = room.min(video.layers[0].bitrate_bps)
+  let trial_bps = if trial == AudioClocked {
+    room.min(64_000L).min(video.layers[0].bitrate_bps)
+  } else {
+    room.min(video.layers[0].bitrate_bps)
+  }
   if now_ms < probe.until_ms {
     return ProbeBase(trial_bps)
   }
   if layer >= 0 || now_ms < probe.retry_ms {
     return UseBudget
   }
-  guard probe.ready_since is Some((since, was_limited)) &&
-    was_limited == limited else {
-    probe.ready_since = Some((now_ms, limited))
+  guard probe.ready_since is Some((since, previous)) && previous == trial else {
+    probe.ready_since = Some((now_ms, trial))
     return UseBudget
   }
-  let wait = if limited {
-    (sample.rtt_ms.min(500L) * 2L).max(600L).reinterpret_as_uint64()
-  } else {
-    200UL
+  let wait = match trial {
+    AudioClocked => sample.rtt_ms.max(1500L).min(2500L).reinterpret_as_uint64()
+    SmallWindow =>
+      (sample.rtt_ms.min(500L) * 2L).max(600L).reinterpret_as_uint64()
+    FullWindow => 200UL
   }
   guard now_ms - since >= wait else { return UseBudget }
   // Budget for an upstream wakeup, a keyframe and delivery feedback.
   // Idle ticks or audio alone cannot extend this initial deadline.
-  let duration = (sample.rtt_ms.min(450L) * 4L + 200L).max(600L)
+  let duration = if trial == AudioClocked {
+    (sample.rtt_ms * 2L + 500L).min(4000L)
+  } else {
+    (sample.rtt_ms.min(450L) * 4L + 200L).max(600L)
+  }
   probe.ready_since = None
   probe.drains = drains
   probe.until_ms = now_ms + duration.reinterpret_as_uint64()

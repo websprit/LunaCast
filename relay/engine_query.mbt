@@ -439,6 +439,19 @@ pub fn RelayEngine::rebind_subscription_track(
 }
 
 ///|
+/// Completed audio streams on this peer. Partial credit and evictions
+/// do not count. Compare successive samples within the same connection.
+pub fn RelayEngine::peer_audio_drains(
+  self : RelayEngine,
+  peer : PeerId,
+) -> UInt64 {
+  match self.peers.get(peer.key) {
+    Some(sp) => sp.pacer.drained_audio_streams
+    None => 0UL
+  }
+}
+
+///|
 /// Completed video streams whose data drained via transport feedback.
 /// This is scoped to the current track binding and never carried on switch.
 pub fn RelayEngine::subscription_video_drains(

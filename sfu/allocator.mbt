@@ -215,6 +215,7 @@ fn video_demand_comes_before(
 /// With audio, a single camera can briefly probe a safe base layer even
 /// when the sparse audio delivery rate alone would keep video paused.
 /// `base_video_drains` counts completed streams on that base subscription.
+/// `audio_drains` counts completed audio streams on this connection.
 /// Without feedback a probe always ends at its original deadline.
 pub fn PeerBandwidthAllocator::allocate(
   self : PeerBandwidthAllocator,
@@ -224,6 +225,7 @@ pub fn PeerBandwidthAllocator::allocate(
   now_ms : UInt64,
   probe_idle_base~ : Bool = false,
   base_video_drains~ : UInt64 = 0UL,
+  audio_drains~ : UInt64 = 0UL,
 ) -> Array[LayerAllocation] {
   let budget = self.effective_budget_bps(congestion)
   self.last_budget_bps = budget
@@ -337,6 +339,7 @@ pub fn PeerBandwidthAllocator::allocate(
         need,
         st.current_layer,
         base_video_drains,
+        audio_drains,
         funded,
         now_ms,
       )
@@ -436,7 +439,8 @@ pub fn PeerBandwidthAllocator::allocate(
     if next_l >= 0 && next_l < v.layers.length() {
       let lay = v.layers[next_l]
       // Progressive single-track SVC shedding on lowest layer: clip TID first (pto >= 1), then spatial LID (pto >= 2).
-      let eff_tid = if next_l == 0 && congestion.pto_count > 0 {
+      let eff_tid = if next_l == 0 &&
+        (congestion.pto_count > 0 || (probe_bps > 0L && probe_bps < 80_000L)) {
         b'\x00'
       } else {
         lay.max_tid

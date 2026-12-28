@@ -429,7 +429,7 @@ async fn[S : @io.Reader + @io.Writer] tls_read_ws_message(
   rx : TlsBufferedRx[S],
   tls_conn : S,
   tx_lock : @async.Semaphore,
-  pong_q : @async.Queue[Unit],
+  on_pong : (Bytes) -> Unit,
 ) -> WsRxEvent {
   let msg_buf = Buffer(capacity=256)
   let mut msg_kind : Byte = b'\x00'
@@ -504,7 +504,7 @@ async fn[S : @io.Reader + @io.Writer] tls_read_ws_message(
         ignore(tls_write_serialized(tls_conn, tx_lock, pong[:]))
         continue
       } else if opcode == b'\x0A' {
-        ignore(pong_q.try_put(()) catch { _ => false })
+        on_pong(payload)
         continue
       } else {
         // Unknown control opcode (0xB..0xF) -> protocol error.
@@ -741,8 +741,15 @@ async fn handle_tls_ws_conn(
   }
   let tx_lock = @async.Semaphore(1)
   let pong_q : @async.Queue[Unit] = @async.Queue(kind=Blocking(1))
+  let mut pending_ping : Bytes? = None
+  let on_pong = fn(payload) {
+    if pending_ping is Some(expected) && payload == expected {
+      pending_ping = None
+      ignore(pong_q.try_put(()) catch { _ => false })
+    }
+  }
   let adapter : WsTransportAdapter = {
-    recv_ev: () => tls_read_ws_message(rx, tls_conn, tx_lock, pong_q),
+    recv_ev: () => tls_read_ws_message(rx, tls_conn, tx_lock, on_pong),
     send_binary: data => {
       let frame = encode_rfc6455_server_frame(b'\x02', data)
       tls_write_serialized(tls_conn, tx_lock, frame[:])
@@ -759,7 +766,9 @@ async fn handle_tls_ws_conn(
     },
     ping: () => {
       ignore(pong_q.try_get() catch { _ => None })
-      let frame = encode_rfc6455_server_frame(b'\x09', b"lunacast"[:])
+      let nonce = @driver.crypto_rand(12) catch { _ => return false }
+      pending_ping = Some(nonce)
+      let frame = encode_rfc6455_server_frame(b'\x09', nonce[:])
       if !tls_write_serialized(tls_conn, tx_lock, frame[:]) {
         return false
       }

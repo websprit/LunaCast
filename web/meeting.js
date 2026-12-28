@@ -7,7 +7,7 @@
 
 import { LunaCastSession, hexToCertBytes } from "./lunacast_client.js";
 import { createMeetingCleanup } from "./meeting_lifecycle.js";
-import { AutoTransportHealth, prepareWebSocket } from "./meeting_transport.js";
+import { createAutoHandoff } from "./meeting_transport.js";
 import { cleanMeetingUrl, meetingConfig, meetingRequest, checkTicket,
   validateTicketTargets, renewalDelay } from "./meeting_security.js";
 import { AudioFrameOrder } from "./audio_reorder.js";
@@ -374,22 +374,25 @@ async function resolveEncoderCodec(requestedChoice, width, height, bitrate, fram
   return H264_CODEC;
 }
 
-async function mintMeetingTicket(config, member, maxBitrateBps) {
+async function mintMeetingTicket(config, member, maxBitrateBps, cancel) {
   let identityToken;
   if (config.development) {
     try { identityToken = sessionStorage.getItem("lunacast_identity_token"); } catch {}
   }
   const payload = meetingRequest(config, member, maxBitrateBps, identityToken);
+  const timeout = fetchTimeoutSignal(8000);
+  const signal = cancel && timeout && typeof AbortSignal.any === "function"
+    ? AbortSignal.any([cancel, timeout]) : timeout ?? cancel;
   const resp = await fetch(config.adminUrl + "/api/token", {
     method: "POST", mode: "same-origin", credentials: "omit", redirect: "error", cache: "no-store",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload), signal: fetchTimeoutSignal(8000),
+    body: JSON.stringify(payload), signal,
   });
   const body = await resp.json().catch(() => ({}));
   if (!resp.ok || !body.token) {
     throw new Error(body.error || `Token endpoint returned HTTP ${resp.status}`);
   }
-  if (config.development && body.identityToken) {
+  if (!cancel?.aborted && config.development && body.identityToken) {
     try { sessionStorage.setItem("lunacast_identity_token", body.identityToken); } catch {}
   }
   return body;
@@ -1568,7 +1571,7 @@ function createLinearResamplerTo48k(channels) {
 }
 
 async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMode, codecChoice, {
-  cameraResolution = "720p", cameraPacing = false,
+  cameraResolution = "720p", cameraPacing = false, resumeWs = false,
 } = {}) {
   if (!activePolicy?.canPublish || (activePolicy.requireE2ee && !activeE2eeCtx)) {
     throw new Error("Media publishing is not authorized.");
@@ -1604,6 +1607,13 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     return sid;
   };
 
+  const aTrack = localMediaStream.getAudioTracks()[0];
+  const encChannels = aTrack?.getSettings?.().channelCount === 2 ? 2 : 1;
+  const baseAudioName = encChannels === 2 ? "audio-stereo" : "audio";
+  const audioTrackName = activeE2eeCtx ? `${baseAudioName}-sframe` : baseAudioName;
+  const audioAlias = 2n;
+  let resumedAudio;
+
   // 1. Publish Camera Video (highest bitrate rendition first so initial catalog carries HD!)
   if (typeof VideoEncoder !== "undefined") {
     const top = profile.renditions[profile.renditions.length - 1];
@@ -1625,11 +1635,24 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
     updateCameraBadge();
 
     const camTsNorm = createCaptureTimestampNormalizer();
-    const orderedRenditions = profile.renditions.toReversed();
-    for (const r of orderedRenditions) {
+    const orderedRenditions = profile.renditions.toReversed().map(r => {
       const baseTrName = isHevc ? `${r.name}-h265` : r.name;
       const trName = activeE2eeCtx ? `${baseTrName}-sframe` : baseTrName;
-      const sid = await publish(trName, r.alias, "video");
+      return {r, trName};
+    });
+    // On a WSS handoff queue HD, base and microphone in that order, then
+    // wait for their individual confirmations together. Each stream retains
+    // its own conflict retry, timeout and shutdown handling.
+    let confirmed;
+    if (resumeWs) {
+      const requests = orderedRenditions.map(({r, trName}) => publish(trName, r.alias, "video"));
+      if (typeof AudioEncoder !== "undefined") requests.push(publish(audioTrackName, audioAlias, "audio"));
+      confirmed = await Promise.all(requests);
+      if (sessionEpoch !== myEpoch || session !== activeSess) return;
+      resumedAudio = confirmed[orderedRenditions.length];
+    }
+    for (const [index, {r, trName}] of orderedRenditions.entries()) {
+      const sid = confirmed?.[index] ?? await publish(trName, r.alias, "video");
       if (sessionEpoch !== myEpoch || session !== activeSess) return;
       localPublishedStreams.push({ streamId: sid, alias: r.alias, name: trName, kind: "video" });
       const item = {
@@ -1889,14 +1912,7 @@ async function startLocalMediaPublish(myEpoch, activeSess, roomId, uid, videoMod
 
   // 2. Publish Microphone Audio (Opus @ 48 kHz + linear resampler for 44.1k/96k hardware mics)
   if (typeof AudioEncoder !== "undefined") {
-    const aTrack = localMediaStream.getAudioTracks()[0];
-    const aSettings = aTrack && aTrack.getSettings ? aTrack.getSettings() : {};
-    const encChannels = aSettings.channelCount === 2 ? 2 : 1;
-    const baseAudioName = encChannels === 2 ? "audio-stereo" : "audio";
-    const audioTrackName = activeE2eeCtx ? `${baseAudioName}-sframe` : baseAudioName;
-    const audioAlias = 2n;
-
-    const audioSid = await publish(audioTrackName, audioAlias, "audio");
+    const audioSid = resumedAudio ?? await publish(audioTrackName, audioAlias, "audio");
     if (sessionEpoch !== myEpoch || session !== activeSess) return;
     localPublishedStreams.push({ streamId: audioSid, alias: audioAlias, name: audioTrackName, kind: "audio" });
 
@@ -2472,83 +2488,42 @@ function monitoredCameras(sess) {
 }
 
 function watchAutoTransport({sess, epoch, wsUrl, authorize, adopt}) {
-  const health = new AutoTransportHealth();
   const badge = $("badgeTransport");
   const normal = badge.textContent;
-  let stopped = false;
-  let switching = false;
-  let candidate = null;
-  let revision = 0;
-  let retryAt = 0;
-  const current = () => !stopped && session === sess && sessionEpoch === epoch && !sess.closed;
-  const status = text => {
-    if (current() && badge.textContent !== text) {
-      badge.textContent = text;
-      badge.className = text === normal ? "pill ok" : "pill warn";
-    }
+  const labels = {
+    ok: normal, poor: "WebTransport · Video unstable",
+    checking: "WebTransport · Video unstable · Checking WebSocket…",
+    unavailable: "WebTransport · WebSocket unavailable",
+    switch: "Auto · Switching to WebSocket…",
   };
-  const reset = () => {
-    revision++;
-    health.reset();
-    candidate?.close({notify: false});
-    status(normal);
-  };
-  const stop = () => {
-    stopped = true;
-    clearInterval(timer);
-    document.removeEventListener("visibilitychange", reset);
-    reset();
-  };
-  const switchToWs = async (now, cameras) => {
-    switching = true;
-    const start = revision;
-    const {e2eeAuthFailures} = stats;
-    const eligible = () => current() && start === revision && monitoredCameras(sess) === cameras &&
-      stats.e2eeAuthFailures === e2eeAuthFailures &&
-      !health.recoveredDuringSetup(performance.now(), stats);
-    status("WebTransport · Checking WebSocket…");
-    try {
-      const ready = await prepareWebSocket({
-        current: eligible, authorize, wsUrl,
-        create: token => {
-          candidate = new LunaCastSession({
-            wasmUrl: "./lunacast_wasm.wasm", authJwt: token, liveMedia: true, targetBufferMs: 60,
-            onEvent: ev => { if (ev.type === "Goaway") reset(); },
-          });
-          return candidate;
-        },
-      });
-      if (!ready || !eligible() || ready.session.closed) return;
-      candidate = null;
-      status("Auto · Switching to WebSocket…");
-      stop();
-      adopt({...ready, requestedAt: now});
-    } catch {
-      if (eligible()) {
-        retryAt = performance.now() + 60_000;
-        log("Auto could not prepare WebSocket. Staying on WebTransport.");
-        status("WebTransport · WebSocket unavailable");
+  const current = () => session === sess && sessionEpoch === epoch;
+  const monitor = createAutoHandoff({
+    current, cameras: () => monitoredCameras(sess), stats, wsUrl, authorize,
+    create: (token, draining) => new LunaCastSession({
+      wasmUrl: "./lunacast_wasm.wasm", authJwt: token, liveMedia: true, targetBufferMs: 60,
+      onEvent: ev => { if (ev.type === "Goaway") draining(); },
+    }),
+    status: state => {
+      if (!current()) return;
+      if (state === "unavailable") log("Auto could not prepare WebSocket. Staying on WebTransport.");
+      if (badge.textContent !== labels[state]) {
+        badge.textContent = labels[state];
+        badge.className = state === "ok" ? "pill ok" : "pill warn";
       }
-    } finally {
-      candidate?.close({notify: false});
-      candidate = null;
-      switching = false;
-      health.reset();
-      if (!retryAt) status(normal);
-    }
-  };
-  const timer = setInterval(() => {
-    if (!current() || switching) return;
-    const now = performance.now();
-    if (now < retryAt) return;
-    retryAt = 0;
-    const cameras = monitoredCameras(sess);
-    const state = health.observe(now, cameras, stats, sess.hasMediaWriteBacklog);
-    if (state === "switch") void switchToWs(now, cameras);
-    else status(state === "poor" ? "WebTransport · Video unstable" : normal);
-  }, 1000);
-  document.addEventListener("visibilitychange", reset);
-  return stop;
+    },
+    adopt: ready => {
+      stop();
+      adopt(ready);
+    },
+  });
+  const timer = setInterval(() => monitor.tick(sess.hasMediaWriteBacklog), 500);
+  document.addEventListener("visibilitychange", monitor.reset);
+  function stop() {
+    clearInterval(timer);
+    document.removeEventListener("visibilitychange", monitor.reset);
+    monitor.stop();
+  }
+  return {stop, lost: monitor.lost};
 }
 
 async function cleanupCurrentSessionResources(handoffFrom) {
@@ -2746,18 +2721,21 @@ async function joinMeeting(overrides = {}, resume = null) {
     Object.assign(newSess, {
       onClose: (reason, {transportFailed} = {}) => {
         if (sessionEpoch === myEpoch && session === newSess) {
+          const disconnected = () => {
+            const expectedAfterLeave = sessionEpoch + 1;
+            leaveMeeting({ preserveError: true }).then(() => {
+              if (sessionEpoch === expectedAfterLeave && session === null) {
+                showLobbyError(`Disconnected from meeting (${reason || "session closed"}).`);
+              }
+            });
+          };
           if (transportFailed && !draining && reconnect && !document.hidden &&
               !screenActive && !screenBusy && !screenStartTask) {
-            log("Auto lost WebTransport. Requesting a new ticket for WebSocket.");
-            reconnect();
+            log("Auto lost WebTransport. Reconnecting over WebSocket.");
+            reconnect(disconnected);
             return;
           }
-          const expectedAfterLeave = sessionEpoch + 1;
-          leaveMeeting({ preserveError: true }).then(() => {
-            if (sessionEpoch === expectedAfterLeave && session === null) {
-              showLobbyError(`Disconnected from meeting (${reason || "session closed"}).`);
-            }
-          });
+          disconnected();
         }
       },
       onEvent: (ev) => {
@@ -3209,7 +3187,8 @@ async function joinMeeting(overrides = {}, resume = null) {
     if (policy.canPublish) {
       $("badgeTransport").textContent = "Connecting camera and microphone…";
       $("badgeTransport").className = "pill";
-      await startLocalMediaPublish(myEpoch, newSess, room, uid, videoMode, codecChoice, cameraOptions);
+      await startLocalMediaPublish(myEpoch, newSess, room, uid, videoMode, codecChoice,
+        {...cameraOptions, resumeWs: Boolean(resume?.auto && info.transport === "ws")});
       if (sessionEpoch !== myEpoch || session !== newSess) return;
       if (!camEnabled) void syncCameraOff();
       $("badgeTransport").textContent = badgeText;
@@ -3241,16 +3220,17 @@ async function joinMeeting(overrides = {}, resume = null) {
         {policy, mic: micEnabled, cam: camEnabled, auto, context: activeE2eeCtx, prepared});
     };
     if (mode === "auto" && info.transport === "webtransport" && wsUrl && !draining) {
-      reconnect = () => resumeOn("ws");
-      stopAutoMonitor = watchAutoTransport({
+      const monitor = watchAutoTransport({
         sess: newSess, epoch: myEpoch, wsUrl,
-        authorize: async () => {
-          const next = await mintMeetingTicket(cfg, member, maxBitrateBps);
+        authorize: async signal => {
+          const next = await mintMeetingTicket(cfg, member, maxBitrateBps, signal);
           await checkTicket(cfg, next, member, e2eeKey, policy);
           return next;
         },
         adopt: ready => resumeOn("ws", ready),
       });
+      reconnect = monitor.lost;
+      stopAutoMonitor = monitor.stop;
     }
     if (!cfg.development) {
       $("accessCodeInput").value = "";
