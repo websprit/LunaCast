@@ -9,11 +9,24 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a [MoonBit](https://www.moonbitlang.com/) relay and selective forwarding unit (SFU) for Media over QUIC. Its Sans-I/O core runs on Native and Wasm-GC. The server routes named audio, video and data tracks for conferencing, live streaming and real-time applications.
 
-> **LunaCast source `v0.2.10`** · [Live playground](https://websprit.github.io/LunaCast/) · [MoonBit example](#relay-example) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast source `v0.2.10`** · [Live playground](https://websprit.github.io/LunaCast/) · [Live meeting](#live-meeting) · [MoonBit example](#relay-example) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
 >
-> In a browser with WebCodecs, watch **Video TX / RX** in the playground. Turn on **Simulate Relay Congestion**. The relay forwards only video keyframes, so RX rises more slowly. Turn it off to resume normal playback. Both MoonBit Wasm-GC clients run locally with synthetic video. The example below uses a real QUIC connection.
+> **No invitation needed.** In a browser with WebCodecs, watch **Video TX / RX** in the playground. Turn on **Simulate Relay Congestion**. The relay forwards only video keyframes, so RX rises more slowly. Turn it off to resume normal playback. Both MoonBit Wasm-GC clients run locally with synthetic video.
 
 ---
+
+<a id="live-meeting"></a>
+
+## Live meeting across two OCI servers
+
+**Invitation required** · [A · AMD64](https://138.2.113.196/meeting.html) · [B · ARM64](https://138.2.117.197/meeting/)
+
+1. Ask the organizer to invite two presenters to the same room before either joins. Each needs a unique UID and personal code. Share the room’s media key separately over an authenticated channel. Keep both secrets out of URLs.
+2. On two devices, open A and B in Chrome. Enter the same room ID and media key, then your own UID and code. Leave transport on **Auto** and allow microphone and camera access. Both presenters should see and hear each other.
+
+![Two browsers connect to separate OCI SFUs. The nodes exchange track catalogs and pull media on demand over WireGuard. AMD64 issues tickets for both sites.](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.svg)
+
+Each browser connects to its own SFU over WebTransport, with WSS as a fallback. The SFUs share visible tracks via Gossip and pull subscribed media over QUIC with mutual TLS. During a two-way call, operators can confirm that `lunacast_cascade_active_pulls` is positive on **both** nodes. See [managing invitations](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.md) and [two-SFU setup](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md#two-sfus-in-one-meeting).
 
 ## Send a track over loopback
 

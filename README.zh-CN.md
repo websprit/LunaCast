@@ -9,11 +9,24 @@
 
 **LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **LunaCast 源码 `v0.2.10`** · [在线体验](https://websprit.github.io/LunaCast/) · [MoonBit 库示例](#relay-example) · [最新发布及下载](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast 源码 `v0.2.10`** · [在线体验](https://websprit.github.io/LunaCast/) · [实机级联会议](#live-meeting) · [MoonBit 库示例](#relay-example) · [最新发布及下载](https://github.com/websprit/LunaCast/releases/latest)
 >
-> 用支持 WebCodecs 的浏览器打开在线体验页，观察“视频 发送 / 接收”计数。勾选“模拟中继拥塞”，中继只转发视频关键帧，接收计数会增长得更慢。取消勾选即可恢复流畅播放。两个 MoonBit Wasm-GC 客户端在浏览器内收发合成画面，下方本机示例则通过真实的 QUIC 连接转发数据。
+> **在线体验无需邀请。** 用支持 WebCodecs 的浏览器打开体验页，观察“视频 发送 / 接收”计数。勾选“模拟中继拥塞”，中继只转发视频关键帧，接收计数会增长得更慢。取消勾选即可恢复流畅播放。两个 MoonBit Wasm-GC 客户端都在浏览器内收发合成画面。
 
 ---
+
+<a id="live-meeting"></a>
+
+## 实机示例 · OCI 双节点级联会议
+
+**入会需邀请** · [入口 A · AMD64](https://138.2.113.196/meeting.html) · [入口 B · ARM64](https://138.2.117.197/meeting/)
+
+1. 入会前，请组织者在同一房间邀请两名发言者，为每人分配独立的 UID 和个人邀请码。房间共用的媒体密钥通过另一个经过身份验证的渠道分发。邀请码和密钥都不要放进链接。
+2. 两人用不同设备在 Chrome 中分别打开入口 A 和 B，输入相同的房间号和媒体密钥，再填写各自的 UID 和邀请码。传输方式保留 **Auto**，允许使用麦克风和摄像头。入会后双方应能看到并听到对方。
+
+![两名发言者分别连接两台 OCI SFU。节点通过 WireGuard 同步轨道目录并按需拉取媒体，两个入口都由 AMD64 节点签票。](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.zh-CN.svg)
+
+浏览器优先通过 WebTransport 连接各自的 SFU，连接失败时回退到 WSS。两台 SFU 通过 Gossip 同步可见轨道目录，按订阅需求通过双向 TLS 认证的 QUIC 连接拉取媒体。双向通话时，运维人员可确认**两台节点**的 `lunacast_cascade_active_pulls` 均大于零。详见[邀请管理](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.zh-CN.md)和[双节点配置](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md#两台-sfu-接入同一场会议)。
 
 ## 在本机发布和接收一条轨道
 

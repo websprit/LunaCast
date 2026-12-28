@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1104" height="418" viewBox="0 0 1104 418" role="img" aria-labelledby="title desc" xml:lang="en">
+  <title id="title">One room on two OCI SFUs</title>
+  <desc id="desc">Presenters join through separate HTTPS sites. SFUs exchange track catalogs and pull subscribed media over WireGuard. The ARM64 site sends ticket requests to the AMD64 issuer.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif; text-anchor: middle; }
+    .h { font-size: 24px; font-weight: 700; }
+    .label { font-size: 21px; font-weight: 600; }
+    .path { font: 19px ui-monospace, Menlo, Consolas, monospace; fill: #42546d; }
+    .sub { font-size: 19px; font-weight: 500; fill: #435872; }
+  </style>
+  <rect width="1104" height="418" rx="20" fill="#f5f8fc"/>
+  <g fill="#152f4a">
+  <g transform="translate(24 0)">
+    <rect x="1" y="23" width="314" height="86" rx="16" fill="#fff" stroke="#cfdae8" stroke-width="2"/>
+    <g transform="translate(22 41)" fill="none" stroke="#225aaf" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">
+      <rect width="54" height="41" rx="5" fill="#eaf2ff"/>
+      <circle cx="27" cy="15" r="6"/>
+      <path d="M15 32c0-12 24-12 24 0M27 41v8M15 49h24"/>
+    </g>
+    <text x="198" y="59" class="h">Presenter A</text>
+    <text x="198" y="88" class="path">/meeting.html</text>
+    <path d="M58 117v65" stroke="#225aaf" stroke-width="3"/>
+    <path d="M50 126l8-14 8 14zM50 172l8 14 8-14z" fill="#225aaf"/>
+    <text x="189" y="145" class="label" fill="#225aaf">WebTransport</text>
+    <text x="189" y="170" class="sub">WSS fallback</text>
+    <rect x="1" y="190" width="314" height="204" rx="16" fill="#fff" stroke="#225aaf" stroke-width="2"/>
+    <path d="M2 206q0-15 15-15h282q15 0 15 15v38H2Z" fill="#225aaf"/>
+    <text x="158" y="226" class="h" fill="#fff">OCI · AMD64</text>
+    <g transform="translate(30 265)" stroke="#225aaf" stroke-width="2.3" fill="#eaf2ff">
+      <rect width="40" height="15" rx="4"/><rect y="21" width="40" height="15" rx="4"/>
+      <path d="M7 7.5h6m-6 21h6M26 7.5h6m-6 21h6" stroke-linecap="round"/>
+    </g>
+    <text x="190" y="291" class="h">LunaCast SFU</text>
+    <path d="M2 322h312v56q0 15-15 15H17Q2 393 2 378Z" fill="#eaf2ff"/>
+    <text x="158" y="365" class="label" fill="#225aaf">Issuer + invite database</text>
+  </g>
+  <g transform="translate(764 0)">
+    <rect x="1" y="23" width="314" height="86" rx="16" fill="#fff" stroke="#cfdae8" stroke-width="2"/>
+    <g transform="translate(22 41)" fill="none" stroke="#097369" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">
+      <rect width="54" height="41" rx="5" fill="#e7f8f3"/>
+      <circle cx="27" cy="15" r="6"/>
+      <path d="M15 32c0-12 24-12 24 0M27 41v8M15 49h24"/>
+    </g>
+    <text x="198" y="59" class="h">Presenter B</text>
+    <text x="198" y="88" class="path">/meeting/</text>
+    <path d="M58 117v65" stroke="#097369" stroke-width="3"/>
+    <path d="M50 126l8-14 8 14zM50 172l8 14 8-14z" fill="#097369"/>
+    <text x="189" y="145" class="label" fill="#097369">WebTransport</text>
+    <text x="189" y="170" class="sub">WSS fallback</text>
+    <rect x="1" y="190" width="314" height="204" rx="16" fill="#fff" stroke="#097369" stroke-width="2"/>
+    <path d="M2 206q0-15 15-15h282q15 0 15 15v38H2Z" fill="#097369"/>
+    <text x="158" y="226" class="h" fill="#fff">OCI · ARM64</text>
+    <g transform="translate(30 265)" stroke="#097369" stroke-width="2.3" fill="#e7f8f3">
+      <rect width="40" height="15" rx="4"/><rect y="21" width="40" height="15" rx="4"/>
+      <path d="M7 7.5h6m-6 21h6M26 7.5h6m-6 21h6" stroke-linecap="round"/>
+    </g>
+    <text x="190" y="291" class="h">LunaCast SFU</text>
+    <path d="M2 322h312v56q0 15-15 15H17Q2 393 2 378Z" fill="#e7f8f3"/>
+    <text x="158" y="365" class="label" fill="#097369">Ticket proxy</text>
+  </g>
+    <text x="552" y="57" class="h">One shared room</text>
+    <text x="552" y="88" class="sub">Two HTTPS entrances on port 443</text>
+    <rect x="368" y="129" width="368" height="265" rx="16" fill="#e9eff8" stroke="#c5d2e4" stroke-width="1.5"/>
+    <g transform="translate(461 146)" stroke="#284568" stroke-width="2.6" fill="none">
+      <rect x="1" y="10" width="21" height="16" rx="3"/>
+      <path d="M5 10V7a6.5 6.5 0 0 1 13 0v3M11.5 16v5"/>
+    </g>
+    <text x="570" y="168" class="label">WireGuard link</text>
+    <text x="552" y="217" class="label" fill="#174b98">On-demand media · QUIC + mTLS</text>
+    <path d="M356 235h392" stroke="#225aaf" stroke-width="4"/>
+    <path d="M362 226l-17 9 17 9zM742 226l17 9-17 9z" fill="#225aaf"/>
+    <text x="552" y="280" class="label" fill="#06655c">Track catalog · Gossip</text>
+    <path d="M356 298h392" stroke="#097369" stroke-width="3" stroke-dasharray="10 6"/>
+    <path d="M362 290l-17 8 17 8zM742 290l17 8-17 8z" fill="#097369"/>
+    <text x="552" y="343" class="sub">Ticket requests</text>
+    <path d="M356 361h402" stroke="#53677e" stroke-width="2.5"/>
+    <path d="M362 353l-17 8 17 8z" fill="#53677e"/>
+  </g>
+</svg>
