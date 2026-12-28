@@ -30,6 +30,9 @@ let gossip_op_revoke_upsert : Byte = b'\x06'
 let gossip_op_mute_upsert : Byte = b'\x07'
 
 ///|
+let gossip_op_room_snapshot : Byte = b'\x08'
+
+///|
 let gossip_max_body_bytes : Int32 = 6000
 
 ///|
@@ -90,6 +93,7 @@ fn accept_gossip_seq(prev : SeqWindow?, seq : UInt64) -> SeqWindow? {
 ///|
 struct StaticGossipDirectory {
   sock : @socket.UdpServer
+  room_inbox : Array[GossipRoomSnapshot]?
   peers : Array[@socket.Addr]
   secret : Bytes
   store : ClusterStateStore
@@ -112,6 +116,7 @@ pub async fn StaticGossipDirectory::bind(
   bind_addr~ : String,
   seed_peers~ : Array[String],
   secret~ : Bytes,
+  room_catalog~ : Bool = false,
 ) -> StaticGossipDirectory {
   if secret.length() < 16 {
     raise InvalidConfig("StaticGossipDirectory secret must be >= 16 bytes")
@@ -136,6 +141,11 @@ pub async fn StaticGossipDirectory::bind(
   let epoch_ms = (@async.now() & 0xFFFF_FFFF_FFFFL).reinterpret_as_uint64()
   {
     sock,
+    room_inbox: if room_catalog {
+      Some([])
+    } else {
+      None
+    },
     peers,
     secret: derived_secret,
     store: ClusterStateStore::new(local_node~),
@@ -600,6 +610,22 @@ async fn StaticGossipDirectory::handle_gossip_datagram(
         )
       }
     }
+    b'\x08' =>
+      if self.room_inbox is Some(inbox) &&
+        inbox.length() < 256 &&
+        body.length() > 8 &&
+        (Some(read_u64_be(body, 0)) catch { _ => None }) is Some(epoch) &&
+        epoch != 0UL &&
+        self.store.get_node(sender_node, now_ms) is Some(node) &&
+        node.node_epoch == epoch {
+        // rx_scratch is reused on the next recvfrom.
+        inbox.push({
+          node_id: sender_node,
+          node_epoch: epoch,
+          seq,
+          payload: body[8:].to_owned(),
+        })
+      }
     _ => ()
   }
 }

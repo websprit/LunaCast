@@ -107,6 +107,7 @@ struct LunaCastConfig {
   allow_private_webhooks : Bool
   allow_insecure_transport : Bool
   auto_room_catalog : Bool
+  gossip_room_catalog : Bool
   cid_subkey : Bytes
   public_cert_subseed : Bytes
   mesh_cert_subseed : Bytes
@@ -305,6 +306,20 @@ fn validate_ws_tls(
 pub fn LunaCastConfig::validate_runtime_security(
   self : LunaCastConfig,
 ) -> Result[Unit, String] {
+  if self.gossip_room_catalog &&
+    (
+      self.cluster_kind != GossipDir ||
+      self.role != Standalone ||
+      self.server_mode != Sfu ||
+      !self.auto_room_catalog ||
+      self.workers != 1 ||
+      self.mesh_listen_udp.is_empty() ||
+      self.cluster_endpoints.is_empty()
+    ) {
+    return Err(
+      "--gossip-room-catalog requires a single-worker standalone SFU with --auto-room-catalog, --cluster=gossip, --cluster-endpoints and --mesh-listen",
+    )
+  }
   if validate_ws_tls(
       self.ws_listen_tcp,
       self.tls_cert_file,
@@ -529,6 +544,7 @@ pub fn LunaCastConfig::default() -> LunaCastConfig raise {
     allow_private_webhooks: false,
     allow_insecure_transport: false,
     auto_room_catalog: false,
+    gossip_room_catalog: false,
     cid_subkey: b"",
     public_cert_subseed: b"",
     mesh_cert_subseed: b"",
@@ -609,6 +625,7 @@ pub fn LunaCastConfig::with_overrides(
   allow_private_webhooks? : Bool,
   allow_insecure_transport? : Bool,
   auto_room_catalog? : Bool,
+  gossip_room_catalog? : Bool,
   cascade_link_cost? : UInt32,
   cascade_reannounce? : Bool,
   cascade_reannounce_holddown_ms? : Int32,
@@ -805,6 +822,7 @@ pub fn LunaCastConfig::with_overrides(
       self.allow_insecure_transport,
     ),
     auto_room_catalog: auto_room_catalog.unwrap_or(self.auto_room_catalog),
+    gossip_room_catalog: gossip_room_catalog.unwrap_or(self.gossip_room_catalog),
     cid_subkey: self.cid_subkey,
     public_cert_subseed: self.public_cert_subseed,
     mesh_cert_subseed: self.mesh_cert_subseed,

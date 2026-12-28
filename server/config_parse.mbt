@@ -217,6 +217,7 @@ pub fn parse_cli_args(
   let mut allow_private_webhooks = base.allow_private_webhooks
   let mut allow_insecure_transport = base.allow_insecure_transport
   let mut auto_room_catalog = base.auto_room_catalog
+  let mut gossip_room_catalog = base.gossip_room_catalog
   let mut mesh_advertise = base.mesh_advertise
   let mut tls_cert_file = base.tls_cert_file
   let mut tls_key_file = base.tls_key_file
@@ -709,6 +710,14 @@ pub fn parse_cli_args(
         require_origin_explicit = true
       }
       "auto-room-catalog" => auto_room_catalog = val == "true" || val == "1"
+      "gossip-room-catalog" =>
+        if val == "true" || val == "1" {
+          gossip_room_catalog = true
+        } else if val == "false" || val == "0" {
+          gossip_room_catalog = false
+        } else {
+          return Err("--gossip-room-catalog expects true or false")
+        }
       "allow-unauthenticated" =>
         allow_unauthenticated = val == "true" || val == "1"
       "allow-insecure-transport" =>
@@ -904,6 +913,7 @@ pub fn parse_cli_args(
     allow_private_webhooks,
     allow_insecure_transport,
     auto_room_catalog,
+    gossip_room_catalog,
     cid_subkey: base.cid_subkey,
     public_cert_subseed: base.public_cert_subseed,
     mesh_cert_subseed: base.mesh_cert_subseed,

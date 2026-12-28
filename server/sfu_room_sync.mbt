@@ -139,7 +139,8 @@ fn WorkerRuntime::has_room_source(
   self : WorkerRuntime,
   track : RoomTrackKey,
 ) -> Bool {
-  if self.local_room_tracks.contains(track) {
+  if self.local_room_tracks.contains(track) ||
+    self.gossip_rooms.visible.contains(track) {
     return true
   }
   for i in 0..<self.cfg.workers {

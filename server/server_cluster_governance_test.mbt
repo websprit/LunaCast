@@ -211,10 +211,14 @@ async test "Cross-node L3 mute & kick on Node 1 enforces data-plane mute and dis
     }
     assert_eq(bob_cli.pub_ok_count(), 1)
 
-    // Wait for Node 1 to learn Bob's route from etcd, then Alice subscribes on Node 1 over L3 Mesh.
-    @async.sleep(300)
+    // Publishing and the next directory scan can straddle a scheduler tick.
+    // Keep Alice's authenticated request pending until the route arrives.
     assert_true(
-      alice_cli.subscribe_track_with_params(bob_mic, [alice_reg]) is Some(_),
+      alice_cli.subscribe_track_with_params(bob_mic, [
+        alice_reg,
+        { ptype: @wire.param_rendezvous_timeout, value: VarInt(2000UL), },
+      ])
+      is Some(_),
     )
     let sub_deadline = @async.now() + 3000L
     while alice_cli.sub_ok_count() == 0 && @async.now() < sub_deadline {

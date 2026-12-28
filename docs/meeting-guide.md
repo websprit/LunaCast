@@ -158,6 +158,26 @@ Follow the [systemd installation, secure invitations and recovery runbook](../de
 - Keep webhooks and agents off unless required. Use HTTPS and a separate high-entropy signing key of at least 32 bytes. Validate signatures and deduplicate deliveries. Use the durable membership and revocation stores for access decisions.
 - A recorder, AI agent or RTMP source requires separate authorization, explicit key distribution and a retention decision. A ratchet derived from an old secret cannot exclude its former holders.
 
+### Two SFUs in one meeting
+
+For a small private cluster, enable `--gossip-room-catalog=true` on both nodes. Each SFU builds a local MSF catalog from its publishers and visible tracks announced by the other node. Media crosses the mTLS QUIC link on demand. A publisher leaving one node leaves the other node's tracks intact.
+
+Keep each node's authentication, origin, revocation file and admission limits. Replace its standalone directory settings with the flags below. These example addresses belong to an encrypted private network. On the second node use ID `2`, swap the addresses and trust the first node's mesh CA.
+
+```sh
+--role=standalone --workers=1 --server-mode=sfu --node-id=1 \
+--auto-room-catalog=true --gossip-room-catalog=true --cluster=gossip \
+--gossip-listen=10.20.0.1:7946 --cluster-endpoints=10.20.0.2:7946 \
+--mesh-listen=10.20.0.1:4434 --mesh-advertise=10.20.0.1:4434 \
+--trusted-cert-files=/etc/lunacast/peer-mesh-ca.der
+```
+
+Use the same cluster secret and separate node certificate seeds. Allow UDP 7946 and 4434 only between the two peers. Gossip authenticates metadata without encrypting it. Use one invitation database and sign tickets for each portal's own HTTPS origin and audience. Keep the signing key on the issuer. Admin HTTP stays on loopback.
+
+This option defaults to off and requires one worker per node. Each publisher snapshot carries at most 64 visible track names and must fit in 5,992 bytes. Snapshots refresh every second and expire after five seconds without a refresh. Hidden publishers, recorders and administrative key-control tracks are excluded. Use a separate recording notification policy if recording is needed.
+
+Test with a disposable encrypted room and a presenter on each portal. Confirm audio and video in both directions, positive `lunacast_cascade_active_pulls` on both nodes, removal of a departing publisher and disconnection on both nodes after closing the room. One successful local kick does not confirm remote removal.
+
 ### Local regression suite
 
 ```sh

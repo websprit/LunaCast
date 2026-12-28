@@ -236,6 +236,7 @@ struct WorkerRuntime {
   sibling_ns_owners : Map[Bytes, (@wire.TrackNamespace, Array[Byte])]
   // Track the publication instance separately from a user's token generation.
   local_room_tracks : Map[RoomTrackKey, (@relay.PeerId, Int64)]
+  gossip_rooms : GossipRooms
   mut publication_seq : Int64
   mut room_sync_origin : String
   retired_room_tracks : Map[(Byte, RoomTrackKey), Int64]
@@ -390,6 +391,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     namespace_cursor: 0,
     sibling_ns_owners: Map([]),
     local_room_tracks: Map([]),
+    gossip_rooms: GossipRooms::new(),
     publication_seq: @async.now() * 1000L,
     sibling_room_tracks: Map([]),
     room_sync_origin: "",

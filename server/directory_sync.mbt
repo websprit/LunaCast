@@ -66,6 +66,7 @@ async fn build_directory(
         bind_addr~,
         seed_peers=cfg.cluster_endpoints,
         secret=cfg.cluster_secret,
+        room_catalog=cfg.gossip_room_catalog,
       )
       ((g : &@cluster.ClusterDirectory), Some(g))
     }
@@ -382,6 +383,10 @@ async fn WorkerRuntime::run_directory_sync_loop(
         _ => sync_ok = false
       }
       self.set_directory_ready(sync_ok)
+      if self.cfg.gossip_room_catalog && gossip_opt is Some(g) {
+        self.merge_gossip_rooms(ctx, g, sync_now_us)
+        self.send_gossip_rooms(g, now_ms)
+      }
       if sync_ok {
         self.reconcile_namespace_watches(ctx, ctx.clock.now_us())
       }

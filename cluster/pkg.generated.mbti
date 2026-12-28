@@ -134,6 +134,13 @@ type EtcdDirectory
 pub fn EtcdDirectory::new(local_node~ : UInt16, endpoints~ : Array[String], prefix? : String, bearer_token? : String, auth_secret? : Bytes) -> Self raise ClusterError
 pub impl ClusterDirectory for EtcdDirectory
 
+pub struct GossipRoomSnapshot {
+  node_id : UInt16
+  node_epoch : UInt64
+  seq : UInt64
+  payload : Bytes
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) struct NodeRecord {
   node_id : UInt16
@@ -179,11 +186,13 @@ pub impl ClusterDirectory for StandaloneDirectory
 type StaticGossipDirectory
 pub fn StaticGossipDirectory::add_peer(Self, @socket.Addr) -> Unit
 pub fn StaticGossipDirectory::auth_failures(Self) -> UInt64
-pub async fn StaticGossipDirectory::bind(local_node~ : UInt16, bind_addr~ : String, seed_peers~ : Array[String], secret~ : Bytes) -> Self
+pub async fn StaticGossipDirectory::bind(local_node~ : UInt16, bind_addr~ : String, seed_peers~ : Array[String], secret~ : Bytes, room_catalog? : Bool) -> Self
+pub async fn StaticGossipDirectory::broadcast_room_snapshot(Self, UInt64, Bytes) -> Unit
 pub fn StaticGossipDirectory::close(Self) -> Unit
 pub fn StaticGossipDirectory::local_addr(Self) -> @socket.Addr
 pub fn StaticGossipDirectory::replay_drops(Self) -> UInt64
 pub async fn StaticGossipDirectory::request_anti_entropy(Self) -> Unit
+pub fn StaticGossipDirectory::take_room_snapshots(Self) -> Array[GossipRoomSnapshot]
 pub impl ClusterDirectory for StaticGossipDirectory
 
 #derive(Eq, @debug.Debug)

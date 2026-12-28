@@ -505,9 +505,11 @@ fn WorkerRuntime::on_sfu_track_published(
           .contains(track) {
           self.publication_seq += 1L
           let publication = self.publication_seq
-          self.local_room_tracks[{ room: room_id, uid, name: tname, }] = (
-            peer_id, publication,
-          )
+          let key : RoomTrackKey = { room: room_id, uid, name: tname, }
+          self.local_room_tracks[key] = (peer_id, publication)
+          if self.cfg.gossip_room_catalog {
+            self.gossip_rooms.record_publication(key, caps, gen)
+          }
           if self.cfg.workers > 1 {
             self.enqueue_room_sync_json(
               room_publish_sync(room_id, uid, tname, caps, gen, publication~),
@@ -599,6 +601,9 @@ fn WorkerRuntime::on_sfu_track_unpublished(
         return
       }
       self.local_room_tracks.remove(key)
+      if self.cfg.gossip_room_catalog {
+        self.gossip_rooms.announced.remove(key)
+      }
       self.announce_retired_track(key, publication)
     }
     if self.has_room_source(key) {

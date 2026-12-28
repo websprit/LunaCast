@@ -291,6 +291,7 @@ pub fn cli_usage_text() -> String {
   "  --enable-debug-http=true|false    Toggle DX /announced & /fetch endpoints (default: false)\n" +
   "  --allow-unauthenticated=true|false Allow startup without JWT keys (dev only, default: false)\n" +
   "  --auto-room-catalog=true|false    Auto-synthesize room MSF catalog on PUBLISH\n" +
+  "  --gossip-room-catalog=true|false  Merge visible tracks on private single-worker Gossip SFUs (default false)\n" +
   "  --auth-required-root=<prefix>     Enforce scoped JWT root confinement prefix\n" +
   "  --cluster=standalone|etcd|redis|gossip\n" +
   "  --cluster-endpoints=<ep1,ep2,...> Directory endpoints or gossip seed peers\n" +

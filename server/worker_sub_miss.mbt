@@ -135,6 +135,13 @@ fn WorkerRuntime::handle_sub_miss(
   }
 
   // Local publishers can serve this track without an inter-node detour.
+  // A federated SFU assembles the room catalog locally, including when a
+  // viewer arrives before the first publisher snapshot. Pull only the media.
+  if self.cfg.gossip_room_catalog &&
+    track.name == b"catalog" &&
+    track.track_ns.parts is [b"lunacast", b"v1", b"room", _] {
+    return false
+  }
   if self.relay.has_namespace_publisher(track.track_ns, self.loop_sub_peer) {
     return false
   }
