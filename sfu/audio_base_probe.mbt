@@ -6,10 +6,55 @@ priv struct AudioBaseProbe {
   track : @wire.FullTrackName
   mut ready_since : (UInt64, Bool)?
   mut sampled_at : UInt64
+  mut base_rtt_ms : Int64
+  mut delayed_since : UInt64?
   mut drains : UInt64
   mut until_ms : UInt64
   mut retry_ms : UInt64
   mut backoff_ms : UInt64
+}
+
+///|
+priv enum AudioBaseDecision {
+  UseBudget
+  ProtectAudio
+  ProbeBase(Int64)
+}
+
+///|
+/// BBR can retain a high pacing estimate for several seconds after a
+/// bandwidth drop. Require a large *increase* in RTT while data is in
+/// flight. A stable long path must still qualify for base-layer probes.
+fn AudioBaseProbe::queue_delay(
+  self : AudioBaseProbe,
+  sample : TransportCongestion,
+  now_ms : UInt64,
+) -> Bool {
+  let rtt = sample.rtt_ms
+  if rtt <= 0L || sample.cwnd_bytes <= 0L || sample.in_flight_bytes <= 0L {
+    self.delayed_since = None
+    return false
+  }
+  // Follow shorter paths immediately. Age the floor upwards by about
+  // 1% per 100 ms so that a route change cannot latch a pause forever.
+  let floor = self.base_rtt_ms
+  self.base_rtt_ms = if floor == 0L {
+    rtt
+  } else if now_ms == self.sampled_at {
+    rtt.min(floor)
+  } else {
+    let elapsed = (now_ms - self.sampled_at).reinterpret_as_int64()
+    rtt.min(floor + (floor * elapsed / 10_000L).max(1L))
+  }
+  if rtt - self.base_rtt_ms < self.base_rtt_ms.max(250L) {
+    self.delayed_since = None
+    return false
+  }
+  guard self.delayed_since is Some(since) else {
+    self.delayed_since = Some(now_ms)
+    return false
+  }
+  now_ms - since >= 200UL
 }
 
 ///|
@@ -23,7 +68,7 @@ fn AudioBaseProbe::matches(
 ///|
 /// A BBR peer sending only audio can stay application-limited indefinitely.
 /// Test the window/RTT estimate independently of the current pacing rate.
-/// Return the trial video budget in bps, or zero if no probe is needed.
+/// Protect audio during a queue surge, even if the old rate looks ample.
 fn PeerBandwidthAllocator::try_audio_base(
   self : PeerBandwidthAllocator,
   video : VideoTrackDemand,
@@ -34,7 +79,7 @@ fn PeerBandwidthAllocator::try_audio_base(
   drains : UInt64,
   funded : Bool,
   now_ms : UInt64,
-) -> Int64 {
+) -> AudioBaseDecision {
   let probe = match self.audio_probe {
     Some(p) if p.matches(video) => p
     _ => {
@@ -43,6 +88,8 @@ fn PeerBandwidthAllocator::try_audio_base(
         track: video.layers[0].track,
         ready_since: None,
         sampled_at: now_ms,
+        base_rtt_ms: 0L,
+        delayed_since: None,
         drains,
         until_ms: 0UL,
         retry_ms: 0UL,
@@ -53,15 +100,21 @@ fn PeerBandwidthAllocator::try_audio_base(
     }
   }
   // Measurements are per 100 ms tick. Do not resume on a stale sample.
-  if now_ms < probe.sampled_at ||
-    now_ms - probe.sampled_at > 250UL ||
-    drains < probe.drains ||
-    layer > 0 {
+  let stale = now_ms < probe.sampled_at || now_ms - probe.sampled_at > 250UL
+  if stale {
+    probe.base_rtt_ms = 0L
+    probe.delayed_since = None
+  }
+  let delayed = probe.queue_delay(sample, now_ms)
+  probe.sampled_at = now_ms
+  if stale || delayed || drains < probe.drains || layer > 0 {
     probe.ready_since = None
     probe.until_ms = 0UL
     probe.drains = drains
   }
-  probe.sampled_at = now_ms
+  if delayed {
+    return ProtectAudio
+  }
   let running = now_ms < probe.until_ms
   let window = self.effective_budget_bps({ ..sample, pacing_rate_bps: 0L, })
   // A long-RTT, audio-only BBR window may never grow to the nominal
@@ -98,7 +151,7 @@ fn PeerBandwidthAllocator::try_audio_base(
     probe.ready_since = None
     probe.until_ms = 0UL
     probe.drains = drains
-    return 0L
+    return UseBudget
   }
   // A low-complexity picture may need less than the advertised bitrate.
   // Only fresh video drains with spare window earn a short extension.
@@ -114,26 +167,26 @@ fn PeerBandwidthAllocator::try_audio_base(
   }
   if funded {
     probe.ready_since = None
-    return 0L
+    return UseBudget
   }
   let trial_bps = room.min(video.layers[0].bitrate_bps)
   if now_ms < probe.until_ms {
-    return trial_bps
+    return ProbeBase(trial_bps)
   }
   if layer >= 0 || now_ms < probe.retry_ms {
-    return 0L
+    return UseBudget
   }
   guard probe.ready_since is Some((since, was_limited)) &&
     was_limited == limited else {
     probe.ready_since = Some((now_ms, limited))
-    return 0L
+    return UseBudget
   }
   let wait = if limited {
     (sample.rtt_ms.min(500L) * 2L).max(600L).reinterpret_as_uint64()
   } else {
     200UL
   }
-  guard now_ms - since >= wait else { return 0L }
+  guard now_ms - since >= wait else { return UseBudget }
   // Budget for an upstream wakeup, a keyframe and delivery feedback.
   // Idle ticks or audio alone cannot extend this initial deadline.
   let duration = (sample.rtt_ms.min(450L) * 4L + 200L).max(600L)
@@ -142,5 +195,5 @@ fn PeerBandwidthAllocator::try_audio_base(
   probe.until_ms = now_ms + duration.reinterpret_as_uint64()
   probe.retry_ms = probe.until_ms + probe.backoff_ms
   probe.backoff_ms = (2UL * probe.backoff_ms).min(8000UL)
-  trial_bps
+  ProbeBase(trial_bps)
 }

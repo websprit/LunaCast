@@ -497,3 +497,85 @@ test "a paused HD base retains the upgrade cushion even with a sparse long RTT w
   assert_eq(tick(39, { ..sparse, jwt_rate_cap_bps: 664_000L, }), 0)
   assert_eq(tick(40, { ..sparse, pto_count: 1, }), -1)
 }
+
+///|
+test "stale high pacing cannot keep video running through sustained queue growth" {
+  let (video, sparse) = long_rtt_pair()
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let normal = {
+    ..sparse,
+    rtt_ms: 334L,
+    cwnd_bytes: 90_000L,
+    pacing_rate_bps: 967_211L,
+  }
+  let queued = { ..normal, rtt_ms: 1_495L, }
+  let tick = fn(i : Int32, c) {
+    bwe.allocate(
+      c,
+      64_000L,
+      [video],
+      i.to_uint64() * 100UL,
+      probe_idle_base=true,
+      base_video_drains=(i * 3).to_uint64(),
+    )[0].layer_index
+  }
+  assert_eq(tick(0, normal), 0)
+  assert_eq(tick(1, queued), 0)
+  assert_eq(tick(2, normal), 0)
+  assert_eq(tick(3, queued), 0)
+  assert_eq(tick(4, queued), 0)
+  assert_eq(tick(5, queued), -1)
+  assert_eq(bwe.last_budget_bps(), 64_000L)
+  for i in 6..<25 {
+    assert_eq(tick(i, queued), -1)
+  }
+  // The path recovered. Permit a new base trial after the guard clears.
+  for i in 25..<27 {
+    assert_eq(tick(i, normal), -1)
+  }
+  assert_eq(tick(27, normal), 0)
+  assert_true(bwe.last_budget_bps() >= 564_000L)
+}
+
+///|
+test "a high stable RTT, stale samples and a changed path do not latch an audio hold" {
+  let (video, sparse) = long_rtt_pair()
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let tick = fn(t, rtt, flight, probe) {
+    let sample = {
+      ..sparse,
+      rtt_ms: rtt,
+      in_flight_bytes: flight,
+      pacing_rate_bps: 1_000_000L,
+    }
+    bwe.allocate(sample, 64_000L, [video], t, probe_idle_base=probe)[0].layer_index
+  }
+  // A high RTT on its own is never a reason to pause a funded base.
+  for i in 0..<15 {
+    assert_eq(tick(i.to_uint64() * 100UL, 900L, 3_000L, true), 0)
+  }
+  assert_eq(tick(1500UL, 300L, 3_000L, true), 0)
+  assert_eq(tick(1600UL, 900L, 3_000L, true), 0)
+  assert_eq(tick(1700UL, 900L, 3_000L, true), 0)
+  assert_eq(tick(1800UL, 900L, 0L, true), 0)
+  assert_eq(tick(1900UL, 900L, 3_000L, true), 0)
+  assert_eq(tick(2000UL, 900L, 3_000L, true), 0)
+  assert_eq(tick(3000UL, 900L, 3_000L, true), 0)
+  assert_eq(tick(3100UL, 900L, 3_000L, true), 0)
+  assert_eq(tick(3200UL, 900L, 3_000L, true), 0)
+  assert_eq(tick(3300UL, 300L, 3_000L, true), 0)
+  for i in 34..<41 {
+    assert_eq(tick(i.to_uint64() * 100UL, 900L, 3_000L, false), 0)
+  }
+  assert_eq(tick(4100UL, 900L, 3_000L, true), 0)
+  assert_eq(tick(4200UL, 300L, 3_000L, true), 0)
+  for i in 43..<45 {
+    assert_eq(tick(i.to_uint64() * 100UL, 900L, 3_000L, true), 0)
+  }
+  assert_eq(tick(4500UL, 900L, 3_000L, true), -1)
+  // A path that settles at a different RTT eventually gets a new baseline.
+  for i in 46..<130 {
+    ignore(tick(i.to_uint64() * 100UL, 900L, 3_000L, true))
+  }
+  assert_eq(tick(13000UL, 900L, 3_000L, true), 0)
+}

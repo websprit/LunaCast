@@ -329,7 +329,7 @@ pub fn PeerBandwidthAllocator::allocate(
     let funded = (!blocked || resume_base) && remaining >= need
     // Keep sampling through a BBR gain cycle. A brief funded interval
     // must not discard recent evidence of successful video delivery.
-    let trial_bps = if audio_probe {
+    let decision = if audio_probe {
       self.try_audio_base(
         v,
         congestion,
@@ -341,15 +341,18 @@ pub fn PeerBandwidthAllocator::allocate(
         now_ms,
       )
     } else {
-      0L
+      UseBudget
     }
-    if funded {
-      chosen[idx] = 0
-      remaining -= base_bps
-    } else if trial_bps > 0L {
+    if decision is ProtectAudio {
+      self.last_budget_bps = budget.min(audio_reserved_bps)
+      continue
+    } else if decision is ProbeBase(trial_bps) {
       chosen[idx] = 0
       probe_bps = trial_bps
       self.last_budget_bps = budget.max(audio_reserved_bps + trial_bps)
+    } else if funded {
+      chosen[idx] = 0
+      remaining -= base_bps
     } else if probe_idle_base &&
       !blocked &&
       audio_reserved_bps == 0L &&
