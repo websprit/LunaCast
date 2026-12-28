@@ -9,9 +9,9 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a [MoonBit](https://www.moonbitlang.com/) relay and selective forwarding unit (SFU) for Media over QUIC. Its Sans-I/O core runs on Native and Wasm-GC. The server routes named audio, video and data tracks for conferencing, live streaming and real-time applications.
 
-> **LunaCast `v0.2.9`** · [Interactive Wasm-GC Playground](https://websprit.github.io/LunaCast/) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast source `v0.2.9`** · [Live playground](https://websprit.github.io/LunaCast/) · [MoonBit example](#relay-example) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
 >
-> Try the zero-server [Interactive Wasm-GC Playground](https://websprit.github.io/LunaCast/) in your browser, or install the [Mooncakes module](https://mooncakes.io/docs/websprit/lunacast) for library use. Linux x86-64 and macOS arm64 release archives contain the default tools in `bin/`, the portable server and CLI in `pure/`, and browser files in `web/`; the Windows x86-64 `.zip` archive contains native `.exe` tools in `bin/`, browser files in `web/`, and Windows service scripts in `deploy/windows/`. The prebuilt Apple silicon tools require macOS 15.0 or later. See the [source build guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) for other systems with a native C toolchain. Download the complete set of assets to one directory and run `shasum -a 256 -c SHA256SUMS.txt` to verify them.
+> In a browser with WebCodecs, watch **Video TX / RX** in the playground. Turn on **Simulate Relay Congestion**. The relay forwards only video keyframes, so RX rises more slowly. Turn it off to resume normal playback. Both MoonBit Wasm-GC clients run locally with synthetic video. The example below uses a real QUIC connection.
 
 ---
 
@@ -28,6 +28,8 @@ moon run --deny-warn scripts/check_toolchain.mbtx
 ```
 
 The script builds the relay and CLI, publishes three objects and compares the subscriber’s output with the input by SHA-256. It also tests encrypted video and cached retrieval. Look for `ALL_CLI_E2E_PASSED` on the last line.
+
+If you cloned without `--recurse-submodules`, run `git submodule update --init --recursive` at the repository root and resume at `moon update`. If you downloaded the GitHub source ZIP, use the clone command above to get the pinned MoonQUIC source.
 
 - The default Native driver uses five C files for acceleration and platform support. Run `moon run --deny-warn scripts/build_pure.mbtx` to omit them. Both builds require the Native runtime and a C compiler. `--dispatch=pure` selects user-space routing at runtime.
 - `--workers=4` starts five processes. Worker 0 coordinates the directory and a separate supervisor restarts failed workers. See the [process model](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md).
@@ -61,15 +63,26 @@ CI runs on Linux and Windows for pushes and pull requests to `main`. [Run the ma
 
 ## Quick Start
 
+<a id="relay-example"></a>
+
 ### Use LunaCast as a library
 
-Run `moon add websprit/lunacast` in your MoonBit module. [LunaCast on Mooncakes](https://mooncakes.io/docs/websprit/lunacast) depends on [`websprit/moonquic`](https://mooncakes.io/docs/websprit/moonquic), so library users can build without a Git checkout or a local workspace override.
+Publish one object on the `events` track under `room/demo` and check that both subscribers receive `hello` in group 2. This test runs in memory without a server. Run these commands outside the LunaCast checkout. [Mooncakes](https://mooncakes.io/docs/websprit/lunacast) installs [MoonQUIC](https://mooncakes.io/docs/websprit/moonquic) automatically.
 
-Create a small package in your module. Put this in its `moon.pkg` so that the test-only import also passes strict checks on both targets.
+```sh
+moon new relay_demo --user local --name relay_demo
+cd relay_demo
+moon add websprit/lunacast@0.2.9
+mkdir demo
+cd demo
+```
+
+In the new `demo` directory, save the following as `moon.pkg`.
 
 ```moonbit
 import {
   "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/relay",
 } for "test"
 
 supported_targets = "all"
@@ -78,12 +91,43 @@ supported_targets = "all"
 Save the following test as `readme_test.mbt` in the same directory.
 
 ```moonbit
-test "decode a MOQT integer" {
-  assert_eq(@wire.decode_varint(b"\x01"[:]), Some((1UL, 1)))
+///|
+test "one publication reaches two subscribers" {
+  let engine = @relay.RelayEngine::new()
+  let source = engine.add_peer().unwrap()
+  let track : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"demo"], },
+    name: b"events",
+  }
+  assert_true(engine.register_publisher(source, track, 1UL) is Some(_))
+  let viewers = [engine.add_peer().unwrap(), engine.add_peer().unwrap()]
+  for viewer in viewers {
+    assert_true(engine.subscribe(viewer, 0UL, track) is Ok(..))
+  }
+  // MOQT datagram with track alias 1, group 2 and payload "hello".
+  let input = @wire.parse_object_datagram(b"\x0c\x01\x02hello"[:]).unwrap()
+  assert_eq(engine.on_object_chunk(source, input, 10UL), 2)
+  for viewer in viewers {
+    guard engine.poll_peer_next(viewer, 11UL) is SendDatagram(raw) else {
+      fail("expected a forwarded datagram")
+    }
+    let output = @wire.parse_object_datagram(raw).unwrap()
+    assert_eq(output.data, b"hello"[:])
+    assert_eq(output.group_id, 2UL)
+  }
 }
 ```
 
-From that package run `moon test --target native --deny-warn` and `moon test --target wasm-gc --deny-warn`. The transport driver and server require Native.
+Run both commands in `demo`. Each should print `Total tests: 1, passed: 1, failed: 0.` The transport driver and server require Native.
+
+```sh
+moon test --target native --deny-warn
+moon test --target wasm-gc --deny-warn
+```
+
+### Download prebuilt tools
+
+Check the [release page](https://github.com/websprit/LunaCast/releases/latest) for available versions and assets. Linux x86-64 and macOS arm64 archives contain the default tools in `bin/`, the portable server and CLI in `pure/`, and browser files in `web/`. The optional macOS arm64 build targets macOS 15 or later. Windows x86-64 archives contain native executables in `bin/`, browser files in `web/`, and deployment templates in `deploy/windows/`. Running as a Windows service requires a wrapper. See the [Windows deployment notes](https://github.com/websprit/LunaCast/blob/main/deploy/windows/README.md). To verify all assets, download the complete set to one directory and run `shasum -a 256 -c SHA256SUMS.txt`. See the [source build guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) for other platforms.
 
 ### Build from source
 
@@ -138,6 +182,8 @@ MoonQUIC and picoquic default to NewReno. MsQuic and quiche default to Cubic. Se
 
 ### Run the examples
 
+These checks run unattended. For an interactive browser demo, run 03 or 04 without `--smoke-check` and press Ctrl+C when done. Example 06 uses a built-in RTMP publisher and requires no OBS installation.
+
 ```sh
 # 1) Single-node authenticated SFU + built-in 'lunacast token' JWT minting + MSF Catalog + Mute/Kick
 ./examples/01_single_node_jwt_room.sh
@@ -145,16 +191,16 @@ MoonQUIC and picoquic default to NewReno. MsQuic and quiche default to Cubic. Se
 # 2) One supervisor and four workers on a single port (--dispatch=pure), L2 cascade and NAT migration
 ./examples/02_cluster_4workers_cascade.sh
 
-# 3) Live Browser WebTransport + WebCodecs Simulcast Room Demo (Alice 180p+360p, Bob 300kbps, Carol uncapped)
-./examples/03_browser_simulcast_demo.sh
+# 3) Check the simulcast server and Wasm-GC SDK
+./examples/03_browser_simulcast_demo.sh --smoke-check
 
-# 4) Loopback browser meeting with camera, microphone, and screen sharing
-./examples/04_browser_meeting_demo.sh
+# 4) Check local HTTPS meeting access
+./examples/04_browser_meeting_demo.sh --smoke-check
 
 # 5) Real-Time AI Voice Agent (HMAC agent.dispatch, MSF eventtimeline, RESET_STREAM Barge-In)
 ./examples/05_ai_voice_agent_demo.sh --smoke-check
 
-# 6) OBS RTMP/RTMPS -> MOQT Live Ingest + Compliance Recorder (.moqa/CMAF/DVR --from-ms seek)
+# 6) RTMP to MOQT ingest, .moqa and CMAF recording, VOD replay and DVR seek
 ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
 ```
 
@@ -264,7 +310,7 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 - [x] **Phase 0 — Bootstrap**: Repository setup, architectural boundaries, and bilingual blueprints.
 - [x] **Phase 1 — Transport benchmarks** cover packet protection and the `moonquic` + `moontls` stack in `bench/phase1_probe`.
 - [x] **Phase 2 — WebTransport over HTTP/3** includes `webtransport_h3`, `driver`, `cid`, `bench/wt_echo`, UDP benchmarks and headless Chrome tests.
-- [x] **Phase 3 — Sans-I/O MOQT core** implements `moqt/{wire,session}` (draft-23), `loc` (draft-05) and `msf` (draft-02) with 100k fuzz cases. CI runs seven `imquic` cases per transport (Raw QUIC and WebTransport), both individually and continuously, and verifies object contents on direct publication, on-demand pulls and recovery against our pinned [`websprit/imquic`](https://github.com/websprit/imquic/tree/lunacast-interop) fork of `meetecho/imquic` `134ccba` (which adds only GLib event-loop and shutdown lifecycle synchronization; protocol codecs, deadlines and TAP assertions are unchanged). On both Linux x86-64 and ARM64, CI runs two 26-stage release rounds under batch scheduling and two full 26-stage rounds under default Linux scheduling. Any failed round blocks release, including a crash or GLib critical error after a complete TAP report. See the [reproduction guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) and [recorded rounds](https://github.com/websprit/LunaCast/releases/download/0.2.9/lunacast-0.2.9-imquic.zip).
+- [x] **Phase 3 — Sans-I/O MOQT core** implements `moqt/{wire,session}` (draft-23), `loc` (draft-05) and `msf` (draft-02) with 100k fuzz cases. CI runs seven `imquic` cases per transport (Raw QUIC and WebTransport), both individually and continuously, and verifies object contents on direct publication, on-demand pulls and recovery against our pinned [`websprit/imquic`](https://github.com/websprit/imquic/tree/lunacast-interop) fork of `meetecho/imquic` `134ccba` (which adds only GLib event-loop and shutdown lifecycle synchronization; protocol codecs, deadlines and TAP assertions are unchanged). On both Linux x86-64 and ARM64, CI runs two 26-stage release rounds under batch scheduling and two full 26-stage rounds under default Linux scheduling. Any failed round blocks release, including a crash or GLib critical error after a complete TAP report. See the [reproduction guide](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.md) and [CI results for the 0.2.9 source](https://github.com/websprit/LunaCast/actions/runs/52193333785). For full logs, look for `lunacast-<version>-imquic.zip` in the [release assets](https://github.com/websprit/LunaCast/releases/latest) for that version.
 - [x] **Phase 4 — MoQ Relay Engine**: Implemented zero-copy `RelayEngine`, a per-worker 64 MiB default LRU `TrackCache` / `FETCH`, and two-level `PeerPacer` shedding (`bench/phase4_relay_bench`).
 - [x] **Phase 5 — Multi-Process Cluster & Cascading**: Implemented `cluster` (`etcd`/`redis`/`gossip`/`standalone`), L2 32B Loopback TCP + L3 Raw QUIC mTLS cascade, `SIGKILL` survival, and `GOAWAY` drain (`bench/lunacast_bench`, `bpf/`).
 - [x] **Phase 6 — SFU Layer, Browser Wasm-GC SDK & Deploy Manifests**: Implemented `sfu/`, `wasm_sdk/` (`web/lunacast_wasm.wasm`), `web/` WebTransport + WS `QMUX-v1` + WebCodecs stage, HS256/EdDSA/JWK JWT auth, Room Admin APIs + SSRF-safe HMAC Webhooks, and K8s/systemd manifests.
@@ -315,9 +361,10 @@ wait "$PUB_PID"
 Look for `LIVE_OK` and `FETCH_OK`. Each compares the decrypted video byte for byte with the input. The second read uses a new connection while the publisher remains online. Play it with `ffplay -f h264 "$DEMO/live.h264"` if available. Stop the local server and clear the credentials when finished.
 
 ```sh
-kill "$SERVER_PID"
-wait "$SERVER_PID"
 unset ALICE_JWT BOB_JWT E2EE_PASS VERIFY_KEY
+kill "$SERVER_PID"
+wait "$SERVER_PID" || [ "$?" -eq 143 ]
+unset SERVER_PID
 ```
 
 ---

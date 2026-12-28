@@ -9,9 +9,9 @@
 
 **LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **LunaCast `v0.2.9`** · [在线 Wasm-GC 交互沙盒](https://websprit.github.io/LunaCast/) · [最新发布版本及下载](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast 源码 `v0.2.9`** · [在线体验](https://websprit.github.io/LunaCast/) · [MoonBit 库示例](#relay-example) · [最新发布及下载](https://github.com/websprit/LunaCast/releases/latest)
 >
-> 可直接在浏览器体验免后端[在线 Wasm-GC 交互沙盒](https://websprit.github.io/LunaCast/)，或作为库安装 [Mooncakes 模块](https://mooncakes.io/docs/websprit/lunacast)。Linux x86-64 和 macOS arm64 的发布压缩包在 `bin/` 提供默认工具，在 `pure/` 提供纯 MoonBit 版服务端和 CLI，在 `web/` 提供浏览器文件；Windows x86-64 的 `.zip` 压缩包在 `bin/` 提供原生 `.exe` 工具，在 `web/` 提供浏览器文件，在 `deploy/windows/` 提供 Windows 服务安装脚本。预编译的 Apple 芯片版本要求 macOS 15.0 或更高版本。其他系统可参考[源码构建说明](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)，需具备本机 C 工具链。下载后可用 `shasum -a 256 -c SHA256SUMS.txt` 核对同一目录中的全部附件。
+> 用支持 WebCodecs 的浏览器打开在线体验页，观察“视频 发送 / 接收”计数。勾选“模拟中继拥塞”，中继只转发视频关键帧，接收计数会增长得更慢。取消勾选即可恢复流畅播放。两个 MoonBit Wasm-GC 客户端在浏览器内收发合成画面，下方本机示例则通过真实的 QUIC 连接转发数据。
 
 ---
 
@@ -28,6 +28,8 @@ moon run --deny-warn scripts/check_toolchain.mbtx
 ```
 
 脚本会构建中继和 CLI，发布 3 个对象，按 SHA-256 核对订阅端收到的文件，再测试加密视频和缓存取回。全部通过时，最后一行显示 `ALL_CLI_E2E_PASSED`。
+
+如果克隆时漏了 `--recurse-submodules`，请在仓库根目录执行 `git submodule update --init --recursive`，再从 `moon update` 继续。若下载了 GitHub 的源码 ZIP，请改用上方的克隆命令以获取固定版本的 MoonQUIC。
 
 - 默认 Native 驱动使用 5 个 C 文件提供加速和平台支持。执行 `moon run --deny-warn scripts/build_pure.mbtx` 可在构建时排除这 5 个文件。两种构建都需要 Native 运行时和 C 编译器。`--dispatch=pure` 用于运行时选择用户态分流。
 - `--workers=4` 共启动 5 个进程。Worker 0 协调目录，独立的监督进程负责重启故障 Worker。详见[进程模型](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
@@ -61,15 +63,26 @@ moon run --deny-warn scripts/check_toolchain.mbtx
 
 ## 快速上手（Quick Start）
 
+<a id="relay-example"></a>
+
 ### 在项目中使用 LunaCast
 
-在自己的 MoonBit 模块中运行 `moon add websprit/lunacast`。[Mooncakes 上的 LunaCast](https://mooncakes.io/docs/websprit/lunacast) 会自动引入 [`websprit/moonquic`](https://mooncakes.io/docs/websprit/moonquic)，使用协议库或原生服务端时无需克隆仓库或设置本地工作区覆盖。
+这个示例在内存中向 `room/demo` 的 `events` 轨道发布一个对象，检查两个订阅端能否分别收到第 2 组的 `hello`。无需启动服务端。在 LunaCast 仓库外运行以下命令，[Mooncakes](https://mooncakes.io/docs/websprit/lunacast) 会自动安装依赖 [MoonQUIC](https://mooncakes.io/docs/websprit/moonquic)。
 
-在模块中新建一个小包，将下面的内容写入包内的 `moon.pkg`。仅为测试导入依赖，两个目标都能通过严格检查。
+```sh
+moon new relay_demo --user local --name relay_demo
+cd relay_demo
+moon add websprit/lunacast@0.2.9
+mkdir demo
+cd demo
+```
+
+将以下内容保存到刚创建的 `demo` 目录中的 `moon.pkg`。
 
 ```moonbit
 import {
   "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/relay",
 } for "test"
 
 supported_targets = "all"
@@ -78,12 +91,43 @@ supported_targets = "all"
 在同一目录将以下测试保存为 `readme_test.mbt`。
 
 ```moonbit
-test "decode a MOQT integer" {
-  assert_eq(@wire.decode_varint(b"\x01"[:]), Some((1UL, 1)))
+///|
+test "one publication reaches two subscribers" {
+  let engine = @relay.RelayEngine::new()
+  let source = engine.add_peer().unwrap()
+  let track : @wire.FullTrackName = {
+    track_ns: { parts: [b"room", b"demo"], },
+    name: b"events",
+  }
+  assert_true(engine.register_publisher(source, track, 1UL) is Some(_))
+  let viewers = [engine.add_peer().unwrap(), engine.add_peer().unwrap()]
+  for viewer in viewers {
+    assert_true(engine.subscribe(viewer, 0UL, track) is Ok(..))
+  }
+  // MOQT datagram with track alias 1, group 2 and payload "hello".
+  let input = @wire.parse_object_datagram(b"\x0c\x01\x02hello"[:]).unwrap()
+  assert_eq(engine.on_object_chunk(source, input, 10UL), 2)
+  for viewer in viewers {
+    guard engine.poll_peer_next(viewer, 11UL) is SendDatagram(raw) else {
+      fail("expected a forwarded datagram")
+    }
+    let output = @wire.parse_object_datagram(raw).unwrap()
+    assert_eq(output.data, b"hello"[:])
+    assert_eq(output.group_id, 2UL)
+  }
 }
 ```
 
-在该包中运行 `moon test --target native --deny-warn` 和 `moon test --target wasm-gc --deny-warn`。传输驱动和服务端需要 Native 目标。
+在 `demo` 目录中执行以下命令。两个目标都应显示 `Total tests: 1, passed: 1, failed: 0.`。传输驱动和服务端需要 Native 目标。
+
+```sh
+moon test --target native --deny-warn
+moon test --target wasm-gc --deny-warn
+```
+
+### 下载预编译程序
+
+以[发布页](https://github.com/websprit/LunaCast/releases/latest)列出的版本和附件为准。Linux x86-64 和 macOS arm64 包在 `bin/` 提供默认工具，在 `pure/` 提供纯 MoonBit 版服务端和 CLI，在 `web/` 提供浏览器文件。macOS arm64 包按需提供，当前构建目标为 macOS 15 或更高版本。Windows x86-64 包在 `bin/` 提供原生 `.exe`，在 `web/` 提供浏览器文件，在 `deploy/windows/` 提供部署模板。Windows 服务需要额外的服务包装程序，详见 [Windows 部署说明](https://github.com/websprit/LunaCast/blob/main/deploy/windows/README.md)。下载全部附件后，可在同一目录运行 `shasum -a 256 -c SHA256SUMS.txt` 校验。其他平台见[源码构建说明](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)。
 
 ### 从源码构建
 
@@ -138,6 +182,8 @@ MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubi
 
 ### 运行示例
 
+以下命令均可非交互运行。想在浏览器里体验会议时，单独运行示例 03 或 04，去掉 `--smoke-check`，结束时按 Ctrl+C。示例 06 自带 RTMP 推流程序，无需安装 OBS。
+
 ```sh
 # 1) 单核鉴权 SFU + 内置 'lunacast token' 签发房间 JWT + MSF 目录拉取 + 单向闭麦/踢人验证
 ./examples/01_single_node_jwt_room.sh
@@ -145,16 +191,16 @@ MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubi
 # 2) 一个监督进程和四个 Worker 共用一个端口（--dispatch=pure），验证 L2 级联和 NAT 端口迁移
 ./examples/02_cluster_4workers_cascade.sh
 
-# 3) 浏览器 WebTransport + WebCodecs 双流 Simulcast 实时会议室 (打印 Alice/Bob/Carol 预填链接)
-./examples/03_browser_simulcast_demo.sh
+# 3) 检查 Simulcast 会议服务与 Wasm-GC SDK 是否就绪
+./examples/03_browser_simulcast_demo.sh --smoke-check
 
-# 4) 本机浏览器会议，支持摄像头、麦克风及屏幕共享
-./examples/04_browser_meeting_demo.sh
+# 4) 检查本机 HTTPS 会议访问权限
+./examples/04_browser_meeting_demo.sh --smoke-check
 
 # 5) 实时多模态 AI 语音 Agent (HMAC agent.dispatch、MSF eventtimeline、RESET_STREAM 语音打断)
 ./examples/05_ai_voice_agent_demo.sh --smoke-check
 
-# 6) OBS RTMP/RTMPS -> MOQT 零转码推流 + 合规录制 (.moqa/CMAF/DVR --from-ms 精准回放)
+# 6) RTMP 至 MOQT 转发、.moqa 与 CMAF 录制、VOD 回放和 DVR 定位
 ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
 ```
 
@@ -264,7 +310,7 @@ SERVER_PID=$!
 - [x] **Phase 0 — 项目初始化**：仓库搭建、四层包边界定义与中英文架构蓝图。
 - [x] **Phase 1 — 传输层基准**通过 `bench/phase1_probe` 测量包保护和 `moonquic` + `moontls` 协议栈。
 - [x] **Phase 2 — WebTransport over HTTP/3** 包含 `webtransport_h3`、`driver`、`cid`、`bench/wt_echo`、UDP 基准与无头 Chrome 测试。
-- [x] **Phase 3 — Sans-I/O MOQT 协议核**　实现 `moqt/{wire,session}`（draft-23）、`loc`（draft-05）和 `msf`（draft-02），覆盖 10 万组变异测试。CI 使用固定版本的 [`websprit/imquic`](https://github.com/websprit/imquic/tree/lunacast-interop)（基于 `meetecho/imquic` `134ccba` 仅合入 GLib 事件循环与关闭生命周期同步修复，协议编解码、时限与 TAP 断言完全不变），在 Raw QUIC 和 WebTransport 上分别执行 7 项控制用例的逐例与连续测试，并在直接发布、按需拉流与故障恢复中核对对象内容。Linux x86-64 和 ARM64 各执行两轮 26 阶段批处理调度验证，以及两轮完整的 26 阶段系统默认调度验证。任一轮失败都会阻止发布，包括 TAP 全部通过后的崩溃或 GLib 严重错误。详见[复现方法](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)和[实测记录](https://github.com/websprit/LunaCast/releases/download/0.2.9/lunacast-0.2.9-imquic.zip)。
+- [x] **Phase 3 — Sans-I/O MOQT 协议核**　实现 `moqt/{wire,session}`（draft-23）、`loc`（draft-05）和 `msf`（draft-02），覆盖 10 万组变异测试。CI 使用固定版本的 [`websprit/imquic`](https://github.com/websprit/imquic/tree/lunacast-interop)（基于 `meetecho/imquic` `134ccba` 仅合入 GLib 事件循环与关闭生命周期同步修复，协议编解码、时限与 TAP 断言完全不变），在 Raw QUIC 和 WebTransport 上分别执行 7 项控制用例的逐例与连续测试，并在直接发布、按需拉流与故障恢复中核对对象内容。Linux x86-64 和 ARM64 各执行两轮 26 阶段批处理调度验证，以及两轮完整的 26 阶段系统默认调度验证。任一轮失败都会阻止发布，包括 TAP 全部通过后的崩溃或 GLib 严重错误。详见[复现方法](https://github.com/websprit/LunaCast/blob/main/docs/build-and-interop.zh-CN.md)和[0.2.9 源码的 CI 验证记录](https://github.com/websprit/LunaCast/actions/runs/52193333785)。如需完整日志，可在[发布页](https://github.com/websprit/LunaCast/releases/latest)查找对应版本的 `lunacast-<版本>-imquic.zip`。
 - [x] **Phase 4 — MoQ Relay 转发引擎**：实现零拷贝 `RelayEngine`、每个 Worker 默认 64 MiB 的 LRU `TrackCache` / `FETCH` 与两级 `PeerPacer` 拥塞裁剪（`bench/phase4_relay_bench`）。
 - [x] **Phase 5 — 多进程集群与跨机级联**：实现 `cluster`（`etcd`/`redis`/`gossip`/`standalone`）、L2 32B 回环 + L3 Raw QUIC mTLS 级联、中途 `SIGKILL` 自愈与 `GOAWAY` 排空（`bench/lunacast_bench`、`bpf/`）。
 - [x] **Phase 6 — SFU 会议层、浏览器 Wasm-GC SDK 与部署清单**：实现 `sfu/`、`wasm_sdk/`（`web/lunacast_wasm.wasm`）、`web/` WebTransport + WS `QMUX-v1` + WebCodecs 舞台、HS256/EdDSA/JWK JWT 鉴权、房间管理 API + 防 SSRF 签名 Webhook 及 K8s/systemd 清单。
@@ -315,9 +361,10 @@ wait "$PUB_PID"
 预期看到 `LIVE_OK` 和 `FETCH_OK`，分别表示实时接收与缓存回取解密后的内容与原视频逐字节一致。第二次读取在发布者仍在线时新建连接。安装了 ffplay 时可用 `ffplay -f h264 "$DEMO/live.h264"` 播放。结束后停止本地服务并清理凭据。
 
 ```sh
-kill "$SERVER_PID"
-wait "$SERVER_PID"
 unset ALICE_JWT BOB_JWT E2EE_PASS VERIFY_KEY
+kill "$SERVER_PID"
+wait "$SERVER_PID" || [ "$?" -eq 143 ]
+unset SERVER_PID
 ```
 
 ---

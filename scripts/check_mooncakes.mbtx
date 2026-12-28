@@ -56,11 +56,10 @@ async fn check_source_links(src : String) -> Unit {
   let raw = "https://raw.githubusercontent.com/websprit/LunaCast/"
   let manifest = @fs.read_file(src + "/moon.mod").text()
   guard manifest.split_once("\nversion = \"") is Some((_, tail)) &&
-    tail.split_once("\"") is Some((version, _)) else {
+    tail.split_once("\"") is Some((version, _)) &&
+    !version.is_empty() else {
     fail("Missing release version")
   }
-  let evidence = repo +
-    "releases/download/\{version}/lunacast-\{version}-imquic.zip"
   for
     name in [
       "README.md", "README.zh-CN.md", "examples/README.md", "examples/README.zh-CN.md",
@@ -89,8 +88,8 @@ async fn check_source_links(src : String) -> Unit {
     }
     for i, chunk in text.split("](") {
       guard i != 0 && chunk.split_once(")") is Some((url, _)) else { continue }
+      // A successful CI run can precede its release assets by several days.
       if url == repo + "releases/latest" ||
-        url == evidence ||
         url.has_prefix(repo + "actions/runs/") {
         continue
       }
