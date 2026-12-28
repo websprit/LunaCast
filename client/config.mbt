@@ -23,7 +23,7 @@ pub fn MoqtClientConfig::new(
   auth_jwt~ : Bytes = b"",
   high_throughput~ : Bool = false,
   quic_cc~ : QuicCongestion = NewReno,
-  implementation~ : Bytes = b"lunacast-client/0.2.11",
+  implementation~ : Bytes = b"lunacast-client/0.2.12",
 ) -> MoqtClientConfig {
   {
     endpoint,

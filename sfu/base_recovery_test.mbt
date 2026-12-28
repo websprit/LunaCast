@@ -363,3 +363,137 @@ test "the 360p base of a paused HD pair needs both window and rate headroom" {
   check(500_000L, { ..sample, jwt_rate_cap_bps: 563_999L, }, -1)
   check(500_001L, sample, -1)
 }
+
+///|
+fn long_rtt_pair() -> (@sfu.VideoTrackDemand, @sfu.TransportCongestion) {
+  let video = recovery_ladder()
+  let base = {
+    ..video.layers[0],
+    track: mk_tr([b"room", b"demo", b"sender"], b"video-360p-sframe"),
+    bitrate_bps: 500_000L,
+  }
+  let sample = {
+    ..audio_only_delivery(),
+    pacing_rate_bps: 146_184L,
+    cwnd_bytes: 19_910L,
+    in_flight_bytes: 2_528L,
+    rtt_ms: 441L,
+  }
+  ({ ..video, layers: [base, video.layers[1]], }, sample)
+}
+
+///|
+test "an audio-limited long RTT call can restart a 360p camera below its nominal rate" {
+  let (video, sparse) = long_rtt_pair()
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let tick = fn(i : Int32, sample, drains) {
+    bwe.allocate(
+      sample,
+      64_000L,
+      [video],
+      i.to_uint64() * 100UL,
+      probe_idle_base=true,
+      base_video_drains=drains,
+    )[0].layer_index
+  }
+  assert_eq(
+    tick(0, @sfu.TransportCongestion::unconstrained(3_000_000L), 0UL),
+    1,
+  )
+  for i in 1..<11 {
+    assert_eq(tick(i, sparse, 0UL), -1)
+  }
+  for i in 11..<50 {
+    assert_eq(tick(i, sparse, (i - 10).to_uint64()), 0)
+  }
+  // An audio-only BBR sample can no longer sustain the grant after feedback stops.
+  for i in 50..<65 {
+    ignore(tick(i, sparse, 39UL))
+  }
+  assert_eq(tick(65, sparse, 39UL), -1)
+}
+
+///|
+test "long RTT bootstrap never borrows a user limit, voice budget or congested window" {
+  let (video, sparse) = long_rtt_pair()
+  for
+    bad in [
+      { ..sparse, jwt_rate_cap_bps: 563_999L, },
+      { ..sparse, pacing_rate_bps: 70_000L, },
+      { ..sparse, pacing_rate_bps: 0L, },
+      { ..sparse, pto_count: 1, },
+      { ..sparse, cwnd_bytes: 10_000L, },
+      { ..sparse, in_flight_bytes: 9_500L, },
+      { ..sparse, in_flight_bytes: 4_978L, },
+      { ..sparse, in_flight_bytes: 0L, },
+    ] {
+    let bwe = @sfu.PeerBandwidthAllocator::new()
+    for i in 0..<50 {
+      let alloc = bwe.allocate(
+        bad,
+        64_000L,
+        [video],
+        i.to_uint64() * 100UL,
+        probe_idle_base=true,
+      )
+      assert_eq(alloc[0].layer_index, -1)
+    }
+  }
+}
+
+///|
+test "a constrained probe qualifies separately and never reports the nominal rate as measured capacity" {
+  let (video, sparse) = long_rtt_pair()
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let tick = fn(i : Int32, sample) {
+    bwe.allocate(
+      sample,
+      64_000L,
+      [video],
+      i.to_uint64() * 100UL,
+      probe_idle_base=true,
+    )[0]
+  }
+  let roomy = { ..sparse, cwnd_bytes: 56_000L, in_flight_bytes: 25_000L, }
+  assert_eq(tick(0, roomy).layer_index, -1)
+  assert_eq(tick(1, roomy).layer_index, -1)
+  for i in 2..<11 {
+    assert_eq(tick(i, sparse).layer_index, -1)
+  }
+  // The initial deadline is bounded even without any video feedback.
+  for i in 11..<31 {
+    let result = tick(i, sparse)
+    assert_eq(result.layer_index, 0)
+    let window = (sparse.cwnd_bytes * 8000L / sparse.rtt_ms).to_double() * 0.85
+    assert_eq(bwe.last_budget_bps(), window.to_int64())
+    assert_eq(result.allocated_bps, window.to_int64() - 64_000L)
+  }
+  assert_eq(tick(31, sparse).layer_index, -1)
+  for i in 32..<51 {
+    assert_eq(tick(i, sparse).layer_index, -1)
+  }
+}
+
+///|
+test "a paused HD base retains the upgrade cushion even with a sparse long RTT window" {
+  let (video, sparse) = long_rtt_pair()
+  let bwe = @sfu.PeerBandwidthAllocator::new()
+  let tick = fn(i : Int32, sample) {
+    bwe.allocate(
+      sample,
+      64_000L,
+      [video],
+      i.to_uint64() * 100UL,
+      probe_idle_base=true,
+    )[0].layer_index
+  }
+  assert_eq(tick(0, @sfu.TransportCongestion::unconstrained(3_000_000L)), 1)
+  for i in 1..<30 {
+    assert_eq(tick(i, { ..sparse, jwt_rate_cap_bps: 663_999L, }), -1)
+  }
+  for i in 30..<39 {
+    assert_eq(tick(i, { ..sparse, jwt_rate_cap_bps: 664_000L, }), -1)
+  }
+  assert_eq(tick(39, { ..sparse, jwt_rate_cap_bps: 664_000L, }), 0)
+  assert_eq(tick(40, { ..sparse, pto_count: 1, }), -1)
+}

@@ -343,6 +343,18 @@ function meetingFixture() {
   return {calls, ctx, cleanup};
 }
 
+test("the expedited teardown is scoped to the session replaced by a prepared handoff", async () => {
+  const old = {};
+  const released = [];
+  const cleanup = createMeetingCleanup({
+    release: async target => { released.push(target); },
+    activateAudio() {},
+    audioContext: () => null,
+  });
+  await Promise.all([cleanup({joining: true, handoffFrom: old}), cleanup({joining: true}), cleanup()]);
+  assert.deepEqual(released, [old, null, null]);
+});
+
 test("joining unlocks audio synchronously and only leaving suspends playback", async () => {
   const {ctx, calls, cleanup} = meetingFixture();
   const ready = cleanup({joining: true});

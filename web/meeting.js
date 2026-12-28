@@ -2551,7 +2551,7 @@ function watchAutoTransport({sess, epoch, wsUrl, authorize, adopt}) {
   return stop;
 }
 
-async function cleanupCurrentSessionResources() {
+async function cleanupCurrentSessionResources(handoffFrom) {
   stopAutoMonitor?.();
   stopAutoMonitor = null;
   if (renewalTimer !== null) { clearTimeout(renewalTimer); renewalTimer = null; }
@@ -2612,10 +2612,12 @@ async function cleanupCurrentSessionResources() {
     old.cameraFec?.reset();
     session = null;
     if (!old.closed && pubsToClose.length > 0) {
-      // Share a single grace period across tracks. The SDK serializes control writes.
+      // Only a checked, connected replacement may skip the old media
+      // drain. Still send PUBLISH_DONE before reusing the track names.
+      const retiring = old === handoffFrom ? {drainMedia: false, timeoutMs: 600} : undefined;
       await Promise.all(pubsToClose
         .filter(pub => pub.streamId != null)
-        .map(pub => old.unpublishTrack(pub.streamId).catch(() => false)));
+        .map(pub => old.unpublishTrack(pub.streamId, retiring).catch(() => false)));
     }
     old.close({ notify: false });
   }
@@ -2688,7 +2690,7 @@ async function joinMeeting(overrides = {}, resume = null) {
   let draining = false;
   let reconnect = null;
   try {
-    await runSerializedCleanup({joining: true});
+    await runSerializedCleanup({joining: true, handoffFrom: prepared ? session : null});
     if (sessionEpoch !== myEpoch) return;
 
     const cfg = portalConfig;
@@ -3187,6 +3189,22 @@ async function joinMeeting(overrides = {}, resume = null) {
     updateParticipantCount();
     syncControlButtons();
 
+    const subscribeCatalog = async () => {
+      try {
+        const sid = await newSess.subscribeRoomCatalog(room);
+        if (sessionEpoch === myEpoch && session === newSess) catalogStreamId = sid;
+      } catch {
+        if (sessionEpoch === myEpoch && session === newSess) {
+          scheduleCatalogResubscribe(newSess, myEpoch, room, 600);
+        }
+      }
+    };
+    // Restore incoming media on a verified WSS replacement without
+    // waiting for device capture or three outgoing PUBLISH round trips.
+    if (prepared) {
+      await subscribeCatalog();
+      if (sessionEpoch !== myEpoch || session !== newSess) return;
+    }
     $("localTile").hidden = !policy.canPublish;
     if (policy.canPublish) {
       $("badgeTransport").textContent = "Connecting camera and microphone…";
@@ -3212,13 +3230,7 @@ async function joinMeeting(overrides = {}, resume = null) {
     }
     if (policy.canPublish && newSess.keyDelivery) advertiseTimeline(newSess.keyDelivery.name, newSess.keyDelivery.alias);
 
-    try {
-      catalogStreamId = await newSess.subscribeRoomCatalog(room);
-    } catch {
-      if (sessionEpoch === myEpoch && session === newSess) {
-        scheduleCatalogResubscribe(newSess, myEpoch, room, 600);
-      }
-    }
+    if (!prepared) await subscribeCatalog();
     if (sessionEpoch !== myEpoch || session !== newSess) return;
 
     // Reauthorize with the pinned portal before attempting a handoff. Stick

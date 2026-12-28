@@ -291,7 +291,7 @@ pub fn PeerBandwidthAllocator::allocate(
   }
 
   // Step 3: Horizontal Pass 1 — grant lowest layer (`index 0`) to as many tracks as budget allows.
-  let mut probing_base = false
+  let mut probe_bps = 0L
   for idx in order {
     let v = videos[idx]
     if v.layers.is_empty() {
@@ -329,7 +329,7 @@ pub fn PeerBandwidthAllocator::allocate(
     let funded = (!blocked || resume_base) && remaining >= need
     // Keep sampling through a BBR gain cycle. A brief funded interval
     // must not discard recent evidence of successful video delivery.
-    let probe = audio_probe &&
+    let trial_bps = if audio_probe {
       self.try_audio_base(
         v,
         congestion,
@@ -340,13 +340,16 @@ pub fn PeerBandwidthAllocator::allocate(
         funded,
         now_ms,
       )
+    } else {
+      0L
+    }
     if funded {
       chosen[idx] = 0
       remaining -= base_bps
-    } else if probe {
+    } else if trial_bps > 0L {
       chosen[idx] = 0
-      probing_base = true
-      self.last_budget_bps = budget.max(audio_reserved_bps + base_bps)
+      probe_bps = trial_bps
+      self.last_budget_bps = budget.max(audio_reserved_bps + trial_bps)
     } else if probe_idle_base &&
       !blocked &&
       audio_reserved_bps == 0L &&
@@ -366,7 +369,7 @@ pub fn PeerBandwidthAllocator::allocate(
       if window_budget >= need {
         chosen[idx] = 0
         self.last_budget_bps = base_bps
-        probing_base = true
+        probe_bps = base_bps
       }
     }
   }
@@ -382,7 +385,7 @@ pub fn PeerBandwidthAllocator::allocate(
   // A probe grants exactly the base, including when two advertised layers
   // have the same bitrate and a promotion would cost zero.
   for target_l = 1
-      !probing_base && target_l < max_layers
+      probe_bps == 0L && target_l < max_layers
       target_l = target_l + 1 {
     for idx in order {
       let v = videos[idx]
@@ -446,7 +449,11 @@ pub fn PeerBandwidthAllocator::allocate(
         target_track: Some(lay.track),
         max_tid: eff_tid,
         max_lid: eff_lid,
-        allocated_bps: lay.bitrate_bps,
+        allocated_bps: if probe_bps > 0L {
+          probe_bps
+        } else {
+          lay.bitrate_bps
+        },
         changed: next_l != old_l,
       })
     } else {

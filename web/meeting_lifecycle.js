@@ -3,14 +3,14 @@
 export function createMeetingCleanup({release, activateAudio, audioContext}) {
   let chain = Promise.resolve();
   let revision = 0;
-  return function cleanup({joining = false} = {}) {
+  return function cleanup({joining = false, handoffFrom = null} = {}) {
     const mine = ++revision;
     // The browser may require user activation before the first await.
     // A blocked resume must not stall a meeting without audio permission.
     if (joining) activateAudio();
     chain = chain.then(async () => {
       try {
-        await release();
+        await release(handoffFrom);
       } finally {
         const ctx = audioContext();
         if (mine === revision && ctx && ctx.state !== "closed") {

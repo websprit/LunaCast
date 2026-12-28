@@ -204,6 +204,22 @@ test("camera capture distinguishes high RTT from an open or write backlog", asyn
   assert.equal(session.cameraSendOccupancy(), 0);
 });
 
+test("steady close progress at 440 ms RTT permits camera recovery after a bitrate cut", t => {
+  const session = sender(t, null, {liveMedia: true});
+  const budget = new CameraSendBudget(floor);
+  // 74 media objects/s, 440 ms RTT, occasional retransmissions. One
+  // current writer is typical even when the media queue stays empty.
+  for (let i = 0; i < 64; i++) {
+    session.lastCloseProgress = i * 42;
+    session.uniClosing = 32 + i % 9;
+    session.uniInFlight = session.uniClosing + 1;
+    budget.sample(session.cameraSendOccupancy(i * 42), i * 42);
+  }
+  assert.ok(budget.scale > floor);
+  session.uniClosing = session.uniInFlight = 54;
+  assert.ok(session.cameraSendOccupancy(2700) >= critical, "excess FINs still apply pressure");
+});
+
 test("mixed FINs and opens restore full pressure immediately on a real backlog", async t => {
   const write = Promise.withResolvers(), close = Promise.withResolvers();
   t.after(() => { write.resolve(); close.resolve(); });

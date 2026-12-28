@@ -22,6 +22,9 @@ const MAX_UNI_IN_FLIGHT = 32;
 // than the write. Cover 800 ms of audio while bounding unresolved streams
 // at 72 and concurrent opens/writes at 32. Large payloads keep their slot.
 const MAX_UNI_FIN_LOANS = 40;
+// Even at the FIN loan limit leave two ordinary writes inside the
+// camera's nine-slot recovery watermark. Excess FINs pay full cost.
+const MAX_CAMERA_FIN_COST = 7;
 const MAX_CLOSING_BYTES = 16 * 1024;
 // More than a typical long-haul RTT. No close progress in this interval
 // means the camera must treat even completed writes as backpressure.
@@ -957,12 +960,12 @@ export class LunaCastSession {
     if (!this.liveMedia || this.closed || this.transportKind !== "webtransport" ||
         this.hasMediaWriteBacklog || !this.uniClosing ||
         now - this.lastCloseProgress >= FIN_PROGRESS_MS) return this.mediaSendOccupancy;
-    // Only small, fully written streams can borrow a slot. Charge one
-    // slot per four of those FINs while closes progress: even all 40
-    // cost 10 slots, just below the 11/32 busy threshold. Excess FINs,
-    // pending opens, writes and large frames always cost a full slot.
+    // Only small, fully written streams can borrow a slot. Do not let
+    // their steady RTT-dependent count pin the encoder at minimum rate.
+    // Keep charging every open, write and large stream a full slot.
     const loans = Math.min(this.uniClosing, MAX_UNI_FIN_LOANS);
-    return Math.min(1, (this.uniInFlight - loans * 0.75) / this._uniCapacity());
+    const cost = this.uniClosing > loans ? loans / 4 : Math.min(loans / 4, MAX_CAMERA_FIN_COST);
+    return Math.min(1, (this.uniInFlight - loans + cost) / this._uniCapacity());
   }
 
   _freeUniSlots() {
@@ -1426,7 +1429,7 @@ export class LunaCastSession {
     return this._sendRequest(sid);
   }
 
-  async unpublishTrack(streamId, {timeoutMs = 2000} = {}) {
+  async unpublishTrack(streamId, {timeoutMs = 2000, drainMedia = true} = {}) {
     if (!this.client || this.closed) return false;
     const signal = this.publicationStop.signal;
     const stopped = Promise.withResolvers();
@@ -1434,7 +1437,7 @@ export class LunaCastSession {
     const finish = async () => {
       await this.actionChain;
       if (this.closed) return false;
-      await this._waitForUniDrain(1500);
+      if (drainMedia) await this._waitForUniDrain(1500);
       if (!this.client || this.closed) return false;
       const ok = this.client.unpublishTrack(streamId);
       await this.flushActions();

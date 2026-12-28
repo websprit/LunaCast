@@ -416,6 +416,7 @@ def verify_auto_handoff(cdp, sid, original):
     if original["transport"] != "WebTransport":
         raise RuntimeError("Auto fixture requires initial WebTransport")
     cdp.call("Page.bringToFront", session_id=sid)
+    start = time.monotonic()
     eval_await(cdp, sid, """
       (() => {
         document.getElementById('btnToggleMic').click();
@@ -431,7 +432,8 @@ def verify_auto_handoff(cdp, sid, original):
     resumed = poll_snapshot(cdp, sid, lambda s: (
         s["joined"] and s["transport"] == "WS QMUX-v1" and s["publishedMedia"]
         and s["stats"]["decodedVideoFrames"] >= 12 and s["stats"]["decodedAudioFrames"] >= 15
-    ), "Auto recovering encrypted audio and video via WSS", timeout=35.0)
+    ), "Auto recovering encrypted audio and video via WSS", timeout=15.0)
+    elapsed = time.monotonic() - start
     if (resumed["uid"] != original["uid"] or resumed["room"] != original["room"]
             or resumed["e2eeFingerprint"] != original["e2eeFingerprint"]
             or resumed["e2eeEpoch"] != original["e2eeEpoch"]
@@ -441,7 +443,7 @@ def verify_auto_handoff(cdp, sid, original):
         document.getElementById(id).getAttribute('aria-pressed') === 'false') &&
         [...document.getElementById('localVideo').srcObject.getTracks()].every(t => !t.enabled)"""):
         raise RuntimeError("Auto unmuted a media device during handoff")
-    print("[PASS] Auto switched a stalled WebTransport call to WSS with SFrame and both devices muted")
+    print(f"[PASS] Auto recovered video via WSS in {elapsed:.2f}s with SFrame and both devices muted")
 
 
 def confirm_camera_inputs(published, submitted, layers):

@@ -17,15 +17,80 @@ function call() {
   };
 }
 
-test("Auto uses decoded video over consecutive windows, not RTT or a brief outage", () => {
+test("Auto detects a frozen camera within six seconds of the last decoded frame", () => {
+  const tick = call();
+  // One-second deltas on the receiving side of an encrypted cross-SFU call.
+  const video = [17, 3, 0, 13, 6, 10, 5, 0, 0, 0, 0, 0, 0];
+  const audio = [30, 13, 0, 18, 12, 20, 13, 36, 39, 49, 33, 45, 7];
+  const samples = video.map((v, i) => tick(v, {ms: 1000, audio: audio[i]}));
+  assert.equal(samples.slice(0, 10).includes("switch"), false);
+  assert.ok(samples.includes("switch"), samples.join(","));
+});
+
+test("Auto measures sustained low FPS in wall time and ignores a brief outage", () => {
   const tick = call();
   assert.equal(tick(0), "ok");
   assert.equal(tick(3), "poor");
-  assert.equal(tick(6, {rx: 70}), "poor");
+  assert.equal(tick(6, {rx: 70}), "switch");
+  const short = call();
+  short(0);
+  assert.equal(short(0, {rx: 30}), "poor");
+  assert.equal(short(51), "ok");
+  assert.equal(short(0, {rx: 42}), "poor");
+  assert.equal(short(0, {rx: 52}), "switch");
+});
+
+test("a short UDP outage and the following keyframe do not cause a switch", () => {
+  const tick = call();
+  const samples = [0, 20, 20, 0, 0, 1, 16, 24, 24];
+  for (const video of samples) {
+    assert.notEqual(tick(video, {ms: 1000}), "switch");
+  }
   assert.equal(tick(51), "ok");
-  assert.equal(tick(0, {rx: 30}), "poor");
-  assert.equal(tick(0, {rx: 42}), "poor");
-  assert.equal(tick(0, {rx: 52}), "switch");
+});
+
+test("one skipped audio sample does not restart a freeze, prolonged silence stays idle", () => {
+  const tick = call();
+  const sample = (video, audio) => tick(video, {audio, ms: 1000});
+  sample(0, 0);
+  sample(24, 50);
+  for (const audio of [12, 34, 0, 50]) assert.notEqual(sample(0, audio), "switch");
+  assert.equal(sample(0, 46), "switch");
+  const quiet = call();
+  quiet(0);
+  quiet(20);
+  for (let i = 0; i < 12; i++) assert.notEqual(quiet(0, {ms: 1000, audio: 0}), "switch");
+  assert.notEqual(quiet(0, {ms: 1000}), "switch");
+});
+
+test("a decoder freeze or write backlog can switch in four seconds even without sound", () => {
+  for (const blocked of [false, true]) {
+    const tick = call();
+    tick(0);
+    tick(24, {ms: 1000});
+    for (let i = 1; i <= 4; i++) {
+      const state = tick(0, {ms: 1000, audio: 0, blocked, rx: blocked ? 0 : 25});
+      assert.equal(state, i === 4 ? "switch" : i >= 2 ? "poor" : "ok");
+    }
+  }
+});
+
+test("very low FPS cannot evade fallback with a single picture every few seconds", () => {
+  const tick = call();
+  tick(0);
+  tick(18, {ms: 1000});
+  for (let i = 1; i <= 6; i++) {
+    const state = tick(i % 3 === 0 ? 1 : 0, {ms: 1000});
+    assert.equal(state === "switch", i === 6);
+  }
+});
+
+test("recovery at the end of a slow window prevents a late switch", () => {
+  const tick = call();
+  tick(0);
+  for (let i = 0; i < 5; i++) assert.notEqual(tick(1, {ms: 1000}), "switch");
+  assert.equal(tick(10, {ms: 1000}), "ok");
+  assert.equal(tick(12, {ms: 1000}), "ok");
 });
 
 test("no accepted camera, inactivity, auth failures and a background gap cannot trip Auto", () => {
@@ -42,15 +107,43 @@ test("no accepted camera, inactivity, auth failures and a background gap cannot 
   assert.equal(tick(1, {track: "different"}), "ok");
 });
 
-test("allow extra time for a missing video track while audio still advances", () => {
+test("allow eight seconds for the first picture when only audio arrives", () => {
   const tick = call();
   tick(0);
-  for (let i = 0; i < 4; i++) assert.equal(tick(0), "poor");
-  assert.equal(tick(0), "switch");
-  const blocked = call();
-  blocked(45);
-  for (let i = 1; i <= 3; i++) {
-    assert.equal(blocked(0, {audio: 0, blocked: true}), i === 3 ? "switch" : "poor");
+  for (let i = 1; i < 8; i++) assert.notEqual(tick(0, {ms: 1000}), "switch");
+  assert.equal(tick(0, {ms: 1000}), "switch");
+});
+
+test("the first IDR after a slow join starts a fresh frame-rate window", () => {
+  const tick = call();
+  tick(0);
+  for (let i = 1; i <= 6; i++) assert.notEqual(tick(0, {ms: 1000}), "switch");
+  assert.notEqual(tick(1, {ms: 1000}), "switch");
+  assert.equal(tick(16, {ms: 1000}), "ok");
+});
+
+test("idle foreground calls never show a video warning", () => {
+  const tick = call();
+  for (let i = 0; i < 10; i++) assert.equal(tick(0, {ms: 1000, audio: 0}), "ok");
+});
+
+test("slightly early timer callbacks cannot add an entire window to a freeze", () => {
+  const tick = call();
+  tick(0);
+  tick(45);
+  for (let i = 1; i <= 6; i++) {
+    assert.equal(tick(0, {ms: 999}) === "switch", i === 6);
+  }
+});
+
+test("replacement or muted subscriptions discard prior stall evidence", () => {
+  for (const change of [{track: null}, {track: "new"}, {errors: 1}, {ms: 9000}]) {
+    const tick = call();
+    tick(0);
+    tick(20, {ms: 1000});
+    for (let i = 1; i <= 4; i++) assert.notEqual(tick(0, {ms: 1000}), "switch");
+    assert.equal(tick(0, {ms: 1000, ...change}), "ok");
+    assert.notEqual(tick(0, {ms: 1000}), "switch");
   }
 });
 

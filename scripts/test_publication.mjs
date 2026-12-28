@@ -56,6 +56,24 @@ test("normal two-track confirmation and teardown", async t => {
   assert.equal(session.closed, false);
 });
 
+test("a prepared handoff can retire a live track while old media FINs are outstanding", async t => {
+  const {session, streams} = await fixture(t, ["ok", "ok"]);
+  const first = await session.publishConfirmedTrack(ns, "video", 1n);
+  const second = await session.publishConfirmedTrack(ns, "audio", 2n);
+  session.uniInFlight = session.uniClosing = 30;
+  const leaving = session.unpublishTrack(first);
+  await turn();
+  assert.equal(session.uniIdleResolvers.length, 1, "ordinary teardown drains media");
+  const handoff = session.unpublishTrack(second, {drainMedia: false});
+  await turn();
+  assert.equal(session.uniIdleResolvers.length, 1, "handoff does not wait for old pictures");
+  assert.equal(await handoff, true);
+  assert.equal(streams[1].writes, 2, "still send PUBLISH_DONE");
+  session.uniInFlight = session.uniClosing = 0;
+  session._notifyUniIdleIfDrained();
+  assert.equal(await leaving, true);
+});
+
 test("an expired publication releases an earlier track without waiting for the write", {timeout: 2000}, async t => {
   const {session} = await fixture(t, ["ok", "stall"]);
   const video = await session.publishConfirmedTrack(ns, "video", 1n);
