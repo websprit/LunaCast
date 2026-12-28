@@ -368,7 +368,12 @@
           "bound_tests": [
             "rtmp/rtmp_test.mbt::rtmp AMF0: round-trip and recursion depth > 8 DoS rejection",
             "rtmp/rtmp_test.mbt::rtmp chunk stream: handshake, multi-chunk reassembly, and SetChunkSize > 64KiB DoS rejection",
-            "rtmp/rtmp_test.mbt::rtmp FLV demux: H.264 avcC -> Annex-B SPS+PPS injection, H.265 hvcC, AAC-LC, Opus, and path escape guard"
+            "rtmp/rtmp_test.mbt::RTMP type 3 inherits type 0 timing only at message boundaries",
+            "rtmp/rtmp_test.mbt::RTMP writer and reader agree on negotiated chunk sizes below 128 bytes",
+            "rtmp/rtmp_test.mbt::Enhanced RTMP HEVC injects parameter sets once and preserves signed CTS",
+            "rtmp/rtmp_test.mbt::FLV video keeps the last valid decoder configuration after a rejected update",
+            "rtmp/rtmp_test.mbt::FLV video rejects an incomplete trailing NAL unit without returning a partial frame",
+            "rtmp/rtmp_test.mbt::rtmp FLV demux: H.264 avcC -> Annex-B SPS+PPS injection, AAC-LC, Opus, and path escape guard"
           ]
         }
       ],

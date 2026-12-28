@@ -69,9 +69,6 @@ fn FlvVideoDemuxer::parse_avcc_config(
   if cfg.length() < 7 || cfg[0] != b'\x01' {
     raise RtmpError("invalid AVCDecoderConfigurationRecord (avcC)")
   }
-  self.codec = "avc1.\{hex2_byte(cfg[1])}\{hex2_byte(cfg[2])}\{hex2_byte(cfg[3])}"
-  self.nal_len_size = (cfg[4].to_int() & 0x03) + 1
-  self.raw_config = cfg.to_owned()
   let num_sps = cfg[5].to_int() & 0x1F
   let mut off = 6
   let ps = Buffer(capacity=cfg.length() + 16)
@@ -106,6 +103,10 @@ fn FlvVideoDemuxer::parse_avcc_config(
     ps.write_bytesview(cfg[off:off + plen])
     off += plen
   }
+  // The ingest loop can skip a rejected update and keep using the old decoder.
+  self.codec = "avc1.\{hex2_byte(cfg[1])}\{hex2_byte(cfg[2])}\{hex2_byte(cfg[3])}"
+  self.nal_len_size = (cfg[4].to_int() & 0x03) + 1
+  self.raw_config = cfg.to_owned()
   self.param_sets_annexb = ps.to_bytes()
 }
 
@@ -117,15 +118,12 @@ fn FlvVideoDemuxer::parse_hvcc_config(
   if cfg.length() < 23 {
     raise RtmpError("invalid HEVCDecoderConfigurationRecord (hvcC)")
   }
-  self.codec = "hvc1.1.6.L120.B0"
-  self.nal_len_size = (cfg[21].to_int() & 0x03) + 1
-  self.raw_config = cfg.to_owned()
   let num_arrays = cfg[22].to_int()
   let mut off = 23
   let ps = Buffer(capacity=cfg.length() + 24)
   for _a = 0; _a < num_arrays; _a = _a + 1 {
     if off + 3 > cfg.length() {
-      break
+      raise RtmpError("truncated array header in hvcC")
     }
     let ntype = cfg[off].to_int() & 0x3F
     let num_nalus = get_u16_be(cfg, off + 1)
@@ -147,6 +145,10 @@ fn FlvVideoDemuxer::parse_hvcc_config(
       off += nlen
     }
   }
+  // Commit the new format only after every declared array has been read.
+  self.codec = "hvc1.1.6.L120.B0"
+  self.nal_len_size = (cfg[21].to_int() & 0x03) + 1
+  self.raw_config = cfg.to_owned()
   self.param_sets_annexb = ps.to_bytes()
 }
 
@@ -166,13 +168,16 @@ fn FlvVideoDemuxer::convert_length_prefixed_to_annexb(
     self.nal_len_size
   }
   let mut off = 0
-  while off + lsz <= raw.length() {
+  while off < raw.length() {
+    if raw.length() - off < lsz {
+      raise RtmpError("truncated NALU length in FLV video packet")
+    }
     let mut nlen = 0
     for i = 0; i < lsz; i = i + 1 {
       nlen = (nlen << 8) | raw[off + i].to_int()
     }
     off += lsz
-    if nlen < 0 || off + nlen > raw.length() {
+    if nlen < 0 || nlen > raw.length() - off {
       raise RtmpError("truncated length-prefixed NALU in FLV video packet")
     }
     if nlen > 0 {

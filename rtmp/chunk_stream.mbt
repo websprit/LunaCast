@@ -274,7 +274,9 @@ pub fn RtmpChunkReader::feed(
     // Commit header state once full chunk payload is available.
     if fmt == 0 {
       st.timestamp = if hdr_ext { ext_ts_val } else { hdr_ts }
-      st.ts_delta = 0U
+      // RTMP 1.0 §5.3.1.2.4: a new type 3 message after type 0
+      // inherits the absolute timestamp as its delta.
+      st.ts_delta = st.timestamp
       st.msg_len = hdr_len
       st.msg_type_id = hdr_type
       st.msg_stream_id = hdr_sid
@@ -360,14 +362,19 @@ pub fn encode_rtmp_chunks(
   payload : BytesView,
   chunk_size~ : Int32 = 4_096,
 ) -> Bytes {
-  let cs = if chunk_size < 128 { 128 } else { chunk_size }
-  let buf = Buffer(capacity=16 + payload.length() + payload.length() / cs * 4)
+  // RTMP 1.0 §5.4.1 allows positive negotiated sizes below the 128-byte default.
+  let cs = if chunk_size <= 0 { 128 } else { chunk_size }
   let total = payload.length()
+  let use_ext = timestamp >= 0xFF_FFFFU
+  // One 11-byte message header plus a basic header and optional timestamp
+  // per chunk. An empty message still emits its first header.
+  let chunks = if total == 0 { 1 } else { 1 + (total - 1) / cs }
+  let header_bytes = if use_ext { 5 } else { 1 }
+  let buf = Buffer(capacity=11 + total + chunks * header_bytes)
   let mut off = 0
   let mut first = true
   while off < total || (total == 0 && first) {
     let take = if total - off < cs { total - off } else { cs }
-    let use_ext = timestamp >= 0xFF_FFFFU
     if first {
       buf.write_byte((csid & 0x3F).to_byte()) // fmt = 0
       put_u24_be(
