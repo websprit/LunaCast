@@ -150,6 +150,22 @@ class MeetingIssuerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.invite("board", "late", "presenter")
 
+    def test_portal_prefix_only_changes_browser_paths(self):
+        self.app = issuer.Application(self.store, ORIGIN, BINARY, self.app.seed, prefix="/meeting")
+        status, cfg = self.request(REQUEST_METHOD="GET", PATH_INFO="/api/config")
+        self.assertEqual(status, 200)
+        self.assertEqual(cfg["adminUrl"], ORIGIN + "/meeting")
+        self.assertEqual(cfg["wsUrl"], "wss://meet.example.com/meeting/ws")
+        self.assertEqual(cfg["wtUrl"], "https://meet.example.com:4433/moq")
+        status, ticket = self.request()
+        self.assertEqual(status, 200)
+        claims = decode(ticket["token"].split(".")[1])
+        self.assertEqual(claims["iss"], ORIGIN)
+        self.assertEqual(claims["aud"], cfg["wtUrl"])
+        for bad in ["/", "/meeting/", "//other", "meeting", "/../other", "/%2f", "/x?room=y", "/x#y"]:
+            with self.assertRaises(ValueError):
+                issuer.Application(self.store, ORIGIN, BINARY, self.app.seed, prefix=bad)
+
     def test_scopes_and_role_are_set_by_issuer(self):
         self.assertTrue(BINARY.exists(), "Run moon build --target native --release cmd/lunacast first")
         status, config = self.request(REQUEST_METHOD="GET", PATH_INFO="/api/config")

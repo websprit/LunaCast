@@ -115,6 +115,14 @@ curl -fsS "https://$HOST/api/config"
 curl -fsS "https://$HOST/certificate.sha256"
 ```
 
+## 在已有站点的 `/meeting/` 下共用 443 端口
+
+在可信的共享站点上，向签票服务单元添加 `Environment=MEETING_PATH_PREFIX=/meeting` 并重启签票服务。`MEETING_ORIGIN=https://HOST`、SFU 允许的来源和 JWT 签发者保持不变。路径前缀默认为空。不同路径可分开路由，同一主机上的各应用仍共享浏览器来源。
+
+将 `/meeting` 重定向到 `/meeting/`，在该路径提供 `meeting.html`，并在同一前缀下提供它引用的 JS 和 Wasm 文件。在已有 HTTPS 站点中，为 [nginx.conf](nginx.conf) 的四个精确匹配位置添加 `/meeting` 前缀。保留原有上游路径、方法限制、Origin 检查、限流和安全响应头，拒绝 `/meeting/` 下其他路径。在该站点的全部 HTTPS 和 HTTP/3 入口应用相同路由，保留原站点根路径和 API。
+
+核对 `https://HOST/meeting/api/config` 返回的 `adminUrl=https://HOST/meeting`、`wsUrl=wss://HOST/meeting/ws` 和 `wtUrl=https://HOST:4433/moq`。测试[两台 SFU](../../docs/meeting-guide.zh-CN.md#两台-sfu-接入同一场会议)时，给两名测试成员都签发发言者邀请，在下方 Chrome 命令中追加 `--peer-site https://SECOND_HOST/meeting/ --both-presenters`。测试要求双向收到加密音视频。
+
 ## 部署验证、恢复与升级
 
 - 核对 `development=false` 和 `requiresAccessCode=true`。用两张临时邀请进行通话，结束后关闭测试会议。仅代理 `/api/config`、`/api/token`、`/certificate.sha256` 和 `/ws`。公网地址不能访问管理接口。只在本机用独立指标凭据读取 `/metrics`。凭据不要出现在命令行中，不要启用请求体日志。

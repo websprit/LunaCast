@@ -301,11 +301,11 @@ async function initLobbyDefaults() {
   }
   $("btnJoin").disabled = true;
   try {
-    const response = await fetch("/api/config", {
-      cache: "no-store", mode: "same-origin", redirect: "error", signal: fetchTimeoutSignal(4000),
+    const response = await fetch(new URL("./api/config", clean), {
+      cache: "no-store", mode: "same-origin", credentials: "omit", redirect: "error", signal: fetchTimeoutSignal(4000),
     });
     if (!response.ok) throw new Error("Meeting configuration unavailable.");
-    const cfg = meetingConfig(await response.json(), location.origin);
+    const cfg = meetingConfig(await response.json(), clean.href);
     const q = clean.searchParams;
     $("roomInput").value = q.get("room") || cfg.defaultRoom || "";
     $("uidInput").value = q.get("uid") || (cfg.development ? defaultUid() : "");
@@ -372,8 +372,8 @@ async function mintMeetingTicket(config, member, maxBitrateBps) {
     try { identityToken = sessionStorage.getItem("lunacast_identity_token"); } catch {}
   }
   const payload = meetingRequest(config, member, maxBitrateBps, identityToken);
-  const resp = await fetch("/api/token", {
-    method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
+  const resp = await fetch(config.adminUrl + "/api/token", {
+    method: "POST", mode: "same-origin", credentials: "omit", redirect: "error", cache: "no-store",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload), signal: fetchTimeoutSignal(8000),
   });

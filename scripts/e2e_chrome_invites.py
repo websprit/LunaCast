@@ -83,21 +83,35 @@ class TestPortal(MeetingDevHandler):
     do_POST = api
 
 
-def deployed_call(origin, room, mode, wait_for_revocation):
-    """Only pass short-lived testing invitations via stdin. Never store media or tokens."""
-    url = urlsplit(origin)
+def deployed_site(site):
+    url = urlsplit(site)
     if (not url.hostname or not re.fullmatch(r"[a-z0-9.-]+", url.hostname)
-            or origin != "https://" + url.hostname or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", room)):
-        raise ValueError("Expected a canonical HTTPS origin and a test room")
-    key, presenter, viewer = (sys.stdin.readline().strip() for _ in range(3))
+            or site != "https://" + url.hostname + url.path
+            or not re.fullmatch(r"(?:/[A-Za-z0-9_-]+)*(?:/meeting\.html|/)?", url.path)):
+        raise ValueError("Expected a canonical HTTPS portal without query or fragment")
+    origin = "https://" + url.hostname
+    entry = url.path if url.path not in ("", "/") else "/meeting.html"
+    if not entry.endswith(("/", "/meeting.html")):
+        entry += "/"
+    return origin, origin + entry
+
+
+def deployed_call(site, room, mode, wait_for_revocation, peer_site=None, both_presenters=False):
+    """Only pass short-lived testing invitations via stdin. Never store media or tokens."""
+    first_origin, first_page = deployed_site(site)
+    second_origin, second_page = deployed_site(peer_site or site)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", room):
+        raise ValueError("Expected a test room")
+    key, first_code, second_code = (sys.stdin.readline().strip() for _ in range(3))
     if not re.fullmatch(r"[a-f0-9]{64}", key) or not all(
-            re.fullmatch(r"[A-Za-z0-9_-]{43}", value) for value in (presenter, viewer)):
+            re.fullmatch(r"[A-Za-z0-9_-]{43}", value) for value in (first_code, second_code)):
         raise ValueError("Supply a test media key, alice invitation and bob invitation on three lines")
     chrome = HttpsAwareCdpSession(find_chrome_binary(), [], trusted_https=True)
     try:
-        chrome.call("Browser.grantPermissions", {
-            "origin": origin, "permissions": ["audioCapture", "videoCapture"],
-        })
+        for origin in {first_origin, second_origin}:
+            chrome.call("Browser.grantPermissions", {
+                "origin": origin, "permissions": ["audioCapture", "videoCapture"],
+            })
 
         def wait(sid, condition, step, *, expect_disconnect=False):
             until = time.monotonic() + 40
@@ -122,8 +136,8 @@ def deployed_call(origin, room, mode, wait_for_revocation):
             detail = re.sub(r"[A-Za-z0-9._-]{32,}", "[redacted]", str(info))
             raise RuntimeError("Timed out waiting for " + step + ". " + detail)
 
-        def join(uid, code, transport):
-            sid = create_page_session(chrome, origin + f"/meeting.html?room={room}&uid={uid}")
+        def join(page, uid, code, transport):
+            sid = create_page_session(chrome, page + f"?room={room}&uid={uid}")
             wait(sid, "document.querySelector('#btnJoin')?.disabled === false", "verified configuration")
             chrome.call("Page.bringToFront", session_id=sid)
             if not eval_await(chrome, sid, """(() => {
@@ -140,12 +154,12 @@ def deployed_call(origin, room, mode, wait_for_revocation):
                         throw error;
                     }
                 };
-                return isSecureContext && !window.__lunacastMeeting && location.origin;
-            })()""") == origin:
+                return isSecureContext && !window.__lunacastMeeting && location.origin + location.pathname;
+            })()""") == page:
                 raise RuntimeError("Insecure or redirected portal")
             try:
                 eval_await(chrome, sid, f"""(() => {{
-                  if (location.origin !== {json.dumps(origin)}) return;
+                  if (location.origin + location.pathname !== {json.dumps(page)}) return;
                   el('accessCodeInput').value = {json.dumps(code)};
                   el('e2eeKeyInput').value = {json.dumps(key)};
                   el('transportSelect').value = {json.dumps(transport)};
@@ -158,28 +172,32 @@ def deployed_call(origin, room, mode, wait_for_revocation):
                  uid + " encrypted join")
             return sid
 
-        alice = join("alice", presenter, mode)
-        bob = join("bob", viewer, "ws")
-        wait(bob, "Number(el('statVideoRx').textContent) > 0 && Number(el('statAudioRx').textContent) > 0",
-             "encrypted media")
-        if not chrome.eval_json(bob, """el('btnToggleScreen').hidden && el('localTile').hidden &&
+        alice = join(first_page, "alice", first_code, mode)
+        bob = join(second_page, "bob", second_code, "ws")
+        receiving = "Number(el('statVideoRx').textContent) > 0 && Number(el('statAudioRx').textContent) > 0"
+        wait(bob, receiving, "encrypted media from alice")
+        if both_presenters:
+            wait(alice, receiving, "encrypted media from bob")
+            print("CHROME_BIDIRECTIONAL_INVITES_OK")
+        elif not chrome.eval_json(bob, """el('btnToggleScreen').hidden && el('localTile').hidden &&
                 window.captureState === undefined && !el('localVideo').srcObject"""):
             raise RuntimeError("Viewer unexpectedly requested media or has publishing controls")
-        for sid, role in [(alice, "presenter"), (bob, "viewer")]:
+        for sid, role in [(alice, "presenter"), (bob, "second presenter" if both_presenters else "viewer")]:
             wt = chrome.eval_json(sid, "el('badgeTransport').textContent.startsWith('WebTransport')")
             print(role, "WebTransport" if wt else "WSS")
         if wait_for_revocation:
             # The operator uses a separate SSH session. No administrative
             # credential or control endpoint belongs in the browser.
             print("CHROME_READY_FOR_REVOCATION", flush=True)
-            for sid, uid, code in [(alice, "alice", presenter), (bob, "bob", viewer)]:
+            for sid, uid, code, page in [(alice, "alice", first_code, first_page),
+                                         (bob, "bob", second_code, second_page)]:
                 wait(sid, """el('meetingPanel').hidden && !el('lobbyError').hidden &&
                      !el('localVideo').srcObject""", uid + " removal", expect_disconnect=True)
                 try:
                     denied = eval_await(chrome, sid, f"""(async () => {{
-                        if (location.origin !== {json.dumps(origin)}) return false;
-                        const response = await fetch("/api/token", {{
-                            method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
+                        if (location.origin + location.pathname !== {json.dumps(page)}) return false;
+                        const response = await fetch(new URL("./api/token", location.href), {{
+                            method: "POST", mode: "same-origin", credentials: "omit", redirect: "error", cache: "no-store",
                             headers: {{"Content-Type": "application/json"}},
                             body: JSON.stringify({{room: {json.dumps(room)}, uid: {json.dumps(uid)},
                                                  accessCode: {json.dumps(code)}}}),
@@ -203,6 +221,9 @@ def deployed_call(origin, room, mode, wait_for_revocation):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--site")
+    parser.add_argument("--peer-site", help="Optional second HTTPS portal for bob, including its path")
+    parser.add_argument("--both-presenters", action="store_true",
+                        help="Use two presenter invitations and require encrypted media in both directions")
     parser.add_argument("--room")
     parser.add_argument("--mode", choices=("auto", "ws", "wt"), default="auto")
     parser.add_argument("--wait-for-revocation", action="store_true",
@@ -213,9 +234,10 @@ def main():
     if args.site:
         if not args.room:
             parser.error("Specify a disposable --room on --site")
-        return deployed_call(args.site, args.room, args.mode, args.wait_for_revocation)
-    if args.wait_for_revocation:
-        parser.error("--wait-for-revocation requires --site")
+        return deployed_call(args.site, args.room, args.mode, args.wait_for_revocation,
+                             args.peer_site, args.both_presenters)
+    if args.wait_for_revocation or args.peer_site or args.both_presenters:
+        parser.error("Deployed call options require --site")
     with ExitStack() as stack:
         temp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         seed = temp / "signing"

@@ -38,6 +38,24 @@ test("production destinations match exact scheme, host, port and path, including
   assert.throws(() => validateTicketTargets(trusted, {certSha256: "f".repeat(64)}));
 });
 
+test("a shared HTTPS site pins the digest and WS to the meeting directory", () => {
+  const scoped = {...cfg, adminUrl: origin + "/meeting", wsUrl: "wss://meet.example.com/meeting/ws"};
+  for (const href of [origin + "/meeting/", origin + "/meeting/meeting.html?room=team"]) {
+    const trusted = meetingConfig(scoped, href);
+    assert.equal(trusted.adminUrl, origin + "/meeting");
+    assert.equal(trusted.wsUrl, scoped.wsUrl);
+    assert.equal(trusted.wtUrl, cfg.wtUrl);
+    for (const bad of [
+      {adminUrl: origin}, {adminUrl: origin + "/another"}, {wsUrl: cfg.wsUrl},
+      {wsUrl: "wss://meet.example.com/meeting/../ws"}, {wtUrl: cfg.wtUrl + "/meeting"},
+    ]) {
+      assert.throws(() => meetingConfig({...scoped, ...bad}, href));
+      assert.throws(() => validateTicketTargets(trusted, bad));
+    }
+  }
+  assert.throws(() => meetingConfig(scoped, origin + "/meeting.html"));
+});
+
 test("only explicit local development may use HTTP, and that config still pins WS and WT", () => {
   const url = "http://127.0.0.1:8090";
   const dev = meetingConfig({...cfg, development: true, adminUrl: url,

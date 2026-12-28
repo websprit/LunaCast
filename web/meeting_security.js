@@ -13,18 +13,22 @@ export function cleanMeetingUrl(href) {
   return url;
 }
 
-export function meetingConfig(data, origin) {
-  const page = new URL(origin);
+export function meetingConfig(data, href) {
+  const page = new URL(href);
+  // Pin the whole portal to the landing page's directory, including on a
+  // shared host where the origin's root paths belong to another application.
+  const prefix = new URL(".", page).pathname.slice(0, -1);
   const dev = data.development === true;
   const localHttp = dev && page.protocol === "http:" && loopback(page.hostname);
   if (typeof data.development !== "boolean" || (!localHttp && page.protocol !== "https:") ||
-      data.adminUrl !== page.origin || (!dev && data.requiresAccessCode !== true)) {
+      !/^(?:\/[A-Za-z0-9_-]+)*$/.test(prefix) || data.adminUrl !== page.origin + prefix ||
+      (!dev && data.requiresAccessCode !== true)) {
     throw new Error("Invalid meeting portal configuration.");
   }
   const wt = new URL(data.wtUrl);
   const ws = new URL(data.wsUrl);
   if (data.wtUrl !== "https://" + wt.host + "/moq" ||
-      data.wsUrl !== (localHttp ? "ws://" : "wss://") + ws.host + "/ws" ||
+      data.wsUrl !== (localHttp ? "ws://" : "wss://") + ws.host + prefix + "/ws" ||
       (localHttp && !loopback(ws.hostname)) ||
       (!dev && (wt.host !== page.hostname + ":4433" || ws.host !== page.host)) ||
       (data.certSha256 && !hash.test(data.certSha256))) {

@@ -115,6 +115,14 @@ curl -fsS "https://$HOST/api/config"
 curl -fsS "https://$HOST/certificate.sha256"
 ```
 
+## Sharing port 443 under `/meeting/`
+
+On a trusted shared site, add `Environment=MEETING_PATH_PREFIX=/meeting` to the issuer unit and restart the issuer. Keep `MEETING_ORIGIN=https://HOST`, the SFU origin and the JWT issuer unchanged. The default prefix is empty. A path separates routes but shares the browser origin with other applications on the host.
+
+Redirect `/meeting` to `/meeting/`, serve `meeting.html` there and serve its relative JS and Wasm files under the same prefix. In the existing HTTPS server, prefix the four exact Nginx locations in [nginx.conf](nginx.conf) with `/meeting`. Keep their upstream paths, method restrictions, Origin checks, rate limits and security headers. Reject other paths under `/meeting/`. Apply these routes to every HTTPS and HTTP/3 frontend for this host. Leave the existing site's root and API routes unchanged.
+
+Check `https://HOST/meeting/api/config` for `adminUrl=https://HOST/meeting`, `wsUrl=wss://HOST/meeting/ws` and `wtUrl=https://HOST:4433/moq`. To test [two SFUs](../../docs/meeting-guide.md#two-sfus-in-one-meeting), give both test participants presenter invitations and add `--peer-site https://SECOND_HOST/meeting/ --both-presenters` to the Chrome command below. The test requires encrypted audio and video in both directions.
+
 ## Verification, recovery and upgrades
 
 - Expect `development=false` and `requiresAccessCode=true`. Test a private room with two disposable invitations and then close it. The only proxy routes are `/api/config`, `/api/token`, `/certificate.sha256` and `/ws`. Admin routes must stay unavailable on the public host. Send `/metrics` requests locally using only the separate metrics credential. Do not put credentials on command lines or enable request body logging.

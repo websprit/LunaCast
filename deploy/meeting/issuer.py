@@ -212,15 +212,18 @@ def unique_object(items):
 
 
 class Application:
-    def __init__(self, store, origin, binary, seed):
+    def __init__(self, store, origin, binary, seed, *, prefix=""):
         url = urlsplit(origin)
         suffix = f":{url.port}" if url.port and url.port != 443 else ""
         if (not url.hostname or not re.fullmatch(r"[a-z0-9.-]+", url.hostname)
                 or origin != "https://" + url.hostname + suffix):
             raise ValueError("expected a canonical HTTPS origin")
+        if not re.fullmatch(r"(?:/[A-Za-z0-9_-]+)*", prefix):
+            raise ValueError("expected an empty prefix or a path such as /meeting")
         self.store = store
         self.origin = origin
         self.host = url.netloc
+        self.prefix = prefix
         self.binary = str(Path(binary).resolve(strict=True))
         self.seed = Path(seed).absolute()
         private_file(self.seed)
@@ -269,7 +272,8 @@ class Application:
         if env["PATH_INFO"] == "/api/config" and env["REQUEST_METHOD"] == "GET":
             return 200, {
                 "development": False, "requiresAccessCode": True,
-                "wtUrl": self.audience, "adminUrl": self.origin, "wsUrl": "wss://" + self.host + "/ws",
+                "wtUrl": self.audience, "adminUrl": self.origin + self.prefix,
+                "wsUrl": "wss://" + self.host + self.prefix + "/ws",
             }
         if env["PATH_INFO"] != "/api/token" or env["REQUEST_METHOD"] != "POST":
             return 404, {"error": "Not found"}
@@ -311,6 +315,7 @@ class Application:
 
 def create_app():
     app = Application(Store(os.environ["MEETING_DB"]), os.environ["MEETING_ORIGIN"],
-                      os.environ["LUNACAST_BIN"], os.environ["MEETING_ED25519_SEED_FILE"])
+                      os.environ["LUNACAST_BIN"], os.environ["MEETING_ED25519_SEED_FILE"],
+                      prefix=os.environ.get("MEETING_PATH_PREFIX", ""))
     app.preflight()
     return app
