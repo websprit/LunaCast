@@ -347,7 +347,7 @@ fn is_forbidden_ipv6_bytes(b : FixedArray[Byte]) -> Bool {
   if zero_10 && b[10] == b'\xFF' && b[11] == b'\xFF' {
     return is_forbidden_ipv4_bytes(b[12], b[13], b[14], b[15])
   }
-  // IPv4-translated `::ffff:0:0:0/96` (`0:0:0:0:0:ffff:0:0/96`)
+  // IPv4-translated addresses have ffff in the fifth group, then 0000.
   let mut zero_8 = true
   for i = 0; i < 8; i = i + 1 {
     if b[i] != b'\x00' {
@@ -356,10 +356,10 @@ fn is_forbidden_ipv6_bytes(b : FixedArray[Byte]) -> Bool {
     }
   }
   if zero_8 &&
-    b[8] == b'\x00' &&
-    b[9] == b'\x00' &&
-    b[10] == b'\xFF' &&
-    b[11] == b'\xFF' {
+    b[8] == b'\xFF' &&
+    b[9] == b'\xFF' &&
+    b[10] == b'\x00' &&
+    b[11] == b'\x00' {
     return true
   }
   // NAT64 Well-Known Prefix `64:ff9b::/96` & Local-Use `64:ff9b:1::/48`
@@ -379,6 +379,10 @@ fn is_forbidden_ipv6_bytes(b : FixedArray[Byte]) -> Bool {
   }
   // Teredo `2001::/32`, Benchmarking `2001:2::/48`, ORCHID `2001:10::/28` & `2001:20::/28`
   if b[0] == b'\x20' && b[1] == b'\x01' {
+    // Documentation prefix, equivalent to the IPv4 TEST-NET ranges.
+    if b[2] == b'\x0D' && b[3] == b'\xB8' {
+      return true
+    }
     if b[2] == b'\x00' && b[3] == b'\x00' {
       return true
     }

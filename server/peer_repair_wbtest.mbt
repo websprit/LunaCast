@@ -16,6 +16,7 @@ fn RepairTestPeer::new(
   auth~ : AuthVerifier = AuthVerifier::new(),
   alpn~ : String = "moqt-23",
   mesh~ : Bool = false,
+  bind_setup~ : Bool = true,
   wt_sessions~ : UInt64 = 1UL,
   ingress~ : IngressBudget = IngressBudget::new(0),
 ) -> RepairTestPeer raise {
@@ -74,7 +75,7 @@ fn RepairTestPeer::new(
     wt_max_sessions=wt_sessions,
     ingress~,
   )
-  if alpn == "moqt-23" {
+  if alpn == "moqt-23" && bind_setup {
     let setup = @session.MoqtSession::new(Client).build_setup()
     ignore(pc.moqt.build_setup())
     pc.moqt.on_uni_stream_data(2UL, setup[:], false, _ => ())

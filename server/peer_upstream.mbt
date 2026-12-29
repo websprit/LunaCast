@@ -213,6 +213,7 @@ fn deliver_downstream_ctrl_to_peer(
   dc : @relay.DownstreamControl,
   now_us : Int64,
   find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
+  relay : @relay.RelayEngine,
   on_ws_dc~ : (@relay.DownstreamControl) -> Unit = _ => (),
 ) -> Unit {
   match dc {
@@ -246,26 +247,42 @@ fn deliver_downstream_ctrl_to_peer(
       track_properties~,
     ) =>
       if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {
-        let send_skipped = fn() -> Unit {
-          for entry in target_conn.req_streams {
-            if entry.1 is SubTracks(rid, pfx) && rid == subscribe_tracks_req_id {
-              let pfx_len = pfx.parts.length()
-              let sfx_parts : Array[Bytes] = []
-              for i = pfx_len; i < track.track_ns.parts.length(); i = i + 1 {
-                sfx_parts.push(track.track_ns.parts[i])
-              }
-              ignore(
-                target_conn.moqt.send_namespace_msg(
-                  entry.0,
-                  @wire.ControlMsg::PublishSkipped(
-                    suffix={ parts: sfx_parts, },
-                    name=track.name,
-                  ),
-                ),
+        let mut parent = None
+        for (sid, kind) in target_conn.req_streams {
+          if kind is SubTracks(rid, prefix, children) &&
+            rid == subscribe_tracks_req_id {
+            parent = Some((sid, prefix, children))
+            break
+          }
+        }
+        let rollback = fn() {
+          ignore(
+            relay.unsubscribe(peer, sub_req_id, on_upstream=action => {
+              dispatch_upstream_action(
+                action,
+                now_us,
+                (now_us / 1000L).reinterpret_as_uint64(),
+                find_conn_by_peer,
+                relay,
+                ws_peers=target_conn.ws_peers,
               )
-              target_conn.flush_moqt(target_sess, now_us)
-              break
-            }
+            }),
+          )
+        }
+        guard parent is Some((parent_sid, prefix, children)) else {
+          rollback()
+          return
+        }
+        let send_skipped = fn() -> Unit {
+          rollback()
+          if extract_ns_suffix(prefix, track.track_ns) is Some(suffix) {
+            ignore(
+              target_conn.moqt.send_namespace_msg(
+                parent_sid,
+                @wire.ControlMsg::PublishSkipped(suffix~, name=track.name),
+              ),
+            )
+            target_conn.flush_moqt(target_sess, now_us)
           }
         }
         if target_conn.req_streams.length() >= max_req_streams_per_conn {
@@ -300,6 +317,7 @@ fn deliver_downstream_ctrl_to_peer(
             track_properties~,
           )
           if target_conn.moqt.send_request(srv_bsid, pub_msg) {
+            children.insert(srv_bsid)
             target_conn.req_streams.push((srv_bsid, SubSubscribe(sub_req_id)))
             target_conn.flush_moqt(target_sess, now_us)
           } else {
@@ -309,6 +327,8 @@ fn deliver_downstream_ctrl_to_peer(
         } else {
           send_skipped()
         }
+      } else {
+        ignore(relay.unsubscribe(peer, sub_req_id))
       }
     @relay.PublishStateChanged(peer~, req_id~, params~) =>
       if find_conn_by_peer(peer) is Some((target_conn, target_sess)) {

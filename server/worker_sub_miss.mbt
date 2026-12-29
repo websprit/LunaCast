@@ -74,18 +74,20 @@ fn WorkerRuntime::reap_idle_cascade_pulls(
       ignore(l2.stop_q.try_put(()) catch { _ => false })
     }
   }
-  let idle_l3 : Array[(Bytes, UInt16, @wire.FullTrackName)] = []
+  let idle_l3 : Array[Bytes] = []
   for tkey, l3 in self.active_l3_pulls {
     if now_ms >= l3.opened_ms &&
       now_ms - l3.opened_ms >= 80UL &&
       !self.has_cascade_consumers(l3.track) {
-      idle_l3.push((tkey, l3.origin_node, l3.track))
+      // Keep ownership until cancellation is queued. A saturated queue is
+      // retried at the next sweep if demand has not returned by then.
+      if (self.mesh_commands.try_put(StopPull(l3)) catch { _ => false }) {
+        idle_l3.push(tkey)
+      }
     }
   }
-  for item in idle_l3 {
-    let (tkey, onid, tr) = item
+  for tkey in idle_l3 {
     self.active_l3_pulls.remove(tkey)
-    ignore(self.pending_mesh_unsubs.try_put((onid, tr)) catch { _ => false })
   }
 }
 
@@ -190,20 +192,22 @@ fn WorkerRuntime::handle_sub_miss(
       }
     }
     let (first_node, first_addr, first_hop) = ranked[0]
-    let put_ok = self.pending_mesh_reqs.try_put(
-      (first_node, first_addr, first_hop, track),
+    let pull : ActiveL3Pull = {
+      track,
+      origin_node: first_node,
+      opened_ms: now_ms,
+      candidates: ranked,
+      next_cand_idx: 1,
+      saw_frame: false,
+    }
+    let put_ok = self.mesh_commands.try_put(
+      StartPull(pull, first_addr, first_hop),
     ) catch {
       _ => false
     }
     if put_ok {
       self.cascade_upstream_pulls_total += 1UL
-      self.active_l3_pulls[tkey] = {
-        track,
-        origin_node: first_node,
-        opened_ms: now_ms,
-        candidates: ranked,
-        next_cand_idx: 1,
-      }
+      self.active_l3_pulls[tkey] = pull
       return true
     }
   }

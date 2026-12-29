@@ -202,8 +202,12 @@ pub async fn WorkerRuntime::run(
     self.close_l2_ctrl_conns()
     let now_us = ctx.clock.now_us()
     let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-    if !self.draining {
-      self.draining = true
+    // GOAWAY sets the local flag before this defer. Only worker zero owns
+    // the node lease, and the local flag does not confirm a directory write.
+    self.draining = true
+    if self.cfg.worker_slot == b'\x00' &&
+      dir.get_node(self.cfg.node_id, now_ms~) is Some(record) &&
+      !(record.status is Draining) {
       ignore(
         dir.mark_node_draining(self.cfg.node_id, now_ms~) catch {
           _ => None

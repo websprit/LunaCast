@@ -219,11 +219,7 @@ fn ActivePeerConn::retire_delta(
   relay : @relay.RelayEngine,
   slot : OutUniTrack,
 ) -> Unit {
-  let code = if self.is_wt {
-    @webtransport_h3.wt_app_code_to_h3(@wire.reset_delivery_timeout.to_uint())
-  } else {
-    @wire.reset_delivery_timeout
-  }
+  let code = self.wire_stream_error(@wire.reset_delivery_timeout)
   if self.media_trace is Some(trace) {
     trace.finish(slot.quic_sid, true, expired=true)
   }

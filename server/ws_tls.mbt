@@ -199,20 +199,6 @@ priv enum HttpHeadReadResult {
 }
 
 ///|
-fn find_crlf_crlf(data : BytesView) -> Int32 {
-  let n = data.length()
-  for i = 0; i + 3 < n; i = i + 1 {
-    if data.unsafe_get(i) == b'\r' &&
-      data.unsafe_get(i + 1) == b'\n' &&
-      data.unsafe_get(i + 2) == b'\r' &&
-      data.unsafe_get(i + 3) == b'\n' {
-      return i
-    }
-  }
-  -1
-}
-
-///|
 /// Bounded incremental HTTP/1.1 header reader preventing remote OOM & Slowloris DoS.
 async fn[S : @io.Reader] tls_read_http1_head_bounded(
   tls_conn : S,
@@ -222,6 +208,9 @@ async fn[S : @io.Reader] tls_read_http1_head_bounded(
   let buf = Buffer(capacity=512)
   let scratch = FixedArray::make(1024, b'\x00')
   let deadline = @async.now() + timeout_ms
+  // Count only bytes which cannot belong to the CRLF CRLF terminator.
+  // Carry the partial match across reads without rescanning the entire head.
+  let mut matched = 0
   while true {
     let rem_ms = (deadline - @async.now()).to_int()
     if rem_ms <= 0 {
@@ -237,26 +226,29 @@ async fn[S : @io.Reader] tls_read_http1_head_bounded(
       return HeadClosed
     }
     for i = 0; i < n; i = i + 1 {
-      buf.write_byte(scratch[i])
-    }
-    let cur = buf.to_bytes()
-    let end_idx = find_crlf_crlf(cur[:])
-    if end_idx >= 0 {
-      if end_idx > max_bytes {
+      let ch = scratch[i]
+      buf.write_byte(ch)
+      matched = if ch == b'\r' {
+        if matched == 2 {
+          3
+        } else {
+          1
+        }
+      } else if ch == b'\n' && (matched == 1 || matched == 3) {
+        matched + 1
+      } else {
+        0
+      }
+      if buf.length() - matched > max_bytes {
         return HeadTooLarge
       }
-      let head_str = @cluster.decode_utf8_strict(cur[0:end_idx]) catch {
-        _ => return HeadClosed
+      if matched == 4 {
+        let head = buf.to_bytes()
+        let text = @cluster.decode_utf8_strict(head[:head.length() - 4]) catch {
+          _ => return HeadClosed
+        }
+        return HeadOk(text, Bytes::from_array(scratch[i + 1:n]))
       }
-      let leftover = if end_idx + 4 < cur.length() {
-        cur[end_idx + 4:].to_owned()
-      } else {
-        b""
-      }
-      return HeadOk(head_str, leftover)
-    }
-    if cur.length() > max_bytes {
-      return HeadTooLarge
     }
   }
   HeadClosed

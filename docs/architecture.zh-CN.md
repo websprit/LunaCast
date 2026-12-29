@@ -174,7 +174,7 @@ flowchart TD
 ```
 
 ### 4.1 削减跳数的四项关键设计
-1. **进程模型**。单 Worker 直接绑定 UDP。配置 `--workers=N` 且 `N > 1` 时，一个常驻监督进程用同一可执行文件启动 N 个 Worker，通过 `--supervisor-ctrl` 监控并重启失效的槽位。四个 Worker 共使用五个进程。这一设计增加一份运行时开销，使 Worker 0 退出时仍有独立的故障恢复能力。Worker 0 负责节点目录对接，经 `loop_op_dir_*` 控制帧向同级 Worker 传递更新。
+1. **进程模型**。单 Worker 直接绑定 UDP。配置 `--workers=N` 且 `N > 1` 时，一个常驻监督进程用同一可执行文件启动 N 个 Worker，通过 `--supervisor-ctrl` 监控并重启失效的槽位。四个 Worker 共使用五个进程。首次启动或重启时，两种调度方式都会等待 Worker 上报地址，并通过经过身份验证的回环 TCP 连接，等新地址表中的所有 Worker 确认已安装该表。eBPF 调度还要等待 UDP 套接字注册。恢复时如有确认失败，替代进程会等到下一次同步成功再接收流量。这一设计增加一份运行时开销，使 Worker 0 退出时仍有独立的故障恢复能力。Worker 0 负责节点目录对接，经 `loop_op_dir_*` 控制帧向同级 Worker 传递更新。
 2. **房间亲和**通过接入 URL 或信令提示，优先将同一房间的成员引导到同一 Worker，使用进程内零拷贝扇出。分布在不同 Worker 的成员通过级联互通。
 3. **Level 2 同机跨 Worker：32 字节定长直通帧（砍掉二次协议栈！）**：
    - 同机 Worker 均为同版本可信进程，基于全平台统一的 `127.0.0.1` Loopback TCP（`TCP_NODELAY` + 启动随机 256-bit HMAC 握手），使用**定长 32 字节二进制帧头 + 原始 `raw_props` + `payload` 直通**：

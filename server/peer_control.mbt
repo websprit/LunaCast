@@ -78,12 +78,31 @@ fn ActivePeerConn::dispatch_moqt_events(
   on_sub_ok_ms~ : (UInt64) -> Unit = _ => (),
   on_upstream_ok_ms~ : (UInt64) -> Unit = _ => (),
 ) -> Unit {
+  // A FETCH reader can call back while it owns the current stream. Cancel
+  // after returning from the reader and before handling OK or FIN.
+  for i = self.upstream_fetches.length() - 1; i >= 0; i = i - 1 {
+    if self.upstream_fetches[i].forwarding_failed {
+      let fp = self.upstream_fetches.remove(i)
+      ignore(self.moqt.cancel_request(fp.srv_bsid))
+      ignore(self.moqt.stop_fetch_data(fp.up_req_id))
+      fail_upstream_fetch(
+        fp, @wire.req_err_internal_error, b"cannot forward complete FETCH", now_us,
+        find_conn_by_peer,
+      )
+    }
+  }
   guard self.moqt.take_events_if_any() is Some(events) else { return }
   let deliver_ns_notify = fn(note : @relay.NamespaceNotify) -> Unit {
     deliver_ns_notify_to_peer(note, now_us, find_conn_by_peer, on_ws_ns~)
   }
   let deliver_downstream_ctrl = fn(dc : @relay.DownstreamControl) -> Unit {
-    deliver_downstream_ctrl_to_peer(dc, now_us, find_conn_by_peer, on_ws_dc~)
+    deliver_downstream_ctrl_to_peer(
+      dc,
+      now_us,
+      find_conn_by_peer,
+      relay,
+      on_ws_dc~,
+    )
   }
   let handle_upstream = fn(uact : @relay.UpstreamAction) -> Unit {
     dispatch_upstream_action(
@@ -395,7 +414,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                 ) {
                 @relay.Ok(..) => {
                   self.req_streams.push(
-                    (stream_id, SubTracks(request_id, prefix)),
+                    (stream_id, SubTracks(request_id, prefix, Set([]))),
                   )
                   ignore(self.moqt.respond_ok(stream_id))
                   for dc in initial_dcs {
@@ -693,7 +712,11 @@ fn ActivePeerConn::dispatch_moqt_events(
                 on_upstream=handle_upstream,
               ),
             )
-          Some(SubTracks(orig_req_id, _)) =>
+          Some(SubTracks(orig_req_id, _, children)) => {
+            for child in children {
+              ignore(self.remove_req_stream(child))
+              ignore(self.moqt.cancel_request(child))
+            }
             ignore(
               relay.unsubscribe_tracks(
                 self.peer_id,
@@ -701,6 +724,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                 on_upstream=handle_upstream,
               ),
             )
+          }
           Some(SubNamespace(orig_req_id, watch)) =>
             ignore(
               relay.unsubscribe_namespace(

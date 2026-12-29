@@ -18,6 +18,7 @@ priv struct UpstreamFetchProxy {
   mut responded : Bool
   mut down_uni_sid : UInt64?
   mut fetch_eof : Bool
+  mut forwarding_failed : Bool
   repair : RepairBatch?
   pending_wire : Buffer
   writer : @wire.FetchWriter
@@ -82,7 +83,8 @@ fn fail_upstream_fetch(
       )
       d_conn.flush_moqt(d_sess, now_us)
     } else if fp.down_uni_sid is Some(usid) {
-      d_sess.reset(usid, @wire.reset_internal_error)
+      let code = d_conn.wire_stream_error(@wire.reset_internal_error)
+      d_sess.reset(usid, code)
     }
   }
 }
@@ -164,6 +166,7 @@ fn open_upstream_fetch_proxy(
     responded: false,
     down_uni_sid: None,
     fetch_eof: false,
+    forwarding_failed: false,
     repair: batch,
     pending_wire: Buffer(capacity=256),
     writer: @wire.FetchWriter::new(descending~),
@@ -183,132 +186,105 @@ fn open_upstream_fetch_proxy(
 }
 
 ///|
-fn UpstreamFetchProxy::emit_wire(
+/// Re-encode the upstream stream for a different request ID. FETCH markers
+/// have their own wire values and are distinct from subgroup object status.
+fn UpstreamFetchProxy::encode_chunk(
   self : UpstreamFetchProxy,
-  chunk : Bytes,
-  find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
-) -> Unit {
-  if chunk.is_empty() {
+  ch : @wire.ObjectChunk,
+  out : Buffer,
+) -> Unit raise {
+  if ch.status == @wire.fetch_end_of_group ||
+    ch.status == @wire.fetch_end_of_track {
+    self.writer.write_end(out, ch.status == @wire.fetch_end_of_track)
     return
   }
-  match self.down_uni_sid {
-    Some(usid) =>
-      if find_conn_by_peer(self.down_peer) is Some((_, d_sess)) {
-        d_sess.write(usid, chunk, fin=false)
-      }
-    None =>
-      // Unidirectional FETCH_HEADER stream arrived before bidirectional REQUEST_OK:
-      // buffer up to 4 MiB and flush atomically when REQUEST_OK opens `down_uni_sid`!
-      if self.pending_wire.length() + chunk.length() <= 4_194_304 {
-        self.pending_wire.write_bytesview(chunk[:])
-      }
+  if ch.status != @wire.obj_status_normal {
+    self.writer.write_end_of_range(out, ch.status, ch.group_id, ch.object_id)
+    return
+  }
+  if ch.offset == 0 && ch.data.length() == ch.payload_len {
+    self.writer.write_object(
+      out,
+      ch.group_id,
+      Some(ch.subgroup_id),
+      ch.object_id,
+      ch.priority,
+      ch.properties,
+      ch.data,
+    )
+    return
+  }
+  if ch.offset == 0 {
+    guard ch.payload_len <= 2_097_152 else { fail("FETCH reassembly limit") }
+    self.cur_gid = ch.group_id
+    self.cur_oid = ch.object_id
+    self.cur_sg = Some(ch.subgroup_id)
+    self.cur_prio = ch.priority
+    self.cur_props = ch.properties.to_owned()
+    self.cur_buf = Some(Buffer(capacity=ch.payload_len))
+    self.cur_total = ch.payload_len
+  }
+  guard self.cur_buf is Some(b) &&
+    self.cur_gid == ch.group_id &&
+    self.cur_oid == ch.object_id &&
+    self.cur_sg == Some(ch.subgroup_id) &&
+    self.cur_total == ch.payload_len &&
+    b.length() == ch.offset &&
+    ch.data.length() <= self.cur_total - ch.offset else {
+    fail("inconsistent FETCH object offset")
+  }
+  b.write_bytesview(ch.data)
+  if b.length() == self.cur_total {
+    self.cur_buf = None
+    self.writer.write_object(
+      out,
+      self.cur_gid,
+      self.cur_sg,
+      self.cur_oid,
+      self.cur_prio,
+      self.cur_props[:],
+      b.to_bytes()[:],
+    )
+    self.cur_props = b""
   }
 }
 
 ///|
-/// Forward one object chunk decoded from an upstream `FETCH` stream onto the waiting downstream
-/// subscriber's unidirectional `FETCH_HEADER` stream.
+/// Forward complete objects only. Report an explicit error if a limit is
+/// exceeded so a partial result cannot be mistaken for a successful FIN.
 fn ActivePeerConn::forward_upstream_fetch_chunk(
   self : ActivePeerConn,
   ch : @wire.ObjectChunk,
   find_conn_by_peer : (@relay.PeerId) -> (ActivePeerConn, @driver.QuicPeer)?,
 ) -> Unit {
   for fp in self.upstream_fetches {
-    if fp.up_req_id != ch.request_id {
-      continue
-    }
-    if fp.repair is Some(batch) && !batch.accept_chunk(ch) {
+    guard fp.up_req_id == ch.request_id else { continue }
+    if fp.forwarding_failed ||
+      (fp.repair is Some(batch) && !batch.accept_chunk(ch)) {
       return
     }
     let out = Buffer(capacity=ch.data.length() + 48)
-    let sg_opt : UInt64? = Some(ch.subgroup_id)
-    if ch.status != @wire.obj_status_normal {
-      let wrote = try {
-        if ch.status == @wire.obj_status_end_of_group {
-          fp.writer.write_end(out, false)
-        } else if ch.status == @wire.obj_status_end_of_track {
-          fp.writer.write_end(out, true)
-        } else if ch.status == @wire.fetch_end_of_nonexistent_range ||
-          ch.status == @wire.fetch_end_of_unknown_range ||
-          ch.status == @wire.fetch_end_of_gone_range ||
-          ch.status == @wire.fetch_end_of_timed_out_range {
-          fp.writer.write_end_of_range(
-            out,
-            ch.status,
-            ch.group_id,
-            ch.object_id,
-          )
-        }
-        true
-      } catch {
-        _ => false
-      }
-      if wrote && out.length() > 0 {
-        fp.emit_wire(out.to_bytes(), find_conn_by_peer)
-      }
-      return
-    }
-    // Single-chunk complete object fast path.
-    if ch.offset == 0 && ch.data.length() == ch.payload_len {
-      let wrote = try {
-        fp.writer.write_object(
-          out,
-          ch.group_id,
-          sg_opt,
-          ch.object_id,
-          ch.priority,
-          ch.properties,
-          ch.data,
-        )
-        true
-      } catch {
-        _ => false
-      }
-      if wrote && out.length() > 0 {
-        fp.emit_wire(out.to_bytes(), find_conn_by_peer)
-      }
-      return
-    }
-    // Multi-chunk object bounded reassembly (cap 2 MiB per fetched object).
-    if ch.offset == 0 {
-      if ch.payload_len > 2_097_152 {
-        fp.cur_buf = None
+    fp.encode_chunk(ch, out) catch {
+      _ => {
+        fp.forwarding_failed = true
         return
       }
-      let b = Buffer(capacity=ch.payload_len)
-      b.write_bytesview(ch.data)
-      fp.cur_gid = ch.group_id
-      fp.cur_oid = ch.object_id
-      fp.cur_sg = sg_opt
-      fp.cur_prio = ch.priority
-      fp.cur_props = ch.properties.to_owned()
-      fp.cur_buf = Some(b)
-      fp.cur_total = ch.payload_len
-    } else if fp.cur_buf is Some(b) &&
-      fp.cur_gid == ch.group_id &&
-      fp.cur_oid == ch.object_id {
-      b.write_bytesview(ch.data)
-      if b.length() >= fp.cur_total {
-        let full_pay = b.to_bytes()
-        fp.cur_buf = None
-        let wrote = try {
-          fp.writer.write_object(
-            out,
-            fp.cur_gid,
-            fp.cur_sg,
-            fp.cur_oid,
-            fp.cur_prio,
-            fp.cur_props[:],
-            full_pay[:],
-          )
-          true
-        } catch {
-          _ => false
+    }
+    if out.length() == 0 {
+      return
+    }
+    match fp.down_uni_sid {
+      Some(usid) =>
+        if find_conn_by_peer(fp.down_peer) is Some((_, d_sess)) {
+          d_sess.write(usid, out.to_bytes(), fin=false)
         }
-        if wrote && out.length() > 0 {
-          fp.emit_wire(out.to_bytes(), find_conn_by_peer)
+      None =>
+        // FETCH_HEADER can arrive before REQUEST_OK on the other stream.
+        if out.length() <= 4_194_304 - fp.pending_wire.length() {
+          fp.pending_wire.write_bytesview(out.to_bytes()[:])
+        } else {
+          fp.forwarding_failed = true
         }
-      }
     }
     return
   }
@@ -324,79 +300,19 @@ fn ActivePeerConn::emit_fill_fetch_stream(
   sub_req_id : UInt64,
   fill_req_id : UInt64,
   track : @wire.FullTrackName,
-  sub_params : Array[@wire.MessageParam],
   fill_params : Array[@wire.MessageParam],
   now_ms : UInt64,
 ) -> Unit {
-  // Check whether subscription itself is paused (§3.4.1: paused subscriptions open NO fill stream).
-  for p in sub_params {
-    if p.ptype == @wire.param_paused && p.value is @wire.U8(b'\x01') {
-      return
-    }
-  }
-  guard relay.query_track_status(track) is Some(Some((lg, lo))) else { return }
-  let mut desc = false
-  let mut fill_flt : @wire.LocationFilter? = None
-  for p in sub_params {
-    if p.ptype == @wire.param_group_order && p.value is @wire.U8(b'\x02') {
-      desc = true
-    } else if p.ptype == @wire.param_location_filter &&
-      p.value is @wire.LocFilter(lf) {
-      fill_flt = Some(lf)
-    }
-  }
-  for p in fill_params {
-    if p.ptype == @wire.param_group_order && p.value is @wire.U8(b'\x02') {
-      desc = true
-    } else if p.ptype == @wire.param_group_order && p.value is @wire.U8(b'\x01') {
-      desc = false
-    } else if p.ptype == @wire.param_location_filter &&
-      p.value is @wire.LocFilter(lf) {
-      fill_flt = Some(lf)
-    }
-  }
-  // Convert relative / None fill filters into an absolute range capped at `Largest Object` (§3.4).
-  let abs_flt : @wire.LocationFilter = match fill_flt {
-    None =>
-      {
-        filter_type: @wire.loc_filter_absolute_range,
-        start_group: 0UL,
-        start_object: 0UL,
-        end_group_delta: lg,
-        end_object: lo,
-      }
-    Some(lf) =>
-      if lf.filter_type == @wire.loc_filter_none {
-        {
-          filter_type: @wire.loc_filter_absolute_range,
-          start_group: 0UL,
-          start_object: 0UL,
-          end_group_delta: lg,
-          end_object: lo,
-        }
-      } else if lf.filter_type == @wire.loc_filter_relative_start {
-        // `start_group` in RelativeStart is groups back from Largest Group (1 => current group).
-        let back = if lf.start_group > 0UL { lf.start_group - 1UL } else { 0UL }
-        let sg = if lg >= back { lg - back } else { 0UL }
-        {
-          filter_type: @wire.loc_filter_absolute_range,
-          start_group: sg,
-          start_object: 0UL,
-          end_group_delta: lg - sg,
-          end_object: lo,
-        }
-      } else if lf.filter_type == @wire.loc_filter_next_object {
-        return
-      } else {
-        lf
-      }
+  let (filter, desc, _, invalid) = parse_fetch_params(fill_params)
+  if invalid {
+    return
   }
   let fbuf = Buffer(capacity=1024)
   if relay.handle_fetch(
       self.peer_id,
       fill_req_id,
       track,
-      abs_flt,
+      filter,
       descending=desc,
       now_ms~,
       params=fill_params,

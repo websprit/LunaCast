@@ -39,12 +39,7 @@ fn AdminRateLimiter::allow(
     None => {
       if self.buckets.length() >= max_admin_rate_limit_keys {
         // Evict one arbitrary stale/oldest key to keep memory strictly bounded.
-        let mut evict_k : String? = None
-        for k, _ in self.buckets {
-          evict_k = Some(k)
-          break
-        }
-        if evict_k is Some(ek) {
+        if self.buckets.keys().next() is Some(ek) {
           self.buckets.remove(ek)
         }
       }
@@ -53,7 +48,7 @@ fn AdminRateLimiter::allow(
       fresh
     }
   }
-  if now_ms > admin_rate_window_ms {
+  if now_ms >= admin_rate_window_ms {
     let cutoff = now_ms - admin_rate_window_ms
     while !stamps.is_empty() && stamps[0] <= cutoff {
       ignore(stamps.remove(0))
@@ -61,11 +56,9 @@ fn AdminRateLimiter::allow(
   }
   if stamps.length() >= self.max_rpm {
     let oldest = stamps[0]
-    let wait_ms = if oldest + admin_rate_window_ms > now_ms {
-      oldest + admin_rate_window_ms - now_ms
-    } else {
-      1_000UL
-    }
+    // Subtract elapsed time so a clock near UInt64::MAX cannot wrap a deadline.
+    let elapsed = if now_ms >= oldest { now_ms - oldest } else { 0UL }
+    let wait_ms = admin_rate_window_ms - elapsed
     let retry_sec = ((wait_ms + 999UL) / 1_000UL).to_int()
     return (false, if retry_sec < 1 { 1 } else { retry_sec })
   }
@@ -116,8 +109,10 @@ fn TrackRateLimiter::allow(
       true
     }
     None => {
-      if self.buckets.length() >= max_track_rate_limit_keys {
-        self.buckets.clear()
+      // One new track should only displace one budget, even in the same second.
+      if self.buckets.length() >= max_track_rate_limit_keys &&
+        self.buckets.keys().next() is Some(oldest) {
+        self.buckets.remove(oldest)
       }
       self.buckets[track_key] = { window_sec: cur_sec, count: 1, }
       true

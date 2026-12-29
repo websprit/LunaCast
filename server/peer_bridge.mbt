@@ -28,7 +28,8 @@ let max_published_per_conn : Int32 = 128
 /// Discriminated lifecycle tag for every active bidirectional MOQT request stream on a peer.
 priv enum SubStreamKind {
   SubSubscribe(UInt64)
-  SubTracks(UInt64, @wire.TrackNamespace)
+  // Parent request, watched prefix and still-open server PUBLISH streams.
+  SubTracks(UInt64, @wire.TrackNamespace, Set[UInt64])
   SubNamespace(UInt64, NamespaceWatch)
   PubTrack(@wire.FullTrackName, UInt64)
   PubNamespace(@wire.TrackNamespace)
@@ -309,6 +310,18 @@ fn ActivePeerConn::flush_wt(
 }
 
 ///|
+fn ActivePeerConn::wire_stream_error(
+  self : ActivePeerConn,
+  code : UInt64,
+) -> UInt64 {
+  if self.is_wt {
+    @webtransport_h3.wt_app_code_to_h3(code.to_uint())
+  } else {
+    code
+  }
+}
+
+///|
 fn ActivePeerConn::flush_moqt(
   self : ActivePeerConn,
   sess : @driver.QuicPeer,
@@ -338,19 +351,11 @@ fn ActivePeerConn::flush_moqt(
       @session.WriteStream(sid, bytes, fin) =>
         self.write_app_stream(sess, sid, bytes[:], fin)
       @session.ResetStream(sid, code) => {
-        let wire_code = if self.is_wt {
-          @webtransport_h3.wt_app_code_to_h3(code.to_uint())
-        } else {
-          code
-        }
+        let wire_code = self.wire_stream_error(code)
         sess.reset(sid, wire_code)
       }
       @session.StopSending(sid, code) => {
-        let wire_code = if self.is_wt {
-          @webtransport_h3.wt_app_code_to_h3(code.to_uint())
-        } else {
-          code
-        }
+        let wire_code = self.wire_stream_error(code)
         sess.stop(sid, wire_code)
       }
       @session.ReleaseStream(sid) => {

@@ -170,18 +170,41 @@ fn WorkerRuntime::enforce_local_subject_revocation(
   for pid in dead_ws {
     self.ws_peers.remove(pid)
   }
-  if self.cfg.worker_slot != b'\x00' {
-    let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-    match parse_room_revocation_key(uid) {
-      Some((rid, part_uid)) =>
-        ignore(self.rooms.remove_participant(rid, part_uid, now_ms))
-      None =>
-        for rid in self.rooms.room_ids() {
-          ignore(self.rooms.remove_participant(rid, uid, now_ms))
-        }
-    }
+  let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+  match parse_room_revocation_key(uid) {
+    Some((rid, part_uid)) =>
+      self.remove_revoked_participant(rid, part_uid, revoke_below_gen, now_ms)
+    None =>
+      for rid in self.rooms.room_ids() {
+        self.remove_revoked_participant(rid, uid, revoke_below_gen, now_ms)
+      }
   }
   kicked_conns
+}
+
+///|
+fn WorkerRuntime::remove_revoked_participant(
+  self : WorkerRuntime,
+  rid : String,
+  uid : String,
+  floor : Int64,
+  now_ms : UInt64,
+) -> Unit {
+  guard self.rooms.participant_generation(rid, uid) is Some(gen) && gen < floor else {
+    return
+  }
+  let tracks = self.rooms.resolve_participant_tracks(rid, uid, "")
+  // Only worker zero emits the kick webhook and publishes the room catalog.
+  if self.cfg.worker_slot == b'\x00' {
+    guard self.rooms.kick_participant(rid, uid, now_ms) is Ok(k) else { return }
+    self.on_sfu_participant_removed(rid, uid, tracks, now_ms)
+    if k.catalog_update is Some(upd) {
+      self.publish_room_catalog_update(upd, now_ms)
+    }
+  } else {
+    ignore(self.rooms.remove_participant(rid, uid, now_ms))
+    self.on_sfu_participant_removed(rid, uid, tracks, now_ms)
+  }
 }
 
 ///|

@@ -221,7 +221,9 @@ pub fn AuthVerifier::next_revocation_gen(
   subject : String,
 ) -> Int64 {
   let cur = self.min_gen_by_subject.get(subject).unwrap_or(1L)
-  if cur < 1L {
+  if cur == 0x7fff_ffff_ffff_ffffL {
+    cur
+  } else if cur < 1L {
     2L
   } else {
     cur + 1L

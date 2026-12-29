@@ -246,6 +246,11 @@ fn WorkerRuntime::on_sfu_participant_removed(
   tracks : Array[@wire.FullTrackName],
   now_ms : UInt64,
 ) -> Unit {
+  // A revoked worker may disconnect before sending its unpublish. A stale
+  // owner would prevent cleanup of the last track on this worker.
+  self.sibling_room_tracks.retain((key, _) => {
+    key.1.room != room_id || key.1.uid != uid
+  })
   if self.room_speakers.get(room_id) is Some(obs) {
     obs.remove_participant(uid)
   }

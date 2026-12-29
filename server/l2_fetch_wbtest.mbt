@@ -376,6 +376,7 @@ async test "invalid or interrupted owner replies cannot deliver partial bytes or
     state in [
       "wrong-id", "truncated", "too-large", "trailing-control", "cancel",
     ] {
+    let mut request_read = false
     @async.with_task_group(group => {
       let srv = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
       rt.register_sibling_loop(slot, srv.addr.to_string())
@@ -391,8 +392,12 @@ async test "invalid or interrupted owner replies cannot deliver partial bytes or
             )
             let (hdr, _, _) = @cascade.read_loop_frame(tcp)
             ignore(read_sibling_fetch_control(tcp, hdr.track_slot))
+            request_read = true
             if state == "cancel" {
-              @async.sleep(5000)
+              // Cancel only after the owner's handshake and request are
+              // complete. A timer can fire before either on a busy runner.
+              assert_eq(rt.sibling_fetches.outbound, 1)
+              group.return_immediately(())
               return
             }
             let buf = Buffer()
@@ -426,19 +431,14 @@ async test "invalid or interrupted owner replies cannot deliver partial bytes or
           allow_failure=false,
         )
       })
-      if state == "cancel" {
-        let response = @async.with_timeout_opt(100, () => {
-          rt.fetch_from_siblings(peer, q, [slot])
-        })
-        assert_true(response is None)
-      } else {
-        assert_true(
-          rt.fetch_from_siblings(peer, q, [slot]) is Refused(code, _) &&
-          code == @wire.req_err_unavailable,
-        )
-      }
-      assert_eq(rt.sibling_fetches.outbound, 0)
-      assert_true(rt.sibling_fetches.per_peer.is_empty())
+      let response = rt.fetch_from_siblings(peer, q, [slot])
+      assert_not_eq(state, "cancel")
+      assert_true(
+        response is Refused(code, _) && code == @wire.req_err_unavailable,
+      )
     })
+    assert_true(request_read, msg=state)
+    assert_eq(rt.sibling_fetches.outbound, 0)
+    assert_true(rt.sibling_fetches.per_peer.is_empty())
   }
 }

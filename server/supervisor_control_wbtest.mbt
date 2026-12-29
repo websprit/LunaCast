@@ -134,14 +134,7 @@ async test "supervisor sends the sparse sibling table over a real authenticated 
   ]
   let table = encode_sibling_table_payload(slots)
   assert_eq(table, b"0@127.0.0.1:10,2@127.0.0.1:12")
-  assert_false(
-    send_ctrl_to_worker(
-      key[:],
-      "invalid",
-      @cascade.loop_op_set_siblings,
-      table[:],
-    ),
-  )
+  assert_false(send_sibling_table(key[:], b'\x00', "invalid", table[:]))
   @async.with_timeout(5000, () => {
     @async.with_task_group(group => {
       let rx = group.spawn(() => {
@@ -154,16 +147,13 @@ async test "supervisor sends the sparse sibling table over a real authenticated 
         let (header, props, payload) = @cascade.read_loop_frame(tcp)
         assert_eq(header.op, @cascade.loop_op_set_siblings)
         assert_eq(header.track_slot, 255U)
+        assert_eq(header.flags, sibling_ack_requested)
         assert_true(props.is_empty())
         assert_eq(payload, table)
+        tcp.write(encode_l2_ctrl_frame(header.op, 0U, b""[:]).unwrap())
       })
       assert_true(
-        send_ctrl_to_worker(
-          key[:],
-          listener.addr.to_string(),
-          @cascade.loop_op_set_siblings,
-          table[:],
-        ),
+        send_sibling_table(key[:], b'\x00', listener.addr.to_string(), table[:]),
       )
       rx.wait()
     })

@@ -280,53 +280,46 @@ fn encode_sibling_table_payload(
 }
 
 ///|
-async fn send_ctrl_to_worker(
-  local_l2_key : BytesView,
+/// SET_SIBLINGS uses a dedicated connection. Wait for a framed receipt from
+/// the intended worker so a successful write alone cannot enable admission.
+let sibling_ack_requested : Byte = b'\x01'
+
+///|
+async fn send_sibling_table(
+  key : BytesView,
+  slot : Byte,
   addr_str : String,
-  op : Byte,
-  payload : BytesView,
+  table : BytesView,
 ) -> Bool {
-  let addr_opt = Some(@socket.Addr::parse(addr_str[:])) catch { _ => None }
-  guard addr_opt is Some(addr) else { return false }
-  let conn_opt = @async.with_timeout_opt(1000, () => @socket.Tcp::connect(addr)) catch {
-    _ => None
-  }
-  guard conn_opt is Some(tcp) else { return false }
-  defer tcp.close()
-  let hs_ok = Some(
-    @cascade.perform_loop_client_handshake(
-      tcp,
-      b'\xFF',
-      local_l2_key,
-      timeout_ms=1000,
-    ),
-  ) catch {
-    _ => None
-  }
-  guard hs_ok is Some(_) else { return false }
-  let hdr : @cascade.LoopHeader = {
-    op,
-    flags: b'\x00',
-    track_slot: 255U,
-    group_id: 0UL,
-    subgroup_id: 0U,
-    object_id: 0U,
-    priority: b'\x00',
-    status_byte: b'\x00',
-    loc_flags16: 0,
-    props_len: 0,
-    payload_len: 0,
-  }
-  guard (Some(@cascade.encode_loop_frame(hdr, b""[:], payload)) catch {
-      _ => None
-    })
+  guard encode_l2_ctrl_frame(
+      @cascade.loop_op_set_siblings,
+      255U,
+      table,
+      flags=sibling_ack_requested,
+    )
     is Some(frame) else {
     return false
   }
-  try {
+  @async.with_timeout(2000, () => {
+    let tcp = @socket.Tcp::connect(@socket.Addr::parse(addr_str[:]))
+    defer tcp.close()
+    if @cascade.perform_loop_client_handshake(
+        tcp,
+        b'\xff',
+        key,
+        timeout_ms=1000,
+      ) !=
+      slot {
+      return false
+    }
     tcp.write(frame)
-    true
-  } catch {
+    let (ack, props, body) = @cascade.read_loop_frame(tcp)
+    ack.op == @cascade.loop_op_set_siblings &&
+    ack.flags == b'\x00' &&
+    ack.track_slot == slot.to_uint() &&
+    props.is_empty() &&
+    body.is_empty()
+  }) catch {
     _ => false
   }
 }
@@ -343,94 +336,29 @@ pub async fn run_multiprocess_cluster(
     Ok(_) => ()
     Err(msg) => raise Failure::Failure(msg)
   }
-  let num_w = cfg.workers
+  let pool = WorkerSupervisor::new(exe_path, cfg)
   let cid_secret = cid_secret_from_cluster_secret(cfg.cluster_secret[:])
-  let cid_subkey = @cluster.derive_subkey(
-    cfg.cluster_secret[:],
-    b"lunacast-cid-v1"[:],
-  )
-  let pub_cert_subseed = @cluster.derive_subkey(
-    cfg.cert_seed[:],
-    b"lunacast-public-cert-v1"[:],
-  )
-  let mesh_domain = @cluster.string_to_utf8_bytes(
-    "lunacast-mesh-cert-v1:\{cfg.node_id}",
-  )
-  let mesh_cert_subseed = @cluster.derive_subkey(
-    cfg.cert_seed[:],
-    mesh_domain[:],
-  )
-  let mesh_ca_subseed = @cluster.derive_subkey(
-    cfg.cert_seed[:],
-    b"lunacast-mesh-ca-v1"[:],
-  )
-  let mesh_sni = if cfg.mesh_sni.is_empty() {
-    "localhost"
-  } else {
-    cfg.mesh_sni
+  if cfg.dispatch == Ebpf &&
+    pool.run_ebpf(cid_secret, on_cluster_ready, should_stop) {
+    return
   }
-  let (mesh_leaf_cert, mesh_ca_cert_der) = @driver.generate_ca_signed_mesh_cert(
-    mesh_ca_subseed[:],
-    mesh_cert_subseed[:],
-    host=mesh_sni,
-    valid_days=90,
-  )
-  let mesh_leaf_cert_der = mesh_leaf_cert.cert_der()
-  let local_l2_key = @driver.crypto_rand(32)
+  pool.run_routed(cid_secret, on_cluster_ready, should_stop)
+}
 
-  if cfg.dispatch == Ebpf {
-    let rand_tok = encode_hex_bytes(@driver.crypto_rand(12)[:])
-    let ebpf_sock_name = "lunacast-ebpf-\{cfg.node_id}-\{rand_tok}"
-    match
-      @driver.EbpfSteering::try_create(
-        node_id=cfg.node_id,
-        worker_count=num_w,
-        secret=cid_secret,
-        sock_name=ebpf_sock_name,
-        auth_token=local_l2_key,
-      ) {
-      Ok(steering) => {
-        println(
-          "[LunaCast] Linux kernel SO_ATTACH_REUSEPORT_EBPF active (node=\{cfg.node_id}, workers=\{num_w})",
-        )
-        run_multiprocess_cluster_ebpf(
-          exe_path, cfg, steering, ebpf_sock_name, local_l2_key, cid_subkey, pub_cert_subseed,
-          mesh_cert_subseed, mesh_leaf_cert_der, mesh_ca_cert_der, on_cluster_ready,
-          should_stop,
-        )
-        return
-      }
-      Err(reason) =>
-        if !cfg.ebpf_fallback_pure {
-          raise Failure::Failure(
-            "--dispatch=ebpf requires Linux kernel SO_ATTACH_REUSEPORT_EBPF (\{reason}); pass --ebpf-fallback=true to use pure dispatcher",
-          )
-        } else {
-          println(
-            "[LunaCast] --dispatch=ebpf unavailable (\{reason}); falling back to --dispatch=pure",
-          )
-        }
-    }
-  }
-
-  let proxy_auth_key = proxy_auth_key_from_cluster_secret(local_l2_key[:])
+///|
+async fn WorkerSupervisor::run_routed(
+  self : WorkerSupervisor,
+  cid_secret : @cid.CidSecret,
+  on_ready : (@socket.Addr, Array[Int32]) -> Unit,
+  should_stop : () -> Bool,
+) -> Unit {
+  let cfg = self.cfg
+  let num_w = cfg.workers
+  let proxy_auth_key = proxy_auth_key_from_cluster_secret(self.local_l2_key[:])
   let placeholder_addr = @socket.Addr::parse("127.0.0.1:9")
   let init_worker_addrs : Array[@socket.Addr] = Array::make(
     num_w, placeholder_addr,
   )
-  let worker_udp_slots : FixedArray[@socket.Addr?] = FixedArray::make(
-    num_w,
-    None,
-  )
-  let worker_loop_slots : FixedArray[String?] = FixedArray::make(num_w, None)
-
-  let sup_ctrl_srv = @socket.TcpServer(
-    @socket.Addr::parse("127.0.0.1:0"),
-    reuse_addr=true,
-  )
-  defer sup_ctrl_srv.close()
-  let sup_ctrl_port = sup_ctrl_srv.addr.port()
-
   let router = @cascade.PureCidRouter::new(
     local_node=cfg.node_id,
     secret=cid_secret,
@@ -441,194 +369,8 @@ pub async fn run_multiprocess_cluster(
     router.set_worker_alive(w.to_byte(), false)
   }
 
-  let procs : Array[@process.Process] = Array(capacity=num_w)
-  let mut cluster_live = false
-  let mut router_draining = false
   with_cid_router(router, cfg.listen_udp, (group, pub_addr, ret_addr) => {
-    group.spawn_bg(no_wait=true, () => {
-      sup_ctrl_srv.run_forever(
-        (conn, _peer) => {
-          defer conn.close()
-          let hs_ok = Some(
-            @cascade.perform_loop_server_handshake(
-              conn,
-              b'\xFF',
-              local_l2_key[:],
-              timeout_ms=1000,
-            ),
-          ) catch {
-            _ => None
-          }
-          guard hs_ok is Some(peer_slot) else { return }
-          let frame_opt = Some(@cascade.read_loop_frame(conn)) catch {
-            _ => None
-          }
-          guard frame_opt is Some((hdr, _, body)) else { return }
-          if hdr.op == @cascade.loop_op_drain_goaway {
-            if peer_slot == b'\x00' {
-              router_draining = true
-              router.set_draining(true)
-            }
-          } else if hdr.op == @cascade.loop_op_worker_ready {
-            let slot_idx = peer_slot.to_int()
-            if slot_idx >= 0 &&
-              slot_idx < num_w &&
-              parse_worker_ready_pair(body[:], require_loopback_udp=true)
-              is Some((u_addr, l_str)) {
-              worker_udp_slots[slot_idx] = Some(u_addr)
-              worker_loop_slots[slot_idx] = Some(l_str)
-              router.update_worker_addr(peer_slot, u_addr)
-              if !cluster_live {
-                router.set_worker_alive(peer_slot, false)
-              }
-            }
-          }
-        },
-        allow_failure=true,
-      )
-    })
-
-    let pids : Array[Int32] = Array(capacity=num_w)
-    let cancel_h = worker_graceful_cancel(cfg.drain_grace_ms)
-    let spawn_slot = async fn(w : Int32) -> @process.Process {
-      let w_cluster = if w == 0 {
-        cluster_kind_flag(cfg.cluster_kind)
-      } else {
-        "standalone"
-      }
-      let child_args : Array[String] = [
-        "--role=worker",
-        "--dispatch=pure",
-        "--secrets-from-stdin",
-        "--node-id=\{cfg.node_id}",
-        "--workers=\{num_w}",
-        "--worker-slot=\{w}",
-        "--listen=127.0.0.1:0",
-        "--loop-listen=127.0.0.1:0",
-        "--supervisor-ctrl=127.0.0.1:\{sup_ctrl_port}",
-        "--proxy-return=\{ret_addr}",
-        "--cluster=\{w_cluster}",
-        "--mesh-sni=\{cfg.mesh_sni}",
-        "--drain-grace-ms=\{cfg.drain_grace_ms}",
-        "--imquic-legacy-goaway=\{cfg.imquic_legacy_goaway}",
-      ]
-      append_worker_tail_args(cfg, w, pub_addr.to_string(), child_args)
-      let (pipe_in, pipe_writer) = @process.write_to_process()
-      let proc = @process.spawn(
-        group,
-        exe_path[:],
-        child_args[:],
-        extra_env=build_child_non_secret_env(cfg),
-        inherit_env=false,
-        stdin=pipe_in,
-        cancel_handler=cancel_h,
-        no_wait=true,
-      )
-      let secret_blob = build_child_stdin_secrets(
-        cfg, local_l2_key, cid_subkey, pub_cert_subseed, mesh_cert_subseed, mesh_leaf_cert_der,
-        mesh_ca_cert_der, w,
-      )
-      pipe_writer.write(secret_blob) catch {
-        _ => ()
-      }
-      pipe_writer.close()
-      proc
-    }
-
-    for w = 0; w < num_w; w = w + 1 {
-      let p = spawn_slot(w)
-      procs.push(p)
-      pids.push(p.pid)
-    }
-
-    let mut all_ready = false
-    for _tick = 0; _tick < 500; _tick = _tick + 1 {
-      let mut ready_cnt = 0
-      for w = 0; w < num_w; w = w + 1 {
-        if worker_udp_slots[w] is Some(_) && worker_loop_slots[w] is Some(_) {
-          ready_cnt += 1
-        } else if (Some(procs[w].try_wait()) catch { _ => None })
-          is Some(Some(exit_code)) {
-          raise Failure::Failure(
-            "worker slot \{w} exited prematurely before ready (code=\{exit_code})",
-          )
-        }
-      }
-      if ready_cnt == num_w {
-        all_ready = true
-        break
-      }
-      @async.sleep(10)
-    }
-    if !all_ready {
-      raise Failure::Failure(
-        "timed out waiting for all \{num_w} workers to report ready",
-      )
-    }
-
-    let sib_payload = encode_sibling_table_payload(worker_loop_slots)
-    for w = 0; w < num_w; w = w + 1 {
-      let laddr = worker_loop_slots[w].unwrap()
-      if !send_ctrl_to_worker(
-          local_l2_key[:],
-          laddr,
-          @cascade.loop_op_set_siblings,
-          sib_payload[:],
-        ) {
-        raise Failure::Failure(
-          "failed to deliver sibling loop table to worker slot \{w}",
-        )
-      }
-    }
-    cluster_live = true
-    for w = 0; w < num_w; w = w + 1 {
-      router.set_worker_alive(w.to_byte(), true)
-    }
-    on_cluster_ready(pub_addr, pids)
-
-    while !should_stop() {
-      for w = 0; w < num_w; w = w + 1 {
-        if (Some(procs[w].try_wait()) catch { _ => None }) is Some(Some(_)) {
-          router.set_worker_alive(w.to_byte(), false)
-          worker_udp_slots[w] = None
-          worker_loop_slots[w] = None
-          if !router_draining && !should_stop() {
-            @async.sleep(50)
-            if (Some(spawn_slot(w)) catch { _ => None }) is Some(restarted) {
-              procs[w] = restarted
-              let mut recovered = false
-              for _retry = 0; _retry < 200; _retry = _retry + 1 {
-                if worker_udp_slots[w] is Some(_) &&
-                  worker_loop_slots[w] is Some(_) {
-                  recovered = true
-                  break
-                }
-                @async.sleep(10)
-              }
-              if recovered {
-                let updated_sib = encode_sibling_table_payload(
-                  worker_loop_slots,
-                )
-                for peer_w = 0; peer_w < num_w; peer_w = peer_w + 1 {
-                  if worker_loop_slots[peer_w] is Some(laddr) {
-                    ignore(
-                      send_ctrl_to_worker(
-                        local_l2_key[:],
-                        laddr,
-                        @cascade.loop_op_set_siblings,
-                        updated_sib[:],
-                      ),
-                    )
-                  }
-                }
-                router.set_worker_alive(w.to_byte(), true)
-              }
-            }
-          }
-        }
-      }
-      @async.sleep(25)
-    }
+    self.serve(group, Routed(router, pub_addr, ret_addr), on_ready, should_stop)
   })
 }
 

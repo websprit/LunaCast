@@ -1,4 +1,24 @@
 ///|
+/// Both the rate-limited and regular pumps must deliver resets immediately.
+fn ActivePeerConn::reset_media_stream(
+  self : ActivePeerConn,
+  sess : @driver.QuicPeer,
+  pacer_sid : UInt64,
+  code : UInt64,
+) -> Unit {
+  for i, current in self.out_uni {
+    if current.pacer_sid == pacer_sid {
+      let slot = self.out_uni.remove(i)
+      if self.media_trace is Some(trace) {
+        trace.finish(slot.quic_sid, true)
+      }
+      sess.reset(slot.quic_sid, self.wire_stream_error(code))
+      return
+    }
+  }
+}
+
+///|
 /// Reconcile `sess.buffered(quic_sid)` against `OutUniTrack.unacked_bytes` and pump ready objects
 /// out of `RelayEngine::poll_peer_next` into `sess`!
 fn ActivePeerConn::pump_media_out(
@@ -58,23 +78,7 @@ fn ActivePeerConn::pump_media_out(
       match relay.poll_peer_reset_only(self.peer_id, now_ms~) {
         ResetStream(stream_id=psid, code~) => {
           r_ops += 1
-          let mut s_i = 0
-          while s_i < self.out_uni.length() {
-            if self.out_uni[s_i].pacer_sid == psid {
-              let slot = self.out_uni.remove(s_i)
-              if self.media_trace is Some(trace) {
-                trace.finish(slot.quic_sid, true)
-              }
-              let wire_code = if self.is_wt {
-                @webtransport_h3.wt_app_code_to_h3(code.to_uint())
-              } else {
-                code
-              }
-              sess.reset(slot.quic_sid, wire_code)
-              break
-            }
-            s_i += 1
-          }
+          self.reset_media_stream(sess, psid, code)
         }
         _ => break
       }
@@ -107,23 +111,7 @@ fn ActivePeerConn::pump_media_out(
       }
       ResetStream(stream_id=psid, code~) => {
         ops += 1
-        let mut s_i = 0
-        while s_i < self.out_uni.length() {
-          if self.out_uni[s_i].pacer_sid == psid {
-            let slot = self.out_uni.remove(s_i)
-            if self.media_trace is Some(trace) {
-              trace.finish(slot.quic_sid, true)
-            }
-            let wire_code = if self.is_wt {
-              @webtransport_h3.wt_app_code_to_h3(code.to_uint())
-            } else {
-              code
-            }
-            sess.reset(slot.quic_sid, wire_code)
-            break
-          }
-          s_i += 1
-        }
+        self.reset_media_stream(sess, psid, code)
       }
       SendSubgroupObject(stream_id=psid, prefix~, payload~, fin~) => {
         ops += 1
@@ -142,14 +130,10 @@ fn ActivePeerConn::pump_media_out(
               trace.finish(evicted.quic_sid, true)
             }
             relay.on_peer_stream_evicted(self.peer_id, evicted.pacer_sid)
-            let wire_code = if self.is_wt {
-              @webtransport_h3.wt_app_code_to_h3(
-                @wire.reset_delivery_timeout.to_uint(),
-              )
-            } else {
-              @wire.reset_delivery_timeout
-            }
-            sess.reset(evicted.quic_sid, wire_code)
+            sess.reset(
+              evicted.quic_sid,
+              self.wire_stream_error(@wire.reset_delivery_timeout),
+            )
           }
           let (qsid, hdr_bytes) = self.open_app_uni_stream(sess)
           self.out_uni.push({

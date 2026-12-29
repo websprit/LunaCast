@@ -35,10 +35,11 @@ fn encode_l2_ctrl_frame(
   op : Byte,
   track_slot : UInt32,
   payload : BytesView,
+  flags~ : Byte = b'\x00',
 ) -> Bytes? {
   let hdr : @cascade.LoopHeader = {
     op,
-    flags: b'\x00',
+    flags,
     track_slot,
     group_id: 0UL,
     subgroup_id: 0U,

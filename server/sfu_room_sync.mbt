@@ -297,7 +297,10 @@ fn WorkerRuntime::apply_incoming_room_sync(
     return
   }
   if op == "pub" {
-    if tname.is_empty() {
+    let gen = json_i64_field(obj, "gen").unwrap_or(1L)
+    // A restart snapshot may arrive after the corresponding revocation.
+    // Ignore it before recording ownership or announcing the namespace.
+    if tname.is_empty() || self.auth.is_subject_revoked(uid, gen, room_id~) {
       return
     }
     if self.retired_room_tracks.get(key) is Some(retired) &&
@@ -328,7 +331,6 @@ fn WorkerRuntime::apply_incoming_room_sync(
       recorder: json_bool_field(obj, "recorder"),
       is_admin: json_bool_field(obj, "is_admin"),
     }
-    let gen = json_i64_field(obj, "gen").unwrap_or(1L)
     if self.rooms.auto_register_published_track(
         room_id,
         uid,
@@ -596,7 +598,7 @@ fn WorkerRuntime::tick_ws_sfu_subscribers(
   for _, wp in self.ws_peers {
     let ws_cong = wp.delivery.sample(
       now_us,
-      wp.tx_in_flight_bytes,
+      wp.tx.pending_bytes,
       wp.max_bitrate_bps,
     )
     ignore(

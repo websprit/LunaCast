@@ -22,10 +22,19 @@ priv struct ActiveL2Pull {
 ///|
 priv struct ActiveL3Pull {
   track : @wire.FullTrackName
-  mut origin_node : UInt16
+  origin_node : UInt16
   opened_ms : UInt64
   candidates : Array[(UInt16, String, Byte)]
-  mut next_cand_idx : Int32
+  next_cand_idx : Int32
+  mut saw_frame : Bool
+}
+
+///|
+/// Both directions share a FIFO so a fast resubscribe cannot overtake a
+/// pending cancellation. Each attempt has its own identity, even on failover.
+priv enum MeshCommand {
+  StartPull(ActiveL3Pull, String, Byte)
+  StopPull(ActiveL3Pull)
 }
 
 ///|
@@ -237,8 +246,7 @@ struct WorkerRuntime {
   l2_ctrl_conns : Map[String, @socket.Tcp]
   l2_ctrl_locks : Map[String, L2ControlSlot]
   pending_sibling_resync : Map[Byte, String]
-  pending_mesh_reqs : @async.Queue[(UInt16, String, Byte, @wire.FullTrackName)]
-  pending_mesh_unsubs : @async.Queue[(UInt16, @wire.FullTrackName)]
+  mesh_commands : @async.Queue[MeshCommand]
   local_published_ns : Map[Bytes, @wire.TrackNamespace]
   mut virtual_alias_seq : UInt64
   mut loop_sub_req_seq : UInt64
@@ -392,8 +400,7 @@ pub fn WorkerRuntime::new(cfg : LunaCastConfig) -> WorkerRuntime raise {
     l2_ctrl_conns: Map([]),
     l2_ctrl_locks: Map([]),
     pending_sibling_resync: Map([]),
-    pending_mesh_reqs: @async.Queue(kind=Blocking(internal_queue_cap)),
-    pending_mesh_unsubs: @async.Queue(kind=Blocking(internal_queue_cap)),
+    mesh_commands: @async.Queue(kind=Blocking(internal_queue_cap)),
     local_published_ns: Map([]),
     virtual_alias_seq: 10_000UL,
     loop_sub_req_seq: 1UL,
@@ -469,7 +476,7 @@ fn WorkerRuntime::deliver_dc_any(
   now_us : Int64,
 ) -> Unit {
   let find_conn = fn(pid : @relay.PeerId) { self.find_conn_by_peer(pid) }
-  deliver_downstream_ctrl_to_peer(dc, now_us, find_conn, on_ws_dc=ws_dc => {
+  deliver_downstream_ctrl_to_peer(dc, now_us, find_conn, self.relay, on_ws_dc=ws_dc => {
     let target_peer = match ws_dc {
       @relay.PublishDone(peer~, ..)
       | @relay.PublishStateChanged(peer~, ..)

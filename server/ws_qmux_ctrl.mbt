@@ -13,7 +13,7 @@ priv struct ActiveWsPeer {
   stream_grants : Array[StreamAuthGrant]
   mut max_bitrate_bps : Int64
   delivery : WsDelivery
-  mut tx_in_flight_bytes : Int64
+  tx : WsTxQueue
   req_streams : Array[(UInt64, SubStreamKind)]
   pending_rendezvous : Array[PendingRendezvous]
   published_tracks : Array[@wire.FullTrackName]

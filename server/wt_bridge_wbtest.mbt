@@ -56,7 +56,11 @@ fn WtBridge::new(
 }
 
 ///|
-fn WtBridge::exchange(self : WtBridge) -> Unit raise {
+fn WtBridge::exchange(
+  self : WtBridge,
+  others~ : Array[RepairTestPeer] = [],
+) -> Unit raise {
+  let peers = [self.peer] + others
   let { endpoint, client, pc, sess, } = self.peer
   let addr = @socket.Addr::parse("127.0.0.1:9000")
   let wall = @async.now() / 1000L
@@ -75,7 +79,7 @@ fn WtBridge::exchange(self : WtBridge) -> Unit raise {
       },
       on_subgroup_reset=(_, g, sg, _) => self.resets.push((g, sg)),
       on_subgroup_finished=(_, g, sg, _) => self.fins.push((g, sg)),
-      find_conn_by_peer=p => repair_test_find([self.peer], p),
+      find_conn_by_peer=p => repair_test_find(peers, p),
     )
     while endpoint.poll_out(us) is Some((pkt, _)) {
       client.recv(pkt, us)

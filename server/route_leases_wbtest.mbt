@@ -96,6 +96,7 @@ async test "worker zero owns sibling routes and aggregates sibling L3 pulls unti
     opened_ms: 0UL,
     candidates: [],
     next_cand_idx: 0,
+    saw_frame: false,
   }
   assert_true(
     ctx.dir.publish_route(

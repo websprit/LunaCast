@@ -126,6 +126,8 @@ async test "Stage B2: DX endpoints (/certificate.sha256, /announced, /fetch), DN
       info.cert_der,
     )
     assert_true(pub_cli.wait_established())
+    // A setup-only control stream should never count as pending media.
+    assert_eq(pub_cli.pending_uni_span(), 0UL)
     let track = mk_track([b"dx", b"demo"], b"catalog")
     let kf_props = mk_kf_props()
     assert_true(pub_cli.publish_track(track, 0UL))

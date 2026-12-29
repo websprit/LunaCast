@@ -198,38 +198,46 @@ async fn WorkerRuntime::run_l3_mesh_server(
 }
 
 ///|
+fn WorkerRuntime::is_current_mesh_pull(
+  self : WorkerRuntime,
+  pull : ActiveL3Pull,
+) -> Bool {
+  self.active_l3_pulls.get(@relay.encode_track_key(pull.track)) is Some(active) &&
+  physical_equal(active, pull)
+}
 
 ///|
-/// Handle an L3 origin pull failure: automatically fail over to the next ranked candidate in
-/// `ActiveL3Pull.candidates` if available; only reject waiting downstream subscribers once every
-/// origin candidate has been exhausted.
+/// A late setup error from an old connection cannot retire the new attempt.
 fn WorkerRuntime::fail_or_failover_l3_pull(
   self : WorkerRuntime,
   ctx : WorkerRunCtx,
-  tr : @wire.FullTrackName,
+  pull : ActiveL3Pull,
   code : UInt64,
   reason : Bytes,
 ) -> Unit {
-  let tkey = @relay.encode_track_key(tr)
+  guard self.is_current_mesh_pull(pull) else { return }
+  let key = @relay.encode_track_key(pull.track)
   let now_ms = (ctx.clock.now_us() / 1000L).reinterpret_as_uint64()
-  if self.active_l3_pulls.get(tkey) is Some(l3) {
-    self.mark_l3_origin_penalized(l3.origin_node, now_ms)
-    while l3.next_cand_idx < l3.candidates.length() {
-      let (next_node, next_addr, next_hop) = l3.candidates[l3.next_cand_idx]
-      l3.next_cand_idx += 1
-      let put_ok = self.pending_mesh_reqs.try_put(
-        (next_node, next_addr, next_hop, tr),
-      ) catch {
-        _ => false
-      }
-      if put_ok {
-        l3.origin_node = next_node
-        return
-      }
+  self.mark_l3_origin_penalized(pull.origin_node, now_ms)
+  if pull.next_cand_idx < pull.candidates.length() {
+    let (origin_node, addr, hop) = pull.candidates[pull.next_cand_idx]
+    let next = {
+      ..pull,
+      origin_node,
+      next_cand_idx: pull.next_cand_idx + 1,
+      saw_frame: false,
     }
-    self.active_l3_pulls.remove(tkey)
+    // All candidates share this queue. If full, nobody can start another
+    // attempt on this tick, so finish the waiters with an explicit refusal.
+    if (self.mesh_commands.try_put(StartPull(next, addr, hop)) catch {
+        _ => false
+      }) {
+      self.active_l3_pulls[key] = next
+      return
+    }
   }
-  self.fail_all_cascade_waits(ctx, tr, code, reason)
+  self.active_l3_pulls.remove(key)
+  self.fail_all_cascade_waits(ctx, pull.track, code, reason)
 }
 
 ///|
@@ -239,22 +247,22 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
   origin_node : UInt16,
   mesh_ep : String,
   hop_count : Byte,
-  nq : @async.Queue[(UInt16, @wire.FullTrackName)],
-  unsub_q : @async.Queue[@wire.FullTrackName],
-  mesh_node_queues : Map[UInt16, @async.Queue[(UInt16, @wire.FullTrackName)]],
-  mesh_unsub_queues : Map[UInt16, @async.Queue[@wire.FullTrackName]],
+  commands : @async.Queue[MeshCommand],
+  links : Map[UInt16, @async.Queue[MeshCommand]],
   trusted_mesh_certs : Array[Bytes],
 ) -> Unit {
   let deliver_dc = fn(dc : @relay.DownstreamControl) {
     self.deliver_dc_any(dc, ctx.clock.now_us())
   }
   defer {
-    mesh_node_queues.remove(origin_node)
-    mesh_unsub_queues.remove(origin_node)
-    while (nq.try_get() catch { _ => None }) is Some((_, tr)) {
-      self.fail_or_failover_l3_pull(
-        ctx, tr, @wire.req_err_internal_error, b"mesh origin worker exited",
-      )
+    links.remove(origin_node)
+    commands.close()
+    while (commands.try_get() catch { _ => None }) is Some(command) {
+      if command is StartPull(pull, _, _) {
+        self.fail_or_failover_l3_pull(
+          ctx, pull, @wire.req_err_internal_error, b"mesh origin worker exited",
+        )
+      }
     }
   }
   let cli_opt = Some(
@@ -270,7 +278,7 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
     _ => None
   }
   guard cli_opt is Some(mcli) else { return }
-  let activity = @driver.ClientActivity::new(mcli.quic_cli)
+  let activity = mcli.activity
   let u_opt = Some(@socket.UdpClient(@socket.Addr::parse(mesh_ep[:]))) catch {
     _ => None
   }
@@ -283,77 +291,74 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
   }
   // Unwind the pull table below first, then release this connection's peer.
   defer ignore(self.relay.remove_peer(mesh_pub_peer, on_downstream=deliver_dc))
-  let queued_before_est : Array[(UInt16, @wire.FullTrackName)] = []
-  defer {
-    while !queued_before_est.is_empty() {
-      let (_, tr) = queued_before_est.remove(0)
-      self.fail_or_failover_l3_pull(
-        ctx, tr, @wire.req_err_internal_error, b"mesh link closed before setup",
-      )
-    }
-    mcli.fail_all_pulls(
-      self.relay,
-      mesh_pub_peer,
-      on_sub_error=(tr, code, msg) => {
-        self.fail_or_failover_l3_pull(
-          ctx,
-          tr,
-          code,
-          @cluster.string_to_utf8_bytes(msg),
-        )
-      },
-      on_pub_done=(tr, _) => {
-        self.active_l3_pulls.remove(@relay.encode_track_key(tr))
-        self.close_sibling_sinks_for_track(tr)
-      },
-      on_downstream=deliver_dc,
-    )
-  }
-
+  let pending : Map[Bytes, ActiveL3Pull] = Map([])
+  let sent : Map[Bytes, ActiveL3Pull] = Map([])
   let rbuf = FixedArray::make(65536, b'\x00')
   let on_sub_ok = fn(
     tr : @wire.FullTrackName,
     _alias : UInt64,
     _largest : @wire.Location?,
   ) {
+    guard sent.get(@relay.encode_track_key(tr)) is Some(pull) &&
+      self.is_current_mesh_pull(pull) else {
+      return
+    }
     let now_us = ctx.clock.now_us()
     let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-    if self.active_l3_pulls.get(@relay.encode_track_key(tr)) is Some(l3) &&
-      now_ms >= l3.opened_ms {
-      self.observe_upstream_setup_ms(now_ms - l3.opened_ms)
+    if now_ms >= pull.opened_ms {
+      self.observe_upstream_setup_ms(now_ms - pull.opened_ms)
     }
     self.wake_all_rendezvous(ctx, now_us)
   }
   let on_sub_error = fn(tr : @wire.FullTrackName, code : UInt64, msg : String) {
-    self.fail_or_failover_l3_pull(
-      ctx,
-      tr,
-      code,
-      @cluster.string_to_utf8_bytes(msg),
-    )
+    let key = @relay.encode_track_key(tr)
+    if sent.get(key) is Some(pull) {
+      sent.remove(key)
+      self.fail_or_failover_l3_pull(
+        ctx,
+        pull,
+        code,
+        @cluster.string_to_utf8_bytes(msg),
+      )
+    }
   }
   let on_pub_done = fn(tr : @wire.FullTrackName, _code : UInt64) {
-    self.active_l3_pulls.remove(@relay.encode_track_key(tr))
-    self.close_sibling_sinks_for_track(tr)
+    let key = @relay.encode_track_key(tr)
+    if sent.get(key) is Some(pull) {
+      sent.remove(key)
+      if self.is_current_mesh_pull(pull) {
+        self.active_l3_pulls.remove(key)
+        self.close_sibling_sinks_for_track(tr)
+      }
+    }
   }
-  let seen_l3_first_frame : Map[Bytes, Bool] = Map([])
+  defer {
+    for _, pull in pending {
+      self.fail_or_failover_l3_pull(
+        ctx, pull, @wire.req_err_internal_error, b"mesh link closed before setup",
+      )
+    }
+    mcli.fail_all_pulls(
+      self.relay,
+      mesh_pub_peer,
+      on_sub_error~,
+      on_pub_done~,
+      on_downstream=deliver_dc,
+    )
+  }
   let on_ingested = fn(tr : @wire.FullTrackName, fobj : @relay.FastObjectRef) {
     let now_us = ctx.clock.now_us()
     self.cascade_bytes_total += fobj.payload.length().to_uint64()
-    if fobj.is_first_piece() {
-      let tk = @relay.encode_track_key(tr)
-      if !seen_l3_first_frame.contains(tk) {
-        if seen_l3_first_frame.length() >= 4096 {
-          seen_l3_first_frame.clear()
-        }
-        seen_l3_first_frame[tk] = true
-        let now_ms = (now_us / 1000L).reinterpret_as_uint64()
-        if self.active_l3_pulls.get(tk) is Some(l3) && now_ms >= l3.opened_ms {
-          self.first_frame_hist.observe_ms(
-            first_frame_bucket_bounds,
-            now_ms - l3.opened_ms,
-          )
-        }
+    if fobj.is_first_piece() &&
+      sent.get(@relay.encode_track_key(tr)) is Some(pull) &&
+      !pull.saw_frame {
+      pull.saw_frame = true
+      let now_ms = (now_us / 1000L).reinterpret_as_uint64()
+      if now_ms >= pull.opened_ms {
+        self.first_frame_hist.observe_ms(
+          first_frame_bucket_bounds,
+          now_ms - pull.opened_ms,
+        )
       }
     }
     self.on_sfu_media_ingested(tr, fobj, now_us)
@@ -387,58 +392,58 @@ async fn WorkerRuntime::run_l3_mesh_origin_worker(
       on_downstream=deliver_dc,
     )
   }
-  while !self.stop_flag && !mcli.is_closed() {
-    while (unsub_q.try_get() catch { _ => None }) is Some(utr) {
-      let mut removed_queued = false
-      let mut qi = 0
-      while qi < queued_before_est.length() {
-        if queued_before_est[qi].1 == utr {
-          ignore(queued_before_est.remove(qi))
-          removed_queued = true
-          break
-        }
-        qi += 1
-      }
-      if !removed_queued {
-        ignore(
-          mcli.unsubscribe_track(
-            origin_node,
-            utr,
-            self.relay,
-            mesh_pub_peer,
-            on_downstream=deliver_dc,
-          ),
-        )
-      }
+  let subscribe = fn(pull : ActiveL3Pull) {
+    guard self.is_current_mesh_pull(pull) else { return }
+    if mcli.subscribe_track(origin_node, pull.track) {
+      sent[@relay.encode_track_key(pull.track)] = pull
+    } else {
+      self.fail_or_failover_l3_pull(
+        ctx, pull, @wire.req_err_internal_error, b"mesh subscribe rejected",
+      )
     }
-    while (nq.try_get() catch { _ => None }) is Some(item) {
-      if mcli.is_established() {
-        if !mcli.subscribe_track(item.0, item.1) {
-          self.active_l3_pulls.remove(@relay.encode_track_key(item.1))
-          self.fail_all_cascade_waits(
-            ctx,
-            item.1,
-            @wire.req_err_internal_error,
-            b"mesh subscribe rejected",
-          )
+  }
+  while !self.stop_flag && !mcli.is_closed() {
+    while (commands.try_get() catch { _ => None }) is Some(command) {
+      match command {
+        StopPull(pull) => {
+          let key = @relay.encode_track_key(pull.track)
+          if pending.get(key) is Some(prev) && physical_equal(prev, pull) {
+            pending.remove(key)
+          } else if sent.get(key) is Some(prev) && physical_equal(prev, pull) {
+            sent.remove(key)
+            ignore(
+              mcli.unsubscribe_track(
+                origin_node,
+                pull.track,
+                self.relay,
+                mesh_pub_peer,
+                on_downstream=deliver_dc,
+              ),
+            )
+          }
         }
-      } else if queued_before_est.length() < 256 {
-        queued_before_est.push(item)
+        StartPull(pull, _, _) => {
+          guard self.is_current_mesh_pull(pull) else { continue }
+          if mcli.is_established() {
+            subscribe(pull)
+          } else if pending.length() < internal_queue_cap {
+            pending[@relay.encode_track_key(pull.track)] = pull
+          } else {
+            self.fail_or_failover_l3_pull(
+              ctx, pull, @wire.req_err_excessive_load, b"mesh setup queue full",
+            )
+          }
+        }
       }
     }
     let us = link_clock.now_us()
     activity.tick(us)
     step(us)
-    if mcli.is_established() && !queued_before_est.is_empty() {
-      while !queued_before_est.is_empty() {
-        let (onid, tr) = queued_before_est.remove(0)
-        if !mcli.subscribe_track(onid, tr) {
-          self.active_l3_pulls.remove(@relay.encode_track_key(tr))
-          self.fail_all_cascade_waits(
-            ctx, tr, @wire.req_err_internal_error, b"mesh subscribe rejected",
-          )
-        }
+    if mcli.is_established() && !pending.is_empty() {
+      for _, pull in pending {
+        subscribe(pull)
       }
+      pending.clear()
       step(link_clock.now_us())
     }
     for pkt in mcli.quic_cli.poll_out(link_clock.now_us()) {
@@ -475,41 +480,37 @@ async fn WorkerRuntime::run_l3_mesh_puller(
   group : @async.TaskGroup[Unit],
   trusted_mesh_certs : Array[Bytes],
 ) -> Unit {
-  let mesh_node_queues : Map[
-    UInt16,
-    @async.Queue[(UInt16, @wire.FullTrackName)],
-  ] = Map([])
-  let mesh_unsub_queues : Map[UInt16, @async.Queue[@wire.FullTrackName]] = Map([])
+  let links : Map[UInt16, @async.Queue[MeshCommand]] = Map([])
   while !self.stop_flag {
-    while (self.pending_mesh_unsubs.try_get() catch { _ => None })
-          is Some((u_origin, u_track)) {
-      if mesh_unsub_queues.get(u_origin) is Some(uq) {
-        ignore(uq.try_put(u_track) catch { _ => false })
-      }
-    }
-    let mreq_opt = queue_get_timeout(self.pending_mesh_reqs, 40)
-    guard mreq_opt is Some((origin_node, mesh_ep, hop_count, track)) else {
+    guard queue_get_timeout(self.mesh_commands, 40) is Some(command) else {
       continue
     }
-    match mesh_node_queues.get(origin_node) {
-      Some(nq) => ignore(nq.try_put((origin_node, track)) catch { _ => false })
-      None => {
-        let nq : @async.Queue[(UInt16, @wire.FullTrackName)] = @async.Queue(
-          kind=Blocking(internal_queue_cap),
-        )
-        let uq : @async.Queue[@wire.FullTrackName] = @async.Queue(
-          kind=Blocking(internal_queue_cap),
-        )
-        ignore(nq.try_put((origin_node, track)) catch { _ => false })
-        mesh_node_queues[origin_node] = nq
-        mesh_unsub_queues[origin_node] = uq
-        group.spawn_bg(no_wait=true, () => {
-          self.run_l3_mesh_origin_worker(
-            ctx, origin_node, mesh_ep, hop_count, nq, uq, mesh_node_queues, mesh_unsub_queues,
-            trusted_mesh_certs,
-          )
-        })
+    let origin = match command {
+      StartPull(pull, _, _) | StopPull(pull) => pull.origin_node
+    }
+    if links.get(origin) is Some(commands) {
+      // The origin drains this FIFO on each datagram or timer tick. Closing
+      // it on teardown also wakes a dispatcher waiting for room.
+      commands.put(command) catch {
+        _ =>
+          if command is StartPull(pull, _, _) {
+            self.fail_or_failover_l3_pull(
+              ctx, pull, @wire.req_err_internal_error, b"mesh origin closed",
+            )
+          }
       }
+    } else if command is StartPull(pull, addr, hop) &&
+      self.is_current_mesh_pull(pull) {
+      let commands : @async.Queue[MeshCommand] = @async.Queue(
+        kind=Blocking(internal_queue_cap),
+      )
+      commands.put(command)
+      links[origin] = commands
+      group.spawn_bg(no_wait=true, () => {
+        self.run_l3_mesh_origin_worker(
+          ctx, origin, addr, hop, commands, links, trusted_mesh_certs,
+        )
+      })
     }
   }
 }

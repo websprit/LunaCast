@@ -81,7 +81,16 @@ fn ActivePeerConn::remove_req_stream(
   self : ActivePeerConn,
   stream_id : UInt64,
 ) -> SubStreamKind? {
-  retire_request(self.req_streams, self.stream_grants, stream_id)
+  let retired = retire_request(self.req_streams, self.stream_grants, stream_id)
+  if (stream_id & 3UL) == 1UL && retired is Some(SubSubscribe(_)) {
+    for (_, kind) in self.req_streams {
+      if kind is SubTracks(_, _, children) && children.contains(stream_id) {
+        children.remove(stream_id)
+        break
+      }
+    }
+  }
+  retired
 }
 
 ///|

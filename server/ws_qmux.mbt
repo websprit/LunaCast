@@ -12,6 +12,45 @@ let max_ws_pacer_uni_map_entries : Int32 = 256
 let max_ws_tx_in_flight_bytes : Int64 = 65_536L
 
 ///|
+priv struct WsTxQueue {
+  frames : @async.Queue[WsTxItem]
+  mut pending_bytes : Int64
+}
+
+///|
+fn WsTxQueue::new(capacity~ : Int32 = 128) -> WsTxQueue {
+  { frames: @async.Queue(kind=Blocking(capacity)), pending_bytes: 0L, }
+}
+
+///|
+/// One producer feeds the socket writer. A full queue can hand a frame to
+/// the writer before the producer resumes, so charge the bytes before put.
+async fn WsTxQueue::push(
+  self : WsTxQueue,
+  item : WsTxItem,
+  timeout_ms~ : Int32 = 2000,
+) -> Bool {
+  let size = item.wire.length().to_int64()
+  self.pending_bytes += size
+  let mut accepted = false
+  defer (if !accepted { self.pending_bytes -= size })
+  accepted = self.frames.try_put(item) catch { _ => return false }
+  if !accepted {
+    // If the deadline and a reader wake the writer on the same tick,
+    // the queue can finish delivery even when the timer wins the group.
+    ignore(
+      @async.with_timeout_opt(timeout_ms, () => {
+        self.frames.put(item)
+        accepted = true
+      }) catch {
+        _ => None
+      },
+    )
+  }
+  accepted
+}
+
+///|
 async fn handle_ws_qmux_session(
   rt : WorkerRuntime,
   ctx : WorkerRunCtx,
@@ -90,7 +129,7 @@ async fn handle_ws_qmux_session_core(
   }
 
   let rx_q : @async.Queue[WsRxEvent] = @async.Queue(kind=Blocking(16))
-  let tx_q : @async.Queue[WsTxItem] = @async.Queue(kind=Blocking(128))
+  let tx = WsTxQueue::new()
   let tx_done : @async.Queue[Unit] = @async.Queue(kind=Blocking(1))
 
   let moqt = @session.MoqtSession::new(
@@ -127,7 +166,7 @@ async fn handle_ws_qmux_session_core(
     stream_grants,
     max_bitrate_bps: 0L,
     delivery: WsDelivery::new(),
-    tx_in_flight_bytes: 0L,
+    tx,
     req_streams,
     pending_rendezvous: pending_rv,
     published_tracks: ws_pub_tracks,
@@ -233,59 +272,29 @@ async fn handle_ws_qmux_session_core(
     }
   }
 
-  let enqueue_tx = fn(
+  let enqueue_tx = async fn(
     wire : Bytes,
     ack_psid : UInt64,
     ack_bytes : Int32,
+    terminal : Bool,
   ) -> Bool {
     if closed {
       return false
     }
-    let item : WsTxItem = { wire, ack_psid, ack_bytes, terminal: false, }
-    if (tx_q.try_put(item) catch { _ => false }) {
-      wp.tx_in_flight_bytes += wire.length().to_int64()
-      true
-    } else {
-      false
+    if !tx.push({ wire, ack_psid, ack_bytes, terminal, }) {
+      closed = true
+      return false
     }
+    if terminal {
+      // Wait for the TX coroutine to flush the close frame in order.
+      ignore(queue_get_timeout(tx_done, 3000))
+      closed = true
+    }
+    true
   }
 
   let send_frame = async fn(fr : QmuxFrame) -> Bool {
-    if closed {
-      return false
-    }
-    let wire = encode_qmux_frame(fr)
-    if fr is Close(..) {
-      // The TX coroutine owns the socket. Let it send the terminal frame
-      // in order before the task group cancels the reader and writer.
-      let queued = @async.with_timeout_opt(2000, () => {
-        tx_q.put({ wire, ack_psid: 0UL, ack_bytes: 0, terminal: true, })
-      }) catch {
-        _ => None
-      }
-      if queued is Some(_) {
-        ignore(queue_get_timeout(tx_done, 3000))
-      }
-      closed = true
-      return queued is Some(_)
-    }
-    if enqueue_tx(wire, 0UL, 0) {
-      true
-    } else {
-      // Control frame fallback: briefly await queue space so control frames never drop silently.
-      let ok = @async.with_timeout_opt(2000, () => {
-        tx_q.put({ wire, ack_psid: 0UL, ack_bytes: 0, terminal: false, })
-      }) catch {
-        _ => None
-      }
-      if ok is Some(_) {
-        wp.tx_in_flight_bytes += wire.length().to_int64()
-        true
-      } else {
-        closed = true
-        false
-      }
-    }
+    enqueue_tx(encode_qmux_frame(fr), 0UL, 0, fr is Close(..))
   }
 
   let send_stream_sliced = async fn(
@@ -385,9 +394,7 @@ async fn handle_ws_qmux_session_core(
       return
     }
     let mut ops = 0
-    while ops < 64 &&
-          !closed &&
-          wp.tx_in_flight_bytes < max_ws_tx_in_flight_bytes {
+    while ops < 64 && !closed && tx.pending_bytes < max_ws_tx_in_flight_bytes {
       if !media_rate.can_send() {
         drain_reset_only_ws(now_ms)
         break
@@ -437,23 +444,7 @@ async fn handle_ws_qmux_session_core(
           media_rate.charge(total)
           if total <= ws_qmux_tx_slice_bytes {
             let wire = encode_qmux_stream_parts(wsid, fin, prefix, payload)
-            if !enqueue_tx(wire, psid, total) {
-              let ok = @async.with_timeout_opt(2000, () => {
-                tx_q.put({
-                  wire,
-                  ack_psid: psid,
-                  ack_bytes: total,
-                  terminal: false,
-                })
-              }) catch {
-                _ => None
-              }
-              if ok is Some(_) {
-                wp.tx_in_flight_bytes += wire.length().to_int64()
-              } else {
-                closed = true
-              }
-            }
+            ignore(enqueue_tx(wire, psid, total, false))
           } else {
             let out = Buffer(capacity=total)
             out.write_bytesview(prefix)
@@ -474,23 +465,8 @@ async fn handle_ws_qmux_session_core(
                 b""[:],
                 full[off:end],
               )
-              if !enqueue_tx(wire, psid, chunk_len) {
-                let ok = @async.with_timeout_opt(2000, () => {
-                  tx_q.put({
-                    wire,
-                    ack_psid: psid,
-                    ack_bytes: chunk_len,
-                    terminal: false,
-                  })
-                }) catch {
-                  _ => None
-                }
-                if ok is Some(_) {
-                  wp.tx_in_flight_bytes += wire.length().to_int64()
-                } else {
-                  closed = true
-                  break
-                }
+              if !enqueue_tx(wire, psid, chunk_len, false) {
+                break
               }
               off = end
             }
@@ -560,17 +536,13 @@ async fn handle_ws_qmux_session_core(
     ws_grp.spawn_bg(no_wait=true, () => {
       defer ignore(tx_done.try_put(()) catch { _ => false })
       while !closed && !rt.stop_flag && !@async.is_being_cancelled() {
-        let item_opt = queue_get_timeout(tx_q, 50)
+        let item_opt = queue_get_timeout(tx.frames, 50)
         guard item_opt is Some(item) else { continue }
         let t0 = clock.now_us()
         let ok = (ws.send_binary)(item.wire[:])
         let dt_us = clock.now_us() - t0
         let wlen = item.wire.length().to_int64()
-        if wp.tx_in_flight_bytes >= wlen {
-          wp.tx_in_flight_bytes -= wlen
-        } else {
-          wp.tx_in_flight_bytes = 0L
-        }
+        tx.pending_bytes -= wlen
         if !ok {
           closed = true
           ignore(rx_q.try_put(WsRxEvent::Closed) catch { _ => false })
@@ -583,9 +555,9 @@ async fn handle_ws_qmux_session_core(
           rt.relay.on_peer_stream_acked(peer_id, item.ack_psid, item.ack_bytes)
         }
         if rt.cfg.server_mode == Sfu {
-          wp.delivery.written(wlen, dt_us, wp.tx_in_flight_bytes)
+          wp.delivery.written(wlen, dt_us, tx.pending_bytes)
         }
-        if wp.tx_in_flight_bytes < max_ws_tx_in_flight_bytes / 2L {
+        if tx.pending_bytes < max_ws_tx_in_flight_bytes / 2L {
           ignore(rx_q.try_put(WsRxEvent::Wake) catch { _ => false })
         }
       }

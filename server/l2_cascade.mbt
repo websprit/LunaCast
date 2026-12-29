@@ -345,6 +345,15 @@ async fn WorkerRuntime::handle_l2_loop_conn(
           for entry in entries {
             self.register_sibling_loop(entry.0, entry.1, now_ms~)
           }
+          if hdr.flags == sibling_ack_requested {
+            let ack = encode_l2_ctrl_frame(
+              hdr.op,
+              self.cfg.worker_slot.to_uint(),
+              b""[:],
+            ).unwrap()
+            conn.write(ack)
+            return
+          }
         }
       }
     } else if hdr.op == @cascade.loop_op_auth_revoke {

@@ -61,7 +61,7 @@ pub fn parse_host_port_strict(raw : StringView) -> (String, Int32?)? {
         break
       }
     }
-    if close_idx <= 1 {
+    if close_idx <= 1 || parse_strict_ipv6(raw[1:close_idx].to_owned()) is None {
       return None
     }
     let host_part = raw[0:close_idx + 1].to_owned().to_lower()
@@ -216,11 +216,7 @@ pub fn verify_origin_policy(
         }
         match parse_origin_strict(allow[:]) {
           Some(parsed_allow) => if parsed_allow == parsed_orig { return true }
-          None =>
-            if !has_control_or_space_ascii(allow[:]) &&
-              allow.to_lower() == raw.to_lower() {
-              return true
-            }
+          None => continue
         }
       }
       false
