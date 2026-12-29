@@ -109,7 +109,7 @@ def extract_supported_contract() -> tuple[set[str], set[str]]:
             flags.add(bflag)
     flags -= FORBIDDEN_CLI_FLAGS
 
-    envs = set(re.findall(r'@env\.get_env_var\("(LUNACAST_[A-Z0-9_]+)"\)', src))
+    envs = set(re.findall(r'(?:@env\.get_env_var|\bread_env)\("(LUNACAST_[A-Z0-9_]+)"\)', src))
     return flags, envs
 
 

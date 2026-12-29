@@ -14,8 +14,12 @@ fn RepairTestPeer::new(
   credit~ : UInt64 = 32UL,
   uni_credit~ : UInt64 = 16UL,
   auth~ : AuthVerifier = AuthVerifier::new(),
+  alpn~ : String = "moqt-23",
+  mesh~ : Bool = false,
+  wt_sessions~ : UInt64 = 1UL,
+  ingress~ : IngressBudget = IngressBudget::new(0),
 ) -> RepairTestPeer raise {
-  let cfg = { ..@driver.QuicServerConfig::default(), alpn: ["moqt-23"], }
+  let cfg = { ..@driver.QuicServerConfig::default(), alpn: [alpn], }
   let endpoint : @conn.Endpoint[@socket.Addr] = @driver.build_quic_endpoint(
     cfg, cert,
   )
@@ -27,9 +31,10 @@ fn RepairTestPeer::new(
     stream_data_uni=65536UL,
     streams_bidi=credit,
     streams_uni=uni_credit,
+    datagram_frame=1200UL,
   ).params()
   params.push({ kind: @conn.Kind::InitialScid, value: scid, })
-  let tls = @driver.build_tls_client([cert.cert_der()][:], alpn=["moqt-23"])
+  let tls = @driver.build_tls_client([cert.cert_der()][:], alpn=[alpn])
   let wall = @async.now() / 1000L
   let client = @conn.Client::new(
     tls,
@@ -43,6 +48,7 @@ fn RepairTestPeer::new(
       ..@conn.Config::default(),
       streams_bidi: credit,
       streams_uni: uni_credit,
+      max_datagram_frame_size: 1200UL,
     },
   )
   let addr = @socket.Addr::parse("127.0.0.1:9000")
@@ -64,12 +70,17 @@ fn RepairTestPeer::new(
     relay.add_peer().unwrap(),
     ws_peers=Map([]),
     auth~,
+    is_mesh=mesh,
+    wt_max_sessions=wt_sessions,
+    ingress~,
   )
-  let setup = @session.MoqtSession::new(Client).build_setup()
-  ignore(pc.moqt.build_setup())
-  pc.moqt.on_uni_stream_data(2UL, setup[:], false, _ => ())
-  ignore(pc.moqt.take_events())
-  assert_eq(pc.moqt.state(), Established)
+  if alpn == "moqt-23" {
+    let setup = @session.MoqtSession::new(Client).build_setup()
+    ignore(pc.moqt.build_setup())
+    pc.moqt.on_uni_stream_data(2UL, setup[:], false, _ => ())
+    ignore(pc.moqt.take_events())
+    assert_eq(pc.moqt.state(), Established)
+  }
   { pc, sess, endpoint, client, }
 }
 

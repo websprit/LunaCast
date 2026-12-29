@@ -323,6 +323,14 @@ pub fn mint_room_jwt_from_args(
 pub async fn run_token_subcommand(
   args : ArrayView[String],
 ) -> Result[String, String] {
+  token_from_env(args, @env.get_env_var)
+}
+
+///|
+async fn token_from_env(
+  args : ArrayView[String],
+  read_env : (String) -> String?,
+) -> Result[String, String] {
   for a in args {
     if a == "-h" || a == "--help" {
       return Ok(token_cli_usage_text())
@@ -343,11 +351,10 @@ pub async fn run_token_subcommand(
   }
   let mut hs_secret = b""
   let mut ed_seed = b""
-  if @env.get_env_var("LUNACAST_AUTH_JWT_SECRET") is Some(s) && !s.is_empty() {
+  if read_env("LUNACAST_AUTH_JWT_SECRET") is Some(s) && !s.is_empty() {
     hs_secret = @cluster.string_to_utf8_bytes(s)
   }
-  if @env.get_env_var("LUNACAST_AUTH_JWT_SECRET_HEX") is Some(hx) &&
-    !hx.is_empty() {
+  if read_env("LUNACAST_AUTH_JWT_SECRET_HEX") is Some(hx) && !hx.is_empty() {
     match decode_hex_bytes(hx[:]) {
       Some(b) => hs_secret = b
       None => return Err("LUNACAST_AUTH_JWT_SECRET_HEX is not valid hex")
@@ -357,7 +364,7 @@ pub async fn run_token_subcommand(
     env_name in [
       "LUNACAST_AUTH_ED25519_SEED_HEX", "LUNACAST_AUTH_JWT_ED25519_SEED", "LUNACAST_AUTH_JWT_ED25519_SEED_HEX",
     ] {
-    if @env.get_env_var(env_name) is Some(ehx) && !ehx.is_empty() {
+    if read_env(env_name) is Some(ehx) && !ehx.is_empty() {
       match decode_hex_bytes(ehx[:]) {
         Some(b) if b.length() == 32 => ed_seed = b
         _ => return Err("\{env_name} must be 64 hex chars (32 bytes)")

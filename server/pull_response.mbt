@@ -59,8 +59,7 @@ fn PullEndpoint::accept_pull(
         ignore(self.moqt.cancel_request(stream_id))
         break
       }
-      if @wire.find_unsupported_mandatory_track_property(track_properties[:])
-        is Some(bad_prop) {
+      if unsupported_track_details(track_properties) is Some(details) {
         ignore(self.moqt.cancel_request(stream_id))
         fail_upstream_pull(
           pull,
@@ -70,7 +69,7 @@ fn PullEndpoint::accept_pull(
           relay,
           now_us,
           find_conn_by_peer,
-          details=[@wire.encode_unsupported_property_detail(bad_prop)],
+          details~,
           on_ws_pull_err~,
         )
         break

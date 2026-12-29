@@ -472,15 +472,10 @@ test "an upstream connection loss ends its L2 sinks even without PUBLISH_DONE" {
     assert_true(reply.try_get() is Some(Ok(_)))
     assert_true(pc.req_streams.any(entry => entry.1 is UpstreamSub(_, _, 5UL)))
     assert_true(pc.published_tracks.is_empty())
-    let sink : SiblingSubSink = {
-      peer_slot: b'\x02',
-      track_slot: 1U,
-      tx_queue: @async.Queue(kind=Blocking(4)),
-      queued_frames: 1,
-      active: true,
-      final_status: None,
-    }
-    assert_true(sink.tx_queue.try_put(b"last object"))
+    let sink = SiblingSubSink::new(b'\x02', 1U)
+    assert_true(
+      sink.enqueue_batch([b"last object"], internal_queue_cap, evict=false),
+    )
     rt.sibling_sinks[@relay.encode_track_key(track)] = [sink]
     rt.sibling_sink_count = 1
     if replaced {
@@ -491,14 +486,14 @@ test "an upstream connection loss ends its L2 sinks even without PUBLISH_DONE" {
     rt.cleanup_dead_peer(new_mirror_ctx(), pc, 100_000L)
     assert_eq(rt.relay.is_publisher_bound(track), replaced)
     assert_eq(sink.active, replaced)
-    assert_eq(sink.tx_queue.try_get(), Some(b"last object"))
+    assert_eq(sink.pop_batch(), Some([b"last object"]))
     if replaced {
       assert_eq(sink.final_status, None)
-      assert_eq(sink.tx_queue.try_get(), None)
+      assert_eq(sink.pop_batch(), None)
     } else {
       assert_eq(sink.final_status, Some(@wire.pub_done_going_away))
-      assert_eq(sink.tx_queue.try_get(), Some(b""))
-      assert_eq(sink.tx_queue.try_get(), None)
+      assert_eq(sink.pop_batch(), Some([b""]))
+      assert_eq(sink.pop_batch(), None)
     }
   }
 }

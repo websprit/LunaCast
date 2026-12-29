@@ -12,16 +12,6 @@ let max_sibling_sinks : Int32 = 4096
 let internal_queue_cap : Int32 = 256
 
 ///|
-priv struct SiblingSubSink {
-  peer_slot : Byte
-  track_slot : UInt32
-  tx_queue : @async.Queue[Bytes]
-  mut queued_frames : Int32
-  mut active : Bool
-  mut final_status : UInt64?
-}
-
-///|
 priv struct ActiveL2Pull {
   track : @wire.FullTrackName
   stop_q : @async.Queue[Unit]

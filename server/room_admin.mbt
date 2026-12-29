@@ -193,39 +193,42 @@ async fn handle_room_admin_request(
       is_admin: json_bool_field(body_obj, "is_admin"),
     }
     let gen = json_i64_field(body_obj, "generation").unwrap_or(1L)
-    match
-      rt.rooms.join_participant(
-        room_id,
-        uid,
-        caps~,
-        token_generation=gen,
-        now_ms~,
-      ) {
-      Err(msg) => {
+    if body_obj.get("tracks") is Some(descriptions) {
+      guard descriptions is Array(tr_arr) && !uid.is_empty() else {
         conn.send_response(400, "Bad Request", extra_headers=hdrs)
-        conn.write(json_err(msg))
+        conn.write(
+          json_err("expected a participant uid and an array of tracks"),
+        )
         conn.end_response()
         return
       }
-      Ok(_) => ()
-    }
-    if body_obj.get("tracks") is Some(Array(tr_arr)) {
       let parsed_tracks : Array[@msf.MsfTrack] = []
       for item in tr_arr {
-        if item is Object(tm) {
-          let mt = @msf.MsfTrack::from_fields(tm) catch {
-            @msf.MsfError(e) => {
-              conn.send_response(400, "Bad Request", extra_headers=hdrs)
-              conn.write(json_err("invalid MSF track: \{e}"))
-              conn.end_response()
-              return
-            }
-          }
-          parsed_tracks.push(mt)
+        guard item is Object(tm) else {
+          conn.send_response(400, "Bad Request", extra_headers=hdrs)
+          conn.write(json_err("each track must be a JSON object"))
+          conn.end_response()
+          return
         }
+        let mt = @msf.MsfTrack::from_fields(tm) catch {
+          @msf.MsfError(e) => {
+            conn.send_response(400, "Bad Request", extra_headers=hdrs)
+            conn.write(json_err("invalid MSF track: \{e}"))
+            conn.end_response()
+            return
+          }
+        }
+        parsed_tracks.push(mt)
       }
       match
-        rt.rooms.upsert_participant_tracks(room_id, uid, parsed_tracks, now_ms) {
+        rt.rooms.join_with_tracks(
+          room_id,
+          uid,
+          parsed_tracks,
+          caps~,
+          token_generation=gen,
+          now_ms~,
+        ) {
         Ok(Some(upd)) => {
           rt.publish_room_catalog_update(upd, now_ms)
           rt.notify_local_publish(ctx, upd.catalog_track.track_ns)
@@ -239,6 +242,18 @@ async fn handle_room_admin_request(
           return
         }
       }
+    } else if rt.rooms.join_participant(
+        room_id,
+        uid,
+        caps~,
+        token_generation=gen,
+        now_ms~,
+      )
+      is Err(msg) {
+      conn.send_response(400, "Bad Request", extra_headers=hdrs)
+      conn.write(json_err(msg))
+      conn.end_response()
+      return
     }
     rt.maybe_auto_dispatch_room_agent(
       room_id,

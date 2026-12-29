@@ -443,6 +443,8 @@ async test "MeshQuicClient cascades MOQT objects over live Raw QUIC mTLS and rej
       local_cert=cert_node2,
       trusted_peer_certs=trusted[:],
     )
+    assert_true(@driver.addr_eq(node2_cli.remote_addr(), srv_addr))
+    assert_false(node2_cli.subscribe_track(1, tr))
     let udp2 = @socket.UdpClient(srv_addr)
     let mut subscribed = false
     let mut got_sub_ok = false
@@ -457,6 +459,7 @@ async test "MeshQuicClient cascades MOQT objects over live Raw QUIC mTLS and rej
       })
       if node2_cli.is_established() && !subscribed {
         subscribed = node2_cli.subscribe_track(1, tr)
+        assert_true(node2_cli.subscribe_track(1, tr))
         node2_cli.step(relay2, mesh_pub2, clock.now_us())
       }
       for pkt in node2_cli.quic_cli.poll_out(clock.now_us()) {
@@ -496,6 +499,17 @@ async test "MeshQuicClient cascades MOQT objects over live Raw QUIC mTLS and rej
     assert_true(got_sub_ok)
     assert_eq(node2_cli.peer_node_id(), 1)
     assert_eq(got_payload, b"mtls-cascade-0")
+    // A second viewer shares the upstream pull until the last release.
+    assert_false(node2_cli.unsubscribe_track(1, tr, relay2, mesh_pub2))
+    assert_true(relay2.is_publisher_bound(tr))
+    assert_true(node2_cli.unsubscribe_track(1, tr, relay2, mesh_pub2))
+    assert_false(relay2.is_publisher_bound(tr))
+    assert_false(node2_cli.unsubscribe_track(1, tr, relay2, mesh_pub2))
+    // Cancel before SUBSCRIBE_OK, then allow a fresh attempt.
+    assert_true(node2_cli.subscribe_track(1, tr))
+    assert_true(node2_cli.unsubscribe_track(1, tr, relay2, mesh_pub2))
+    assert_true(node2_cli.subscribe_track(1, tr))
+    assert_true(node2_cli.unsubscribe_track(1, tr, relay2, mesh_pub2))
   })
 }
 

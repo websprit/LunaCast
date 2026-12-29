@@ -191,12 +191,7 @@ fn WorkerRuntime::purge_restarted_sibling_rooms(
     if self.sibling_recorders[r].0 == slot {
       let (_, room_id, rec_uid) = self.sibling_recorders.remove(r)
       if self.cfg.worker_slot == b'\x00' {
-        ignore(self.rooms.remove_participant(room_id, rec_uid, now_ms))
-        if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
-          self.publish_room_catalog_update(upd, now_ms)
-        }
-        self.maybe_reset_room_agent_dispatch(room_id)
-        self.enqueue_pending_room_webhooks()
+        self.remove_room_recorder(room_id, rec_uid, now_ms)
       }
     } else {
       r += 1
@@ -363,53 +358,74 @@ fn WorkerRuntime::apply_incoming_room_sync(
     }
     self.retire_sibling_publication(key, publication, now_ms)
   } else if op == "rec_join" && self.cfg.worker_slot == b'\x00' {
-    let mut exists = false
-    for sr in self.sibling_recorders {
-      if sr.0 == peer_slot && sr.1 == room_id && sr.2 == uid {
-        exists = true
-        break
-      }
-    }
-    if !exists && self.sibling_recorders.length() < 1024 {
-      self.sibling_recorders.push((peer_slot, room_id, uid))
+    let key = (peer_slot, room_id, uid)
+    let known = self.sibling_recorders.contains(key)
+    if !known &&
+      (
+        self.sibling_recorders.length() >= 1024 ||
+        self.rooms.has_participant(room_id, uid)
+      ) {
+      return
     }
     let gen = json_i64_field(obj, "gen").unwrap_or(1L)
-    let rec_caps : @sfu.ParticipantCapabilities = {
-      can_publish_sources: [],
-      hidden: true,
-      recorder: true,
-      is_admin: false,
+    if self.join_room_recorder(room_id, uid, gen, now_ms) && !known {
+      self.sibling_recorders.push(key)
     }
-    ignore(
-      self.rooms.join_participant(
-        room_id,
-        uid,
-        caps=rec_caps,
-        token_generation=gen,
-        now_ms~,
-      ),
-    )
-    if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
-      self.publish_room_catalog_update(upd, now_ms)
-    }
-    self.enqueue_pending_room_webhooks()
   } else if op == "rec_leave" && self.cfg.worker_slot == b'\x00' {
-    let mut k = 0
-    while k < self.sibling_recorders.length() {
-      let sr = self.sibling_recorders[k]
-      if sr.0 == peer_slot && sr.1 == room_id && sr.2 == uid {
-        ignore(self.sibling_recorders.remove(k))
-      } else {
-        k += 1
-      }
+    guard self.sibling_recorders.search((peer_slot, room_id, uid)) is Some(idx) else {
+      return
     }
-    ignore(self.rooms.remove_participant(room_id, uid, now_ms))
-    if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
-      self.publish_room_catalog_update(upd, now_ms)
-    }
-    self.maybe_reset_room_agent_dispatch(room_id)
-    self.enqueue_pending_room_webhooks()
+    ignore(self.sibling_recorders.remove(idx))
+    self.remove_room_recorder(room_id, uid, now_ms)
   }
+}
+
+///|
+fn WorkerRuntime::join_room_recorder(
+  self : WorkerRuntime,
+  room_id : String,
+  uid : String,
+  generation : Int64,
+  now_ms : UInt64,
+) -> Bool {
+  let caps : @sfu.ParticipantCapabilities = {
+    can_publish_sources: [],
+    hidden: true,
+    recorder: true,
+    is_admin: false,
+  }
+  guard self.rooms.join_participant(
+      room_id,
+      uid,
+      caps~,
+      token_generation=generation,
+      now_ms~,
+    )
+    is Ok(_) else {
+    return false
+  }
+  if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
+    self.publish_room_catalog_update(upd, now_ms)
+  }
+  self.enqueue_pending_room_webhooks()
+  true
+}
+
+///|
+fn WorkerRuntime::remove_room_recorder(
+  self : WorkerRuntime,
+  room_id : String,
+  uid : String,
+  now_ms : UInt64,
+) -> Unit {
+  let final_snapshot = self.rooms.remove_participant(room_id, uid, now_ms)
+  if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
+    self.publish_room_catalog_update(upd, now_ms)
+  } else if final_snapshot is Some(upd) {
+    self.publish_room_catalog_update(upd, now_ms)
+  }
+  self.maybe_reset_room_agent_dispatch(room_id)
+  self.enqueue_pending_room_webhooks()
 }
 
 ///|
@@ -488,25 +504,9 @@ fn WorkerRuntime::tick_sfu_recorders(
     let uid = self.recorder_uid(pid, subject)
     self.active_recorder_peers[key] = generation
     if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
-      let rec_caps : @sfu.ParticipantCapabilities = {
-        can_publish_sources: [],
-        hidden: true,
-        recorder: true,
-        is_admin: false,
+      if !self.join_room_recorder(room_id, uid, generation, now_ms) {
+        self.active_recorder_peers.remove(key)
       }
-      ignore(
-        self.rooms.join_participant(
-          room_id,
-          uid,
-          caps=rec_caps,
-          token_generation=generation,
-          now_ms~,
-        ),
-      )
-      if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
-        self.publish_room_catalog_update(upd, now_ms)
-      }
-      self.enqueue_pending_room_webhooks()
     } else {
       self.enqueue_room_sync_json(recorder_join_sync(room_id, uid, generation))
     }
@@ -522,12 +522,7 @@ fn WorkerRuntime::tick_sfu_recorders(
     let uid = self.recorder_uid(pid, subject)
     self.active_recorder_peers.remove(key)
     if self.cfg.workers <= 1 || self.cfg.worker_slot == b'\x00' {
-      ignore(self.rooms.remove_participant(room_id, uid, now_ms))
-      if self.rooms.sync_recorder_catalog_marker(room_id, now_ms) is Some(upd) {
-        self.publish_room_catalog_update(upd, now_ms)
-      }
-      self.maybe_reset_room_agent_dispatch(room_id)
-      self.enqueue_pending_room_webhooks()
+      self.remove_room_recorder(room_id, uid, now_ms)
     } else {
       self.enqueue_room_sync_json({
         "op": Json::string("rec_leave"),

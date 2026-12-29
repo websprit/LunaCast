@@ -224,7 +224,20 @@ pub fn QuicPeer::stop(self : QuicPeer, sid : UInt64, code : UInt64) -> Unit {
 ///|
 pub fn QuicPeer::reset(self : QuicPeer, sid : UInt64, code : UInt64) -> Unit {
   match self.backend {
-    Moon(s) => s.reset(sid, code)
+    Moon(s) =>
+      // A rejected CONNECT may have no response bytes. MoonQUIC's normal
+      // abandon path needs a send buffer, which a never-written reply lacks.
+      // As in its STOP_SENDING handler, retire this send side exactly once.
+      if (sid & 3UL) == 0UL &&
+        s.streams.contains(sid) &&
+        !s.sender.sched.opened(sid) {
+        s.sender.sched.opened.insert(sid)
+        s.sender.queue_control(
+          ResetStream(id=sid, error_code=code, final_size=0UL),
+        )
+      } else {
+        s.reset(sid, code)
+      }
     Foreign(p) => ignore(p.send(2, sid, code, b""))
   }
 }

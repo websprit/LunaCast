@@ -1,13 +1,14 @@
 ///|
 async test "revocation store: kick survives a complete worker restart and never lowers a room floor" {
-  let path = "_build/lunacast-revocations-\{@env.now()}"
+  let tmp = @fs.tmpdir(prefix="lunacast-revocations-")
+  defer @fs.rmdir(tmp, recursive=true)
+  let path = tmp + "/revocations"
   @fs.write_file(
     path,
     "lunacast-revocations-v1\n",
     create_mode=CreateNew,
     permission=0o600,
   )
-  defer @fs.remove(path, allow_missing=true)
   let cfg = LunaCastConfig::default().with_overrides(
     auth_jwt_secret=b"12345678901234567890123456789012",
     revocation_file=path,
@@ -37,9 +38,10 @@ async test "revocation store: kick survives a complete worker restart and never 
 
 ///|
 async test "revocation store: invalid, truncated and missing files prevent startup, failed writes never report success" {
-  let path = "_build/lunacast-revocations-bad-\{@env.now()}"
+  let tmp = @fs.tmpdir(prefix="lunacast-revocations-")
+  defer @fs.rmdir(tmp, recursive=true)
+  let path = tmp + "/revocations"
   @fs.write_file(path, "", create_mode=CreateNew, permission=0o600)
-  defer @fs.remove(path, allow_missing=true)
   let cfg = LunaCastConfig::default().with_overrides(
     auth_jwt_secret=b"12345678901234567890123456789012",
     revocation_file=path,
@@ -68,8 +70,9 @@ async test "revocation store: invalid, truncated and missing files prevent start
 
 ///|
 async test "remote meeting policy loss blocks grants, recovery retries the failed journal write" {
-  let path = "_build/lunacast-revocations-remote-\{@env.now()}"
-  defer @fs.remove(path, allow_missing=true)
+  let tmp = @fs.tmpdir(prefix="lunacast-revocations-")
+  defer @fs.rmdir(tmp, recursive=true)
+  let path = tmp + "/revocations"
   let cfg = LunaCastConfig::default().with_overrides(
     cluster_kind=RedisDir,
     auto_room_catalog=true,

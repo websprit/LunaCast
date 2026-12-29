@@ -422,9 +422,7 @@ pub fn find_unsupported_mandatory_track_property(
 ///|
 /// Encode an `UNSUPPORTED_PROPERTY (0x02)` Error Detail carrying the unsupported property ID.
 pub fn encode_unsupported_property_detail(prop_type : UInt64) -> KeyValuePair {
-  let buf = Buffer(capacity=10)
-  write_varint(buf, prop_type)
-  BytesPair(err_detail_unsupported_property, buf.to_bytes())
+  IntPair(err_detail_unsupported_property, prop_type)
 }
 
 ///|

@@ -245,16 +245,14 @@ async fn dispatch_ws_moqt_events(
                 track.track_ns,
                 track.name,
               ) {
-              if @wire.find_unsupported_mandatory_track_property(
-                  track_properties[:],
-                )
-                is Some(bad_prop) {
+              if unsupported_track_details(track_properties) is Some(details) {
+                remove_grant_from_list(wp.stream_grants, stream_id)
                 ignore(
                   moqt.respond_error(
                     stream_id,
                     @wire.req_err_unsupported_extension,
                     reason=b"unsupported mandatory track property",
-                    details=[@wire.encode_unsupported_property_detail(bad_prop)],
+                    details~,
                   ),
                 )
               } else if wp.req_streams.length() >= max_req_streams_per_conn {

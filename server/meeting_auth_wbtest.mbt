@@ -190,14 +190,15 @@ test "invitation roles isolate the participant, room, catalog, subscription and 
 
 ///|
 async test "issuer key files enforce 32 bytes after trimming and reserve the metrics secret" {
-  let path = "_build/meeting-secret-\{@env.now()}"
+  let tmp = @fs.tmpdir(prefix="lunacast-secret-")
+  defer @fs.rmdir(tmp, recursive=true)
+  let path = tmp + "/secret"
   @fs.write_file(
     path,
     "1234567890123456789012345678901\n",
     create_mode=CreateNew,
     permission=0o600,
   )
-  defer @fs.remove(path, allow_missing=true)
   guard parse_cli_args(["--auth-jwt-secret-file=\{path}"][:]) is Ok(cfg) else {
     fail("file option refused")
   }

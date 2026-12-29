@@ -97,3 +97,75 @@ test "CONNECT losing the last session slot cannot reopen a child buffer" {
   assert_eq(srv.early_total_bytes, 0)
   assert_true(srv.has_session(0UL))
 }
+
+///|
+test "a delayed CONNECT releases each early stream in order and emits FIN once" {
+  for bidi in [true, false] {
+    for (empty, finish_early) in [(false, true), (false, false), (true, true)] {
+      let srv = H3WebTransportServer::new()
+      srv.on_stream_data(
+        2UL,
+        @http3.control([
+          (setting_enable_connect_protocol, 1UL),
+          (setting_h3_datagram, 1UL),
+          (setting_wt_enabled, 1UL),
+        ]),
+        false,
+      )
+      let connect = @http3.connect(
+        "https",
+        "localhost",
+        "/moq",
+        "webtransport-h3",
+        [],
+      )
+      srv.on_stream_data(0UL, connect, false)
+      ignore(srv.take_events())
+      let (sid, head) = if bidi {
+        (4UL, encode_bidi_stream_header(0UL))
+      } else {
+        (6UL, encode_uni_stream_header(0UL))
+      }
+      if empty {
+        srv.on_stream_data(sid, head, true)
+      } else {
+        srv.on_stream_data(sid, head + b"first", false)
+        srv.on_stream_data(sid, b"second", finish_early)
+      }
+      assert_eq(srv.early_total_bytes, if empty { 0 } else { 11 })
+      assert_true(srv.take_events_if_any() is None)
+      assert_true(srv.accept_session(0UL))
+      assert_eq(srv.early_total_bytes, 0)
+      assert_true(srv.early_streams.is_empty())
+      let expected : Array[WtEvent] = [
+        if bidi {
+          BidiStreamOpened(0UL, sid)
+        } else {
+          UniStreamOpened(0UL, sid)
+        },
+      ]
+      let data = fn(bytes : Bytes, fin : Bool) -> WtEvent {
+        if bidi {
+          ClientBidiData(0UL, sid, bytes[:], fin)
+        } else {
+          ClientUniData(0UL, sid, bytes[:], fin)
+        }
+      }
+      if empty {
+        expected.push(data(b"", true))
+      } else {
+        expected.push(data(b"first", false))
+        expected.push(data(b"second", finish_early))
+      }
+      assert_true(srv.take_events() == expected)
+      if !finish_early {
+        srv.on_stream_data(sid, b"last", true)
+        assert_true(srv.take_events() == [data(b"last", true)])
+      }
+      assert_eq(srv.expire_early_streams(60000L), 0)
+      assert_false(srv.accept_session(0UL))
+      assert_true(srv.take_events_if_any() is None)
+      assert_true(srv.has_session(0UL))
+    }
+  }
+}

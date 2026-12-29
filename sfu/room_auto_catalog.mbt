@@ -13,22 +13,28 @@ pub fn RoomManager::auto_register_published_track(
   if room_id.is_empty() || uid.is_empty() || track_name.is_empty() {
     return None
   }
-  if self.join_participant(room_id, uid, caps~, token_generation~, now_ms~)
-    is Err(_) {
+  let low = track_name.to_lower()
+  if caps.hidden || (low == "e2ee-ctrl" && !caps.is_admin) {
     return None
   }
-  guard self.rooms.get(room_id) is Some(r) else { return None }
-  guard r.participants.get(uid) is Some(part) else { return None }
-  for existing in part.tracks {
+  let previous = if self.rooms.get(room_id) is Some(r) &&
+    r.participants.get(uid) is Some(part) {
+    part.tracks
+  } else {
+    []
+  }
+  for existing in previous {
     if existing.name() == track_name {
+      // An overlapping publication can carry fresher claims.
+      if source_allowed(caps, existing) {
+        ignore(
+          self.join_participant(room_id, uid, caps~, token_generation~, now_ms~),
+        )
+      }
       return None
     }
   }
   let ns_str = "room/\{room_id}/\{uid}"
-  let low = track_name.to_lower()
-  if low == "e2ee-ctrl" && !caps.is_admin {
-    return None
-  }
   let is_sframe = is_sframe_track_name(low)
   let enc_scheme : String? = if is_sframe {
     Some(@msf.msf_encryption_sframe)
@@ -105,9 +111,17 @@ pub fn RoomManager::auto_register_published_track(
       _ => return None
     }
   }
-  let next_tracks = part.tracks.copy()
+  let next_tracks = previous.copy()
   next_tracks.push(new_mt)
-  match self.upsert_participant_tracks(room_id, uid, next_tracks, now_ms) {
+  match
+    self.join_with_tracks(
+      room_id,
+      uid,
+      next_tracks,
+      caps~,
+      token_generation~,
+      now_ms~,
+    ) {
     Ok(upd_opt) => upd_opt
     Err(_) => None
   }
@@ -147,6 +161,7 @@ pub fn RoomManager::auto_unregister_published_track(
 }
 
 ///|
+let recorder_marker_publisher = "__lunacast_recorder__"
 
 ///|
 /// Synchronize the room-wide MSF Catalog compliance recording indicator track
@@ -176,7 +191,7 @@ pub fn RoomManager::sync_recorder_catalog_marker(
     []
   }
   let delta_opt = r.aggregator.upsert_publisher(
-    "__lunacast_recorder__",
+    recorder_marker_publisher,
     tracks,
     now_ms.reinterpret_as_int64(),
   ) catch {

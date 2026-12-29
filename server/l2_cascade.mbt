@@ -37,32 +37,6 @@ fn decode_ns_body(raw : BytesView) -> @wire.TrackNamespace? {
 }
 
 ///|
-fn enqueue_sink_ctrl_frame(sink : SiblingSubSink, frame : Bytes) -> Unit {
-  if (sink.tx_queue.try_put(frame) catch { _ => false }) {
-    sink.queued_frames += 1
-    return
-  }
-  // Evict one stale queued data frame so control / EOF sentinel frames are NEVER dropped.
-  if (sink.tx_queue.try_get() catch { _ => None }) is Some(_) {
-    if sink.queued_frames > 0 {
-      sink.queued_frames -= 1
-    }
-    if (sink.tx_queue.try_put(frame) catch { _ => false }) {
-      sink.queued_frames += 1
-    }
-  }
-}
-
-///|
-fn SiblingSubSink::finish(self : SiblingSubSink, status : UInt64) -> Unit {
-  if self.active {
-    self.active = false
-    self.final_status = Some(status)
-    enqueue_sink_ctrl_frame(self, b"")
-  }
-}
-
-///|
 /// Immediately tear down any active L2 sibling sinks serving `tr_name` once its local publisher
 /// disappears, eliminating zombie sibling pulls when an origin worker loses its publisher.
 fn WorkerRuntime::close_sibling_sinks_for_track(
@@ -110,7 +84,6 @@ fn WorkerRuntime::push_to_sibling_sinks(
   let tkey = @relay.encode_track_key(tr_name)
   guard self.sibling_sinks.get(tkey) is Some(bucket) else { return }
   let is_vital = fobj.meta.is_independent() || fobj.priority < b'\x60'
-  let data_budget = internal_queue_cap - 4
   let mut i = 0
   while i < bucket.length() {
     let sink = bucket[i]
@@ -121,57 +94,27 @@ fn WorkerRuntime::push_to_sibling_sinks(
       }
       continue
     }
-    let frames : Array[Bytes] = []
-    if (Some(
-        @cascade.encode_object_to_loop_frames(sink.track_slot, fobj, frames),
-      ) catch {
-        _ => None
-      })
-      is Some(_) {
-      // Protect keyframes / high-priority audio on saturated queues by evicting oldest frames.
-      if is_vital &&
-        frames.length() <= data_budget &&
-        sink.queued_frames + frames.length() > data_budget {
-        let mut need = sink.queued_frames + frames.length() - data_budget
-        while need > 0 {
-          if (sink.tx_queue.try_get() catch { _ => None }) is Some(_) {
-            if sink.queued_frames > 0 {
-              sink.queued_frames -= 1
-            }
-            need -= 1
-          } else {
-            break
-          }
-        }
+    if !sink.push_object(fobj, is_vital) &&
+      fobj.delivery == @wire.Subgroup &&
+      fobj.subgroup_id <= 0xFFFF_FFFFUL {
+      let rst_hdr : @cascade.LoopHeader = {
+        op: @cascade.loop_op_subgroup_reset,
+        flags: b'\x00',
+        track_slot: sink.track_slot,
+        group_id: fobj.group_id,
+        subgroup_id: fobj.subgroup_id.to_uint(),
+        object_id: @wire.reset_delivery_timeout.to_uint(),
+        priority: b'\x00',
+        status_byte: b'\x00',
+        loc_flags16: 0,
+        props_len: 0,
+        payload_len: 0,
       }
-      // Atomic whole-object check: NEVER enqueue partial slices of a multi-slice object!
-      if sink.queued_frames + frames.length() <= data_budget {
-        for f in frames {
-          if (sink.tx_queue.try_put(f) catch { _ => false }) {
-            sink.queued_frames += 1
-          }
-        }
-      } else if fobj.delivery == @wire.Subgroup &&
-        fobj.subgroup_id <= 0xFFFF_FFFFUL {
-        let rst_hdr : @cascade.LoopHeader = {
-          op: @cascade.loop_op_subgroup_reset,
-          flags: b'\x00',
-          track_slot: sink.track_slot,
-          group_id: fobj.group_id,
-          subgroup_id: fobj.subgroup_id.to_uint(),
-          object_id: @wire.reset_delivery_timeout.to_uint(),
-          priority: b'\x00',
-          status_byte: b'\x00',
-          loc_flags16: 0,
-          props_len: 0,
-          payload_len: 0,
-        }
-        if (Some(@cascade.encode_loop_frame(rst_hdr, b""[:], b""[:])) catch {
-            _ => None
-          })
-          is Some(rf) {
-          enqueue_sink_ctrl_frame(sink, rf)
-        }
+      if (Some(@cascade.encode_loop_frame(rst_hdr, b""[:], b""[:])) catch {
+          _ => None
+        })
+        is Some(rf) {
+        enqueue_sink_ctrl_frame(sink, rf)
       }
     }
     i += 1
@@ -201,6 +144,7 @@ fn WorkerRuntime::broadcast_subgroup_ctl_to_sinks(
   let oid_code = (reset_code & 0xFFFF_FFFFUL).to_uint()
   for sink in bucket {
     if sink.active {
+      sink.inflight.remove((group_id, subgroup_id))
       let hdr : @cascade.LoopHeader = {
         op,
         flags,
@@ -452,17 +396,7 @@ async fn WorkerRuntime::handle_l2_loop_conn(
       if self.sibling_sink_count >= max_sibling_sinks {
         return
       }
-      let tx_q : @async.Queue[Bytes] = @async.Queue(
-        kind=Blocking(internal_queue_cap),
-      )
-      let sink : SiblingSubSink = {
-        peer_slot,
-        track_slot: hdr.track_slot,
-        tx_queue: tx_q,
-        queued_frames: 0,
-        active: true,
-        final_status: None,
-      }
+      let sink = SiblingSubSink::new(peer_slot, hdr.track_slot)
       // No yield between selecting the prefix and subscribing to live data.
       let snapshot = self.sibling_snapshot(
         tr,
@@ -620,9 +554,8 @@ async fn WorkerRuntime::handle_l2_loop_conn(
         // Keep draining already queued objects up to the EOF sentinel.
         // A cancelled downstream pull has no terminal status to deliver.
         while !self.stop_flag && (sink.active || sink.final_status is Some(_)) {
-          let f_opt = queue_get_timeout(tx_q, 250)
-          if f_opt is Some(frame_bytes) {
-            if frame_bytes.is_empty() {
+          if sink.next_batch() is Some(batch) {
+            if batch is [sentinel] && sentinel.is_empty() {
               if sink.final_status is Some(code) {
                 let buf = Buffer()
                 @wire.write_varint(buf, code)
@@ -639,16 +572,18 @@ async fn WorkerRuntime::handle_l2_loop_conn(
               }
               break
             }
-            if sink.queued_frames > 0 {
-              sink.queued_frames -= 1
-            }
-            let w_ok = Some(conn.write(frame_bytes)) catch { _ => None }
-            if w_ok is None {
-              if sink.active {
-                disconnected = true
-                sink.active = false
+            try {
+              for frame in batch {
+                conn.write(frame)
               }
-              break
+            } catch {
+              _ => {
+                if sink.active {
+                  disconnected = true
+                  sink.active = false
+                }
+                break
+              }
             }
           } else if sink.active &&
             !self.stop_flag &&

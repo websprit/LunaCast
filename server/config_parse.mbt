@@ -10,6 +10,15 @@ pub let version_string : String = "lunacast 0.2.13 (draft-ietf-moq-transport-23)
 pub fn parse_cli_args(
   args : ArrayView[String],
 ) -> Result[LunaCastConfig, String] {
+  parse_server_config(args, @env.get_env_var)
+}
+
+///|
+/// Read all configuration, including node identity, from the same environment.
+fn parse_server_config(
+  args : ArrayView[String],
+  read_env : (String) -> String?,
+) -> Result[LunaCastConfig, String] {
   let base_opt = Some(LunaCastConfig::default()) catch { _ => None }
   guard base_opt is Some(base) else {
     return Err("OS CSPRNG unavailable while initializing LunaCastConfig")
@@ -35,7 +44,7 @@ pub fn parse_cli_args(
   let mut enable_debug_http = base.enable_debug_http
   let mut admin_token = base.admin_token
   let mut admin_token_file = base.admin_token_file
-  let mut metrics_token_file = @env.get_env_var("LUNACAST_METRICS_TOKEN_FILE").unwrap_or(
+  let mut metrics_token_file = read_env("LUNACAST_METRICS_TOKEN_FILE").unwrap_or(
     "",
   )
   let mut drain_grace_ms = base.drain_grace_ms
@@ -65,15 +74,13 @@ pub fn parse_cli_args(
   let mut auth_jwt_ed25519_pub = base.auth_jwt_ed25519_pub
   let mut auth_jwt_ed25519_pub_file = base.auth_jwt_ed25519_pub_file
   let mut auth_required_root = base.auth_required_root
-  let mut auth_issuer = @env.get_env_var("LUNACAST_AUTH_ISSUER").unwrap_or(
+  let mut auth_issuer = read_env("LUNACAST_AUTH_ISSUER").unwrap_or(
     base.auth_issuer,
   )
-  let mut auth_audience = @env.get_env_var("LUNACAST_AUTH_AUDIENCE").unwrap_or(
+  let mut auth_audience = read_env("LUNACAST_AUTH_AUDIENCE").unwrap_or(
     base.auth_audience,
   )
-  let mut revocation_file = @env.get_env_var("LUNACAST_REVOCATION_FILE").unwrap_or(
-    "",
-  )
+  let mut revocation_file = read_env("LUNACAST_REVOCATION_FILE").unwrap_or("")
   let mut allow_unauthenticated = base.allow_unauthenticated
   let mut webhook_secret = base.webhook_secret
   let mut webhook_secret_file = base.webhook_secret_file
@@ -103,8 +110,7 @@ pub fn parse_cli_args(
   let mut agent_dispatch_webhook = base.agent_dispatch_webhook
 
   // 1. Ingest configuration & secrets from environment variables (never CLI argv).
-  if @env.get_env_var("LUNACAST_NODE_ID") is Some(nid_env) &&
-    !nid_env.is_empty() {
+  if read_env("LUNACAST_NODE_ID") is Some(nid_env) && !nid_env.is_empty() {
     match derive_node_id_from_identity(nid_env[:]) {
       Some(n) => node_id = n
       None =>
@@ -113,59 +119,52 @@ pub fn parse_cli_args(
         )
     }
   }
-  if @env.get_env_var("LUNACAST_CLUSTER_SECRET_FILE") is Some(p) &&
-    !p.is_empty() {
+  if read_env("LUNACAST_CLUSTER_SECRET_FILE") is Some(p) && !p.is_empty() {
     cluster_secret_file = p
   }
-  if @env.get_env_var("LUNACAST_ETCD_TOKEN_FILE") is Some(p) && !p.is_empty() {
+  if read_env("LUNACAST_ETCD_TOKEN_FILE") is Some(p) && !p.is_empty() {
     etcd_token_file = p
   }
-  if @env.get_env_var("LUNACAST_ETCD_TOKEN") is Some(t) && !t.is_empty() {
+  if read_env("LUNACAST_ETCD_TOKEN") is Some(t) && !t.is_empty() {
     etcd_token = t
   }
-  if @env.get_env_var("LUNACAST_LOCAL_L2_SECRET") is Some(env_l2) &&
-    !env_l2.is_empty() {
+  if read_env("LUNACAST_LOCAL_L2_SECRET") is Some(env_l2) && !env_l2.is_empty() {
     match decode_hex_bytes(env_l2[:]) {
       Some(b) if b.length() >= 16 => local_l2_secret = b
       _ => return Err("LUNACAST_LOCAL_L2_SECRET must be valid hex >= 16 bytes")
     }
   }
-  if @env.get_env_var("LUNACAST_CERT_SEED_FILE") is Some(p) && !p.is_empty() {
+  if read_env("LUNACAST_CERT_SEED_FILE") is Some(p) && !p.is_empty() {
     cert_seed_file = p
   }
-  if @env.get_env_var("LUNACAST_ADMIN_TOKEN_FILE") is Some(p) && !p.is_empty() {
+  if read_env("LUNACAST_ADMIN_TOKEN_FILE") is Some(p) && !p.is_empty() {
     admin_token_file = p
   }
-  if @env.get_env_var("LUNACAST_REDIS_PASSWORD_FILE") is Some(p) &&
-    !p.is_empty() {
+  if read_env("LUNACAST_REDIS_PASSWORD_FILE") is Some(p) && !p.is_empty() {
     redis_password_file = p
   }
-  if @env.get_env_var("LUNACAST_AUTH_JWT_SECRET_FILE") is Some(p) &&
-    !p.is_empty() {
+  if read_env("LUNACAST_AUTH_JWT_SECRET_FILE") is Some(p) && !p.is_empty() {
     auth_jwt_secret_file = p
   }
-  if @env.get_env_var("LUNACAST_WEBHOOK_SECRET_FILE") is Some(p) &&
-    !p.is_empty() {
+  if read_env("LUNACAST_WEBHOOK_SECRET_FILE") is Some(p) && !p.is_empty() {
     webhook_secret_file = p
   }
-  if @env.get_env_var("LUNACAST_MESH_ADVERTISE") is Some(p) && !p.is_empty() {
+  if read_env("LUNACAST_MESH_ADVERTISE") is Some(p) && !p.is_empty() {
     mesh_advertise = p
   }
-  if @env.get_env_var("LUNACAST_TLS_CERT_FILE") is Some(p) && !p.is_empty() {
+  if read_env("LUNACAST_TLS_CERT_FILE") is Some(p) && !p.is_empty() {
     tls_cert_file = p
   }
-  if @env.get_env_var("LUNACAST_TLS_KEY_FILE") is Some(p) && !p.is_empty() {
+  if read_env("LUNACAST_TLS_KEY_FILE") is Some(p) && !p.is_empty() {
     tls_key_file = p
   }
-  if @env.get_env_var("LUNACAST_CLUSTER_SECRET") is Some(env_sec) &&
-    !env_sec.is_empty() {
+  if read_env("LUNACAST_CLUSTER_SECRET") is Some(env_sec) && !env_sec.is_empty() {
     match decode_hex_bytes(env_sec[:]) {
       Some(b) if b.length() >= 16 => cluster_secret = b
       _ => return Err("LUNACAST_CLUSTER_SECRET must be valid hex >= 16 bytes")
     }
   }
-  if @env.get_env_var("LUNACAST_CERT_SEED") is Some(env_seed) &&
-    !env_seed.is_empty() {
+  if read_env("LUNACAST_CERT_SEED") is Some(env_seed) && !env_seed.is_empty() {
     match decode_hex_bytes(env_seed[:]) {
       Some(b) if b.length() == 32 => cert_seed = b
       _ =>
@@ -174,18 +173,16 @@ pub fn parse_cli_args(
         )
     }
   }
-  if @env.get_env_var("LUNACAST_ADMIN_TOKEN") is Some(env_tok) &&
-    !env_tok.is_empty() {
+  if read_env("LUNACAST_ADMIN_TOKEN") is Some(env_tok) && !env_tok.is_empty() {
     if env_tok.length() < 16 {
       return Err("LUNACAST_ADMIN_TOKEN must be >= 16 bytes")
     }
     admin_token = env_tok
   }
-  if @env.get_env_var("LUNACAST_REDIS_PASSWORD") is Some(env_rp) &&
-    !env_rp.is_empty() {
+  if read_env("LUNACAST_REDIS_PASSWORD") is Some(env_rp) && !env_rp.is_empty() {
     redis_password = env_rp
   }
-  if @env.get_env_var("LUNACAST_AUTH_JWT_SECRET") is Some(env_jwt) &&
+  if read_env("LUNACAST_AUTH_JWT_SECRET") is Some(env_jwt) &&
     !env_jwt.is_empty() {
     let jb = @cluster.string_to_utf8_bytes(env_jwt)
     if jb.length() < 32 {
@@ -193,7 +190,7 @@ pub fn parse_cli_args(
     }
     auth_jwt_secret = jb
   }
-  if @env.get_env_var("LUNACAST_AUTH_JWT_SECRET_HEX") is Some(env_jh) &&
+  if read_env("LUNACAST_AUTH_JWT_SECRET_HEX") is Some(env_jh) &&
     !env_jh.is_empty() {
     match decode_hex_bytes(env_jh[:]) {
       Some(b) if b.length() >= 32 => auth_jwt_secret = b
@@ -201,7 +198,7 @@ pub fn parse_cli_args(
         return Err("LUNACAST_AUTH_JWT_SECRET_HEX must be valid hex >= 32 bytes")
     }
   }
-  if @env.get_env_var("LUNACAST_AUTH_JWT_ED25519_PUB") is Some(env_ed) &&
+  if read_env("LUNACAST_AUTH_JWT_ED25519_PUB") is Some(env_ed) &&
     !env_ed.is_empty() {
     match decode_hex_bytes(env_ed[:]) {
       Some(b) if b.length() == 32 => auth_jwt_ed25519_pub = b
@@ -211,19 +208,18 @@ pub fn parse_cli_args(
         )
     }
   }
-  if @env.get_env_var("LUNACAST_AUTH_REQUIRED_ROOT") is Some(env_rr) &&
+  if read_env("LUNACAST_AUTH_REQUIRED_ROOT") is Some(env_rr) &&
     !env_rr.is_empty() {
     auth_required_root = env_rr
   }
-  if @env.get_env_var("LUNACAST_WEBHOOK_SECRET") is Some(env_wh) &&
-    !env_wh.is_empty() {
+  if read_env("LUNACAST_WEBHOOK_SECRET") is Some(env_wh) && !env_wh.is_empty() {
     let wb = @cluster.string_to_utf8_bytes(env_wh)
     if wb.length() < 16 {
       return Err("LUNACAST_WEBHOOK_SECRET must be >= 16 bytes")
     }
     webhook_secret = wb
   }
-  if @env.get_env_var("LUNACAST_WEBHOOK_SECRET_HEX") is Some(env_whx) &&
+  if read_env("LUNACAST_WEBHOOK_SECRET_HEX") is Some(env_whx) &&
     !env_whx.is_empty() {
     match decode_hex_bytes(env_whx[:]) {
       Some(b) if b.length() >= 16 => webhook_secret = b
@@ -232,29 +228,29 @@ pub fn parse_cli_args(
     }
   }
 
-  if @env.get_env_var("LUNACAST_AUTO_ROOM_CATALOG") is Some(env_arc) &&
+  if read_env("LUNACAST_AUTO_ROOM_CATALOG") is Some(env_arc) &&
     !env_arc.is_empty() {
     auto_room_catalog = env_arc == "true" || env_arc == "1"
   }
-  if @env.get_env_var("LUNACAST_ALLOW_UNAUTHENTICATED") is Some(env_au) &&
+  if read_env("LUNACAST_ALLOW_UNAUTHENTICATED") is Some(env_au) &&
     !env_au.is_empty() {
     allow_unauthenticated = env_au == "true" || env_au == "1"
   }
-  if @env.get_env_var("LUNACAST_ALLOW_INSECURE_TRANSPORT") is Some(env_ait) &&
+  if read_env("LUNACAST_ALLOW_INSECURE_TRANSPORT") is Some(env_ait) &&
     !env_ait.is_empty() {
     allow_insecure_transport = env_ait == "true" || env_ait == "1"
   }
-  if @env.get_env_var("LUNACAST_CASCADE_LINK_COST") is Some(v) && !v.is_empty() {
+  if read_env("LUNACAST_CASCADE_LINK_COST") is Some(v) && !v.is_empty() {
     match parse_u32_simple(v[:]) {
       Some(n) if n >= 1 && n <= 100_000 =>
         cascade_link_cost = n.reinterpret_as_uint()
       _ => return Err("LUNACAST_CASCADE_LINK_COST must be in 1..100000")
     }
   }
-  if @env.get_env_var("LUNACAST_CASCADE_REANNOUNCE") is Some(v) && !v.is_empty() {
+  if read_env("LUNACAST_CASCADE_REANNOUNCE") is Some(v) && !v.is_empty() {
     cascade_reannounce = v == "true" || v == "1"
   }
-  if @env.get_env_var("LUNACAST_CASCADE_REANNOUNCE_HOLDDOWN_MS") is Some(v) &&
+  if read_env("LUNACAST_CASCADE_REANNOUNCE_HOLDDOWN_MS") is Some(v) &&
     !v.is_empty() {
     match parse_u32_simple(v[:]) {
       Some(n) if n >= 100 && n <= 60_000 => cascade_reannounce_holddown_ms = n
@@ -264,72 +260,67 @@ pub fn parse_cli_args(
         )
     }
   }
-  if @env.get_env_var("LUNACAST_MAX_ROOMS_PER_NODE") is Some(v) && !v.is_empty() {
+  if read_env("LUNACAST_MAX_ROOMS_PER_NODE") is Some(v) && !v.is_empty() {
     match parse_u32_simple(v[:]) {
       Some(n) if n >= 1 && n <= 65_535 => max_rooms_per_node = n
       _ => return Err("LUNACAST_MAX_ROOMS_PER_NODE must be in 1..65535")
     }
   }
-  if @env.get_env_var("LUNACAST_MAX_PARTICIPANTS_PER_ROOM") is Some(v) &&
-    !v.is_empty() {
+  if read_env("LUNACAST_MAX_PARTICIPANTS_PER_ROOM") is Some(v) && !v.is_empty() {
     match parse_u32_simple(v[:]) {
       Some(n) if n >= 1 && n <= 65_535 => max_participants_per_room = n
       _ => return Err("LUNACAST_MAX_PARTICIPANTS_PER_ROOM must be in 1..65535")
     }
   }
-  if @env.get_env_var("LUNACAST_MAX_PUBLISH_OPS_PER_TRACK") is Some(v) &&
-    !v.is_empty() {
+  if read_env("LUNACAST_MAX_PUBLISH_OPS_PER_TRACK") is Some(v) && !v.is_empty() {
     match parse_u32_simple(v[:]) {
       Some(n) if n >= 0 && n <= 1_000_000 => max_publish_ops_per_track = n
       _ =>
         return Err("LUNACAST_MAX_PUBLISH_OPS_PER_TRACK must be in 0..1000000")
     }
   }
-  if @env.get_env_var("LUNACAST_NODE_CACHE_MIB") is Some(v) && !v.is_empty() {
+  if read_env("LUNACAST_NODE_CACHE_MIB") is Some(v) && !v.is_empty() {
     match parse_u32_simple(v[:]) {
       Some(n) if n <= 1_048_576 => node_cache_mib = n
       _ => return Err("LUNACAST_NODE_CACHE_MIB must be in 0..1048576")
     }
   }
-  if @env.get_env_var("LUNACAST_MAX_CATALOG_BYTES") is Some(v) && !v.is_empty() {
+  if read_env("LUNACAST_MAX_CATALOG_BYTES") is Some(v) && !v.is_empty() {
     match parse_u32_simple(v[:]) {
       Some(n) if n >= 4_096 && n <= 16_777_216 => max_catalog_bytes = n
       _ => return Err("LUNACAST_MAX_CATALOG_BYTES must be in 4096..16777216")
     }
   }
-  if @env.get_env_var("LUNACAST_ADMIN_RATE_LIMIT_RPM") is Some(v) &&
-    !v.is_empty() {
+  if read_env("LUNACAST_ADMIN_RATE_LIMIT_RPM") is Some(v) && !v.is_empty() {
     match parse_u32_simple(v[:]) {
       Some(n) if n >= 0 && n <= 100_000 => admin_rate_limit_rpm = n
       _ => return Err("LUNACAST_ADMIN_RATE_LIMIT_RPM must be in 0..100000")
     }
   }
-  if @env.get_env_var("LUNACAST_SERVER_MODE") is Some(v) && !v.is_empty() {
+  if read_env("LUNACAST_SERVER_MODE") is Some(v) && !v.is_empty() {
     match v.to_lower() {
       "sfu" => server_mode = Sfu
       "relay" => server_mode = Relay
       _ => return Err("LUNACAST_SERVER_MODE must be 'sfu' or 'relay'")
     }
   }
-  if @env.get_env_var("LUNACAST_LOG_FORMAT") is Some(v) && !v.is_empty() {
+  if read_env("LUNACAST_LOG_FORMAT") is Some(v) && !v.is_empty() {
     match v.to_lower() {
       "text" => log_format = Text
       "json" => log_format = Json
       _ => return Err("LUNACAST_LOG_FORMAT must be 'text' or 'json'")
     }
   }
-  if @env.get_env_var("LUNACAST_WT_MAX_SESSIONS") is Some(v) && !v.is_empty() {
+  if read_env("LUNACAST_WT_MAX_SESSIONS") is Some(v) && !v.is_empty() {
     match parse_u32_simple(v[:]) {
       Some(n) if n >= 1 && n <= 16 => wt_max_sessions = n.to_uint64()
       _ => return Err("LUNACAST_WT_MAX_SESSIONS must be in 1..16")
     }
   }
-  if @env.get_env_var("LUNACAST_AGENT_DISPATCH_WEBHOOK") is Some(v) &&
-    !v.is_empty() {
+  if read_env("LUNACAST_AGENT_DISPATCH_WEBHOOK") is Some(v) && !v.is_empty() {
     agent_dispatch_webhook = v
   }
-  if @env.get_env_var("LUNACAST_ALLOW_PRIVATE_WEBHOOKS") is Some(v) &&
-    !v.is_empty() {
+  if read_env("LUNACAST_ALLOW_PRIVATE_WEBHOOKS") is Some(v) && !v.is_empty() {
     allow_private_webhooks = v == "true" || v == "1"
   }
 
@@ -695,7 +686,7 @@ pub fn parse_cli_args(
     }
   }
   if node_id_from_host {
-    match resolve_auto_node_id() {
+    match resolve_auto_node_id(read_env) {
       Ok(nid) => node_id = nid
       Err(msg) => return Err(msg)
     }

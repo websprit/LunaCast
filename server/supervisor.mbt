@@ -154,8 +154,8 @@ fn append_worker_tail_args(
   if !cfg.allowed_origins.is_empty() {
     child_args.push("--allowed-origins=\{join_csv(cfg.allowed_origins[:])}")
   }
-  if cfg.require_origin {
-    child_args.push("--require-origin=true")
+  if cfg.require_origin || !cfg.allowed_origins.is_empty() {
+    child_args.push("--require-origin=\{cfg.require_origin}")
   }
   if w == 0 && !cfg.admin_http.is_empty() {
     child_args.push("--admin-http=\{cfg.admin_http}")
@@ -229,9 +229,6 @@ fn append_worker_tail_args(
   if !cfg.agent_dispatch_webhook.is_empty() {
     child_args.push("--agent-dispatch-webhook=\{cfg.agent_dispatch_webhook}")
   }
-  if cfg.allow_private_webhooks {
-    child_args.push("--allow-private-webhooks=true")
-  }
 }
 
 ///|
@@ -243,21 +240,12 @@ fn parse_worker_ready_pair(
     is Some(pair_str) else {
     return None
   }
-  let mut bar = -1
-  let mut idx = 0
-  for ch in pair_str {
-    if ch == '|' {
-      bar = idx
-      break
-    }
-    idx += 1
-  }
-  if bar <= 0 || bar + 1 >= pair_str.length() {
+  guard pair_str.split_once("|") is Some((u_str, loop_addr)) else {
     return None
   }
-  let u_str = pair_str[0:bar]
-  let l_str = pair_str[bar + 1:].to_owned()
-  if !is_loopback_bind_addr(l_str) {
+  // A worker reports bound endpoints. Port zero is valid only before bind.
+  guard parse_host_port_strict(loop_addr) is Some((host, Some(_))) &&
+    is_loopback_destination(host) else {
     return None
   }
   if require_loopback_udp && !is_loopback_bind_addr(u_str.to_owned()) {
@@ -266,7 +254,10 @@ fn parse_worker_ready_pair(
   guard (Some(@socket.Addr::parse(u_str)) catch { _ => None }) is Some(u_addr) else {
     return None
   }
-  Some((u_addr, l_str))
+  if u_addr.port() == 0 {
+    return None
+  }
+  Some((u_addr, loop_addr.to_owned()))
 }
 
 ///|

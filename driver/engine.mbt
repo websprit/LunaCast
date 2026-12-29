@@ -46,48 +46,71 @@ fn Plugin::poll(
     let sid = plugin_stream(raw)
     let code = plugin_code(raw)
     let data = plugin_pop(raw)
-    let cid = conn.to_be_bytes()
-    if kind == 1 {
-      if (
-          self.max_connections > 0 &&
-          self.peers.length() >= self.max_connections
-        ) ||
-        (data != b"h3" && data != b"moqt-23") {
-        ignore(plugin_send(raw, 5, conn, 0UL, 2UL, b"connection rejected"))
-        continue
-      }
-      let p : PluginPeer = {
-        plugin: self,
-        conn,
-        alpn: @utf8.decode(data[:]),
-        bbr: self.bbr,
-        active: true,
-        next_uni: 3UL,
-        events: [Connected],
-      }
-      let peer : QuicPeer = { cid, backend: Foreign(p), }
-      self.peers[cid] = peer
-      ready.push(peer)
-      continue
-    }
-    guard self.peers.get(cid) is Some(peer) && peer.backend is Foreign(p) else {
-      continue
-    }
-    if p.events.is_empty() {
-      ready.push(peer)
-    }
-    match kind {
-      2 => p.events.push(Readable(sid, data, code != 0UL))
-      3 => p.events.push(Reset(sid, code))
-      4 => p.events.push(Stopped(sid, code))
-      5 => p.events.push(Datagram(data))
-      _ => {
-        p.active = false
-        p.events.push(Closed(code))
-        self.peers.remove(cid)
-      }
+    if !self.enqueue_event(ready, kind, conn, sid, code, data) {
+      ignore(plugin_send(raw, 5, conn, 0UL, 2UL, b"connection rejected"))
     }
   }
+  notify_ready_peers(ready, now_us, on_session)
+}
+
+///|
+/// Group the plugin's ordered events by peer. Only a refused connection
+/// requires a write back to the native listener. Late events are discarded.
+fn Plugin::enqueue_event(
+  self : Plugin,
+  ready : Array[QuicPeer],
+  kind : Int32,
+  conn : UInt64,
+  sid : UInt64,
+  code : UInt64,
+  data : Bytes,
+) -> Bool raise {
+  let cid = conn.to_be_bytes()
+  if kind == 1 {
+    if (self.max_connections > 0 && self.peers.length() >= self.max_connections) ||
+      (data != b"h3" && data != b"moqt-23") {
+      return false
+    }
+    let p : PluginPeer = {
+      plugin: self,
+      conn,
+      alpn: @utf8.decode(data[:]),
+      bbr: self.bbr,
+      active: true,
+      next_uni: 3UL,
+      events: [Connected],
+    }
+    let peer : QuicPeer = { cid, backend: Foreign(p), }
+    self.peers[cid] = peer
+    ready.push(peer)
+    return true
+  }
+  guard self.peers.get(cid) is Some(peer) && peer.backend is Foreign(p) else {
+    return true
+  }
+  if p.events.is_empty() {
+    ready.push(peer)
+  }
+  match kind {
+    2 => p.events.push(Readable(sid, data, code != 0UL))
+    3 => p.events.push(Reset(sid, code))
+    4 => p.events.push(Stopped(sid, code))
+    5 => p.events.push(Datagram(data))
+    _ => {
+      p.active = false
+      p.events.push(Closed(code))
+      self.peers.remove(cid)
+    }
+  }
+  true
+}
+
+///|
+fn notify_ready_peers(
+  ready : Array[QuicPeer],
+  now_us : Int64,
+  on_session : (QuicPeer, Int64) -> Unit,
+) -> Bool {
   for peer in ready {
     on_session(peer, now_us)
     // Rejected peers need not drain their CONNECTED event.

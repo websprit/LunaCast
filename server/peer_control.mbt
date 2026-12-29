@@ -5,6 +5,28 @@
 ///   `handle_request_update` live in `peer_subscribe.mbt`)
 
 ///|
+/// Report each unknown mandatory type once (§9.4.2.2). KVP keys arrive in
+/// nondecreasing order. Skip repeated keys so even a large rejected PUBLISH
+/// fits in a single REQUEST_ERROR. Valid publications allocate no details.
+fn unsupported_track_details(
+  props : Array[@wire.KeyValuePair],
+) -> Array[@wire.KeyValuePair]? {
+  guard @wire.find_unsupported_mandatory_track_property(props[:]) is Some(first) else {
+    return None
+  }
+  let details = [@wire.encode_unsupported_property_detail(first)]
+  let mut prev = first
+  for i, prop in props {
+    if prop.key() > prev &&
+      @wire.find_unsupported_mandatory_track_property(props[i:i + 1]) is Some(k) {
+      details.push(@wire.encode_unsupported_property_detail(k))
+      prev = k
+    }
+  }
+  Some(details)
+}
+
+///|
 /// Dispatch `MoqtSession` control & lifecycle events into `relay` and invoke local/cascade hooks.
 fn ActivePeerConn::dispatch_moqt_events(
   self : ActivePeerConn,
@@ -122,16 +144,15 @@ fn ActivePeerConn::dispatch_moqt_events(
                 track_name=track.name,
               ) {
               ()
-            } else if @wire.find_unsupported_mandatory_track_property(
-                track_properties[:],
-              )
-              is Some(bad_prop) {
+            } else if unsupported_track_details(track_properties)
+              is Some(details) {
+              remove_grant_from_list(self.stream_grants, stream_id)
               ignore(
                 self.moqt.respond_error(
                   stream_id,
                   @wire.req_err_unsupported_extension,
                   reason=b"unsupported mandatory track property",
-                  details=[@wire.encode_unsupported_property_detail(bad_prop)],
+                  details~,
                 ),
               )
             } else if self.req_streams.length() >= max_req_streams_per_conn ||
@@ -478,10 +499,7 @@ fn ActivePeerConn::dispatch_moqt_events(
             while k < self.upstream_fetches.length() {
               if self.upstream_fetches[k].srv_bsid == stream_id {
                 let fp = self.upstream_fetches[k]
-                if @wire.find_unsupported_mandatory_track_property(
-                    track_properties[:],
-                  )
-                  is Some(bad_prop) {
+                if unsupported_track_details(track_properties) is Some(details) {
                   ignore(self.upstream_fetches.remove(k))
                   ignore(self.moqt.cancel_request(stream_id))
                   ignore(self.moqt.stop_fetch_data(fp.up_req_id))
@@ -491,7 +509,7 @@ fn ActivePeerConn::dispatch_moqt_events(
                     b"unsupported mandatory track property",
                     now_us,
                     find_conn_by_peer,
-                    details=[@wire.encode_unsupported_property_detail(bad_prop)],
+                    details~,
                   )
                   break
                 }

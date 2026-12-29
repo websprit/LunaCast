@@ -133,6 +133,7 @@ pub fn RoomManager::has_participant(Self, String, String) -> Bool
 pub fn RoomManager::has_room(Self, String) -> Bool
 pub fn RoomManager::is_track_muted(Self, String, String, String) -> Bool
 pub fn RoomManager::join_participant(Self, String, String, caps? : ParticipantCapabilities, token_generation? : Int64, now_ms? : UInt64) -> Result[Unit, String]
+pub fn RoomManager::join_with_tracks(Self, String, String, Array[@msf.MsfTrack], caps~ : ParticipantCapabilities, token_generation? : Int64, now_ms? : UInt64) -> Result[CatalogPublishUpdate?, String]
 pub fn RoomManager::kick_participant(Self, String, String, UInt64) -> Result[KickResult, String]
 pub fn RoomManager::list_rooms_json(Self) -> @json.Json
 pub fn RoomManager::new(initial_seq_floor? : UInt64) -> Self

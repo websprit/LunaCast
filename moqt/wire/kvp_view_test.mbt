@@ -57,3 +57,23 @@ test "vi64 accepts every leading byte at exactly the declared width" {
     assert_eq(@wire.decode_varint(buf.to_bytes()[:]), Some((value, width)))
   }
 }
+
+///|
+test "UNSUPPORTED_PROPERTY carries the integer property type for each rejected extension" {
+  let details = [
+    @wire.encode_unsupported_property_detail(0x4000UL),
+    @wire.encode_unsupported_property_detail(0x4001UL),
+  ]
+  let buf = Buffer()
+  @wire.encode_kvps(buf, details)
+  // Type 2, property ID, then a zero delta to repeat type 2 (draft-23 §9.4.2.2).
+  assert_eq(buf.to_bytes(), hex("02 c04000 00 c04001"))
+  let msg = @wire.ControlMsg::RequestError(
+    error_code=@wire.req_err_unsupported_extension,
+    retry_interval_ms=0UL,
+    reason=b"unknown",
+    details~,
+  )
+  let encoded = @wire.encode_control_msg(msg)
+  assert_eq(@wire.decode_control_msg(encoded[:]), Some((msg, encoded.length())))
+}

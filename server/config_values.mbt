@@ -59,9 +59,11 @@ pub fn derive_node_id_from_identity(ident : StringView) -> UInt16? {
 }
 
 ///|
-fn resolve_auto_node_id() -> Result[UInt16, String] {
+fn resolve_auto_node_id(
+  read_env : (String) -> String?,
+) -> Result[UInt16, String] {
   for env_key in ["LUNACAST_NODE_ID", "POD_NAME", "HOSTNAME"] {
-    if @env.get_env_var(env_key) is Some(val) && !val.is_empty() {
+    if read_env(env_key) is Some(val) && !val.is_empty() {
       match derive_node_id_from_identity(val[:]) {
         Some(nid) => return Ok(nid)
         None =>

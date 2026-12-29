@@ -166,10 +166,10 @@ pub fn RoomManager::take_webhooks(self : RoomManager) -> Array[WebhookEvent] {
 }
 
 ///|
-fn RoomManager::get_or_create_room(
+/// Keep new rooms detached while checking a combined participant and catalog update.
+fn RoomManager::prepare_room(
   self : RoomManager,
   room_id : String,
-  now_ms : UInt64,
 ) -> Result[RoomState, String] {
   if self.rooms.get(room_id) is Some(r) {
     return Ok(r)
@@ -186,6 +186,19 @@ fn RoomManager::get_or_create_room(
     catalog_group_seq: self.catalog_seq_floor,
     webhook_url: "",
   }
+  Ok(r)
+}
+
+///|
+fn RoomManager::commit_room(
+  self : RoomManager,
+  r : RoomState,
+  now_ms : UInt64,
+) -> Unit {
+  let room_id = r.room_id
+  if self.has_room(room_id) {
+    return
+  }
   self.rooms[room_id] = r
   self.push_webhook({
     event_type: "room_started",
@@ -195,7 +208,6 @@ fn RoomManager::get_or_create_room(
     timestamp_ms: now_ms,
     webhook_url: "",
   })
-  Ok(r)
 }
 
 ///|
@@ -205,8 +217,9 @@ pub fn RoomManager::set_room_webhook(
   url : String,
   now_ms : UInt64,
 ) -> Result[Unit, String] {
-  match self.get_or_create_room(room_id, now_ms) {
+  match self.prepare_room(room_id) {
     Ok(r) => {
+      self.commit_room(r, now_ms)
       r.webhook_url = url
       Ok(())
     }
@@ -238,10 +251,26 @@ pub fn RoomManager::join_participant(
   if uid.is_empty() {
     return Err("participant uid cannot be empty")
   }
-  let r = match self.get_or_create_room(room_id, now_ms) {
+  let r = match self.prepare_room(room_id) {
     Ok(room) => room
     Err(e) => return Err(e)
   }
+  self.commit_participant(r, uid, caps, token_generation, now_ms, None)
+  Ok(())
+}
+
+///|
+fn RoomManager::commit_participant(
+  self : RoomManager,
+  r : RoomState,
+  uid : String,
+  caps : ParticipantCapabilities,
+  token_generation : Int64,
+  now_ms : UInt64,
+  tracks : Array[@msf.MsfTrack]?,
+) -> Unit {
+  self.commit_room(r, now_ms)
+  let room_id = r.room_id
   let is_new = !r.participants.contains(uid)
   match r.participants.get(uid) {
     Some(prev) => {
@@ -256,7 +285,7 @@ pub fn RoomManager::join_participant(
         joined_ms: prev.joined_ms,
         token_generation: next_gen,
         caps,
-        tracks: prev.tracks,
+        tracks: tracks.unwrap_or(prev.tracks),
         muted_tracks: prev.muted_tracks,
       }
     }
@@ -266,7 +295,7 @@ pub fn RoomManager::join_participant(
         joined_ms: now_ms,
         token_generation,
         caps,
-        tracks: [],
+        tracks: tracks.unwrap_or([]),
         muted_tracks: [],
       }
   }
@@ -291,7 +320,6 @@ pub fn RoomManager::join_participant(
       })
     }
   }
-  Ok(())
 }
 
 ///|
@@ -375,7 +403,52 @@ pub fn RoomManager::upsert_participant_tracks(
   guard r.participants.get(uid) is Some(part) else {
     return Err("participant not found in room")
   }
-  if part.caps.hidden && !tracks.is_empty() {
+  self.apply_participant_tracks(
+    r,
+    uid,
+    part.caps,
+    part.token_generation,
+    tracks,
+    now_ms,
+  )
+}
+
+///|
+/// Join or refresh a participant together with an explicit replacement track
+/// list. Rejected tracks must not consume a room slot or change capabilities.
+pub fn RoomManager::join_with_tracks(
+  self : RoomManager,
+  room_id : String,
+  uid : String,
+  tracks : Array[@msf.MsfTrack],
+  caps~ : ParticipantCapabilities,
+  token_generation~ : Int64 = 1L,
+  now_ms~ : UInt64 = 0UL,
+) -> Result[CatalogPublishUpdate?, String] {
+  if uid.is_empty() {
+    return Err("participant uid cannot be empty")
+  }
+  match self.prepare_room(room_id) {
+    Err(msg) => Err(msg)
+    Ok(r) =>
+      self.apply_participant_tracks(
+        r, uid, caps, token_generation, tracks, now_ms,
+      )
+  }
+}
+
+///|
+fn RoomManager::apply_participant_tracks(
+  self : RoomManager,
+  r : RoomState,
+  uid : String,
+  caps : ParticipantCapabilities,
+  token_generation : Int64,
+  tracks : Array[@msf.MsfTrack],
+  now_ms : UInt64,
+) -> Result[CatalogPublishUpdate?, String] {
+  let room_id = r.room_id
+  if caps.hidden && !tracks.is_empty() {
     return Err("hidden participant cannot publish media tracks")
   }
   for tr in tracks {
@@ -383,10 +456,10 @@ pub fn RoomManager::upsert_participant_tracks(
         tr.name().to_lower() == "e2ee-ctrl" ||
         tr.get_string("eventType") == Some("lunacast.e2ee.epoch.v1")
       ) &&
-      !part.caps.is_admin {
+      !caps.is_admin {
       return Err("e2ee-ctrl epoch coordination track requires admin privilege")
     }
-    if !source_allowed(part.caps, tr) {
+    if !source_allowed(caps, tr) {
       return Err("track source denied by can_publish_sources capability")
     }
   }
@@ -417,7 +490,14 @@ pub fn RoomManager::upsert_participant_tracks(
   ) catch {
     @msf.MsfError(msg) => return Err("catalog aggregation failed: \{msg}")
   }
-  r.participants[uid] = { ..part, tracks: tracks.copy(), }
+  self.commit_participant(
+    r,
+    uid,
+    caps,
+    token_generation,
+    now_ms,
+    Some(tracks.copy()),
+  )
   match delta_opt {
     None => Ok(None)
     Some(delta) => {
@@ -462,10 +542,17 @@ pub fn RoomManager::remove_participant(
   guard self.rooms.get(room_id) is Some(r) else { return None }
   let part_opt = r.participants.get(uid)
   r.participants.remove(uid)
-  let delta_opt = r.aggregator.remove_publisher(
-    uid,
-    now_ms.reinterpret_as_int64(),
-  )
+  let at = now_ms.reinterpret_as_int64()
+  let mut delta_opt = r.aggregator.remove_publisher(uid, at)
+  // Once the room is gone the usual recorder sync cannot publish its final
+  // state. Clear the marker in the same snapshot and delta as the last track.
+  if r.participants.is_empty() &&
+    r.aggregator.remove_publisher(recorder_marker_publisher, at) is Some(marker) {
+    delta_opt = match delta_opt {
+      None => Some(marker)
+      Some(media) => Some({ ..media, ops: media.ops + marker.ops, })
+    }
+  }
   if part_opt is Some(p) && !p.caps.hidden {
     self.push_webhook({
       event_type: "participant_left",
