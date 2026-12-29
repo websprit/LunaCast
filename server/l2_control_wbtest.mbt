@@ -134,6 +134,16 @@ async test "L2 control sends one-shot policy, room and drain broadcasts through 
     }
     assert_eq(accepts, 2)
     assert_eq(received, [..updates, @cascade.loop_op_ping])
+    // Re-sending the same table preserves the idle connection. A replacement
+    // at a new endpoint must never inherit the old socket or retry deadline.
+    sender.register_sibling_loop(b'\x01', addr)
+    assert_true(sender.l2_ctrl_conns.contains(addr))
+    let next = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+    defer next.close()
+    sender.register_sibling_loop(b'\x01', next.addr.to_string())
+    assert_false(sender.l2_ctrl_conns.contains(addr))
+    assert_false(sender.l2_ctrl_locks.contains(addr))
+    assert_eq(sender.pending_sibling_resync[b'\x01'], next.addr.to_string())
   })
 }
 

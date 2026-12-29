@@ -6,6 +6,11 @@
 let loop_op_owner_snapshot : Byte = b'\x17'
 
 ///|
+// Up to 4096 namespace bytes, 32 u16 field lengths and four framing bytes.
+// A single oversized entry would invalidate the entire snapshot at the peer.
+let max_owner_namespace_bytes : Int32 = 4164
+
+///|
 priv struct SiblingPulls {
   mut seen_ms : UInt64
   pulls : Array[(@wire.TrackNamespace, UInt16)]
@@ -28,7 +33,7 @@ fn owner_chunks(
   let append = fn(ns : @wire.TrackNamespace, origin : UInt16) {
     guard encode_ns_body(ns) is Some(raw) else { return }
     let len = raw.length()
-    if len > 65531 {
+    if ns.parts.is_empty() || len > max_owner_namespace_bytes {
       return
     }
     if buf.length() + 4 + len > 65535 {
@@ -86,7 +91,9 @@ async fn WorkerRuntime::send_owner_snapshot(self : WorkerRuntime) -> Unit {
     plain
   }
   for (slot, addr) in self.sibling_loops {
-    if slot.to_int() >= self.cfg.workers {
+    if slot == self.cfg.worker_slot ||
+      slot.to_int() >= self.cfg.workers ||
+      addr.is_empty() {
       continue
     }
     let chunks = if slot == b'\x00' { for_zero } else { plain }
@@ -130,8 +137,7 @@ fn SiblingPulls::receive(
     let origin = (raw[off].to_int() << 8) | raw[off + 1].to_int()
     let len = (raw[off + 2].to_int() << 8) | raw[off + 3].to_int()
     off += 4
-    // At most 4096 name bytes and 32 length fields plus framing.
-    if len > 4164 || off + len > raw.length() {
+    if len > max_owner_namespace_bytes || off + len > raw.length() {
       return None
     }
     guard decode_ns_body(raw[off:off + len]) is Some(ns) else { return None }

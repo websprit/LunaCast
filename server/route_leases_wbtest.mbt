@@ -72,6 +72,63 @@ test "L2 ownership snapshot ignores interrupted and malformed batches" {
 }
 
 ///|
+test "a bad owner snapshot cannot replace routes or contaminate the next snapshot" {
+  let leader = WorkerRuntime::new(
+    LunaCastConfig::default().with_overrides(
+      workers=2,
+      allow_unauthenticated=true,
+      cluster_secret=Bytes::make(32, b'\x54'),
+    ),
+  )
+  let ctx = new_mirror_ctx()
+  let slot = b'\x01'
+  let ns : @wire.TrackNamespace = { parts: [b"live"], }
+  let next : @wire.TrackNamespace = { parts: [b"new"], }
+  let reserved : @wire.TrackNamespace = { parts: [b"lunacast", b"v1"], }
+  let current = owner_chunks([ns, reserved], [])[0]
+  leader.receive_owner_snapshot(ctx, slot, 0x80000000U, current[:], 10UL)
+  assert_true(leader.has_any_sibling_ns(ns))
+  assert_false(leader.has_any_sibling_ns(reserved))
+  let pending = owner_chunks([next], [])[0]
+  for
+    bad in [
+      b"\x00\x00\x10\x45", // declared length exceeds the namespace limit
+       b"\x00\x00\x00\x02\x00", // truncated body
+       b"\x00\x00\x00\x04\x00\x00\x01_", // empty namespace
+    ] {
+    leader.receive_owner_snapshot(ctx, slot, 0U, pending[:], 11UL)
+    leader.receive_owner_snapshot(ctx, slot, 0x80000001U, bad[:], 12UL)
+    assert_true(leader.has_any_sibling_ns(ns))
+    assert_false(leader.has_any_sibling_ns(next))
+    assert_eq(leader.sibling_pulls[slot].seen_ms, 10UL)
+  }
+  leader.receive_owner_snapshot(ctx, slot, 0x80000000U, b""[:], 13UL)
+  assert_false(leader.has_any_sibling_ns(ns))
+  assert_false(leader.has_any_sibling_ns(next))
+}
+
+///|
+test "ownership frame lengths and the pull budget cannot truncate a valid local publication" {
+  let ns : @wire.TrackNamespace = { parts: [b"live"], }
+  let large : @wire.TrackNamespace = { parts: [Bytes::make(4160, b'x')], }
+  let pulls = Array::make(@cluster.default_max_routes + 1, (ns, (9 : UInt16)))
+  let chunks = owner_chunks([large, { parts: [], }, ns], pulls)
+  let rx = SiblingPulls::new(1UL)
+  for i, raw in chunks {
+    assert_true(raw.length() <= 65535)
+    let seq = i.reinterpret_as_uint()
+    if i + 1 < chunks.length() {
+      assert_true(rx.receive(seq, raw[:]) is None)
+    } else {
+      let entries = rx.receive(seq | 0x80000000U, raw[:]).unwrap()
+      assert_eq(entries.length(), @cluster.default_max_routes + 1)
+      assert_eq(entries[0], (ns, 0))
+      assert_eq(entries[@cluster.default_max_routes], (ns, 9))
+    }
+  }
+}
+
+///|
 async test "worker zero owns sibling routes and aggregates sibling L3 pulls until expiry" {
   let cfg = LunaCastConfig::default().with_overrides(
     workers=2,
@@ -89,6 +146,13 @@ async test "worker zero owns sibling routes and aggregates sibling L3 pulls unti
   sibling.register_sibling_loop(b'\x00', listener.addr.to_string())
   let published : @wire.TrackNamespace = { parts: [b"room", b"local", b"x"], }
   let remote : @wire.TrackNamespace = { parts: [b"room", b"other", b"y"], }
+  // Force the ownership table across a 16-bit L2 frame boundary.
+  for i in 0..<36 {
+    let other : @wire.TrackNamespace = {
+      parts: [b"lunacast", Bytes::make(2048, i.to_byte())],
+    }
+    sibling.local_published_ns[lease_key(other)] = other
+  }
   sibling.local_published_ns[lease_key(published)] = published
   sibling.active_l3_pulls[b"pull"] = {
     track: { track_ns: remote, name: b"camera", },

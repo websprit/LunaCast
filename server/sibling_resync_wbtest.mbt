@@ -15,6 +15,10 @@ async test "worker replacement invalidates an in-flight replay and resends the l
   sender.on_sfu_track_published(publisher.peer_id, tr, 1_000_000L)
   sender.local_published_ns[lease_key(tr.track_ns)] = tr.track_ns
   assert_true(sender.has_remaining_local_ns(tr.track_ns))
+  let catalog = @msf.room_catalog_track(b"test")
+  // Only worker zero publishes the synthesized catalog.
+  assert_false(sender.has_remaining_local_ns(catalog.track_ns))
+  assert_true(extract_ns_suffix(catalog.track_ns, tr.track_ns) is None)
   let ctx = new_mirror_ctx()
   let old = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
   defer old.close()
@@ -53,6 +57,7 @@ async test "worker replacement invalidates an in-flight replay and resends the l
       sender.close_l2_ctrl_conns()
     })
     assert_true(receiver.has_any_sibling_ns(tr.track_ns))
+    assert_true(receiver.has_remaining_local_ns(catalog.track_ns))
     assert_eq(receiver.rooms.resolve_participant_tracks("test", "alice", ""), [
       tr,
     ])
@@ -73,6 +78,7 @@ async test "unused, reserved and malformed sibling destinations do not start a c
   rt.sibling_loops.push((b'\xff', "127.0.0.1:2"))
   rt.sibling_loops.push((b'\x01', ""))
   rt.broadcast_to_siblings(@cascade.loop_op_ping, b""[:])
+  rt.send_owner_snapshot()
   rt.send_l2_ctrl_frame("", @cascade.loop_op_ping, 0U, b""[:])
   assert_true(rt.l2_ctrl_locks.is_empty())
   assert_false(rt.write_l2_ctrl_frames("invalid", b""))
@@ -96,6 +102,15 @@ async test "namespace watchers on QUIC and QMUX see one active namespace while e
   @async.with_timeout(5000, () => {
     @async.with_task_group(group => {
       let ws = socket.open(rt, ctx, group)
+      // Worker routes survive a handoff from a QUIC namespace publisher
+      // to a QMUX track publisher, even though neither owns both resources.
+      viewer.pc.published_prefixes.push(ns)
+      assert_true(rt.has_remaining_local_ns(ns))
+      ws.published_tracks.push(repair_test_track)
+      viewer.pc.published_prefixes.clear()
+      assert_true(rt.has_remaining_local_ns(ns))
+      ws.published_tracks.clear()
+      assert_false(rt.has_remaining_local_ns(ns))
       socket.request(subscribe)
       assert_true(socket.response() is RequestOk(..))
       rt.record_sibling_ns(ns, b'\x01')
