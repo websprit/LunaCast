@@ -9,7 +9,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a [MoonBit](https://www.moonbitlang.com/) relay and selective forwarding unit (SFU) for Media over QUIC. Its Sans-I/O core runs on Native and Wasm-GC. The server routes named audio, video and data tracks for conferencing, live streaming and real-time applications.
 
-> **LunaCast source `v0.2.13`** · [Live playground](https://websprit.github.io/LunaCast/) · [Live meeting](#live-meeting) · [MoonBit example](#relay-example) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast source `v0.2.14`** · [Live playground](https://websprit.github.io/LunaCast/) · [Live meeting](#live-meeting-across-two-oci-servers) · [MoonBit example](#use-lunacast-as-a-library) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
 >
 > **No invitation needed.** In a browser with WebCodecs, watch **Video TX / RX** in the playground. Turn on **Simulate Relay Congestion**. The relay forwards only video keyframes, so RX rises more slowly. Turn it off to resume normal playback. Both MoonBit Wasm-GC clients run locally with synthetic video.
 
@@ -87,7 +87,7 @@ Publish one object on the `events` track under `room/demo` and check that both s
 ```sh
 moon new relay_demo --user local --name relay_demo
 cd relay_demo
-moon add websprit/lunacast@0.2.13
+moon add websprit/lunacast@0.2.14
 mkdir demo
 cd demo
 ```
@@ -219,13 +219,23 @@ These checks run unattended. For an interactive browser demo, run 03 or 04 witho
 ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
 ```
 
+### Play the received H.264 video through MediaMTX
+
+[Example 07](https://github.com/websprit/LunaCast/blob/main/examples/07_mediamtx_rtsp.mbtx) makes H.264 received over LunaCast available to RTSP players. FFmpeg copies the video into an RTSP stream and publishes it to MediaMTX. Install FFmpeg with `libx264` and [MediaMTX v1.23.0](https://github.com/bluenviron/mediamtx/releases/tag/v1.23.0), put both executables on `PATH`, and run this from the repository root.
+
+```sh
+moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx
+```
+
+The script compares the original H.264 bytes with the ten reassembled MOQT objects. A second FFmpeg process reads the RTSP stream over TCP and compares all ten decoded frames pixel by pixel. Look for `MEDIAMTX_RTSP_PASSED`. The example uses synthetic video on loopback and needs no camera.
+
 > Use [the meeting guide](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md) for local testing and [the VM runbook](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.md) for invitation-only meetings. Never expose the development issuer.
 
 <a id="room-setup"></a>
 
 ### Issue room tokens and start the server manually
 
-Use one Bash terminal for this section and the [video example](#cli-video). From a source checkout run the first three lines to build and select both programs. From an extracted release skip those lines and set `LUNACAST=./bin/lunacast` and `CLI=./bin/lunacast-cli`, or use `./pure/` for both. Use the same version for all workers on a node.
+Use one Bash terminal for this section and the [video example](#native-media--ai-pipeline-cli-lunacast-cli). From a source checkout run the first three lines to build and select both programs. From an extracted release skip those lines and set `LUNACAST=./bin/lunacast` and `CLI=./bin/lunacast-cli`, or use `./pure/` for both. Use the same version for all workers on a node.
 
 OpenSSL generates a temporary signing seed. Alice can publish under `room/demo/alice`. Bob has read-only access to the room. Both tickets last ten minutes. Keep the tickets and signing seed out of command arguments, logs and source files.
 
@@ -261,7 +271,7 @@ Wait for `LUNACAST_READY` before continuing. The server generates a development 
 
 ## Architecture Overview
 
-See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.13` engineering blueprint.
+See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.14` engineering blueprint.
 
 ![LunaCast v0.2 Panoramic Architecture](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
@@ -339,7 +349,7 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 
 ## Native Media & AI Pipeline CLI (`lunacast-cli`)
 
-Continue in the [same terminal](#room-setup) with FFmpeg built with `libx264`. The commands generate a ten-frame H.264 sample, subscribe as Bob, then publish as Alice. Both clients use Alice’s SFrame publisher ID and the same fresh passphrase. The server receives neither the passphrase nor the signing seed.
+Continue in the [same terminal](#issue-room-tokens-and-start-the-server-manually) with FFmpeg built with `libx264`. The commands generate a ten-frame H.264 sample, subscribe as Bob, then publish as Alice. Both clients use Alice’s SFrame publisher ID and the same fresh passphrase. The server receives neither the passphrase nor the signing seed.
 
 ```sh
 BOB_JWT="$BOB_JWT" "$CLI" probe --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT --json
@@ -396,6 +406,8 @@ Use **`moonc` 1.0.0-rc3 or newer** on Linux (x86-64 or arm64) or macOS (Apple Si
 
 For the full checks below, also install Make, Clang, OpenSSL, curl and Chrome or Chromium. Use Node.js 24 with npm for the SDK tests. They load the generated Wasm-GC module and install an npm tarball into a temporary project offline. Node.js 18 cannot load this module.
 
+Linux CI checks Native executable line coverage separately for all 30 LunaCast packages, including the root, four commands and six benchmark packages. Every package and both `server/ws_tls.mbt` and `server/ws_qmux.mbt` must reach 80%. The check uses a fresh build directory, compares unrounded counts and writes the full report to `_build/coverage/native.json`.
+
 ```sh
 moon version --all
 node --version
@@ -411,6 +423,7 @@ make -C bpf selftest
 moon check --target native --deny-warn
 moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 moon test --target native
+moon run --deny-warn scripts/check_coverage.mbtx
 moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 moon test --target native --release -j 2
 moon test --target wasm-gc --release . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk

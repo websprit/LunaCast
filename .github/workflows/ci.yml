@@ -81,6 +81,17 @@ jobs:
           moon test --target native -j 4
           moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 
+      - name: Require 80% Native line coverage per package and in both WSS files
+        run: moon run --deny-warn scripts/check_coverage.mbtx
+
+      - name: Save Native line coverage
+        if: always() && hashFiles('_build/coverage/native.json') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-coverage
+          path: _build/coverage/native.json
+          if-no-files-found: error
+
       - name: Test optimized Native and Wasm-GC builds
         run: |
           moon test --target native --release -j 4
@@ -96,10 +107,10 @@ jobs:
         with:
           submodules: true
 
-      - name: Install Linux Redis test dependency
+      - name: Install Redis and FFmpeg for integration tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y redis-server
+          sudo apt-get install -y redis-server ffmpeg
 
       - name: Install MoonBit toolchain
         run: |
@@ -112,6 +123,16 @@ jobs:
 
       - name: Build Wasm-GC browser SDK
         run: ./scripts/build_web_wasm.sh
+
+      - name: Verify 10 H.264 frames through LunaCast, FFmpeg and MediaMTX
+        run: |
+          tools="$(mktemp -d)"
+          curl --fail --location --silent --show-error --retry 3 --max-time 120 \
+            https://github.com/bluenviron/mediamtx/releases/download/v1.23.0/mediamtx_v1.23.0_linux_amd64.tar.gz \
+            -o "$tools/mediamtx.tar.gz"
+          echo "cd82c51ba450f2a495a54e3a2780c63cfe06fc2686ef453171b71759f1c30bbc  $tools/mediamtx.tar.gz" | sha256sum --check
+          tar -xzf "$tools/mediamtx.tar.gz" -C "$tools" mediamtx
+          PATH="$tools:$PATH" moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx
 
       - name: Check browser, meeting and relay integrations
         run: |

@@ -2,8 +2,8 @@ apiVersion: v2
 name: lunacast
 description: Ultra-low-latency MOQT draft-23 Relay, WebTransport SFU, Compliance Recorder & RTMP Ingest Gateway
 type: application
-version: 0.2.13
-appVersion: "0.2.13"
+version: 0.2.14
+appVersion: "0.2.14"
 home: https://github.com/websprit/LunaCast
 keywords:
   - moqt

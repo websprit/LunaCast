@@ -129,6 +129,42 @@ async fn check_source_links(src : String) -> Unit {
 }
 
 ///|
+/// Mooncakes strips raw HTML anchors. Check the Markdown headings used by
+/// both READMEs, preserving consecutive spaces around punctuation as dashes.
+fn check_readme_fragments(name : String, text : String) -> Unit raise {
+  let headings : Set[String] = Set([])
+  let mut fenced = false
+  for line in text.split("\n") {
+    if line.has_prefix("```") {
+      fenced = !fenced
+      continue
+    }
+    guard !fenced && line.split_once(" ") is Some((prefix, title)) &&
+      !prefix.is_empty() && prefix.length() <= 6 &&
+      prefix.iter().all(c => c == '#') else { continue }
+    let id = StringBuilder()
+    for c in title.trim().to_owned().to_lower() {
+      if c == ' ' {
+        id.write_char('-')
+      } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        (c >= '\u4e00' && c <= '\u9fff') || c == '-' || c == '_' {
+        id.write_char(c)
+      }
+    }
+    headings.insert(id.to_string())
+  }
+  for i, part in text.split("](#") {
+    if i == 0 { continue }
+    guard part.split_once(")") is Some((slug, _)) else {
+      fail("Unclosed fragment link in " + name)
+    }
+    guard headings.contains(slug.to_owned()) else {
+      fail("Missing Markdown heading in \{name} for #\{slug}")
+    }
+  }
+}
+
+///|
 /// Check the installed README, including local links that work only in a
 /// source checkout. Exercise its two MoonBit snippets as a separate package.
 async fn stage_readme_example(consumer : String, root : String) -> Unit {
@@ -136,6 +172,7 @@ async fn stage_readme_example(consumer : String, root : String) -> Unit {
   @fs.mkdir(sample)
   for name in ["README.md", "README.zh-CN.md"] {
     let text = @fs.read_file(root + name).text()
+    check_readme_fragments(name, text)
     for i, chunk in text.split("](./").to_array() {
       guard i != 0 && chunk.split_once(")") is Some((link, _)) else { continue }
       let path = match link.split_once("#") {

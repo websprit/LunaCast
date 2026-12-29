@@ -14,6 +14,15 @@ These scripts build from source. Example 02 passes an ephemeral certificate seed
 | [`04_browser_meeting_demo.sh`](./04_browser_meeting_demo.sh) | Development only. Defaults to loopback. `--e2e` uses HTTPS and a random access code. On a trusted LAN, opt in with `--bind=0.0.0.0`. Interactive LAN use also requires `LUNACAST_MEETING_ACCESS_CODE` (16+ characters). Use the [VM runbook](../deploy/meeting/README.md) for private invitations. | `./examples/04_browser_meeting_demo.sh --e2e` |
 | [`05_ai_voice_agent_demo.sh`](./05_ai_voice_agent_demo.sh) | Realtime AI Voice & Multimodal Agent (`ai_agent_echo.py` + `sdk/python`): verifies HMAC-signed `agent.dispatch` webhooks, MSF Catalog auto-discovery, streaming 48kHz TTS Subgroup audio + `eventtimeline` subtitles, and Barge-In `RESET_STREAM(CANCELLED=0x0)`. | `./examples/05_ai_voice_agent_demo.sh --smoke-check` |
 | [`06_obs_rtmp_to_moq_demo.sh`](./06_obs_rtmp_to_moq_demo.sh) | Verifies recorder presence, `.moqa` and CMAF output, file permissions, VOD replay and DVR seek. A built-in RTMP publisher then sends test data and the subscriber checks the exact H.264 Annex-B bytes. Without `--smoke-check` the script builds the four programs and prints their paths. | `./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check` |
+| [`07_mediamtx_rtsp.mbtx`](./07_mediamtx_rtsp.mbtx) | Pass ten H.264 frames from LunaCast to MediaMTX and verify RTSP playback. | `moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx` |
+
+## Play the received H.264 video through MediaMTX
+
+Add FFmpeg with `libx264` and [MediaMTX v1.23.0](https://github.com/bluenviron/mediamtx/releases/tag/v1.23.0) to `PATH`. Run example 07 from the repository root. It builds the Native server and CLI, and uses a temporary directory, ephemeral loopback ports and synthetic video.
+
+1. FFmpeg generates one second of 160×90 H.264 video. `lunacast-cli publish` sends it in Annex B format on `studio/camera`. The subscriber collects ten objects and compares the bytes with the source.
+2. FFmpeg copies the captured video without re-encoding and [publishes it](https://mediamtx.org/docs/publish/ffmpeg) on a loop to `/camera` in MediaMTX. FFmpeg bridges MOQT and RTSP. Only RTSP over TCP is enabled in MediaMTX.
+3. A second FFmpeg process [plays the RTSP stream](https://mediamtx.org/docs/read/ffmpeg). The script compares the decoded YUV420P pixels of all ten frames against the original clip. It prints `MEDIAMTX_RTSP_PASSED` when both comparisons pass and cleans up the processes and temporary files on exit.
 
 ## Native CLI Pipelines (`cmd/lunacast-cli`)
 

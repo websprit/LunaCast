@@ -14,6 +14,15 @@
 | [`04_browser_meeting_demo.sh`](./04_browser_meeting_demo.sh) | 仅用于开发，默认监听回环。`--e2e` 使用 HTTPS 和随机访问码。显式指定 `--bind=0.0.0.0` 可在可信局域网测试，交互模式还须设置至少 16 个字符的 `LUNACAST_MEETING_ACCESS_CODE`。邀请制会议见[虚拟机部署手册](../deploy/meeting/README.zh-CN.md)。 | `./examples/04_browser_meeting_demo.sh --e2e` |
 | [`05_ai_voice_agent_demo.sh`](./05_ai_voice_agent_demo.sh) | 实时多模态 AI 语音 Agent（`ai_agent_echo.py` + `sdk/python`）：自动校验 HMAC 签名 `agent.dispatch` Webhook、MSF Catalog 自动发现、流式 48kHz TTS Subgroup 音频与 `eventtimeline` 字幕流、以及 `RESET_STREAM(CANCELLED=0x0)` 语音打断。 | `./examples/05_ai_voice_agent_demo.sh --smoke-check` |
 | [`06_obs_rtmp_to_moq_demo.sh`](./06_obs_rtmp_to_moq_demo.sh) | 检查录制器在线状态、`.moqa` 与 CMAF 输出、文件权限、VOD 回放和 DVR 定位。内置 RTMP 推流程序随后发送测试数据，订阅端逐字节比对 H.264 Annex-B 输出。去掉 `--smoke-check` 时脚本仅构建四个程序并列出路径。 | `./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check` |
+| [`07_mediamtx_rtsp.mbtx`](./07_mediamtx_rtsp.mbtx) | 把 10 帧 H.264 从 LunaCast 送至 MediaMTX，验证 RTSP 播放。 | `moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx` |
+
+## 通过 MediaMTX 播放收到的 H.264 视频
+
+将支持 `libx264` 的 FFmpeg 和 [MediaMTX v1.23.0](https://github.com/bluenviron/mediamtx/releases/tag/v1.23.0) 加入 `PATH`。在仓库根目录运行示例 07。它会构建 Native 服务端和 CLI，使用临时目录、随机回环端口和合成视频。
+
+1. FFmpeg 生成 1 秒 160×90 的 H.264 视频。`lunacast-cli publish` 以 Annex B 格式把它发到 `studio/camera`，订阅端收齐 10 个对象并逐字节核对。
+2. FFmpeg 复制接收文件中的视频，循环[推流](https://mediamtx.org/docs/publish/ffmpeg)到 MediaMTX 的 `/camera` 路径。这里由 FFmpeg 衔接 MOQT 和 RTSP，MediaMTX 只启用 RTSP/TCP。
+3. 另一个 FFmpeg 进程通过 RTSP [播放](https://mediamtx.org/docs/read/ffmpeg)。脚本将 10 帧解码后的 YUV420P 像素与原视频逐帧比较，两次比对均通过才输出 `MEDIAMTX_RTSP_PASSED`。退出时清理进程和临时文件。
 
 ## Native CLI 管道示例（`cmd/lunacast-cli`）
 

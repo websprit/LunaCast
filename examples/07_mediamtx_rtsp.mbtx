@@ -1,0 +1,196 @@
+----
+import {
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/process",
+  "moonbitlang/async/shell",
+  "moonbitlang/async/socket",
+  "moonbitlang/core/env",
+}
+----
+
+// Run from the repository root with FFmpeg (libx264) and MediaMTX in PATH.
+// No camera, credentials, hosted service or pre-existing listener required.
+
+///|
+async fn wait_for(log : String, message : String) -> String {
+  for _ in 0..<200 {
+    if @fs.exists(log) {
+      let text = @fs.read_file(log).text()
+      for line in text.split("\n") {
+        if line.contains(message) {
+          return line.to_owned()
+        }
+      }
+    }
+    @async.sleep(30)
+  }
+  if @fs.exists(log) {
+    eprintln(@fs.read_file(log).text())
+  }
+  fail("Timed out waiting for \{message}")
+}
+
+///|
+async fn relay_h264(tmp : String, input : String, capture : String) -> Unit {
+  let root = "_build/native/release/build/websprit/lunacast/cmd/"
+  let cli = root + "lunacast-cli/lunacast-cli.exe"
+  @async.with_task_group(group => {
+    let log = tmp + "/relay.log"
+    let relay = @process.spawn(
+      group,
+      root + "lunacast/lunacast.exe",
+      [
+        "--workers=1", "--server-mode=relay", "--listen=127.0.0.1:0", "--admin-http=127.0.0.1:0",
+        "--allow-unauthenticated=true",
+      ],
+      stdout=@process.redirect_to_file(log),
+    )
+    defer relay.cancel()
+    let line = wait_for(log, "listen=127.0.0.1:")
+    guard line.split_once("listen=") is Some((_, tail)) else {
+      fail("Missing relay endpoint")
+    }
+    let addr = tail.split(" ").to_array()[0].trim().to_owned()
+    let common = [
+      "--addr", addr, "--insecure-dev-cert", "--media-kind", "video", "--ns", "studio",
+      "--track", "camera", "--framing", "annexb",
+    ]
+    let (pipe, writer) = @process.write_to_process()
+    defer writer.close()
+    let publisher = @process.spawn(
+      group,
+      cli,
+      ["publish", "--hold-ms", "1000"] + common,
+      stdin=pipe,
+    )
+    defer publisher.cancel()
+    let viewer = @process.spawn(
+      group,
+      cli,
+      [
+        "subscribe", "--output", capture, "--max-objects", "10", "--timeout-ms",
+        "6500",
+      ] +
+      common,
+    )
+    defer viewer.cancel()
+    // Only send the first IDR when the subscriber has received SUBSCRIBE_OK.
+    while !@fs.exists(capture) {
+      @async.sleep(25)
+    }
+    let bytes = @fs.read_file(input).binary()
+    writer.write(bytes)
+    writer.close()
+    guard viewer.wait() == 0 && publisher.wait() == 0 else {
+      fail("LunaCast failed to deliver ten access units")
+    }
+    guard @fs.read_file(capture).binary() == bytes else {
+      fail("The captured Annex-B bytes differ from the original video")
+    }
+    println(
+      "LunaCast delivered 10 H.264 access units (\{bytes.length()} bytes unchanged)",
+    )
+  })
+}
+
+///|
+async fn rtsp_playback(tmp : String, input : String, capture : String) -> Unit {
+  let quiet = ["-nostdin", "-hide_banner", "-loglevel", "error"]
+  let movie = tmp + "/camera.mp4"
+  // A seekable container lets the RTSP publisher repeat exactly one GOP.
+  @shell.Cmd(
+    "ffmpeg",
+    quiet + ["-framerate", "10", "-i", capture, "-c:v", "copy", movie],
+  ).run(timeout_ms=8000)
+  let expected = tmp + "/expected.yuv"
+  let actual = tmp + "/actual.yuv"
+  let decode = [
+    "-frames:v", "10", "-pix_fmt", "yuv420p", "-threads", "1", "-f", "rawvideo",
+  ]
+  @shell.Cmd("ffmpeg", quiet + ["-i", input] + decode + [expected]).run(
+    timeout_ms=8000,
+  )
+  let probe = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  let addr = probe.addr.to_string()
+  probe.close()
+  let url = "rtsp://\{addr}/camera"
+  let config = tmp + "/mediamtx.yml"
+  @fs.write_file(
+    config,
+    [
+      "rtspAddress: " + addr,
+      "rtspTransports: [tcp]",
+      "rtmp: false",
+      "hls: false",
+      "webrtc: false",
+      "srt: false",
+      "moq: false",
+      "paths:",
+      "  camera:",
+      "    source: publisher",
+      "",
+    ].join("\n"),
+  )
+  @async.with_task_group(group => {
+    let log = tmp + "/mediamtx.log"
+    let mtx = @process.spawn(
+      group,
+      "mediamtx",
+      [config],
+      inherit_env=false,
+      extra_env={ "PATH": @env.get_env_var("PATH").unwrap_or("") },
+      stdout=@process.redirect_to_file(log),
+    )
+    defer mtx.cancel()
+    ignore(wait_for(log, "(TCP/RTSP)"))
+    let source = @process.spawn(
+      group,
+      "ffmpeg",
+      quiet +
+      [
+        "-re", "-stream_loop", "4", "-i", movie, "-c:v", "copy", "-f", "rtsp", "-rtsp_transport",
+        "tcp", "-pkt_size", "1200", url,
+      ],
+    )
+    defer source.cancel()
+    ignore(wait_for(log, "is publishing"))
+    @shell.Cmd(
+      "ffmpeg",
+      quiet +
+      [
+        "-rtsp_transport", "tcp", "-analyzeduration", "300000", "-probesize", "65536",
+        "-i", url,
+      ] +
+      decode +
+      [actual],
+    ).run(timeout_ms=15000)
+    guard @async.with_timeout(10000, () => source.wait()) == 0 else {
+      fail("FFmpeg failed to finish the RTSP publication")
+    }
+    let pixels = @fs.read_file(actual).binary()
+    guard pixels.length() == 160 * 90 * 3 / 2 * 10 &&
+      pixels == @fs.read_file(expected).binary() else {
+      fail("Decoded RTSP frames differ from the original H.264 frames")
+    }
+    println("MEDIAMTX_RTSP_PASSED 10/10 decoded frames match at 160x90")
+  })
+}
+
+///|
+async fn main {
+  @shell.Cmd("moon", [
+    "build", "--target", "native", "--release", "cmd/lunacast", "cmd/lunacast-cli",
+  ]).run()
+  let tmp = @fs.tmpdir(prefix="lunacast-rtsp-")
+  defer @fs.rmdir(tmp, recursive=true)
+  let input = tmp + "/source.h264"
+  let capture = tmp + "/received.h264"
+  @shell.Cmd("ffmpeg", [
+    "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
+    "-frames:v", "10", "-c:v", "libx264", "-threads", "1", "-tune", "zerolatency",
+    "-g", "10", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-f", "h264", input,
+  ]).run(timeout_ms=8000)
+  @async.with_timeout(17000, () => relay_h264(tmp, input, capture))
+  rtsp_playback(tmp, input, capture)
+}

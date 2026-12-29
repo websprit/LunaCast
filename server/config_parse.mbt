@@ -3,7 +3,7 @@
 /// and mounted secret-file loader (`server/config_parse.mbt`).
 
 ///|
-pub let version_string : String = "lunacast 0.2.13 (draft-ietf-moq-transport-23)"
+pub let version_string : String = "lunacast 0.2.14 (draft-ietf-moq-transport-23)"
 
 ///|
 /// Parse command-line flags (`--key=value`) and environment variables (`LUNACAST_*`).

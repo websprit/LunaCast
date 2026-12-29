@@ -9,7 +9,7 @@
 
 **LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **LunaCast 源码 `v0.2.13`** · [在线体验](https://websprit.github.io/LunaCast/) · [实机级联会议](#live-meeting) · [MoonBit 库示例](#relay-example) · [最新发布及下载](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast 源码 `v0.2.14`** · [在线体验](https://websprit.github.io/LunaCast/) · [实机级联会议](#实机示例--oci-双节点级联会议) · [MoonBit 库示例](#在项目中使用-lunacast) · [最新发布及下载](https://github.com/websprit/LunaCast/releases/latest)
 >
 > **在线体验无需邀请。** 用支持 WebCodecs 的浏览器打开体验页，观察“视频 发送 / 接收”计数。勾选“模拟中继拥塞”，中继只转发视频关键帧，接收计数会增长得更慢。取消勾选即可恢复流畅播放。两个 MoonBit Wasm-GC 客户端都在浏览器内收发合成画面。
 
@@ -87,7 +87,7 @@ moon run --deny-warn scripts/check_toolchain.mbtx
 ```sh
 moon new relay_demo --user local --name relay_demo
 cd relay_demo
-moon add websprit/lunacast@0.2.13
+moon add websprit/lunacast@0.2.14
 mkdir demo
 cd demo
 ```
@@ -219,13 +219,23 @@ MoonQUIC 和 picoquic 默认使用 NewReno，MsQuic 和 quiche 默认使用 Cubi
 ./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check
 ```
 
+### 通过 MediaMTX 播放收到的 H.264 视频
+
+[示例 07](https://github.com/websprit/LunaCast/blob/main/examples/07_mediamtx_rtsp.mbtx) 把 LunaCast 收到的 H.264 交给 FFmpeg，由 FFmpeg 封装成 RTSP 流，供现有播放器通过 MediaMTX 读取。准备支持 `libx264` 的 FFmpeg 和 [MediaMTX v1.23.0](https://github.com/bluenviron/mediamtx/releases/tag/v1.23.0)，将两个程序加入 `PATH`，在仓库根目录运行。
+
+```sh
+moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx
+```
+
+脚本先比对 10 个 MOQT 对象重组后的 H.264 字节，再让另一个 FFmpeg 进程通过 RTSP/TCP 读取并逐帧比对解码后的像素。出现 `MEDIAMTX_RTSP_PASSED` 即通过。整个过程只使用本机回环和合成视频，无需摄像头。
+
 > 本机调试见[会议指南](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md)，邀请制会议见[虚拟机部署手册](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.zh-CN.md)。请勿公开开发签票服务。
 
 <a id="room-setup"></a>
 
 ### 手动签发房间令牌并启动服务
 
-本节和[视频示例](#cli-video)在同一个 Bash 终端执行。使用源码时，从仓库根目录运行前三行来编译并选择两个程序。使用解压后的发布包时，跳过前三行，设置 `LUNACAST=./bin/lunacast` 和 `CLI=./bin/lunacast-cli`，也可将两者都换成 `./pure/` 下的程序。同一节点的所有 Worker 应使用相同版本。
+本节和[视频示例](#native-媒体与-ai-管道-clilunacast-cli)在同一个 Bash 终端执行。使用源码时，从仓库根目录运行前三行来编译并选择两个程序。使用解压后的发布包时，跳过前三行，设置 `LUNACAST=./bin/lunacast` 和 `CLI=./bin/lunacast-cli`，也可将两者都换成 `./pure/` 下的程序。同一节点的所有 Worker 应使用相同版本。
 
 使用 OpenSSL 生成临时签名种子。Alice 可在 `room/demo/alice` 下发布，Bob 对该房间只有读取权限。两张票据均在十分钟后过期。请勿将票据和签名种子写入命令行参数、日志或源码。
 
@@ -261,7 +271,7 @@ SERVER_PID=$!
 
 ## 架构总览
 
-完整 `v0.2.13` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
+完整 `v0.2.14` 工程架构蓝图见 [docs/architecture.zh-CN.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
 
 ![LunaCast v0.2 全景架构图](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
@@ -339,7 +349,7 @@ SERVER_PID=$!
 
 ## Native 媒体与 AI 管道 CLI（`lunacast-cli`）
 
-在[启动服务时的终端](#room-setup)继续操作，需安装支持 `libx264` 的 FFmpeg。先生成 10 帧 H.264 测试视频，让 Bob 订阅，再由 Alice 发布。两个客户端都指定 Alice 的 SFrame 发布者 ID 并使用同一个随机口令。服务端不接收此口令或签名种子。
+在[启动服务时的终端](#手动签发房间令牌并启动服务)继续操作，需安装支持 `libx264` 的 FFmpeg。先生成 10 帧 H.264 测试视频，让 Bob 订阅，再由 Alice 发布。两个客户端都指定 Alice 的 SFrame 发布者 ID 并使用同一个随机口令。服务端不接收此口令或签名种子。
 
 ```sh
 BOB_JWT="$BOB_JWT" "$CLI" probe --addr "$ADDR" --insecure-dev-cert --token-env BOB_JWT --json
@@ -396,6 +406,8 @@ unset SERVER_PID
 
 运行下面的全量检查还需安装 Make、Clang、OpenSSL、curl 和 Chrome 或 Chromium。建议使用 Node.js 24 和 npm 运行 SDK 测试。测试会加载生成的 Wasm-GC 模块，并在临时项目中离线安装 npm 压缩包。Node.js 18 无法加载该模块。
 
+Linux CI 对 LunaCast 自有的 30 个包分别检查 Native 可执行行覆盖率，根包、4 个命令和 6 个基准包都计入。每个包、`server/ws_tls.mbt` 和 `server/ws_qmux.mbt` 都必须达到 80%。检查使用独立构建目录，按原始计数判断，在 `_build/coverage/native.json` 保存明细。
+
 ```sh
 moon version --all
 node --version
@@ -411,6 +423,7 @@ make -C bpf selftest
 moon check --target native --deny-warn
 moon check --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 moon test --target native
+moon run --deny-warn scripts/check_coverage.mbtx
 moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 moon test --target native --release -j 2
 moon test --target wasm-gc --release . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
