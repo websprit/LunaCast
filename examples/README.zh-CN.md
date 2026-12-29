@@ -15,6 +15,7 @@
 | [`05_ai_voice_agent_demo.sh`](./05_ai_voice_agent_demo.sh) | 实时多模态 AI 语音 Agent（`ai_agent_echo.py` + `sdk/python`）：自动校验 HMAC 签名 `agent.dispatch` Webhook、MSF Catalog 自动发现、流式 48kHz TTS Subgroup 音频与 `eventtimeline` 字幕流、以及 `RESET_STREAM(CANCELLED=0x0)` 语音打断。 | `./examples/05_ai_voice_agent_demo.sh --smoke-check` |
 | [`06_obs_rtmp_to_moq_demo.sh`](./06_obs_rtmp_to_moq_demo.sh) | 检查录制器在线状态、`.moqa` 与 CMAF 输出、文件权限、VOD 回放和 DVR 定位。内置 RTMP 推流程序随后发送测试数据，订阅端逐字节比对 H.264 Annex-B 输出。去掉 `--smoke-check` 时脚本仅构建四个程序并列出路径。 | `./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check` |
 | [`07_mediamtx_rtsp.mbtx`](./07_mediamtx_rtsp.mbtx) | 把 10 帧 H.264 从 LunaCast 送至 MediaMTX，验证 RTSP 播放。 | `moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx` |
+| [08 · moq-mbt](./consumer/transport/moq_mbt_test.mbt) | 与 moq-mbt 双向核对媒体格式，经中继转发给两个订阅端。 | `moon test --target native --deny-warn examples/consumer/transport/moq_mbt_test.mbt` |
 
 ## 通过 MediaMTX 播放收到的 H.264 视频
 
@@ -23,6 +24,14 @@
 1. FFmpeg 生成 1 秒 160×90 的 H.264 视频。`lunacast-cli publish` 以 Annex B 格式把它发到 `studio/camera`，订阅端收齐 10 个对象并逐字节核对。
 2. FFmpeg 复制接收文件中的视频，循环[推流](https://mediamtx.org/docs/publish/ffmpeg)到 MediaMTX 的 `/camera` 路径。这里由 FFmpeg 衔接 MOQT 和 RTSP，MediaMTX 只启用 RTSP/TCP。
 3. 另一个 FFmpeg 进程通过 RTSP [播放](https://mediamtx.org/docs/read/ffmpeg)。脚本将 10 帧解码后的 YUV420P 像素与原视频逐帧比较，两次比对均通过才输出 `MEDIAMTX_RTSP_PASSED`。退出时清理进程和临时文件。
+
+## 两套 MoonBit 编解码器互验
+
+[OJII3/moq-mbt](https://github.com/OJII3/moq-mbt)（MIT，草案第 22 版）提供独立的编码器和解码器。使用示例在独立模块中固定 0.9.0 版本，仅在测试时导入其协议包。LunaCast 库和生产程序均不依赖它。
+
+1. 在仓库根目录运行示例 08。两套实现分别编解码 216 组数据报和 1,296 组子组头，跨越全部 9 种整数编码长度，逐项比较字节和字段。对于 17,280 个截断的子组头前缀，双方都应识别出数据尚未收齐。
+2. 外部编码器生成 8 个对象，每个订阅端都应按协商的轨道别名收齐这 8 个对象。外部解码器检查元数据、载荷和最后一个对象的组结束标志。预期出现 `RELAY_INTEROP 16`，共 3 项测试通过。
+3. 验证范围是内存中的共同媒体格式。草案第 22 版客户端与第 23 版服务端之间的会话握手不在范围内。CI 用候选 Mooncakes ZIP 测试此独立模块，发版后可运行 `moon run --deny-warn scripts/check_mooncakes.mbtx -- --published` 复测已发布的库。
 
 ## Native CLI 管道示例（`cmd/lunacast-cli`）
 

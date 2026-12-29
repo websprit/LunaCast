@@ -229,6 +229,16 @@ moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx
 
 The script compares the original H.264 bytes with the ten reassembled MOQT objects. A second FFmpeg process reads the RTSP stream over TCP and compares all ten decoded frames pixel by pixel. Look for `MEDIAMTX_RTSP_PASSED`. The example uses synthetic video on loopback and needs no camera.
 
+### Exchange media objects with another MoonBit implementation
+
+[Example 08](https://github.com/websprit/LunaCast/blob/main/examples/consumer/transport/moq_mbt_test.mbt) uses [OJII3/moq-mbt 0.9.0](https://mooncakes.io/docs/OJII3/moq-mbt@0.9.0) to encode eight datagrams. LunaCast forwards each one to two subscribers. The other codec decodes all 16 outputs and checks the assigned track aliases, properties and payloads.
+
+```sh
+moon test --target native --deny-warn examples/consumer/transport/moq_mbt_test.mbt
+```
+
+The tests also compare 216 datagram encodings and 1,296 subgroup headers in both directions. The implementations share these media formats. Their session handshakes use different drafts (22 and 23), so the example runs in memory. Only the example's tests import `moq-mbt`.
+
 > Use [the meeting guide](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md) for local testing and [the VM runbook](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.md) for invitation-only meetings. Never expose the development issuer.
 
 <a id="room-setup"></a>

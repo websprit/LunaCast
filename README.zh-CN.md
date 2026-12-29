@@ -229,6 +229,16 @@ moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx
 
 脚本先比对 10 个 MOQT 对象重组后的 H.264 字节，再让另一个 FFmpeg 进程通过 RTSP/TCP 读取并逐帧比对解码后的像素。出现 `MEDIAMTX_RTSP_PASSED` 即通过。整个过程只使用本机回环和合成视频，无需摄像头。
 
+### 与另一个 MoonBit 实现交换媒体对象
+
+[示例 08](https://github.com/websprit/LunaCast/blob/main/examples/consumer/transport/moq_mbt_test.mbt) 用 [OJII3/moq-mbt 0.9.0](https://mooncakes.io/docs/OJII3/moq-mbt@0.9.0) 编码 8 个数据报。LunaCast 分别转发给两个订阅端，再由对方的解码器读回全部 16 份输出，核对分配的轨道别名、属性和载荷。
+
+```sh
+moon test --target native --deny-warn examples/consumer/transport/moq_mbt_test.mbt
+```
+
+测试还双向比对了 216 组数据报编码和 1,296 组子组头。两套实现共用这些媒体格式，会话握手则分别采用草案第 22 版和第 23 版，因此示例在内存中运行。只有示例的测试导入 `moq-mbt`。
+
 > 本机调试见[会议指南](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md)，邀请制会议见[虚拟机部署手册](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.zh-CN.md)。请勿公开开发签票服务。
 
 <a id="room-setup"></a>

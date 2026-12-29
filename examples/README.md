@@ -15,6 +15,7 @@ These scripts build from source. Example 02 passes an ephemeral certificate seed
 | [`05_ai_voice_agent_demo.sh`](./05_ai_voice_agent_demo.sh) | Realtime AI Voice & Multimodal Agent (`ai_agent_echo.py` + `sdk/python`): verifies HMAC-signed `agent.dispatch` webhooks, MSF Catalog auto-discovery, streaming 48kHz TTS Subgroup audio + `eventtimeline` subtitles, and Barge-In `RESET_STREAM(CANCELLED=0x0)`. | `./examples/05_ai_voice_agent_demo.sh --smoke-check` |
 | [`06_obs_rtmp_to_moq_demo.sh`](./06_obs_rtmp_to_moq_demo.sh) | Verifies recorder presence, `.moqa` and CMAF output, file permissions, VOD replay and DVR seek. A built-in RTMP publisher then sends test data and the subscriber checks the exact H.264 Annex-B bytes. Without `--smoke-check` the script builds the four programs and prints their paths. | `./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check` |
 | [`07_mediamtx_rtsp.mbtx`](./07_mediamtx_rtsp.mbtx) | Pass ten H.264 frames from LunaCast to MediaMTX and verify RTSP playback. | `moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx` |
+| [08 · moq-mbt](./consumer/transport/moq_mbt_test.mbt) | Exchange media with moq-mbt and verify delivery to two subscribers. | `moon test --target native --deny-warn examples/consumer/transport/moq_mbt_test.mbt` |
 
 ## Play the received H.264 video through MediaMTX
 
@@ -23,6 +24,14 @@ Add FFmpeg with `libx264` and [MediaMTX v1.23.0](https://github.com/bluenviron/m
 1. FFmpeg generates one second of 160×90 H.264 video. `lunacast-cli publish` sends it in Annex B format on `studio/camera`. The subscriber collects ten objects and compares the bytes with the source.
 2. FFmpeg copies the captured video without re-encoding and [publishes it](https://mediamtx.org/docs/publish/ffmpeg) on a loop to `/camera` in MediaMTX. FFmpeg bridges MOQT and RTSP. Only RTSP over TCP is enabled in MediaMTX.
 3. A second FFmpeg process [plays the RTSP stream](https://mediamtx.org/docs/read/ffmpeg). The script compares the decoded YUV420P pixels of all ten frames against the original clip. It prints `MEDIAMTX_RTSP_PASSED` when both comparisons pass and cleans up the processes and temporary files on exit.
+
+## Cross-check the two MoonBit codecs
+
+[OJII3/moq-mbt](https://github.com/OJII3/moq-mbt) (MIT, draft 22) provides the independent encoder and decoder. The consumer module pins version 0.9.0 and imports only its protocol package for tests. The LunaCast library and production binaries have no dependency on it.
+
+1. Run example 08 from the repository root. The two implementations encode and decode 216 data packets and 1,296 subgroup headers, crossing all nine integer widths. They must agree on the bytes and decoded fields. Both parsers must report incomplete input on all 17,280 truncated header prefixes.
+2. The external encoder produces eight objects. Each subscriber receives all eight objects with its negotiated track alias. The external decoder checks metadata, payload and the final end-of-group flag. Expect `RELAY_INTEROP 16` and three passing tests.
+3. This covers shared media formats in memory. It does not test a draft-22 session against a draft-23 server. CI runs this consumer against the candidate Mooncakes ZIP. After release, `moon run --deny-warn scripts/check_mooncakes.mbtx -- --published` checks it against the published module.
 
 ## Native CLI Pipelines (`cmd/lunacast-cli`)
 

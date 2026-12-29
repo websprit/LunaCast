@@ -1,6 +1,10 @@
 import {
+  "moonbitlang/core/buffer",
+  "OJII3/moq-mbt/protocol" @moq22,
   "websprit/lunacast/client",
   "websprit/lunacast/driver",
+  "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/relay",
   "websprit/lunacast/server",
 } for "test"
 
