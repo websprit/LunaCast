@@ -15,7 +15,7 @@
 | [`05_ai_voice_agent_demo.sh`](./05_ai_voice_agent_demo.sh) | 实时多模态 AI 语音 Agent（`ai_agent_echo.py` + `sdk/python`）：自动校验 HMAC 签名 `agent.dispatch` Webhook、MSF Catalog 自动发现、流式 48kHz TTS Subgroup 音频与 `eventtimeline` 字幕流、以及 `RESET_STREAM(CANCELLED=0x0)` 语音打断。 | `./examples/05_ai_voice_agent_demo.sh --smoke-check` |
 | [`06_obs_rtmp_to_moq_demo.sh`](./06_obs_rtmp_to_moq_demo.sh) | 检查录制器在线状态、`.moqa` 与 CMAF 输出、文件权限、VOD 回放和 DVR 定位。内置 RTMP 推流程序随后发送测试数据，订阅端逐字节比对 H.264 Annex-B 输出。去掉 `--smoke-check` 时脚本仅构建四个程序并列出路径。 | `./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check` |
 | [`07_mediamtx_rtsp.mbtx`](./07_mediamtx_rtsp.mbtx) | 把 10 帧 H.264 从 LunaCast 送至 MediaMTX，验证 RTSP 播放。 | `moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx` |
-| [08 · moq-mbt](./consumer/transport/moq_mbt_test.mbt) | 与 moq-mbt 双向核对媒体格式，经中继转发给两个订阅端。 | `moon test --target native --deny-warn examples/consumer/transport/moq_mbt_test.mbt` |
+| [08 · moq-mbt](./consumer/core/moq_mbt_test.mbt) | 与 moq-mbt 双向核对媒体格式，经中继转发给两个订阅端。 | `moon test --target native --deny-warn examples/consumer/core/moq_mbt_test.mbt` |
 
 ## 通过 MediaMTX 播放收到的 H.264 视频
 
@@ -31,7 +31,19 @@
 
 1. 在仓库根目录运行示例 08。两套实现分别编解码 216 组数据报和 1,296 组子组头，跨越全部 9 种整数编码长度，逐项比较字节和字段。对于 17,280 个截断的子组头前缀，双方都应识别出数据尚未收齐。
 2. 外部编码器生成 8 个对象，每个订阅端都应按协商的轨道别名收齐这 8 个对象。外部解码器检查元数据、载荷和最后一个对象的组结束标志。预期出现 `RELAY_INTEROP 16`，共 3 项测试通过。
-3. 验证范围是内存中的共同媒体格式。草案第 22 版客户端与第 23 版服务端之间的会话握手不在范围内。CI 用候选 Mooncakes ZIP 测试此独立模块，发版后可运行 `moon run --deny-warn scripts/check_mooncakes.mbtx -- --published` 复测已发布的库。
+3. 将示例 08 命令中的 `native` 换成 `wasm-gc` 或 `js` 即可验证另外两个后端。运行 `js` 需要 Node.js。
+4. 验证范围是内存中的共同媒体格式。草案第 22 版客户端与第 23 版服务端之间的会话握手不在范围内。CI 会用候选 Mooncakes ZIP 测试 Native 和 Wasm-GC，并用检出的源码测试 JavaScript。发版后可运行 `moon run --deny-warn scripts/check_mooncakes.mbtx -- --published` 复测已发布的库。
+
+### 测量读取和复制载荷的成本
+
+运行以下命令可复测[数据报解码基准](./consumer/core/datagram_bench_test.mbt)。两套解码器使用相同的 100 个数据报，分别测量 160 字节和 1,150 字节的载荷。编码和内容核对在计时前完成。
+
+```sh
+moon bench --target native --deny-warn examples/consumer/core/datagram_bench_test.mbt
+moon bench --target wasm-gc --deny-warn examples/consumer/core/datagram_bench_test.mbt
+```
+
+`moq-mbt` 返回独立的载荷字节。需要在输入数据报释放后保留载荷时，可对照 `LunaCast + copy`。如果只需就地读取，`LunaCast view` 可以直接访问原数据报，保留这个视图也会保留原缓冲区。这里测量的是每批数据报的解码耗时，不含网络传输和视频解码。
 
 ## Native CLI 管道示例（`cmd/lunacast-cli`）
 

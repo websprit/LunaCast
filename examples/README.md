@@ -15,7 +15,7 @@ These scripts build from source. Example 02 passes an ephemeral certificate seed
 | [`05_ai_voice_agent_demo.sh`](./05_ai_voice_agent_demo.sh) | Realtime AI Voice & Multimodal Agent (`ai_agent_echo.py` + `sdk/python`): verifies HMAC-signed `agent.dispatch` webhooks, MSF Catalog auto-discovery, streaming 48kHz TTS Subgroup audio + `eventtimeline` subtitles, and Barge-In `RESET_STREAM(CANCELLED=0x0)`. | `./examples/05_ai_voice_agent_demo.sh --smoke-check` |
 | [`06_obs_rtmp_to_moq_demo.sh`](./06_obs_rtmp_to_moq_demo.sh) | Verifies recorder presence, `.moqa` and CMAF output, file permissions, VOD replay and DVR seek. A built-in RTMP publisher then sends test data and the subscriber checks the exact H.264 Annex-B bytes. Without `--smoke-check` the script builds the four programs and prints their paths. | `./examples/06_obs_rtmp_to_moq_demo.sh --smoke-check` |
 | [`07_mediamtx_rtsp.mbtx`](./07_mediamtx_rtsp.mbtx) | Pass ten H.264 frames from LunaCast to MediaMTX and verify RTSP playback. | `moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx` |
-| [08 · moq-mbt](./consumer/transport/moq_mbt_test.mbt) | Exchange media with moq-mbt and verify delivery to two subscribers. | `moon test --target native --deny-warn examples/consumer/transport/moq_mbt_test.mbt` |
+| [08 · moq-mbt](./consumer/core/moq_mbt_test.mbt) | Exchange media with moq-mbt and verify delivery to two subscribers. | `moon test --target native --deny-warn examples/consumer/core/moq_mbt_test.mbt` |
 
 ## Play the received H.264 video through MediaMTX
 
@@ -31,7 +31,19 @@ Add FFmpeg with `libx264` and [MediaMTX v1.23.0](https://github.com/bluenviron/m
 
 1. Run example 08 from the repository root. The two implementations encode and decode 216 data packets and 1,296 subgroup headers, crossing all nine integer widths. They must agree on the bytes and decoded fields. Both parsers must report incomplete input on all 17,280 truncated header prefixes.
 2. The external encoder produces eight objects. Each subscriber receives all eight objects with its negotiated track alias. The external decoder checks metadata, payload and the final end-of-group flag. Expect `RELAY_INTEROP 16` and three passing tests.
-3. This covers shared media formats in memory. It does not test a draft-22 session against a draft-23 server. CI runs this consumer against the candidate Mooncakes ZIP. After release, `moon run --deny-warn scripts/check_mooncakes.mbtx -- --published` checks it against the published module.
+3. Replace `native` in the example 08 command with `wasm-gc` or `js` to check the other targets. The `js` target requires Node.js.
+4. This covers shared media formats in memory. It does not test a draft-22 session against a draft-23 server. CI tests Native and Wasm-GC against the candidate Mooncakes ZIP and JavaScript from the source checkout. After release, `moon run --deny-warn scripts/check_mooncakes.mbtx -- --published` checks it against the published module.
+
+### Measure the cost of reading and copying payloads
+
+Run the [datagram decode benchmark](./consumer/core/datagram_bench_test.mbt) on the same 100 packets with each decoder. It tests 160-byte and 1,150-byte payloads separately. Encoding and content checks finish before timing starts.
+
+```sh
+moon bench --target native --deny-warn examples/consumer/core/datagram_bench_test.mbt
+moon bench --target wasm-gc --deny-warn examples/consumer/core/datagram_bench_test.mbt
+```
+
+`moq-mbt` returns independent payload bytes. Compare it with `LunaCast + copy` when the payload needs to outlive the input packet. For immediate access, `LunaCast view` reads directly from the original packet and retains its buffer as long as the view lives. Times are per batch of datagrams. Network transfer and video decoding are outside the measurement.
 
 ## Native CLI Pipelines (`cmd/lunacast-cli`)
 

@@ -134,6 +134,9 @@ jobs:
           tar -xzf "$tools/mediamtx.tar.gz" -C "$tools" mediamtx
           PATH="$tools:$PATH" moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx
 
+      - name: Cross-check MOQT datagrams and subgroup headers with moq-mbt on JavaScript
+        run: moon test --target js --deny-warn examples/consumer/core/moq_mbt_test.mbt
+
       - name: Check browser, meeting and relay integrations
         run: |
           node scripts/test_sframe_webcrypto.mjs

@@ -1,6 +1,10 @@
 import {
+  "moonbitlang/core/bench",
+  "moonbitlang/core/buffer",
+  "OJII3/moq-mbt/protocol" @moq22,
   "websprit/lunacast/cid",
   "websprit/lunacast/moqt/wire",
+  "websprit/lunacast/relay",
 } for "test"
 
 supported_targets = "all"

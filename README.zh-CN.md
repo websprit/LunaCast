@@ -231,13 +231,15 @@ moon run --target native --deny-warn examples/07_mediamtx_rtsp.mbtx
 
 ### 与另一个 MoonBit 实现交换媒体对象
 
-[示例 08](https://github.com/websprit/LunaCast/blob/main/examples/consumer/transport/moq_mbt_test.mbt) 用 [OJII3/moq-mbt 0.9.0](https://mooncakes.io/docs/OJII3/moq-mbt@0.9.0) 编码 8 个数据报。LunaCast 分别转发给两个订阅端，再由对方的解码器读回全部 16 份输出，核对分配的轨道别名、属性和载荷。
+[示例 08](https://github.com/websprit/LunaCast/blob/main/examples/consumer/core/moq_mbt_test.mbt) 用 [OJII3/moq-mbt 0.9.0](https://mooncakes.io/docs/OJII3/moq-mbt@0.9.0) 编码 8 个数据报。LunaCast 分别转发给两个订阅端，再由对方的解码器读回全部 16 份输出，核对分配的轨道别名、属性和载荷。
 
 ```sh
-moon test --target native --deny-warn examples/consumer/transport/moq_mbt_test.mbt
+moon test --target native --deny-warn examples/consumer/core/moq_mbt_test.mbt
+moon test --target wasm-gc --deny-warn examples/consumer/core/moq_mbt_test.mbt
+moon test --target js --deny-warn examples/consumer/core/moq_mbt_test.mbt
 ```
 
-测试还双向比对了 216 组数据报编码和 1,296 组子组头。两套实现共用这些媒体格式，会话握手则分别采用草案第 22 版和第 23 版，因此示例在内存中运行。只有示例的测试导入 `moq-mbt`。
+前两条命令使用 MoonBit 工具链，第三条还需要 Node.js。各后端都应输出 `RELAY_INTEROP 16`。测试还双向比对了 216 组数据报编码和 1,296 组子组头。两套实现共用这些媒体格式，会话握手则分别采用草案第 22 版和第 23 版，因此示例在内存中运行。只有示例的测试导入 `moq-mbt`。
 
 > 本机调试见[会议指南](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md)，邀请制会议见[虚拟机部署手册](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.zh-CN.md)。请勿公开开发签票服务。
 
