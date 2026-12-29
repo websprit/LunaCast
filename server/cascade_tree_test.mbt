@@ -451,9 +451,10 @@ async test "Stage 8.1 E2E: Origin(1) -> Mid(2, cascade_reannounce=true) -> Edge(
       info_o.cert_der,
     )
     defer pub_cli.close()
-    assert_true(pub_cli.wait_established(max_steps=120))
+    assert_true(pub_cli.wait_established())
     assert_true(pub_cli.publish_track(tr, 1UL))
-    for _i = 0; _i < 40 && pub_cli.pub_ok_count() == 0; _i = _i + 1 {
+    let pub_deadline = @async.now() + 2_000L
+    while pub_cli.pub_ok_count() == 0 && @async.now() < pub_deadline {
       pub_cli.pump_once(wait_ms=5)
     }
     assert_eq(pub_cli.pub_ok_count(), 1)
@@ -466,19 +467,23 @@ async test "Stage 8.1 E2E: Origin(1) -> Mid(2, cascade_reannounce=true) -> Edge(
       info_m.cert_der,
     )
     defer mid_sub.close()
-    assert_true(mid_sub.wait_established(max_steps=120))
+    assert_true(mid_sub.wait_established())
     assert_true(mid_sub.subscribe_track(tr))
     let mut mid_got = false
-    for _i = 0; _i < 80 && !mid_got; _i = _i + 1 {
+    let mid_deadline = @async.now() + 4_000L
+    while (!mid_got || mid_sub.sub_ok_count() == 0) &&
+          @async.now() < mid_deadline {
       pub_cli.pump_once(wait_ms=4)
       mid_sub.pump_once(wait_ms=8)
       for o in mid_sub.take_received_objects() {
-        if o.2 == b"TREE_G1_ORIGIN" {
+        if o == (1UL, 0UL, b"TREE_G1_ORIGIN") {
           mid_got = true
         }
       }
     }
-    assert_true(mid_got)
+    assert_eq(mid_sub.last_req_error(), None)
+    assert_eq(mid_sub.sub_ok_count(), 1)
+    assert_true(mid_got, msg="Mid did not receive group 1 from Origin")
 
     // 3. Wait for Mid's 200ms directory sync tick to re-announce aggregated prefix `room/tree8`
     //    with `origin_node = 2, hop_count = 1, hop_path = [1, 2]`!
@@ -505,27 +510,50 @@ async test "Stage 8.1 E2E: Origin(1) -> Mid(2, cascade_reannounce=true) -> Edge(
     assert_eq(mrt.hop_path, [1, 2])
     assert_false(@cluster.can_accept_cascade_route_v2(1, mrt))
 
-    // 4. Withdraw direct Origin route so Edge(3) MUST resolve & pull 2-hop via Mid(2) -> Origin(1)!
-    @cluster.ClusterDirectory::withdraw_route(shared_dir, tr.track_ns, 1)
+    // Complete the handshake before removing the direct route. Origin may
+    // renew its lease while the connection is being established.
     let edge_sub = @testkit.MoqtNetClient::connect(
       info_e.quic_addr.to_string(),
       info_e.cert_der,
     )
     defer edge_sub.close()
-    assert_true(edge_sub.wait_established(max_steps=120))
+    assert_true(edge_sub.wait_established())
+    @cluster.ClusterDirectory::withdraw_route(shared_dir, tr.track_ns, 1)
     assert_true(edge_sub.subscribe_track(tr))
+    // subscribe_track only queues the request. Wait for the mesh pull and
+    // prove that Edge joined Mid's existing upstream subscription.
+    let sub_deadline = @async.now() + 4_000L
+    while edge_sub.sub_ok_count() == 0 &&
+          edge_sub.last_req_error() is None &&
+          edge_sub.close_code() is None &&
+          @async.now() < sub_deadline {
+      pub_cli.pump_once(wait_ms=4)
+      mid_sub.pump_once(wait_ms=4)
+      edge_sub.pump_once(wait_ms=8)
+    }
+    assert_eq(edge_sub.close_code(), None)
+    assert_eq(edge_sub.last_req_error(), None)
+    assert_eq(edge_sub.sub_ok_count(), 1)
+    let mid = n_mid.relay()
+    let origin = n_origin.relay()
+    assert_eq(mid.track_subscriber_count(mid.find_track(tr).unwrap()), 2)
+    assert_eq(origin.track_subscriber_count(origin.find_track(tr).unwrap()), 1)
+
+    // The cached first group can arrive before or after SUBSCRIBE_OK.
+    // Only a fresh object proves that both live hops are forwarding.
     pub_cli.send_subgroup_object(1UL, 2UL, 0UL, b""[:], b"TREE_G2_VIA_MID")
     let mut edge_got = false
-    for _i = 0; _i < 100 && !edge_got; _i = _i + 1 {
+    let rx_deadline = @async.now() + 4_000L
+    while !edge_got && @async.now() < rx_deadline {
       pub_cli.pump_once(wait_ms=4)
       mid_sub.pump_once(wait_ms=4)
       edge_sub.pump_once(wait_ms=8)
       for o in edge_sub.take_received_objects() {
-        if o.2 == b"TREE_G2_VIA_MID" || o.2 == b"TREE_G1_ORIGIN" {
+        if o == (2UL, 0UL, b"TREE_G2_VIA_MID") {
           edge_got = true
         }
       }
     }
-    assert_true(edge_got)
+    assert_true(edge_got, msg="Edge did not receive live group 2 via Mid")
   })
 }
