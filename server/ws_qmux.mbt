@@ -137,7 +137,7 @@ async fn handle_ws_qmux_session_core(
     transport=WebTransport,
     max_data_streams=256,
     max_request_streams=64,
-    implementation=b"lunacast-ws-qmux/0.2.14",
+    implementation=b"lunacast-ws-qmux/0.2.15",
   )
   let ctrl_sid = 3UL
   let mut next_srv_uni = 7UL

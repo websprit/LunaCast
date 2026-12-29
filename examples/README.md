@@ -52,7 +52,7 @@ Run `./scripts/test_cli_e2e.sh` for automated SHA-256 verification of plaintext,
 To test a [Linux AMD64 release](https://github.com/websprit/LunaCast/releases/latest) without rebuilding, verify the archive against `SHA256SUMS.txt` and unpack it. From the current source checkout, run the following commands under Bash with Python 3 and `shasum` on PATH. Set `release` to the unpacked directory.
 
 ```sh
-release=/path/to/lunacast-0.2.14-linux-amd64
+release=/path/to/lunacast-0.2.15-linux-amd64
 ./scripts/test_cli_e2e.sh --bin-dir "$release/bin"
 ./scripts/test_cli_e2e.sh --bin-dir "$release/pure"
 ```

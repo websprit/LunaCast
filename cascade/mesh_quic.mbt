@@ -212,7 +212,7 @@ pub fn MeshQuicClient::connect(
     transport=NativeQuic,
     max_data_streams=128,
     max_request_streams=64,
-    implementation=b"lunacast-mesh/0.2.14",
+    implementation=b"lunacast-mesh/0.2.15",
   )
   let cli : MeshQuicClient = {
     local_node,

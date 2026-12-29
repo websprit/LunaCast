@@ -30,15 +30,15 @@ moon run --target native --deny-warn scripts/test_cluster_process.mbtx -- --bin-
 
 ## Local images and Helm overrides
 
-The chart's registry names are configurable defaults. Anonymous access to those tags is not guaranteed. Build the images locally or use a registry your nodes can reach. The examples use the chart's `v0.2.14` tag and UID/GID 10001. The Helm command renders YAML locally and enables both optional workloads for inspection.
+The chart's registry names are configurable defaults. Anonymous access to those tags is not guaranteed. Build the images locally or use a registry your nodes can reach. The examples use the chart's `v0.2.15` tag and UID/GID 10001. The Helm command renders YAML locally and enables both optional workloads for inspection.
 
 ```sh
-docker build --target runtime -t local/lunacast:v0.2.14 .
-docker build --target recorder -t local/lunacast-recorder:v0.2.14 .
-docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.14 .
-docker run --rm --read-only --network none local/lunacast:v0.2.14 --version
-docker run --rm --read-only --network none local/lunacast-recorder:v0.2.14 --help
-docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.14 --help
+docker build --target runtime -t local/lunacast:v0.2.15 .
+docker build --target recorder -t local/lunacast-recorder:v0.2.15 .
+docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.15 .
+docker run --rm --read-only --network none local/lunacast:v0.2.15 --version
+docker run --rm --read-only --network none local/lunacast-recorder:v0.2.15 --help
+docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.15 --help
 helm lint deploy/helm/lunacast --strict
 helm template local deploy/helm/lunacast \
   --set image.repository=local/lunacast \

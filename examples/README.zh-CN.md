@@ -52,7 +52,7 @@ moon bench --target wasm-gc --deny-warn examples/consumer/core/datagram_bench_te
 要直接验证[已发布的 Linux AMD64 程序](https://github.com/websprit/LunaCast/releases/latest)，先用 `SHA256SUMS.txt` 核验归档再解压。在当前源码仓库根目录用 Bash 执行以下命令，确保 PATH 中有 Python 3 和 `shasum`。将 `release` 改为解压后的目录。
 
 ```sh
-release=/path/to/lunacast-0.2.14-linux-amd64
+release=/path/to/lunacast-0.2.15-linux-amd64
 ./scripts/test_cli_e2e.sh --bin-dir "$release/bin"
 ./scripts/test_cli_e2e.sh --bin-dir "$release/pure"
 ```

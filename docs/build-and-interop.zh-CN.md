@@ -30,15 +30,15 @@ moon run --target native --deny-warn scripts/test_cluster_process.mbtx -- --bin-
 
 ## 本地镜像与 Helm 配置
 
-Chart 中的镜像仓库名称是可配置的默认值，无法保证相应标签允许匿名拉取。可在本地构建镜像，也可使用节点有权访问的镜像仓库。示例沿用 Chart 的 `v0.2.14` 标签和 UID/GID 10001。Helm 命令仅在本地渲染 YAML，并开启两个可选工作负载供检查。
+Chart 中的镜像仓库名称是可配置的默认值，无法保证相应标签允许匿名拉取。可在本地构建镜像，也可使用节点有权访问的镜像仓库。示例沿用 Chart 的 `v0.2.15` 标签和 UID/GID 10001。Helm 命令仅在本地渲染 YAML，并开启两个可选工作负载供检查。
 
 ```sh
-docker build --target runtime -t local/lunacast:v0.2.14 .
-docker build --target recorder -t local/lunacast-recorder:v0.2.14 .
-docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.14 .
-docker run --rm --read-only --network none local/lunacast:v0.2.14 --version
-docker run --rm --read-only --network none local/lunacast-recorder:v0.2.14 --help
-docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.14 --help
+docker build --target runtime -t local/lunacast:v0.2.15 .
+docker build --target recorder -t local/lunacast-recorder:v0.2.15 .
+docker build --target rtmp-ingest -t local/lunacast-rtmp-ingest:v0.2.15 .
+docker run --rm --read-only --network none local/lunacast:v0.2.15 --version
+docker run --rm --read-only --network none local/lunacast-recorder:v0.2.15 --help
+docker run --rm --read-only --network none local/lunacast-rtmp-ingest:v0.2.15 --help
 helm lint deploy/helm/lunacast --strict
 helm template local deploy/helm/lunacast \
   --set image.repository=local/lunacast \

@@ -9,7 +9,7 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a [MoonBit](https://www.moonbitlang.com/) relay and selective forwarding unit (SFU) for Media over QUIC. Its Sans-I/O core runs on Native and Wasm-GC. The server routes named audio, video and data tracks for conferencing, live streaming and real-time applications.
 
-> **LunaCast source `v0.2.14`** · [Live playground](https://websprit.github.io/LunaCast/) · [Live meeting](#live-meeting-across-two-oci-servers) · [MoonBit example](#use-lunacast-as-a-library) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast source `v0.2.15`** · [Live playground](https://websprit.github.io/LunaCast/) · [Live meeting](#live-meeting-across-two-oci-servers) · [MoonBit example](#use-lunacast-as-a-library) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
 >
 > **No invitation needed.** In a browser with WebCodecs, watch **Video TX / RX** in the playground. Turn on **Simulate Relay Congestion**. The relay forwards only video keyframes, so RX rises more slowly. Turn it off to resume normal playback. Both MoonBit Wasm-GC clients run locally with synthetic video.
 
@@ -87,7 +87,7 @@ Publish one object on the `events` track under `room/demo` and check that both s
 ```sh
 moon new relay_demo --user local --name relay_demo
 cd relay_demo
-moon add websprit/lunacast@0.2.14
+moon add websprit/lunacast@0.2.15
 mkdir demo
 cd demo
 ```
@@ -283,7 +283,7 @@ Wait for `LUNACAST_READY` before continuing. The server generates a development 
 
 ## Architecture Overview
 
-See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.14` engineering blueprint.
+See [docs/architecture.md](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md) for the complete `v0.2.15` engineering blueprint.
 
 ![LunaCast v0.2 Panoramic Architecture](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/architecture-overview.svg)
 
