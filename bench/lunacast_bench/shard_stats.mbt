@@ -104,14 +104,15 @@ fn shard_publisher(
 ///|
 /// Receiver output is grouped by subscriber and group ID. QUIC streams
 /// can complete in any order, including a later group arriving first.
-fn shard_receipts(
+fn read_shard_rows(
   report : String,
   part : Int32,
   peers : Int32,
   sent : Array[Int64],
-) -> Array[FixedArray[Int64]] raise {
+) -> (Array[FixedArray[Int64]], Int32) raise {
   let frames = sent.length()
   let rows = Array::makei(peers, _ => FixedArray::make(frames, 0L))
+  guard !report.is_empty() else { return (rows, 0) }
   let mut received = 0
   for line in report.strip_suffix("\n").unwrap_or(report[:]).split("\n") {
     let (kind, index, gid, at) = shard_row(line, part, peers, frames)
@@ -126,10 +127,31 @@ fn shard_receipts(
     rows[index][gid - 1] = at
     received += 1
   }
-  guard received == peers * frames else {
-    fail("shard \{part} has \{received} receipts, expected \{peers * frames}")
+  (rows, received)
+}
+
+///|
+/// Only for diagnostics on a failed run. Count verified, unique receipts
+/// against a complete publisher timeline. Never infer delivery from fanout.
+fn failed_receipt_count(
+  reports : Array[String],
+  subs : Int32,
+  frames : Int32,
+) -> Int32? {
+  let shards = reports.length() - 1
+  guard shards > 0 && shards <= subs else { return None }
+  try {
+    let (_, sent, _) = shard_publisher(reports[0], frames)
+    let mut total = 0
+    for part in 1..<=shards {
+      let peers = shard_size(subs, shards, part)
+      let (_, count) = read_shard_rows(reports[part], part, peers, sent)
+      total += count
+    }
+    Some(total)
+  } catch {
+    _ => None
   }
-  rows
 }
 
 ///|
@@ -171,8 +193,12 @@ fn summarize_shards(
   let mut worst_scheduled = 0.0
   let mut last = end
   for part in 1..<=shards {
-    let peers = subs / shards + (if part <= subs % shards { 1 } else { 0 })
-    for times in shard_receipts(reports[part], part, peers, sent) {
+    let peers = shard_size(subs, shards, part)
+    let (rows, received) = read_shard_rows(reports[part], part, peers, sent)
+    guard received == peers * frames else {
+      fail("shard \{part} has \{received} receipts, expected \{peers * frames}")
+    }
+    for times in rows {
       let post = []
       let planned = []
       let mut earliest = times[0]

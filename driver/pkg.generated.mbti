@@ -63,6 +63,8 @@ pub fn random_cid_secret(config_rotation? : Byte) -> @cid.CidSecret raise
 
 pub fn release_client_stream(@conn.Client, UInt64) -> Unit
 
+pub fn reset_client_uni_stream(@conn.Client, UInt64) -> Unit
+
 pub async fn run_quic_udp_server(QuicServerConfig, ServerCert, clock? : MonotonicClock, congestion? : QuicCongestion, on_ready~ : (@socket.Addr) -> Unit, on_socket_bound? : (Int32, @socket.Addr) -> Unit raise, on_kick_ready? : (() -> Unit) -> Unit, on_session~ : (@conn.Session[@socket.Addr], Int64) -> Unit, on_drain? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, on_shutdown? : (@conn.Endpoint[@socket.Addr], Int64) -> Unit, should_stop? : () -> Bool, stats? : DriverStats) -> Unit
 
 pub async fn run_server_transport(QuicServerConfig, ServerCert, engine? : QuicEngine, clock? : MonotonicClock, congestion? : QuicCongestion, on_ready~ : (@socket.Addr) -> Unit, on_socket_bound? : (Int32, @socket.Addr) -> Unit raise, on_kick_ready? : (() -> Unit) -> Unit, on_session~ : (QuicPeer, Int64) -> Unit, on_drain~ : ((Bytes) -> QuicPeer?, (ServerCert) -> Bool, Int64) -> Unit, on_shutdown? : (Int64) -> Unit, should_stop? : () -> Bool) -> Unit

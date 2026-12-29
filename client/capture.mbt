@@ -100,6 +100,8 @@ pub fn MoqtClient::capture_interrupted(self : MoqtClient) -> Bool {
 
 ///|
 fn MoqtClient::on_readable(self : MoqtClient, sid : UInt64) -> Unit {
+  // A RESET in this batch can already have retired this stream.
+  guard self.quic.streams.contains(sid) else { return }
   // Leave early bytes in the flow-controlled QUIC receive table. Only
   // stream IDs are retained here, bounded by our advertised stream credit.
   if (sid & 0x2UL) != 0UL &&

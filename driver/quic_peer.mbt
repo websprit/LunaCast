@@ -114,10 +114,17 @@ pub fn QuicPeer::drain_events_into(
         match event {
           Connected => result.push(Connected)
           Readable(sid) => {
+            // A reset earlier in this event batch may have released it.
+            guard s.streams.contains(sid) else { continue }
             let data = s.read(sid)
             result.push(Readable(sid, data, s.finished(sid)))
           }
-          Reset(sid, code) => result.push(Reset(sid, code))
+          Reset(sid, code) => {
+            if prepare_uni_reset(s.streams, s.sender, sid) {
+              s.release(sid)
+            }
+            result.push(Reset(sid, code))
+          }
           Stopped(sid, code) => result.push(Stopped(sid, code))
           Closed(code) => result.push(Closed(code))
           Datagram =>

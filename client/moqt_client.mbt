@@ -579,6 +579,7 @@ pub async fn MoqtClient::pump_once(
         }
         self.finish_control(sid)
         self.release_partial_rx(sid)
+        @driver.reset_client_uni_stream(self.quic, sid)
         self.moqt.on_stream_reset(sid, code~)
       }
       @conn.Event::Stopped(sid, _) => {

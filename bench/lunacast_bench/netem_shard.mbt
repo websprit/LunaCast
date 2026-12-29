@@ -43,11 +43,15 @@ fn NetemShard::parse(args : ArrayView[String]) -> NetemShard raise {
 
 ///|
 fn NetemShard::receivers(self : NetemShard) -> Int32 {
-  if self.part == 0 {
+  shard_size(self.subs, self.shards, self.part)
+}
+
+///|
+fn shard_size(subs : Int32, shards : Int32, part : Int32) -> Int32 {
+  if part == 0 {
     return 0
   }
-  let extra = if self.part <= self.subs % self.shards { 1 } else { 0 }
-  self.subs / self.shards + extra
+  subs / shards + (if part <= subs % shards { 1 } else { 0 })
 }
 
 ///|
@@ -318,7 +322,13 @@ async fn NetemShard::subscribe(
           let mut received = 0
           while received < self.frames && !@async.is_being_cancelled() {
             guard peer.is_established() else {
-              fail("subscriber \{i} closed after \{received} frames")
+              let code = peer
+                .close_code()
+                .map(n => n.to_string())
+                .unwrap_or("unknown")
+              fail(
+                "shard \{self.part} subscriber \{i} closed after \{received} frames (code=\{code})",
+              )
             }
             peer.pump_once(wait_ms=8)
             for (g, o, data) in peer.take_received_objects() {

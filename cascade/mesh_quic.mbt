@@ -450,6 +450,7 @@ pub fn MeshQuicClient::step(
     match qev {
       @conn.Event::Connected => ()
       @conn.Event::Readable(sid) => {
+        guard self.quic_cli.streams.contains(sid) else { continue }
         let data = self.quic_cli.read(sid)
         let fin = self.quic_cli.finished(sid)
         if data.length() == 0 && !fin {
@@ -480,7 +481,10 @@ pub fn MeshQuicClient::step(
           self.moqt.on_bidi_stream_data(sid, data[:], fin)
         }
       }
-      @conn.Event::Reset(sid, _code) => self.moqt.on_stream_reset(sid)
+      @conn.Event::Reset(sid, code) => {
+        @driver.reset_client_uni_stream(self.quic_cli, sid)
+        self.moqt.on_stream_reset(sid, code~)
+      }
       @conn.Event::Stopped(sid, _code) => self.moqt.on_stop_sending(sid)
       @conn.Event::Datagram =>
         for dg in self.quic_cli.take_datagrams() {

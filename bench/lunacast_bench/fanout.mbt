@@ -59,7 +59,11 @@ async fn run_fanout(args : Array[String]) -> Unit {
     })
   })
   if failed is Some((part, code)) {
-    fail("shard \{part} exited with code \{code}")
+    let receipts = match failed_receipt_count(reports, cfg.subs, cfg.frames) {
+      Some(n) => "\{n}/\{cfg.subs * cfg.frames} verified receipts"
+      None => "receipt count unavailable"
+    }
+    fail("shard \{part} exited with code \{code}, \{receipts}")
   }
   let summary = summarize_shards(
     reports,

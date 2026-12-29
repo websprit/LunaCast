@@ -124,3 +124,22 @@ test "shards retain late samples in their original 100 frame window" {
   assert_eq(row["scheduled_over_1s"], 2)
   assert_eq(row["elapsed_ms"], 3480)
 }
+
+///|
+test "failed fanout reports verified receipts without treating them as a pass" {
+  let tx = "start,0,0,0,1000\ntx,0,0,1,1005\ntx,0,0,2,1040\nend,0,0,0,1050\n"
+  let rx = "rx,1,1,2,1080\nrx,1,0,2,1090\nrx,1,0,1,1120\n"
+  let missing = [tx, rx, ""]
+  assert_eq(failed_receipt_count(missing, 3, 2), Some(3))
+  assert_eq(failed_receipt_count([tx, "", ""], 3, 2), Some(0))
+  assert_eq(failed_receipt_count([tx, rx + rx, ""], 3, 2), None)
+  assert_eq(failed_receipt_count(["", rx, ""], 3, 2), None)
+  assert_eq(failed_receipt_count([tx, "", rx], 3, 2), None)
+  assert_eq(failed_receipt_count([tx], 3, 2), None)
+  assert_true(
+    (Some(summarize_shards(missing, 3, 10, 2, true, "bbr", "auto")) catch {
+      _ => None
+    })
+    is None,
+  )
+}

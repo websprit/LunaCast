@@ -18,6 +18,7 @@ import {
   "websprit/moonquic/conn",
   "websprit/moonquic/crypto",
   "websprit/moonquic/frame",
+  "websprit/moonquic/stream",
   "websprit/lunacast/cid",
 }
 
