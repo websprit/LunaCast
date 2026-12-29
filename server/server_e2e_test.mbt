@@ -523,22 +523,27 @@ async test "RENDEZVOUS_TIMEOUT (§9.19.6): expires with TIMEOUT (0x2), rejects i
     assert_eq(sub_to.last_req_error(), Some(@wire.req_err_timeout))
     sub_to.close()
 
-    // 2. Subscribe BEFORE publisher arrives (`RENDEZVOUS_TIMEOUT = 1000ms`), then connect publisher 60ms later!
+    // 2. Complete both handshakes first so TLS setup does not spend the
+    // subscriber's rendezvous budget. The track must still arrive late.
     let late_tr = mk_track([b"rv", b"live"], b"video")
     let sub_ok = @testkit.MoqtNetClient::connect(srv_ep, info.cert_der)
+    defer sub_ok.close()
     assert_true(sub_ok.wait_established())
+    let pub_late = @testkit.MoqtNetClient::connect(srv_ep, info.cert_der)
+    defer pub_late.close()
+    assert_true(pub_late.wait_established())
     assert_true(sub_ok.subscribe_track(late_tr, rendezvous_timeout_ms=1000UL))
     for i = 0; i < 5; i = i + 1 {
       sub_ok.pump_once(wait_ms=10)
     }
     assert_eq(sub_ok.sub_ok_count(), 0)
+    assert_eq(sub_ok.last_req_error(), None)
 
-    let pub_late = @testkit.MoqtNetClient::connect(srv_ep, info.cert_der)
-    assert_true(pub_late.wait_established())
     assert_true(pub_late.publish_track(late_tr, 0UL))
     for i = 0; i < 15 && pub_late.pub_ok_count() == 0; i = i + 1 {
       pub_late.pump_once(wait_ms=8)
     }
+    assert_eq(pub_late.pub_ok_count(), 1)
     for i = 0; i < 20 && sub_ok.sub_ok_count() == 0; i = i + 1 {
       sub_ok.pump_once(wait_ms=8)
     }
@@ -558,8 +563,6 @@ async test "RENDEZVOUS_TIMEOUT (§9.19.6): expires with TIMEOUT (0x2), rejects i
     }
     assert_true(got_rv)
 
-    sub_ok.close()
-    pub_late.close()
     rt.stop()
   })
 }
