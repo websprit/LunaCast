@@ -525,7 +525,7 @@ pub fn parse_bmff_top_boxes(
       raise ArchiveError("truncated BMFF box header")
     }
     let sz = get_u32_be(raw, off)
-    if sz < 8 || off + sz > raw.length() {
+    if sz < 8 || sz > raw.length() - off {
       raise ArchiveError("invalid BMFF box size")
     }
     let cc = @utf8.decode(raw[off + 4:off + 8]) catch { _ => "????" }

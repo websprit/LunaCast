@@ -3,57 +3,6 @@
 // ===========================================================================
 
 ///|
-let max_resp_bulk_len : Int32 = 65_536
-
-///|
-let max_resp_array_len : Int32 = 20_000
-
-///|
-priv enum RespVal {
-  OkScalar
-  ErrMsg(String)
-  Bulk(Bytes?)
-  Arr(Array[RespVal])
-}
-
-///|
-fn parse_decimal_int64(s : StringView) -> Int64 raise ClusterError {
-  if s.length() == 0 {
-    raise WireMalformed("empty RESP integer")
-  }
-  let mut neg = false
-  let mut idx = 0
-  let mut digits = 0
-  let mut acc = 0L
-  for ch in s {
-    let c = ch.to_int()
-    if idx == 0 && c == 45 {
-      neg = true
-      idx += 1
-      continue
-    }
-    if c < 48 || c > 57 {
-      raise WireMalformed("non-digit in RESP integer")
-    }
-    let d = (c - 48).to_int64()
-    if acc > (9_223_372_036_854_775_807L - d) / 10L {
-      raise WireMalformed("RESP integer overflow")
-    }
-    acc = acc * 10L + d
-    digits += 1
-    idx += 1
-  }
-  if digits == 0 {
-    raise WireMalformed("lone minus sign in RESP integer")
-  }
-  if neg {
-    -acc
-  } else {
-    acc
-  }
-}
-
-///|
 fn split_host_port(endpoint : String) -> (String, Int32) raise ClusterError {
   let n = endpoint.length()
   if n == 0 {
@@ -145,23 +94,6 @@ pub fn parse_redis_endpoint(
 }
 
 ///|
-fn encode_resp_command(args : ArrayView[Bytes]) -> Bytes {
-  let buf = Buffer(capacity=128)
-  buf.write_byte(b'*')
-  buf.write_string_utf8(args.length().to_string()[:])
-  buf.write_bytesview(b"\r\n"[:])
-  for i = 0; i < args.length(); i = i + 1 {
-    let a = args[i]
-    buf.write_byte(b'$')
-    buf.write_string_utf8(a.length().to_string()[:])
-    buf.write_bytesview(b"\r\n"[:])
-    buf.write_bytesview(a[:])
-    buf.write_bytesview(b"\r\n"[:])
-  }
-  buf.to_bytes()
-}
-
-///|
 priv enum RedisStream {
   PlainTcp(@socket.Tcp)
   TlsConn(@socket.Tcp, @tls.Tls)
@@ -187,81 +119,10 @@ async fn RedisStream::write_all(self : RedisStream, data : BytesView) -> Unit {
 }
 
 ///|
-async fn[R : @io.Reader] read_resp_line_bounded(stream : R) -> String {
-  let line_opt = stream.read_until("\r\n") catch {
-    _ => raise IoFailure("socket error reading RESP line")
-  }
-  guard line_opt is Some(line) && line.length() >= 1 else {
-    raise IoFailure("unexpected EOF reading RESP line")
-  }
-  if line.length() > max_resp_bulk_len {
-    raise CapacityExceeded("RESP header line exceeds 64 KiB cap")
-  }
-  line
-}
-
-///|
-async fn[R : @io.Reader] read_resp_val_reader(
-  stream : R,
-  depth : Int32,
-) -> RespVal {
-  if depth > 4 {
-    raise WireMalformed("RESP nesting depth exceeded")
-  }
-  let line = read_resp_line_bounded(stream)
-  let tag = line[0].to_int()
-  let rest = line[1:]
-  match tag {
-    43 => OkScalar // '+'
-    45 => ErrMsg(rest.to_owned()) // '-'
-    58 => {
-      // ':'
-      ignore(parse_decimal_int64(rest))
-      OkScalar
-    }
-    36 => {
-      // '$'
-      let n64 = parse_decimal_int64(rest)
-      if n64 < 0L {
-        return Bulk(None)
-      }
-      if n64 > max_resp_bulk_len.to_int64() {
-        raise CapacityExceeded("RESP bulk string exceeds 64 KiB cap")
-      }
-      let n = n64.to_int()
-      let raw = stream.read_exactly(n + 2) catch {
-        _ => raise WireMalformed("truncated RESP bulk payload")
-      }
-      if raw.length() != n + 2 || raw[n] != b'\r' || raw[n + 1] != b'\n' {
-        raise WireMalformed("malformed RESP bulk CRLF")
-      }
-      Bulk(Some(raw[0:n].to_owned()))
-    }
-    42 => {
-      // '*'
-      let cnt64 = parse_decimal_int64(rest)
-      if cnt64 < 0L {
-        return Arr([])
-      }
-      if cnt64 > max_resp_array_len.to_int64() {
-        raise CapacityExceeded("RESP array length exceeds safety cap")
-      }
-      let cnt = cnt64.to_int()
-      let items : Array[RespVal] = Array(capacity=cnt)
-      for i = 0; i < cnt; i = i + 1 {
-        items.push(read_resp_val_reader(stream, depth + 1))
-      }
-      Arr(items)
-    }
-    _ => raise WireMalformed("unknown RESP type byte")
-  }
-}
-
-///|
-async fn read_resp_val(stream : RedisStream, depth : Int32) -> RespVal {
+async fn read_resp_val(stream : RedisStream) -> RespVal {
   match stream {
-    PlainTcp(c) => read_resp_val_reader(c, depth)
-    TlsConn(_, t) => read_resp_val_reader(t, depth)
+    PlainTcp(c) => read_resp_val_reader(c)
+    TlsConn(_, t) => read_resp_val_reader(t)
   }
 }
 
@@ -277,6 +138,7 @@ struct RedisDirectory {
   auth_secret : Bytes
   store : ClusterStateStore
   io_mutex : @async.Semaphore
+  mut close_requested : Bool
   mut conn : RedisStream?
   mut needs_full_reconcile : Bool
   mut full_resync_count : UInt64
@@ -309,6 +171,7 @@ pub fn RedisDirectory::new(
     auth_secret,
     store: ClusterStateStore::new(local_node~),
     io_mutex: @async.Semaphore(1),
+    close_requested: false,
     conn: None,
     needs_full_reconcile: false,
     full_resync_count: 0UL,
@@ -329,7 +192,8 @@ pub fn RedisDirectory::close(self : RedisDirectory) -> Unit {
     defer self.io_mutex.release()
     self.close_unlocked()
   } else {
-    self.close_unlocked()
+    // The in-flight command owns the socket until it completes or unwinds.
+    self.close_requested = true
   }
 }
 
@@ -356,7 +220,13 @@ async fn RedisDirectory::exec(
   args : ArrayView[Bytes],
 ) -> RespVal {
   self.io_mutex.acquire()
-  defer self.io_mutex.release()
+  defer {
+    if self.close_requested || @async.is_being_cancelled() {
+      self.close_unlocked()
+      self.close_requested = false
+    }
+    self.io_mutex.release()
+  }
   for attempt = 0; attempt < 2; attempt = attempt + 1 {
     let stream = match self.conn {
       Some(c) => c
@@ -366,15 +236,14 @@ async fn RedisDirectory::exec(
           _ => raise IoFailure("failed to connect to Redis \{addr}")
         }
         let c : RedisStream = if self.use_tls {
+          errdefer raw_tcp.close()
           let t = @async.with_timeout(5000, () => {
             @tls.Tls::client(raw_tcp, host=self.host, sni=true)
           }) catch {
-            _ => {
-              raw_tcp.close()
+            _ =>
               raise IoFailure(
                 "failed TLS handshake with Redis \{self.host}:\{self.port}",
               )
-            }
           }
           TlsConn(raw_tcp, t)
         } else {
@@ -400,7 +269,7 @@ async fn RedisDirectory::exec(
           if w_ok is None {
             raise IoFailure("failed writing AUTH to Redis")
           }
-          let auth_reply = @async.with_timeout(5000, () => read_resp_val(c, 0)) catch {
+          let auth_reply = @async.with_timeout(5000, () => read_resp_val(c)) catch {
             _ => raise IoFailure("Redis AUTH reply timed out or failed")
           }
           if auth_reply is ErrMsg(msg) {
@@ -416,12 +285,9 @@ async fn RedisDirectory::exec(
       _ => None
     }
     if w_ok is Some(_) {
-      let r_res : Result[RespVal, Error] = try {
-        let v = @async.with_timeout(5000, () => read_resp_val(stream, 0)) catch {
-          _ => raise IoFailure("Redis read timeout or socket error")
-        }
-        Ok(v)
-      } catch {
+      let r_res : Result[RespVal, Error] = Ok(
+        @async.with_timeout(5000, () => read_resp_val(stream)),
+      ) catch {
         e => Err(e)
       }
       match r_res {
@@ -430,8 +296,8 @@ async fn RedisDirectory::exec(
         Err(e) => {
           self.close_unlocked()
           self.needs_full_reconcile = true
-          if e is CapacityExceeded(m) {
-            raise CapacityExceeded(m)
+          if e is CapacityExceeded(_) || e is WireMalformed(_) {
+            raise e
           }
         }
       }

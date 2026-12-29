@@ -413,7 +413,7 @@ async test "MeshQuicClient cascades MOQT objects over live Raw QUIC mTLS and rej
     let rbuf = FixedArray::make(4096, b'\x00')
     for tick = 0; tick < 15; tick = tick + 1 {
       let us = clock.now_us()
-      rogue_cli.quic_cli.tick(us)
+      rogue_cli.activity.tick(us)
       for pkt in rogue_cli.quic_cli.poll_out(us) {
         rogue_udp.send(pkt) catch {
           _ => ()
@@ -424,7 +424,7 @@ async test "MeshQuicClient cascades MOQT objects over live Raw QUIC mTLS and rej
       }
       if rx is Some(n) && n > 0 {
         let p = Bytes::from_array(rbuf[:n])
-        rogue_cli.quic_cli.recv(p, clock.now_us()) catch {
+        rogue_cli.activity.recv(p, clock.now_us()) catch {
           _ => ()
         }
       }
@@ -452,7 +452,7 @@ async test "MeshQuicClient cascades MOQT objects over live Raw QUIC mTLS and rej
 
     for step = 0; step < 60 && got_payload.is_empty(); step = step + 1 {
       let us = clock.now_us()
-      node2_cli.quic_cli.tick(us)
+      node2_cli.activity.tick(us)
       node2_cli.step(relay2, mesh_pub2, us, on_sub_ok=(sub_tr, _, _) => {
         got_sub_ok = true
         ignore(relay2.subscribe(viewer2, 0UL, sub_tr))
@@ -472,7 +472,7 @@ async test "MeshQuicClient cascades MOQT objects over live Raw QUIC mTLS and rej
       }
       if rx is Some(n) && n > 0 {
         let p = Bytes::from_array(rbuf[:n])
-        node2_cli.quic_cli.recv(p, clock.now_us()) catch {
+        node2_cli.activity.recv(p, clock.now_us()) catch {
           _ => ()
         }
         node2_cli.step(relay2, mesh_pub2, clock.now_us(), on_sub_ok=(
@@ -756,7 +756,7 @@ async test "MeshQuicClient fails closed when peer SETUP omits mandatory OriginNo
     let rbuf = FixedArray::make(4096, b'\x00')
     for _i = 0; _i < 40 && !cli.is_closed(); _i = _i + 1 {
       let us = clock.now_us()
-      cli.quic_cli.tick(us)
+      cli.activity.tick(us)
       cli.step(relay, mesh_pub, us)
       for pkt in cli.quic_cli.poll_out(clock.now_us()) {
         udp.send(pkt) catch {
@@ -767,7 +767,7 @@ async test "MeshQuicClient fails closed when peer SETUP omits mandatory OriginNo
         _ => None
       }
       if rx is Some(n) && n > 0 {
-        cli.quic_cli.recv(Bytes::from_array(rbuf[:n]), clock.now_us()) catch {
+        cli.activity.recv(Bytes::from_array(rbuf[:n]), clock.now_us()) catch {
           _ => ()
         }
         cli.step(relay, mesh_pub, clock.now_us())

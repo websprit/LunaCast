@@ -346,8 +346,8 @@ pub fn[A] maybe_queue_session_keepalive(
 }
 
 ///|
-/// Enqueue an RFC 9000 `PING` control frame on an established `Client` connection when idle for at
-/// least `interval_us` (default 10s), keeping inter-node L3 Mesh links alive while publishers mute.
+/// Enqueue a PING based on the raw client's handshake timestamp and in-flight
+/// bytes. Use `ClientActivity::maybe_queue_keepalive` for established 1-RTT links.
 pub fn maybe_queue_client_keepalive(
   cli : @conn.Client,
   now_us : Int64,

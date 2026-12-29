@@ -205,30 +205,30 @@ async fn EtcdDirectory::ensure_lease(
     self.lease_id = ""
     self.last_keepalive_ms = 0UL
   }
-  let grant_req : Json = { "TTL": Json::string(ttl_sec.to_string()) }
-  let resp = self.post_json("/v3/lease/grant", grant_req)
-  if resp is Object(obj) {
-    match obj.get("ID") {
-      Some(String(id_str)) =>
-        if !id_str.is_empty() && id_str != "0" {
-          self.lease_id = id_str
-          self.last_ttl_sec = ttl_sec
-          self.last_keepalive_ms = now_ms
-          return id_str
-        }
-      Some(Number(id_num, repr~)) => {
-        let id_str = match repr {
-          Some(raw) => raw
-          None => id_num.to_int64().to_string()
-        }
-        if !id_str.is_empty() && id_str != "0" {
-          self.lease_id = id_str
-          self.last_ttl_sec = ttl_sec
-          self.last_keepalive_ms = now_ms
-          return id_str
-        }
-      }
-      _ => ()
+  let id = self.grant_lease(ttl_sec)
+  self.lease_id = id
+  self.last_ttl_sec = ttl_sec
+  self.last_keepalive_ms = now_ms
+  id
+}
+
+///|
+/// A TTL-bearing write must never fall through to an unleased put.
+/// Preserve the gateway's original decimal representation for large IDs.
+async fn EtcdDirectory::grant_lease(
+  self : EtcdDirectory,
+  ttl_sec : Int64,
+) -> String {
+  let req : Json = { "TTL": Json::string(ttl_sec.to_string()) }
+  let resp = self.post_json("/v3/lease/grant", req)
+  if resp is Object(obj) && obj.get("error") is None {
+    let id = match obj.get("ID") {
+      Some(String(value)) => value
+      Some(Number(_, ..) as number) => number.stringify()
+      _ => ""
+    }
+    if (parse_decimal_int64(id[:]) catch { _ => 0L }) != 0L {
+      return id
     }
   }
   raise WireMalformed("etcd /v3/lease/grant missing valid ID")
@@ -267,33 +267,11 @@ async fn EtcdDirectory::ensure_policy_lease(
     self.policy_lease_id = ""
     self.policy_keepalive_ms = 0UL
   }
-  let grant_req : Json = { "TTL": Json::string(ttl_sec.to_string()) }
-  let resp = self.post_json("/v3/lease/grant", grant_req)
-  if resp is Object(obj) {
-    match obj.get("ID") {
-      Some(String(id_str)) =>
-        if !id_str.is_empty() && id_str != "0" {
-          self.policy_lease_id = id_str
-          self.policy_ttl_sec = ttl_sec
-          self.policy_keepalive_ms = now_ms
-          return id_str
-        }
-      Some(Number(id_num, repr~)) => {
-        let id_str = match repr {
-          Some(raw) => raw
-          None => id_num.to_int64().to_string()
-        }
-        if !id_str.is_empty() && id_str != "0" {
-          self.policy_lease_id = id_str
-          self.policy_ttl_sec = ttl_sec
-          self.policy_keepalive_ms = now_ms
-          return id_str
-        }
-      }
-      _ => ()
-    }
-  }
-  ""
+  let id = self.grant_lease(ttl_sec)
+  self.policy_lease_id = id
+  self.policy_ttl_sec = ttl_sec
+  self.policy_keepalive_ms = now_ms
+  id
 }
 
 ///|

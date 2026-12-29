@@ -166,6 +166,7 @@ pub fn MeshPullTable::release(Self, UInt16, @wire.FullTrackName) -> UInt64?
 
 pub struct MeshQuicClient {
   quic_cli : @conn.Client
+  activity : @driver.ClientActivity
   // private fields
 }
 pub fn MeshQuicClient::connect(local_node~ : UInt16, hop_count? : Byte, remote_endpoint~ : String, local_cert~ : @driver.ServerCert, trusted_peer_certs~ : ArrayView[Bytes], server_name? : String) -> Self raise

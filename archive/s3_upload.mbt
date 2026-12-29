@@ -34,7 +34,10 @@ pub fn S3Config::from_env(
       "LUNACAST_S3_ACCESS_KEY and LUNACAST_S3_SECRET_KEY environment variables are required for S3 upload",
     )
   }
-  if bucket.is_empty() || has_header_ctl(bucket) || has_header_ctl(region) {
+  if bucket.is_empty() ||
+    region.is_empty() ||
+    has_header_ctl(bucket) ||
+    has_header_ctl(region) {
     return Err("S3 bucket/region is empty or contains illegal control chars")
   }
   match validate_s3_endpoint(endpoint, allow_insecure_s3~) {
@@ -117,6 +120,7 @@ fn parse_s3_url(url : String) -> (Bool, String, Int32, String, String)? {
       return None
     }
     let host = auth[1:rb].to_owned()
+    guard parse_ipv6_16bytes(host) is Some(_) else { return None }
     if rb + 1 == auth.length() {
       return Some((is_tls, host, def_port, auth, base_path))
     }
@@ -134,6 +138,9 @@ fn parse_s3_url(url : String) -> (Bool, String, Int32, String, String)? {
         }
         colon = i
       }
+    }
+    if colon == 0 {
+      return None
     }
     if colon < 0 {
       return Some((is_tls, auth, def_port, auth, base_path))
@@ -283,7 +290,9 @@ async fn s3_http_exchange(
   }
   if has_header_ctl(cfg.bucket) ||
     has_header_ctl(cfg.region) ||
-    has_header_ctl(object_key) {
+    has_header_ctl(object_key) ||
+    has_header_ctl(content_type) ||
+    has_header_ctl(cfg.access_key) {
     raise ArchiveError("illegal control character in S3 request parameters")
   }
   let clean_key = if object_key.has_prefix("/") {
@@ -395,43 +404,70 @@ fn parse_content_length_and_chunked(head : String) -> (Int32, Bool) {
 }
 
 ///|
-fn dechunk_http_body(raw : String) -> String {
-  let sb = StringBuilder(capacity=raw.length())
+// HTTP chunks are measured in octets. Reassemble before decoding XML so
+// even a multi-byte UTF-8 code point split at a chunk boundary survives.
+fn dechunk_http_body(raw : BytesView) -> Bytes? {
+  let out = Buffer(capacity=raw.length())
   let mut off = 0
   while off < raw.length() {
-    let mut eol = -1
-    for i = off; i + 1 < raw.length(); i = i + 1 {
-      if raw.code_unit_at(i).to_int() == 13 &&
-        raw.code_unit_at(i + 1).to_int() == 10 {
-        eol = i
-        break
-      }
+    guard raw[off:].find(b"\r\n") is Some(eol) else { return None }
+    let line = raw[off:off + eol]
+    let digits = line.find(b";").unwrap_or(eol)
+    if digits == 0 {
+      return None
     }
-    if eol < 0 {
-      break
-    }
-    let hex_s = raw[off:eol].trim()
     let mut sz = 0
-    for ch in hex_s {
-      let c = ch.to_int()
-      if c >= 48 && c <= 57 {
-        sz = (sz << 4) | (c - 48)
+    for i in 0..<digits {
+      let c = line[i].to_int()
+      let v = if c >= 48 && c <= 57 {
+        c - 48
       } else if c >= 97 && c <= 102 {
-        sz = (sz << 4) | (c - 87)
+        c - 87
       } else if c >= 65 && c <= 70 {
-        sz = (sz << 4) | (c - 55)
+        c - 55
       } else {
-        break
+        return None
       }
+      if sz > raw.length() / 16 {
+        return None
+      }
+      sz = sz * 16 + v
     }
-    off = eol + 2
-    if sz <= 0 || off + sz > raw.length() {
-      break
+    off += eol + 2
+    if sz == 0 {
+      let trailers = raw[off:]
+      guard trailers.has_prefix(b"\r\n") ||
+        trailers.find(b"\r\n\r\n") is Some(_) else {
+        return None
+      }
+      return Some(out.to_bytes())
     }
-    sb.write_string(raw[off:off + sz].to_owned())
+    if sz > raw.length() - off - 2 || !raw[off + sz:].has_prefix(b"\r\n") {
+      return None
+    }
+    out.write_bytesview(raw[off:off + sz])
     off += sz + 2
   }
-  sb.to_string()
+  None
+}
+
+///|
+fn s3_http_status(head : String) -> Int32 {
+  guard head.has_prefix("HTTP/1.1 ") || head.has_prefix("HTTP/1.0 ") else {
+    return 0
+  }
+  if head.length() < 12 {
+    return 0
+  }
+  let mut code = 0
+  for i in 9..<12 {
+    let digit = head.code_unit_at(i).to_int() - 48
+    if digit < 0 || digit > 9 {
+      return 0
+    }
+    code = code * 10 + digit
+  }
+  code
 }
 
 ///|
@@ -449,16 +485,20 @@ async fn[R : @io.Reader] read_bounded_http_response(r : R) -> Bytes {
     let sep = find_crlfcrlf_bytes(cur[:])
     if sep >= 0 {
       let head_str = @utf8.decode(cur[0:sep]) catch { _ => "" }
-      let (clen, chunked) = parse_content_length_and_chunked(head_str)
-      let body_len = cur.length() - (sep + 4)
-      if clen >= 0 && body_len >= clen {
+      // AbortMultipartUpload returns a bodyless 204 even on keep-alive.
+      // Do not wait for the connection to close or for the 30s deadline.
+      if s3_http_status(head_str) == 204 {
         return cur
       }
-      if chunked {
-        let body_str = @utf8.decode(cur[sep + 4:]) catch { _ => "" }
-        if body_str.has_suffix("0\r\n\r\n") || body_str == "0\r\n\r\n" {
-          return cur
-        }
+      let (clen, chunked) = parse_content_length_and_chunked(head_str)
+      let body_len = cur.length() - (sep + 4)
+      if !chunked && clen >= 0 && body_len >= clen {
+        return cur
+      }
+      if chunked &&
+        cur.has_suffix(b"\r\n\r\n") &&
+        dechunk_http_body(cur[sep + 4:]) is Some(_) {
+        return cur
       }
     }
   }
@@ -467,51 +507,27 @@ async fn[R : @io.Reader] read_bounded_http_response(r : R) -> Bytes {
 
 ///|
 fn parse_http_status_etag_body(raw : BytesView) -> (Int32, String, String) {
-  let text = @utf8.decode(raw) catch { _ => "" }
-  let mut sep = -1
-  for i = 0; i + 3 < text.length(); i = i + 1 {
-    if text.code_unit_at(i).to_int() == 13 &&
-      text.code_unit_at(i + 1).to_int() == 10 &&
-      text.code_unit_at(i + 2).to_int() == 13 &&
-      text.code_unit_at(i + 3).to_int() == 10 {
-      sep = i
-      break
+  let sep = find_crlfcrlf_bytes(raw)
+  let head_bytes = if sep >= 0 { raw[:sep] } else { raw }
+  let head = @utf8.decode(head_bytes) catch { _ => "" }
+  let raw_body = if sep >= 0 { raw[sep + 4:] } else { b""[:] }
+  let (_, is_chunked) = parse_content_length_and_chunked(head)
+  let body = if is_chunked {
+    guard dechunk_http_body(raw_body) is Some(bytes) else { return (0, "", "") }
+    @utf8.decode(bytes[:]) catch {
+      _ => ""
+    }
+  } else {
+    @utf8.decode(raw_body) catch {
+      _ => ""
     }
   }
-  let head = if sep >= 0 { text[:sep].to_owned() } else { text }
-  let raw_body = if sep >= 0 { text[sep + 4:].to_owned() } else { "" }
-  let (_, is_chunked) = parse_content_length_and_chunked(head)
-  let body = if is_chunked { dechunk_http_body(raw_body) } else { raw_body }
-  let mut status = 0
+  let status = s3_http_status(head)
   let mut etag = ""
-  let mut line_idx = 0
-  for line_v in head.split("\r\n") {
-    let line = line_v.to_owned()
-    if line_idx == 0 {
-      let mut sp1 = -1
-      for j = 0; j < line.length(); j = j + 1 {
-        if line.code_unit_at(j).to_int() == 32 {
-          sp1 = j
-          break
-        }
-      }
-      if sp1 > 0 && sp1 + 4 <= line.length() {
-        let mut code = 0
-        for k = sp1 + 1; k < sp1 + 4; k = k + 1 {
-          let c = line.code_unit_at(k).to_int()
-          if c >= 48 && c <= 57 {
-            code = code * 10 + (c - 48)
-          }
-        }
-        status = code
-      }
-    } else {
-      let low = line.to_lower()
-      if low.has_prefix("etag:") {
-        etag = line[5:].trim().to_owned()
-      }
+  for line in head.split("\r\n") {
+    if line.to_owned().to_lower().has_prefix("etag:") {
+      etag = line[5:].trim().to_owned()
     }
-    line_idx += 1
   }
   (status, etag, body)
 }
@@ -682,7 +698,12 @@ pub async fn s3_upload_file_multipart(
     comp_bytes[:],
     content_type="application/xml",
   )
-  if st_c < 200 || st_c >= 300 {
+  // S3 can stream whitespace after 200 OK and report a failure in the
+  // completion document. Keep the abort handler active in that case.
+  if st_c < 200 ||
+    st_c >= 300 ||
+    body_c.contains("<Error>") ||
+    body_c.contains("<Error ") {
     raise ArchiveError(
       "S3 CompleteMultipartUpload failed (HTTP \{st_c}): \{body_c}",
     )

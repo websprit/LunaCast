@@ -26,6 +26,18 @@ pub fn ClientActivity::recv(
 }
 
 ///|
+/// Queue a keepalive only after both handshake and authenticated application
+/// traffic have gone idle. The pinned client's last_rx only tracks long headers.
+pub fn ClientActivity::maybe_queue_keepalive(
+  self : ClientActivity,
+  now_us : Int64,
+  interval_us~ : Int64 = 10_000_000L,
+) -> Bool {
+  now_us - self.last_app_rx_us >= interval_us &&
+  maybe_queue_client_keepalive(self.client, now_us, interval_us~)
+}
+
+///|
 pub fn ClientActivity::tick(self : ClientActivity, now_us : Int64) -> Unit {
   let client = self.client
   let timeout = client.idle_timeout

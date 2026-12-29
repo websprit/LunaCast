@@ -77,6 +77,7 @@ pub fn udp_server_raw_fd(@socket.UdpServer) -> Int32
 
 // Types and methods
 type ClientActivity
+pub fn ClientActivity::maybe_queue_keepalive(Self, Int64, interval_us? : Int64) -> Bool
 pub fn ClientActivity::new(@conn.Client) -> Self
 pub fn ClientActivity::recv(Self, Bytes, Int64) -> Unit raise
 pub fn ClientActivity::tick(Self, Int64) -> Unit

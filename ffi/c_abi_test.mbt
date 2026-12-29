@@ -89,6 +89,62 @@ test "foreign library returns UTF-8 catalog diagnostics and timeline counts" {
 }
 
 ///|
+test "MSF ABI preserves multilingual track names in validation errors and clears them after a valid delta" {
+  // é, 中 and 🚀 occupy two, three and four bytes respectively.
+  let name = b"\xc3\xa9\xe4\xb8\xad\xf0\x9f\x9a\x80"
+  let track = b"{\"name\":\"" +
+    name +
+    b"\",\"packaging\":\"loc\",\"isLive\":true,\"trackBaseKey\":\"test-only\"}"
+  let expected = b"track `" +
+    name +
+    b"` MUST NOT include plaintext `trackBaseKey` in an unencrypted Catalog"
+  for
+    doc in [
+      b"{\"version\":\"draft-02\",\"tracks\":[" + track + b"]}",
+      b"{\"generatedAt\":2,\"deltaUpdate\":[{\"op\":\"add\",\"tracks\":[" +
+      track +
+      b"]}]}",
+    ] {
+    stage(1, doc)
+    assert_eq(@ffi.mbt_lc_msf_validate_catalog(0), -3)
+    assert_eq(output(), expected)
+  }
+  stage(
+    1, b"{\"generatedAt\":3,\"deltaUpdate\":[{\"op\":\"remove\",\"tracks\":[{\"name\":\"old\"}]}]}",
+  )
+  assert_eq(@ffi.mbt_lc_msf_validate_catalog(0), 0)
+  assert_eq(output(), b"")
+}
+
+///|
+test "foreign library reports missing arguments, unsupported suites and invalid key lengths" {
+  for suite in [4, 0xffff] {
+    let expected = if suite == 4 { -4 } else { -1 }
+    stage(1, b"room")
+    stage(2, b"")
+    assert_eq(@ffi.mbt_lc_sframe_keyring_create_passphrase(suite, 0U), expected)
+    stage(1, b"room")
+    stage(2, b"short")
+    assert_eq(@ffi.mbt_lc_sframe_keyring_create_raw_secret(suite, 0U), expected)
+    stage(1, b"")
+    stage(2, b"\x01\x04room")
+    stage(3, b"video")
+    assert_eq(@ffi.mbt_lc_secure_objects_create(suite, 7UL), expected)
+  }
+  stage(1, b"room")
+  stage(2, Bytes::make(32, 0x41))
+  let h = @ffi.mbt_lc_sframe_keyring_create_raw_secret(4, 0U)
+  assert_true(h > 0)
+  defer ignore(@ffi.mbt_lc_sframe_keyring_free(h))
+  assert_eq(@ffi.mbt_lc_sframe_keyring_rotate_ratchet(h, 0U, 100UL, 0UL), -4)
+  assert_eq(@ffi.mbt_lc_sframe_keyring_rotate_ratchet(h, 1U, 100UL, 0UL), 1)
+  stage(1, b"alice")
+  stage(2, b"audio")
+  stage(3, b"")
+  assert_eq(@ffi.mbt_lc_sframe_keyring_open(h, 1UL, 0UL, 1, 100UL), -4)
+}
+
+///|
 test "SFrame ABI round trips, advances the epoch and releases every handle" {
   for use_raw in [false, true] {
     let rings = []

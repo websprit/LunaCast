@@ -141,6 +141,8 @@ pub struct MeshQuicClient {
   priv local_node : UInt16
   priv remote_addr : @socket.Addr
   quic_cli : @conn.Client
+  /// Drive receive and timer processing through this shared idle clock.
+  activity : @driver.ClientActivity
   priv moqt : @session.MoqtSession
   priv pull_table : MeshPullTable
   /// Maps `(request_stream_id, origin_node, FullTrackName)` while awaiting `SUBSCRIBE_OK`.
@@ -216,6 +218,7 @@ pub fn MeshQuicClient::connect(
     local_node,
     remote_addr,
     quic_cli,
+    activity: @driver.ClientActivity::new(quic_cli),
     moqt,
     pull_table: MeshPullTable::new(),
     pending_subs: [],
@@ -424,7 +427,7 @@ pub fn MeshQuicClient::step(
       self.last_keepalive_ms == 0UL ||
       now_ms >= self.last_keepalive_ms + 10_000UL
     ) {
-    if @driver.maybe_queue_client_keepalive(self.quic_cli, now_us) {
+    if self.activity.maybe_queue_keepalive(now_us) {
       self.last_keepalive_ms = now_ms
     }
   }

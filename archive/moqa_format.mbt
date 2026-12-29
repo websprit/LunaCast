@@ -140,7 +140,7 @@ pub fn decode_moqa_bytes(
     let rec_end = off + body_len
     let tk_len = get_u16_be(raw, off)
     off += 2
-    if off + tk_len + 40 > rec_end {
+    if tk_len > rec_end - off - 40 {
       raise ArchiveError("MOQA track_key overflows record")
     }
     let track_key = @utf8.decode(raw[off:off + tk_len]) catch {
@@ -154,14 +154,16 @@ pub fn decode_moqa_bytes(
     off += 32
     let props_len = get_u32_be(raw, off)
     off += 4
-    if props_len < 0 || off + props_len + 4 > rec_end {
+    // Compare lengths with the remaining bytes before adding to a cursor.
+    // A positive Int32 length from disk can still overflow off + length.
+    if props_len < 0 || props_len > rec_end - off - 4 {
       raise ArchiveError("MOQA properties length overflows record")
     }
     let properties = raw[off:off + props_len].to_owned()
     off += props_len
     let pay_len = get_u32_be(raw, off)
     off += 4
-    if pay_len < 0 || off + pay_len != rec_end {
+    if pay_len < 0 || pay_len != rec_end - off {
       raise ArchiveError("MOQA payload length mismatches record boundary")
     }
     let payload = raw[off:off + pay_len].to_owned()

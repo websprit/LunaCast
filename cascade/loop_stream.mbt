@@ -342,23 +342,35 @@ pub fn LoopPullTable::acquire(
   track : @wire.FullTrackName,
   owner_worker : Byte,
 ) -> (UInt32, Bool)? {
+  let mut candidate = self.next_slot.max(1U)
+  let mut occupied = false
   for i = 0; i < self.entries.length(); i = i + 1 {
     let (tr, ow, slot, refs) = self.entries[i]
     if ow == owner_worker && tr == track {
       self.entries[i] = (tr, ow, slot, refs + 1)
       return Some((slot, false))
     }
+    if slot == candidate {
+      occupied = true
+    }
   }
   if self.entries.length() >= self.max_entries {
     return None
   }
-  let mut slot = self.next_slot
-  if slot == 0U {
-    slot = 1U
+  // A long-lived pull can outlast a complete UInt32 allocation cycle.
+  // Only allocate a lookup set when the counter reaches a live slot.
+  if occupied {
+    let used : Set[UInt32] = Set([])
+    for (_, _, slot, _) in self.entries {
+      used.insert(slot)
+    }
+    while used.contains(candidate) {
+      candidate = (candidate + 1U).max(1U)
+    }
   }
-  self.next_slot = slot + 1U
-  self.entries.push((track, owner_worker, slot, 1))
-  Some((slot, true))
+  self.next_slot = candidate + 1U
+  self.entries.push((track, owner_worker, candidate, 1))
+  Some((candidate, true))
 }
 
 ///|
