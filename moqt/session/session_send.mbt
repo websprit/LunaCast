@@ -41,7 +41,8 @@ pub fn MoqtSession::send_request(
     match msg {
       Subscribe(track~, params~, ..) => {
         lane.track = Some(track)
-        if fill_order(params) is Some(desc) {
+        lane.fill_descending = group_order_descending(params)
+        if lane.fill_order(params) is Some(desc) {
           lane.fetch_ids.push(rid)
           self.fetch_targets[rid] = desc
         }
@@ -100,7 +101,7 @@ pub fn MoqtSession::send_request_update(
     }
     let rid = self.next_request_id
     let bytes = self.encode(RequestUpdate(request_id=rid, params~))
-    if fill_order(params) is Some(desc) {
+    if lane.fill_order(params) is Some(desc) {
       lane.fetch_ids.push(rid)
       self.fetch_targets[rid] = desc
     }

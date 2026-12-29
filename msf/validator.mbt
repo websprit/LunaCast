@@ -159,15 +159,11 @@ fn track_validation_errors(
     _ => ()
   }
   if fields.get("template") is Some(tpl_json) {
-    let tpl_res : Result[MediaTimeline, MsfError] = Ok(
-      decode_media_timeline(tpl_json.stringify()),
-    ) catch {
-      e => Err(e)
-    }
-    if !(tpl_res is Ok(Template(_))) {
-      errors.push(
-        "track `\{name}` has invalid 6-tuple media timeline `template`",
-      )
+    ignore(parse_media_template(tpl_json)) catch {
+      MsfError(_) =>
+        errors.push(
+          "track `\{name}` has invalid 6-tuple media timeline `template`",
+        )
     }
   }
   for key in ["width", "height", "samplerate"] {

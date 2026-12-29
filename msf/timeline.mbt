@@ -299,6 +299,43 @@ pub fn encode_media_timeline_bytes(
 }
 
 ///|
+/// MSF draft-02 §5.2.16 and §7.4 use the same JSON array in both a catalog
+/// track and a standalone media timeline.
+fn parse_media_template(value : Json) -> MediaTimelineTemplate raise MsfError {
+  guard value is Array(items) && items.length() == 6 else {
+    raise MsfError("mediatimeline template must contain exactly 6 elements")
+  }
+  let start_media_time_ms = json_to_nonneg_i64(items[0], "startMediaTime")
+  let delta_media_time_ms = json_to_nonneg_i64(items[1], "deltaMediaTime")
+  if delta_media_time_ms <= 0L {
+    raise MsfError("mediatimeline template deltaMediaTime must be > 0")
+  }
+  let (start_group_id, start_object_id) = json_to_location_pair(
+    items[2],
+    "startLocation",
+  )
+  let (delta_group_id, delta_object_id) = json_to_location_pair(
+    items[3],
+    "deltaLocation",
+  )
+  if delta_group_id == 0UL && delta_object_id == 0UL {
+    raise MsfError("mediatimeline template deltaLocation must be non-zero")
+  }
+  let start_wallclock_ms = json_to_nonneg_i64(items[4], "startWallclock")
+  let delta_wallclock_ms = json_to_nonneg_i64(items[5], "deltaWallclock")
+  {
+    start_media_time_ms,
+    delta_media_time_ms,
+    start_group_id,
+    start_object_id,
+    delta_group_id,
+    delta_object_id,
+    start_wallclock_ms,
+    delta_wallclock_ms,
+  }
+}
+
+///|
 /// Decode and validate an MSF Media Timeline document (auto-detects Explicit vs 6-tuple Template;
 /// rejects mixed formats, negative deltas, or unsorted media timestamps).
 pub fn decode_media_timeline(
@@ -316,37 +353,7 @@ pub fn decode_media_timeline(
   }
   // Template starts with a JSON Number (`startMediaTime`), Explicit starts with a JSON Array record.
   if items[0] is Number(_, ..) {
-    if items.length() != 6 {
-      raise MsfError("mediatimeline template must contain exactly 6 elements")
-    }
-    let start_media_time_ms = json_to_nonneg_i64(items[0], "startMediaTime")
-    let delta_media_time_ms = json_to_nonneg_i64(items[1], "deltaMediaTime")
-    if delta_media_time_ms <= 0L {
-      raise MsfError("mediatimeline template deltaMediaTime must be > 0")
-    }
-    let (start_group_id, start_object_id) = json_to_location_pair(
-      items[2],
-      "startLocation",
-    )
-    let (delta_group_id, delta_object_id) = json_to_location_pair(
-      items[3],
-      "deltaLocation",
-    )
-    if delta_group_id == 0UL && delta_object_id == 0UL {
-      raise MsfError("mediatimeline template deltaLocation must be non-zero")
-    }
-    let start_wallclock_ms = json_to_nonneg_i64(items[4], "startWallclock")
-    let delta_wallclock_ms = json_to_nonneg_i64(items[5], "deltaWallclock")
-    return Template({
-      start_media_time_ms,
-      delta_media_time_ms,
-      start_group_id,
-      start_object_id,
-      delta_group_id,
-      delta_object_id,
-      start_wallclock_ms,
-      delta_wallclock_ms,
-    })
+    return Template(parse_media_template(root))
   }
   if items.length() > max_records {
     raise MsfError("mediatimeline record count exceeds limit")

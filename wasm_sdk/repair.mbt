@@ -57,7 +57,7 @@ pub fn LunaClient::request_repair(
   }
   let sid = self.alloc_bidi()
   let request_id = self.moqt.next_request_id()
-  let params = self.build_auth_params(sid)
+  let (params, registration) = self.build_auth_params()
   params.push({
     ptype: @wire.param_location_filter,
     value: @wire.LocFilter({
@@ -81,12 +81,8 @@ pub fn LunaClient::request_repair(
     fin=true,
   )
   self.drain_moqt_actions()
-  guard sent else {
-    if self.auth_state is RegisterInFlight(stream_id=rsid, ..) && rsid == sid {
-      self.auth_state = Unregistered
-    }
-    return None
-  }
+  guard sent else { return None }
+  self.commit_sent_auth(sid, registration)
   self.repair_rx[sid] = {
     target: { owner, request_id, track, group_id, object_id, },
     data: Buffer(capacity=0),

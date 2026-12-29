@@ -286,23 +286,22 @@ fn LunaClient::drain_moqt_actions(self : LunaClient) -> Unit {
 }
 
 ///|
-/// Build compliant `draft-23` §8.8 `AUTHORIZATION_TOKEN` parameters for `stream_id`:
+/// Prepare draft-23 §8.8 authorization parameters without changing alias
+/// state. The optional ID is committed only when the request is queued.
 /// - Never emits `USE_ALIAS` before `SETUP` completes or before the `REGISTER` response is confirmed
 ///   on its originating bidirectional stream (preventing cross-stream `UNKNOWN_AUTH_TOKEN_ALIAS`).
 /// - Respects `peer_max_auth_token_cache_size`, falling back to `USE_VALUE` when peer cache is 0/small.
 /// - Emits `DELETE(old_alias)` ahead of re-registration after `rotate_auth_jwt`.
 fn LunaClient::build_auth_params(
   self : LunaClient,
-  stream_id : UInt64,
-) -> Array[@wire.MessageParam] {
+) -> (Array[@wire.MessageParam], UInt64?) {
   if self.auth_jwt.is_empty() {
-    return []
+    return ([], None)
   }
   let out : Array[@wire.MessageParam] = []
   let established = self.moqt.state() == @session.Established
   if established {
-    while !self.pending_delete_aliases.is_empty() {
-      let old_aid = self.pending_delete_aliases.remove(0)
+    for old_aid in self.pending_delete_aliases {
       let del_raw = @wire.encode_auth_token(Delete(alias_id=old_aid))
       out.push({
         ptype: @wire.param_authorization_token,
@@ -313,13 +312,13 @@ fn LunaClient::build_auth_params(
   let entry_cost = @wire.auth_token_cache_entry_size(self.auth_jwt.length())
   let can_cache = established &&
     entry_cost <= self.moqt.peer_max_auth_token_cache_size()
+  let mut registration = None
   let tok_raw = match self.auth_state {
     Confirmed(alias_id~) if established =>
       @wire.encode_auth_token(UseAlias(alias_id~))
     Unregistered if can_cache => {
       let aid = self.next_auth_alias_id
-      self.next_auth_alias_id += 1UL
-      self.auth_state = RegisterInFlight(stream_id~, alias_id=aid)
+      registration = Some(aid)
       @wire.encode_auth_token(
         Register(
           alias_id=aid,
@@ -340,7 +339,22 @@ fn LunaClient::build_auth_params(
     ptype: @wire.param_authorization_token,
     value: @wire.LenBytes(tok_raw),
   })
-  out
+  (out, registration)
+}
+
+///|
+fn LunaClient::commit_sent_auth(
+  self : LunaClient,
+  stream_id : UInt64,
+  registration : UInt64?,
+) -> Unit {
+  if !self.auth_jwt.is_empty() && self.moqt.state() == @session.Established {
+    self.pending_delete_aliases.clear()
+  }
+  if registration is Some(alias_id) {
+    self.next_auth_alias_id += 1UL
+    self.auth_state = RegisterInFlight(stream_id~, alias_id~)
+  }
 }
 
 ///|
@@ -387,7 +401,7 @@ pub fn LunaClient::publish_track(
 ) -> UInt64? {
   let sid = self.alloc_bidi()
   let rid = self.moqt.next_request_id()
-  let params = self.build_auth_params(sid)
+  let (params, registration) = self.build_auth_params()
   let eff_props = track_properties.copy()
   let mut has_dyn_groups = false
   for kv in eff_props {
@@ -409,13 +423,9 @@ pub fn LunaClient::publish_track(
       track_properties=eff_props,
     ),
   )
-  if !ok {
-    if self.auth_state is RegisterInFlight(stream_id=rsid, ..) && rsid == sid {
-      self.auth_state = Unregistered
-    }
-  }
   self.drain_moqt_actions()
   if ok {
+    self.commit_sent_auth(sid, registration)
     self.uses_explicit_publish = true
     self.pub_lanes[sid] = (track_alias, 0UL)
     self.published_tracks[sid] = track
@@ -437,7 +447,7 @@ pub fn LunaClient::subscribe_track(
 ) -> UInt64? {
   let sid = self.alloc_bidi()
   let rid = self.moqt.next_request_id()
-  let params = self.build_auth_params(sid)
+  let (params, registration) = self.build_auth_params()
   if paused {
     params.push({ ptype: @wire.param_paused, value: @wire.U8(b'\x01'), })
   }
@@ -457,13 +467,9 @@ pub fn LunaClient::subscribe_track(
     sid,
     @wire.ControlMsg::Subscribe(request_id=rid, track~, params~),
   )
-  if !ok {
-    if self.auth_state is RegisterInFlight(stream_id=rsid, ..) && rsid == sid {
-      self.auth_state = Unregistered
-    }
-  }
   self.drain_moqt_actions()
   if ok {
+    self.commit_sent_auth(sid, registration)
     self.pending_sub_sids.push(sid)
     Some(sid)
   } else {
@@ -550,7 +556,7 @@ pub fn LunaClient::update_subscription_pause(
   request_keyframe~ : Bool = false,
   requested_group~ : UInt64 = 0UL,
 ) -> Bool {
-  let params = self.build_auth_params(stream_id)
+  let (params, registration) = self.build_auth_params()
   params.push({
     ptype: @wire.param_paused,
     value: @wire.U8(if paused { b'\x01' } else { b'\x00' }),
@@ -562,6 +568,9 @@ pub fn LunaClient::update_subscription_pause(
     })
   }
   let ok = self.moqt.send_request_update(stream_id, params) is Some(_)
+  if ok {
+    self.commit_sent_auth(stream_id, registration)
+  }
   self.drain_moqt_actions()
   ok
 }

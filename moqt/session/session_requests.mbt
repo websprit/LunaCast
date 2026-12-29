@@ -19,6 +19,7 @@ fn new_lane(sid : UInt64, is_local : Bool, max_body : Int32) -> ReqLane {
     rx_alias: None,
     tx_alias: None,
     fetch_ids: [],
+    fill_descending: false,
     last_auth_tokens: [],
     buffered: 0,
   }
@@ -308,7 +309,8 @@ fn MoqtSession::on_first_request(
       self.register_rx_alias(track_alias, track)
       lane.rx_alias = Some(track_alias)
       lane.track = Some(track)
-      if fill_order(params) is Some(desc) {
+      lane.fill_descending = group_order_descending(params)
+      if lane.fill_order(params) is Some(desc) {
         self.fetch_targets[rid] = desc
         lane.fetch_ids.push(rid)
       }

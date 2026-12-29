@@ -228,7 +228,6 @@ pub fn RelayEngine::subscribe_tracks(
     prefix,
     params,
     track_filter: parsed_st.range_filter,
-    spawned_req_ids: [],
   }
   self.sub_tracks.push(entry)
 
@@ -258,9 +257,15 @@ pub fn RelayEngine::subscribe_tracks(
       raw_tprops,
     )
     let sub_req_id = p.alloc_local_sub_req_id()
-    if self.subscribe(peer, sub_req_id, tr, params=tr_fwd_params, now_ms~)
+    if self.subscribe_impl(
+        peer,
+        sub_req_id,
+        tr,
+        params=tr_fwd_params,
+        now_ms~,
+        tracks_parent=Some(request_id),
+      )
       is Ok(track_id=tid, tx_alias~, largest~, late_join_objects~, ..) {
-      entry.spawned_req_ids.push(sub_req_id)
       total_replayed += late_join_objects
       let tprops = if include_props { self.track_properties(tid) } else { [] }
       on_downstream(
@@ -298,8 +303,13 @@ pub fn RelayEngine::unsubscribe_tracks(
     if e.peer_id == peer && e.req_id == request_id {
       ignore(self.sub_tracks.remove(i))
       ignore(self.unsubscribe_namespace(peer, request_id, e.prefix))
-      for j = 0; j < e.spawned_req_ids.length(); j = j + 1 {
-        ignore(self.unsubscribe(peer, e.spawned_req_ids[j], on_upstream~))
+      if self.peers.get(peer.key) is Some(state) {
+        let children = state.subs.filter(sub => {
+          sub.tracks_parent == Some(request_id)
+        })
+        for child in children {
+          ignore(self.unsubscribe(peer, child.req_id, on_upstream~))
+        }
       }
       return true
     }
@@ -420,12 +430,7 @@ pub fn RelayEngine::register_publisher(
       let binding = hub.subs[i]
       if self.peers.get(binding.peer_id.key) is Some(sp) {
         if was_bound {
-          if binding.staged_head < binding.staged_replays.length() &&
-            sp.staged_replay_subs > 0 {
-            sp.staged_replay_subs -= 1
-          }
-          binding.staged_replays.clear()
-          binding.staged_head = 0
+          binding.clear_replays(sp)
           sp.pacer.discard_subscription_media({
             req_id: binding.req_id,
             track: tid,
@@ -457,15 +462,15 @@ pub fn RelayEngine::register_publisher(
           hub.track_properties,
         )
         let sub_req_id = sp.alloc_local_sub_req_id()
-        if self.subscribe(
+        if self.subscribe_impl(
             st.peer_id,
             sub_req_id,
             track,
             params=fwd_params,
             now_ms~,
+            tracks_parent=Some(st.req_id),
           )
           is Ok(tx_alias~, largest~, ..) {
-          st.spawned_req_ids.push(sub_req_id)
           let tprops = if include_props {
             hub.track_properties.copy()
           } else {
@@ -534,9 +539,7 @@ fn RelayEngine::terminate_track_publication(
     let sub_key : SubKey = { req_id: b.req_id, track: tid, }
     let mut stream_count = 0UL
     if self.peers.get(b.peer_id.key) is Some(sp) {
-      if b.staged_head < b.staged_replays.length() && sp.staged_replay_subs > 0 {
-        sp.staged_replay_subs -= 1
-      }
+      b.clear_replays(sp)
       stream_count = sp.pacer.clear_subscription(sub_key)
       for i = 0; i < sp.subs.length(); i = i + 1 {
         if sp.subs[i].req_id == b.req_id && sp.subs[i].track_id == tid {

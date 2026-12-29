@@ -329,7 +329,7 @@ fn LunaClient::handle_complete_object(
           return
         }
         self.current_catalog = Some(cat)
-        self.rebuild_audio_track_cache(cat, track.track_ns)
+        self.rebuild_catalog_track_cache(cat, track.track_ns)
         self.last_catalog_loc = Some((group_id, object_id))
         self.pending_events.push(CatalogUpdated(cat.tracks()))
       }
@@ -346,7 +346,7 @@ fn LunaClient::handle_complete_object(
             })
             is Some(next_cat) {
             self.current_catalog = Some(next_cat)
-            self.rebuild_audio_track_cache(next_cat, track.track_ns)
+            self.rebuild_catalog_track_cache(next_cat, track.track_ns)
             self.last_catalog_loc = Some((group_id, object_id))
             self.pending_events.push(CatalogUpdated(next_cat.tracks()))
           }

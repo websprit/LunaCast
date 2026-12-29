@@ -167,6 +167,9 @@ priv struct SubBinding {
   tx_alias : UInt64
   mut sub_priority : Byte
   group_order : GroupOrder
+  /// The explicit order inherited by FILL. The live scheduling default
+  /// can differ from the ascending default used for FETCH decoding.
+  fill_descending : Bool
   mut raw_filter : @wire.LocationFilter
   mut range : ResolvedRange
   mut range_filter : CompiledFilterSet?
@@ -185,7 +188,6 @@ priv struct SubTracksEntry {
   prefix : @wire.TrackNamespace
   params : Array[@wire.MessageParam]
   track_filter : CompiledFilterSet?
-  spawned_req_ids : Array[UInt64]
 }
 
 ///|

@@ -2,12 +2,15 @@
 let fast_rx_alias_slots : Int32 = 256
 
 ///|
-let max_active_rx_subgroups_per_peer : Int32 = 64
+/// QMUX permits 256 simultaneous receive streams. Grow on demand so the
+/// last stream cannot evict the first stream's unfinished object.
+let max_active_rx_subgroups_per_peer : Int32 = 256
 
 ///|
 priv struct PeerSubRef {
   req_id : UInt64
   track_id : TrackId
+  tracks_parent : UInt64?
 }
 
 ///|

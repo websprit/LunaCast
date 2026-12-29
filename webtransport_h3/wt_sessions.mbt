@@ -235,11 +235,37 @@ pub fn H3WebTransportServer::reject_session(
     return false
   }
   guard self.pending_connects.get(session_id) is Some(pc) else { return false }
-  self.pending_connects.remove(session_id)
-  self.mark_session_terminated(session_id)
-  self.reject_http_stream(session_id, status, pc.fin)
-  self.teardown_session_children(session_id)
+  self.reject_connect(session_id, status, pc.fin)
   true
+}
+
+///|
+fn H3WebTransportServer::remove_pending_connect(
+  self : H3WebTransportServer,
+  session_id : UInt64,
+) -> Unit {
+  self.pending_connects.remove(session_id)
+  if !self.control_got_settings {
+    for i, sid in self.awaiting_settings_order {
+      if sid == session_id {
+        ignore(self.awaiting_settings_order.remove(i))
+        break
+      }
+    }
+  }
+}
+
+///|
+fn H3WebTransportServer::reject_connect(
+  self : H3WebTransportServer,
+  session_id : UInt64,
+  status : String,
+  fin : Bool,
+) -> Unit {
+  self.remove_pending_connect(session_id)
+  self.mark_session_terminated(session_id)
+  self.reject_http_stream(session_id, status, fin)
+  self.teardown_session_children(session_id)
 }
 
 ///|

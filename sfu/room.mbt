@@ -860,10 +860,22 @@ pub fn RoomManager::has_participant(
   room_id : String,
   uid : String,
 ) -> Bool {
-  match self.rooms.get(room_id) {
-    Some(rm) => rm.participants.contains(uid)
-    None => false
+  self.participant_generation(room_id, uid) is Some(_)
+}
+
+///|
+/// Highest token generation observed for the current membership. Delayed
+/// directory updates must respect the same generation floor as live sessions.
+pub fn RoomManager::participant_generation(
+  self : RoomManager,
+  room_id : String,
+  uid : String,
+) -> Int64? {
+  guard self.rooms.get(room_id) is Some(room) &&
+    room.participants.get(uid) is Some(participant) else {
+    return None
   }
+  Some(participant.token_generation)
 }
 
 ///|

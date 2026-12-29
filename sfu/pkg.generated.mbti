@@ -138,6 +138,7 @@ pub fn RoomManager::kick_participant(Self, String, String, UInt64) -> Result[Kic
 pub fn RoomManager::list_rooms_json(Self) -> @json.Json
 pub fn RoomManager::new(initial_seq_floor? : UInt64) -> Self
 pub fn RoomManager::participant_count(Self, String) -> Int32
+pub fn RoomManager::participant_generation(Self, String, String) -> Int64?
 pub fn RoomManager::remove_participant(Self, String, String, UInt64) -> CatalogPublishUpdate?
 pub fn RoomManager::resolve_alt_group_layers(Self, String, String, String) -> (String, Array[SimulcastLayer])?
 pub fn RoomManager::resolve_participant_tracks(Self, String, String, String) -> Array[@wire.FullTrackName]

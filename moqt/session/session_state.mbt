@@ -147,6 +147,7 @@ priv struct ReqLane {
   mut rx_alias : UInt64?
   mut tx_alias : UInt64?
   fetch_ids : Array[UInt64]
+  mut fill_descending : Bool
   mut last_auth_tokens : Array[(UInt64, Bytes)]
   mut buffered : Int32
 }
@@ -566,9 +567,16 @@ fn group_order_descending(params : Array[@wire.MessageParam]) -> Bool {
 
 ///|
 /// Group order for the fill fetch stream requested by `FILL_PARAMETERS`, if present.
-fn fill_order(params : Array[@wire.MessageParam]) -> Bool? {
+fn ReqLane::fill_order(
+  self : ReqLane,
+  params : Array[@wire.MessageParam],
+) -> Bool? {
   match @wire.find_param(params, @wire.param_fill_parameters) {
-    Some(Nested(inner)) => Some(group_order_descending(inner))
+    Some(Nested(inner)) =>
+      match @wire.find_param(inner, @wire.param_group_order) {
+        Some(U8(order)) => Some(order == b'\x02')
+        _ => Some(self.fill_descending)
+      }
     _ => None
   }
 }

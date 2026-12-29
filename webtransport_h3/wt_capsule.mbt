@@ -378,6 +378,12 @@ fn H3WebTransportServer::parse_http_request_head(
           draft02,
           headers: regular,
         }
+        // Charge coalesced DATA against the same pending budget as later
+        // fragments, before copying anything from the receive buffer.
+        if n - off > max_capsule_bytes {
+          self.reject_connect(sid, "413", fin)
+          return
+        }
         let rest = if off < n { view[off:].to_owned() } else { b"" }
         self.pending_connects[sid] = {
           req,
@@ -436,11 +442,8 @@ fn H3WebTransportServer::feed_connect_capsule_stream(
     return
   }
   let mut cursor = data
-  while cursor.length() > 0 || st.hdr_buf.length() > 0 {
+  while cursor.length() > 0 {
     if st.data_remaining > 0UL {
-      if cursor.length() == 0 {
-        break
-      }
       let avail = cursor.length().to_uint64()
       let take = if avail < st.data_remaining {
         avail.to_int()
@@ -461,9 +464,6 @@ fn H3WebTransportServer::feed_connect_capsule_stream(
       continue
     }
     if st.skip_remaining > 0UL {
-      if cursor.length() == 0 {
-        break
-      }
       let avail = cursor.length().to_uint64()
       let take = if avail < st.skip_remaining {
         avail.to_int()
@@ -475,71 +475,38 @@ fn H3WebTransportServer::feed_connect_capsule_stream(
       continue
     }
 
-    if st.hdr_buf.length() == 0 {
-      if cursor.length() == 0 {
-        break
-      }
-      match decode_varint_pair(cursor) {
-        Some((ftype, flen, hlen)) => {
-          cursor = cursor[hlen:]
-          if is_forbidden_on_request_stream(ftype) ||
-            ftype == bidi_frame_webtransport_stream {
-            self.fail_conn(
-              h3_frame_unexpected,
-              "forbidden frame 0x\{u64_to_hex(ftype)} on WebTransport CONNECT stream",
-            )
-            return
-          }
-          if ftype == h3_frame_data {
-            st.data_remaining = flen
-          } else {
-            st.skip_remaining = flen
-          }
-        }
-        None => {
-          if cursor.length() > max_varint_pair_bytes {
-            self.fail_conn(
-              h3_frame_error, "malformed CONNECT stream frame header",
-            )
-            return
-          }
-          st.hdr_buf = cursor.to_owned()
-          cursor = b""[:]
-          break
-        }
-      }
+    // A type and length occupy at most two eight-byte QUIC varints.
+    // Complete a split header with just this prefix. The rest can contain
+    // arbitrarily large skipped frames and stays in the caller's buffer.
+    let buffered = st.hdr_buf.length()
+    let header = if buffered == 0 {
+      cursor
     } else {
-      let combined = concat_bytes(st.hdr_buf, cursor)
-      match decode_varint_pair(combined[:]) {
-        Some((ftype, flen, hlen)) => {
-          st.hdr_buf = b""
-          cursor = combined[hlen:]
-          if is_forbidden_on_request_stream(ftype) ||
-            ftype == bidi_frame_webtransport_stream {
-            self.fail_conn(
-              h3_frame_unexpected,
-              "forbidden frame 0x\{u64_to_hex(ftype)} on WebTransport CONNECT stream",
-            )
-            return
-          }
-          if ftype == h3_frame_data {
-            st.data_remaining = flen
-          } else {
-            st.skip_remaining = flen
-          }
-        }
-        None => {
-          if combined.length() > max_varint_pair_bytes {
-            self.fail_conn(
-              h3_frame_error, "malformed CONNECT stream frame header",
-            )
-            return
-          }
-          st.hdr_buf = combined
-          cursor = b""[:]
-          break
-        }
+      let take = Int32::min(max_varint_pair_bytes - buffered, cursor.length())
+      concat_bytes(st.hdr_buf, cursor[:take])[:]
+    }
+    guard decode_varint_pair(header) is Some((ftype, flen, hlen)) else {
+      if header.length() >= max_varint_pair_bytes {
+        self.fail_conn(h3_frame_error, "malformed CONNECT stream frame header")
+        return
       }
+      st.hdr_buf = header.to_owned()
+      break
+    }
+    st.hdr_buf = b""
+    cursor = cursor[hlen - buffered:]
+    if is_forbidden_on_request_stream(ftype) ||
+      ftype == bidi_frame_webtransport_stream {
+      self.fail_conn(
+        h3_frame_unexpected,
+        "forbidden frame 0x\{u64_to_hex(ftype)} on WebTransport CONNECT stream",
+      )
+      return
+    }
+    if ftype == h3_frame_data {
+      st.data_remaining = flen
+    } else {
+      st.skip_remaining = flen
     }
   }
 

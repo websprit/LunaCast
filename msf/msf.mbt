@@ -182,10 +182,13 @@ fn check_field_types(m : Map[String, Json]) -> Unit raise MsfError {
   for
     key in [
       "name", "packaging", "packagingMetadata", "eventType", "role", "label", "initRef",
-      "template", "codec", "mimeType", "channelConfig", "lang", "parentName", "connectionURI",
+      "codec", "mimeType", "channelConfig", "lang", "parentName", "connectionURI",
       "encryptionScheme", "cipherSuite", "keyId", "trackBaseKey",
     ] {
     ignore(opt_string(m, key))
+  }
+  if m.get("template") is Some(value) {
+    ignore(parse_media_template(value))
   }
   for key in ["framerate", "trackDuration", "accessibleWindowTime"] {
     ignore(opt_number(m, key))

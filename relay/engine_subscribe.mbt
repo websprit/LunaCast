@@ -53,6 +53,40 @@ fn maybe_forward_new_group_request(
 }
 
 ///|
+/// Each nonempty replay list contributes exactly one entry to its peer's
+/// pending count, including while the final piece is being handed off.
+fn SubBinding::clear_replays(self : SubBinding, peer : PeerState) -> Unit {
+  if !self.staged_replays.is_empty() {
+    self.staged_replays.clear()
+    self.staged_head = 0
+    peer.staged_replay_subs -= 1
+  }
+}
+
+///|
+/// Advance sent and skipped objects through the same stream termination path.
+/// A gap at the end of a completed subgroup needs a reset after its prefix drains.
+fn SubBinding::advance_replay(
+  self : SubBinding,
+  peer : PeerState,
+  key : SubKey,
+  cache : TrackCache,
+  now_ms : UInt64,
+) -> Unit {
+  let done = self.staged_replays[self.staged_head]
+  self.staged_head += 1
+  let more = self.staged_head < self.staged_replays.length() &&
+    self.staged_replays[self.staged_head].group_id == done.group_id &&
+    self.staged_replays[self.staged_head].subgroup_id == done.subgroup_id
+  if !more && cache.is_group_complete(done.group_id) {
+    peer.pacer.finish_subgroup(key, done.group_id, done.subgroup_id, now_ms)
+  }
+  if self.staged_head == self.staged_replays.length() {
+    self.clear_replays(peer)
+  }
+}
+
+///|
 /// Push staged late-join slices for `binding` while keeping `PeerPacer` below half pending cap
 /// so even `200 KiB..1 MiB` cached keyframes replay with 0 drops inside the 128 KiB peer ceiling.
 fn pump_staged_replays(
@@ -80,25 +114,28 @@ fn pump_staged_replays(
       break
     }
     let sr = binding.staged_replays[binding.staged_head]
-    if sr.next_offset == 0 && cache.is_object_expired(sr.arrival_ms, now_ms) {
-      binding.staged_head += 1
-      if binding.staged_head == binding.staged_replays.length() {
-        binding.staged_replays.clear()
-        binding.staged_head = 0
-        if sub_peer.staged_replay_subs > 0 {
-          sub_peer.staged_replay_subs -= 1
-        }
-      }
+    let off = sr.next_offset
+    let total = sr.payload.length()
+    // Account for properties only on the first slice. A full queue can drain,
+    // but a header that exceeds the entire peer budget can never be admitted.
+    let props = if off == 0 { sr.raw_props.length() } else { 0 }
+    let budget = sub_peer.pacer.max_pending_bytes - chunk_overhead_bytes
+    if off == 0 &&
+      (
+        cache.is_object_expired(sr.arrival_ms, now_ms) ||
+        props > budget ||
+        (props == budget && total > 0)
+      ) {
+      sub_peer.pacer.notify_subgroup_gap(sub_key, sr.group_id, sr.subgroup_id)
+      binding.advance_replay(sub_peer, sub_key, cache, now_ms)
       continue
     }
-    let total = sr.payload.length()
-    let rem = total - sr.next_offset
-    let take = if rem <= late_join_slice_bytes {
-      rem
-    } else {
-      late_join_slice_bytes
+    let capacity = budget - props
+    let take = (total - off).min(late_join_slice_bytes).min(capacity)
+    if sub_peer.pacer.queued_bytes() > capacity - take ||
+      sub_peer.pacer.queued_objects() >= sub_peer.pacer.max_queued_chunks {
+      break
     }
-    let off = sr.next_offset
     let piece = sr.payload[off:off + take]
     let fast_obj : FastObjectRef = {
       track_id: tid,
@@ -131,25 +168,7 @@ fn pump_staged_replays(
     }
     sr.next_offset += take
     if sr.next_offset >= total {
-      let finished_gid = sr.group_id
-      let finished_sgid = sr.subgroup_id
-      binding.staged_head += 1
-      let more_in_same_sg = binding.staged_head <
-        binding.staged_replays.length() &&
-        binding.staged_replays[binding.staged_head].group_id == finished_gid &&
-        binding.staged_replays[binding.staged_head].subgroup_id == finished_sgid
-      if !more_in_same_sg && cache.is_group_complete(finished_gid) {
-        sub_peer.pacer.finish_subgroup(
-          sub_key, finished_gid, finished_sgid, now_ms,
-        )
-      }
-      if binding.staged_head >= binding.staged_replays.length() {
-        binding.staged_replays.clear()
-        binding.staged_head = 0
-        if sub_peer.staged_replay_subs > 0 {
-          sub_peer.staged_replay_subs -= 1
-        }
-      }
+      binding.advance_replay(sub_peer, sub_key, cache, now_ms)
     }
   }
   pushed_objects
@@ -169,6 +188,34 @@ pub fn RelayEngine::subscribe(
   kind_hint~ : TrackKind = default_track_kind(track),
   require_bound~ : Bool = false,
   on_upstream~ : (UpstreamAction) -> Unit = fn(_) { () },
+) -> SubscribeResult {
+  self.subscribe_impl(
+    peer,
+    req_id,
+    track,
+    params~,
+    now_ms~,
+    kind_hint~,
+    require_bound~,
+    on_upstream~,
+    tracks_parent=None,
+  )
+}
+
+///|
+/// Ownership belongs to the live subscription so removing a skipped or
+/// ended child cannot leave an ever-growing list on a long-lived watch.
+fn RelayEngine::subscribe_impl(
+  self : RelayEngine,
+  peer : PeerId,
+  req_id : UInt64,
+  track : @wire.FullTrackName,
+  params~ : Array[@wire.MessageParam],
+  now_ms~ : UInt64,
+  kind_hint~ : TrackKind = default_track_kind(track),
+  require_bound~ : Bool = false,
+  on_upstream~ : (UpstreamAction) -> Unit = fn(_) { () },
+  tracks_parent~ : UInt64?,
 ) -> SubscribeResult {
   if is_forbidden_relay_namespace(track.track_ns) {
     return Rejected(
@@ -306,6 +353,8 @@ pub fn RelayEngine::subscribe(
     tx_alias,
     sub_priority: parsed.sub_priority,
     group_order: parsed.group_order,
+    fill_descending: @wire.find_param(params, @wire.param_group_order)
+    is Some(U8(b'\x02')),
     raw_filter: parsed.raw_filter,
     range: parsed.range,
     range_filter: parsed.range_filter,
@@ -316,7 +365,7 @@ pub fn RelayEngine::subscribe(
     staged_head: 0,
   }
   hub.subs.push(binding)
-  sub_peer.subs.push({ req_id, track_id: tid, })
+  sub_peer.subs.push({ req_id, track_id: tid, tracks_parent, })
 
   // PAUSED suppresses downstream objects, not upstream establishment.
   let upstream_deduped = self.sync_upstream_subscription(
@@ -368,7 +417,13 @@ pub fn RelayEngine::subscribe(
       if !cached.is_datagram &&
         (
           binding.staged_head < binding.staged_replays.length() ||
-          cached.payload.length() > late_join_slice_bytes * 2
+          cached.payload.length() > late_join_slice_bytes * 2 ||
+          checked_accounted_bytes(
+            cached.raw_props.length(),
+            cached.payload.length(),
+            chunk_overhead_bytes,
+          ) >
+          sub_peer.pacer.max_pending_bytes.to_int64()
         ) {
         if binding.staged_head >= binding.staged_replays.length() {
           sub_peer.staged_replay_subs += 1
@@ -656,12 +711,8 @@ pub fn RelayEngine::update_subscription(
       if !parsed.paused && parsed.new_group_request is Some(ngr) {
         maybe_forward_new_group_request(found_tid, hub, ngr, on_upstream)
       }
-      if parsed.filter_updated && b.staged_head < b.staged_replays.length() {
-        b.staged_replays.clear()
-        b.staged_head = 0
-        if sub_peer.staged_replay_subs > 0 {
-          sub_peer.staged_replay_subs -= 1
-        }
+      if parsed.filter_updated {
+        b.clear_replays(sub_peer)
       }
       return true
     }
@@ -694,11 +745,7 @@ pub fn RelayEngine::unsubscribe(
   if self.tracks.get(tid.key) is Some(hub) {
     for i = 0; i < hub.subs.length(); i = i + 1 {
       if hub.subs[i].peer_id == peer && hub.subs[i].req_id == req_id {
-        if hub.subs[i].staged_head < hub.subs[i].staged_replays.length() &&
-          sub_peer.staged_replay_subs > 0 {
-          sub_peer.staged_replay_subs -= 1
-        }
-        ignore(hub.subs.remove(i))
+        hub.subs.remove(i).clear_replays(sub_peer)
         break
       }
     }

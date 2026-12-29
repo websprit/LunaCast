@@ -162,7 +162,7 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
               self.catalog_track = Some(track)
               self.current_catalog = None
               self.last_catalog_loc = None
-              self.audio_track_keys.clear()
+              self.clear_catalog_track_cache()
             }
             self.pending_events.push(
               SubscribeAccepted(stream_id~, track_alias~),
@@ -182,12 +182,11 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
             self.published_tracks.remove(stream_id)
             self.pub_lanes.remove(stream_id)
             self.pub_awaiting_initial_ok.remove(stream_id)
-            let alias_opt = self.sub_sid_alias.get(stream_id)
-            self.sub_sid_alias.remove(stream_id)
-            self.closing_sub_alias.remove(stream_id)
-            if alias_opt is Some(alias_id) &&
-              self.moqt.rx_track_for_alias(alias_id) is None {
-              self.reclaim_sub_alias_streams(alias_id)
+            // A rejected update can precede PUBLISH_DONE and FIN. Keep
+            // the alias until RequestClosed releases the session's last
+            // reference, even if the messages span separate packets.
+            if self.sub_sid_alias.remove_and_get(stream_id) is Some(alias_id) {
+              self.closing_sub_alias[stream_id] = alias_id
             }
             self.pending_events.push(
               RequestRejected(stream_id~, code=error_code, reason~),
@@ -199,12 +198,9 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
         stream_id~,
         msg=@wire.ControlMsg::PublishDone(status_code~, reason~, ..),
       ) =>
-        if self.sub_sid_alias.get(stream_id) is Some(alias_id) {
+        if self.sub_sid_alias.remove_and_get(stream_id) is Some(alias_id) {
           self.release_repairs(stream_id)
-          self.sub_sid_alias.remove(stream_id)
-          if self.closing_sub_alias.length() >= 128 {
-            self.closing_sub_alias.clear()
-          }
+          // One entry per open request lane, bounded by max_request_streams.
           self.closing_sub_alias[stream_id] = alias_id
           self.pending_events.push(
             TrackEnded(stream_id~, status_code~, reason~),
@@ -230,8 +226,7 @@ fn LunaClient::drain_moqt_events(self : LunaClient) -> Unit {
         let was_pub = self.pub_lanes.contains(stream_id)
         self.pub_lanes.remove(stream_id)
         self.pub_awaiting_initial_ok.remove(stream_id)
-        if self.closing_sub_alias.get(stream_id) is Some(alias_id) {
-          self.closing_sub_alias.remove(stream_id)
+        if self.closing_sub_alias.remove_and_get(stream_id) is Some(alias_id) {
           if self.moqt.rx_track_for_alias(alias_id) is None {
             self.reclaim_sub_alias_streams(alias_id)
           }
@@ -610,13 +605,19 @@ fn format_full_track_key(track : @wire.FullTrackName) -> String {
 }
 
 ///|
-/// Rebuild the O(1) audio-track lookup cache whenever the room MSF Catalog changes.
-fn LunaClient::rebuild_audio_track_cache(
+fn LunaClient::clear_catalog_track_cache(self : LunaClient) -> Unit {
+  self.audio_track_keys.clear()
+  self.event_timeline_track_keys.clear()
+}
+
+///|
+/// Replace both indexes together when a track changes role or leaves the catalog.
+fn LunaClient::rebuild_catalog_track_cache(
   self : LunaClient,
   cat : @msf.MsfCatalog,
   catalog_ns : @wire.TrackNamespace,
 ) -> Unit {
-  self.audio_track_keys.clear()
+  self.clear_catalog_track_cache()
   for item in cat.tracks() {
     let role_audio = item.get_string("role") is Some("audio")
     let codec_audio = match item.get_string("codec") {

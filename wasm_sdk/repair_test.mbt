@@ -255,6 +255,34 @@ test "repair cancellation, reset and request rejection clear independent FETCH s
 }
 
 ///|
+test "publisher limits unanswered repairs and restores capacity after a response" {
+  let cli = repair_client(publisher=true)
+  for i in 0..<8 {
+    let n = i.to_uint64()
+    let sid = n * 4UL + 1UL
+    cli.on_bidi_data(sid, repair_request(n * 2UL + 1UL, n + 1UL)[:], true)
+    assert_true(
+      cli.take_events() is [RepairRequested(stream_id~, ..)] && stream_id == sid,
+    )
+  }
+  assert_true(cli.take_actions().is_empty())
+  cli.on_bidi_data(33UL, repair_request(17UL, 9UL)[:], true)
+  assert_true(cli.take_events().is_empty())
+  guard cli.take_actions() is [WriteStream(stream_id=33UL, data~, fin=true)] else {
+    fail("overloaded repair should end with an error")
+  }
+  assert_true(
+    @wire.decode_control_msg(data[:])
+    is Some((RequestError(error_code~, ..), _)) &&
+    error_code == @wire.req_err_excessive_load,
+  )
+  assert_false(cli.respond_repair(33UL, 0UL, b"late"[:]))
+  assert_true(cli.respond_repair(1UL, 0UL, b"first"[:]))
+  cli.on_bidi_data(37UL, repair_request(19UL, 9UL)[:], true)
+  assert_true(cli.take_events() is [RepairRequested(stream_id=37UL, ..)])
+}
+
+///|
 test "publisher responds only to one delta object of a live publication" {
   let pub_cli = repair_client(publisher=true)
   for

@@ -503,14 +503,13 @@ pub fn H3WebTransportServer::on_stream_data(
       }
     Some(WtConnectPending(session_id)) =>
       if self.pending_connects.get(session_id) is Some(pc) {
-        let combined = concat_bytes(pc.rest_bytes, data[:])
-        if combined.length() > max_capsule_bytes {
-          ignore(self.reject_session(session_id, status="413"))
+        if data.length() > max_capsule_bytes - pc.rest_bytes.length() {
+          self.reject_connect(session_id, "413", pc.fin || fin)
           return
         }
         self.pending_connects[session_id] = {
           ..pc,
-          rest_bytes: combined,
+          rest_bytes: concat_bytes(pc.rest_bytes, data[:]),
           fin: pc.fin || fin,
         }
       }
@@ -582,7 +581,7 @@ pub fn H3WebTransportServer::on_stream_reset(
         send_fin=true,
       )
     Some(WtConnectPending(session_id)) => {
-      self.pending_connects.remove(session_id)
+      self.remove_pending_connect(session_id)
       self.mark_session_terminated(session_id)
       self.teardown_session_children(session_id)
       self.retire_stream(sid)

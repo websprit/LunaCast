@@ -74,14 +74,13 @@ pub fn RelayEngine::set_track_muted(
       // Purge cached pre-mute keyframes and abort/reset any queued downstream streams immediately!
       hub.cache.clear()
       for sb in hub.subs {
-        sb.staged_replays.clear()
-        sb.staged_head = 0
         if self.peers.get(sb.peer_id.key) is Some(ps) {
-          ignore(
-            ps.pacer.clear_subscription(
-              { req_id: sb.req_id, track: tid, },
-              code=@wire.reset_delivery_timeout,
-            ),
+          sb.clear_replays(ps)
+          // The subscription survives a mute. Preserve negotiated layer
+          // limits and the stream count required by a later PUBLISH_DONE.
+          ps.pacer.discard_subscription_media(
+            { req_id: sb.req_id, track: tid, },
+            code=@wire.reset_delivery_timeout,
           )
         }
       }
@@ -383,13 +382,7 @@ pub fn RelayEngine::rebind_subscription_track(
   for i = 0; i < old_hub.subs.length(); i = i + 1 {
     if old_hub.subs[i].peer_id == peer && old_hub.subs[i].req_id == req_id {
       let b = old_hub.subs.remove(i)
-      if b.staged_head < b.staged_replays.length() {
-        b.staged_replays.clear()
-        b.staged_head = 0
-        if sub_peer.staged_replay_subs > 0 {
-          sub_peer.staged_replay_subs -= 1
-        }
-      }
+      b.clear_replays(sub_peer)
       binding_opt = Some(b)
       break
     }
@@ -411,7 +404,7 @@ pub fn RelayEngine::rebind_subscription_track(
   }
   binding.range = ResolvedRange::all()
   new_hub.subs.push(binding)
-  sub_peer.subs[ref_idx] = { req_id, track_id: new_tid, }
+  sub_peer.subs[ref_idx] = { ..sub_peer.subs[ref_idx], track_id: new_tid, }
 
   // A paused viewer still owns a reference to the old upstream request.
   if old_hub.subs.is_empty() && old_hub.upstream_subscribed {
