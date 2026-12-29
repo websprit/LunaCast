@@ -418,7 +418,11 @@ Use **`moonc` 1.0.0-rc3 or newer** on Linux (x86-64 or arm64) or macOS (Apple Si
 
 For the full checks below, also install Make, Clang, OpenSSL, curl and Chrome or Chromium. Use Node.js 24 with npm for the SDK tests. They load the generated Wasm-GC module and install an npm tarball into a temporary project offline. Node.js 18 cannot load this module.
 
-Linux CI checks Native executable line coverage separately for all 30 LunaCast packages, including the root, four commands and six benchmark packages. Every package and both `server/ws_tls.mbt` and `server/ws_qmux.mbt` must reach 80%. The check uses a fresh build directory, compares unrounded counts and writes the full report to `_build/coverage/native.json`.
+Linux CI requires **95% Native line coverage overall**, **90% in each of the 30 LunaCast packages** and **98% in each of the 11 cross-target core packages** listed in the Wasm-GC checks below. The total counts executable lines across all packages, including the root, four commands and six benchmarks. The two WSS files `server/ws_tls.mbt` and `server/ws_qmux.mbt` each have an additional 80% minimum.
+
+Run `moon run --deny-warn scripts/check_coverage.mbtx` from a Git checkout. It builds the worker and benchmark binaries in a fresh directory, starts local processes on loopback and exercises worker replacement. On Linux and macOS it uses `cc` to build a temporary test plugin for the QUIC interface. The coverage run enables media and group diagnostics on synthetic test tracks. The report includes each package's lines exercised by any test in this Native run. It excludes external dependencies and counts hits in the instrumented test processes only.
+
+The check compares exact counts before rounding and saves `_build/coverage/native.json`. To recheck that report against the same source revision, run `moon run --deny-warn scripts/check_coverage.mbtx -- --report _build/coverage/native.json`.
 
 ```sh
 moon version --all

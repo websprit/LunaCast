@@ -81,7 +81,7 @@ jobs:
           moon test --target native -j 4
           moon test --target wasm-gc . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
 
-      - name: Require 80% Native line coverage per package and in both WSS files
+      - name: Check Native line coverage (95% overall, 90% per package, 98% per core package)
         run: moon run --deny-warn scripts/check_coverage.mbtx
 
       - name: Save Native line coverage

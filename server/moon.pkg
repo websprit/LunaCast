@@ -42,3 +42,8 @@ import {
 } for "wbtest"
 
 supported_targets = "native"
+
+// Child worker readiness lines share stdout with Native coverage blocks.
+// Don't let a worker write into the middle of another test's JSON.
+
+max_concurrent_tests = 1

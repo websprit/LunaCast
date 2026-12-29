@@ -52,7 +52,7 @@ echo "1000-Peer L4 Relay RSS:    ${RELAY_KB} KiB (Delta: ${RELAY_DELTA} KiB -> ~
 echo "1000-Conn L2b+L3+L4 Stack: ${STACK_KB} KiB (Delta: ${STACK_DELTA} KiB -> ~${STACK_PER} KiB / conn)"
 
 echo ""
-echo "--- 3. Synthetic 54,000-Frame Cache Cap Stress (80 windowed tracks, 216 MiB distinct allocs, 64 MiB cap) ---"
+echo "--- 3. Synthetic 54,000-Frame Cache Cap Stress (80 windowed tracks, 210.94 MiB payload, 64 MiB cap) ---"
 TMP_SOAK=$(mktemp)
 trap 'rm -f "$TMP_SOAK"' EXIT
 SOAK_KB=$(measure_rss_kb soak "$TMP_SOAK")

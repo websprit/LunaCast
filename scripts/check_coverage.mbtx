@@ -31,8 +31,27 @@ struct Lines {
 }
 
 ///|
-fn Lines::passes(self : Lines) -> Bool {
-  self.total > 0 && self.hit * 5 >= self.total * 4
+let min_overall : Int32 = 95
+
+///|
+let min_package : Int32 = 90
+
+///|
+let min_core : Int32 = 98
+
+///|
+let min_wss_file : Int32 = 80
+
+///|
+let core_packages : Array[String] = [
+  ".", "cid", "webtransport_h3", "moqt/wire", "moqt/session", "loc", "msf", "sframe",
+  "relay", "sfu", "wasm_sdk",
+]
+
+///|
+fn Lines::passes(self : Lines, minimum : Int32) -> Bool {
+  self.total > 0 &&
+  self.hit.to_int64() * 100L >= self.total.to_int64() * minimum.to_int64()
 }
 
 ///|
@@ -41,12 +60,18 @@ fn Lines::add(self : Lines, other : Lines) -> Lines {
 }
 
 ///|
-fn Lines::display(self : Lines, name : String) -> String {
-  let pct = if self.total == 0 { 0 } else { self.hit * 10000 / self.total }
+fn Lines::display(self : Lines, name : String, minimum : Int32) -> String {
+  // Rounding is only for display. A value below the gate always fails.
+  let pct = if self.total == 0 {
+    0
+  } else {
+    let total = self.total.to_int64()
+    ((self.hit.to_int64() * 10000L + total / 2L) / total).to_int()
+  }
   let frac = (pct % 100).to_string().pad_start(2, '0')
   let count = "\{self.hit}/\{self.total}".pad_start(12, ' ')
-  let result = if self.passes() { "ok" } else { "FAIL" }
-  "\{name.pad_end(32, ' ')} \{count}  \{pct / 100}.\{frac}%  \{result}"
+  let result = if self.passes(minimum) { "ok" } else { "FAIL" }
+  "\{name.pad_end(32, ' ')} \{count}  \{pct / 100}.\{frac}%  >= \{minimum}%  \{result}"
 }
 
 ///|
@@ -77,6 +102,9 @@ fn check(paths : Array[String], report : Report) -> Unit raise {
   }
   guard totals.length() == 30 else {
     fail("Expected all 30 LunaCast packages, found \{totals.length()}")
+  }
+  for name in core_packages {
+    guard totals.contains(name) else { fail("Missing core package \{name}") }
   }
   let watched = ["server/ws_tls.mbt", "server/ws_qmux.mbt"]
   let files : Map[String, Lines] = Map([])
@@ -113,7 +141,7 @@ fn check(paths : Array[String], report : Report) -> Unit raise {
   guard missing.is_empty() else {
     fail("Missing coverage: \{missing.to_array().join(", ")}")
   }
-  let mut failed = false
+  let mut failed = !overall.passes(min_overall)
   let names = totals.keys().to_array()
   names.sort()
   for name in names + watched {
@@ -125,27 +153,94 @@ fn check(paths : Array[String], report : Report) -> Unit raise {
       }
       lines
     }
-    println(lines.display(name))
-    if !lines.passes() {
+    let minimum = if watched.contains(name) {
+      min_wss_file
+    } else if core_packages.contains(name) {
+      min_core
+    } else {
+      min_package
+    }
+    println(lines.display(name, minimum))
+    if !lines.passes(minimum) {
       failed = true
     }
   }
-  println(overall.display("LunaCast (all packages)"))
+  println(overall.display("LunaCast (all packages)", min_overall))
   if failed {
     fail(
-      "Each package and each watched WSS file must cover at least 80% of executable lines",
+      "Native line coverage must reach \{min_overall}% overall, \{min_package}% per package, \{min_core}% per core package and \{min_wss_file}% per watched WSS file",
     )
   }
+}
+
+///|
+/// Run the production worker and benchmark subprocesses. Only their
+/// test supervisors are instrumented, so every counter belongs to this run.
+async fn build_test_programs(dir : String) -> (String, String) {
+  let result = @shell.Cmd("moon", [
+    "build", "--target", "native", "--target-dir", dir, "-j", "4", "--output-json",
+    "cmd/lunacast", "bench/lunacast_bench",
+  ]).output()
+  result.check()
+  let programs : Map[String, String] = Map([])
+  for line in result.stdout().split("\n") {
+    if line.is_empty() {
+      continue
+    }
+    if @json.parse(line) is Object(fields) &&
+      fields.get("$message_type") is Some(String("artifact")) &&
+      fields.get("package") is Some(String(name)) &&
+      fields.get("path") is Some(String(path)) &&
+      @fs.exists(path) {
+      programs[name] = path
+    }
+  }
+  guard programs.get("websprit/lunacast/cmd/lunacast") is Some(worker) &&
+    programs.get("websprit/lunacast/bench/lunacast_bench") is Some(bench) else {
+    fail("Missing native lunacast worker or benchmark executable")
+  }
+  (worker, bench)
 }
 
 ///|
 async fn measure() -> String {
   let dir = @fs.tmpdir(prefix="lunacast-cov-")
   defer @fs.rmdir(dir, recursive=true)
-  @shell.Cmd("moon", [
-    "test", "--target", "native", "--enable-coverage", "--target-dir", dir, "-j",
-    "4",
-  ]).run()
+  let (worker, bench) = build_test_programs(dir)
+  let env : Map[String, String] = {
+    "LUNACAST_TEST_WORKER_BIN": worker,
+    "LUNACAST_TEST_BENCH_BIN": bench,
+    // Cover optional media diagnostics on the synthetic loopback tracks.
+    // The ordinary test job runs with the production defaults.
+    "LUNACAST_TRACE_GROUP_UPDATES": "1",
+    "LUNACAST_TRACE_MEDIA": "1",
+  }
+  // Load a test implementation of the v1 QUIC plugin ABI only in the
+  // driver test that requests it. Windows has no dlopen backend.
+  if @env.get_env_var("OS") != Some("Windows_NT") {
+    let plugins = dir + "/test-plugins"
+    @fs.mkdir(plugins + "/msquic", recursive=true)
+    @shell.Cmd("cc", [
+      "-std=c11",
+      "-shared",
+      "-fPIC",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "engines/plugin_fixture.c",
+      "-o",
+      plugins + "/msquic/liblc_msquic.so",
+    ]).run()
+    env["LUNACAST_TEST_PLUGIN_DIR"] = plugins
+  }
+  @shell.Cmd(
+    "moon",
+    [
+      "test", "--target", "native", "--enable-coverage", "--target-dir", dir, "-j",
+      "4",
+    ],
+    env~,
+  ).run()
   let log = dir + "/runtime.log"
   {
     let combined = @fs.create(log)
@@ -164,7 +259,7 @@ async fn measure() -> String {
       }
     }
   })
-  guard !sources.is_empty() && @fs.exists(log) else {
+  guard !sources.is_empty() && @fs.file_size(log) > 0L else {
     fail("Missing MoonBit source maps or coverage counters")
   }
   let output = "_build/coverage/native.json"
@@ -178,9 +273,13 @@ async fn measure() -> String {
 
 ///|
 async fn main {
-  assert_true(Lines::{ hit: 4, total: 5, }.passes())
-  assert_false(Lines::{ hit: 79999, total: 100000, }.passes())
-  assert_false(Lines::{ hit: 0, total: 0, }.passes())
+  for minimum in [min_wss_file, min_package, min_overall, min_core] {
+    assert_true(Lines::{ hit: minimum, total: 100, }.passes(minimum))
+    assert_false(
+      Lines::{ hit: minimum * 1000 - 1, total: 100000, }.passes(minimum),
+    )
+    assert_false(Lines::{ hit: 0, total: 0, }.passes(minimum))
+  }
   let path = match @env.args() {
     [_] => measure()
     [_, "--report", input] => input

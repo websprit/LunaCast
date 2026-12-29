@@ -61,3 +61,54 @@ async test "netem repeated eviction and lane recreation keep the live set bounde
   })
   assert_false(pool.lanes[0].live.val)
 }
+
+///|
+async test "netem loopback routes out-of-order replies to distinct clients through a bounded link" {
+  let upstream = @socket.UdpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer upstream.close()
+  let cfg = parse_args(
+    [
+      "netem",
+      "--upstream=\{upstream.addr}",
+      "--rtt-ms=2",
+      "--cycle-ms=1000",
+      "--dip-ms=100",
+      "--dip-kbps=80",
+      "--queue-bytes=1600",
+    ][:],
+  )
+  @async.with_timeout(5000, () => {
+    @async.with_task_group(group => {
+      let mut ready : @socket.Addr? = None
+      group.spawn_bg(no_wait=true, () => {
+        run_proxy(cfg, on_ready=addr => ready = Some(addr))
+      })
+      while ready is None {
+        @async.pause()
+      }
+      let first = @socket.UdpClient(ready.unwrap())
+      defer first.close()
+      let second = @socket.UdpClient(ready.unwrap())
+      defer second.close()
+      let buf = FixedArray::make(64, b'\x00')
+      first.send(b"")
+      first.send(b"left")
+      let (n1, a) = upstream.recvfrom(buf)
+      assert_eq(Bytes::from_array(buf[:n1]), b"left")
+      second.send(b"right")
+      let (n2, b) = upstream.recvfrom(buf)
+      assert_eq(Bytes::from_array(buf[:n2]), b"right")
+      assert_false(@driver.addr_eq(a, b))
+      upstream.sendto(b"R", b)
+      upstream.sendto(b"L", a)
+      let r = second.recv(buf)
+      assert_eq(Bytes::from_array(buf[:r]), b"R")
+      let l = first.recv(buf)
+      assert_eq(Bytes::from_array(buf[:l]), b"L")
+      first.send(b"again")
+      let (n3, same) = upstream.recvfrom(buf)
+      assert_true(@driver.addr_eq(a, same))
+      assert_eq(Bytes::from_array(buf[:n3]), b"again")
+    })
+  })
+}

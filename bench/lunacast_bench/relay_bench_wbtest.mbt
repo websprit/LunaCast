@@ -4,13 +4,21 @@ let bench_test_seed : Bytes = Bytes::make(32, b'\x28')
 ///|
 /// The package runs one workload at a time. Its clients still exercise
 /// the real relay concurrently on the same event loop.
-async fn with_bench_relay(check : async (String, Bytes) -> Unit) -> Unit {
+async fn with_bench_relay(
+  check : async (String, Bytes) -> Unit,
+  require_token~ : Bool = false,
+) -> Unit {
   let worker = @server.WorkerRuntime::new(
     @server.LunaCastConfig::default().with_overrides(
       listen_udp="127.0.0.1:0",
       cert_seed=bench_test_seed,
       server_mode=Relay,
-      allow_unauthenticated=true,
+      allow_unauthenticated=!require_token,
+      auth_jwt_secret=if require_token {
+        b"local-only-signed-claims-fixture!"
+      } else {
+        b""
+      },
     ),
   )
   @async.with_timeout(30000, () => {

@@ -32,13 +32,16 @@ async test "server command returns status and diagnostics before binding invalid
 }
 
 ///|
-async fn role_ready(options : Array[String]) -> String {
+async fn role_ready(
+  options : Array[String],
+  exe~ : String = "lunacast",
+) -> String {
   @async.with_timeout(8000, () => {
     @async.with_task_group(group => {
       let lines = []
       let args = [
-        "lunacast", "--allow-unauthenticated", "--listen=127.0.0.1:0", "--node-id=8",
-        "--loop-listen=127.0.0.1:0", "--drain-grace-ms=0", ..options,
+        exe, "--allow-unauthenticated", "--listen=127.0.0.1:0", "--node-id=8", "--loop-listen=127.0.0.1:0",
+        "--drain-grace-ms=0", ..options,
       ]
       group.spawn_bg(no_wait=true, () => {
         let code = run_lunacast(args, line => lines.push(line), line => {
@@ -91,4 +94,55 @@ async test "server command announces bound ephemeral addresses for standalone wo
   )
   assert_true(router.contains(" return=127.0.0.1:"))
   assert_true(router.has_suffix(" workers=2"))
+}
+
+///|
+async test "multiprocess startup propagates a missing worker executable before announcing readiness" {
+  let messages = []
+  @async.with_timeout(8000, () => {
+    let failed = try {
+      ignore(
+        run_lunacast(
+          [
+            "moon.mod/missing-worker", "--role=standalone", "--workers=2", "--dispatch=pure",
+            "--listen=127.0.0.1:0", "--drain-grace-ms=0", "--allow-unauthenticated",
+          ],
+          s => messages.push(s),
+          s => messages.push(s),
+        ),
+      )
+      false
+    } catch {
+      _ => true
+    }
+    assert_true(failed)
+    assert_true(messages.is_empty())
+  })
+}
+
+///|
+/// The coverage runner provides a freshly built executable for the child
+/// workers. The normal MoonBit test executable cannot act as a worker.
+async test "multiprocess readiness includes two child PIDs and the bound public address" {
+  guard @env.get_env_var("LUNACAST_TEST_WORKER_BIN") is Some(exe) else {
+    return
+  }
+  let line = role_ready(
+    ["--workers=2", "--dispatch=pure", "--server-mode=relay"],
+    exe~,
+  )
+  assert_true(
+    line.has_prefix(
+      "LUNACAST_READY mode=multiprocess node=8 workers=2 listen=127.0.0.1:",
+    ),
+    msg=line,
+  )
+  assert_false(line.contains("127.0.0.1:0 "))
+  guard line.split_once(" worker_pids=") is Some((_, tail)) &&
+    tail.split_once(" ") is Some((workers, rest)) &&
+    workers.split_once(",") is Some((a, b)) else {
+    fail("invalid worker list")
+  }
+  assert_true(!a.is_empty() && !b.is_empty() && a != b && !b.contains(","))
+  assert_true(rest.contains(" cert_sha256="))
 }

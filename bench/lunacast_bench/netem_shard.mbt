@@ -170,7 +170,6 @@ async fn NetemShard::publish(
   let sent = FixedArray::make(self.frames, 0L)
   let feedback = NetemFeedback::new()
   let stalls = ShardStalls::new()
-  let gate = if mode is Auto && cc != "bbr" { Span } else { mode }
   let mut end = 0L
   let clock = @bench.monotonic_clock_start()
   let start = @async.now()
@@ -182,25 +181,7 @@ async fn NetemShard::publish(
     }
   }
   for index in 0..<self.frames {
-    let wait = @bench.monotonic_clock_start()
-    let mut credit = mode.credit(peer, self.payload_size)
-    while peer.is_established() && !mode.ready(credit) {
-      guard @bench.monotonic_clock_end(wait) < 15_000_000.0 else {
-        fail("publisher stalled before frame \{index + 1}")
-      }
-      let tick = @bench.monotonic_clock_start()
-      peer.pump_once(wait_ms=2)
-      stalls.record(
-        gate,
-        span=credit.span,
-        queue_blocked=credit.queued_bytes > credit.queue_limit,
-        bytes_blocked=credit.pending_bytes > credit.byte_limit,
-        @bench.monotonic_clock_end(tick) / 1000.0,
-      )
-      credit = mode.credit(peer, self.payload_size)
-    }
-    guard peer.is_established() else { fail("publisher disconnected early") }
-    feedback.record(peer, mode, credit)
+    ignore(mode.admit(peer, self.payload_size, index + 1, feedback, stalls~))
     let g = (index + 1).to_uint64()
     let props = mk_kf_props(g * 1800UL)
     let payload = match encoder {

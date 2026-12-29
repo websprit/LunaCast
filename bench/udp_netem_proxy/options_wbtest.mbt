@@ -1,5 +1,7 @@
 ///|
 test "netem command options retain endpoints, clamp percentages and ignore malformed numbers" {
+  assert_eq(parse_int_or("2000000001", 19), 19)
+  assert_eq(clamp_i32(-1, 0, 50), 0)
   let cfg = parse_args(
     [
       "netem", "--listen=127.0.0.1:9000", "--upstream=127.0.0.1:9001", "--self-test",
@@ -27,4 +29,15 @@ test "netem command options retain endpoints, clamp percentages and ignore malfo
   }
   assert_true(zeros > 0)
   run_self_test()
+}
+
+///|
+async test "netem requires an upstream address before allocating a listener" {
+  let why = try {
+    run_proxy(parse_args(["netem"][:]))
+    ""
+  } catch {
+    e => e.to_string()
+  }
+  assert_true(why.contains("--upstream="))
 }

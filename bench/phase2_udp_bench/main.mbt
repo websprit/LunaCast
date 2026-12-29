@@ -138,6 +138,48 @@ fn feed_session_uni_stream(
 }
 
 ///|
+/// All three workloads use exactly one reliable stream. Wait for FIN even
+/// at the expected byte count and fail promptly if the sender ends early.
+priv struct BenchDownload {
+  total : Int32
+  mut received : Int32
+  mut finished : Bool
+}
+
+///|
+fn BenchDownload::new(total : Int32) -> BenchDownload {
+  { total, received: 0, finished: false, }
+}
+
+///|
+fn BenchDownload::on_event(
+  self : BenchDownload,
+  client : @conn.Client,
+  ev : @conn.Event,
+) -> Unit raise {
+  match ev {
+    Readable(sid) => {
+      let n = client.read(sid).length()
+      guard n <= self.total - self.received else {
+        fail("benchmark stream exceeded the expected length")
+      }
+      self.received += n
+      self.finished = client.finished(sid)
+      if self.finished && self.received != self.total {
+        fail(
+          "benchmark stream ended after \{self.received} of \{self.total} bytes",
+        )
+      }
+    }
+    Closed(code) | Reset(_, code) | Stopped(_, code) =>
+      if !self.finished {
+        fail("benchmark stream interrupted with code \{code}")
+      }
+    _ => ()
+  }
+}
+
+///|
 async fn bench_inproc_echo(
   cert : @driver.ServerCert,
   total_bytes : Int32,
@@ -149,7 +191,7 @@ async fn bench_inproc_echo(
   let mut srv_addr : @socket.Addr? = None
   let mut done = false
   let mut srv_rx = 0
-  let mut cli_rx = 0
+  let download = BenchDownload::new(total_bytes)
   let clock = @driver.MonotonicClock::start()
   let mut t0_us = 0L
 
@@ -195,7 +237,7 @@ async fn bench_inproc_echo(
 
     flush_cli()
     let rbuf = FixedArray::make(65536, b'\x00')
-    while cli_rx < total_bytes {
+    while !download.finished {
       let n = udp_cli.recv(rbuf)
       if n > 0 {
         client.recv(Bytes::from_array(rbuf[:n]), clock.now_us())
@@ -218,10 +260,7 @@ async fn bench_inproc_echo(
         }
       }
       for ev in client.take_events() {
-        match ev {
-          @conn.Event::Readable(sid) => cli_rx += client.read(sid).length()
-          _ => ()
-        }
+        download.on_event(client, ev)
       }
       flush_cli()
     }
@@ -229,12 +268,10 @@ async fn bench_inproc_echo(
   }
   let elapsed_us = clock.now_us() - t0_us
   let secs = elapsed_us.to_double() / 1_000_000.0
-  guard srv_rx == total_bytes && cli_rx == total_bytes else {
-    fail("in-process echo length mismatch")
-  }
+  guard srv_rx == total_bytes else { fail("in-process echo length mismatch") }
   let one_way_mbps = total_bytes.to_double() * 8.0 / (secs * 1_000_000.0)
   println(
-    "  [In-Proc Echo 127.0.0.1] \{total_bytes}B x2 (srv_rx=\{srv_rx}B, cli_rx=\{cli_rx}B) in \{elapsed_us / 1000L}ms | \{one_way_mbps} Mbps 1-way (\{one_way_mbps * 2.0} Mbps total encrypted UDP)",
+    "  [In-Proc Echo 127.0.0.1] \{total_bytes}B x2 (srv_rx=\{srv_rx}B, cli_rx=\{download.received}B) in \{elapsed_us / 1000L}ms | \{one_way_mbps} Mbps 1-way (\{one_way_mbps * 2.0} Mbps total encrypted UDP)",
   )
 }
 
@@ -249,7 +286,7 @@ async fn bench_inproc_uni_downlink(
   }
   let mut srv_addr : @socket.Addr? = None
   let mut done = false
-  let mut cli_rx = 0
+  let download = BenchDownload::new(total_bytes)
   let chunk = Bytes::make(16_384, b'\xab')
   let clock = @driver.MonotonicClock::start()
   let mut t0_us = 0L
@@ -301,19 +338,16 @@ async fn bench_inproc_uni_downlink(
     flush_cli()
     let rbuf = FixedArray::make(65536, b'\x00')
     let mut rx_since_ack = 0
-    while cli_rx < total_bytes {
+    while !download.finished {
       let n = udp_cli.recv(rbuf)
       if n > 0 {
         client.recv(Bytes::from_array(rbuf[:n]), clock.now_us())
         rx_since_ack += 1
       }
       for ev in client.take_events() {
-        match ev {
-          @conn.Event::Readable(sid) => cli_rx += client.read(sid).length()
-          _ => ()
-        }
+        download.on_event(client, ev)
       }
-      if !client.is_connected() || rx_since_ack >= 4 || cli_rx >= total_bytes {
+      if !client.is_connected() || rx_since_ack >= 4 || download.finished {
         rx_since_ack = 0
         flush_cli()
       }
@@ -322,10 +356,9 @@ async fn bench_inproc_uni_downlink(
   }
   let elapsed_us = clock.now_us() - t0_us
   let secs = elapsed_us.to_double() / 1_000_000.0
-  guard cli_rx == total_bytes else { fail("downlink length mismatch") }
   let mbps = total_bytes.to_double() * 8.0 / (secs * 1_000_000.0)
   println(
-    "  [In-Proc Uni Downlink 127.0.0.1] \{cli_rx}B in \{elapsed_us / 1000L}ms | \{mbps} Mbps (single-core running BOTH server+client)",
+    "  [In-Proc Uni Downlink 127.0.0.1] \{download.received}B in \{elapsed_us / 1000L}ms | \{mbps} Mbps (single-core running BOTH server+client)",
   )
 }
 
@@ -333,7 +366,7 @@ async fn bench_inproc_uni_downlink(
 async fn run_dedicated_server(
   port : String,
   total_bytes : Int32,
-  on_ready~ : (@socket.Addr) -> Unit = addr => println("SERVER_READY \{addr}"),
+  on_ready~ : (@socket.Addr) -> Unit,
 ) -> Unit {
   let cert = bench_shared_p256_cert()
   let cfg : @driver.QuicServerConfig = {
@@ -388,8 +421,8 @@ async fn run_dedicated_client(port : String, total_bytes : Int32) -> Unit {
   let client = make_client(cert.cert_der(), client_quic_cfg_from(srv_cfg))
   let clock = @driver.MonotonicClock::start()
   let mut done = false
-  let mut cli_rx = 0
-  let mut t0_us = 0L
+  let download = BenchDownload::new(total_bytes)
+  let mut t0_us : Int64? = None
 
   @async.with_task_group() <| group => {
     let flush = start_client_tx_driver(group, client, udp_cli, clock, () => done)
@@ -397,59 +430,66 @@ async fn run_dedicated_client(port : String, total_bytes : Int32) -> Unit {
     flush()
     let rbuf = FixedArray::make(65536, b'\x00')
     let mut rx_since_ack = 0
-    while cli_rx < total_bytes {
+    while !download.finished {
       let n = udp_cli.recv(rbuf)
       if n > 0 {
         client.recv(Bytes::from_array(rbuf[:n]), clock.now_us())
         rx_since_ack += 1
       }
-      let mut need_flush = !client.is_connected()
-      for ev in client.take_events() {
-        match ev {
-          @conn.Event::Connected => {
-            t0_us = clock.now_us()
-            need_flush = true
-          }
-          @conn.Event::Readable(sid) => cli_rx += client.read(sid).length()
-          _ => ()
-        }
+      // The MoonQUIC client exposes handshake completion via is_connected.
+      // Connected events belong to server sessions.
+      let connected = client.is_connected()
+      let first = connected && t0_us is None
+      if first {
+        t0_us = Some(clock.now_us())
       }
-      if need_flush || rx_since_ack >= 4 || cli_rx >= total_bytes {
+      for ev in client.take_events() {
+        download.on_event(client, ev)
+      }
+      if first || !connected || rx_since_ack >= 4 || download.finished {
         rx_since_ack = 0
         flush()
       }
-    }
-    guard cli_rx == total_bytes else {
-      fail("dedicated client length mismatch")
     }
     client.close(0UL, b"done", clock.now_us(), application=true)
     flush()
     done = true
   }
-  let elapsed_us = clock.now_us() - t0_us
+  guard t0_us is Some(start) else { fail("dedicated client never connected") }
+  let elapsed_us = (clock.now_us() - start).max(1L)
   let secs = elapsed_us.to_double() / 1_000_000.0
   let mbps = total_bytes.to_double() * 8.0 / (secs * 1_000_000.0)
   println("BENCH_MBPS=\{mbps}")
   println(
-    "  [2-Proc 1-Core Server -> Client 127.0.0.1] \{cli_rx}B in \{elapsed_us / 1000L}ms | \{mbps} Mbps",
+    "  [2-Proc 1-Core Server -> Client 127.0.0.1] \{download.received}B in \{elapsed_us / 1000L}ms | \{mbps} Mbps",
   )
 }
 
 ///|
 async fn main {
-  let args = @env.args()
+  run_udp_bench(@env.args())
+}
+
+///|
+async fn run_udp_bench(
+  args : Array[String],
+  dedicated_bytes~ : Int32 = 33_554_432,
+  echo_bytes~ : Int32 = 4_194_304,
+  downlink_bytes~ : Int32 = 16_777_216,
+  on_ready~ : (@socket.Addr) -> Unit = addr => println("SERVER_READY \{addr}"),
+) -> Unit {
   if args.length() >= 3 && args[1] == "server" {
-    run_dedicated_server(args[2], 33_554_432)
+    run_dedicated_server(args[2], dedicated_bytes, on_ready~)
     return
   }
   if args.length() >= 3 && args[1] == "client" {
-    run_dedicated_client(args[2], 33_554_432)
+    run_dedicated_client(args[2], dedicated_bytes)
     return
   }
   println("=== LunaCast Phase 2: High-Throughput UDP QUIC Driver Benchmark ===")
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=10)
   println("  Cert: ECDSA P-256 (<=14d) SHA-256=\{cert.sha256_hex()}")
-  bench_inproc_echo(cert, 4_194_304)
-  bench_inproc_uni_downlink(cert, 16_777_216)
+  bench_inproc_echo(cert, echo_bytes)
+  bench_inproc_uni_downlink(cert, downlink_bytes)
   println("=== Benchmark Completed ===")
 }

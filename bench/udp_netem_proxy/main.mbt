@@ -160,9 +160,12 @@ fn decide_impairment(cfg : NetemCfg, rng : Ref[UInt64]) -> Int32? {
 }
 
 ///|
-async fn run_proxy(cfg : NetemCfg) -> Unit {
+async fn run_proxy(
+  cfg : NetemCfg,
+  on_ready~ : (@socket.Addr) -> Unit = _ => (),
+) -> Unit {
   if cfg.upstream.is_empty() {
-    abort(
+    fail(
       "Usage: udp_netem_proxy --listen=127.0.0.1:0 --upstream=127.0.0.1:4433 [--loss-pct=0..50] [--rtt-ms=0..2000] [--jitter-ms=0..500] [--reorder-pct=0..50] [--seed=N] [--cycle-ms=N (--burst-ms=N | --dip-ms=N --dip-kbps=K [--queue-bytes=B])]",
     )
   }
@@ -175,6 +178,7 @@ async fn run_proxy(cfg : NetemCfg) -> Unit {
   @stdio.stdout.write(
     "NETEM_PROXY_READY listen=\{srv.addr} upstream=\{upstream_addr} loss_pct=\{cfg.loss_pct} rtt_ms=\{cfg.rtt_ms} jitter_ms=\{cfg.jitter_ms} reorder_pct=\{cfg.reorder_pct} seed=\{cfg.seed}\{window_label(cfg.window)}\n",
   )
+  on_ready(srv.addr)
 
   @async.with_task_group(group => {
     // Dedicated serialized sender for `srv.sendto` (never race concurrent writers on one UDP fd).

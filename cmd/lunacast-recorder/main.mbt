@@ -381,6 +381,46 @@ async fn write_file_0600(path : String, data : Bytes) -> Unit {
 }
 
 ///|
+/// Keep the snapshot and its position together. A failed or out-of-order
+/// delta must leave the last accepted base available for the next update.
+priv struct RecorderCatalog {
+  mut latest : (@msf.MsfCatalog, UInt64, UInt64)?
+}
+
+///|
+fn RecorderCatalog::accept(
+  self : RecorderCatalog,
+  room : String,
+  obj : @client.ReceivedObject,
+) -> @msf.MsfCatalog? {
+  if self.latest is Some((_, group, oid)) &&
+    (obj.group_id < group || (obj.group_id == group && obj.object_id <= oid)) {
+    return None
+  }
+  let compression = @msf.compression_from_properties(obj.properties[:]) catch {
+    _ => @msf.msf_compression_none
+  }
+  let doc = @msf.decode_catalog_bytes(obj.payload[:], compression~) catch {
+    _ => return None
+  }
+  let cat = match doc {
+    @msf.Independent(c) => c
+    @msf.Delta(d) => {
+      guard self.latest is Some((prev, group, oid)) &&
+        obj.group_id == group &&
+        obj.object_id == oid + 1UL else {
+        return None
+      }
+      @msf.apply_delta(prev, d, catalog_ns="lunacast/v1/room/\{room}") catch {
+        _ => return None
+      }
+    }
+  }
+  self.latest = Some((cat, obj.group_id, obj.object_id))
+  Some(cat)
+}
+
+///|
 async fn run_record(o : RecOpts) -> Bool {
   if o.room.is_empty() && (o.ns.is_empty() || o.track.is_empty()) {
     raise Failure::Failure(
@@ -429,8 +469,7 @@ async fn run_record(o : RecOpts) -> Bool {
 
   let subscribed : Map[String, Bool] = Map([])
   let mut catalog_key = ""
-  let mut cur_cat : @msf.MsfCatalog? = None
-  let mut last_cat_loc : (UInt64, UInt64)? = None
+  let catalog : RecorderCatalog = { latest: None, }
 
   if !o.room.is_empty() {
     let cat_tr : @wire.FullTrackName = {
@@ -545,80 +584,41 @@ async fn run_record(o : RecOpts) -> Bool {
         None => "alias-\{obj.track_alias}"
       }
       if !catalog_key.is_empty() && tk == catalog_key {
-        let comp = @msf.compression_from_properties(obj.properties[:]) catch {
-          _ => @msf.msf_compression_none
-        }
-        if (Some(@msf.decode_catalog_bytes(obj.payload[:], compression=comp)) catch {
-            _ => None
-          })
-          is Some(doc) {
-          let next_cat : @msf.MsfCatalog? = match doc {
-            @msf.Independent(c) =>
-              if last_cat_loc is Some((pg, po)) &&
-                (
-                  obj.group_id < pg ||
-                  (obj.group_id == pg && obj.object_id <= po)
-                ) {
-                None
-              } else {
-                Some(c)
-              }
-            @msf.Delta(d) =>
-              if cur_cat is Some(prev) &&
-                last_cat_loc is Some((pg, po)) &&
-                obj.group_id == pg &&
-                obj.object_id == po + 1UL {
-                Some(
-                  @msf.apply_delta(
-                    prev,
-                    d,
-                    catalog_ns="lunacast/v1/room/\{o.room}",
-                  ),
-                ) catch {
-                  _ => None
+        if catalog.accept(o.room, obj) is Some(cat) {
+          for item in cat.tracks() {
+            let tns_s = item.track_ns().unwrap_or("")
+            let tnm = item.name()
+            if tns_s.is_empty() ||
+              tnm.is_empty() ||
+              tns_s.has_prefix("lunacast/") {
+              continue
+            }
+            let full_k = "\{tns_s}/\{tnm}"
+            descriptions[full_k] = item
+            if !subscribed.contains(full_k) {
+              if @client.parse_track_namespace(tns_s) is Some(parsed_ns) {
+                let wtr : @wire.FullTrackName = {
+                  track_ns: parsed_ns,
+                  name: @utf8.encode(tnm[:]),
                 }
-              } else {
-                None
-              }
-          }
-          if next_cat is Some(cat) {
-            cur_cat = Some(cat)
-            last_cat_loc = Some((obj.group_id, obj.object_id))
-            for item in cat.tracks() {
-              let tns_s = item.track_ns().unwrap_or("")
-              let tnm = item.name()
-              if tns_s.is_empty() ||
-                tnm.is_empty() ||
-                tns_s.has_prefix("lunacast/") {
-                continue
-              }
-              let full_k = "\{tns_s}/\{tnm}"
-              descriptions[full_k] = item
-              if !subscribed.contains(full_k) {
-                if @client.parse_track_namespace(tns_s) is Some(parsed_ns) {
-                  let wtr : @wire.FullTrackName = {
-                    track_ns: parsed_ns,
-                    name: @utf8.encode(tnm[:]),
-                  }
-                  let sub_params : Array[@wire.MessageParam] = [
-                    {
-                      ptype: @wire.param_location_filter,
-                      value: @wire.LocFilter({
-                        filter_type: @wire.loc_filter_absolute_start,
-                        start_group: 0UL,
-                        start_object: 0UL,
-                        end_group_delta: 0UL,
-                        end_object: 0UL,
-                      }),
-                    },
-                    {
-                      ptype: @wire.param_rendezvous_timeout,
-                      value: @wire.VarInt(5000UL),
-                    },
-                  ]
-                  if cli.subscribe_track_with_params(wtr, sub_params) is Some(_) {
-                    subscribed[full_k] = true
-                  }
+                let sub_params : Array[@wire.MessageParam] = [
+                  {
+                    ptype: @wire.param_location_filter,
+                    value: @wire.LocFilter({
+                      filter_type: @wire.loc_filter_absolute_start,
+                      start_group: 0UL,
+                      start_object: 0UL,
+                      end_group_delta: 0UL,
+                      end_object: 0UL,
+                    }),
+                  },
+                  {
+                    ptype: @wire.param_rendezvous_timeout,
+                    value: @wire.VarInt(5000UL),
+                  },
+                ]
+                if cli.subscribe_track_with_params(wtr, sub_params) is Some(_) {
+                  subscribed[full_k] = true
                 }
               }
             }
@@ -702,16 +702,26 @@ async fn run_record(o : RecOpts) -> Bool {
 ///|
 async fn main {
   @signal.set_global_cancellation_signals([SIGINT, SIGTERM, SIGBREAK])
-  let raw_args = @env.args()
-  if raw_args.length() < 2 || raw_args[1] == "--help" || raw_args[1] == "-h" {
-    println(recorder_help())
-    return
+  let code = run_recorder_cli(@env.args()[1:], println)
+  if code != 0 {
+    @env.exit(code)
   }
-  let subcmd = raw_args[1]
-  match parse_rec_opts(raw_args[2:]) {
+}
+
+///|
+async fn run_recorder_cli(
+  args : ArrayView[String],
+  emit : (String) -> Unit,
+) -> Int32 {
+  if args.is_empty() || args is ["--help" | "-h", ..] {
+    emit(recorder_help())
+    return 0
+  }
+  let subcmd = args[0]
+  match parse_rec_opts(args[1:]) {
     Err(msg) => {
-      println("[lunacast-recorder] error: \{msg}")
-      @env.exit(2)
+      emit("[lunacast-recorder] error: \{msg}")
+      2
     }
     Ok(opts) => {
       let res : Result[Bool, Error] = try {
@@ -727,11 +737,15 @@ async fn main {
         e => Err(e)
       }
       match res {
-        Ok(true) => ()
-        Ok(false) => @env.exit(1)
+        Ok(true) => 0
+        Ok(false) => 1
         Err(e) => {
-          println("[lunacast-recorder] error: \{e}")
-          @env.exit(1)
+          let detail = match e {
+            @archive.ArchiveError(why) => why
+            _ => e.to_string()
+          }
+          emit("[lunacast-recorder] error: \{detail}")
+          1
         }
       }
     }

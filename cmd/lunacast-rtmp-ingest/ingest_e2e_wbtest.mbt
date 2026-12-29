@@ -251,12 +251,15 @@ async test "RTMP ingest handles a bad version then publishes H.264, AAC and an u
       defer publisher.close()
       publisher_start(publisher)
       verify_ingested_tracks(publisher, info)
+      // A second publish on the same socket must close the original
+      // session without creating a second set of QUIC publications.
       publisher.write(
         rtmp_command(
-          [Str("deleteStream"), Number(4.0), Null, Number(1.0)],
+          [Str("publish"), Number(0.0), Null, Str("duplicate")],
           stream=1,
         ),
       )
+      assert_true(read_exact_bytes(publisher, 1) is None)
       server.wait()
     })
   })
@@ -337,7 +340,7 @@ async test "RTMPS terminates TLS before accepting an RTMP handshake" {
         "\{dir}/cert.pem",
         "--tls-key-file",
         "\{dir}/key.pem",
-        "--max-sessions=1",
+        "--max-sessions=2",
         "--insecure-dev-cert",
       ][:],
     )
@@ -353,6 +356,8 @@ async test "RTMPS terminates TLS before accepting an RTMP handshake" {
       while bound is None {
         @async.sleep(1)
       }
+      let early = @socket.Tcp::connect(bound.unwrap())
+      early.close()
       let socket = @socket.Tcp::connect(bound.unwrap())
       defer socket.close()
       let tls = @async_tls.Tls::client(

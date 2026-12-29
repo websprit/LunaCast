@@ -418,7 +418,11 @@ unset SERVER_PID
 
 运行下面的全量检查还需安装 Make、Clang、OpenSSL、curl 和 Chrome 或 Chromium。建议使用 Node.js 24 和 npm 运行 SDK 测试。测试会加载生成的 Wasm-GC 模块，并在临时项目中离线安装 npm 压缩包。Node.js 18 无法加载该模块。
 
-Linux CI 对 LunaCast 自有的 30 个包分别检查 Native 可执行行覆盖率，根包、4 个命令和 6 个基准包都计入。每个包、`server/ws_tls.mbt` 和 `server/ws_qmux.mbt` 都必须达到 80%。检查使用独立构建目录，按原始计数判断，在 `_build/coverage/native.json` 保存明细。
+Linux CI 要求 **Native 整体行覆盖率达到 95%**，**自有 30 个包每包达到 90%**，下方 Wasm-GC 检查列出的 **11 个跨平台核心包每包达到 98%**。整体覆盖率按全部包的可执行行数汇总，包含根包、4 个命令和 6 个基准包。`server/ws_tls.mbt` 和 `server/ws_qmux.mbt` 还需各自满足 80% 的单文件门槛。
+
+在 Git 工作区运行 `moon run --deny-warn scripts/check_coverage.mbtx`。脚本在独立目录构建 Worker 和基准程序，用本机回环地址启动多个进程，验证 Worker 异常退出后的恢复。在 Linux 和 macOS 上，脚本还会用 `cc` 编译临时插件来测试 QUIC 接口。覆盖率测试还会为模拟轨道开启媒体传输和组更新诊断。每个包的统计包含本轮所有 Native 测试命中的源码行，包括跨包调用。外部依赖不计入，只有启用覆盖率统计的测试进程会贡献命中数。
+
+检查按取整前的命中行数和总行数判定，明细保存在 `_build/coverage/native.json`。在同一份源码上运行 `moon run --deny-warn scripts/check_coverage.mbtx -- --report _build/coverage/native.json` 即可复查报告。
 
 ```sh
 moon version --all

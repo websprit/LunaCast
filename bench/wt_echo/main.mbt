@@ -435,10 +435,9 @@ fn build_test_html(udp_port : String, hash_js : String) -> String {
 
 ///|
 async fn serve_http_harness(
-  http_port : String,
+  tcp_srv : @socket.TcpServer,
   udp_port : String,
   hash_js : String,
-  on_ready~ : (@socket.Addr) -> Unit = _ => (),
 ) -> Unit {
   let body = @utf8.encode(build_test_html(udp_port, hash_js))
   let header_str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \{body.length()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
@@ -448,12 +447,6 @@ async fn serve_http_harness(
     b.write_bytesview(body[:])
     b.to_bytes()
   }
-  let tcp_srv = @socket.TcpServer(
-    @socket.Addr::parse("127.0.0.1:\{http_port}"),
-    reuse_addr=true,
-  )
-  defer tcp_srv.close()
-  on_ready(tcp_srv.addr)
   println("[HTTP] Test harness ready at http://\{tcp_srv.addr}/")
   tcp_srv.run_forever(
     (conn, _peer) => {
@@ -496,12 +489,28 @@ fn prune_echo_sessions(
 
 ///|
 async fn main {
-  let args = @env.args()
+  run_echo(@env.args())
+}
+
+///|
+async fn run_echo(
+  args : Array[String],
+  on_ready~ : (@socket.Addr, @socket.Addr, Bytes, Bytes) -> Unit = (_, _, _, _) => {
+    ()
+  },
+) -> Unit {
   let udp_port = if args.length() >= 2 { args[1] } else { "14433" }
   let http_port = if args.length() >= 3 { args[2] } else { "18080" }
+  let tcp_srv = @socket.TcpServer(
+    @socket.Addr::parse("127.0.0.1:\{http_port}"),
+    reuse_addr=true,
+  )
+  defer tcp_srv.close()
+  // With ephemeral ports, the page URL and Origin allowlist must both
+  // use the actual bound addresses.
   let allowed_origins = [
-    "http://127.0.0.1:\{http_port}",
-    "http://localhost:\{http_port}",
+    "http://\{tcp_srv.addr}",
+    "http://localhost:\{tcp_srv.addr.port()}",
   ]
 
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=10)
@@ -516,14 +525,14 @@ async fn main {
   let conns : Map[Bytes, ConnCtx] = Map([])
 
   @async.with_task_group() <| group => {
-    group.spawn_bg(no_wait=true) <| () => {
-      serve_http_harness(http_port, udp_port, hash_js)
-    }
-
     @driver.run_quic_udp_server(
       cfg,
       cert,
       on_ready=addr => {
+        group.spawn_bg(no_wait=true) <| () => {
+          serve_http_harness(tcp_srv, addr.port().to_string(), hash_js)
+        }
+        on_ready(tcp_srv.addr, addr, cert.sha256_bytes(), cert.cert_der())
         println("[QUIC] Listening WebTransport h3 on https://\{addr}/wt/echo")
       },
       on_drain=(ep, now_us) => prune_echo_sessions(ep, conns, now_us),

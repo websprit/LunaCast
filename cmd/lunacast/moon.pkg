@@ -9,3 +9,8 @@ import {
 pkgtype(kind: "executable")
 
 supported_targets = "native"
+
+// The multiprocess readiness test runs real workers that inherit stdout.
+// Keep their output outside the other cases' Native coverage blocks.
+
+max_concurrent_tests = 1

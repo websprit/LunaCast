@@ -9,6 +9,7 @@ fn cli_options(args : Array[String]) -> CliOpts raise {
 ///|
 async fn with_cli_relay(
   check : async (Array[String], String, @server.WorkerRuntime) -> Unit,
+  require_token~ : Bool = false,
 ) -> Unit {
   let dir = @fs.tmpdir(prefix="lunacast-cli-")
   defer @fs.rmdir(dir, recursive=true)
@@ -16,7 +17,12 @@ async fn with_cli_relay(
     @server.LunaCastConfig::default().with_overrides(
       listen_udp="127.0.0.1:0",
       server_mode=Relay,
-      allow_unauthenticated=true,
+      allow_unauthenticated=!require_token,
+      auth_jwt_secret=if require_token {
+        b"local-only-signed-claims-fixture!"
+      } else {
+        b""
+      },
     ),
   )
   @async.with_timeout(18000, () => {

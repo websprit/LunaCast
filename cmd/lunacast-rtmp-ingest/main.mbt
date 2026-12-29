@@ -800,27 +800,35 @@ async fn run_ingest_server(
 ///|
 async fn main {
   @signal.set_global_cancellation_signals([SIGINT, SIGTERM, SIGBREAK])
-  let raw_args = @env.args()
-  if raw_args.length() >= 2 && (raw_args[1] == "--help" || raw_args[1] == "-h") {
-    println(ingest_help())
-    return
+  let code = run_ingest_cli(@env.args()[1:], println)
+  if code != 0 {
+    @env.exit(code)
   }
-  match parse_ingest_opts(raw_args[1:]) {
+}
+
+///|
+async fn run_ingest_cli(
+  args : ArrayView[String],
+  emit : (String) -> Unit,
+  on_ready~ : (@socket.Addr) -> Unit = _ => (),
+) -> Int32 {
+  if args is ["--help" | "-h", ..] {
+    emit(ingest_help())
+    return 0
+  }
+  match parse_ingest_opts(args) {
     Err(msg) => {
-      println("[lunacast-rtmp-ingest] error: \{msg}")
-      @env.exit(2)
+      emit("[lunacast-rtmp-ingest] error: \{msg}")
+      2
     }
     Ok(opts) => {
-      let res : Result[Unit, Error] = Ok(run_ingest_server(opts)) catch {
-        e => Err(e)
-      }
-      match res {
-        Ok(_) => ()
-        Err(e) => {
-          println("[lunacast-rtmp-ingest] error: \{e}")
-          @env.exit(1)
+      run_ingest_server(opts, on_ready~) catch {
+        e => {
+          emit("[lunacast-rtmp-ingest] error: \{e}")
+          return 1
         }
       }
+      0
     }
   }
 }

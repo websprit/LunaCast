@@ -47,6 +47,50 @@ fn NetemWindow::ready(
 }
 
 ///|
+/// Use the same admission rules in single-process and sharded workloads.
+/// Count a sample only after credit is available. Attribute each blocked
+/// pump to the gate that was binding before that pump.
+async fn NetemWindow::admit(
+  self : NetemWindow,
+  peer : @testkit.MoqtNetClient,
+  size : Int32,
+  frame : Int32,
+  feedback : NetemFeedback,
+  stalls? : ShardStalls,
+  timeout_us~ : Double = 15_000_000.0,
+) -> Double {
+  let mut credit = self.credit(peer, size)
+  let mut blocked_ms = 0.0
+  if !self.ready(credit) {
+    let gate = if self is Auto && peer.quic_cc() != "bbr" { Span } else { self }
+    let wait = @bench.monotonic_clock_start()
+    while peer.is_established() && !self.ready(credit) {
+      guard @bench.monotonic_clock_end(wait) < timeout_us else {
+        fail("publisher stalled before frame \{frame}")
+      }
+      let tick = @bench.monotonic_clock_start()
+      peer.pump_once(wait_ms=2)
+      if stalls is Some(s) {
+        s.record(
+          gate,
+          span=credit.span,
+          queue_blocked=credit.queued_bytes > credit.queue_limit,
+          bytes_blocked=credit.pending_bytes > credit.byte_limit,
+          @bench.monotonic_clock_end(tick) / 1000.0,
+        )
+      }
+      credit = self.credit(peer, size)
+    }
+    blocked_ms = @bench.monotonic_clock_end(wait) / 1000.0
+  }
+  guard peer.is_established() else {
+    fail("publisher disconnected before frame \{frame}")
+  }
+  feedback.record(peer, self, credit)
+  blocked_ms
+}
+
+///|
 /// One sample at admission of each object. Don't overweight long stalls
 /// by taking a sample per pump. PTO events come from the transport itself.
 priv struct NetemFeedback {

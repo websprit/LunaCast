@@ -383,7 +383,10 @@ async fn close_cli(cli : @client.MoqtClient) -> Unit noraise {
 }
 
 ///|
-async fn run_probe(opts : CliOpts) -> Unit {
+async fn run_probe(
+  opts : CliOpts,
+  stdout~ : &@io.Writer = @stdio.stdout,
+) -> Unit {
   let cfg = build_client_config(opts)
   let cli = @client.MoqtClient::connect(cfg)
   defer @async.protect_from_cancel(() => close_cli(cli))
@@ -399,9 +402,9 @@ async fn run_probe(opts : CliOpts) -> Unit {
       "moqt_setup_ms": Json::number(cli.moqt_setup_ms()),
       "implementation": Json::string(cli.peer_implementation()),
     }
-    @stdio.stdout.write("\{j.stringify()}\n")
+    stdout.write("\{j.stringify()}\n")
   } else {
-    @stdio.stdout.write(
+    stdout.write(
       "OK addr=\{opts.addr} quic_ms=\{cli.quic_handshake_ms()} setup_ms=\{cli.moqt_setup_ms()} implementation=\{cli.peer_implementation()}\n",
     )
   }
@@ -557,15 +560,33 @@ async fn run_publish(
 }
 
 ///|
-async fn write_output_bytes(out_file : @fs.File?, chunk : Bytes) -> Unit {
-  match out_file {
-    Some(f) => f.write(chunk)
-    None => @stdio.stdout.write(chunk)
+// Live subscriptions and FETCH must use the same metadata and framing,
+// including the last batch delivered alongside FIN.
+async fn write_cli_object(
+  output : &@io.Writer,
+  framing : @client.FramingMode,
+  adapter : @client.SFrameMediaAdapter?,
+  obj : @client.ReceivedObject,
+) -> Unit {
+  let plain = match adapter {
+    Some(sf) =>
+      sf.decrypt_frame(
+        obj.payload[:],
+        obj.group_id,
+        obj.object_id,
+        is_object_keyframe(obj),
+        now_ms=(@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64(),
+      )
+    None => obj.payload
   }
+  output.write(@client.encode_framed_output(framing, plain[:]))
 }
 
 ///|
-async fn run_subscribe(opts : CliOpts) -> Unit {
+async fn run_subscribe(
+  opts : CliOpts,
+  stdout~ : &@io.Writer = @stdio.stdout,
+) -> Unit {
   let track = require_track(opts)
   let sframe_opt = build_sframe_adapter(opts)
   let cfg = build_client_config(opts)
@@ -611,6 +632,10 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
     )
   }
   defer (if out_file is Some(f) { f.close() })
+  let output : &@io.Writer = match out_file {
+    Some(f) => (f : &@io.Writer)
+    None => stdout
+  }
   let order = SubscriptionOrder::new(
     sequence=finite_file &&
       cli.last_track_properties().contains(cli_data_sequence),
@@ -661,19 +686,7 @@ async fn run_subscribe(opts : CliOpts) -> Unit {
       finished~,
     )
     for obj in objs {
-      let plain = match sframe_opt {
-        Some(sf) =>
-          sf.decrypt_frame(
-            obj.payload[:],
-            obj.group_id,
-            obj.object_id,
-            is_object_keyframe(obj),
-            now_ms=(@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64(),
-          )
-        None => obj.payload
-      }
-      let out_bytes = @client.encode_framed_output(opts.framing, plain[:])
-      write_output_bytes(out_file, out_bytes)
+      write_cli_object(output, opts.framing, sframe_opt, obj)
       rx_count += 1
       if opts.max_objects > 0 && rx_count >= opts.max_objects {
         break
@@ -726,7 +739,10 @@ fn fetch_groups(
 }
 
 ///|
-async fn run_fetch(opts : CliOpts) -> Unit {
+async fn run_fetch(
+  opts : CliOpts,
+  stdout~ : &@io.Writer = @stdio.stdout,
+) -> Unit {
   let track = require_track(opts)
   let sframe_opt = build_sframe_adapter(opts)
   let cfg = build_client_config(opts)
@@ -764,6 +780,10 @@ async fn run_fetch(opts : CliOpts) -> Unit {
     )
   }
   defer (if out_file is Some(f) { f.close() })
+  let output : &@io.Writer = match out_file {
+    Some(f) => (f : &@io.Writer)
+    None => stdout
+  }
   let max_steps = opts.timeout_ms / 10 + 20
   for _i = 0
       _i < max_steps && cli.fetch_finished_count() == fetch_fin_base
@@ -773,35 +793,11 @@ async fn run_fetch(opts : CliOpts) -> Unit {
       raise Failure::Failure("FETCH rejected with MOQT error code \{code}")
     }
     for obj in cli.take_received_objects() {
-      let plain = match sframe_opt {
-        Some(sf) =>
-          sf.decrypt_frame(
-            obj.payload[:],
-            obj.group_id,
-            obj.object_id,
-            is_object_keyframe(obj),
-            now_ms=(@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64(),
-          )
-        None => obj.payload
-      }
-      let out_bytes = @client.encode_framed_output(opts.framing, plain[:])
-      write_output_bytes(out_file, out_bytes)
+      write_cli_object(output, opts.framing, sframe_opt, obj)
     }
   }
   for obj in cli.take_received_objects() {
-    let plain = match sframe_opt {
-      Some(sf) =>
-        sf.decrypt_frame(
-          obj.payload[:],
-          obj.group_id,
-          obj.object_id,
-          is_object_keyframe(obj),
-          now_ms=(@async.now() & 0x7FFF_FFFF_FFFF_FFFFL).reinterpret_as_uint64(),
-        )
-      None => obj.payload
-    }
-    let out_bytes = @client.encode_framed_output(opts.framing, plain[:])
-    write_output_bytes(out_file, out_bytes)
+    write_cli_object(output, opts.framing, sframe_opt, obj)
   }
   if cli.fetch_finished_count() == fetch_fin_base {
     raise Failure::Failure("FETCH ended before the data stream finished")
@@ -809,39 +805,48 @@ async fn run_fetch(opts : CliOpts) -> Unit {
 }
 
 ///|
+async fn run_cli(
+  args : ArrayView[String],
+  stdin~ : &@io.Reader = @stdio.stdin,
+  stdout~ : &@io.Writer = @stdio.stdout,
+  stderr~ : &@io.Writer = @stdio.stderr,
+) -> Int32 {
+  if args.is_empty() || args is ["-h" | "--help", ..] {
+    stdout.write("\{cli_help()}\n")
+    return 0
+  }
+  let subcmd = args[0]
+  let opts = match parse_cli_opts(args[1:]) {
+    Err(msg) => {
+      stdout.write("[lunacast-cli] error: \{msg}\n")
+      return 2
+    }
+    Ok(opts) => opts
+  }
+  try {
+    match subcmd {
+      "probe" => run_probe(opts, stdout~)
+      "publish" => run_publish(opts, stdin~)
+      "subscribe" => run_subscribe(opts, stdout~)
+      "fetch" => run_fetch(opts, stdout~)
+      "agent-stdio" =>
+        run_agent_stdio(opts, channel={ input: stdin, output: stdout, })
+      _ => raise Failure::Failure("unknown subcommand: \{subcmd}")
+    }
+  } catch {
+    e => {
+      stderr.write("[lunacast-cli] error: \{e}\n")
+      return 1
+    }
+  }
+  0
+}
+
+///|
 async fn main {
   @signal.set_global_cancellation_signals([SIGINT, SIGTERM, SIGBREAK])
-  let raw_args = @env.args()
-  if raw_args.length() < 2 || raw_args[1] == "--help" || raw_args[1] == "-h" {
-    println(cli_help())
-    return
-  }
-  let subcmd = raw_args[1]
-  match parse_cli_opts(raw_args[2:]) {
-    Err(msg) => {
-      println("[lunacast-cli] error: \{msg}")
-      @env.exit(2)
-    }
-    Ok(opts) => {
-      let res : Result[Unit, Error] = try {
-        match subcmd {
-          "probe" => Ok(run_probe(opts))
-          "publish" => Ok(run_publish(opts))
-          "subscribe" => Ok(run_subscribe(opts))
-          "fetch" => Ok(run_fetch(opts))
-          "agent-stdio" => Ok(run_agent_stdio(opts))
-          _ => Err(Failure::Failure("unknown subcommand: \{subcmd}"))
-        }
-      } catch {
-        e => Err(e)
-      }
-      match res {
-        Ok(_) => ()
-        Err(e) => {
-          @stdio.stderr.write("[lunacast-cli] error: \{e}\n")
-          @env.exit(1)
-        }
-      }
-    }
+  let code = run_cli(@env.args()[1:])
+  if code != 0 {
+    @env.exit(code)
   }
 }

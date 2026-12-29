@@ -68,6 +68,12 @@ fn build_short_header(dcid : Bytes, pn : Int64) -> Bytes {
 }
 
 ///|
+fn elapsed_seconds(elapsed_ms : Int64) -> Double {
+  // The millisecond clock can report zero for a short probe.
+  elapsed_ms.max(1L).to_double() / 1000.0
+}
+
+///|
 fn bench_aead(name : String, suite : @crypto.Suite, packets : Int32) -> Unit {
   let secret = Bytes::make(32, b'\x7a')
   let keys = @crypto.Keys::of(secret[:], suite~)
@@ -101,11 +107,7 @@ fn bench_aead(name : String, suite : @crypto.Suite, packets : Int32) -> Unit {
     pn += 1L
   }
   let elapsed_ms = @async.now() - t0
-  let secs = if elapsed_ms <= 0L {
-    0.001
-  } else {
-    elapsed_ms.to_double() / 1000.0
-  }
+  let secs = elapsed_seconds(elapsed_ms)
   // Both seal+protect and unprotect+open processed 1200 bytes each -> one-way duplex payload
   guard opened_total == packets.to_int64() * payload.length().to_int64() else {
     abort("unexpected number of unprotected payload bytes")
@@ -126,6 +128,8 @@ fn bench_quic_in_memory(
   priv_key : @x509.PrivateKey,
   total_chunks : Int32,
   chunk_size : Int32,
+  host~ : String = "localhost",
+  drop_first_packet~ : Bool = false,
 ) -> Unit raise {
   let quic_cfg : @conn.Config = {
     ..@conn.Config::default(),
@@ -168,7 +172,7 @@ fn bench_quic_in_memory(
   let t_hs0 = @async.now()
   let client = @conn.Client::new(
     tls_cli,
-    "localhost",
+    host,
     @conn.encode(params[:]),
     make_prng(0x5555_6666_7777_8888UL),
     dcid,
@@ -207,7 +211,7 @@ fn bench_quic_in_memory(
     println(
       "  [diag] client.is_connected=false, server.count=\{server.count()}, refused=\{why}",
     )
-    abort("QUIC handshake failed")
+    fail("QUIC handshake failed")
   }
   let cids = server.conn_ids()
   guard cids.length() == 1 else { abort("Expected 1 server session") }
@@ -276,6 +280,11 @@ fn bench_quic_in_memory(
     while server.poll_out(sim_us) is Some((pkt, _)) {
       wire_packets += 1L
       wire_bytes += pkt.length().to_int64()
+      // Discard a committed packet to exercise the recovery timer even
+      // when the entire payload fits in the first flight.
+      if drop_first_packet && wire_packets == 1L {
+        continue
+      }
       client.recv(pkt, sim_us)
       progress = true
     }
@@ -310,11 +319,7 @@ fn bench_quic_in_memory(
     fail("in-memory QUIC transfer length mismatch")
   }
   let elapsed_ms = @async.now() - t0
-  let secs = if elapsed_ms <= 0L {
-    0.001
-  } else {
-    elapsed_ms.to_double() / 1000.0
-  }
+  let secs = elapsed_seconds(elapsed_ms)
   let goodput_mbps = expected_bytes.to_double() * 8.0 / (secs * 1_000_000.0)
   let pps = wire_packets.to_double() / secs
   let alpn_str = client.alpn().unwrap_or("none")
@@ -505,11 +510,7 @@ async fn verify_real_udp_loopback(
     done = true
   }
   let elapsed_ms = @async.now() - t0
-  let secs = if elapsed_ms <= 0L {
-    0.001
-  } else {
-    elapsed_ms.to_double() / 1000.0
-  }
+  let secs = elapsed_seconds(elapsed_ms)
   guard server_got_bytes == target_bytes && client_got_bytes == target_bytes else {
     fail("UDP echo length mismatch")
   }
@@ -524,6 +525,15 @@ async fn verify_real_udp_loopback(
 
 ///|
 async fn main {
+  run_probe()
+}
+
+///|
+async fn run_probe(
+  packets~ : Int32 = 20_000,
+  memory_chunks~ : Int32 = 1024,
+  udp_chunks~ : Int32 = 256,
+) -> Unit {
   println(
     "=== LunaCast Phase 1: Pure MoonBit QUIC Transport & Throughput Probe ===",
   )
@@ -532,19 +542,19 @@ async fn main {
   println(
     "\n[1] 1-RTT AEAD Packet Protection Microbenchmark (1200B payload, seal+open):",
   )
-  bench_aead("AES-128-GCM (ct64)", @crypto.suite, 20_000)
-  bench_aead("ChaCha20-Poly1305", @crypto.chacha20, 20_000)
+  bench_aead("AES-128-GCM (ct64)", @crypto.suite, packets)
+  bench_aead("ChaCha20-Poly1305", @crypto.chacha20, packets)
 
   let (cert_der, priv_key) = make_self_signed_cert()
   println(
-    "\n[2] Full Sans-I/O QUIC Stack (TLS 1.3 + Stream + RESET + Datagram + 4MiB Uni Media):",
+    "\n[2] Full Sans-I/O QUIC Stack (TLS 1.3 + Stream + RESET + Datagram + \{memory_chunks} x 4096B Uni Media):",
   )
   bench_quic_in_memory(
     "QUIC + AES-128-GCM",
     [@record.Suite::Aes128Gcm],
     cert_der,
     priv_key,
-    1024,
+    memory_chunks,
     4096,
   )
   bench_quic_in_memory(
@@ -552,13 +562,13 @@ async fn main {
     [@record.Suite::ChaCha20Poly1305],
     cert_der,
     priv_key,
-    1024,
+    memory_chunks,
     4096,
   )
 
   println(
     "\n[3] Real OS UDP Loopback (moonbitlang/async UdpServer <-> UdpClient):",
   )
-  verify_real_udp_loopback(cert_der, priv_key)
+  verify_real_udp_loopback(cert_der, priv_key, chunks=udp_chunks)
   println("\n=== Probe Completed ===")
 }

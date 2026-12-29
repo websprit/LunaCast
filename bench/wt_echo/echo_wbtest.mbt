@@ -11,10 +11,11 @@ priv struct EchoPair {
 }
 
 ///|
-fn EchoPair::new(alpn~ : String = "h3") -> EchoPair raise {
-  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=10)
-  let cfg = { ..@driver.QuicServerConfig::default(), alpn: [alpn], }
-  let ep : @conn.Endpoint[@socket.Addr] = @driver.build_quic_endpoint(cfg, cert)
+fn echo_client(
+  cert_der : Bytes,
+  alpn : String,
+  wall : Int64,
+) -> @conn.Client raise {
   let scid = @driver.crypto_rand(8)
   let params = @conn.Limits::new(
     idle_timeout=30000UL,
@@ -27,9 +28,8 @@ fn EchoPair::new(alpn~ : String = "h3") -> EchoPair raise {
     datagram_frame=1200UL,
   ).params()
   params.push({ kind: @conn.Kind::InitialScid, value: scid, })
-  let tls = @driver.build_tls_client([cert.cert_der()][:], alpn=[alpn])
-  let wall = @async.now() / 1000L
-  let client = @conn.Client::new(
+  let tls = @driver.build_tls_client([cert_der][:], alpn=[alpn])
+  @conn.Client::new(
     tls,
     "localhost",
     @conn.encode(params[:]),
@@ -44,6 +44,15 @@ fn EchoPair::new(alpn~ : String = "h3") -> EchoPair raise {
       max_datagram_frame_size: 1200UL,
     },
   )
+}
+
+///|
+fn EchoPair::new(alpn~ : String = "h3") -> EchoPair raise {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=10)
+  let cfg = { ..@driver.QuicServerConfig::default(), alpn: [alpn], }
+  let ep : @conn.Endpoint[@socket.Addr] = @driver.build_quic_endpoint(cfg, cert)
+  let wall = @async.now() / 1000L
+  let client = echo_client(cert.cert_der(), alpn, wall)
   let pair : EchoPair = {
     ep,
     client,
@@ -192,24 +201,28 @@ test "WT echo rejects a non-HTTP/3 ALPN and duplicate control stream" {
 }
 
 ///|
-async test "HTTP harness sends the exact UTF-8 page with a pinned hash and no cache" {
+async test "the pinned HTTP harness and the UDP WebTransport listener agree on the live Origin and port" {
   let hash = format_hash_js_array(b"\x00\x80\xff")
   assert_eq(hash, "0,128,255")
-  let body = build_test_html("4242", hash)
-  assert_true(body.contains("https://127.0.0.1:4242/wt/echo"))
-  assert_true(body.contains("new Uint8Array([0,128,255])"))
   @async.with_timeout(5000, () => {
     @async.with_task_group(group => {
-      let mut bound : @socket.Addr? = None
+      let mut bound : (@socket.Addr, @socket.Addr, Bytes, Bytes)? = None
       group.spawn_bg(no_wait=true, () => {
-        serve_http_harness("0", "4242", hash, on_ready=addr => {
-          bound = Some(addr)
+        run_echo(["wt_echo", "0", "0"], on_ready=(http, udp, digest, der) => {
+          bound = Some((http, udp, digest, der))
         })
       })
       while bound is None {
         @async.pause()
       }
-      let socket = @socket.Tcp::connect(bound.unwrap())
+      let (http, udp, digest, der) = bound.unwrap()
+      assert_true(http.port() > 0 && udp.port() > 0)
+      assert_eq(digest.length(), 32)
+      let pin = format_hash_js_array(digest)
+      let body = build_test_html(udp.port().to_string(), pin)
+      assert_true(body.contains("https://\{udp}/wt/echo"))
+      assert_true(body.contains("new Uint8Array([\{pin}])"))
+      let socket = @socket.Tcp::connect(http)
       defer socket.close()
       socket.write(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
       let response = socket.read_all().text()
@@ -219,6 +232,68 @@ async test "HTTP harness sends the exact UTF-8 page with a pinned hash and no ca
         response.contains("Content-Length: \{@utf8.encode(body).length()}\r\n"),
       )
       assert_true(response.has_suffix("\r\n\r\n" + body))
+      let client = echo_client(der, "h3", @async.now() / 1000L)
+      let net = @socket.UdpClient(udp)
+      defer net.close()
+      let clock = @driver.MonotonicClock::start()
+      let buf = FixedArray::make(65536, b'\x00')
+      let mut requested = false
+      let mut sent = false
+      let reply = Buffer()
+      let echoed = Buffer()
+      let prefix = @webtransport_h3.encode_bidi_stream_header(0UL)
+      let mut complete = false
+      while !complete {
+        let now = clock.now_us()
+        for packet in client.poll_out(now) {
+          net.send(packet)
+        }
+        match @async.with_timeout_opt(20, () => net.recv(buf)) {
+          Some(n) => client.recv(Bytes::from_array(buf[:n]), clock.now_us())
+          None => client.tick(clock.now_us())
+        }
+        if !requested && client.is_connected() {
+          requested = true
+          client.write(
+            2UL,
+            @http3.control([
+              (0x08UL, 1UL),
+              (0x33UL, 1UL),
+              (@webtransport_h3.setting_wt_enabled, 1UL),
+            ]),
+          )
+          client.write(
+            0UL,
+            @http3.connect(
+              "https",
+              udp.to_string(),
+              "/wt/echo",
+              "webtransport-h3",
+              [@header.Header::of("origin", "http://\{http}")],
+            ),
+          )
+        }
+        for event in client.take_events() {
+          match event {
+            @conn.Event::Readable(1UL) => {
+              reply.write_bytesview(client.read(1UL)[:])
+              if client.finished(1UL) && !sent {
+                assert_eq(reply.to_bytes(), prefix + b"SERVER_INIT_HELLO")
+                client.write(4UL, prefix + b"live echo", fin=true)
+                sent = true
+              }
+            }
+            @conn.Event::Readable(4UL) => {
+              echoed.write_bytesview(client.read(4UL)[:])
+              complete = client.finished(4UL)
+            }
+            @conn.Event::Closed(code) => fail("echo closed with \{code}")
+            _ => ()
+          }
+        }
+      }
+      assert_true(sent)
+      assert_eq(echoed.to_bytes(), b"live echo")
     })
   })
 }

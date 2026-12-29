@@ -13,6 +13,8 @@ import {
 }
 
 import {
+  "moonbitlang/async/http",
+  "moonbitlang/async/socket",
   "websprit/lunacast/server",
 } for "wbtest"
 

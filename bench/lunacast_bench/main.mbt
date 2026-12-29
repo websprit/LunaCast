@@ -51,6 +51,20 @@ fn parse_int_arg(s : StringView, fallback : Int32) -> Int32 {
 }
 
 ///|
+async fn wait_for_worker_ack(path : String, attempts~ : Int32 = 500) -> String {
+  for _ in 0..<attempts {
+    if @fs.exists(path) {
+      return @fs.read_file(path).text()
+    }
+    @async.sleep(10)
+  }
+  guard @fs.exists(path) else {
+    fail("Missing mid-flight worker exit acknowledgement")
+  }
+  @fs.read_file(path).text()
+}
+
+///|
 async fn run_e2e_4w(
   server_ep : String,
   cert_der : Bytes,
@@ -122,16 +136,7 @@ async fn run_e2e_4w(
       // The harness atomically acknowledges the verified exit of slot 3.
       // Manual runs without an injector retain the normal pacing pause.
       if ack_path is Some(path) {
-        for _ in 0..<500 {
-          if @fs.exists(path) {
-            break
-          }
-          @async.sleep(10)
-        }
-        guard @fs.exists(path) else {
-          fail("Missing mid-flight worker exit acknowledgement")
-        }
-        @stdio.stdout.write(@fs.read_file(path).text())
+        @stdio.stdout.write(wait_for_worker_ack(path))
       } else {
         @async.sleep(150)
       }
@@ -609,22 +614,7 @@ async fn run_netem_cell(
     }
     t_send_start = @bench.monotonic_clock_start()
     for f in 1..<=num_frames {
-      let mut credit = mode.credit(pub_cli, payload_size)
-      if !mode.ready(credit) {
-        let blocked = @bench.monotonic_clock_start()
-        while pub_cli.is_established() && !mode.ready(credit) {
-          pub_cli.pump_once(wait_ms=2)
-          credit = mode.credit(pub_cli, payload_size)
-          if @bench.monotonic_clock_end(blocked) > 15_000_000.0 {
-            fail("publisher stalled before frame \{f}")
-          }
-        }
-        blocked_ms += @bench.monotonic_clock_end(blocked) / 1000.0
-      }
-      guard pub_cli.is_established() else {
-        fail("publisher disconnected before frame \{f}")
-      }
-      feedback.record(pub_cli, mode, credit)
+      blocked_ms += mode.admit(pub_cli, payload_size, f, feedback)
       let g = f.to_uint64()
       let props = mk_kf_props(g * 1_800UL)
       let wire_payload = match tx_enc {

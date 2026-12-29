@@ -3,7 +3,10 @@
 /// event loop with independent QUIC, SFrame and replay state per subscriber.
 /// A single address exercises one relay. With L2, slot 0 owns the track
 /// and the following slots serve disjoint sets of subscribers.
-async fn run_fanout(args : Array[String]) -> Unit {
+async fn run_fanout(
+  args : Array[String],
+  stderr~ : &@process.ProcessOutput = @stdio.stderr,
+) -> Unit {
   guard args[:] is [exe, _, targets, cert, dir, shards, subs, mbps, sf, frames] else {
     fail(
       "netem-fanout <addr[,addr...]> <cert_seed> <new_dir> <shards> <subs> <mbps> <sframe:0|1> <frames>",
@@ -39,7 +42,7 @@ async fn run_fanout(args : Array[String]) -> Unit {
               sf,
               frames,
             ],
-            stderr=@stdio.stderr,
+            stderr~,
           )
           let report = stdout.text()
           @fs.write_file(

@@ -11,7 +11,7 @@
 /// - `rss-stack-1000`: attach 1,000 active L2b (`H3WebTransportServer`) + L3 (`MoqtSession`
 ///   established + subscribed) + L4 (`RelayEngine` peer with active stream) connections.
 /// - `soak`: 30-minute equivalent (54,000 distinct heap-allocated 4 KiB frames @ 30fps across
-///   80 windowed tracks = 216 MiB injected) verifying strict 64 MiB global cache cap flatness.
+///   80 windowed tracks = 210.94 MiB injected) verifying the 64 MiB global cache cap.
 
 ///|
 fn mk_loc_props(ts : UInt64, independent : Bool, discardable : Bool) -> Bytes {
@@ -325,27 +325,51 @@ fn run_rss_probe(num_peers : Int32, full_stack : Bool) -> Unit {
 }
 
 ///|
-fn run_soak_frames(frames : Int32) -> Unit {
-  let engine = @relay.RelayEngine::new()
+let soak_tracks : Int32 = 80
+
+///|
+/// The default external publication limit is 64. Both soak modes need a
+/// single publisher with 80 active tracks and a subscriber on every track.
+fn setup_soak(
+  ns : Bytes,
+  slow~ : Bool,
+) -> (@relay.RelayEngine, @relay.PeerId, @relay.PeerId, @relay.PeerId?) {
+  let engine = @relay.RelayEngine::new(config={
+    ..@relay.RelayConfig::default(),
+    max_published_tracks_per_peer: soak_tracks,
+  })
   let pub_p = engine.add_peer().unwrap()
   let sub_p = engine.add_peer().unwrap()
-  let num_tracks = 80
-  for t = 0; t < num_tracks; t = t + 1 {
+  let slow_sub = if slow { Some(engine.add_peer().unwrap()) } else { None }
+  for t in 0..<soak_tracks {
     let tr : @wire.FullTrackName = {
-      track_ns: { parts: [b"soak", b"live"], },
+      track_ns: { parts: [ns, b"live"], },
       name: b"track-\{t}",
     }
-    ignore(
-      engine.register_publisher(
+    guard engine.register_publisher(
         pub_p,
         tr,
         t.to_uint64(),
         kind=Video,
         cache_mode=Windowed,
-      ),
-    )
-    ignore(engine.subscribe(sub_p, t.to_uint64() * 2UL, tr))
+      )
+      is Some(_) &&
+      engine.subscribe(sub_p, t.to_uint64() * 2UL, tr) is Ok(..) else {
+      abort("soak could not attach track \{t}")
+    }
+    if t == 0 && slow_sub is Some(peer) {
+      guard engine.subscribe(peer, 0UL, tr) is Ok(..) else {
+        abort("soak could not attach slow viewer")
+      }
+    }
   }
+  (engine, pub_p, sub_p, slow_sub)
+}
+
+///|
+fn run_soak_frames(frames : Int32) -> @relay.RelayStats {
+  let (engine, pub_p, sub_p, _) = setup_soak(b"soak", slow=false)
+  let num_tracks = soak_tracks
   let kf_props = mk_loc_props(0UL, true, false)
   let mut max_cache = 0L
   let t0 = @bench.monotonic_clock_start()
@@ -371,6 +395,7 @@ fn run_soak_frames(frames : Int32) -> Unit {
       data: frame_payload[:],
     }
     ignore(engine.on_object_chunk(pub_p, ch, now_ms))
+    engine.on_subgroup_finished(pub_p, alias_id, g, true, now_ms~)
     while true {
       match engine.poll_peer_next(sub_p, now_ms) {
         Idle => break
@@ -390,6 +415,10 @@ fn run_soak_frames(frames : Int32) -> Unit {
   }
   let elapsed_ms = @bench.monotonic_clock_end(t0) / 1000.0
   let st = engine.stats()
+  guard st.total_objects_in == frames.to_uint64() &&
+    st.total_objects_fanned_out == frames.to_uint64() else {
+    abort("simulated soak did not forward every input frame")
+  }
   guard max_cache > 0L && max_cache <= st.cache_cap_bytes else {
     abort("unexpected cache usage in simulated soak")
   }
@@ -397,6 +426,7 @@ fn run_soak_frames(frames : Int32) -> Unit {
   println(
     "\{label} tracks=\{num_tracks} frames=\{frames} elapsed_ms=\{elapsed_ms} max_cache_bytes=\{max_cache} final_cache_bytes=\{st.cache_bytes_used} cap_bytes=\{st.cache_cap_bytes} evicted_groups=\{st.cache_evicted_groups}",
   )
+  st
 }
 
 ///|
@@ -430,30 +460,9 @@ fn parse_pos_int(s : String, fallback : Int32) -> Int32 {
 /// then tears down every peer at the end to assert 0 residual peers, 0 residual tracks, and
 /// `cache_bytes_used == 0`!
 fn run_soak_wallclock(duration_sec : Int32) -> Unit {
-  let engine = @relay.RelayEngine::new()
-  let pub_p = engine.add_peer().unwrap()
-  let fast_sub = engine.add_peer().unwrap()
-  let slow_sub = engine.add_peer().unwrap()
-  let num_tracks = 80
-  for t = 0; t < num_tracks; t = t + 1 {
-    let tr : @wire.FullTrackName = {
-      track_ns: { parts: [b"wallsoak", b"live"], },
-      name: b"track-\{t}",
-    }
-    ignore(
-      engine.register_publisher(
-        pub_p,
-        tr,
-        t.to_uint64(),
-        kind=Video,
-        cache_mode=Windowed,
-      ),
-    )
-    ignore(engine.subscribe(fast_sub, t.to_uint64() * 2UL, tr))
-    if t == 0 {
-      ignore(engine.subscribe(slow_sub, 0UL, tr))
-    }
-  }
+  let (engine, pub_p, fast_sub, slow) = setup_soak(b"wallsoak", slow=true)
+  let slow_sub = slow.unwrap()
+  let num_tracks = soak_tracks
 
   let kf_props = mk_loc_props(0UL, true, false)
   let discard_props = mk_loc_props(0UL, false, true)
@@ -490,6 +499,9 @@ fn run_soak_wallclock(duration_sec : Int32) -> Unit {
         data: payload[:],
       }
       ignore(engine.on_object_chunk(pub_p, ch, now_ms))
+      if ch.end_of_group {
+        engine.on_subgroup_finished(pub_p, alias_id, g, true, now_ms~)
+      }
       while true {
         match engine.poll_peer_next(fast_sub, now_ms) {
           Idle => break
@@ -503,7 +515,9 @@ fn run_soak_wallclock(duration_sec : Int32) -> Unit {
         }
       }
       // Slow subscriber drains only every 16th step so Level 1/2 shedding continuously exercises reset paths!
-      if (step & 15) == 0 {
+      // Track zero appears every 80 iterations. Polling every 16 used to
+      // acknowledge every one of its frames. Drain only on its next keyframe.
+      if alias_id == 0UL && obj_id == 0UL {
         while true {
           match engine.poll_peer_next(slow_sub, now_ms) {
             Idle => break
@@ -540,6 +554,11 @@ fn run_soak_wallclock(duration_sec : Int32) -> Unit {
 
   let elapsed_ms = @bench.monotonic_clock_end(t0) / 1000.0
   let before_teardown = engine.stats()
+  // Two batches include the next keyframe of track zero. A slow viewer
+  // should have had its obsolete subgroup reset by that point.
+  if iter >= 2 && resets_seen == 0UL {
+    abort("wall-clock soak did not exercise slow viewer recovery")
+  }
   if max_cache > before_teardown.cache_cap_bytes {
     abort("GlobalCacheBudget exceeded during wall-clock soak")
   }
@@ -563,16 +582,28 @@ fn run_soak_wallclock(duration_sec : Int32) -> Unit {
 
 ///|
 fn main {
-  let args = @env.args()
+  let code = run_relay_bench(@env.args())
+  if code != 0 {
+    @env.exit(code)
+  }
+}
+
+///|
+fn run_relay_bench(
+  args : Array[String],
+  rounds~ : Int32 = 3000,
+  rss_peers~ : Int32 = 1000,
+  frames~ : Int32 = 54_000,
+) -> Int32 {
   let mode = if args.length() >= 2 { args[1] } else { "latency" }
   if mode == "rss-base" {
     run_rss_probe(0, false)
   } else if mode == "rss-relay-1000" {
-    run_rss_probe(1000, false)
+    run_rss_probe(rss_peers, false)
   } else if mode == "rss-stack-1000" {
-    run_rss_probe(1000, true)
+    run_rss_probe(rss_peers, true)
   } else if mode == "soak" {
-    run_soak_frames(54_000)
+    ignore(run_soak_frames(frames))
   } else if mode == "soak-wallclock" {
     let secs = if args.length() >= 3 { parse_pos_int(args[2], 3) } else { 3 }
     run_soak_wallclock(secs)
@@ -591,8 +622,9 @@ fn main {
       println(
         "Usage: phase4_relay_bench latency [subscribers] (1..\{limit}, default 100)",
       )
-      @env.exit(2)
+      return 2
     }
-    run_latency_bench(3000, subscribers, 4096)
+    run_latency_bench(rounds, subscribers, 4096)
   }
+  0
 }
