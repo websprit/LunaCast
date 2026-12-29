@@ -13,3 +13,11 @@ async test "phase 1 echoes a datagram and 32 KiB on an ephemeral UDP socket" {
   let (der, key) = make_self_signed_cert()
   @async.with_timeout(15000, () => verify_real_udp_loopback(der, key, chunks=8))
 }
+
+///|
+async test "phase 1 recovers the lost packet carrying the echo FIN" {
+  let (der, key) = make_self_signed_cert()
+  @async.with_timeout(15_000, () => {
+    verify_real_udp_loopback(der, key, chunks=8, drop_echo_fin=true)
+  })
+}

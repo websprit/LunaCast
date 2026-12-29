@@ -328,6 +328,7 @@ async fn verify_real_udp_loopback(
   cert_der : Bytes,
   priv_key : @x509.PrivateKey,
   chunks~ : Int32 = 256,
+  drop_echo_fin~ : Bool = false,
 ) -> Unit {
   let quic_cfg : @conn.Config = {
     ..@conn.Config::default(),
@@ -389,6 +390,7 @@ async fn verify_real_udp_loopback(
 
   let mut done = false
   let mut server_got_bytes = 0
+  let mut dropped_fin = false
   let mut client_got_bytes = 0
   let mut client_got_dgram = false
   let t0 = @async.now()
@@ -398,18 +400,39 @@ async fn verify_real_udp_loopback(
     // Server UDP loop
     group.spawn_bg(no_wait=true) <| () => {
       let buf = FixedArray::make(2048, b'\x00')
+      let mut echo_finished = false
+      let mut drop_next = false
       while !done {
-        let (n, from) = udp_srv.recvfrom(buf)
-        let pkt = Bytes::makei(n, i => buf[i])
+        // A lost or paced final packet may leave no inbound traffic to
+        // wake this endpoint. Drive the retransmit timer and drain output
+        // on idle UDP reads, just as the client does.
+        let incoming = @async.with_timeout_opt(20, () => udp_srv.recvfrom(buf))
         let us = now_us()
-        server.recv(pkt, from, us, wall=wall_now)
+        match incoming {
+          Some((n, from)) =>
+            server.recv(Bytes::makei(n, i => buf[i]), from, us, wall=wall_now)
+          None => server.tick(us)
+        }
         for conn in server.take_busy() {
           for ev in conn.take_events() {
             match ev {
               @conn.Event::Readable(sid) => {
+                // A repeat of the final STREAM frame can signal readable
+                // again. Only finish our half of this single stream once.
+                guard !echo_finished else { continue }
                 let data = conn.read(sid)
                 server_got_bytes += data.length()
-                conn.write(sid, data, fin=conn.finished(sid))
+                echo_finished = conn.finished(sid)
+                if drop_echo_fin && echo_finished {
+                  conn.set_stream_observer(
+                    Some((_, _, _, fin, repeat) => {
+                      if fin && !repeat {
+                        drop_next = true
+                      }
+                    }),
+                  )
+                }
+                conn.write(sid, data, fin=echo_finished)
               }
               @conn.Event::Datagram =>
                 for dg in conn.take_datagrams() {
@@ -420,6 +443,12 @@ async fn verify_real_udp_loopback(
           }
         }
         while server.poll_out(us) is Some((out, to)) {
+          // Apply simulated loss after QUIC commits the packet to flight.
+          if drop_next {
+            drop_next = false
+            dropped_fin = true
+            continue
+          }
           udp_srv.sendto(out, to)
         }
       }
@@ -434,7 +463,9 @@ async fn verify_real_udp_loopback(
     }
 
     let rbuf = FixedArray::make(2048, b'\x00')
-    while client_got_bytes < target_bytes || !client_got_dgram {
+    while !client.finished(0UL) ||
+          client_got_bytes < target_bytes ||
+          !client_got_dgram {
       match @async.with_timeout_opt(20, () => udp_cli.recv(rbuf)) {
         Some(n) => {
           let pkt = Bytes::makei(n, i => rbuf[i])
@@ -481,6 +512,9 @@ async fn verify_real_udp_loopback(
   }
   guard server_got_bytes == target_bytes && client_got_bytes == target_bytes else {
     fail("UDP echo length mismatch")
+  }
+  guard !drop_echo_fin || dropped_fin else {
+    fail("did not exercise loss on the final echo flight")
   }
   let one_way_mbps = target_bytes.to_double() * 8.0 / (secs * 1_000_000.0)
   println(
