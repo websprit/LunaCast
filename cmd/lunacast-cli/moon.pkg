@@ -21,3 +21,8 @@ import {
 pkgtype(kind: "executable")
 
 supported_targets = "native"
+
+// Async stdout from one case can land inside another case's Native
+// coverage JSON. Keep cases sequential within this executable.
+
+max_concurrent_tests = 1

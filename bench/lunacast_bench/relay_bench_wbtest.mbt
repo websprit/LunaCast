@@ -2,17 +2,9 @@
 let bench_test_seed : Bytes = Bytes::make(32, b'\x28')
 
 ///|
-/// Each workload already drives its own concurrent clients. Starting five
-/// relays on the test runner's shared event loop can starve a different
-/// workload's handshake before it gets to poll its socket.
-let bench_relay_slot : @async.Semaphore = @async.Semaphore(1)
-
-///|
-/// Keep the real QUIC endpoints and protocol negotiation but use a small,
-/// local workload. CI checks counts and integrity, never a machine's speed.
+/// The package runs one workload at a time. Its clients still exercise
+/// the real relay concurrently on the same event loop.
 async fn with_bench_relay(check : async (String, Bytes) -> Unit) -> Unit {
-  bench_relay_slot.acquire()
-  defer bench_relay_slot.release()
   let worker = @server.WorkerRuntime::new(
     @server.LunaCastConfig::default().with_overrides(
       listen_udp="127.0.0.1:0",

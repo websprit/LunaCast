@@ -170,14 +170,32 @@ async test "QUIC recording writes lossless MOQA, a seekable index and CMAF then 
         (10UL, 1UL, 1040000UL, delta),
         (11UL, 0UL, 1100000UL, rec_test_idr),
       ]
+      let path = dir + "/take_1.moqa"
+      let mut archived = @archive.moqa_magic.length().to_int64()
       for (g, obj, ts, bytes) in frames {
         let props = @client.build_loc_properties(Video, ts, obj == 0UL)
         sender.send_subgroup_object(1UL, g, obj, props[:], bytes[:])
-        assert_true(sender.wait_publish_drained(hold_ms=10))
+        assert_true(sender.wait_publish_drained())
+        // Each object travels on its own QUIC stream. A publisher ACK
+        // only reaches the relay. For this ordered GOP fixture, wait for
+        // the recorder's append before sending the next frame.
+        let encoded = @archive.encode_moqa_record({
+          track_key: "live/alice/video",
+          group_id: g,
+          subgroup_id: obj,
+          object_id: obj,
+          arrival_ms: 0UL, // fixed-width field
+          properties: props,
+          payload: bytes,
+        })
+        archived += encoded.length().to_int64()
+        while !@fs.exists(path) || @fs.file_size(path) < archived {
+          sender.pump_once(wait_ms=5)
+        }
+        assert_eq(@fs.file_size(path), archived)
       }
       assert_true(task.wait())
       sender.close_graceful()
-      let path = dir + "/take_1.moqa"
       let records = @archive.read_moqa_file(path)
       assert_eq(records.length(), 3)
       for index, rec in records {
