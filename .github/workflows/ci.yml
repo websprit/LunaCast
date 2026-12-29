@@ -461,7 +461,7 @@ jobs:
 
       - name: Test all 30 packages on Windows (Native) & 11 Sans-I/O packages (Wasm-GC)
         run: |
-          moon test --target native -j 4
+          ./scripts/test_windows_native.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           moon test --target wasm-gc --deny-warn . cid webtransport_h3 moqt/wire moqt/session loc msf sframe relay sfu wasm_sdk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
