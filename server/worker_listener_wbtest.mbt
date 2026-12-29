@@ -93,18 +93,30 @@ async test "bulk worker reports both live endpoints to the supervisor and isolat
         @async.sleep(2)
       }
       let peer = rt.ws_peers.values().to_array()[0]
-      // The reader answers control frames while awaiting the next stream.
-      group.spawn_bg(no_wait=true, () => {
-        while !@async.is_being_cancelled() {
-          let msg = ws.recv() catch { _ => return }
-          ignore(msg.read_all())
+      // Keep the reader inside the lifetime of the socket. Closing the
+      // underlying TCP handle cannot reliably wake a pending Windows read.
+      let mut reader_exited = false
+      @async.with_task_group(readers => {
+        readers.spawn_bg(no_wait=true, () => {
+          defer {
+            reader_exited = true
+          }
+          while !@async.is_being_cancelled() {
+            ignore(ws.recv().read_all())
+          }
+        })
+        while peer.delivery.last_pong_us is None {
+          @async.sleep(5)
         }
+        assert_true(peer.delivery.confirmed > 0L)
+        assert_eq(rt.ws_peers.length(), 1)
+        readers.return_immediately(())
       })
-      while peer.delivery.last_pong_us is None {
-        @async.sleep(5)
+      assert_true(reader_exited)
+      ws.send_close()
+      while !rt.ws_peers.is_empty() {
+        @async.sleep(2)
       }
-      assert_true(peer.delivery.confirmed > 0L)
-      assert_eq(rt.ws_peers.length(), 1)
     })
   })
   assert_true(rt.is_draining())
