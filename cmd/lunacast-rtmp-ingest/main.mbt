@@ -730,7 +730,10 @@ async fn accept_rtmps_tls(
 }
 
 ///|
-async fn run_ingest_server(o : IngestOpts) -> Unit {
+async fn run_ingest_server(
+  o : IngestOpts,
+  on_ready~ : (@socket.Addr) -> Unit = _ => (),
+) -> Unit {
   let trusted : Array[Bytes] = if !o.ca_cert.is_empty() {
     let raw = @fs.read_file(o.ca_cert).binary()
     @client.parse_trusted_certs(raw[:])
@@ -747,6 +750,7 @@ async fn run_ingest_server(o : IngestOpts) -> Unit {
   let bind_addr = @socket.Addr::parse(o.rtmp_listen[:])
   let server = @socket.TcpServer(bind_addr, reuse_addr=true)
   defer server.close()
+  on_ready(server.addr)
   let has_tls = !o.tls_cert_file.is_empty()
   @stdio.stdout.write(
     "LUNACAST_RTMP_READY listen=\{server.addr} tls=\{has_tls} relay=\{o.relay_addr}\n",

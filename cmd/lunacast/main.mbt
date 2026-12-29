@@ -23,61 +23,78 @@ fn format_pids(pids : ArrayView[Int32]) -> String {
 ///|
 async fn main {
   @signal.set_global_cancellation_signals([SIGINT, SIGTERM, SIGBREAK])
-  let raw_args = @env.args()
+  let status = run_lunacast(@env.args(), println, line => {
+    @stdio.stdout.write(line + "\n")
+  })
+  if status != 0 {
+    @env.exit(status)
+  }
+}
+
+///|
+async fn run_lunacast(
+  raw_args : Array[String],
+  emit : (String) -> Unit,
+  send_ready : async (String) -> Unit,
+) -> Int32 {
   let exe_path = if raw_args.length() > 0 { raw_args[0] } else { "lunacast" }
   if raw_args.length() >= 2 && raw_args[1] == "token" {
     match @server.run_token_subcommand(raw_args[2:]) {
       Ok(out) => {
-        println(out)
-        return
+        emit(out)
+        return 0
       }
       Err(msg) => {
-        println(
+        emit(
           "[LunaCast] token error: \{msg}\nRun 'lunacast token --help' for usage.",
         )
-        @env.exit(1)
+        return 1
       }
     }
   }
   for i = 1; i < raw_args.length(); i = i + 1 {
     let a = raw_args[i]
     if a == "--help" || a == "-h" {
-      println(@server.cli_usage_text())
-      return
+      emit(@server.cli_usage_text())
+      return 0
     }
     if a == "--version" || a == "-V" {
-      println(@server.version_string)
-      return
+      emit(@server.version_string)
+      return 0
     }
   }
 
   match @server.parse_cli_args(raw_args[:]) {
     Err(msg) => {
-      println("[LunaCast] CLI error: \{msg}\nUse --help for usage information.")
-      @env.exit(1)
+      emit("[LunaCast] CLI error: \{msg}\nUse --help for usage information.")
+      return 1
     }
     Ok(parsed_cfg) => {
       let cfg = match parsed_cfg.resolve_secret_files() {
         Ok(c) => c
         Err(msg) => {
-          println("[LunaCast] Secret file error: \{msg}")
-          @env.exit(1)
+          emit("[LunaCast] Secret file error: \{msg}")
+          return 1
         }
       }
       match cfg.validate_runtime_security() {
         Ok(_) => ()
         Err(msg) => {
-          println("[LunaCast] Security policy error: \{msg}")
-          @env.exit(1)
+          emit("[LunaCast] Security policy error: \{msg}")
+          return 1
         }
+      }
+      if cfg.role() is Router && cfg.worker_addrs().is_empty() {
+        emit(
+          "[LunaCast] CLI error: --role=router requires --worker-addrs=<ip:port,...>",
+        )
+        return 1
       }
       @async.with_task_group(group => {
         // Startup is also consumed over pipes. Avoid depending on libc's
         // line buffering when the optional native socket code is absent.
         let ready = fn(line : String) {
-          group.spawn_bg(allow_failure=true, () => {
-            @stdio.stdout.write(line + "\n")
-          })
+          group.spawn_bg(allow_failure=true, () => send_ready(line))
         }
         match cfg.role() {
           Standalone =>
@@ -124,20 +141,15 @@ async fn main {
               )
             })
           }
-          Router => {
-            if cfg.worker_addrs().is_empty() {
-              let msg = "--role=router requires --worker-addrs=<ip:port,...>"
-              println("[LunaCast] CLI error: \{msg}")
-              @env.exit(1)
-            }
+          Router =>
             @server.run_standalone_router(cfg, on_ready=(pub_a, ret_a, n_w) => {
               ready(
                 "LUNACAST_ROUTER_READY node=\{cfg.node_id()} listen=\{pub_a} return=\{ret_a} workers=\{n_w}",
               )
             })
-          }
         }
       })
+      0
     }
   }
 }

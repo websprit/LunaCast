@@ -45,3 +45,55 @@ test "H.264 dimensions use baseline and cropped high-profile SPS, rejecting trun
     assert_eq(h264_dimensions(raw), None)
   }
 }
+
+///|
+test "CMAF prefers track role and dimensions, ignores event timelines and waits for parameter sets" {
+  for
+    (role, expected) in [
+      ("camera", "video"),
+      ("screenshare", "screen"),
+      ("microphone", "audio"),
+    ] {
+    let d = @msf.MsfTrack::from_fields({
+      "name": Json::string("other"),
+      "role": Json::string(role),
+      "packaging": Json::string("loc"),
+      "isLive": Json::boolean(true),
+    })
+    assert_eq(media_kind("other", Some(d)), expected)
+  }
+  let events = @msf.MsfTrack::from_fields({
+    "name": Json::string("events"),
+    "eventType": Json::string("captions"),
+    "packaging": Json::string("eventtimeline"),
+    "isLive": Json::boolean(true),
+  })
+  assert_false(is_cmaf_track(Some(events)))
+  let description = @msf.MsfTrack::video(
+    "video",
+    codec="avc1.42e01e",
+    bitrate=120000L,
+    framerate=25.0,
+    width=320L,
+    height=240L,
+  )
+  let camera = TrackCmafState::new("demo/video", "sample", Some(description))
+  assert_eq(camera.duration, 3600U)
+  assert_true(camera.make_init(b"\x00\x00\x01\x41\x01") is None)
+  let short = b"\x00\x00\x00\x01\x67\x42\x00\x1e\x00\x00\x00\x01\x68\xee\x3c\x80"
+  let from_metadata = camera.make_init(short).unwrap()
+  let from_default = TrackCmafState::new("demo/video", "sample", None)
+    .make_init(short)
+    .unwrap()
+  assert_true(from_metadata != from_default)
+  let stereo = @msf.MsfTrack::audio(
+    "audio",
+    codec="opus",
+    bitrate=64000L,
+    samplerate=48000L,
+    channel_config="2",
+  )
+  let a = TrackCmafState::new("demo/audio", "sample", Some(stereo))
+  let mono = TrackCmafState::new("demo/audio", "sample", None)
+  assert_true(a.make_init(b"").unwrap() != mono.make_init(b"").unwrap())
+}

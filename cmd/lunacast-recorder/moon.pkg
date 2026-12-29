@@ -12,6 +12,10 @@ import {
   "websprit/lunacast/loc",
 }
 
+import {
+  "websprit/lunacast/server",
+} for "wbtest"
+
 pkgtype(kind: "executable")
 
 supported_targets = "native"

@@ -434,25 +434,17 @@ fn build_test_html(udp_port : String, hash_js : String) -> String {
 }
 
 ///|
-fn ascii_bytes(s : String) -> Bytes {
-  let buf = Buffer(capacity=s.length())
-  for ch in s {
-    buf.write_byte((ch.to_int() & 0xff).to_byte())
-  }
-  buf.to_bytes()
-}
-
-///|
 async fn serve_http_harness(
   http_port : String,
   udp_port : String,
   hash_js : String,
+  on_ready~ : (@socket.Addr) -> Unit = _ => (),
 ) -> Unit {
-  let body = ascii_bytes(build_test_html(udp_port, hash_js))
+  let body = @utf8.encode(build_test_html(udp_port, hash_js))
   let header_str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \{body.length()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
   let resp = {
     let b = Buffer(capacity=header_str.length() + body.length())
-    b.write_bytesview(ascii_bytes(header_str)[:])
+    b.write_bytesview(@utf8.encode(header_str)[:])
     b.write_bytesview(body[:])
     b.to_bytes()
   }
@@ -461,7 +453,8 @@ async fn serve_http_harness(
     reuse_addr=true,
   )
   defer tcp_srv.close()
-  println("[HTTP] Test harness ready at http://127.0.0.1:\{http_port}/")
+  on_ready(tcp_srv.addr)
+  println("[HTTP] Test harness ready at http://\{tcp_srv.addr}/")
   tcp_srv.run_forever(
     (conn, _peer) => {
       defer conn.close()
@@ -473,6 +466,32 @@ async fn serve_http_harness(
     },
     allow_failure=true,
   )
+}
+
+///|
+fn prune_echo_sessions(
+  ep : @conn.Endpoint[@socket.Addr],
+  conns : Map[Bytes, ConnCtx],
+  now_us : Int64,
+) -> Unit {
+  let now_ms = now_us / 1000L
+  let dead_cids : Array[Bytes] = []
+  for cid, ctx in conns {
+    guard ep.conns.get(cid) is Some(sess) else {
+      dead_cids.push(cid)
+      continue
+    }
+    if now_ms - ctx.last_evict_ms >= 250L {
+      ctx.last_evict_ms = now_ms
+      if ctx.wt.expire_early_streams(now_ms) > 0 &&
+        !flush_wt_actions(sess, ctx.wt, now_us) {
+        dead_cids.push(cid)
+      }
+    }
+  }
+  for cid in dead_cids {
+    conns.remove(cid)
+  }
 }
 
 ///|
@@ -507,29 +526,7 @@ async fn main {
       on_ready=addr => {
         println("[QUIC] Listening WebTransport h3 on https://\{addr}/wt/echo")
       },
-      on_drain=(ep, now_us) => {
-        let now_ms = now_us / 1000L
-        let dead_cids : Array[Bytes] = []
-        for cid, ctx in conns {
-          if !ep.conns.contains(cid) {
-            dead_cids.push(cid)
-            continue
-          }
-          if now_ms - ctx.last_evict_ms >= 250L {
-            ctx.last_evict_ms = now_ms
-            if ctx.wt.expire_early_streams(now_ms) > 0 {
-              if ep.conns.get(cid) is Some(sess) {
-                if !flush_wt_actions(sess, ctx.wt, now_us) {
-                  dead_cids.push(cid)
-                }
-              }
-            }
-          }
-        }
-        for cid in dead_cids {
-          conns.remove(cid)
-        }
-      },
+      on_drain=(ep, now_us) => prune_echo_sessions(ep, conns, now_us),
       on_session=(sess, now_us) => {
         handle_quic_session(sess, conns, allowed_origins, now_us)
       },

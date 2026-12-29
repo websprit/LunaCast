@@ -1,11 +1,17 @@
 import {
   "moonbitlang/core/env",
+  "moonbitlang/core/encoding/utf8",
   "moonbitlang/async",
   "moonbitlang/async/socket",
   "websprit/moonquic/conn",
   "websprit/lunacast/driver",
   "websprit/lunacast/webtransport_h3",
 }
+
+import {
+  "moonbitstack/moonhttp/header",
+  "moonbitstack/moonhttp/http3",
+} for "wbtest"
 
 pkgtype(kind: "executable")
 

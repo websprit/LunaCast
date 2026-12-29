@@ -226,15 +226,15 @@ fn annexb_is_non_vcl_prefix_unit(unit : BytesView) -> Bool {
     return false
   }
   let hdr = unit.unsafe_get(sc_len).to_int()
-  let h264_type = hdr & 0x1F
-  if (hdr & 0x80) == 0 &&
-    (h264_type == 6 || h264_type == 7 || h264_type == 8 || h264_type == 9) {
-    return true
-  }
   if (hdr & 0x81) == 0 && sc_len + 1 < n {
     let b1 = unit.unsafe_get(sc_len + 1).to_int()
     if (b1 & 0xF8) == 0 && (b1 & 0x07) != 0 {
       let h265_type = (hdr >> 1) & 0x3F
+      // Base-layer HEVC IDR headers 0x26/0x28 resemble AVC SEI/PPS when
+      // only the first byte is inspected. Emit the slice before the next VCL.
+      if h265_type == 19 || h265_type == 20 {
+        return false
+      }
       if h265_type == 32 ||
         h265_type == 33 ||
         h265_type == 34 ||
@@ -245,7 +245,9 @@ fn annexb_is_non_vcl_prefix_unit(unit : BytesView) -> Bool {
       }
     }
   }
-  false
+  let h264_type = hdr & 0x1F
+  (hdr & 0x80) == 0 &&
+  (h264_type == 6 || h264_type == 7 || h264_type == 8 || h264_type == 9)
 }
 
 ///|

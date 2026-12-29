@@ -107,6 +107,9 @@ fn bench_aead(name : String, suite : @crypto.Suite, packets : Int32) -> Unit {
     elapsed_ms.to_double() / 1000.0
   }
   // Both seal+protect and unprotect+open processed 1200 bytes each -> one-way duplex payload
+  guard opened_total == packets.to_int64() * payload.length().to_int64() else {
+    abort("unexpected number of unprotected payload bytes")
+  }
   let one_way_mb = packets.to_double() * 1200.0 / (1024.0 * 1024.0)
   let one_way_mbps = packets.to_double() * 1200.0 * 8.0 / (secs * 1_000_000.0)
   let pps = packets.to_double() / secs
@@ -261,6 +264,7 @@ fn bench_quic_in_memory(
   let mut wire_bytes : Int64 = 0L
 
   let t0 = @async.now()
+  let mut idle_ticks = 0
   while received_bytes < expected_bytes {
     // Keep server send buffer topped up without over-buffering
     while sent_chunks < total_chunks && sess.buffered(media_stream) < 262_144UL {
@@ -291,11 +295,19 @@ fn bench_quic_in_memory(
     }
     sim_us += 200L
     if !progress {
-      sess.core() |> ignore
+      idle_ticks += 1
+      if idle_ticks > 15_000 {
+        fail("in-memory QUIC transfer stalled")
+      }
       server.tick(sim_us)
       client.tick(sim_us)
       sim_us += 2_000L
+    } else {
+      idle_ticks = 0
     }
+  }
+  guard received_bytes == expected_bytes else {
+    fail("in-memory QUIC transfer length mismatch")
   }
   let elapsed_ms = @async.now() - t0
   let secs = if elapsed_ms <= 0L {
@@ -315,6 +327,7 @@ fn bench_quic_in_memory(
 async fn verify_real_udp_loopback(
   cert_der : Bytes,
   priv_key : @x509.PrivateKey,
+  chunks~ : Int32 = 256,
 ) -> Unit {
   let quic_cfg : @conn.Config = {
     ..@conn.Config::default(),
@@ -380,6 +393,7 @@ async fn verify_real_udp_loopback(
   let mut client_got_dgram = false
   let t0 = @async.now()
 
+  let target_bytes = chunks * 4096
   @async.with_task_group() <| group => {
     // Server UDP loop
     group.spawn_bg(no_wait=true) <| () => {
@@ -411,8 +425,7 @@ async fn verify_real_udp_loopback(
       }
     }
 
-    // Client UDP loop: send initial flight, then echo 1 MB over real OS UDP
-    let target_bytes = 1_048_576
+    // Client UDP loop: send initial flight, then echo the requested payload.
     let payload = Bytes::make(4096, b'\x3c')
     let mut sent_total = 0
     let mut dgram_sent = false
@@ -466,8 +479,10 @@ async fn verify_real_udp_loopback(
   } else {
     elapsed_ms.to_double() / 1000.0
   }
-  // Full echo: 1 MiB client->server + 1 MiB server->client (2 MiB total encrypted + UDP)
-  let one_way_mbps = 1_048_576.0 * 8.0 / (secs * 1_000_000.0)
+  guard server_got_bytes == target_bytes && client_got_bytes == target_bytes else {
+    fail("UDP echo length mismatch")
+  }
+  let one_way_mbps = target_bytes.to_double() * 8.0 / (secs * 1_000_000.0)
   println(
     "  [UDP loopback 127.0.0.1] srv_rx=\{server_got_bytes}B cli_rx=\{client_got_bytes}B dgram=\{client_got_dgram} in \{elapsed_ms}ms | \{one_way_mbps} Mbps full-echo (2x encrypted over real OS UDP)",
   )

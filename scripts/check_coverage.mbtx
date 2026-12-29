@@ -1,0 +1,196 @@
+----
+import {
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+----
+
+// Usage from the repository root: moon run --deny-warn scripts/check_coverage.mbtx
+// A fresh target directory prevents stale counters (including old source maps)
+// from making a partial run look complete.
+
+///|
+#derive(FromJson)
+struct FileReport {
+  name : String
+  coverage : Array[Json]
+}
+
+///|
+#derive(FromJson)
+struct Report {
+  source_files : Array[FileReport]
+}
+
+///|
+struct Lines {
+  hit : Int32
+  total : Int32
+}
+
+///|
+fn Lines::passes(self : Lines) -> Bool {
+  self.total > 0 && self.hit * 5 >= self.total * 4
+}
+
+///|
+fn Lines::add(self : Lines, other : Lines) -> Lines {
+  { hit: self.hit + other.hit, total: self.total + other.total, }
+}
+
+///|
+fn Lines::display(self : Lines, name : String) -> String {
+  let pct = if self.total == 0 { 0 } else { self.hit * 10000 / self.total }
+  let frac = (pct % 100).to_string().pad_start(2, '0')
+  let count = "\{self.hit}/\{self.total}".pad_start(12, ' ')
+  let result = if self.passes() { "ok" } else { "FAIL" }
+  "\{name.pad_end(32, ' ')} \{count}  \{pct / 100}.\{frac}%  \{result}"
+}
+
+///|
+fn pkg_of(path : String) -> String {
+  match path.rev_split_once("/") {
+    Some((dir, _)) => dir.to_owned()
+    None => "."
+  }
+}
+
+///|
+fn check(paths : Array[String], report : Report) -> Unit raise {
+  let missing : Set[String] = Set([])
+  let totals : Map[String, Lines] = Map([])
+  for path in paths {
+    if path.has_prefix("examples/consumer/") ||
+      path.has_prefix("vendor/") ||
+      path.has_prefix("scripts/") {
+      continue
+    }
+    if path == "moon.pkg" || path.has_suffix("/moon.pkg") {
+      totals[pkg_of(path)] = { hit: 0, total: 0, }
+    } else if path.has_suffix(".mbt") &&
+      !path.has_suffix("_test.mbt") &&
+      !path.has_suffix("_wbtest.mbt") {
+      missing.insert(path)
+    }
+  }
+  guard totals.length() == 30 else {
+    fail("Expected all 30 LunaCast packages, found \{totals.length()}")
+  }
+  let watched = ["server/ws_tls.mbt", "server/ws_qmux.mbt"]
+  let files : Map[String, Lines] = Map([])
+  let mut overall : Lines = { hit: 0, total: 0, }
+  for entry in report.source_files {
+    let path = entry.name.replace_all(old="\\", new="/")
+    if path.has_prefix("vendor/") || path.has_prefix("examples/consumer/") {
+      continue
+    }
+    guard missing.contains(path) && totals.get(pkg_of(path)) is Some(pkg) else {
+      fail("Unexpected or repeated source file: \{path}")
+    }
+    missing.remove(path)
+    let mut total = 0
+    let mut hit = 0
+    for counter in entry.coverage {
+      if counter is Null {
+        continue
+      }
+      let n : Int32 = @json.from_json(counter)
+      guard n >= 0 else { fail("Negative counter in \{path}") }
+      total += 1
+      if n > 0 {
+        hit += 1
+      }
+    }
+    let lines : Lines = { hit, total, }
+    totals[pkg_of(path)] = pkg.add(lines)
+    overall = overall.add(lines)
+    if watched.contains(path) {
+      files[path] = lines
+    }
+  }
+  guard missing.is_empty() else {
+    fail("Missing coverage: \{missing.to_array().join(", ")}")
+  }
+  let mut failed = false
+  let names = totals.keys().to_array()
+  names.sort()
+  for name in names + watched {
+    let lines = if totals.get(name) is Some(lines) {
+      lines
+    } else {
+      guard files.get(name) is Some(lines) else {
+        fail("Missing coverage: \{name}")
+      }
+      lines
+    }
+    println(lines.display(name))
+    if !lines.passes() {
+      failed = true
+    }
+  }
+  println(overall.display("LunaCast (all packages)"))
+  if failed {
+    fail(
+      "Each package and each watched WSS file must cover at least 80% of executable lines",
+    )
+  }
+}
+
+///|
+async fn measure() -> String {
+  let dir = @fs.tmpdir(prefix="lunacast-cov-")
+  defer @fs.rmdir(dir, recursive=true)
+  @shell.Cmd("moon", [
+    "test", "--target", "native", "--enable-coverage", "--target-dir", dir, "-j",
+    "4",
+  ]).run()
+  let log = dir + "/runtime.log"
+  {
+    let combined = @fs.create(log)
+    defer combined.close()
+    for name in @fs.readdir(dir, sort=true) {
+      if name.has_prefix("moonbit_coverage") && name.has_suffix(".txt") {
+        combined.write(@fs.read_file(dir + "/" + name))
+      }
+    }
+  }
+  let sources : Array[String] = []
+  @fs.walk(dir + "/native/debug/test", (base, names) => {
+    for name in names {
+      if name.has_suffix(".trace.source") {
+        sources.push(base + "/" + name)
+      }
+    }
+  })
+  guard !sources.is_empty() && @fs.exists(log) else {
+    fail("Missing MoonBit source maps or coverage counters")
+  }
+  let output = "_build/coverage/native.json"
+  @fs.mkdir("_build/coverage", recursive=true, allow_exist=true)
+  @shell.Cmd(
+    "moon",
+    ["coverage", "report", "-t", log, "-f", "coveralls", "-o", output] + sources,
+  ).run()
+  output
+}
+
+///|
+async fn main {
+  assert_true(Lines::{ hit: 4, total: 5, }.passes())
+  assert_false(Lines::{ hit: 79999, total: 100000, }.passes())
+  assert_false(Lines::{ hit: 0, total: 0, }.passes())
+  let path = match @env.args() {
+    [_] => measure()
+    [_, "--report", input] => input
+    _ => fail("Usage: check_coverage.mbtx [--report <coveralls.json>]")
+  }
+  let source = @shell.Cmd("git", [
+    "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.mbt",
+    "moon.pkg", "*/moon.pkg",
+  ]).output()
+  source.check()
+  let paths = source.stdout().split("\u0000").map(s => s.to_owned()).to_array()
+  check(paths, @json.from_json(@json.parse(@fs.read_file(path).text())))
+}

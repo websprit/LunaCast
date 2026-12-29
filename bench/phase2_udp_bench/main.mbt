@@ -229,6 +229,9 @@ async fn bench_inproc_echo(
   }
   let elapsed_us = clock.now_us() - t0_us
   let secs = elapsed_us.to_double() / 1_000_000.0
+  guard srv_rx == total_bytes && cli_rx == total_bytes else {
+    fail("in-process echo length mismatch")
+  }
   let one_way_mbps = total_bytes.to_double() * 8.0 / (secs * 1_000_000.0)
   println(
     "  [In-Proc Echo 127.0.0.1] \{total_bytes}B x2 (srv_rx=\{srv_rx}B, cli_rx=\{cli_rx}B) in \{elapsed_us / 1000L}ms | \{one_way_mbps} Mbps 1-way (\{one_way_mbps * 2.0} Mbps total encrypted UDP)",
@@ -319,6 +322,7 @@ async fn bench_inproc_uni_downlink(
   }
   let elapsed_us = clock.now_us() - t0_us
   let secs = elapsed_us.to_double() / 1_000_000.0
+  guard cli_rx == total_bytes else { fail("downlink length mismatch") }
   let mbps = total_bytes.to_double() * 8.0 / (secs * 1_000_000.0)
   println(
     "  [In-Proc Uni Downlink 127.0.0.1] \{cli_rx}B in \{elapsed_us / 1000L}ms | \{mbps} Mbps (single-core running BOTH server+client)",
@@ -326,7 +330,11 @@ async fn bench_inproc_uni_downlink(
 }
 
 ///|
-async fn run_dedicated_server(port : String, total_bytes : Int32) -> Unit {
+async fn run_dedicated_server(
+  port : String,
+  total_bytes : Int32,
+  on_ready~ : (@socket.Addr) -> Unit = addr => println("SERVER_READY \{addr}"),
+) -> Unit {
   let cert = bench_shared_p256_cert()
   let cfg : @driver.QuicServerConfig = {
     ..@driver.QuicServerConfig::high_throughput(bind_addr="127.0.0.1:\{port}"),
@@ -339,7 +347,7 @@ async fn run_dedicated_server(port : String, total_bytes : Int32) -> Unit {
   @driver.run_quic_udp_server(
     cfg,
     cert,
-    on_ready=addr => println("SERVER_READY \{addr}"),
+    on_ready~,
     on_session=(sess, _us) => {
       for ev in sess.take_events() {
         match ev {
@@ -410,6 +418,9 @@ async fn run_dedicated_client(port : String, total_bytes : Int32) -> Unit {
         rx_since_ack = 0
         flush()
       }
+    }
+    guard cli_rx == total_bytes else {
+      fail("dedicated client length mismatch")
     }
     client.close(0UL, b"done", clock.now_us(), application=true)
     flush()

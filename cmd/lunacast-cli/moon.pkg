@@ -4,6 +4,7 @@ import {
   "moonbitlang/core/json",
   "moonbitlang/async",
   "moonbitlang/async/fs",
+  "moonbitlang/async/io",
   "moonbitlang/async/signal",
   "moonbitlang/async/stdio",
   "websprit/lunacast/client",
@@ -11,6 +12,11 @@ import {
   "websprit/lunacast/moqt/wire",
   "websprit/lunacast/msf",
 }
+
+import {
+  "moonbitlang/async/pipe",
+  "websprit/lunacast/server",
+} for "wbtest"
 
 pkgtype(kind: "executable")
 

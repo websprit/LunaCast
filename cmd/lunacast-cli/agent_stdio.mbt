@@ -28,7 +28,14 @@ fn read_u32_be_view(v : BytesView, off : Int32) -> Int32 {
 }
 
 ///|
-async fn emit_stdio_frame(
+priv struct AgentChannel {
+  input : &@io.Reader
+  output : &@io.Writer
+}
+
+///|
+async fn AgentChannel::emit_frame(
+  self : AgentChannel,
   header_obj : Map[String, Json],
   payload : BytesView,
 ) -> Unit {
@@ -39,11 +46,12 @@ async fn emit_stdio_frame(
   write_u32_be_buf(out, json_bytes.length())
   out.write_bytesview(json_bytes[:])
   out.write_bytesview(payload)
-  @stdio.stdout.write(out.to_bytes())
+  self.output.write(out.to_bytes())
 }
 
 ///|
-async fn emit_stdio_ack(
+async fn AgentChannel::ack(
+  self : AgentChannel,
   seq : Int64,
   ok : Bool,
   stream_id~ : UInt64? = None,
@@ -60,7 +68,7 @@ async fn emit_stdio_ack(
   if !error.is_empty() {
     m["error"] = Json::string(error)
   }
-  emit_stdio_frame(m, b""[:])
+  self.emit_frame(m, b""[:])
 }
 
 ///|
@@ -177,7 +185,10 @@ fn infer_remote_sframe_identity(
 }
 
 ///|
-async fn run_agent_stdio(opts : CliOpts) -> Unit {
+async fn run_agent_stdio(
+  opts : CliOpts,
+  channel~ : AgentChannel = { input: @stdio.stdin, output: @stdio.stdout, },
+) -> Unit {
   if opts.addr.is_empty() {
     raise Failure::Failure("--addr <host:port> is required for agent-stdio")
   }
@@ -189,7 +200,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
     raise Failure::Failure("MOQT handshake failed or timed out")
   }
 
-  emit_stdio_frame(
+  channel.emit_frame(
     Map([
       ("ev", Json::string("ready")),
       ("track_media_kind", Json::boolean(true)),
@@ -214,7 +225,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
       let acc_buf = Buffer(capacity=16_384)
       let mut read_pos = 0
       while true {
-        let n = @stdio.stdin.read(scratch, offset=0, max_len=16_384) catch {
+        let n = channel.input.read(scratch, offset=0, max_len=16_384) catch {
           _ => 0
         }
         if n <= 0 {
@@ -237,7 +248,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             break
           }
           let jlen = read_u32_be_view(buf_bytes[:], off + 4)
-          if jlen < 0 || 4 + jlen > flen {
+          if jlen < 0 || jlen > flen - 4 {
             malformed = true
             break
           }
@@ -281,31 +292,27 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
         let jtext = @utf8.decode(jbytes[:]) catch { _ => "" }
         let parsed = Some(@json.parse(jtext[:])) catch { _ => None }
         guard parsed is Some(Object(m)) else {
-          emit_stdio_ack(0L, false, error="invalid command JSON object")
+          channel.ack(0L, false, error="invalid command JSON object")
           continue
         }
         let seq = json_get_i64(m, "seq", 0L)
         let op = json_get_str(m, "op")
         match op {
           "close" => {
-            emit_stdio_ack(seq, true)
+            channel.ack(seq, true)
             running = false
             break
           }
           "publish_track" =>
             match parse_cmd_track(m) {
-              None => emit_stdio_ack(seq, false, error="missing valid ns/track")
+              None => channel.ack(seq, false, error="missing valid ns/track")
               Some(tr) => {
                 let track_alias = json_get_u64(m, "alias", 0UL)
                 let hdr_str = json_get_str(m, "event_header")
                 let kind = parse_media_kind(json_get_str(m, "media_kind"))
                 if (kind is None && m.contains("media_kind")) ||
                   (!hdr_str.is_empty() && kind is Some(k) && k != Data) {
-                  emit_stdio_ack(
-                    seq,
-                    false,
-                    error="invalid media_kind for track",
-                  )
+                  channel.ack(seq, false, error="invalid media_kind for track")
                   continue
                 }
                 let media_kind = if hdr_str.is_empty() {
@@ -326,9 +333,8 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
                     props,
                     media_kind?,
                   ) {
-                  Some(bsid) => emit_stdio_ack(seq, true, stream_id=Some(bsid))
-                  None =>
-                    emit_stdio_ack(seq, false, error="publish_track failed")
+                  Some(bsid) => channel.ack(seq, true, stream_id=Some(bsid))
+                  None => channel.ack(seq, false, error="publish_track failed")
                 }
               }
             }
@@ -339,11 +345,11 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             )
             let ok = cli.send_publish_done(bsid, status_code=code)
             ignore(cli.close_request_stream(bsid))
-            emit_stdio_ack(seq, ok)
+            channel.ack(seq, ok)
           }
           "subscribe_track" =>
             match parse_cmd_track(m) {
-              None => emit_stdio_ack(seq, false, error="missing valid ns/track")
+              None => channel.ack(seq, false, error="missing valid ns/track")
               Some(tr) => {
                 let rdv = json_get_u64(m, "rdv_ms", 5000UL)
                 let is_ev = json_get_bool(m, "is_event_timeline", false)
@@ -366,16 +372,16 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
                   []
                 }
                 match cli.subscribe_track_with_params(tr, params) {
-                  Some(bsid) => emit_stdio_ack(seq, true, stream_id=Some(bsid))
+                  Some(bsid) => channel.ack(seq, true, stream_id=Some(bsid))
                   None =>
-                    emit_stdio_ack(seq, false, error="subscribe_track failed")
+                    channel.ack(seq, false, error="subscribe_track failed")
                 }
               }
             }
           "unsubscribe_track" => {
             let bsid = json_get_u64(m, "stream_id", 0UL)
             let ok = cli.cancel_request_stream(bsid)
-            emit_stdio_ack(seq, ok)
+            channel.ack(seq, ok)
           }
           "open_subgroup" => {
             let track_alias = json_get_u64(m, "alias", 0UL)
@@ -388,7 +394,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
               subgroup_id=sgid,
               priority=prio,
             )
-            emit_stdio_ack(seq, true, stream_id=Some(usid))
+            channel.ack(seq, true, stream_id=Some(usid))
           }
           "send_object" | "write_subgroup_object" => {
             let writing = op == "write_subgroup_object"
@@ -398,7 +404,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             let oid = json_get_u64(m, "object_id", 0UL)
             let media_kind = parse_media_kind(json_get_str(m, "media_kind"))
             if media_kind is None && m.contains("media_kind") {
-              emit_stdio_ack(seq, false, error="invalid media_kind")
+              channel.ack(seq, false, error="invalid media_kind")
               continue
             }
             let ts_us = json_get_u64(m, "timestamp_us", 0UL)
@@ -423,7 +429,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
               )
             }
             guard props is Some(props) else {
-              emit_stdio_ack(
+              channel.ack(
                 seq,
                 false,
                 error="invalid publication or inconsistent media_kind",
@@ -440,7 +446,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             }
             match enc_res {
               Err(e) =>
-                emit_stdio_ack(seq, false, error="sframe encrypt failed: \{e}")
+                channel.ack(seq, false, error="sframe encrypt failed: \{e}")
               Ok(wire_pay) if !writing => {
                 cli.send_subgroup_object(
                   track_alias,
@@ -449,7 +455,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
                   props[:],
                   wire_pay[:],
                 )
-                emit_stdio_ack(seq, true)
+                channel.ack(seq, true)
               }
               Ok(wire_pay) => {
                 let ok = cli.write_subgroup_object(
@@ -459,7 +465,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
                   wire_pay[:],
                   fin~,
                 )
-                emit_stdio_ack(
+                channel.ack(
                   seq,
                   ok,
                   error=if ok { "" } else { "write_subgroup_object failed" },
@@ -470,13 +476,13 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
           "finish_subgroup" => {
             let usid = json_get_u64(m, "stream_id", 0UL)
             let ok = cli.finish_subgroup_stream(usid)
-            emit_stdio_ack(seq, ok)
+            channel.ack(seq, ok)
           }
           "abort_subgroup" => {
             let usid = json_get_u64(m, "stream_id", 0UL)
             let code = json_get_u64(m, "code", @wire.reset_cancelled)
             let ok = cli.abort_subgroup_stream(usid, code~)
-            emit_stdio_ack(seq, ok)
+            channel.ack(seq, ok)
           }
           "publish_event_timeline" => {
             let track_alias = json_get_u64(m, "alias", 0UL)
@@ -492,11 +498,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             }
             match recs_opt {
               None =>
-                emit_stdio_ack(
-                  seq,
-                  false,
-                  error="invalid eventtimeline records",
-                )
+                channel.ack(seq, false, error="invalid eventtimeline records")
               Some(recs) => {
                 // The timeline encoder supplies its own properties. Use the
                 // same publication binding as the other object commands.
@@ -507,7 +509,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
                     media_kind=Data,
                   )
                   is Some(_) else {
-                  emit_stdio_ack(
+                  channel.ack(
                     seq,
                     false,
                     error="invalid event timeline media_kind",
@@ -529,11 +531,11 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
                   props[:],
                   pay[:],
                 )
-                emit_stdio_ack(seq, true)
+                channel.ack(seq, true)
               }
             }
           }
-          _ => emit_stdio_ack(seq, false, error="unknown op: \{op}")
+          _ => channel.ack(seq, false, error="unknown op: \{op}")
         }
       }
       if !running {
@@ -607,7 +609,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
                 }
                 tracks_j.push(Json::object(item.fields()))
               }
-              emit_stdio_frame(
+              channel.emit_frame(
                 Map([
                   ("ev", Json::string("rx_catalog")),
                   ("ns", Json::string(ns_s)),
@@ -630,7 +632,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             let recs_parsed = @json.parse(@msf.encode_event_timeline(recs)[:]) catch {
               _ => Json::array([])
             }
-            emit_stdio_frame(
+            channel.emit_frame(
               Map([
                 ("ev", Json::string("rx_event_timeline")),
                 ("ns", Json::string(ns_s)),
@@ -690,7 +692,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
               )
               hdr_m["voice_activity"] = Json::boolean(meta.voice_activity())
             }
-            emit_stdio_frame(hdr_m, plain[:])
+            channel.emit_frame(hdr_m, plain[:])
           }
         }
       }
@@ -707,7 +709,7 @@ async fn run_agent_stdio(opts : CliOpts) -> Unit {
             )
           None => ("", "")
         }
-        emit_stdio_frame(
+        channel.emit_frame(
           Map([
             ("ev", Json::string("rx_subgroup_reset")),
             ("ns", Json::string(ns_s)),

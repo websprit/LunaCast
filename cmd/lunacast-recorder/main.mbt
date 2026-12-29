@@ -269,8 +269,8 @@ fn parse_rec_opts(args : ArrayView[String]) -> Result[RecOpts, String] {
         match get_v() {
           Ok(v) =>
             match parse_u64_dec(v[:]) {
-              Some(n) => o.max_objects = n.to_int()
-              None => return Err("invalid --max-objects: \{v}")
+              Some(n) if n <= 0x7FFF_FFFFUL => o.max_objects = n.to_int()
+              _ => return Err("invalid --max-objects: \{v}")
             }
           Err(e) => return Err(e)
         }
@@ -278,8 +278,8 @@ fn parse_rec_opts(args : ArrayView[String]) -> Result[RecOpts, String] {
         match get_v() {
           Ok(v) =>
             match parse_u64_dec(v[:]) {
-              Some(n) => o.max_seconds = n.to_int()
-              None => return Err("invalid --max-seconds: \{v}")
+              Some(n) if n <= 0x7FFF_FFFFUL => o.max_seconds = n.to_int()
+              _ => return Err("invalid --max-seconds: \{v}")
             }
           Err(e) => return Err(e)
         }
@@ -287,8 +287,8 @@ fn parse_rec_opts(args : ArrayView[String]) -> Result[RecOpts, String] {
         match get_v() {
           Ok(v) =>
             match parse_u64_dec(v[:]) {
-              Some(n) => o.hold_ms = n.to_int()
-              None => return Err("invalid --hold-ms: \{v}")
+              Some(n) if n <= 0x7FFF_FFFFUL => o.hold_ms = n.to_int()
+              _ => return Err("invalid --hold-ms: \{v}")
             }
           Err(e) => return Err(e)
         }

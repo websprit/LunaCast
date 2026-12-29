@@ -454,7 +454,10 @@ async fn open_publication(
 }
 
 ///|
-async fn run_publish(opts : CliOpts) -> Unit {
+async fn run_publish(
+  opts : CliOpts,
+  stdin~ : &@io.Reader = @stdio.stdin,
+) -> Unit {
   let track = require_track(opts)
   let sframe_opt = build_sframe_adapter(opts)
   let cfg = build_client_config(opts)
@@ -516,7 +519,7 @@ async fn run_publish(opts : CliOpts) -> Unit {
   defer (if input is Some(f) { f.close() })
   while splitter.input_error() is None {
     let n = match input {
-      None => @stdio.stdin.read(scratch, offset=0, max_len=16_384)
+      None => stdin.read(scratch, offset=0, max_len=16_384)
       Some(f) => f.read(scratch, offset=0, max_len=16_384)
     }
     if n <= 0 {

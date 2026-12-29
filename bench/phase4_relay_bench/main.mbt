@@ -316,13 +316,16 @@ fn run_rss_probe(num_peers : Int32, full_stack : Bool) -> Unit {
       live_sessions += 1
     }
   }
+  if live_sessions != conns.length() || sent != num_peers.to_uint64() * 10UL {
+    abort("RSS sample did not retain the full fan-out")
+  }
   println(
     "RSS_PROBE full_stack=\{full_stack} peers=\{num_peers} live_sessions=\{live_sessions} sent=\{sent} cache_bytes=\{engine.stats().cache_bytes_used}",
   )
 }
 
 ///|
-fn run_soak_30min() -> Unit {
+fn run_soak_frames(frames : Int32) -> Unit {
   let engine = @relay.RelayEngine::new()
   let pub_p = engine.add_peer().unwrap()
   let sub_p = engine.add_peer().unwrap()
@@ -346,7 +349,7 @@ fn run_soak_30min() -> Unit {
   let kf_props = mk_loc_props(0UL, true, false)
   let mut max_cache = 0L
   let t0 = @bench.monotonic_clock_start()
-  for f = 0; f < 54_000; f = f + 1 {
+  for f = 0; f < frames; f = f + 1 {
     let alias_id = (f % num_tracks).to_uint64()
     let g = (f / num_tracks).to_uint64()
     let now_ms = (f * 33).to_uint64()
@@ -387,8 +390,12 @@ fn run_soak_30min() -> Unit {
   }
   let elapsed_ms = @bench.monotonic_clock_end(t0) / 1000.0
   let st = engine.stats()
+  guard max_cache > 0L && max_cache <= st.cache_cap_bytes else {
+    abort("unexpected cache usage in simulated soak")
+  }
+  let label = if frames == 54_000 { "SOAK_30MIN" } else { "SOAK_FRAMES" }
   println(
-    "SOAK_30MIN tracks=\{num_tracks} frames=54000 elapsed_ms=\{elapsed_ms} max_cache_bytes=\{max_cache} final_cache_bytes=\{st.cache_bytes_used} cap_bytes=\{st.cache_cap_bytes} evicted_groups=\{st.cache_evicted_groups}",
+    "\{label} tracks=\{num_tracks} frames=\{frames} elapsed_ms=\{elapsed_ms} max_cache_bytes=\{max_cache} final_cache_bytes=\{st.cache_bytes_used} cap_bytes=\{st.cache_cap_bytes} evicted_groups=\{st.cache_evicted_groups}",
   )
 }
 
@@ -565,7 +572,7 @@ fn main {
   } else if mode == "rss-stack-1000" {
     run_rss_probe(1000, true)
   } else if mode == "soak" {
-    run_soak_30min()
+    run_soak_frames(54_000)
   } else if mode == "soak-wallclock" {
     let secs = if args.length() >= 3 { parse_pos_int(args[2], 3) } else { 3 }
     run_soak_wallclock(secs)

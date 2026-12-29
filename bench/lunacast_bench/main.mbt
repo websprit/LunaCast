@@ -41,13 +41,21 @@ fn parse_int_arg(s : StringView, fallback : Int32) -> Int32 {
     if c < 48 || c > 57 {
       return fallback
     }
-    acc = acc * 10 + (c - 48)
+    let digit = c - 48
+    if acc > (0x7FFF_FFFF - digit) / 10 {
+      return fallback
+    }
+    acc = acc * 10 + digit
   }
   acc
 }
 
 ///|
-async fn run_e2e_4w(server_ep : String, cert_der : Bytes) -> Unit {
+async fn run_e2e_4w(
+  server_ep : String,
+  cert_der : Bytes,
+  ack_path~ : String? = None,
+) -> String {
   let num_subs = 8
   let track : @wire.FullTrackName = {
     track_ns: { parts: [b"bench", b"phase5"], },
@@ -59,28 +67,37 @@ async fn run_e2e_4w(server_ep : String, cert_der : Bytes) -> Unit {
     cert_der,
     high_throughput=true,
   )
-  if !pub_cli.wait_established(max_steps=120) {
-    abort("publisher failed establishing MOQT session")
+  defer pub_cli.close()
+  guard pub_cli.wait_established(max_steps=120) else {
+    fail("publisher failed establishing MOQT session")
   }
-  ignore(pub_cli.publish_track(track, 0UL))
+  guard pub_cli.publish_track(track, 0UL) else {
+    fail("publisher request failed")
+  }
   for i = 0; i < 30 && pub_cli.pub_ok_count() == 0; i = i + 1 {
     pub_cli.pump_once(wait_ms=8)
   }
+  guard pub_cli.pub_ok_count() > 0 else { fail("publisher not acknowledged") }
   // Allow L2 Loopback `PubNs` announcement to reach all 4 sibling OS worker processes.
   @async.sleep(80)
 
   let subs : Array[@testkit.MoqtNetClient] = Array(capacity=num_subs)
+  defer (for sc in subs {
+    sc.close()
+  })
   for s = 0; s < num_subs; s = s + 1 {
     let sc = @testkit.MoqtNetClient::connect(
       server_ep,
       cert_der,
       high_throughput=true,
     )
-    if !sc.wait_established(max_steps=120) {
-      abort("subscriber \{s} failed establishing MOQT session")
-    }
-    ignore(sc.subscribe_track(track))
     subs.push(sc)
+    guard sc.wait_established(max_steps=120) else {
+      fail("subscriber \{s} failed establishing MOQT session")
+    }
+    guard sc.subscribe_track(track) else {
+      fail("subscriber \{s} request failed")
+    }
   }
 
   for step = 0; step < 30; step = step + 1 {
@@ -104,7 +121,7 @@ async fn run_e2e_4w(server_ep : String, cert_der : Bytes) -> Unit {
       @stdio.stdout.write("BENCH_4W_MIDFLIGHT\n")
       // The harness atomically acknowledges the verified exit of slot 3.
       // Manual runs without an injector retain the normal pacing pause.
-      if @env.get_env_var("LUNACAST_4W_ACK") is Some(path) {
+      if ack_path is Some(path) {
         for _ in 0..<500 {
           if @fs.exists(path) {
             break
@@ -178,13 +195,7 @@ async fn run_e2e_4w(server_ep : String, cert_der : Bytes) -> Unit {
   }
   let elapsed_ms = @bench.monotonic_clock_end(t0) / 1000.0
 
-  pub_cli.close()
-  for sc in subs {
-    sc.close()
-  }
-  @stdio.stdout.write(
-    "BENCH_4W_OK subs=\{num_subs} surviving_subs=\{surviving_subs} groups=30 total_received=\{total_rx} port_migrations=\{migrations} elapsed_ms=\{elapsed_ms} detail=[\{detail_sb.to_string()}]\n",
-  )
+  "BENCH_4W_OK subs=\{num_subs} surviving_subs=\{surviving_subs} groups=30 total_received=\{total_rx} port_migrations=\{migrations} elapsed_ms=\{elapsed_ms} detail=[\{detail_sb.to_string()}]\n"
 }
 
 ///|
@@ -228,7 +239,7 @@ async fn run_rss_clients(
   cert_der : Bytes,
   num_conns : Int32,
   hold_ms : Int32,
-) -> Unit {
+) -> Int32 {
   guard num_conns > 0 else { fail("rss-clients needs at least one subscriber") }
   let track : @wire.FullTrackName = {
     track_ns: { parts: [b"rss", b"fullstack"], },
@@ -281,6 +292,7 @@ async fn run_rss_clients(
     "RSS_CLIENTS_READY conns=\{num_conns} delivered=\{delivered}\n",
   )
   @async.sleep(hold_ms)
+  delivered
 }
 
 ///|
@@ -392,7 +404,10 @@ async fn run_netem_cell(
   bitrate_mbps : Int32,
   sframe_on : Bool,
   num_frames : Int32,
-) -> Unit {
+  quic_cc~ : String = @env.get_env_var("NETEM_CC").unwrap_or("newreno"),
+  window~ : String = @env.get_env_var("NETEM_WINDOW").unwrap_or("auto"),
+  deadline~ : String = @env.get_env_var("NETEM_DELIVERY_MS").unwrap_or("0"),
+) -> String {
   let tag = (@async.now() & 0xFFFF_FFFFL).to_string()
   let track : @wire.FullTrackName = {
     track_ns: {
@@ -416,11 +431,15 @@ async fn run_netem_cell(
     num_frames <= 100000 else {
     fail("netem expects 1..255 subscribers, 1..100 Mbps, 1..100000 frames")
   }
-  let quic_cc = @env.get_env_var("NETEM_CC").unwrap_or("newreno")
   guard quic_cc == "newreno" || quic_cc == "bbr" else {
     fail("NETEM_CC must be newreno or bbr")
   }
-  let window = @env.get_env_var("NETEM_WINDOW").unwrap_or("auto")
+  let deadline_ms = parse_int_arg(deadline[:], -1)
+  guard deadline_ms >= 0 &&
+    deadline_ms <= 60_000 &&
+    deadline_ms.to_string() == deadline else {
+    fail("NETEM_DELIVERY_MS must be 0..60000")
+  }
   // Nominal 50 fps, excluding protocol and SFrame overhead.
   let payload_size = bitrate_mbps * 2500
   let mode = NetemWindow::parse(window)
@@ -468,13 +487,6 @@ async fn run_netem_cell(
   let e2e_samples : Array[Double] = []
   let scheduled_samples : Array[Double] = []
   let feedback = NetemFeedback::new()
-  let deadline = @env.get_env_var("NETEM_DELIVERY_MS").unwrap_or("0")
-  let deadline_ms = parse_int_arg(deadline[:], -1)
-  guard deadline_ms >= 0 &&
-    deadline_ms <= 60_000 &&
-    deadline_ms.to_string() == deadline else {
-    fail("NETEM_DELIVERY_MS must be 0..60000")
-  }
   let mut total_rx = 0
   let mut auth_errs = 0
   let mut closed_early = 0
@@ -673,14 +685,11 @@ async fn run_netem_cell(
   let transport = feedback.summary(pub_cli)
 
   let sf_str = if sframe_on { "true" } else { "false" }
-  @stdio.stdout.write(
-    "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"setup_retries\":\{setup_retries.val},\"initial_restarts\":\{initial_restarts.val},\"closed_early\":\{closed_early},\"publish_ms\":\{publish_ms},\"blocked_ms\":\{blocked_ms},\"offered_mbps\":\{offered_mbps},\"delivery_timeout_ms\":\{deadline_ms},\"quic_cc\":\"\{actual_cc}\",\"window_mode\":\"\{window}\",\"scheduled_p99_ms\":\{scheduled_p99},\"scheduled_max_ms\":\{scheduled_max},\"scheduled_over_1s\":\{scheduled_slow},\"media_elapsed_ms\":\{media_elapsed_ms},\"transport\":\{transport.stringify()},\"elapsed_ms\":\{total_elapsed_ms}}\n",
-  )
+  "{\"subs\":\{num_subs},\"bitrate_mbps\":\{bitrate_mbps},\"sframe\":\{sf_str},\"frames\":\{num_frames},\"received\":\{total_rx},\"expected\":\{expected_rx},\"delivery_pct\":\{delivery_pct},\"first_frame_p50_ms\":\{ff_p50},\"first_frame_p95_ms\":\{ff_p95},\"e2e_p50_ms\":\{e2e_p50},\"e2e_p95_ms\":\{e2e_p95},\"e2e_p99_ms\":\{e2e_p99},\"auth_errors\":\{auth_errs},\"setup_retries\":\{setup_retries.val},\"initial_restarts\":\{initial_restarts.val},\"closed_early\":\{closed_early},\"publish_ms\":\{publish_ms},\"blocked_ms\":\{blocked_ms},\"offered_mbps\":\{offered_mbps},\"delivery_timeout_ms\":\{deadline_ms},\"quic_cc\":\"\{actual_cc}\",\"window_mode\":\"\{window}\",\"scheduled_p99_ms\":\{scheduled_p99},\"scheduled_max_ms\":\{scheduled_max},\"scheduled_over_1s\":\{scheduled_slow},\"media_elapsed_ms\":\{media_elapsed_ms},\"transport\":\{transport.stringify()},\"elapsed_ms\":\{total_elapsed_ms}}\n"
 }
 
 ///|
-async fn main {
-  let args = @env.args()
+async fn run_benchmark(args : Array[String]) -> Unit {
   if args.length() < 4 {
     println(
       "Usage: lunacast_bench <e2e-4w|rss-clients|netem-cell|netem-fanout|netem-shard> <server_addr> <cert_seed_hex> [args...]",
@@ -691,12 +700,18 @@ async fn main {
   let server_ep = args[2]
   guard @server.decode_hex_bytes(args[3][:]) is Some(seed) &&
     seed.length() == 32 else {
-    abort("expected 64-char hex cert seed")
+    fail("expected 64-char hex cert seed")
   }
   let base_cfg = @server.LunaCastConfig::default()
   let cert = @server.derive_public_cert(base_cfg.with_overrides(cert_seed=seed))
   if mode == "e2e-4w" {
-    run_e2e_4w(server_ep, cert.cert_der())
+    @stdio.stdout.write(
+      run_e2e_4w(
+        server_ep,
+        cert.cert_der(),
+        ack_path=@env.get_env_var("LUNACAST_4W_ACK"),
+      ),
+    )
   } else if mode == "rss-clients" {
     let cnt = if args.length() >= 5 {
       parse_int_arg(args[4][:], 100)
@@ -708,7 +723,7 @@ async fn main {
     } else {
       600
     }
-    run_rss_clients(server_ep, cert.cert_der(), cnt, hold)
+    ignore(run_rss_clients(server_ep, cert.cert_der(), cnt, hold))
   } else if mode == "netem-fanout" {
     run_fanout(args)
   } else if mode == "netem-shard" {
@@ -723,8 +738,15 @@ async fn main {
     } else {
       12
     }
-    run_netem_cell(server_ep, cert.cert_der(), subs, mbps, sf, frames)
+    @stdio.stdout.write(
+      run_netem_cell(server_ep, cert.cert_der(), subs, mbps, sf, frames),
+    )
   } else {
-    abort("unknown mode: \{mode}")
+    fail("unknown mode: \{mode}")
   }
+}
+
+///|
+async fn main {
+  run_benchmark(@env.args())
 }

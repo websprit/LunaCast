@@ -16,6 +16,11 @@ import {
   "websprit/lunacast/rtmp",
 }
 
+import {
+  "websprit/lunacast/server",
+  "moonbitlang/async/tls" @async_tls,
+} for "wbtest"
+
 pkgtype(kind: "executable")
 
 supported_targets = "native"
