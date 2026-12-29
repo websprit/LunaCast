@@ -49,6 +49,16 @@ moon bench --target wasm-gc --deny-warn examples/consumer/core/datagram_bench_te
 
 运行 `./scripts/test_cli_e2e.sh` 可自动端到端校验明文、`RFC 9605 SFrame` Annex-B 推拉 SHA-256 一致性、`fetch` 缓存拉取与 `probe --json`。
 
+要直接验证[已发布的 Linux AMD64 程序](https://github.com/websprit/LunaCast/releases/latest)，先用 `SHA256SUMS.txt` 核验归档再解压。在当前源码仓库根目录用 Bash 执行以下命令，确保 PATH 中有 Python 3 和 `shasum`。将 `release` 改为解压后的目录。
+
+```sh
+release=/path/to/lunacast-0.2.14-linux-amd64
+./scripts/test_cli_e2e.sh --bin-dir "$release/bin"
+./scripts/test_cli_e2e.sh --bin-dir "$release/pure"
+```
+
+两条命令都应输出 `ALL_CLI_E2E_PASSED`。测试会让发布端保持在线，直到两次 FETCH 完成。使用错误口令时，客户端必须报告 SFrame 认证失败且不输出视频。使用正确口令时，客户端须逐字节还原最初的两帧视频。
+
 在全新的[本机服务示例](../README.zh-CN.md#room-setup)中看到 `LUNACAST_READY` 后，在同一 Bash 终端执行以下命令。Alice 发布一条 JSON 事件，Bob 在发布者在线时分别回取事件和房间目录。结束后按主 README 的说明停止服务。
 
 ```sh

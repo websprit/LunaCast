@@ -402,6 +402,7 @@ jobs:
           moon update
           moon run --deny-warn scripts/check_toolchain.mbtx
           moon run --deny-warn scripts/build_pure.mbtx
+          ./scripts/test_cli_e2e.sh --bin-dir _build/pure/bin
           moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure
           moon run --deny-warn scripts/test_cli_capture.mbtx -- --pure --cluster
           moon run --target native --deny-warn scripts/test_cluster_process.mbtx -- --bin-dir _build/pure/bin

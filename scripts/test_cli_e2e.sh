@@ -4,18 +4,40 @@ set -euo pipefail
 # End-to-End CLI Smoke Suite for `cmd/lunacast-cli` (`publish`, `subscribe`, `fetch`, `probe`)
 # against `cmd/lunacast --server-mode=relay`.
 
-cd "$(dirname "$0")/.."
+if [[ $# -eq 0 ]]; then
+  cd "$(dirname "$0")/.."
+  moon build --release --target native cmd/lunacast cmd/lunacast-cli
+  BIN_ROOT="_build/native/release/build/websprit/lunacast/cmd"
+  LUNACAST="$BIN_ROOT/lunacast/lunacast.exe"
+  CLI="$BIN_ROOT/lunacast-cli/lunacast-cli.exe"
+elif [[ $# -eq 2 && "$1" == --bin-dir && -n "$2" ]]; then
+  LUNACAST="$2/lunacast"
+  CLI="$2/lunacast-cli"
+  for program in "$LUNACAST" "$CLI"; do
+    if [[ ! -f "$program" || ! -x "$program" ]]; then
+      echo "Expected executable: $program" >&2
+      exit 2
+    fi
+  done
+else
+  echo "Usage: $0 [--bin-dir DIR]" >&2
+  exit 2
+fi
 
 ENGINE="${LUNACAST_TEST_QUIC_ENGINE:-moonquic}"
 echo "=== LunaCast CLI End-to-End Smoke Verification ($ENGINE) ==="
-moon build --release --target native cmd/lunacast cmd/lunacast-cli
-LUNACAST="_build/native/release/build/websprit/lunacast/cmd/lunacast/lunacast.exe"
-CLI="_build/native/release/build/websprit/lunacast/cmd/lunacast-cli/lunacast-cli.exe"
-
 TMPD="$(mktemp -d)"
 SRV_PID=""
+SUB_PID=""
+PUB_SF_PID=""
 cleanup() {
-  if [[ -n "$SRV_PID" ]]; then kill "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; fi
+  local pid
+  for pid in "$PUB_SF_PID" "$SUB_PID" "$SRV_PID"; do
+    if [[ -n "$pid" ]]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
   rm -rf "$TMPD"
 }
 trap cleanup EXIT
@@ -91,12 +113,14 @@ sleep 0.15
   --framing len32 --media-kind data --hold-ms 400 \
   --input "$TMPD/plain_in.bin"
 wait "$SUB_PID"
+SUB_PID=""
 IN_SHA="$(shasum -a 256 "$TMPD/plain_in.bin" | awk '{print $1}')"
 OUT_SHA="$(shasum -a 256 "$TMPD/plain_out.bin" | awk '{print $1}')"
 test "$IN_SHA" = "$OUT_SHA"
 echo "[2/4] Plaintext publish->subscribe SHA-256 matched: ${IN_SHA}"
 
 # 3. SFrame E2EE `publish` -> `subscribe` (epoch=2, Annex-B frames) SHA-256 match + wrong passphrase rejected
+mkfifo "$TMPD/camera"
 python3 - "$TMPD/annexb_in.h264" <<'PY'
 import sys
 # FFmpeg-style Annex-B stream: SPS (0x67) + PPS (0x68) + IDR (0x65) coalesced into AU 1, plus P-frame (0x41) AU 2
@@ -114,17 +138,24 @@ E2EE_PASS="cli-sframe-pass-2026" "$CLI" subscribe \
   --sframe-room demo --sframe-passphrase-env E2EE_PASS --sframe-epoch 2 \
   --max-objects 2 --timeout-ms 5000 \
   --output "$TMPD/annexb_out.h264" &
-SUB_SF_PID=$!
+SUB_PID=$!
 sleep 0.15
 E2EE_PASS="cli-sframe-pass-2026" "$CLI" publish \
   --addr "$QUIC_ADDR" --insecure-dev-cert \
   --ns cli/e2ee/cam1 --track video-sframe \
   --framing annexb --media-kind video \
   --sframe-room demo --sframe-passphrase-env E2EE_PASS --sframe-epoch 2 \
-  --hold-ms 1200 \
-  --input "$TMPD/annexb_in.h264" &
+  --input - <"$TMPD/camera" &
 PUB_SF_PID=$!
-wait "$SUB_SF_PID"
+# The relay retires the track on PUBLISH_DONE. Keep stdin open for both
+# FETCH requests, even on hosts where a CLI handshake takes over a second.
+exec 3>"$TMPD/camera"
+cat "$TMPD/annexb_in.h264" >&3
+# The next IDR delimits the second frame. It stays buffered until EOF,
+# so only the two original frames are available during both FETCH requests.
+printf '\x00\x00\x00\x01\x65\x88\x84' >&3
+wait "$SUB_PID"
+SUB_PID=""
 SF_IN_SHA="$(shasum -a 256 "$TMPD/annexb_in.h264" | awk '{print $1}')"
 SF_OUT_SHA="$(shasum -a 256 "$TMPD/annexb_out.h264" | awk '{print $1}')"
 test "$SF_IN_SHA" = "$SF_OUT_SHA"
@@ -153,7 +184,9 @@ E2EE_PASS="cli-sframe-pass-2026" "$CLI" fetch \
   --start-group 1 --end-group 1 --framing raw --media-kind video \
   --sframe-room demo --sframe-passphrase-env E2EE_PASS --sframe-epoch 2 \
   --timeout-ms 3000 --output "$TMPD/fetch_out.h264"
+exec 3>&-
 wait "$PUB_SF_PID"
+PUB_SF_PID=""
 cmp "$TMPD/annexb_in.h264" "$TMPD/fetch_out.h264"
 echo "[4/4] SFrame FETCH cached group verified + wrong passphrase strictly rejected!"
 echo "ALL_CLI_E2E_PASSED"

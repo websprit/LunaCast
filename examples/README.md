@@ -49,6 +49,16 @@ moon bench --target wasm-gc --deny-warn examples/consumer/core/datagram_bench_te
 
 Run `./scripts/test_cli_e2e.sh` for automated SHA-256 verification of plaintext, RFC 9605 SFrame Annex-B, `fetch`, and `probe --json`.
 
+To test a [Linux AMD64 release](https://github.com/websprit/LunaCast/releases/latest) without rebuilding, verify the archive against `SHA256SUMS.txt` and unpack it. From the current source checkout, run the following commands under Bash with Python 3 and `shasum` on PATH. Set `release` to the unpacked directory.
+
+```sh
+release=/path/to/lunacast-0.2.14-linux-amd64
+./scripts/test_cli_e2e.sh --bin-dir "$release/bin"
+./scripts/test_cli_e2e.sh --bin-dir "$release/pure"
+```
+
+Both commands should print `ALL_CLI_E2E_PASSED`. The test keeps the publisher online until both FETCH requests finish. With an incorrect passphrase, the client must report an SFrame authentication failure and write no video. With the correct passphrase it must recover the original two frames byte for byte.
+
 Start a fresh [local server](../README.md#room-setup). After `LUNACAST_READY`, stay in the same Bash terminal. Alice publishes a JSON event. Bob reads the event and the room catalog while Alice is online. Follow the main README to stop the server afterwards.
 
 ```sh
