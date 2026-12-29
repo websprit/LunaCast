@@ -1,4 +1,70 @@
 ///|
+test "worker wakeups resolve local and mesh waiters exactly once or share a namespace pull" {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  let track = repair_test_track
+  let req = @wire.Subscribe(request_id=0UL, track~, params=[
+    { ptype: @wire.param_rendezvous_timeout, value: VarInt(1000UL), },
+  ])
+  for mode in ["bound", "namespace", "closed"] {
+    let rt = fetch_test_worker(b'\x00')
+    let ctx = new_mirror_ctx()
+    let viewers = [
+      RepairTestPeer::new(rt.relay, cert),
+      RepairTestPeer::new(rt.relay, cert, mesh=true),
+    ]
+    for peer in viewers {
+      peer.attach_worker(rt)
+      assert_true(peer.exchange_control(rt.relay, 0UL, req, 98_000L).is_empty())
+      assert_eq(peer.pc.pending_rendezvous.length(), 1)
+    }
+    rt.wake_all_rendezvous(ctx, 170_000L)
+    assert_eq(rt.sub_setup_hist.sum_ms, 0UL)
+    let owner = RepairTestPeer::new(rt.relay, cert)
+    owner.attach_worker(rt)
+    if mode == "namespace" {
+      assert_true(
+        rt.relay.publish_namespace(owner.pc.peer_id, track.track_ns, _ => ()),
+      )
+    } else {
+      if mode == "closed" {
+        viewers[1].pc.closed = true
+      }
+      ignore(rt.relay.register_publisher(owner.pc.peer_id, track, 3UL).unwrap())
+    }
+    rt.wake_all_rendezvous(ctx, 180_000L)
+    rt.wake_all_rendezvous(ctx, 185_000L)
+    if mode == "namespace" {
+      assert_eq(owner.pc.upstream_pulls.length(), 1)
+      let pull = owner.pc.upstream_pulls[0]
+      assert_eq(pull.waiters.length(), 2)
+      assert_eq(rt.relay.track_subscriber_count(pull.track_id), 2)
+      assert_eq(rt.sub_setup_hist.sum_ms, 0UL)
+      for peer in viewers {
+        assert_true(peer.pc.pending_rendezvous.is_empty())
+        assert_true(peer.control_replies(0UL, 190_000L).is_empty())
+      }
+    } else {
+      assert_true(owner.pc.upstream_pulls.is_empty())
+      let active = if mode == "closed" { 1 } else { 2 }
+      assert_eq(rt.sub_setup_hist.sum_ms, 80UL * active.to_uint64())
+      assert_eq(
+        rt.relay.track_subscriber_count(rt.relay.find_track(track).unwrap()),
+        active,
+      )
+      for peer in viewers {
+        let messages = peer.control_replies(0UL, 190_000L)
+        if peer.pc.closed {
+          assert_true(messages.is_empty())
+        } else {
+          assert_true(messages is [SubscribeOk(..)])
+          assert_true(peer.pc.pending_rendezvous.is_empty())
+        }
+      }
+    }
+  }
+}
+
+///|
 test "a matching announcement during rendezvous starts a pull before a concrete track exists" {
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
   for mode in ["exact", "prefix", "expired", "cancelled", "no wait"] {

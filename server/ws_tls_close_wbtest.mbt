@@ -106,6 +106,71 @@ async fn check_wss_closes(cases : Array[(Bytes, Bytes)]) -> Unit {
 }
 
 ///|
+async test "WSS releases a partial upgrade and its write lock after a peer disconnect or TLS error" {
+  let dir = @fs.tmpdir(prefix="lunacast-wss-abort-")
+  defer @fs.rmdir(dir, recursive=true)
+  let cert_file = dir + "/loopback.pem"
+  let key_file = dir + "/loopback.key"
+  let (cert, key) = @driver.generate_self_signed_tls_pem(host="localhost")
+  @fs.write_file(cert_file, cert)
+  @fs.write_file(key_file, key, permission=0o600)
+  let listener = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer listener.close()
+  let rt = fetch_test_worker(b'\x00')
+  let ctx = new_mirror_ctx()
+  for stage in ["handshake", "header", "read error"] {
+    @async.with_timeout(5000, () => {
+      @async.with_task_group(group => {
+        let serve = group.spawn(() => {
+          let (tcp, _) = listener.accept()
+          if stage != "read error" {
+            handle_tls_ws_conn(rt, ctx, tcp, cert_file, key_file)
+            return
+          }
+          defer tcp.close()
+          let tls = @driver.TlsServerStream::accept(tcp, cert_file~, key_file~)
+          defer tls.close()
+          // Synchronize with the application reader. The final handshake
+          // flight can otherwise arrive together with the trailing bytes.
+          @io.Writer::write(tls, b"ready")
+          assert_true(tls_read_http1_head_bounded(tls) is HeadClosed)
+          let lock = @async.Semaphore(1)
+          for _ in 0..<2 {
+            assert_false(tls_write_serialized(tls, lock, b"response"[:]))
+          }
+        })
+        let tcp = @socket.Tcp::connect(listener.addr)
+        defer tcp.close()
+        if stage == "handshake" {
+          tcp.close()
+          serve.wait()
+        } else {
+          let client = @tls.Tls::client(
+            tcp,
+            host="localhost",
+            trust=CustomPemFile(cert_file),
+          )
+          defer client.close()
+          client.write(b"GET /ws HTTP/1.1\r\nHost: localhost")
+          if stage == "header" {
+            client.close()
+            tcp.close()
+          } else {
+            // Plain HTTP following an encrypted partial header is a TLS failure.
+            assert_eq(@io.Reader::read_exactly(client, 5), b"ready")
+            tcp.write(b"GET / HTTP/1.1\r\n\r\n")
+          }
+          serve.wait()
+        }
+        assert_eq(rt.active_ws_conns, 0)
+        assert_eq(rt.relay.external_peer_count(), 0)
+        assert_true(rt.ws_peers.is_empty())
+      })
+    })
+  }
+}
+
+///|
 async test "WSS upgrade, ping and normal close reclaim the peer and connection slot" {
   check_wss_closes([(b"\x88\x82\x01\x02\x03\x04\x02\xEA", b"\x03\xE8")])
 }

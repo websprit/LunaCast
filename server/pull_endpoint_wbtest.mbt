@@ -44,6 +44,54 @@ test "QUIC releases an unencodable pull without consuming a request ID or instal
 }
 
 ///|
+test "publisher retries are bounded by both the route budget and the original deadline" {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  for expired in [false, true] {
+    let relay = @relay.RelayEngine::new()
+    let owner = RepairTestPeer::new(relay, cert)
+    let viewer = RepairTestPeer::new(relay, cert)
+    let ns = repair_test_track.track_ns
+    let peers = [owner, viewer]
+    assert_true(relay.publish_namespace(owner.pc.peer_id, ns, _ => ()))
+    viewer.request_live(relay, peers, 40UL, [])
+    let pull = owner.pc.upstream_pulls[0]
+    // Each announcement belongs to a peer that has no live transport.
+    for _ in 0..<max_pull_candidates {
+      assert_true(
+        relay.publish_namespace(relay.add_peer().unwrap(), ns, _ => ()),
+      )
+    }
+    let now = pull.deadline_ms.reinterpret_as_int64() * 1000L
+    let find = fn(p) { repair_test_find(peers, p) }
+    let mut lookups = 0
+    pull.ask_publishers(
+      relay,
+      if expired {
+        now
+      } else {
+        now - 1000L
+      },
+      p => {
+        lookups += 1
+        find(p)
+      },
+      {},
+    )
+    if expired {
+      assert_eq(lookups, 0)
+      assert_eq(pull.routes.tried.length(), 1)
+    } else {
+      assert_eq(lookups, max_pull_candidates - 1)
+      assert_eq(pull.routes.tried.length(), max_pull_candidates)
+      assert_eq(pull.routes.refusal, @wire.req_err_excessive_load)
+    }
+    assert_eq(pull.routes.active.length(), 1)
+    assert_eq(pull.waiters.length(), 1)
+    assert_eq(pull.routes.primary, owner.pc.peer_id)
+  }
+}
+
+///|
 async test "QMUX keeps the primary pull when a parallel publisher refuses the request" {
   let rt = fetch_test_worker(b'\x00')
   let ctx = new_mirror_ctx()

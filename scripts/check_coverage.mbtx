@@ -210,28 +210,11 @@ async fn measure() -> String {
   let env : Map[String, String] = {
     "LUNACAST_TEST_WORKER_BIN": worker,
     "LUNACAST_TEST_BENCH_BIN": bench,
+    "LUNACAST_TEST_REQUIRE_PLUGIN": "1",
     // Cover optional media diagnostics on the synthetic loopback tracks.
     // The ordinary test job runs with the production defaults.
     "LUNACAST_TRACE_GROUP_UPDATES": "1",
     "LUNACAST_TRACE_MEDIA": "1",
-  }
-  // Load a test implementation of the v1 QUIC plugin ABI only in the
-  // driver test that requests it. Windows has no dlopen backend.
-  if @env.get_env_var("OS") != Some("Windows_NT") {
-    let plugins = dir + "/test-plugins"
-    @fs.mkdir(plugins + "/msquic", recursive=true)
-    @shell.Cmd("cc", [
-      "-std=c11",
-      "-shared",
-      "-fPIC",
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      "engines/plugin_fixture.c",
-      "-o",
-      plugins + "/msquic/liblc_msquic.so",
-    ]).run()
-    env["LUNACAST_TEST_PLUGIN_DIR"] = plugins
   }
   @shell.Cmd(
     "moon",

@@ -71,6 +71,74 @@ test "mesh SETUP requires a distinct node and an admissible hop count" {
 }
 
 ///|
+test "a deferred SUBSCRIBE_TRACKS child preserves priority or rolls back if the viewer is no longer ready" {
+  let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
+  let track = repair_test_track
+  let prefix : @wire.TrackNamespace = { parts: [b"room", b"test"], }
+  let priority : @wire.MessageParam = {
+    ptype: @wire.param_subscriber_priority,
+    value: U8(b'\x11'),
+  }
+  for mode in ["ready", "full", "retired", "gone", "draining"] {
+    let relay = @relay.RelayEngine::new()
+    let viewer = RepairTestPeer::new(relay, cert)
+    let parent = viewer.exchange_control(
+      relay,
+      0UL,
+      SubscribeTracks(request_id=0UL, prefix~, params=[priority]),
+      100000L,
+    )
+    assert_true(parent is [RequestOk(..)])
+    let pending = []
+    let tid = relay
+      .register_publisher(relay.add_peer().unwrap(), track, 3UL, on_downstream=dc => {
+        pending.push(dc)
+      })
+      .unwrap()
+    assert_eq(pending.length(), 1)
+    assert_eq(relay.track_subscriber_count(tid), 1)
+    match mode {
+      "full" =>
+        for i in 1..<max_req_streams_per_conn {
+          viewer.pc.req_streams.push(
+            (i.to_uint64() * 4UL, SubSubscribe(i.to_uint64())),
+          )
+        }
+      "retired" => ignore(viewer.pc.remove_req_stream(0UL))
+      "draining" => {
+        let go = @wire.encode_control_msg(
+          Goaway(new_session_uri=b"", timeout_ms=2000UL),
+        )
+        viewer.pc.moqt.on_uni_stream_data(2UL, go[:], false, _ => ())
+        assert_true(viewer.pc.moqt.peer_goaway_received())
+      }
+      _ => ()
+    }
+    let peers = if mode == "gone" { [] } else { [viewer] }
+    deliver_downstream_ctrl_to_peer(
+      pending[0],
+      110000L,
+      p => repair_test_find(peers, p),
+      relay,
+    )
+    if mode == "ready" {
+      guard viewer.control_replies(1UL, 120000L) is [Publish(params~, ..)] else {
+        fail("missing delayed publication")
+      }
+      assert_true(params.contains(priority))
+      assert_eq(relay.track_subscriber_count(tid), 1)
+    } else {
+      assert_eq(relay.track_subscriber_count(tid), 0, msg=mode)
+      if mode == "full" || mode == "draining" {
+        assert_true(
+          viewer.control_replies(0UL, 120000L) is [PublishSkipped(..)],
+        )
+      }
+    }
+  }
+}
+
+///|
 test "SUBSCRIBE_TRACKS acknowledges the parent, publishes or skips a bound child and reclaims subscriptions" {
   let cert = @driver.generate_ephemeral_cert(host="localhost", valid_days=5)
   let track = repair_test_track

@@ -13,6 +13,34 @@ fn recovery_config() -> LunaCastConfig raise {
 }
 
 ///|
+async test "dispatcher startup failure respects the fallback policy before any worker starts" {
+  for fallback in [false, true] {
+    let cfg = recovery_config().with_overrides(
+      dispatch=Ebpf,
+      ebpf_fallback_pure=fallback,
+    )
+    // A short local authentication token fails before any kernel operation,
+    // even when this test runs on a privileged Linux runner.
+    let pool = { ..WorkerSupervisor::new("unused", cfg), local_l2_key: b"", }
+    let key = cid_secret_from_cluster_secret(cfg.cluster_secret[:])
+    let mut ready = false
+    let result = Ok(pool.run_ebpf(key, (_, _) => ready = true, () => true)) catch {
+      e => Err(e)
+    }
+    if fallback {
+      assert_true(result is Ok(false))
+    } else {
+      guard result is Err(Failure::Failure(reason)) else {
+        fail("required eBPF dispatch must fail closed")
+      }
+      assert_true(reason.contains("--ebpf-fallback=true"))
+    }
+    assert_false(ready)
+    assert_true(pool.procs.is_empty())
+  }
+}
+
+///|
 async test "a restarted process must register and synchronize while its healthy sibling stays alive" {
   guard @env.get_env_var("LUNACAST_TEST_WORKER_BIN") is Some(exe) else {
     return

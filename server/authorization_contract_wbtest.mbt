@@ -30,6 +30,11 @@ test "JWK verifiers honor the same scope and token limit on both supported signi
     sign_hs256_jwt(claims, key[:]),
     sign_ed25519_jwt(claims, key[:]),
   ]
+  let other = Bytes::make(32, b'q')
+  let unrelated = [
+    sign_hs256_jwt(claims, other[:]),
+    sign_ed25519_jwt(claims, other[:]),
+  ]
   let ns : @wire.TrackNamespace = { parts: [b"room", b"r", b"alice"], }
   for i, jwk in jwks {
     guard AuthVerifier::from_jwk(
@@ -41,6 +46,25 @@ test "JWK verifiers honor the same scope and token limit on both supported signi
       fail("valid JWK rejected")
     }
     let good = (0UL, @cluster.string_to_utf8_bytes(tokens[i]))
+    assert_true(
+      auth.verify_single_jwt(good.1[:], 99L, SubscribeTrack, b"audio")
+      is Unauthorized("JWT not yet valid"),
+    )
+    assert_true(
+      auth.verify_single_jwt(good.1[:], 100L, SubscribeTrack, b"audio")
+      is Allowed(_),
+    )
+    for
+      bad in [
+        b"\xff",
+        @cluster.string_to_utf8_bytes(unrelated[i]),
+        @cluster.string_to_utf8_bytes(tokens[1 - i]),
+      ] {
+      assert_true(
+        auth.verify_single_jwt(bad[:], 1000L, SubscribeTrack, b"audio")
+        is MalformedToken(_),
+      )
+    }
     let unsupported = (99UL, b"not supported")
     let verify = fn(req, session) {
       auth.authorize(SubscribeTrack, ns, req, session, now_sec=1000L)

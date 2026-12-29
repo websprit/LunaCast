@@ -19,6 +19,7 @@ test "etcd_keepalive_alive parses both nested result.TTL and top-level TTL safel
 
   let expired : Json = { "result": { "TTL": Json::string("0") } }
   assert_false(etcd_keepalive_alive(expired))
+  assert_false(etcd_keepalive_alive({ "result": { "TTL": true } }))
 
   let with_err : Json = {
     "error": Json::string("lease not found"),

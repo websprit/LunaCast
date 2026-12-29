@@ -1,40 +1,63 @@
 ///|
-async test "Redis preserves explicit route and policy deadlines and saturates implicit leases" {
-  let keys = [b"t:node:3", b"t:route:r", b"t:revoke:u", b"t:mute:m"]
+fn expiring_records(secret : Bytes, lease : UInt64) -> Array[Bytes] raise {
+  let records = [
+    encode_node_record({ ..lifecycle_node(3), lease_until_ms: lease, }),
+    encode_route_origin({ ..lifecycle_route(3), lease_until_ms: lease, }),
+    encode_subject_revocation({
+      subject: "user",
+      revoke_below_gen: 4L,
+      revision: 2UL,
+      lease_until_ms: lease,
+    }),
+    encode_track_mute_record({
+      track: snapshot_track,
+      muted: true,
+      revision: 2UL,
+      lease_until_ms: lease,
+    }),
+  ]
+  records.map(v => seal_directory_value(secret[:], v[:]))
+}
+
+///|
+async fn check_remote_deadline(
+  reader : &ClusterDirectory,
+  now_ms : UInt64,
+  deadline : UInt64,
+) -> Unit {
+  ignore(reader.sync(now_ms~))
+  assert_true(reader.policy_snapshot_complete())
+  let last = deadline - 1UL
+  assert_eq(reader.get_node(3, now_ms=last).unwrap().lease_until_ms, deadline)
+  assert_eq(reader.healthy_routes(exclude_node=7, now_ms=last).length(), 1)
+  assert_eq(reader.lookup_revocation("user", now_ms=last), 4L)
+  assert_true(reader.is_track_muted_in_dir(snapshot_track, now_ms=last))
+  assert_true(reader.get_node(3, now_ms=deadline) is None)
+  assert_true(reader.healthy_routes(exclude_node=7, now_ms=deadline).is_empty())
+  assert_eq(reader.lookup_revocation("user", now_ms=deadline), 0L)
+  assert_false(reader.is_track_muted_in_dir(snapshot_track, now_ms=deadline))
+}
+
+///|
+async test "Redis and etcd preserve explicit deadlines and saturate implicit leases" {
   let secret = Bytes::make(32, b'k')
-  let mut lease = 300UL
-  with_redis_peer(
-    args => {
-      match args {
-        [b"SCAN", ..] =>
-          Some(b"*2\r\n$1\r\n0\r\n" + encode_resp_command(keys[:]))
-        [b"MGET", ..] => {
-          assert_eq(args[1:].to_owned(), keys)
-          let records = [
-            encode_node_record({ ..lifecycle_node(3), lease_until_ms: lease, }),
-            encode_route_origin({ ..lifecycle_route(3), lease_until_ms: lease, }),
-            encode_subject_revocation({
-              subject: "user",
-              revoke_below_gen: 4L,
-              revision: 2UL,
-              lease_until_ms: lease,
-            }),
-            encode_track_mute_record({
-              track: snapshot_track,
-              muted: true,
-              revision: 2UL,
-              lease_until_ms: lease,
-            }),
-          ]
-          let values = records.map(v => seal_directory_value(secret[:], v[:]))
-          Some(encode_resp_command(values[:]))
+  let max = 0xFFFF_FFFF_FFFF_FFFFUL
+  for (lease, now, deadline) in [(300UL, 200UL, 300UL), (0UL, max - 10UL, max)] {
+    let values = expiring_records(secret, lease)
+    let keys = [b"t:node:3", b"t:route:r", b"t:revoke:u", b"t:mute:m"]
+    with_redis_peer(
+      args => {
+        match args {
+          [b"SCAN", ..] =>
+            Some(b"*2\r\n$1\r\n0\r\n" + encode_resp_command(keys[:]))
+          [b"MGET", ..] => {
+            assert_eq(args[1:].to_owned(), keys)
+            Some(encode_resp_command(values[:]))
+          }
+          _ => fail("unexpected Redis request")
         }
-        _ => fail("unexpected Redis request")
-      }
-    },
-    endpoint => {
-      let max = 0xFFFF_FFFF_FFFF_FFFFUL
-      for (now_ms, deadline) in [(200UL, 300UL), (max - 10UL, max)] {
+      },
+      endpoint => {
         let d = RedisDirectory::new(
           local_node=7,
           endpoint~,
@@ -42,32 +65,30 @@ async test "Redis preserves explicit route and policy deadlines and saturates im
           auth_secret=secret,
         )
         defer d.close()
-        let reader : &ClusterDirectory = d
-        ignore(reader.sync(now_ms~))
-        assert_true(reader.policy_snapshot_complete())
-        let last = deadline - 1UL
-        assert_eq(
-          reader.get_node(3, now_ms=last).unwrap().lease_until_ms,
-          deadline,
+        check_remote_deadline(d, now, deadline)
+      },
+    )
+    let etcd_keys = [
+      b"/t/nodes/3", b"/t/routes/r", b"/t/revocations/u", b"/t/mutes/m",
+    ]
+    with_etcd_peer(
+      (path, _) => {
+        assert_eq(path, "/v3/kv/range")
+        let items = Array::makei(4, i => etcd_item(etcd_keys[i], values[i]))
+        etcd_ok({ "kvs": Json::array(items) })
+      },
+      ep => {
+        let d = EtcdDirectory::new(
+          local_node=7,
+          endpoints=[ep],
+          prefix="/t",
+          bearer_token="fixture",
+          auth_secret=secret,
         )
-        assert_eq(
-          reader.healthy_routes(exclude_node=7, now_ms=last).length(),
-          1,
-        )
-        assert_eq(reader.lookup_revocation("user", now_ms=last), 4L)
-        assert_true(reader.is_track_muted_in_dir(snapshot_track, now_ms=last))
-        assert_true(reader.get_node(3, now_ms=deadline) is None)
-        assert_true(
-          reader.healthy_routes(exclude_node=7, now_ms=deadline).is_empty(),
-        )
-        assert_eq(reader.lookup_revocation("user", now_ms=deadline), 0L)
-        assert_false(
-          reader.is_track_muted_in_dir(snapshot_track, now_ms=deadline),
-        )
-        lease = 0UL
-      }
-    },
-  )
+        check_remote_deadline(d, now, deadline)
+      },
+    )
+  }
 }
 
 ///|

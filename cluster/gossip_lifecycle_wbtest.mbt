@@ -100,6 +100,41 @@ async test "gossip validates configuration, envelope size, node identity and sen
 }
 
 ///|
+async test "a saturated gossip directory keeps existing leases and accepts a later update after expiry" {
+  let src = new_gossip_peer(3)
+  defer src.close()
+  let dst = {
+    ..new_gossip_peer(7),
+    store: ClusterStateStore::new(local_node=7, max_nodes=1, max_routes=1),
+  }
+  defer dst.close()
+  let old = { ..lifecycle_node(5), lease_until_ms: 100UL, }
+  let prior = { ..lifecycle_route(5), lease_until_ms: 100UL, }
+  assert_true(dst.store.upsert_node(old))
+  assert_true(dst.store.upsert_route(prior))
+  let retry = async fn(now : UInt64) {
+    for
+      (op, body) in [
+        (gossip_op_node_upsert, encode_node_record(lifecycle_node(3))),
+        (gossip_op_route_upsert, encode_route_origin(lifecycle_route(3))),
+      ] {
+      let packet = src.seal_packet(op, body[:]).unwrap()
+      dst.handle_gossip_datagram(packet[:], src.local_addr(), now, 500UL)
+    }
+  }
+  retry(99UL)
+  assert_eq(dst.store.nodes, [old])
+  assert_eq(dst.store.routes, [prior])
+  ignore(ClusterDirectory::sync(dst, now_ms=100UL))
+  retry(101UL)
+  assert_eq(dst.store.nodes.length(), 1)
+  assert_eq(dst.store.nodes[0].node_id, 3)
+  assert_eq(dst.store.routes.length(), 1)
+  assert_eq(dst.store.routes[0].origin_node, 3)
+  assert_eq(dst.store.routes[0].lease_until_ms, 601UL)
+}
+
+///|
 async test "gossip pull advertises live entries once, ignores expired policy and fences node removal" {
   let src = new_gossip_peer(3)
   defer src.close()
@@ -109,6 +144,25 @@ async test "gossip pull advertises live entries once, ignores expired policy and
     let p = dst.seal_packet(gossip_op_pull, b""[:]).unwrap()
     src.handle_gossip_datagram(p[:], dst.local_addr(), 50UL, 100UL)
   }
+  // A local cache can contain records that do not fit the gossip wire
+  // format. A bad entry must not truncate the rest of a resync.
+  src.store.nodes.push({ ..lifecycle_node(4), mesh_addr: "x".repeat(1025), })
+  src.store.routes.push({
+    ..lifecycle_route(4),
+    namespace_prefix: { parts: [], },
+  })
+  src.store.revocations.push({
+    subject: "",
+    revoke_below_gen: 4L,
+    revision: 8UL,
+    lease_until_ms: 0UL,
+  })
+  src.store.mutes.push({
+    track: { ..snapshot_track, name: b"", },
+    muted: true,
+    revision: 7UL,
+    lease_until_ms: 0UL,
+  })
   assert_true(src.store.upsert_node(lifecycle_node(3)))
   assert_true(src.store.upsert_route(lifecycle_route(3)))
   for expiry in [0UL, 50UL] {

@@ -192,6 +192,40 @@ async test "QMUX rejects over-budget publications, namespace watches and unresol
 }
 
 ///|
+async test "QMUX rejects an uncached remote FETCH and an update on a namespace announcement" {
+  let rt = fetch_test_worker(b'\x00')
+  let ctx = new_mirror_ctx()
+  let owner = QmuxTestSocket::new()
+  let viewer = QmuxTestSocket::new()
+  let track = repair_test_track
+  @async.with_task_group(group => {
+    let publisher = owner.open(rt, ctx, group)
+    owner.request(
+      PublishNamespace(request_id=0UL, prefix=track.track_ns, params=[]),
+    )
+    assert_true(owner.response() is RequestOk(..))
+    let sub = viewer.open(rt, ctx, group)
+    assert_true(rt.relay.has_namespace_publisher(track.track_ns, sub.peer_id))
+    viewer.request(Fetch(request_id=0UL, track~, params=repair_test_params()))
+    assert_true(
+      viewer.response() is RequestError(error_code~, ..) &&
+      error_code == @wire.req_err_invalid_range,
+    )
+    assert_true(publisher.upstream_pulls.is_empty())
+    assert_true(rt.relay.find_track(track) is None)
+    owner.request(RequestUpdate(request_id=4UL, params=[]))
+    assert_true(
+      owner.response() is RequestError(error_code~, ..) &&
+      error_code == @wire.req_err_not_supported,
+    )
+    owner.finish()
+    assert_false(rt.relay.has_namespace_publisher(track.track_ns, sub.peer_id))
+    viewer.finish()
+  })
+  assert_eq(rt.relay.external_peer_count(), 0)
+}
+
+///|
 async test "QMUX cancels a pending rendezvous and sends deduplicated external namespace updates" {
   let rt = fetch_test_worker(b'\x00')
   let ctx = new_mirror_ctx()

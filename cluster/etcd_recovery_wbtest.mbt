@@ -188,6 +188,55 @@ async test "etcd fails over, pins the revision across pages and revokes only the
 }
 
 ///|
+async test "etcd forgets a removed node and its lease when remote route cleanup is unavailable" {
+  let mut deleted_node = false
+  let mut attempted_route = false
+  let mut attempted_revoke = false
+  with_etcd_peer(
+    (path, body) => {
+      match path {
+        "/v3/lease/grant" => etcd_ok({ "ID": "93" })
+        "/v3/kv/deleterange" => {
+          guard body.get("key") is Some(String(key)) else {
+            fail("missing key")
+          }
+          let raw = base64_decode(key[:])
+          if raw == b"/t/nodes/3" {
+            deleted_node = true
+            return etcd_ok({})
+          }
+          assert_true(deleted_node)
+          assert_true(decode_utf8_strict(raw[:]).has_prefix("/t/routes/"))
+          attempted_route = true
+          (503, "{}")
+        }
+        "/v3/lease/revoke" => {
+          attempted_revoke = true
+          assert_eq(body.get("ID"), Some(Json::string("93")))
+          (503, "{}")
+        }
+        _ => fail("unexpected etcd cleanup request")
+      }
+    },
+    ep => {
+      let d = EtcdDirectory::new(
+        local_node=3,
+        endpoints=[ep],
+        prefix="/t",
+        bearer_token="fixture",
+      )
+      assert_eq(d.ensure_lease(1000UL), "93")
+      assert_true(d.store.upsert_node(lifecycle_node(3)))
+      assert_true(d.store.upsert_route(lifecycle_route(3)))
+      ClusterDirectory::remove_node(d, 3)
+      assert_true(attempted_route && attempted_revoke)
+      assert_eq(d.lease_id, "")
+      assert_true(d.store.nodes.is_empty() && d.store.routes.is_empty())
+    },
+  )
+}
+
+///|
 async test "etcd renews policy and node leases independently and replaces expired leases" {
   let mut expired = false
   let mut grants = 0

@@ -28,6 +28,7 @@ import {
 
 import {
   "moonbitlang/core/env",
+  "moonbitlang/async/shell",
   "moonbitlang/async/tls" @async_tls,
 } for "wbtest"
 
