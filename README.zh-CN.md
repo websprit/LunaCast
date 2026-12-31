@@ -9,30 +9,19 @@
 
 **LunaCast** 是用 [MoonBit](https://www.moonbitlang.com/) 编写的 Media over QUIC 中继和选择性转发单元（SFU）。Sans-I/O 协议核心可在 Native 和 Wasm-GC 上运行。服务端按名称分发音频、视频和数据轨道，适用于多人会议、直播和实时应用。
 
-> **LunaCast 源码 `v0.2.15`** · [在线体验](https://websprit.github.io/LunaCast/) · [实机级联会议](#实机示例--oci-双节点级联会议) · [MoonBit 库示例](#在项目中使用-lunacast) · [最新发布及下载](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast 源码 `v0.2.15`** · [在线体验](https://websprit.github.io/LunaCast/) · [本机 CLI 验证](#在本机发布和接收一条轨道) · [MoonBit 库示例](#在项目中使用-lunacast) · [OCI 会议（需邀请）](#实机示例--oci-双节点级联会议) · [下载](https://github.com/websprit/LunaCast/releases/latest)
 >
 > **在线体验无需邀请。** 用支持 WebCodecs 的浏览器打开体验页，观察“视频 发送 / 接收”计数。勾选“模拟中继拥塞”，中继只转发视频关键帧，接收计数会增长得更慢。取消勾选即可恢复流畅播放。两个 MoonBit Wasm-GC 客户端都在浏览器内收发合成画面。
 
----
+**[0.2.15 发布时的 Linux CI](https://github.com/websprit/LunaCast/actions/runs/52539961074)** 通过了 1,722 项 Native 测试和 456 项 Wasm-GC 测试。30 个自有包的 Native 整体行覆盖率为 **96.76%**。
 
-<a id="live-meeting"></a>
-
-## 实机示例 · OCI 双节点级联会议
-
-**入会需邀请** · [Server A · AMD64](https://138.2.113.196/meeting.html) · [Server B · ARM64](https://138.2.117.197/meeting/)
-
-1. 入会前，请组织者在同一房间邀请两名发言者，为每人分配独立的 UID 和个人邀请码。房间共用的媒体密钥通过另一个经过身份验证的渠道分发。邀请码和密钥都不要放进链接。
-2. 两人用不同设备在 Chrome 中分别打开入口 A 和 B，输入相同的房间号和媒体密钥，再填写各自的 UID 和邀请码。传输方式保留 **Auto**，允许使用麦克风和摄像头。入会后双方应能看到并听到对方。
-3. 查看传输状态。视频持续卡顿时，[Auto](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md#auto) 可在同一台服务器上从 WebTransport 切到 WSS，切换时可能短暂停顿。手动选择协议后会固定使用该协议。
-
-![Server A（AMD64）与 Server B（ARM64）的 SFU 对等，通过 WireGuard 相互拉取媒体。邀请数据库和签票服务只在 A 上。](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.zh-CN.svg)
-
-- **媒体转发不分主副。** 两台 SFU 都接入参会者，通过 Gossip 同步可见轨道目录，按订阅需求通过双向 TLS 认证的 QUIC 连接拉取媒体。双向通话时，[两台节点](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md#两台-sfu-接入同一场会议)的 `lunacast_cascade_bytes_total` 都应持续增长。
-- **仅 Server A 签票。** Server B 将[邀请验证](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.zh-CN.md)请求转发给 A。若 A 离线，两端都无法接受新成员入会或为现有成员续签，当前没有自动主备切换。
+下游工具 [moqa-inspect 0.1.1](https://mooncakes.io/docs/websprit/moqa_inspect@0.1.1) 使用 LunaCast 0.2.15 检查 `.moqa` 录制文件。它的[集成测试](https://github.com/websprit/moqa-inspect/actions/runs/52549102863)读取真实录制文件、拒绝被截断的副本，并定位文件中超过 4 GiB 处损坏的长度字段。
 
 ## 在本机发布和接收一条轨道
 
 在 Linux 或 macOS 上准备 [MoonBit](https://www.moonbitlang.com/download/)（`moonc` 1.0.0-rc3 或更新版本）、C 编译器、Git、Bash、Python 3 和 `shasum`。
+
+**构建需要仓库指定版本的 MoonQUIC 子模块。** 如果克隆时没有加 `--recurse-submodules`，或 MoonBit 提示找不到 `vendor/moonquic`，请在仓库根目录执行 `git submodule update --init --recursive`，再从 `moon update` 继续。GitHub 源码 ZIP 不包含该子模块，请用下面的克隆命令获取完整源码。
 
 ```sh
 git clone --recurse-submodules https://github.com/websprit/LunaCast.git
@@ -44,7 +33,22 @@ moon run --deny-warn scripts/check_toolchain.mbtx
 
 脚本会构建中继和 CLI，发布 3 个对象，按 SHA-256 核对订阅端收到的文件，再测试加密视频和缓存取回。全部通过时，最后一行显示 `ALL_CLI_E2E_PASSED`。
 
-如果克隆时漏了 `--recurse-submodules`，请在仓库根目录执行 `git submodule update --init --recursive`，再从 `moon update` 继续。若下载了 GitHub 的源码 ZIP，请改用上方的克隆命令以获取固定版本的 MoonQUIC。
+<a id="live-meeting"></a>
+
+## 实机示例 · OCI 双节点级联会议
+
+**入会需邀请** · [Server A · AMD64](https://138.2.113.196/meeting.html) · [Server B · ARM64](https://138.2.117.197/meeting/)
+
+1. 入会前，请组织者在同一房间邀请两名发言者，为每人分配独立的 UID 和个人邀请码。房间共用的媒体密钥通过另一个经过身份验证的渠道分发。邀请码和密钥都不要放进链接。
+2. 两人用不同设备在 Chrome 中分别打开入口 A 和 B，输入相同的房间号和媒体密钥，再填写各自的 UID 和邀请码。首次测试建议选 **Auto**、**H.264** 和 **720p**，允许使用麦克风和摄像头。入会后确认双方都能看到并听到对方。
+3. 查看传输状态。视频卡顿时，[Auto](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md#auto) 可在同一台服务器上从 WebTransport 切到 WSS，切换时可能短暂停顿。若网络仍不稳定，改选 **360p** 重新入会。试用 H.265 前请先确认[收发两端的编解码能力](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md#h265)。
+
+![Server A（AMD64）与 Server B（ARM64）的 SFU 对等，通过 WireGuard 相互拉取媒体。邀请数据库和签票服务只在 A 上。](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.zh-CN.svg)
+
+- **媒体转发不分主副。** 两台 SFU 都接入参会者，通过 Gossip 同步可见轨道目录，按订阅需求通过双向 TLS 认证的 QUIC 连接拉取媒体。双向通话时，[两台节点](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.zh-CN.md#两台-sfu-接入同一场会议)的 `lunacast_cascade_bytes_total` 都应持续增长。
+- **仅 Server A 签票。** Server B 将[邀请验证](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.zh-CN.md)请求转发给 A。若 A 离线，两端都无法接受新成员入会或为现有成员续签，当前没有自动主备切换。
+
+## 构建选项与持续集成
 
 - 默认 Native 驱动使用 5 个 C 文件提供加速和平台支持。执行 `moon run --deny-warn scripts/build_pure.mbtx` 可在构建时排除这 5 个文件。两种构建都需要 Native 运行时和 C 编译器。`--dispatch=pure` 用于运行时选择用户态分流。
 - `--workers=4` 共启动 5 个进程。Worker 0 协调目录，独立的监督进程负责重启故障 Worker。详见[进程模型](https://github.com/websprit/LunaCast/blob/main/docs/architecture.zh-CN.md)。
@@ -69,7 +73,7 @@ moon run --deny-warn scripts/check_toolchain.mbtx
 | **多人互动视频会议与协作** | 会议示例支持 `altGroup` Simulcast 跨轨切层、基于 LOC 的主讲人提权、Dynacast、`1080p` 屏幕共享和端到端加密媒体转发。 |
 | **直播与连麦** | 在公开课、电商直播和互动直播中，中继让多个订阅者共享同一份载荷，通过 `TrackCache` 为中途加入的观众提供缓存的关键帧，并通过 L3 mTLS 级联连接不同区域。 |
 | **云游戏与远程桌面** | 拥塞时中继可用 `RESET_STREAM` 跳至较新的关键帧，浏览器通过 WebTransport 和 WebCodecs 播放。 |
-| **机器人遥操作、无人机图传与车路协同** | 8 字节路由 CID 支持 4G/5G/Wi-Fi 频繁切换下的 QUIC 连接迁移不断流；单连接内复用多路摄像头视频轨与高优先级控制指令/遥测数据轨。 |
+| **机器人遥操作、无人机图传与车路协同** | 客户端 UDP 端口改变后，8 字节 CID 仍将数据包路由到同一 Worker。[示例 02](https://github.com/websprit/LunaCast/blob/main/examples/02_cluster_4workers_cascade.sh) 可在本机验证端口迁移。蜂窝网络与 Wi-Fi 切换期间的传输连续性取决于网络条件。 |
 | **实时多模态 AI 语音/视频代理（AI Agents）** | 端侧与云端多模态大模型间的低延迟双工 Opus 音频、视频帧与结构化事件流；支持随时打断时通过 `RESET_STREAM` 秒级截断旧 TTS 播报流，音频绝对优先。 |
 | **边缘安防监控与物联网视频回传** | 边缘网关通过 Dynacast 暂停无人订阅的上行流，通过 `FETCH` 支持短时回溯。 |
 | **高频实时数据分发与状态同步** | MOQT 命名空间树（`NamespaceTrie`）与二进制数据轨可传递实时行情、设备遥测数据和多人白板的更新。 |
@@ -334,7 +338,7 @@ SERVER_PID=$!
 | `moqt/{wire,session}/`、`loc/`、`msf/`、`sframe/` | MOQT `draft-23` 编解码、会话与 §8.8 Token Alias 状态机、LOC `0x0B` 元数据、MSF `draft-02` 目录与 GZIP、IETF `RFC 9605`/`10079` SFrame E2EE | Native、Wasm-GC |
 | `relay/` | 零拷贝 `RelayEngine`、TTL + $O(1)$ LRU `TrackCache`、两级 `PeerPacer`、原子 `altGroup` 跨轨重绑定 | Native、Wasm-GC |
 | `sfu/` | `ActiveSpeakerObserver`、`DynacastController`、横向水注 `PeerBandwidthAllocator`、`SimulcastSwitcher`、`RoomManager` | Native、Wasm-GC |
-| `wasm_sdk/` 与 `web/` | 标量 ABI `foreign_library` SDK（`LunaClient`、`EventTimeline`、`SubgroupAborted`、500 ppm `SlewClock`）及零打包 `playground.html` / `meeting.html` / `watch.html`（H.264/H.265 + AAC-LC/Opus） | Wasm-GC / Browser |
+| `wasm_sdk/` 与 `web/` | 标量 ABI `foreign_library` SDK（`LunaClient`、`EventTimeline`、`SubgroupAborted`、500 ppm `SlewClock`）及零打包 `playground.html` / `meeting.html` / `watch.html`（H.264、可选 H.265、AAC-LC/Opus） | Wasm-GC / Browser |
 | `driver/`、`cluster/`、`cascade/`、`server/` | UDP QUIC/mTLS 驱动、`etcd`/`redis`/`gossip`/`standalone` 目录、L1/L2/L3 与三级树状级联、JWT 鉴权（`e2ee-ctrl` 管理员红线）、WS `QMUX-v1`、房间 API/Webhook 与 `agent.dispatch` | Native |
 | `client/`、`archive/`、`rtmp/`、`ffi/`、`sdk/` | Layer-2 Native QUIC 客户端、`.moqa`/CMAF/S3 SigV4 归档、纯 MoonBit RTMP/FLV 解复用、纯同步 C ABI（`liblunacast_core`）、Python `asyncio` 与 `@lunacast/client` TS SDK | Native / 多语言 |
 | `cmd/{lunacast,lunacast-cli,lunacast-recorder,lunacast-rtmp-ingest}/` | 闭包严格隔离的四路生产二进制：核心服务（`lunacast`）、管道与 Sidecar CLI（`lunacast-cli`）、合规录制/DVR 回放（`lunacast-recorder`）、零转码 RTMP/RTMPS 推流网关（`lunacast-rtmp-ingest`） | Native |

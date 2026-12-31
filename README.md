@@ -9,30 +9,19 @@ English | [简体中文](./README.zh-CN.md)
 
 **LunaCast** is a [MoonBit](https://www.moonbitlang.com/) relay and selective forwarding unit (SFU) for Media over QUIC. Its Sans-I/O core runs on Native and Wasm-GC. The server routes named audio, video and data tracks for conferencing, live streaming and real-time applications.
 
-> **LunaCast source `v0.2.15`** · [Live playground](https://websprit.github.io/LunaCast/) · [Live meeting](#live-meeting-across-two-oci-servers) · [MoonBit example](#use-lunacast-as-a-library) · [Latest release and downloads](https://github.com/websprit/LunaCast/releases/latest)
+> **LunaCast source `v0.2.15`** · [Live playground](https://websprit.github.io/LunaCast/) · [Local CLI test](#send-a-track-over-loopback) · [MoonBit example](#use-lunacast-as-a-library) · [OCI meeting by invitation](#live-meeting-across-two-oci-servers) · [Downloads](https://github.com/websprit/LunaCast/releases/latest)
 >
 > **No invitation needed.** In a browser with WebCodecs, watch **Video TX / RX** in the playground. Turn on **Simulate Relay Congestion**. The relay forwards only video keyframes, so RX rises more slowly. Turn it off to resume normal playback. Both MoonBit Wasm-GC clients run locally with synthetic video.
 
----
+**[Linux CI for release 0.2.15](https://github.com/websprit/LunaCast/actions/runs/52539961074)** passed 1,722 Native tests and 456 Wasm-GC tests. Native line coverage reached **96.76%** across the 30 LunaCast packages.
 
-<a id="live-meeting"></a>
-
-## Live meeting across two OCI servers
-
-**Invitation required** · [Server A · AMD64](https://138.2.113.196/meeting.html) · [Server B · ARM64](https://138.2.117.197/meeting/)
-
-1. Ask the organizer to invite two presenters to the same room before either joins. Each needs a unique UID and personal code. Share the room’s media key separately over an authenticated channel. Keep both secrets out of URLs.
-2. On two devices, open A and B in Chrome. Enter the same room ID and media key, then your own UID and code. Leave transport on **Auto** and allow microphone and camera access. Both presenters should see and hear each other.
-3. Check the transport badge. If video stays choppy, [Auto](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md#auto) can switch from WebTransport to WSS on the same server. A short pause is possible. Select a specific protocol to keep it fixed.
-
-![Server A (AMD64) and Server B (ARM64) are peer SFUs. Each pulls media from the other over WireGuard. Only A holds invitations and issues tickets.](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.svg)
-
-- **Server A and Server B are peers for media.** Both SFUs serve participants, share visible track catalogs via Gossip and pull subscribed media over QUIC with mutual TLS. During a two-way call, check that `lunacast_cascade_bytes_total` increases on [both nodes](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md#two-sfus-in-one-meeting).
-- **Only Server A issues tickets.** Server B forwards [invitation checks](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.md) to A. If A goes offline, neither site can admit new participants or renew tickets. There is no automatic failover.
+[moqa-inspect 0.1.1](https://mooncakes.io/docs/websprit/moqa_inspect@0.1.1) uses LunaCast 0.2.15 to inspect `.moqa` recordings. Its [integration tests](https://github.com/websprit/moqa-inspect/actions/runs/52549102863) read a real recording, reject a truncated copy and locate a damaged length field beyond 4 GiB.
 
 ## Send a track over loopback
 
 On Linux or macOS, install [MoonBit](https://www.moonbitlang.com/download/) with `moonc` 1.0.0-rc3 or newer, a C compiler, Git, Bash, Python 3 and `shasum`.
+
+**The build requires the pinned MoonQUIC submodule.** If you cloned without `--recurse-submodules` or MoonBit cannot find `vendor/moonquic`, run `git submodule update --init --recursive` at the repository root and resume at `moon update`. The GitHub source ZIP omits this submodule. Use the clone command below for a complete checkout.
 
 ```sh
 git clone --recurse-submodules https://github.com/websprit/LunaCast.git
@@ -44,7 +33,22 @@ moon run --deny-warn scripts/check_toolchain.mbtx
 
 The script builds the relay and CLI, publishes three objects and compares the subscriber’s output with the input by SHA-256. It also tests encrypted video and cached retrieval. Look for `ALL_CLI_E2E_PASSED` on the last line.
 
-If you cloned without `--recurse-submodules`, run `git submodule update --init --recursive` at the repository root and resume at `moon update`. If you downloaded the GitHub source ZIP, use the clone command above to get the pinned MoonQUIC source.
+<a id="live-meeting"></a>
+
+## Live meeting across two OCI servers
+
+**Invitation required** · [Server A · AMD64](https://138.2.113.196/meeting.html) · [Server B · ARM64](https://138.2.117.197/meeting/)
+
+1. Ask the organizer to invite two presenters to the same room before either joins. Each needs a unique UID and personal code. Share the room’s media key separately over an authenticated channel. Keep both secrets out of URLs.
+2. Open A on one device and B on the other in Chrome. Enter the same room ID and media key, then your own UID and code. Start with **Auto**, **H.264** and **720p**. Allow microphone and camera access. Check that each presenter can see and hear the other.
+3. Watch the transport badge. If video stalls, [Auto](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md#auto) can switch from WebTransport to WSS on the same server. A short pause is possible. If either connection remains slow, rejoin at **360p**. To try H.265, first check [encoder and decoder support](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md#h265).
+
+![Server A (AMD64) and Server B (ARM64) are peer SFUs. Each pulls media from the other over WireGuard. Only A holds invitations and issues tickets.](https://raw.githubusercontent.com/websprit/LunaCast/main/docs/meeting-cascade.svg)
+
+- **Server A and Server B are peers for media.** Both SFUs serve participants, share visible track catalogs via Gossip and pull subscribed media over QUIC with mutual TLS. During a two-way call, check that `lunacast_cascade_bytes_total` increases on [both nodes](https://github.com/websprit/LunaCast/blob/main/docs/meeting-guide.md#two-sfus-in-one-meeting).
+- **Only Server A issues tickets.** Server B forwards [invitation checks](https://github.com/websprit/LunaCast/blob/main/deploy/meeting/README.md) to A. If A goes offline, neither site can admit new participants or renew tickets. There is no automatic failover.
+
+## Build options and CI
 
 - The default Native driver uses five C files for acceleration and platform support. Run `moon run --deny-warn scripts/build_pure.mbtx` to omit them. Both builds require the Native runtime and a C compiler. `--dispatch=pure` selects user-space routing at runtime.
 - `--workers=4` starts five processes. Worker 0 coordinates the directory and a separate supervisor restarts failed workers. See the [process model](https://github.com/websprit/LunaCast/blob/main/docs/architecture.md).
@@ -69,7 +73,7 @@ CI runs on Linux and Windows for pushes and pull requests to `main`. [Run the ma
 | **Interactive Video Conferencing & Collaboration** | The meeting example supports `altGroup` Simulcast switching, LOC active-speaker prioritization, Dynacast, `1080p` screen sharing and routing of end-to-end encrypted media. |
 | **Live Streaming & Co-Hosting** | For online classes, live commerce and interactive broadcasts, the relay shares each payload across subscribers, serves cached keyframes to late joiners via `TrackCache` and connects regions over an L3 mTLS cascade. |
 | **Cloud Gaming & Remote Desktop** | Under congestion the relay can use `RESET_STREAM` to skip to a recent keyframe. Browsers play media via WebTransport and WebCodecs. |
-| **Robotics Teleoperation, Drones & V2X** | 8-byte routing CID keeps QUIC sessions alive across 4G/5G/Wi-Fi handovers; multiplexes multiple camera feeds alongside high-priority control commands and telemetry over a single connection. |
+| **Robotics Teleoperation, Drones & V2X** | An 8-byte CID routes packets to the same worker when the client’s UDP port changes. [Example 02](https://github.com/websprit/LunaCast/blob/main/examples/02_cluster_4workers_cascade.sh) exercises port migration on loopback. Connectivity during a cellular or Wi-Fi handover depends on the network. |
 | **Real-Time Multimodal AI Agents** | Low-latency duplex Opus audio, video frames, and structured event tracks between clients and cloud AI models; instant barge-in cancellation via `RESET_STREAM` with strict audio priority. |
 | **Edge Surveillance & IoT Video Backhaul** | Dynacast pauses idle uplinks and `FETCH` supports short-window replay on edge gateways. |
 | **High-Frequency Real-Time Data & Telemetry Pub/Sub** | MOQT namespaces (`NamespaceTrie`) and binary data tracks carry market updates, device telemetry and shared whiteboard changes. |
@@ -334,7 +338,7 @@ Package boundaries follow a strict four-layer DAG enforced by [`scripts/check_pa
 | `moqt/{wire,session}/`, `loc/`, `msf/`, `sframe/` | MOQT `draft-23` wire codecs, session & §8.8 Token Alias FSM, LOC `0x0B` fast metadata, MSF `draft-02` catalog + GZIP, IETF `RFC 9605` / `RFC 10079` SFrame E2EE | Native, Wasm-GC |
 | `relay/` | Zero-copy `RelayEngine`, TTL + $O(1)$ LRU `TrackCache`, two-level `PeerPacer`, atomic `altGroup` track rebinding | Native, Wasm-GC |
 | `sfu/` | `ActiveSpeakerObserver`, `DynacastController`, water-filling `PeerBandwidthAllocator`, `SimulcastSwitcher`, `RoomManager` | Native, Wasm-GC |
-| `wasm_sdk/` & `web/` | Scalar-ABI `foreign_library` SDK (`LunaClient`, `EventTimeline`, `SubgroupAborted`, 500 ppm `SlewClock`) & zero-bundler `playground.html` / `meeting.html` / `watch.html` (H.264/H.265 + AAC-LC/Opus) | Wasm-GC / Browser |
+| `wasm_sdk/` & `web/` | Scalar-ABI `foreign_library` SDK (`LunaClient`, `EventTimeline`, `SubgroupAborted`, 500 ppm `SlewClock`) & zero-bundler `playground.html` / `meeting.html` / `watch.html` (H.264, optional H.265, AAC-LC/Opus) | Wasm-GC / Browser |
 | `driver/`, `cluster/`, `cascade/`, `server/` | UDP QUIC/mTLS driver, `etcd`/`redis`/`gossip`/`standalone` directory, L1/L2/L3 + 3-tier tree cascade, JWT auth (`e2ee-ctrl` admin guard), WS `QMUX-v1`, Room HTTP/Webhooks & `agent.dispatch` | Native |
 | `client/`, `archive/`, `rtmp/`, `ffi/`, `sdk/` | Layer-2 Native QUIC client, `.moqa`/CMAF/S3 SigV4 archive, pure MoonBit RTMP/FLV demuxer, pure sync C ABI (`liblunacast_core`), Python `asyncio` & `@lunacast/client` TS SDKs | Native / Polyglot |
 | `cmd/{lunacast,lunacast-cli,lunacast-recorder,lunacast-rtmp-ingest}/` | Isolated production binaries: core server (`lunacast`), FFmpeg/AI pipe & sidecar CLI (`lunacast-cli`), compliance recorder/VOD replay (`lunacast-recorder`), zero-transcode RTMP/RTMPS ingest (`lunacast-rtmp-ingest`) | Native |

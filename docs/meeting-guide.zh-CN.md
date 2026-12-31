@@ -39,7 +39,7 @@
 ### 媒体能力
 - **Wasm-GC 控制/数据面分离**：`lunacast_wasm.wasm` 负责 MOQT `draft-23` 会话状态机、约 20 字节 LOC 帧头、MSF 目录增量解码与 `SlewClock`；媒体载荷在 JS 侧零拷贝直传，避免 Wasm 线性内存拷贝开销。
 - **会议音视频能力**：
-  - 摄像头 Simulcast（`360p+720p`、`360p+1080p`、`180p+360p` 或单层），支持 H.265/HEVC 硬件探测并自动回退 H.264。
+  - 摄像头 Simulcast（`360p+720p`、`360p+1080p`、`180p+360p` 或单层），默认 H.264，可选 [H.265/HEVC](#h265)。
   - Opus 48 kHz 音频采用常驻 `AudioWorkletNode` 环形抖动缓冲（`web/audio_ring_worklet.js`）+ `DynamicsCompressorNode` 混音防爆音 + RFC 6464 主讲人发光环。
   - 动态 `1080p` 屏幕共享（无摄像头/麦克风时自动回退合成测试音视频源）。
   - 移动端竖屏摄像头自动方向烘焙与横竖屏动态编码切换（通话中旋转手机不拉伸、不横躺）。
@@ -60,10 +60,17 @@
 
 | 平台 / 浏览器 | 传输通道 | 音视频能力 | 说明 |
 | :--- | :--- | :--- | :--- |
-| 桌面 Chrome / Edge（macOS / Windows / Linux） | WebTransport (QUIC/H3) → WSS 降级 | WebCodecs H.264/H.265 + Opus + AudioWorklet | 全功能支持（含 1080p 屏幕共享） |
+| 桌面 Chrome / Edge（macOS / Windows / Linux） | WebTransport (QUIC/H3) → WSS 降级 | WebCodecs H.264、可选 H.265、Opus 和 AudioWorklet | 首次通话建议用 H.264 和 720p。带宽有限时，入会前改选 360p。 |
 | Android Chrome | WebTransport (QUIC/H3) → WSS 降级 | WebCodecs H.264 + Opus + AudioWorklet | 竖屏摄像头自动扶正并按竖屏分辨率编码 |
 | iOS / iPadOS Safari（16.4+） | WSS `QMUX-v1`（自动降级） | WebCodecs H.264 + Opus + AudioWorklet | 加入前需点击页面按钮以解锁 WebAudio 播放 |
 | Firefox | WSS `QMUX-v1`（或 WebTransport） | WebCodecs H.264 + Opus | 自动回退至 `VideoFrame(videoEl)` 采集 |
+
+### H.265
+
+双向 HEVC 通话要求**两台设备都能编码和解码 H.265**。支持情况取决于浏览器、操作系统和硬件。会议页会请求 WebCodecs 优先使用硬件加速。探测通过也无法确认实际使用了哪种硬件。
+
+- **发送端**在入会前从 **Video Codec** 选择 H.265。如果所选分辨率的编码器探测失败，日志会显示 `falling back to H.264`，发送端自动改用 H.264。
+- **接收端**若看到画面标注 `Unsupported: H.265`，请发送方离会，改选 H.264 后重新加入。SFU 直接转发原始媒体，切换 WebTransport 和 WSS 无法改变编码格式。
 
 ---
 

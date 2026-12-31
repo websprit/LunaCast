@@ -39,7 +39,7 @@ When a participant turns off their camera, the meeting adds an empty `events-lc-
 ### Media features
 - **Zero-Copy Wasm-GC Data Path**: `lunacast_wasm.wasm` handles MOQT `draft-23` control/session state, ~20-byte LOC headers, MSF Catalog diffs, and `SlewClock`, while media payloads stream directly in JS without Wasm heap copies.
 - **Audio & Video Features**:
-  - Camera Simulcast (`360p+720p`, `360p+1080p`, `180p+360p`, or single layer), optional H.265/HEVC with automatic H.264 fallback.
+  - Camera Simulcast (`360p+720p`, `360p+1080p`, `180p+360p`, or single layer) with H.264 by default and optional [H.265/HEVC](#h265).
   - Opus 48 kHz audio played through a persistent `AudioWorkletNode` ring jitter buffer (`web/audio_ring_worklet.js`) with `DynamicsCompressorNode` and RFC 6464 active-speaker halo.
   - Dynamic `1080p` screen sharing (with synthetic test-card fallback when camera/mic are absent).
   - Automatic mobile portrait camera rotation baking and dynamic portrait/landscape encoder switching.
@@ -60,10 +60,17 @@ When a participant turns off their camera, the meeting adds an empty `events-lc-
 
 | Platform / Browser | Transport Used | Video / Audio | Notes |
 | :--- | :--- | :--- | :--- |
-| Desktop Chrome / Edge (macOS, Windows, Linux) | WebTransport (QUIC/H3) → WSS fallback | WebCodecs H.264/H.265 + Opus + AudioWorklet | Full feature set including 1080p screen share |
+| Desktop Chrome / Edge (macOS, Windows, Linux) | WebTransport (QUIC/H3) → WSS fallback | WebCodecs H.264, optional H.265, Opus and AudioWorklet | Start with H.264 at 720p. If bandwidth is limited, choose 360p before joining. |
 | Android Chrome | WebTransport (QUIC/H3) → WSS fallback | WebCodecs H.264 + Opus + AudioWorklet | Portrait camera auto-rotated & encoded upright |
 | iOS / iPadOS Safari (16.4+) | WSS `QMUX-v1` (automatic fallback) | WebCodecs H.264 + Opus + AudioWorklet | Tap page/Join once to unlock WebAudio playback |
 | Firefox | WSS `QMUX-v1` (or WebTransport) | WebCodecs H.264 + Opus | Uses `VideoFrame(videoEl)` capture fallback |
+
+### H.265
+
+For a two-way HEVC call, **both devices need encoding and decoding support**. Availability depends on the browser, operating system and hardware. The meeting asks WebCodecs to prefer hardware acceleration. A successful probe does not confirm which hardware will run the codec.
+
+- **Sender**. Choose H.265 under **Video Codec** before joining. If the encoder probe fails for the selected resolution, the sender logs `falling back to H.264` and uses H.264.
+- **Viewer**. If the video tile says `Unsupported: H.265`, ask the sender to leave, select H.264 and rejoin. The SFU forwards the original media. Switching between WebTransport and WSS cannot change its codec.
 
 ---
 
