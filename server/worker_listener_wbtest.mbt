@@ -1,4 +1,43 @@
 ///|
+async test "failed worker socket registration never signals ready and releases the loop listener for restart" {
+  let cfg = loopback_worker_config().with_overrides(mesh_listen_udp="")
+  // Missing per-boot credentials reject registration before a kernel call
+  // on every platform, including Linux runners with eBPF privileges.
+  let broken = WorkerRuntime::new({
+    ..cfg,
+    role: Worker,
+    dispatch: Ebpf,
+    ebpf_sock_name: "lunacast-test-supervisor",
+    local_l2_secret: b"",
+  })
+  let mut announced = false
+  let error = try {
+    @async.with_timeout(5000, () => broken.run(on_ready=_ => announced = true))
+    None
+  } catch {
+    Failure::Failure(message) => Some(message)
+    other => raise other
+  }
+  guard error is Some(message) else {
+    fail("expected failed socket registration")
+  }
+  assert_true(message.contains("failed to register SO_REUSEPORT socket"))
+  assert_false(announced)
+  assert_true(broken.is_draining())
+  let address = broken.room_sync_origin
+  assert_false(address.is_empty())
+  let replacement = WorkerRuntime::new(
+    cfg.with_overrides(loop_listen_tcp=address),
+  )
+  with_loopback_worker(replacement, (ready, _) => {
+    assert_true(
+      @driver.addr_eq(ready.loop_addr, @socket.Addr::parse(address[:])),
+    )
+    assert_false(replacement.is_draining())
+  })
+}
+
+///|
 async test "bulk worker reports both live endpoints to the supervisor and isolates its WS listener" {
   let ctrl = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
   defer ctrl.close()

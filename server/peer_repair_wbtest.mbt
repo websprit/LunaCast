@@ -8,6 +8,46 @@ priv struct RepairTestPeer {
 }
 
 ///|
+fn new_test_quic_client(
+  trusted_der : Bytes,
+  alpn : String,
+  identity? : @driver.ServerCert,
+  credit~ : UInt64 = 32UL,
+  uni_credit~ : UInt64 = 16UL,
+) -> @conn.Client raise {
+  let scid = @driver.crypto_rand(8)
+  let params = @conn.Limits::new(
+    data=262_144UL,
+    stream_data_bidi_local=65536UL,
+    stream_data_bidi_remote=65536UL,
+    stream_data_uni=65536UL,
+    streams_bidi=credit,
+    streams_uni=uni_credit,
+    datagram_frame=1200UL,
+  ).params()
+  params.push({ kind: @conn.Kind::InitialScid, value: scid, })
+  let tls = match identity {
+    Some(cert) => @driver.build_mtls_client(cert, [trusted_der][:], alpn=[alpn])
+    None => @driver.build_tls_client([trusted_der][:], alpn=[alpn])
+  }
+  @conn.Client::new(
+    tls,
+    "localhost",
+    @conn.encode(params[:]),
+    @driver.system_rand,
+    @driver.crypto_rand(8),
+    scid,
+    @async.now() / 1000L,
+    cfg={
+      ..@conn.Config::default(),
+      streams_bidi: credit,
+      streams_uni: uni_credit,
+      max_datagram_frame_size: 1200UL,
+    },
+  )
+}
+
+///|
 fn RepairTestPeer::new(
   relay : @relay.RelayEngine,
   cert : @driver.ServerCert,
@@ -24,34 +64,8 @@ fn RepairTestPeer::new(
   let endpoint : @conn.Endpoint[@socket.Addr] = @driver.build_quic_endpoint(
     cfg, cert,
   )
-  let scid = b"testscid"
-  let params = @conn.Limits::new(
-    data=262_144UL,
-    stream_data_bidi_local=65536UL,
-    stream_data_bidi_remote=65536UL,
-    stream_data_uni=65536UL,
-    streams_bidi=credit,
-    streams_uni=uni_credit,
-    datagram_frame=1200UL,
-  ).params()
-  params.push({ kind: @conn.Kind::InitialScid, value: scid, })
-  let tls = @driver.build_tls_client([cert.cert_der()][:], alpn=[alpn])
+  let client = new_test_quic_client(cert.cert_der(), alpn, credit~, uni_credit~)
   let wall = @async.now() / 1000L
-  let client = @conn.Client::new(
-    tls,
-    "localhost",
-    @conn.encode(params[:]),
-    @driver.system_rand,
-    b"testdcid",
-    scid,
-    wall,
-    cfg={
-      ..@conn.Config::default(),
-      streams_bidi: credit,
-      streams_uni: uni_credit,
-      max_datagram_frame_size: 1200UL,
-    },
-  )
   let addr = @socket.Addr::parse("127.0.0.1:9000")
   for i in 1..<12 {
     let us = i.to_int64() * 1000L

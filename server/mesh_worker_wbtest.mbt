@@ -1,4 +1,119 @@
 ///|
+async test "mTLS ingress preserves object order, FIN and RESET on an authenticated sibling stream" {
+  let rt = WorkerRuntime::new(
+    loopback_worker_config().with_overrides(workers=2),
+  )
+  with_loopback_worker(rt, (ready, _) => {
+    let source = WorkerTestLink::new(rt, ready, mesh=true)
+    defer source.udp.close()
+    source.setup()
+    let track = repair_test_track
+    source.send(
+      0UL,
+      Publish(request_id=0UL, track~, track_alias=3UL, params=[], track_properties=[]),
+    )
+    assert_true(source.control(0UL) is RequestOk(..))
+    let tcp = open_loop_viewer(rt, ready.loop_addr, slot=b'\x01')
+    defer tcp.close()
+    tcp.write(sibling_request_frame(track, 13U, false))
+    let (ack, _, _) = @cascade.read_loop_frame(tcp)
+    assert_eq(ack.op, @cascade.loop_op_sub_track)
+    assert_eq(ack.flags, b'\x01')
+    // A reset must retire only its own subgroup. The next group must still
+    // be delivered on this very same L2 subscription.
+    for (gid, reset) in [(17UL, false), (18UL, true), (19UL, false)] {
+      let frame = worker_test_subgroup(gid, end_of_group=!reset)
+      let sid = source.client.open_uni()
+      source.client.write(sid, frame, fin=!reset)
+      source.flush()
+      let (obj, _, body) = @cascade.read_loop_frame(tcp)
+      assert_eq(obj.op, @cascade.loop_op_object_slice)
+      assert_eq((obj.track_slot, obj.group_id, obj.subgroup_id), (13U, gid, 5U))
+      assert_eq(body, b"frame")
+      if reset {
+        // Wait for the sibling to observe the object before abandoning its
+        // stream. Otherwise QUIC can discard the unsent header legitimately.
+        source.client.sender.abandon(sid, @wire.reset_too_far_behind)
+        source.flush()
+      }
+      let (ctl, props, payload) = @cascade.read_loop_frame(tcp)
+      assert_eq((ctl.track_slot, ctl.group_id, ctl.subgroup_id), (13U, gid, 5U))
+      assert_true(props.is_empty() && payload.is_empty())
+      if reset {
+        assert_eq(ctl.op, @cascade.loop_op_subgroup_reset)
+        assert_eq(ctl.object_id, @wire.reset_too_far_behind.to_uint())
+        assert_eq(ctl.flags, b'\x00')
+      } else {
+        assert_eq(ctl.op, @cascade.loop_op_subgroup_fin)
+        assert_eq(ctl.flags, @cascade.loop_flag_sg_eog)
+      }
+    }
+    tcp.write(
+      encode_l2_ctrl_frame(@cascade.loop_op_unsub_track, 13U, b""[:]).unwrap(),
+    )
+    assert_true(tcp.read_some() is None)
+    assert_eq(rt.sibling_sink_count, 0)
+    assert_true(rt.sibling_sinks.is_empty())
+  })
+}
+
+///|
+async test "a missing L3 track fails the QMUX waiter and a fresh subscription reuses the mesh connection" {
+  let cfg = loopback_worker_config()
+  let origin = WorkerRuntime::new(cfg.with_overrides(node_id=2))
+  let edge = WorkerRuntime::new(cfg)
+  let ctx = new_mirror_ctx()
+  let track = repair_test_track
+  with_loopback_worker(origin, (ready, group) => {
+    publish_lifecycle_origin(
+      ctx.dir,
+      track.track_ns,
+      mesh_addr=ready.mesh_addr.unwrap().to_string(),
+    )
+    group.spawn_bg(no_wait=true, () => {
+      edge.run_l3_mesh_puller(ctx, group, [origin.mesh_ca_cert_der])
+    })
+    defer edge.stop()
+    let viewer = QmuxTestSocket::new()
+    let peer = viewer.open(edge, ctx, group)
+    viewer.request(Subscribe(request_id=0UL, track~, params=[]))
+    guard viewer.response() is RequestError(error_code~, ..) else {
+      fail("missing tracks must never receive a premature SUBSCRIBE_OK")
+    }
+    assert_eq(error_code, @wire.req_err_does_not_exist)
+    assert_true(peer.pending_rendezvous.is_empty())
+    assert_true(edge.relay.subscription_track(peer.peer_id, 0UL) is None)
+    assert_true(edge.active_l3_pulls.is_empty())
+    assert_true(edge.l3_origin_penalty_until_ms.contains(2))
+    assert_eq(edge.upstream_setup_hist.count, 0UL)
+    assert_eq(origin.mesh_conns.length(), 1)
+    let cid = origin.mesh_conns.keys().to_array()[0]
+
+    let publisher = origin.relay.add_peer().unwrap()
+    let id = origin.relay
+      .register_publisher(publisher, track, 3UL, kind=Video)
+      .unwrap()
+    viewer.request(Subscribe(request_id=4UL, track~, params=[]), sid=4UL)
+    assert_true(viewer.response(sid=4UL) is SubscribeOk(..))
+    assert_eq(origin.mesh_conns.length(), 1)
+    assert_true(origin.mesh_conns.contains(cid))
+    assert_eq(origin.relay.track_subscriber_count(id), 1)
+    assert_eq(edge.upstream_setup_hist.count, 1UL)
+    assert_eq(edge.relay.subscription_track(peer.peer_id, 4UL), Some(track))
+    assert_eq(edge.active_cascade_pull_count(), 1)
+    viewer.finish()
+    edge.reap_idle_cascade_pulls(
+      edge.active_l3_pulls[@relay.encode_track_key(track)].opened_ms + 1000UL,
+    )
+    while origin.relay.has_active_subs(track) {
+      @async.sleep(2)
+    }
+    assert_true(edge.active_l3_pulls.is_empty())
+    assert_false(edge.relay.is_publisher_bound(track))
+  })
+}
+
+///|
 async test "one live mTLS origin shares two pulls, retires both and serves a new request on the same connection" {
   let ctx = new_mirror_ctx()
   let cfg = lifecycle_config().with_overrides(
