@@ -153,6 +153,51 @@ async test "drain_endpoint_out sends full and partial UDP batches without losing
 }
 
 ///|
+test "QUIC admission follows both handshake IDs across expiry and immediate slot reuse" {
+  let cert = generate_ephemeral_cert()
+  let cfg : QuicServerConfig = {
+    ..QuicServerConfig::default(),
+    max_connections: 1,
+  }
+  let endpoint : @conn.Endpoint[@socket.Addr] = build_quic_endpoint(cfg, cert)
+  let full_dcids : Set[BytesView] = Set([])
+  let admits = fn(pkt : Bytes) {
+    admit_quic_packet(cfg, endpoint, full_dcids, pkt[:])
+  }
+  let peer = @socket.Addr::parse("127.0.0.1:4455")
+  let first = delivery_client(cert).poll_out(1000L)[0]
+  let next = delivery_client(cert).poll_out(1000L)[0]
+  assert_true(admits(first))
+  endpoint.recv(first, peer, 1000L)
+  assert_eq(endpoint.count(), 1)
+  let issued = endpoint.conn_ids()[0]
+  let server_initial = b"\xc0\x00\x00\x00\x01\x08" + issued + b"\x00"
+  let handshake = b"\xe0\x00\x00\x00\x01\x08" + issued + b"\x00"
+  assert_false(admits(next))
+  assert_true(admits(first))
+  assert_true(admits(server_initial))
+  assert_true(admits(handshake))
+  assert_false(admits(b"\xc0\x00\x00\x00\x01\x08\x00"))
+  assert_true(
+    admit_quic_packet(
+      { ..cfg, max_connections: 0, },
+      endpoint,
+      full_dcids,
+      next[:],
+    ),
+  )
+  let expired = 1000L + endpoint.cfg.idle_timeout
+  endpoint.tick(expired)
+  assert_eq(endpoint.count(), 0)
+  assert_true(admits(next))
+  endpoint.recv(next, peer, expired)
+  assert_eq(endpoint.count(), 1)
+  assert_false(admits(first))
+  assert_false(admits(server_initial))
+  assert_true(admits(next))
+}
+
+///|
 async test "proxy worker ignores unrelated datagrams and enforces admission at the connection limit" {
   let bind = @socket.Addr::parse("127.0.0.1:0")
   let router = @socket.UdpServer(bind)
@@ -182,6 +227,7 @@ async test "proxy worker ignores unrelated datagrams and enforces admission at t
           on_ready=addr => ready = Some(addr),
           on_session=(_, _) => (),
           on_drain=(ep, _) => count = ep.conns.length(),
+          on_shutdown=(ep, _) => count = ep.conns.length(),
           should_stop=() => stop,
         )
       })
@@ -207,17 +253,19 @@ async test "proxy worker ignores unrelated datagrams and enforces admission at t
       }
       assert_eq(stats.packets_in, 1UL)
       let other = delivery_client(cert).poll_out(1_000L)[0]
+      // Same proxy and peer, different DCID. Only the original retransmit
+      // and the short packet after it may reach the full endpoint.
       router.sendto(envelope(other), addr)
-      // A short packet establishes a receive barrier after the second Initial.
+      router.sendto(envelope(hello), addr)
       router.sendto(envelope(b"\x40\x00\x00\x00\x00\x00\x00\x00\x00"), addr)
-      while stats.packets_in < 2UL {
+      while stats.packets_in < 3UL {
         @async.sleep(1)
       }
       stop = true
       server.wait()
     })
   })
-  assert_eq(stats.packets_in, 2UL)
+  assert_eq(stats.packets_in, 3UL)
   assert_eq(count, 1)
   assert_true(stats.packets_out > 0UL)
 }

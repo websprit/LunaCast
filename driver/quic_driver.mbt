@@ -466,6 +466,46 @@ async fn drain_endpoint_out(
 }
 
 ///|
+/// A split ClientHello or a retransmission can arrive after its first Initial
+/// took the last slot. MoonQUIC accepts both the original DCID and the server
+/// CID, but only exposes the latter as a key in Endpoint.conns.
+fn admit_quic_packet(
+  cfg : QuicServerConfig,
+  endpoint : @conn.Endpoint[@socket.Addr],
+  full_dcids : Set[BytesView],
+  pkt : BytesView,
+) -> Bool {
+  guard cfg.max_connections > 0 &&
+    pkt.length() > 0 &&
+    (pkt[0].to_int() & 0x80) != 0 else {
+    return true
+  }
+  // Only a long header can open a session. Invalidate the snapshot before
+  // the first such packet after a slot becomes free, even if it fills it.
+  if endpoint.count() < cfg.max_connections {
+    if !full_dcids.is_empty() {
+      full_dcids.clear()
+    }
+    return true
+  }
+  match @cid.route_udp_packet(pkt, cfg.cid_secret) {
+    Routed(_) => true
+    Invalid => false
+    Initial => {
+      // Index live IDs once per full interval, never once per rejected packet.
+      if full_dcids.is_empty() {
+        for cid, session in endpoint.conns {
+          full_dcids.insert(cid[:])
+          full_dcids.insert(session.core.dcid[:])
+        }
+      }
+      // route_udp_packet checked the long-header DCID length and bounds.
+      full_dcids.contains(pkt[6:6 + pkt[5].to_int()])
+    }
+  }
+}
+
+///|
 /// Run a single-threaded QUIC UDP server event loop until `should_stop()` is true or cancelled.
 /// - `on_session` runs synchronously for each session woken by incoming UDP packets or timers.
 /// - `on_drain` runs on the timer cadence (never O(N) per incoming UDP packet).
@@ -699,6 +739,7 @@ pub async fn run_quic_udp_server(
 
       // Hot path UDP receive loop (64 KiB reusable buffer; never runs O(N) on_drain per packet)
       let rbuf = FixedArray::make(65536, b'\x00')
+      let full_dcids : Set[BytesView] = Set([])
       while !should_stop() && !@async.is_being_cancelled() {
         let (n, from) = recv_udp_packet(udp_srv, rbuf, batch) catch {
           _ =>
@@ -725,12 +766,7 @@ pub async fn run_quic_udp_server(
           }
           None => (Bytes::from_array(rbuf[:n]), from)
         }
-        // Shed new Long-Header Initial floods once `max_connections` is reached.
-        if cfg.max_connections > 0 &&
-          endpoint.conns.length() >= cfg.max_connections &&
-          pkt.length() > 0 &&
-          (pkt[0].to_int() & 0x80) != 0 &&
-          @cid.route_udp_packet(pkt[:], cfg.cid_secret) is @cid.Initial {
+        if !admit_quic_packet(cfg, endpoint, full_dcids, pkt[:]) {
           continue
         }
         let us = clock.now_us()
